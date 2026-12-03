@@ -6298,11 +6298,9 @@ int main(int argc, char** argv) {
         }
     }
     std::vector<std::pair<int32_t, int32_t>> profile;
-    std::vector<uint32_t> profile_frequency;
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
-        if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err,
-                strata::core::profile_cov_quota_enabled() ? &profile_frequency : nullptr)) {
+        if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
@@ -6316,8 +6314,6 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     std::vector<std::pair<int32_t, int32_t>> profile_all;   // a layer split: the whole ranking
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
-    const bool quota_applied = !o.expert_cache_per_layer &&
-        strata::core::equalize_profile_coverage(profile, g.n_layers, g.n_expert, profile_frequency);
     // ---- layer split across GPUs: "auto" places the split points by a cost model of one decode window, measured on
     // the 5080 + 3090 rig (bench/results/2026-09-29-layer-split):
     //   - every layer costs its GPU a time inversely proportional to SMs x clock (0.33 ms on an RTX 5080, 0.50 on a
@@ -6970,8 +6966,7 @@ int main(int argc, char** argv) {
         } else if (profile.empty()) {
             std::fprintf(stderr, "                 compulsory-miss (fills with whatever the run routes first).\n");
         } else {
-            std::fprintf(stderr, "                 PROFILE, %s initial fill.\n",
-                         quota_applied ? "coverage-equalized" : "ranked by routing frequency");
+            std::fprintf(stderr, "                 PROFILE, initial fill in ranked order.\n");
         }
     }
     // ---- R4.2e: fill the tier from the profile.  This is the only place the plan is applied, and it runs
@@ -10204,10 +10199,7 @@ int main(int argc, char** argv) {
                                      "quality drops (at rank 4 they drift 3 to 4 times as far as at 7)\n",
                              strata::core::tail_skip_rank());
         }
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) {
-            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
-            drive.d.tiny_lfu.init(drive.d.usage.size());
-        }
+        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
@@ -10273,7 +10265,7 @@ int main(int argc, char** argv) {
                 return SwapHome{gs ? &gs->cache : &xcache, gs ? gs->adapt_stream : adapt_stream, gs ? gs->dev : -1};
             };
             const auto& lay = strata::kernels::cpu::expert_layout();
-            const bool use_lecar = strata::core::expert_evict_lecar() && !drive.d.tiny_lfu.ready();
+            const bool use_lecar = strata::core::expert_evict_lecar();
             if (use_lecar) {
                 if (lecar_state.n_layers != g.n_layers || lecar_state.n_expert != g.n_expert)
                     lecar_state.init(g.n_layers, g.n_expert);
@@ -10297,7 +10289,7 @@ int main(int argc, char** argv) {
                     : strata::core::choose_swaps_sized(
                           drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
                           [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
-                          lay.mixed(), swap_fits, swap_cap, &drive.d.tiny_lfu);
+                          lay.mixed(), swap_fits, swap_cap);
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
@@ -10392,7 +10384,6 @@ int main(int argc, char** argv) {
         AState astate = AState::Idle;
         std::vector<ASwap> aswaps;
         std::vector<float> a_usage;
-        strata::core::ExpertTinyLfu a_tiny;
         std::vector<int32_t> a_res;
         int64_t a_win = 0, a_last = 0, a_rounds = 0, a_swapped = 0;
         double a_ms = 0;                  // wall time from a round's start to its flip, summed (the "ms per round" stat)
@@ -10474,7 +10465,7 @@ int main(int argc, char** argv) {
                 [&](int64_t l, int32_t out_e) -> uint64_t {
                     const int32_t sl = a_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
                     return sl >= 0 ? cache_of(l)->slot_capacity(sl) : 0;
-                }, &a_tiny);
+                });
             aswaps.clear();
             for (const C& c : all) {
                 if ((int64_t) aswaps.size() >= a_cap) break;
@@ -10630,7 +10621,6 @@ int main(int argc, char** argv) {
                     ++a_rounds;
                     a_t0 = Clock::now();
                     a_usage = drive.d.usage;
-                    a_tiny = drive.d.tiny_lfu;
                     a_res = host_res;
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
                     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
@@ -15615,9 +15605,7 @@ int main(int argc, char** argv) {
                 bool adapt_ok = true;
                 // the start's measurement moves no expert and decides nothing once (see probe_lines)
                 if (adapt_period > 0 && !probe_running)
-                    for (int st = 0; st < n_stages; ++st)
-                        stage_ver(st).add_routing(drive.d.usage.data(), g.n_expert, a + 1,
-                                                  drive.d.tiny_lfu, host_res.data());
+                    for (int st = 0; st < n_stages; ++st) stage_ver(st).add_routing(drive.d.usage.data(), g.n_expert, a + 1);
                 if (adapt_auto && !probe_running && produced_n + a + 1 >= kAdaptDecideAt) {
                     adapt_auto = false;
                     adapt_period = auto_adapt_period(
@@ -17219,10 +17207,7 @@ int main(int argc, char** argv) {
         const double per_expert_ms = pcie_split.c > 0.0 ? std::max(0.0, pcie_split.c - pcie_split.q) : 0.04;
         pcie_move_if_pays(drive.d, ver.fetch_branch(), saved_prefill_stats, host_res, o.spec);
         const int64_t pcie0 = drive.d.pcie_experts;
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) {
-            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
-            drive.d.tiny_lfu.init(drive.d.usage.size());
-        }
+        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         {
             std::vector<int64_t> seen;   // the whole prompt
             seed_usage_from_prompt(drive.d.usage, saved_prefill_stats, seen, g.n_expert, 4 * (int64_t) o.adapt_every, o.adapt_decay);
@@ -17292,7 +17277,7 @@ int main(int argc, char** argv) {
             if (trace_adapt) std::fprintf(stderr, "xestrata: ADAPT round=%lld considering\n", (long long) adapt_rounds);
             using Swap = strata::core::TierSwap;
             const auto& lay = strata::kernels::cpu::expert_layout();
-            const bool use_lecar = strata::core::expert_evict_lecar() && !drive.d.tiny_lfu.ready();
+            const bool use_lecar = strata::core::expert_evict_lecar();
             if (use_lecar) {
                 if (lecar_state.n_layers != g.n_layers || lecar_state.n_expert != g.n_expert)
                     lecar_state.init(g.n_layers, g.n_expert);
@@ -17316,7 +17301,7 @@ int main(int argc, char** argv) {
                     : strata::core::choose_swaps_sized(
                           drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
                           [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
-                          lay.mixed(), swap_fits, swap_cap, &drive.d.tiny_lfu);
+                          lay.mixed(), swap_fits, swap_cap);
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
@@ -17781,7 +17766,7 @@ int main(int argc, char** argv) {
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             std::thread adapt_thr;
             bool adapt_ok = true;
-            if (adapt_period > 0) ver.add_routing(drive.d.usage.data(), g.n_expert, a + 1, drive.d.tiny_lfu, host_res.data());
+            if (adapt_period > 0) ver.add_routing(drive.d.usage.data(), g.n_expert, a + 1);
             if (adapt_auto && (int64_t) produced.size() + a + 1 >= kAdaptDecideAt) {
                 adapt_auto = false;
                 adapt_period = auto_adapt_period(

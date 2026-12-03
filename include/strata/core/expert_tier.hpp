@@ -42,12 +42,11 @@ struct TierSwap {
 template <class FreeSlots, class Skip, class Fits, class SlotCap>
 std::vector<TierSwap> choose_swaps_sized(const float* usage, const int32_t* res, int64_t layers, int64_t n_expert,
                                          float min_gain, FreeSlots free_slots, Skip skip, bool mixed_size, Fits fits,
-                                         SlotCap slot_cap, const ExpertTinyLfu* tiny = nullptr) {
+                                         SlotCap slot_cap) {
     constexpr float kRouted = 2.0f;
     std::vector<TierSwap> swaps;
     std::vector<std::pair<float, int32_t>> cand, vict;
     std::vector<uint8_t> used;
-    std::vector<int> estimates;
     for (int64_t l = 0; l < layers; ++l) {
         cand.clear();
         vict.clear();
@@ -67,34 +66,6 @@ std::vector<TierSwap> choose_swaps_sized(const float* usage, const int32_t* res,
         while (keep < cand.size() && (keep < n_free || cand[keep].first >= kRouted)) ++keep;
         cand.resize(keep);
         if (cand.empty()) continue;
-        if (tiny != nullptr && tiny->ready()) {
-            const size_t base = (size_t) (l * n_expert);
-            estimates.resize((size_t) n_expert);
-            for (const auto& v : vict)
-                if (v.second >= 0) estimates[(size_t) v.second] = tiny->estimate(base + (size_t) v.second);
-            auto freq = [&](int32_t e) { return e < 0 ? -1 : estimates[(size_t) e]; };
-            auto touch = [&](int32_t e) { return e < 0 ? uint64_t{0} : tiny->touched(base + (size_t) e); };
-            std::sort(vict.begin(), vict.end(), [&](const auto& a, const auto& b) {
-                if (freq(a.second) != freq(b.second)) return freq(a.second) < freq(b.second);
-                if (touch(a.second) != touch(b.second)) return touch(a.second) < touch(b.second);
-                return a.second < b.second;
-            });
-            used.assign(vict.size(), 0);
-            for (const auto& c : cand) {
-                const int n = tiny->estimate(base + (size_t) c.second);
-                for (size_t j = 0; j < vict.size(); ++j) {
-                    const auto& v = vict[j];
-                    if (used[j]) continue;
-                    if (v.second >= 0 && (n < 2 || n <= freq(v.second))) break;
-                    if (v.second >= 0 && (c.first < v.first + min_gain ||
-                                          (mixed_size && !fits(l, c.second, v.second)))) continue;
-                    swaps.push_back({c.first - v.first, (int32_t) l, c.second, v.second});
-                    used[j] = 1;
-                    break;
-                }
-            }
-            continue;
-        }
         if (!mixed_size) {
             const size_t nc = std::min(cand.size(), vict.size());
             std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
@@ -137,10 +108,10 @@ std::vector<TierSwap> choose_swaps_sized(const float* usage, const int32_t* res,
 /// candidates (STRATA_DISJOINT_ADAPT: one a helper GPU holds).
 template <class FreeSlots, class Skip>
 std::vector<TierSwap> choose_swaps(const float* usage, const int32_t* res, int64_t layers, int64_t n_expert,
-                                   float min_gain, FreeSlots free_slots, Skip skip, const ExpertTinyLfu* tiny = nullptr) {
+                                   float min_gain, FreeSlots free_slots, Skip skip) {
     return choose_swaps_sized(usage, res, layers, n_expert, min_gain, free_slots, skip, false,
                               [](int64_t, int32_t, int32_t) { return true; },
-                              [](int64_t, int32_t) -> uint64_t { return 0; }, tiny);
+                              [](int64_t, int32_t) -> uint64_t { return 0; });
 }
 
 /// choose_swaps for a tier without free slots and with every missing expert a candidate.
@@ -501,18 +472,14 @@ inline void seed_usage(std::vector<float>& usage, const std::vector<int64_t>& ro
 /// rows counted for the layers in `layers` (Qwen3.8's Verifier::add_routing does the same from its own record).
 template <class Layers>
 void add_route_rows(std::vector<float>& usage, const std::vector<int32_t>& rec, const Layers& layers, int64_t n_expert,
-                    int64_t max_t, int64_t k, int rows, ExpertTinyLfu& tiny, const int32_t* res) {
+                    int64_t max_t, int64_t k, int rows) {
     rows = (int) std::min<int64_t>(rows, max_t);
     for (int64_t l : layers) {
         if ((size_t) ((l + 1) * max_t * k) > rec.size()) continue;
         for (int t = 0; t < rows; ++t)
             for (int64_t j = 0; j < k; ++j) {
                 const int32_t e = rec[(size_t) ((l * max_t + t) * k + j)];
-                if (e >= 0 && e < n_expert) {
-                    const size_t key = (size_t) (l * n_expert + e);
-                    usage[key] += 1.0f;
-                    if (tiny.active()) tiny.record(key, res[key] >= 0);
-                }
+                if (e >= 0 && e < n_expert) usage[(size_t) (l * n_expert + e)] += 1.0f;
             }
     }
 }

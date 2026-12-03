@@ -107,14 +107,6 @@ public:
     /// Returns false without writing Y when the device, form or scratch cannot take it.
     bool iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, ActView y, ActView x16);
 
-    /// native_llm with X in FP32 rows (K values a row): where native_llm's product of the shape is native's on
-    /// XeStrata's own kernels (own_first's choice), X converted to FP16 as the product's tiles read it
-    /// (kernels::xmx_gemm_f32x: the same bits) where this GPU's timing of the shape found that faster than converting
-    /// it into `x16` first (XESTRATA_GEMM_STAGE_F32=0: never); otherwise X converted into x16 (T x K) and
-    /// native_llm.  True: x16 holds X's FP16 rows after the call.
-    bool native_llm_f32(const float* X, uint16_t* x16, int ggml_type, const void* W_blocks, float* Y, int64_t T,
-                        int64_t N, int64_t K, bool dense, int64_t ldy = 0, bool half_sums = false);
-
     /// W0-2 typed 16-bit dense prompt product (C2/C3/C4): tries W8A8 BF16 (`i8_gemm_bf16`), then FP8 BF16, then FP16
     /// (`native_half` when `allow_half`). Returns the actual written ActDtype (`BF16` or `FP16`), or `ActDtype::None`
     /// if nothing was written (caller runs FP32 `native_llm`). Always returns `ActDtype::None` under FP32_REF=1.
@@ -199,9 +191,6 @@ private:
     bool f16_fp8(const uint16_t* X, const uint16_t* W, void* Y, bool bf16_out, int64_t T, int64_t N, int64_t K,
                  int64_t ldy);
     bool bf16_through_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
-    /// native_llm_f32's choice for the product X . W^T (W FP16, N x K) of T rows (its comment there).
-    bool stage_f32(const float* X, uint16_t* x16, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
-                   int64_t ldy);
 
     void* stream_ = nullptr;
     uint16_t* scratch_ = nullptr;

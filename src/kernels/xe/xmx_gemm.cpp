@@ -136,92 +136,6 @@ inline void tile(sycl::sub_group sg, int sgid, const E* X, const E* W, float* Y,
         }
 }
 
-// tile() for FP16 with X in FP32 (xmx_gemm_f32x): each step's MS x TK values of X go through the sub-group's own
-// FP16 tile in local memory (`xl` from `x0`), converted as f32_to_f16_bulk converts them (to nearest even), and are
-// loaded from there; the next step's values are read into registers before this step's products and stored after
-// them, so that their loads overlap the products.  The products and their order are tile()'s: Y is xmx_gemm's of the
-// converted rows, the same bits, without those rows written to global memory and read back.
-template<int WM, int WN, bool CM, bool CN>
-inline void tile_x32(sycl::sub_group sg, int sgid, const float* X, const sycl::half* W, float* Y, int64_t T, int64_t N,
-                     int64_t K, int64_t ldy, int64_t wm0, int64_t wn0, const sycl::local_accessor<sycl::half, 1>& xl,
-                     size_t x0) {
-    constexpr int NSG_N = WN / NS;
-    const int64_t m0 = wm0 + (int64_t) (sgid / NSG_N) * MS, n0 = wn0 + (int64_t) (sgid % NSG_N) * NS;
-    if constexpr (CM || CN) {
-        if (m0 >= T || n0 >= N) return;
-    }
-    int64_t bn[SGN];
-    for (int j = 0; j < SGN; ++j) bn[j] = CN ? sycl::min(n0 + (int64_t) j * TN, N - TN) : n0 + (int64_t) j * TN;
-    const auto gw = global(W);
-    const auto gy = global(Y);
-    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, TM, TN> c[SGM][SGN];
-#pragma unroll
-    for (int i = 0; i < SGM; ++i)
-#pragma unroll
-        for (int j = 0; j < SGN; ++j) mx::joint_matrix_fill(sg, c[i][j], 0.0f);
-    // a lane's share of a step: rows lr + 4 i, values lc .. lc + 3 (16 bytes of a row)
-    using F4 = sycl::vec<float, 4>;
-    const int lane = (int) sg.get_local_linear_id(), lr = lane / 4, lc = lane % 4 * 4;
-    F4 xf[MS / 4];
-    auto fetch = [&](int64_t k) {
-#pragma unroll
-        for (int i = 0; i < MS / 4; ++i) {
-            const int64_t m = m0 + lr + 4 * (int64_t) i;
-            if (CM && m >= T) xf[i] = F4(0.0f);
-            else xf[i] = *reinterpret_cast<const F4*>(X + m * K + k + lc);
-        }
-    };
-    using A = mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::a, TM, TK, mx::layout::row_major>;
-    auto commit = [&](A (&a)[SGM]) {
-        sycl::group_barrier(sg);   // the last step's tiles are loaded
-#pragma unroll
-        for (int i = 0; i < MS / 4; ++i)
-            *reinterpret_cast<sycl::vec<sycl::half, 4>*>(&xl[x0 + (size_t) ((lr + 4 * i) * TK + lc)]) =
-                xf[i].template convert<sycl::half, sycl::rounding_mode::rte>();
-        sycl::group_barrier(sg);
-        const auto lp = xl.template get_multi_ptr<sycl::access::decorated::no>() + (std::ptrdiff_t) x0;
-#pragma unroll
-        for (int i = 0; i < SGM; ++i) mx::joint_matrix_load(sg, a[i], lp + (std::ptrdiff_t) i * TM * TK, TK);
-    };
-    A a[2][SGM];
-    mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::b, TK, TN, mx::layout::col_major> b[SGN];
-    fetch(0);
-    commit(a[0]);
-#pragma unroll
-    for (int j = 0; j < SGN; ++j) mx::joint_matrix_load(sg, b[j], gw + bn[j] * K, K);
-    for (int64_t k0 = 0; k0 < K; k0 += KC) {   // K a multiple of KC: both halves of each step
-        const int64_t k1 = k0 + TK, k2 = k0 + KC;
-        fetch(k1);
-#pragma unroll
-        for (int j = 0; j < SGN; ++j) {
-#pragma unroll
-            for (int i = 0; i < SGM; ++i) mx::joint_matrix_mad(sg, c[i][j], a[0][i], b[j], c[i][j]);
-            mx::joint_matrix_load(sg, b[j], gw + bn[j] * K + k1, K);
-        }
-        commit(a[1]);
-        const bool has2 = k2 < K;
-        if (has2) fetch(k2);
-#pragma unroll
-        for (int j = 0; j < SGN; ++j) {
-#pragma unroll
-            for (int i = 0; i < SGM; ++i) mx::joint_matrix_mad(sg, c[i][j], a[1][i], b[j], c[i][j]);
-            if (has2) mx::joint_matrix_load(sg, b[j], gw + bn[j] * K + k2, K);
-        }
-        if (has2) commit(a[0]);
-    }
-#pragma unroll
-    for (int i = 0; i < SGM; ++i)
-#pragma unroll
-        for (int j = 0; j < SGN; ++j) {
-            if constexpr (CM || CN)
-                ix::joint_matrix_store_checked(sg, c[i][j], gy, ldy, mx::layout::row_major, T, N, m0 + (int64_t) i * TM,
-                                               n0 + (int64_t) j * TN);
-            else
-                mx::joint_matrix_store(sg, c[i][j], gy + (m0 + (int64_t) i * TM) * ldy + n0 + (int64_t) j * TN, ldy,
-                                       mx::layout::row_major);
-        }
-}
-
 template<typename E, int WM, int WN, bool ACC = false>
 inline void tile_any(sycl::sub_group sg, int sgid, const E* X, const E* W, float* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy, int64_t wm0, int64_t wn0, int64_t kb, int64_t ke) {
@@ -281,33 +195,6 @@ struct GroupedKernel {
         if (tm * WM >= rows) return;   // the expert has fewer rows than the launch allows for
         tile_any<sycl::half, WM, WN>(sg, (int) sg.get_group_linear_id(), X + row0 * K, W + ex * w_stride,
                                      Y + row0 * N, rows, N, K, N, tm * WM, tn * WN, 0, K);
-#endif
-    }
-    STRATA_XMX_PROPERTIES
-};
-// GemmKernel's work-groups for xmx_gemm_f32x (one slice of K): each sub-group's MS x TK of X in `xl`
-template<int WM, int WN>
-struct GemmX32Kernel {
-    const float* X;
-    const sycl::half* W;
-    float* Y;
-    int64_t T, N, K, ldy, nM, nN, gm_strip;
-    sycl::local_accessor<sycl::half, 1> xl;
-    void operator()(sycl::nd_item<1> it) const {
-#if STRATA_DEVICE_NOT_INTEL
-        (void) it;
-#else
-        const auto sg = it.get_sub_group();
-        const int64_t g = (int64_t) it.get_group(0);
-        const int64_t strip = g / (gm_strip * nN), r = g % (gm_strip * nN);
-        const int64_t gm = std::min<int64_t>(gm_strip, nM - strip * gm_strip);
-        const int64_t tm = strip * gm_strip + r % gm, tn = r / gm;
-        const int sgid = (int) sg.get_group_linear_id();
-        const size_t x0 = (size_t) sgid * MS * TK;
-        if (tm * WM + WM <= T && tn * WN + WN <= N)
-            tile_x32<WM, WN, false, false>(sg, sgid, X, W, Y, T, N, K, ldy, tm * WM, tn * WN, xl, x0);
-        else
-            tile_x32<WM, WN, true, true>(sg, sgid, X, W, Y, T, N, K, ldy, tm * WM, tn * WN, xl, x0);
 #endif
     }
     STRATA_XMX_PROPERTIES
@@ -381,33 +268,6 @@ sycl::event dispatch(sycl::queue& q, const E* X, const E* W, float* Y, int64_t T
     }
     if (N <= 512 || (T < few && N < 2048)) return launch<E, 128, 256, ACC>(q, X, W, Y, T, N, K, ldy);
     return launch<E, 256, 256, ACC>(q, X, W, Y, T, N, K, ldy);
-}
-
-template<int WM, int WN>
-sycl::event launch_x32(sycl::queue& q, const float* X, const sycl::half* W, float* Y, int64_t T, int64_t N, int64_t K,
-                       int64_t ldy) {
-    constexpr int NSG = (WM / MS) * (WN / NS);
-    const int64_t nM = (T + WM - 1) / WM, nN = (N + WN - 1) / WN;
-    const int64_t gm = (K >= 8192 && WM <= 128) ? 4 : 2;
-    return q.submit([&](sycl::handler& h) {
-        GemmX32Kernel<WM, WN> k{X, W, Y, T, N, K, ldy, nM, nN, gm,
-                                sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) NSG * MS * TK), h)};
-        h.parallel_for(sycl::nd_range<1>((size_t) (nM * nN * NSG * 16), (size_t) NSG * 16), k);
-    });
-}
-
-// dispatch's work-group tiles for more than 128 rows
-sycl::event dispatch_x32(sycl::queue& q, const float* X, const sycl::half* W, float* Y, int64_t T, int64_t N,
-                         int64_t K, int64_t ldy) {
-    const int64_t many = xe::fill_rows(q, 4096), few = xe::fill_rows(q, 1024);
-    if (N <= 64) return launch_x32<256, 64>(q, X, W, Y, T, N, K, ldy);
-    if (T >= many) {
-        if (N <= 128) return launch_x32<256, 128>(q, X, W, Y, T, N, K, ldy);
-        if (N <= 384 && K >= 4096) return launch_x32<128, 512>(q, X, W, Y, T, N, K, ldy);
-        return launch_x32<256, 256>(q, X, W, Y, T, N, K, ldy);
-    }
-    if (N <= 512 || (T < few && N < 2048)) return launch_x32<128, 256>(q, X, W, Y, T, N, K, ldy);
-    return launch_x32<256, 256>(q, X, W, Y, T, N, K, ldy);
 }
 
 // Whether the device runs these kernels: a joint_matrix combination of 8 x 16 x 16 for the input type with FP32
@@ -564,15 +424,6 @@ void xmx_gemm(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_t
                                N, K, ldy)
         : dispatch<bf16_t>(q, reinterpret_cast<const bf16_t*>(X), reinterpret_cast<const bf16_t*>(W), Y, T, N, K, ldy);
     finish(stream, e, "xmx_gemm");
-}
-
-bool xmx_gemm_f32x(const float* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                   void* stream) {
-    if (T <= kF32xRows || N <= 0 || !use_xmx(XmxType::f16) || xe::mma_forced() || !xmx_gemm_ok(X, W, Y, N, K, ldy))
-        return false;
-    auto& q = core::Runtime::get().stream(stream);
-    finish(stream, dispatch_x32(q, X, reinterpret_cast<const sycl::half*>(W), Y, T, N, K, ldy), "xmx_gemm_f32x");
-    return true;
 }
 
 namespace {
