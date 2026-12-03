@@ -279,11 +279,11 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
             if constexpr (Cached) {
 #pragma unroll
                 for (int i = 0; i < TK_CACHED_ROUNDS; ++i) {
-                    if (i < per && w0 + i * WARP < nb)
+                    if (i < per && w0 + static_cast<int64_t>(i) * WARP < nb)
                         emit_row(block_at(i), valid_weight(block_at(i)), keys[i]);
                 }
             } else {
-                for (int64_t i = 0; i < per && w0 + i * WARP < nb; ++i) {
+                for (int64_t i = 0; i < per && w0 + static_cast<int64_t>(i) * WARP < nb; ++i) {
                     const int64_t b = block_at(i);
                     const int w = valid_weight(b);
                     emit_row(b, w, w ? order_key(sc[b]) : 0u);
@@ -731,11 +731,11 @@ void qsa_select_prefill(const float* pooled, const float* dead, const float* q_i
     auto& q = queue_for(stream);
     const bool fast = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
                       q.get_device().get_info<sycl::info::device::local_mem_size>() >=
-                          (SM_QS + SM_KS) * SM_KC * sizeof(float);
+                          sizeof(float) * (SM_QS + SM_KS) * SM_KC;
     if (!scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, fast))
         qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
     if (fast && !old && s.idx_block == R && cap >= qsa_selection_width(kTopkMaxCells, s) &&
-        active_blocks <= TK_CACHED_T * TK_CACHED_ROUNDS && topk_wide_fits<R, true>(q)) {
+        active_blocks <= static_cast<int64_t>(TK_CACHED_T) * TK_CACHED_ROUNDS && topk_wide_fits<R, true>(q)) {
         finish(stream, launch_topk_wide<R, true>(q, scores, steps, nq, max_blocks, cap, ids), "qsa_block_topk cached");
     } else {
         qsa_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream);

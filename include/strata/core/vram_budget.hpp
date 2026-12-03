@@ -84,7 +84,7 @@ public:
     /// Tier 3 (C11) target bytes for Split-K workspace (0 B without matrix units or on small CU count).
     uint64_t plan_splitk_workspace_bytes(bool matrix_ok, uint32_t max_cu, uint64_t avail_rem = kAutoAvail) const;
 
-    ~PrefillVramBudget();
+    ~PrefillVramBudget() = default;
 
 private:
     struct SlotState {

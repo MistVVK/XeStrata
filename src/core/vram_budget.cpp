@@ -54,8 +54,6 @@ uint64_t round_up(uint64_t v, uint64_t align) noexcept {
 
 PrefillVramBudget::PrefillVramBudget(int ordinal) : ordinal_(ordinal) {}
 
-PrefillVramBudget::~PrefillVramBudget() = default;
-
 PrefillVramBudget& PrefillVramBudget::for_device(int ordinal) {
     const int ord = ordinal >= 0 ? ordinal : current_device();
     Runtime& rt = Runtime::at(ord);

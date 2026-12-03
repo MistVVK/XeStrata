@@ -1819,7 +1819,7 @@ struct IqrMoeJmKernel {
         auto sA = local_as<int8_t>(base + kTokBytes);
         auto* s_tr = reinterpret_cast<uint32_t*>(base.get() + kTokBytes + kSaBytes) + static_cast<size_t>(n_sg) * kTrDwords;
         auto s_out = (NSGM > 1)
-                         ? local_as<int32_t>(base + kTokBytes + kSaBytes + 4 * kTrDwords * 4 +
+                         ? local_as<int32_t>(base + kTokBytes + kSaBytes + ptrdiff_t{16} * kTrDwords +
                                              static_cast<ptrdiff_t>(sgid) * 256 * 4)
                          : local_as<int32_t>(base + kTokBytes + kSaBytes +
                                              static_cast<ptrdiff_t>(n_sg) * static_cast<ptrdiff_t>(kTrDwords) * 4);

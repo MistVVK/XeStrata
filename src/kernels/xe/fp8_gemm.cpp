@@ -242,7 +242,7 @@ bool launch_gfx12_fp8(sycl::queue& q, const uint8_t* X, const float* sx, const u
     if (K % 32 != 0) return false;
     const size_t gm = static_cast<size_t>((T + 63) / 64);
     const size_t gn = static_cast<size_t>((N + 63) / 64);
-    constexpr size_t kSmemBytes = 2 * 64 * (32 + 8);
+    constexpr size_t kSmemBytes = size_t{2} * 64 * (32 + 8);
     auto run = [&](auto bf_tag) {
         constexpr bool BF = decltype(bf_tag)::value;
         using K_t = Gfx12Fp8GemmKernel<BF>;

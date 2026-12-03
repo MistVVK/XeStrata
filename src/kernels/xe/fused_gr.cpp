@@ -388,7 +388,7 @@ sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part,
     static core::PerDevice<bool> supported;
     if (!supported.get(device, [&] {
             const auto sizes = device.get_info<sycl::info::device::sub_group_sizes>();
-            constexpr size_t slm = kFusedGrMaxT * (sizeof(FusedGrArgs) + 5 * LR +
+            constexpr size_t slm = kFusedGrMaxT * (sizeof(FusedGrArgs) + size_t{5} * LR +
                                   sizeof(float) * (LR / 32 + HC + (HC + 1) * COLS));
             return std::find(sizes.begin(), sizes.end(), WARP) != sizes.end() &&
                    device.get_info<sycl::info::device::max_work_group_size>() >= THREADS &&
@@ -442,7 +442,7 @@ sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part,
             ns[j & 1][j / 2 - 1] = end - begin;
         }
         for (auto& arm : ns) std::sort(arm, arm + 3);
-        state.choice = 100.0 * ns[1][1] < 97.0 * ns[0][1];
+        state.choice = 100.0 * static_cast<double>(ns[1][1]) < 97.0 * static_cast<double>(ns[0][1]);
         core::TuneCache cache(q);
         cache.put(domain, key(), state.choice ? "1" : "0");
         cache.flush();
@@ -1297,7 +1297,7 @@ struct FusedGrUpMixKernel {
         for (int c = 0; c < HC; ++c) {
 #pragma unroll
             for (int mt = 0; mt < SGM; ++mt) {
-                Ops::store(sg, acc[c][mt], s_out + (size_t) mt * (TM * TN), TN);
+                Ops::store(sg, acc[c][mt], s_out + (size_t) mt * static_cast<size_t>(TM) * TN, TN);
             }
             sycl::group_barrier(sg);
 #pragma unroll

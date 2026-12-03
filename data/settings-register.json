@@ -3316,8 +3316,8 @@
   },
   "XESTRATA_COMMIT": {
    "reads": [
-    "tools/package/container.sh:280",
-    "tools/package/container.sh:288",
+    "tools/package/container.sh:283",
+    "tools/package/container.sh:291",
     "tools/package/gui.sh:113",
     "tools/package/windows.sh:217",
     "tools/package/windows.sh:224"
@@ -3338,7 +3338,7 @@
   },
   "XESTRATA_IMAGE": {
    "reads": [
-    "tools/package/container.sh:289",
+    "tools/package/container.sh:292",
     "tools/package/gui.sh:114",
     "tools/package/reuse.sh:45",
     "tools/package/windows.sh:225"
@@ -3350,7 +3350,7 @@
     "tools/package/container.sh:170",
     "tools/package/container.sh:172",
     "tools/package/container.sh:178",
-    "tools/package/container.sh:297",
+    "tools/package/container.sh:300",
     "tools/package/windows.sh:105",
     "tools/package/windows.sh:131",
     "tools/package/windows.sh:239",
