@@ -556,7 +556,9 @@ bool onednn_dense_ok([[maybe_unused]] void* stream) {
 #if STRATA_ONEDNN_I8
     sycl::queue& q = core::Runtime::get().stream(stream);
     const sycl::device dev = q.get_device();
-    return dev.is_gpu() && dev.get_info<sycl::info::device::vendor_id>() == 0x8086 && onednn_ok(q);
+    // oneDNN's GPU engine runs on the Level Zero and OpenCL backends; onednn_ok checks whether it accepts the device
+    const sycl::backend be = dev.get_backend();
+    return dev.is_gpu() && (be == sycl::backend::ext_oneapi_level_zero || be == sycl::backend::opencl) && onednn_ok(q);
 #else
     return false;
 #endif
