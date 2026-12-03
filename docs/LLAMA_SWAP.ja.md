@@ -5,59 +5,57 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 -->
 # llama-swap の後ろで XeStrata を動かす
 
-[llama-swap](https://github.com/mostlygeek/llama-swap) は、いくつものモデルのサーバーを 1 つのアドレスの後ろに置き、要求が名指ししたものを起動して、ほかを止めて GPU を空けます。
-XeStrata は、そのモデルの 1 つとして動きます。
-この文書は upstream（Strata 0.1.39、Tesla V100）で確かめた手順を、XeStrata の名前に合わせたものです。
+[English](LLAMA_SWAP.md) | 日本語
 
-## 設定
+[llama-swap](https://github.com/mostlygeek/llama-swap) を使うと、複数のモデルサーバーを 1 つのアドレスの背後に束ね、
+要求されたモデルだけを起動して他のモデルを停止できます。XeStrata もその 1 つとして組み込めます。
 
-先にいつもどおり setup をします（`./setup.sh --no-start ...`）。
-setup が書く起動スクリプト（`run-<model>.sh`）はポートを固定するので、llama-swap のポートで `serve/server.py` を直接呼びます。
+## 設定例
+
+先に通常どおり `xestrata --setup --no-start`（ソース版は `./setup.sh --no-start`）で設定 JSON を作成しておきます。
+`llama-swap` が割り当てる `${PORT}` を使うため、`serve.server` を直接起動します。
 
 ```yaml
-healthCheckTimeout: 300            # 読み込みに 1〜2 分かかる
+healthCheckTimeout: 300            # 初回読み込みに 1〜2 分かかる
 
 models:
   xestrata:
+    # パッケージ版の例（ソース版は cd /path/to/XeStrata && exec .venv/bin/python -m serve.server ...）
     cmd: >-
-      sh -c 'cd /path/to/XeStrata && exec .venv/bin/python -m serve.server
-      --engine xestrata-engine --config xestrata-<model>.json --port ${PORT}'
-    env: ["XESTRATA_ALLOWED_HOSTS=my-server"]     # クライアントが使うホスト名（下を参照）
+      sh -c 'exec python3 -m serve.server
+      --config ~/.config/xestrata/xestrata-<model>.json --port ${PORT}'
+    env: ["XESTRATA_ALLOWED_HOSTS=my-server"]     # クライアントが使うホスト名
     checkEndpoint: /health
     ttl: 1800
 ```
 
-- `exec` で、llama-swap が止めるプロセスを Python の server にします。llama-swap の停止（SIGTERM）で、server はエンジンも止めます。
-- `checkEndpoint: /health`: XeStrata の `/health` は、モデルを読み込み終えてから答えます。
-- ほかのモデルと GPU を分け合うなら、llama-swap のグループに入れるか、入れ替えで降ろさせます。XeStrata は GPU のメモリーを自分だけで使います。
+- `exec` を使うことで `llama-swap` の `SIGTERM` がサーバーへ直接届き、配下のエンジンも確実に終了します。
+- `/health` はモデルの読み込みが完了してから応答します。
+- 他のサーバーと GPU を共有する場合は、`llama-swap` のグループ制御で排他的に切り替えてください。
 
-## つまずくところ: 「Host ... is not allowed」
-
-llama-swap を通した最初の要求が、すぐに次のように断られることがあります。
+## `403 Host ... is not allowed` が出るとき
 
 ```text
 403 Host 'my-server:8040' is not allowed (DNS rebinding protection)
 ```
 
-XeStrata は知っているホスト名にだけ答えます。ウェブのページが DNS の名前を 127.0.0.1 に向けて届くのを防ぐためです。
-llama-swap はクライアントの Host ヘッダーをそのまま渡すので、名前でプロキシに来たクライアント（`http://my-server:8040`）は断られます。
-IP アドレスと `localhost` への要求はいつも通るので、手元の試しでは動き、ほかの機械からだけ失敗することがあります。
-次のどれかで直ります。
+XeStrata は DNS リバインディング対策として、既知のホスト名（`localhost`・IP アドレス・許可リスト）以外からの `Host` ヘッダーを拒否します。
+次のいずれかで許可します。
 
-- エントリーの `env` に `XESTRATA_ALLOWED_HOSTS=my-server`（カンマ区切りの名前。ポートは見ない）
-- `xestrata-<model>.json` に `"allowed_hosts": ["my-server"]`
-- `"api_key"` を設定する（この確かめはなくなり、どのクライアントも鍵を送る）
+- `XESTRATA_ALLOWED_HOSTS=my-server`（カンマ区切り、ポート番号は不要）
+- 設定 JSON に `"allowed_hosts": ["my-server"]`
+- `"api_key"` を設定する（認証鍵チェックへ切り替わる）
 
-## llama-swap を通した XeStrata のページ
+## 管理エンドポイントへのアクセス
 
-llama-swap は `/upstream/<model>/...` をそのまま渡すので、状態と health のページにも届き、呼ぶとチャットの要求なしにモデルを読み込みます。
+`llama-swap` は `/upstream/<model>/...` を透過転送するため、状態確認も可能です（呼ぶとモデルが起動します）。
 
 ```bash
 curl http://my-server:8040/upstream/xestrata/health
 curl http://my-server:8040/upstream/xestrata/v1/status
 ```
 
-## Claude Code など Anthropic の API のクライアント: 考える深さ
+## Claude Code など Anthropic API クライアントの思考量
 
-Claude Code（と Claude Agent SDK）は、指定しなければ毎回 `"output_config": {"effort": "high"}` を送るので、XeStrata はいちばん深く考えます。
-クライアントの環境の `CLAUDE_CODE_EFFORT_LEVEL=medium`（または `low`）で変わります。
+Claude Code / Claude Agent SDK は既定で `"output_config": {"effort": "high"}` を送信します。
+思考量を抑えたい場合は、クライアント側で `CLAUDE_CODE_EFFORT_LEVEL=medium`（または `low`）を設定してください。
