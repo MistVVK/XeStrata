@@ -303,6 +303,42 @@ static bool direct_layout(const kernels::cpu::NativeFmt& f) {
            k::iq_gemm_grouped_ok(f.d_type, f.n_embd, f.n_ff) && k::has_form(k::MatrixForm::f16_from_blocks);
 }
 
+// An async stream and GPU timing events for the startup timings below: passing a null stream makes every kernel
+// wrapper (iq_dequant_expert_f16, xmx_gemm_grouped, iq_gemm_grouped_f16, ...) wait on the host after each launch
+// (40-80 host waits per iteration on the dequantized path vs 2-4 on the straight/int8 path), which does not match
+// async prefill and inflates the dequantized timing 30-50x whenever the host CPU is busy.
+struct TimingStream {
+    strata::gpu::Stream s = nullptr;
+    strata::gpu::Event* t0 = nullptr;
+    strata::gpu::Event* t1 = nullptr;
+    TimingStream() : s(strata::gpu::stream_create()) {
+        strata::gpu::event_create(&t0, true);
+        strata::gpu::event_create(&t1, true);
+    }
+    ~TimingStream() {
+        if (s != nullptr) {
+            strata::gpu::stream_sync(s);
+            strata::gpu::stream_destroy(s);
+        }
+        if (t0 != nullptr) strata::gpu::event_destroy(t0);
+        if (t1 != nullptr) strata::gpu::event_destroy(t1);
+    }
+    TimingStream(const TimingStream&) = delete;
+    TimingStream& operator=(const TimingStream&) = delete;
+
+    double time_us(const std::function<void()>& run) const {
+        using Clock = std::chrono::steady_clock;
+        const bool gpu_ev = t0 != nullptr && t1 != nullptr && strata::gpu::event_record(t0, s);
+        const auto h0 = Clock::now();
+        run();
+        const bool ev_ok = gpu_ev && strata::gpu::event_record(t1, s);
+        strata::gpu::stream_sync(s);
+        float ms = 0.0f;
+        if (ev_ok && strata::gpu::event_elapsed_ms(&ms, t0, t1) && ms > 0.0f) return (double) ms * 1000.0;
+        return std::chrono::duration<double, std::micro>(Clock::now() - h0).count();
+    }
+};
+
 // direct_rows_most's timing: an expert's gate/up and down products at r rows, its weights dequantized into a group's
 // FP16 buffers (8 experts a launch, as PlainModel's prompt) and multiplied there, against straight from its blocks
 // (kIqGemmGroup a launch), from the row count above `floor` up, doubling while the straight products are the faster.
@@ -348,7 +384,8 @@ static int64_t time_direct_rows(const kernels::cpu::NativeFmt& f, size_t blob, i
             return floor;
         }
     try {
-        void* s = nullptr;   // the compute queue
+        TimingStream ts;
+        void* s = ts.s;
         std::vector<const uint8_t*> tab((size_t) NMAX);
         for (int64_t e = 0; e < NMAX; ++e) tab[(size_t) e] = w + (size_t) (e % GW) * blob;
         if (!strata::gpu::memset_async(w, 0x11, (size_t) GW * blob, s) ||
@@ -394,15 +431,10 @@ static int64_t time_direct_rows(const kernels::cpu::NativeFmt& f, size_t blob, i
         auto set_bounds = [&](int64_t r, int64_t n) {
             hb.assign((size_t) n + 1, 0);
             for (int64_t e = 0; e <= n; ++e) hb[(size_t) e] = (int32_t) (e * r);
-            if (!strata::gpu::copy(bounds, hb.data(), hb.size() * 4))
+            if (!strata::gpu::copy_async(bounds, hb.data(), hb.size() * 4, s) || !strata::gpu::stream_sync(s))
                 throw std::runtime_error("its row bounds could not be set");
         };
-        auto timed = [&](const std::function<void()>& run) {
-            const auto t0 = Clock::now();
-            run();
-            strata::gpu::stream_sync(s);
-            return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
-        };
+        auto timed = [&](const std::function<void()>& run) { return ts.time_us(run); };
         // the GPU clocked up before the first timing: both ways at 16 rows for 50 ms at least
         set_bounds(16, G16);
         {
@@ -563,16 +595,18 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
         if (p == nullptr) return give_up("no device memory for it");
     if (GG > 0 && gath == nullptr) return give_up("no device memory for it");
     try {
-        void* s = nullptr;   // the compute queue
+        TimingStream ts;
+        void* s = ts.s;
         std::vector<const uint8_t*> tab((size_t) GE), gt((size_t) std::max(GG, 1));
         for (int64_t e = 0; e < GE; ++e) tab[(size_t) e] = w + (size_t) (e % GW) * blob;
         for (int q = 0; q < GG; ++q) gt[(size_t) q] = gath + (size_t) q * blob;
         if (!strata::gpu::memset_async(w, 0x11, (size_t) GW * blob, s) ||
             !strata::gpu::memset_async(zx, 0, (size_t) RMAX * NE * 4, s) ||
             !strata::gpu::memset_async(xs16, 0, (size_t) RMAX * NE * 2, s) ||
-            !strata::gpu::copy(static_cast<void*>(wtab), static_cast<const void*>(tab.data()),
-                               tab.size() * sizeof(void*)) ||
-            !strata::gpu::copy(static_cast<void*>(gtab), static_cast<const void*>(gt.data()), gt.size() * sizeof(void*)))
+            !strata::gpu::copy_async(static_cast<void*>(wtab), static_cast<const void*>(tab.data()),
+                                     tab.size() * sizeof(void*), s) ||
+            !strata::gpu::copy_async(static_cast<void*>(gtab), static_cast<const void*>(gt.data()),
+                                     gt.size() * sizeof(void*), s) || !strata::gpu::stream_sync(s))
             return give_up("its buffers could not be set");
         iota(ident, RMAX, s);
         Context ctx;
@@ -659,12 +693,7 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
                     k::xmx_gemm_grouped(h16, dq_d, NE * FF, dn, bounds + e0, g, r, NE, FF, s);
             }
         };
-        auto timed = [&](const std::function<void()>& run) {
-            const auto t0 = Clock::now();
-            run();
-            strata::gpu::stream_sync(s);
-            return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
-        };
+        auto timed = [&](const std::function<void()>& run) { return ts.time_us(run); };
         // the warm-up's row bounds, before the first run16: the FP16 side reads hb on the HOST when the gemm path is
         // DP4a (no matrix engines, Gemm::f16_groups), so an empty hb there was a null read (the no-XMX startup's
         // SIGSEGV).  With matrix engines f16_groups returns before touching the bounds, which hid it.  The RS loop
@@ -674,8 +703,8 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
             for (int64_t e = 0; e <= GE; ++e) hb[(size_t) e] = (int32_t) (e * RS[0]);
             std::vector<int32_t> rb((size_t) G8 + 1);
             for (int e = 0; e <= G8; ++e) rb[(size_t) e] = (int32_t) (e * RS[0]);
-            if (!strata::gpu::copy(bounds, hb.data(), hb.size() * 4) ||
-                !strata::gpu::copy(rbounds, rb.data(), rb.size() * 4))
+            if (!strata::gpu::copy_async(bounds, hb.data(), hb.size() * 4, s) ||
+                !strata::gpu::copy_async(rbounds, rb.data(), rb.size() * 4, s) || !strata::gpu::stream_sync(s))
                 return give_up("its row bounds could not be set");
         }
         // the GPU clocked up before the first timing: both sides at the fewest rows for 50 ms at least
@@ -697,7 +726,8 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
             for (int64_t e = 0; e <= n; ++e) hb[(size_t) e] = (int32_t) (e * r);
             std::vector<int32_t> rb((size_t) G8 + 1);
             for (int e = 0; e <= G8; ++e) rb[(size_t) e] = (int32_t) (e * r);
-            if (!strata::gpu::copy(bounds, hb.data(), hb.size() * 4) || !strata::gpu::copy(rbounds, rb.data(), rb.size() * 4))
+            if (!strata::gpu::copy_async(bounds, hb.data(), hb.size() * 4, s) ||
+                !strata::gpu::copy_async(rbounds, rb.data(), rb.size() * 4, s) || !strata::gpu::stream_sync(s))
                 return give_up("its row bounds could not be set");
             // each side once (a new launch shape), then five in turn, the least of each
             timed([&] { run8(r, n); });
