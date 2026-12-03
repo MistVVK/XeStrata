@@ -448,8 +448,6 @@ Verifier::~Verifier() {
     for (auto& v : segs_)
         for (auto* e : v) strata::gpu::graph_destroy(e);
     if (commit_exec_) strata::gpu::graph_destroy(commit_exec_);
-    if (commit_snap_exec_) strata::gpu::graph_destroy(commit_snap_exec_);
-    if (gdn_snap_) strata::gpu::free(gdn_snap_);
     for (auto& kv : exec_bm_)
         if (kv.second) strata::gpu::graph_destroy(kv.second);
     for (auto& kv : commit_bm_)
@@ -781,22 +779,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     } catch (const std::exception& e) {
         err = std::string("verify: ") + e.what();
         return false;
-    }
-    // On the B70 full-state snapshots slowed verify: a full write per row and a state copy on commit. Keep batched replay.
-    const char* snap = strata::env_get("MTP_GDN_SNAP");
-    if (gdn_snap_requested_ && snap != nullptr && std::strcmp(snap, "1") == 0 && ss.gdn_alloc > 0 && max_t_ > 1 &&
-        !strata::kernels::flash_loop::adapter().loaded() && strata::env_get("DBG_GDN") == nullptr) {
-        gdn_snap_rows_ = std::min(max_t_, strata::kernels::kVerifyNarrowT);
-        const size_t row = (size_t) ss.gdn_alloc * sizeof(float) *
-            ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size + (size_t) C * (g.ssm_d_conv - 1));
-        const size_t bytes = row * (size_t) gdn_snap_rows_;
-        size_t free = 0, total = 0;
-        if (bytes > 0 && strata::gpu::mem_info(&free, &total) && bytes <= free / 4 &&
-            strata::gpu::alloc_device((void**) &gdn_snap_, bytes)) {
-            arena_bytes_ += bytes;
-            std::fprintf(stderr, "xestrata verify: in-scan GDN snapshots for up to %d rows (%.1f MiB)\n",
-                         gdn_snap_rows_, (double) bytes / 1048576.0);
-        }
     }
     (void) TS;
     if (ext_stream_ != nullptr) cs_ = ext_stream_;   // set_stream (pipelined windows): the stage's shared stream
@@ -1135,14 +1117,6 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     strata::kernels::flash_loop::lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l,
                                                           strata::kernels::flash_loop::Target::GdnQkv, n, cs);
                 stamp(l, 2, grp);
-                GdnRowCopies snaps, conv_snaps;
-                if (!batch_rec_ && tree_cur_ == nullptr && gdn_snap_window(T)) {
-                    snaps.n = conv_snaps.n = T;
-                    for (int t = 0; t < T; ++t) {
-                        snaps.p[t] = gdn_snap_ + ((size_t) t * ss.gdn_alloc + (size_t) (gi - ss.gdn_ord0)) * gdn_floats;
-                        conv_snaps.p[t] = snaps.p[t] + (conv - state);
-                    }
-                }
                 if (tree_cur_ != nullptr) {
                     // Tree GDN conv runs in the topological parent loop below once gate/beta/z are ready.
                 } else if (batch_rec_) {   // each slot's rows from its own conv history (--batch-mtp: a slot's rows are contiguous)
@@ -1158,7 +1132,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 } else
                 // a one-token window keeps its token: it advances the conv history and the state itself (commit)
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
-                                  self_commit, conv_snaps.n > 0 ? &conv_snaps : nullptr);
+                                  self_commit);
                 stamp(l, 3, grp);
                 if (br) {   // gate, beta and z, before the recurrence reads them
                     if (!join(0) || !join(1)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
@@ -1238,8 +1212,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     }
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, qfuse ? (void*) xq_ : nullptr,
-                                    snaps.n > 0 ? &snaps : nullptr);
+                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, qfuse ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
                 if (!qfuse) quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, Q81Rule::Decode, cs);
                 native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
@@ -2320,9 +2293,8 @@ bool Verifier::prepare_twindex_graph(int T, int64_t pos0, bool res, std::string&
     return true;
 }
 
-bool Verifier::capture_commit(std::string& err, bool use_snap) {
-    auto*& exec = use_snap ? commit_snap_exec_ : commit_exec_;
-    if (exec != nullptr) return true;
+bool Verifier::capture_commit(std::string& err) {
+    if (commit_exec_ != nullptr) return true;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -2351,11 +2323,8 @@ bool Verifier::capture_commit(std::string& err, bool use_snap) {
         }();
         const bool loop_on = strata::kernels::flash_loop::adapter().loaded();
         const bool commit_batch_eff = commit_batch && !loop_on;   // the batched commit walks layers, not the schedule
-        bool gdn_batched = use_snap, qsa_batched = false;
-        if (use_snap) {
-            const int64_t floats = ss.gdn_alloc * (int64_t) gdn_floats;
-            copy_indexed(ss.gdn_state, gdn_snap_, floats, commit_ + 1, floats, cs_);
-        } else if (commit_batch_eff) {
+        bool gdn_batched = false, qsa_batched = false;
+        if (commit_batch_eff) {
             int64_t n_gdn = 0;
             for (int64_t l = lb_; l < le_ && ok; ++l)   // the per-layer loop's check of each layer's ssm_norm.weight
                 if (!is_qsa_layer(g, l)) {
@@ -2446,7 +2415,7 @@ bool Verifier::capture_commit(std::string& err, bool use_snap) {
         strata::gpu::abandon_capture(cs_);
         return false;
     }
-    if (!strata::gpu::end_capture(cs_, &exec)) {
+    if (!strata::gpu::end_capture(cs_, &commit_exec_)) {
         err = std::string("verify: commit capture: ") + strata::gpu::last_error();
         return false;
     }
@@ -2486,8 +2455,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     captured_last_ = !kv_cpu_split && (res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty());
     if (!kv_cpu_split && !(res ? capture_res(T, err) : capture(T, err))) return false;
-    last_gdn_snap_ = gdn_snap_window(T);
-    if (!capture_commit(err, last_gdn_snap_)) return false;
+    if (!capture_commit(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -2782,7 +2750,6 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
         return false;
     }
     last_t_ = M;
-    last_gdn_snap_ = false;
     last_pos0_ = pos0;
     for (int t = 0; t < M; ++t) last_tokens_[t] = tree.token[t];
     tree_cur_ = &tree;
@@ -3911,7 +3878,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         return next_ == nullptr || next_->commit(n_keep, err);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const bool le = strata::gpu::graph_launch(last_gdn_snap_ ? commit_snap_exec_ : commit_exec_, cs_);
+    const bool le = strata::gpu::graph_launch(commit_exec_, cs_);
     if (!le) { err = std::string("verify: commit launch: ") + strata::gpu::last_error(); return false; }
     // set_commit_async: no wait here - the next window runs on the same queue after it, and the drafter (its own
     // queue) reads only this window's final rows and its own K/V.  h_commit_ is next written after the next window's

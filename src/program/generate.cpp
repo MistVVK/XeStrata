@@ -9178,8 +9178,6 @@ int main(int argc, char** argv) {
             for (int st = 0; st + 1 < n_stages; ++st)
                 stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
-        if (use_mtp && !pipe && n_stages == 1 && o.batch == 0 && strata::core::mtp_kv_snap_enabled())
-            ver.enable_gdn_snapshots();
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp: slot rotation makes many layouts (LRU)
         if (adapt_device_table_lags()) ver.set_always_publish(true);
         if (df2_loaded) ver.set_taps(df2.tap_layers());   // the DFlash2 drafter's taps (before init allocates them)
@@ -17137,7 +17135,6 @@ int main(int argc, char** argv) {
         vh.h_res = host_res.empty() ? nullptr : host_res.data();   // every expert resident: windows without the host
         if (adapt_device_table_lags()) ver.set_always_publish(true);
         if (df2_loaded) ver.set_taps(df2.tap_layers());
-        if (!o.mtp.empty() && strata::core::mtp_kv_snap_enabled()) ver.enable_gdn_snapshots();
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
