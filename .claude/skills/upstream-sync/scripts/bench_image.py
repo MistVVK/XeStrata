@@ -18,9 +18,9 @@ upstream's tree, with its sd-cli in engine-image/ and the BUILD.json its setup w
 against the one asked for, and the "lib_dirs" its config takes); UP_ROOT=none: XeStrata alone.  UP_SD_CLI: an sd-cli
 elsewhere (its BUILD.json beside it).  DATA: the data folder (the image model's files in its models/).  QUANT: the
 denoiser's quant, the same for both (upstream's setup picks it by the GPU's memory: Q8_0 above 12 GB, Q6_K up to 12,
-Q4_K_M up to 8).  IMAGE_MODEL (default qwen-image-turbo): setup's --images name of the model; upstream has
-Qwen-Image-2.1-Turbo alone, so another (mage-flow-turbo) takes UP_ROOT=none, and its steps are the model card's (4 for
-Mage-Flow-Turbo).  UP_IMAGE_GPU: the GPU's index among the backend's devices where the PC has more than one (Vulkan
+Q4_K_M up to 8; for p-h3-image: w4a8, int8 or bf16).  IMAGE_MODEL (default qwen-image-turbo): setup's --images name of
+the model; upstream has Qwen-Image-2.1-Turbo alone, so another (mage-flow-turbo, p-h3-image) takes UP_ROOT=none, and
+its steps are the model card's (4 for Mage-Flow-Turbo, 8 for P-H3-Image).  UP_IMAGE_GPU: the GPU's index among the
 counts the processor's graphics too).  PY (default this Python): the Python that runs each tree's image code.  ROUNDS
 (default 2): images per engine, alternating, after a discarded warm-up per engine.
 OUT/image-runs/GPU-ARM-ROUND.json gets each run's times, .txt the log (sd-cli's, or the resident engine's figures) and

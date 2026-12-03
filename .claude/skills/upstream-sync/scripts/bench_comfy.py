@@ -8,15 +8,18 @@ stops the server.
 
     COMFY=DIR VENV=.venv-cuda IMAGE_MODEL=qwen-image-turbo [WEIGHTS="int8 bf16"] [PORT=8191] [ROUNDS=2] \\
       [COMFY_ARGS=...] \\
-      python .claude/skills/upstream-sync/scripts/bench_comfy.py OUT GPU       # from the repository root
+      python .claude/skills/upstream-sync/scripts/bench_comfy.py OUT GPU [--dry-run]  # from the repository root
 
 COMFY: the ComfyUI checkout, its models in its models/ folder (diffusion_models, text_encoders, vae).  VENV: its venv
 for this GPU (relative to COMFY).  ONEAPI_DEVICE_SELECTOR or CUDA_VISIBLE_DEVICES in the environment pick the GPU.
-IMAGE_MODEL: setup's --images name, qwen-image-turbo (8 steps; ComfyUI has its DiT as int8_convrot alone) or
-mage-flow-turbo (4 steps; int8_convrot and bf16).  WEIGHTS: the DiT's weights to measure, an arm each ("comfy-int8",
-"comfy-bf16"; one the model lacks is left out).  The text encoders are ComfyUI's own files: qwen3vl_8b_int8_convrot
-(Qwen-Image), qwen3vl_4b_bf16 (Mage-Flow); PyTorch's attention (--use-pytorch-cross-attention).  COMFY_ARGS: more of
-ComfyUI's own options (--reserve-vram 3, for one), recorded in the run's JSON.
+IMAGE_MODEL: setup's --images name, qwen-image-turbo (8 steps; ComfyUI has its DiT as int8_convrot alone),
+mage-flow-turbo (4 steps; int8_convrot and bf16), or p-h3-image (8 steps; w4a8, int8_convrot and bf16; Mode A raw
+prompt without prompt upsampler, matching XeStrata's ImageGen.run).  WEIGHTS: the DiT's weights to measure, an arm each
+("comfy-int8", "comfy-bf16", "comfy-w4a8"; default "w4a8" for p-h3-image, "int8 bf16" for the others; one the model
+lacks is left out).  The text encoders are ComfyUI's own files: qwen3vl_8b_int8_convrot (Qwen-Image), qwen3vl_4b_bf16
+(Mage-Flow), p-image-oss_text_encoder_<w> (P-H3-Image); PyTorch's attention (--use-pytorch-cross-attention).
+COMFY_ARGS: more of ComfyUI's own options (--reserve-vram 3, for one), recorded in the run's JSON.  --dry-run: print
+the graph JSON for each arm instead of starting ComfyUI.
 OUT/image-runs/GPU-ARM-ROUND.json gets each run's times as bench_image.py writes them (the seconds of the measured
 image from the request to its file; sampling from the KSampler's progress line; no VAE time, ComfyUI does not print
 it), .txt the server's log and .png the image; sync_collect.py OUT reads them with bench_image.py's.
@@ -35,9 +38,11 @@ from typing import cast
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools"))
 import bench_core as B  # noqa: E402
 
-if len(sys.argv) != 3:
-    sys.exit(f"usage: {sys.argv[0]} OUT GPU")
-out, gpu = Path(sys.argv[1]), sys.argv[2]
+dry = "--dry-run" in sys.argv
+args = [a for a in sys.argv[1:] if a != "--dry-run"]
+if len(args) != 2:
+    sys.exit(f"usage: {sys.argv[0]} OUT GPU [--dry-run]")
+out, gpu = Path(args[0]), args[1]
 comfy = Path(B.need("COMFY"))
 venv = B.need("VENV")
 model = os.environ.get("IMAGE_MODEL") or "qwen-image-turbo"
@@ -49,14 +54,44 @@ extra = (os.environ.get("COMFY_ARGS") or "").split()
 # the DiT files by weights, the steps, and the graph
 DITS = {"qwen-image-turbo": ({"int8": "qwen_image_2.1_turbo_int8_convrot.safetensors"}, 8),
         "mage-flow-turbo": ({"int8": "mage_flow_turbo_int8_convrot.safetensors",
-                             "bf16": "mage_flow_turbo_bf16.safetensors"}, 4)}
+                             "bf16": "mage_flow_turbo_bf16.safetensors"}, 4),
+        "p-h3-image": ({"w4a8": "p-image-oss_w4a8.safetensors",
+                        "int8": "p-image-oss_int8_convrot.safetensors",
+                        "bf16": "p-image-oss_bf16.safetensors"}, 8)}
+PH3_SIGMAS = "1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.0"
+PH3_TEXT = {"w4a8": "p-image-oss_text_encoder_w4a8.safetensors",
+            "int8": "p-image-oss_text_encoder_int8_convrot.safetensors",
+            "bf16": "p-image-oss_text_encoder_bf16.safetensors"}
+PH3_VAE = {"w4a8": "p-image-oss_vae_int8_convrot.safetensors",
+           "int8": "p-image-oss_vae_int8_convrot.safetensors",
+           "bf16": "p-image-oss_vae_bf16.safetensors"}
 if model not in DITS:
     sys.exit(f"IMAGE_MODEL: one of {', '.join(DITS)}")
 files, steps = DITS[model]
 
 
-def graph(dit: str, prompt: str, seed: int, prefix: str) -> dict:
-    """ComfyUI's API graph of one 1024x1024 image: euler, the simple schedule, CFG 1 (as both model cards)."""
+def graph(weights: str, dit: str, prompt: str, seed: int, prefix: str) -> dict:
+    """ComfyUI's API graph of one 1024x1024 image: euler, CFG 1 (simple schedule for Qwen-Image/Mage-Flow; official
+    8-step ManualSigmas + MiniMaxH3SigmaShift + BasicGuider + PH3ImageConditioning for P-H3-Image)."""
+    if model == "p-h3-image":
+        return {"1": {"class_type": "UNETLoader", "inputs": {"unet_name": dit, "weight_dtype": "default"}},
+                "11": {"class_type": "MiniMaxH3SigmaShift",
+                       "inputs": {"model": ["1", 0], "shift_video": 1.0, "shift_audio": 1.0}},
+                "2": {"class_type": "CLIPLoader",
+                      "inputs": {"clip_name": PH3_TEXT[weights], "type": "minimax", "device": "default"}},
+                "3": {"class_type": "VAELoader", "inputs": {"vae_name": PH3_VAE[weights]}},
+                "4": {"class_type": "PH3ImageConditioning",
+                      "inputs": {"clip": ["2", 0], "prompt": prompt, "width": 1024, "height": 1024}},
+                "8": {"class_type": "ManualSigmas", "inputs": {"sigmas": PH3_SIGMAS}},
+                "9": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+                "10": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+                "12": {"class_type": "BasicGuider",
+                       "inputs": {"model": ["11", 0], "conditioning": ["4", 0]}},
+                "5": {"class_type": "SamplerCustomAdvanced",
+                      "inputs": {"noise": ["10", 0], "guider": ["12", 0], "sampler": ["9", 0],
+                                 "sigmas": ["8", 0], "latent_image": ["4", 1]}},
+                "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["3", 0]}},
+                "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": prefix}}}
     sampler = {"seed": seed, "steps": steps, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
                "denoise": 1.0}
     if model.startswith("mage"):
@@ -121,7 +156,7 @@ def one(weights: str, rnd: int, stem: str) -> None:
                 size0 = logf.stat().st_size
                 t0 = time.monotonic()
                 req = urllib.request.Request(base + "/prompt", json.dumps(
-                    {"prompt": graph(files[weights], prompt, seed, f"{stem}-{tag}")}).encode(),
+                    {"prompt": graph(weights, files[weights], prompt, seed, f"{stem}-{tag}")}).encode(),
                     {"Content-Type": "application/json"})
                 pid = json.loads(urllib.request.urlopen(req, timeout=60).read())["prompt_id"]
                 while True:
@@ -167,9 +202,18 @@ def one(weights: str, rnd: int, stem: str) -> None:
     print(f"{gpu} comfy-{weights} image {rnd}: {took}", flush=True)
 
 
-arms = [w for w in (os.environ.get("WEIGHTS") or "int8 bf16").split() if w in files]
+default_weights = "w4a8" if model == "p-h3-image" else "int8 bf16"
+arms = [w for w in (os.environ.get("WEIGHTS") or default_weights).split() if w in files]
+if not arms:
+    sys.exit(f"WEIGHTS: none of {os.environ.get('WEIGHTS') or default_weights!r} in {', '.join(files)}")
 head = subprocess.run(["git", "-C", str(comfy), "log", "-1", "--format=%h %cs"], capture_output=True, text=True)
 print(f"ComfyUI {head.stdout.strip()}, {model}, {', '.join(arms)}", flush=True)
+if dry:
+    for w in arms:
+        g = graph(w, files[w], str(B.IMAGE_REQUEST["prompt"]), int(cast(int, B.IMAGE_REQUEST["seed"])),
+                  f"{gpu}-comfy-{w}-1-run")
+        print(f"{gpu} comfy-{w}: {json.dumps(g)}")
+    sys.exit(0)
 for r in range(1, rounds + 1):
     for w in (arms if r % 2 else arms[::-1]):
         one(w, r, f"{gpu}-comfy-{w}-{r}")
