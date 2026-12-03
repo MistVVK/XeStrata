@@ -48,7 +48,7 @@ def fixture_doc(with_normalizer=False, ignore_merges=True, pattern=HUNYUANIMAGE3
             {"id": 260, "content": "<img>", "special": True},
             {"id": 261, "content": "<not_special>", "special": False},
         ],
-        "normalizer": {"type": "NFC"} if with_normalizer else None,
+        "normalizer": {"type": "NFKC"} if with_normalizer else None,
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
             {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": False},
             {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
