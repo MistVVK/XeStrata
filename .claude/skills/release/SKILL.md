@@ -239,15 +239,24 @@ python $u/sync_collect.py $o/sync-m xe<VERSION> <upstream tag>                  
 
 ### Qwen3.8-27B YASAKANI + Loop + QSA
 
-And one more on the same three GPUs (the user's decision of 2026-12-03; image generation benchmarks are no longer included in the release notes): Qwen3.8-27B YASAKANI (`.yskn`) with both the Looped-Qwen3.8-27B adapter (`v3.1/ckpt_200.safetensors`, `--loop-passes 3`, `model-mtp.safetensors`) and the QSA indexer (`qsa-indexers.safetensors`, `--qsa on`), XeStrata alone (not in upstream).
+And one more on the same three GPUs (the user's decision of 2026-12-03): Qwen3.8-27B YASAKANI (`.yskn`) with both the Looped-Qwen3.8-27B adapter (`v3.1/ckpt_200.safetensors`, `--loop-passes 3`, `model-mtp.safetensors`) and the QSA indexer (`qsa-indexers.safetensors`, `--qsa on`), XeStrata alone (not in upstream).
 Run `qwen38_27b_quality.yskn` on cards with 16 GB or more VRAM and `qwen38_27b_light.yskn` on 12 GB cards (e.g. RTX 4070; fallback to `light` if `quality` does not fit), at `1K`, `4K`, `32K` and `64K` (`<ids>/1k.ids`, `4k.ids`, `32k.ids`, `64k.ids`), 256 greedy tokens, warm-up then two rounds (median; any tier that does not fit stays `-` with the reason in the record), into `$o/qwen38-27b-yskn-loop-qsa/`.
 
-The record goes into `$o/`, in the data folder and never into git (XeStrata's own measurements are not shared, the user's decision of 2026-10-11): a README (the machines, the container (its Fedora 45 and the versions of the GPU libraries in it: the IGC, the compute-runtime, ROCm, the CUDA toolkit), the two engines' commits and builds, the method, the tables and what the numbers say), `matrix.json`, `serve/` (its `matrix-serve.json`, `matrix-usage.json` and runs), `sync-m/` (its `matrix.json` and runs), `qwen38-27b-yskn-loop-qsa/` (its summary and runs), and the logs in `runs/` with this PC's paths written as `<repo>` and `<data>` (as the speed-matrix record does).
+### image generation (vs ComfyUI)
+
+And one more on the same GPUs (the user's decision of 2026-12-03): two 1024x1024 image models compared against **ComfyUI** (not upstream `sd-cli`):
+
+- **Qwen-Image-2.1-Turbo** (8 steps, `Q8_0`, `Q6_K` on a 12 GB card) — XeStrata (`bench_image.py`, `UP_ROOT=none`) vs ComfyUI (`bench_comfy.py`, `int8_convrot`).
+- **P-H3 (`p-h3-image`)** (`p-image-oss_w4a8.safetensors` + `p-image-oss_text_encoder_w4a8.safetensors` + `p-image-oss_vae_int8_convrot.safetensors`) — XeStrata vs ComfyUI (using its workflow under `<data>/models/p-h3-image/workflows/`).
+
+Each engine runs warm (one warm-up image, then two measured images; median). Because Fedora 45's Python 3.15 lacks prebuilt wheels for several ComfyUI dependencies, run the ComfyUI arm on the host (`~/ComfyUI` with `.venv-intel` / `.venv-cuda`, without XeStrata's `LD_LIBRARY_PATH`); on a machine without ComfyUI installed, record XeStrata alone and mark ComfyUI `-`.
+
+The record goes into `$o/`, in the data folder and never into git (XeStrata's own measurements are not shared, the user's decision of 2026-10-11): a README (the machines, the container (its Fedora 45 and the versions of the GPU libraries in it: the IGC, the compute-runtime, ROCm, the CUDA toolkit), the two engines' commits and builds, the method, the tables and what the numbers say), `matrix.json`, `serve/` (its `matrix-serve.json`, `matrix-usage.json` and runs), `sync-m/` (its `matrix.json` and runs), `qwen38-27b-yskn-loop-qsa/` (its summary and runs), `image/` and `image-ph3/` (their `matrix-image.json`, runs and images, ComfyUI's commit), and the logs in `runs/` with this PC's paths written as `<repo>` and `<data>` (as the speed-matrix record does).
 It is not committed; the release notes carry the tables.
 
 ## 10. The final release (確定報)
 
-The final release is reached a GPU at a time (the user's decision, 2026-10-11): as soon as one GPU's tables are complete (its generate table including Sync-M, its serve and everyday table, and its Qwen3.8-27B YASAKANI + Loop + QSA table), add them to the notes (English and Japanese sections) and update the release (`gh release edit`, below), without waiting for the other GPUs.
+The final release is reached a GPU at a time (the user's decision, 2026-10-11): as soon as one GPU's tables are complete (its generate table including Sync-M, its serve and everyday table, its Qwen3.8-27B YASAKANI + Loop + QSA table, and its image table against ComfyUI), add them to the notes (English and Japanese sections) and update the release (`gh release edit`, below), without waiting for the other GPUs.
 
 - The comparison section comes after the notes' other sections: its opening lines (the engines' versions, the model, the method), then the note on temperatures and what counts as equal (below) right after them, once, then the GPUs in a fixed order, the B70, the RTX 4070, the RX 9060 XT, each as its tables are done.
 - While some are missing, one line under the done ones names them: B70・RTX 4070: 計測中（後で足す） / B70, RTX 4070: being measured (added later).
@@ -305,6 +314,19 @@ Below that, its Qwen3.8-27B YASAKANI + Loop + QSA table from `qwen38-27b-yskn-lo
 | quality 64K | 1,900 | 26.0 |
 ```
 
+Below that, its image table from `image/` and `image-ph3/` medians (Qwen-Image-2.1-Turbo and P-H3, XeStrata vs ComfyUI, seconds per 1024x1024 image; ComfyUI's rows are shown as they are and do not gate the release):
+
+```markdown
+**画像の生成**（1024×1024、秒、対 ComfyUI）
+
+| モデル | エンジン | 1 枚 | サンプリング | VAE | XeStrata との差（1 枚） |
+| --- | --- | ---: | ---: | ---: | --- |
+| Qwen-Image-2.1-Turbo（8 ステップ） | XeStrata xe0.2.23-1（Q8_0） | 3.6 | 3.3 | 0.2 | |
+| | ComfyUI <commit>（int8） | 9.7 | 8.1 | - | ✅ 2.7 倍 |
+| P-H3（w4a8） | XeStrata xe0.2.23-1（w4a8） | 5.0 | 4.5 | 0.3 | |
+| | ComfyUI <commit>（w4a8） | 8.0 | 7.2 | - | ✅ 1.6 倍 |
+```
+
 Right after the section's opening lines, once (not repeated for each GPU), one note in each language section, with the temperatures and what counts as equal:
 
 ```markdown
@@ -312,6 +334,7 @@ Right after the section's opening lines, once (not repeated for each GPU), one n
 > - **generate**（IQ3_XXS・Sync-M）：温度 0（greedy）。差が ±1% 以内なら ≒ 同等です。
 > - **serve と通常使用**：温度 0.7 で、それぞれのエンジンが自分の文を書くので、1 回ごとに中央値から 10% 前後ずれることがあります。差が prefill は ±1% 以内、待ち・decode・最初のトークンは ±5% 以内なら ≒ 同等です。
 > - **Qwen3.8-27B YASAKANI + Loop + QSA**：温度 0（greedy）、XeStrata 単独計測（12 GB カードは `light`、16 GB 以上は `quality`）。
+> - **画像の生成**（Qwen-Image-2.1-Turbo・P-H3）：決まったプロンプトと種で 1 枚ずつ作った時間です（XeStrata と ComfyUI をそれぞれ暖機後 2 枚の中央値）。差が ±1% 以内なら ≒ 同等です。
 > - どれも、2 回ずつ測った中央値です（比較項目は交互実行）。
 ```
 
@@ -320,6 +343,7 @@ Right after the section's opening lines, once (not repeated for each GPU), one n
 > - **generate** (IQ3_XXS, Sync-M): temperature 0 (greedy). Within ±1% counts as ≈ equal.
 > - **serve and everyday use**: temperature 0.7, each engine writing its own text, so a run can land about 10% off the median. Within ±1% for prefill and ±5% for the wait, decode and first token counts as ≈ equal.
 > - **Qwen3.8-27B YASAKANI + Loop + QSA**: temperature 0 (greedy), XeStrata only (`light` on 12 GB cards, `quality` on 16 GB+ cards).
+> - **image generation** (Qwen-Image-2.1-Turbo, P-H3): time of a 1024x1024 image from a fixed prompt and seed (median of two warm runs, XeStrata vs ComfyUI). Within ±1% counts as ≈ equal.
 > - All are the median of two runs (alternating where compared with upstream).
 ```
 
