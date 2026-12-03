@@ -12,6 +12,10 @@
 #   ID=NAME WORK=DIR podman-bench.sh xe                          # XeStrata's XE, XE_PROFILE, XE_ROOT, XE_LIB_DIRS
 #   ID=NAME WORK=DIR podman-bench.sh upstream UP_TREE MAKER      # MAKER: intel, nvidia or amd; AOT=... for intel;
 #                                                                # prints UP=... (and $WORK/upstream-MAKER/UP.env)
+#   ID=NAME WORK=DIR podman-bench.sh sync-strata TREE MAKER      # MAKER: nvidia or amd; Sync-Strata engine for Sync-M
+#                                                                # prints UP=... (and $WORK/sync-strata-MAKER/UP.env)
+#   ID=NAME WORK=DIR podman-bench.sh yasakani TREE MAKER         # MAKER: nvidia (amd once HIP runtime exists);
+#                                                                # builds libyskn.so ($WORK/yasakani-MAKER/YSKN.env)
 #   ID=NAME WORK=DIR COMFY=DIR podman-bench.sh comfy VENV        # VENV: COMFY's venv for the GPU (.venv-cuda)
 #   ID=NAME WORK=DIR podman-bench.sh run CMD...                  # in the container, from this tree's root
 #   ID=NAME WORK=DIR podman-bench.sh clean
@@ -105,6 +109,33 @@ EOF
     rsync -a --exclude '/.git' --exclude '/build*' --exclude '/engine*' --exclude '/third_party/llama.cpp*' \
       "$1/" "$up/"
     podman exec -e AOT="${AOT:-}" -e ARCH="${ARCH:-}" "$name" python3 "$here/podman/up_build.py" "$up" "$2"
+    ;;
+  sync-strata)
+    [ $# -eq 2 ] || { echo "usage: $0 sync-strata TREE MAKER" >&2; exit 2; }
+    case $2 in nvidia|amd) ;; *) echo "sync-strata: MAKER must be nvidia or amd, not $2" >&2; exit 2 ;; esac
+    # Sync-Strata's engine (hiruhiru2005/sync-strata-engine), built in the same container with its own setup.py
+    up="$WORK/sync-strata-$2"
+    rm -rf "$up"
+    rsync -a --exclude '/.git' --exclude '/build*' --exclude '/engine*' --exclude '/third_party/llama.cpp*' \
+      "$1/" "$up/"
+    podman exec -e ARCH="${ARCH:-}" "$name" python3 "$here/podman/up_build.py" --no-image "$up" "$2"
+    ;;
+  yasakani)
+    [ $# -eq 2 ] || { echo "usage: $0 yasakani TREE MAKER" >&2; exit 2; }
+    [ "$2" = nvidia ] || { echo "yasakani: only nvidia (CUDA) builds a runnable Linux runtime so far (got $2)" >&2; exit 2; }
+    yskn="$WORK/yasakani-$2"
+    rm -rf "$yskn"
+    rsync -a --exclude '/.git' --exclude '/build*' "$1/" "$yskn/"
+    podman exec -e ARCH="${ARCH:-}" "$name" bash -seu -o pipefail -c '
+      tree=$1
+      arch=${ARCH:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d " .")}
+      cmake -S "$tree" -B "$tree/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES="$arch" >&2
+      cmake --build "$tree/build" --target yskn -j"$(nproc)" >&2
+      dll=$(find "$tree/build" -maxdepth 2 -name "libyskn.so*" | head -n 1)
+      [ -n "$dll" ] || { echo "yasakani build produced no libyskn.so" >&2; exit 1; }
+      printf "YSKN_DLL=%q\nYSKN_TREE=%q\nYSKN_ARCH=%q\n" "$dll" "$tree" "$arch" | tee "$tree/YSKN.env"
+    ' _ "$yskn"
     ;;
   comfy)
     [ $# -eq 1 ] || { echo "usage: $0 comfy VENV" >&2; exit 2; }
