@@ -63,7 +63,7 @@ struct PlainModel::PromptGemm {
         if (res_wtab_cap < total || res_wtab_d == nullptr) {
             if (cs != nullptr) strata::gpu::stream_sync(cs);
             if (res_wtab_d != nullptr) {
-                strata::gpu::free(res_wtab_d);
+                strata::gpu::free(static_cast<const void*>(res_wtab_d));
                 res_wtab_d = nullptr;
                 res_wtab_cap = 0;
                 strata::core::graph_epoch_bump();
@@ -116,7 +116,7 @@ struct PlainModel::PromptGemm {
         if (xs != nullptr) strata::gpu::stream_destroy(xs);
         free_grp_bufs();
         if (res_wtab_d != nullptr) {
-            strata::gpu::free(res_wtab_d);
+            strata::gpu::free(static_cast<const void*>(res_wtab_d));
             res_wtab_d = nullptr;
             strata::core::graph_epoch_bump();
         }
