@@ -18,9 +18,11 @@ import subprocess
 import tarfile
 from pathlib import Path
 
-# Full RDNA2-RDNA4 architecture list for stub-ROCm builds (matching Fedora 44/45's rocBLAS set
-# minus gfx1152/1153 which intel/llvm 7.2 lacks targets for).
-STUB_HIP_ARCHS = (
+# Full RDNA2-RDNA4 architecture list for all OBS xestrata-free builds (matching Fedora 44/45's
+# rocBLAS set minus gfx1152/1153 which intel/llvm 7.2 lacks targets for). Building all 12 across
+# every distribution lets Ubuntu 26.04/26.10 and openSUSE Leap 16.1 users run RX 6700 / RX 7600 /
+# Ryzen iGPUs / RDNA2 when AMD's /opt/rocm (amdrocm) is installed, without affecting distro rocBLAS.
+ALL_HIP_ARCHS = (
     "gfx1030;gfx1031;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201"
 )
 
@@ -84,8 +86,8 @@ def main() -> None:
     ap.add_argument("--libdir", default="lib", help="CMAKE_INSTALL_LIBDIR (e.g. lib, lib64, lib/x86_64-linux-gnu)")
     ap.add_argument("--rocm-prefix", type=Path, default=None,
                     help="explicit ROCm prefix (e.g. /usr/lib/xestrata-rocm7 for stub builds)")
-    ap.add_argument("--hip-archs", default="rocblas",
-                    help="STRATA_HIP_ARCHS (default: rocblas; stub builds use STUB_HIP_ARCHS)")
+    ap.add_argument("--hip-archs", default=ALL_HIP_ARCHS,
+                    help="STRATA_HIP_ARCHS (default: all 12 RDNA2-RDNA4 targets)")
     ap.add_argument("--runtime-json", required=True,
                     help="JSON object for STRATA_PACKAGE_RUNTIME (BUILD.json's runtime field)")
     ap.add_argument("--commit", default="", help="git commit hash for BUILD.json")
@@ -127,7 +129,7 @@ def main() -> None:
             raise SystemExit(f"build_free: missing offline archive matching {glob_pat} in {deps}")
         return found[0]
 
-    hip_archs = STUB_HIP_ARCHS if (a.rocm_prefix is not None and a.hip_archs == "rocblas") else a.hip_archs
+    hip_archs = a.hip_archs
 
     eng_build = build / "engine"
     cmake_args = [
