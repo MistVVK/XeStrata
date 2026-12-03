@@ -627,7 +627,22 @@ function render(m) {
   }
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, fail);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
-  if (tab === "about") renderAbout(eng, hw, st, m.xe_kernel);
+  // Windows: a GPU that supports hardware-accelerated GPU scheduling runs without it (serve/telemetry.py's hags);
+  // said once a state ("disabled", then "pending_reboot" once it is turned on)
+  if (m.hags && store.get("hags-told", "") !== m.hags) {
+    store.set("hags-told", m.hags);
+    toast("warn", hagsTitle(m.hags), hagsText(m.hags), 15000, {label: tr("show", "Show"), run: () => showTab("about")});
+  }
+  if (tab === "about") renderAbout(eng, hw, st, m.xe_kernel, m.hags);
+}
+function hagsTitle(state) {
+  return state === "pending_reboot" ? tr("hags.rebootToast", "Restart Windows")
+                                    : tr("hags.toast", "Turn on hardware-accelerated GPU scheduling");
+}
+function hagsText(state) {
+  return state === "pending_reboot"
+    ? tr("hags.rebootText", "Hardware-accelerated GPU scheduling is turned on in Windows' settings, but it takes effect only after Windows restarts.")
+    : tr("hags.toastText", "The GPU supports Windows' hardware-accelerated GPU scheduling, but it is off. Turn it on in Settings > System > Display > Graphics > Default graphics settings (ms-settings:display-advancedgraphics), then restart Windows.");
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -1100,7 +1115,7 @@ function gpuPlanRows(eng, hw, st) {
     `${c.mem_total ? `, ${gb(c.mem_total, 0)} GB` : ""}: ${(c.roles || []).filter((r) => r !== "text" || !(c.roles || []).some((x) => x === "prefill" || x === "decode"))
       .map((r) => roleName(c, r)).join(tr("about.gpuPlanComma", ", "))}`])];
 }
-function renderAbout(eng, hw, st, xeKernel) {
+function renderAbout(eng, hw, st, xeKernel, hags) {
   const kv = {int8: tr("about.kv8", "8-bit"), q4_0: tr("about.kv4", "4-bit (Hadamard-rotated)"), fp16: tr("about.kv16", "16-bit")}[eng.kv] || eng.kv;
   const drafts = Math.max(0, (eng.mtp_max || eng.spec) - 1);
   facts($("facts-engine"), [
@@ -1119,6 +1134,7 @@ function renderAbout(eng, hw, st, xeKernel) {
     [tr("about.projection", "Refusal removal"), projectionText(eng.cvec)],
     [tr("igc.label", "Intel compiler"), eng.igc_workaround && eng.igc_workaround !== "none" ? tr("igc.about", "IGC {version} has a bug (2.27 to 2.30 miscompile some reads for Xe2 and later GPUs); XeStrata works around it, the decode of short prompts up to 10% slower. For full speed, use Fedora 44 or 45 (their IGC is 2.32 or later), or install with Podman (Fedora 45 inside).", {version: eng.igc_workaround}) : null],
     [tr("xekernel.label", "Linux kernel"), xeKernel ? tr("xekernel.about", "Linux {version} lacks the fix of the xe driver's CVE-2026-68264 (a GPU memory bind that is retried can crash the driver). Update the kernel; a container (Podman, incus) runs on the host's kernel.", {version: xeKernel}) : null],
+    [tr("hags.label", "GPU scheduling"), hags ? hagsText(hags) : null],
     [tr("svm.label", "xe driver's SVM"), eng.svm_workaround && eng.svm_workaround !== "none" ? tr("svm.about", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XeStrata works around nothing here; switch to Ubuntu 26.04's HWE kernel (linux-hwe-7.3), use Fedora 44 or 45, or stay on a kernel without the error (Ubuntu's 7.0.0-38 or earlier).", {version: eng.svm_workaround}) : null],
   ]);
   facts($("facts-hw"), [

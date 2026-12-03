@@ -91,6 +91,7 @@ from serve import tool_parallel  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import kernel_check  # noqa: E402
+from serve import telemetry  # noqa: E402
 from serve import device_libs  # noqa: E402
 from serve import release_check  # noqa: E402
 from serve import loop_guard  # noqa: E402
@@ -5438,6 +5439,7 @@ class Service:
         self.gpu_roles: list | None = None   # every engine's cards and their roles (gpu_roles; the Monitor's tabs)
         self.updates = release_check.Checker()           # GET/POST /update: whether a newer release is out
         self.xe_kernel: str | None = None   # a kernel whose xe driver lacks a fix (serve/kernel_check.py; the web app)
+        self.hags: str | None = None        # Windows' GPU scheduling off (serve/telemetry.py's hags; the web app)
         self.status_lock = threading.Lock()
         self.mcp: McpHub | None = None                   # serve/mcp.py's McpHub when MCP servers are configured
         self.skills = skills_api.Skills(None)           # the chat's skills (serve/skills.py): main sets the user's
@@ -6543,7 +6545,7 @@ class Service:
                 "image_aux": image_aux.every(),
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now,
-                "engine_failure": self.engine_failure, "xe_kernel": self.xe_kernel,
+                "engine_failure": self.engine_failure, "xe_kernel": self.xe_kernel, "hags": self.hags,
                 # the disk watcher runs in this process, not in an engine that can die: /metrics stays 200 then
                 "disk": disk_watch.view()}
 
@@ -15257,6 +15259,10 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
             print(f"       from other devices: http://{address}:{a.port}/", flush=True)
         if not svc.api_key:
             print("       WARNING: " + open_server_warning(a.port, tools=svc.mcp is not None), flush=True)
+
+    svc.hags = telemetry.hags([c.get("pci") for c in svc.gpu_roles or ()])   # Windows only: the graphics kernel
+    if svc.hags:
+        print("[xestrata] WARNING: " + telemetry.hags_text(svc.hags), flush=True)
 
     def check_kernel():                                 # Debian's debsecan asks the security tracker: off the start
         svc.xe_kernel = kernel_check.unfixed_release()
