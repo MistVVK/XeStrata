@@ -16472,9 +16472,12 @@ int main(int argc, char** argv) {
                 chunk = std::max<int64_t>(256, (n_prompt - 1 + 255) / 256 * 256);
                 k = o.prefill_auto ? auto_slots(chunk) : lend_slots(chunk);
                 if (!o.prefill_auto) o.prefill_chunk = chunk;
-            } else if (k > 0 && o.prefill_auto && chunk > strata::prefill::kAutoSplitMax) {   // more than one chunk
-                chunk = strata::prefill::one_chunk_cap(chunk, n_prompt - 1);
-                k = auto_slots(chunk);
+            } else if (k > 0 && o.prefill_auto) {   // more than one chunk: balance chunk size to avoid excess slot lending
+                const int64_t balanced = strata::prefill::one_chunk_cap(chunk, n_prompt - 1);
+                if (balanced < chunk) {
+                    chunk = balanced;
+                    k = auto_slots(chunk);
+                }
             }
             if (!small_card_final && !strata::core::qsa_kv_elastic() && g.n_expert > 0 &&
                 strata::kernels::cpu::expert_layout().max_blob > 0 && o.prefill_auto && k > 0 && !o.mtp.empty() && o.spec > 0 && !multi_gpu && !df2_loaded &&

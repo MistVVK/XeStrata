@@ -619,11 +619,22 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
                 const int g = (int) std::min<int64_t>(G8, n - e0);
                 const int64_t r0 = e0 * r, nr = g * r;
                 const uint8_t* const* wt = wtab + e0;
-                if (GG > 0) {   // the group's blobs into its buffer first
-                    for (int q = 0; q < g; ++q)
-                        gather_native(tab[(size_t) (e0 + q)], tab[(size_t) (e0 + q)] + f.up_off, f.up_off,
-                                      tab[(size_t) (e0 + q)] + f.down_off, blob - f.down_off, gath + (size_t) q * blob,
-                                      gath + (size_t) q * blob + f.down_off, s);
+                if (GG > 0) {   // the group's blobs into its buffer first, matching prefill's group_gather launch
+                    bool gathered = false;
+                    if (g <= kGatherGroupMax) {
+                        GatherGroup gg;
+                        gg.first = 0;
+                        gg.n = g;
+                        for (int q = 0; q < g; ++q) gg.blob[q] = tab[(size_t) (e0 + q)];
+                        gathered = gather_native_group(gg, f.up_off, f.up_off, f.down_off, blob - f.down_off, gath,
+                                                       blob, gath + f.down_off, blob, s);
+                    }
+                    if (!gathered) {
+                        for (int q = 0; q < g; ++q)
+                            gather_native(tab[(size_t) (e0 + q)], tab[(size_t) (e0 + q)] + f.up_off, f.up_off,
+                                          tab[(size_t) (e0 + q)] + f.down_off, blob - f.down_off,
+                                          gath + (size_t) q * blob, gath + (size_t) q * blob + f.down_off, s);
+                    }
                     wt = gtab;
                 }
                 Product a;
@@ -635,9 +646,14 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
                     ctx.run(a, s);
                     a.type = f.up_type; a.dst = gu + FF; a.woff = f.up_off;
                 }
-                ctx.run(a, s);
-                swiglu(gu + r0 * gu_rows, hh + r0 * FF, nr, FF, false, s, false, f.act, f.situ_beta, f.situ_linear_beta);
-                quantize(hh + r0 * FF, nullptr, hq, f.d_type, FF, FF, nr, s);
+                const bool fused = !mixed && f.has_gate && f.tail_off == 0 &&
+                                   ctx.run_swiglu(a, hq, f.d_type, nr, r0, false, s, f.act);
+                if (!fused) {
+                    ctx.run(a, s);
+                    swiglu(gu + r0 * gu_rows, hh + r0 * FF, nr, FF, false, s, false, f.act, f.situ_beta,
+                           f.situ_linear_beta);
+                    quantize(hh + r0 * FF, nullptr, hq, f.d_type, FF, FF, nr, s);
+                }
                 Product b;
                 b.type = f.d_type; b.w_rows = NE; b.w_cols = FF; b.n = g; b.xq = hq; b.bounds = rbounds;
                 b.ids = ident + r0; b.total_rows = nr; b.max_rows = r; b.rows = nr; b.dst = dn; b.ld_dst = NE;

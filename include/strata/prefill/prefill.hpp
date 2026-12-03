@@ -70,7 +70,8 @@ void set_cpu_share_rule(int64_t limit, int nt);
 /// read in 17.7 s in one 48128-token chunk against 18.7 s in 32768 + the rest, the same answer, but a 57K one in 22.2 s
 /// in 49152 + 7848 against 21.8 s in 32768 + 24231 (2026-11-15).  A 16 GB card (RX 9060 XT) cannot lend them at 48K and
 /// keeps 16384; above 49152 the R buffer (~40 KB a token) passes 2 GiB.
-inline constexpr int64_t kAutoChunks[] = {49152, 40960, 32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
+inline constexpr int64_t kAutoChunks[] = {49152, 40960, 32768, 28672, 24576, 20480, 16384, 12288,
+                                          8192,  6144,  4096,  3072,  2048,  1024,  512,   256};
 /// The largest auto chunk a prompt longer than one chunk is read in (the chunks above it pay only in one chunk).
 inline constexpr int64_t kAutoSplitMax = 32768;
 /// The ceiling of --prefill auto: STRATA_PREFILL_AUTO_MAX, else the largest of kAutoChunks.
@@ -82,10 +83,15 @@ inline int64_t auto_max() {
     return m;
 }
 /// The chunk a prompt of `tokens` is read in when the auto chunk is `chunk`: the prompt's own size (rounded up to 256)
-/// when it fits in one, else at most kAutoSplitMax.
+/// when it fits in one, else the balanced per-chunk size for the minimum chunk count under `min(chunk, kAutoSplitMax)`
+/// so multi-chunk prompts do not borrow extra cache slots without reducing the chunk count.
 inline int64_t one_chunk_cap(int64_t chunk, int64_t tokens) {
     const int64_t whole = std::max<int64_t>(256, (tokens + 255) / 256 * 256);
-    return whole <= chunk ? whole : std::min(chunk, kAutoSplitMax);
+    if (whole <= chunk) return whole;
+    const int64_t cap = std::min(chunk, kAutoSplitMax);
+    const int64_t n = (tokens + cap - 1) / cap;
+    const int64_t balanced = std::max<int64_t>(256, (((tokens + n - 1) / n) + 255) / 256 * 256);
+    return std::min(cap, balanced);
 }
 /// The largest of kAutoChunks that `take(chunk)` accepts (0: none), at most `cap` and, past 8192, none above
 /// `max_context`.
