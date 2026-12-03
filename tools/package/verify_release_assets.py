@@ -31,6 +31,19 @@ REQUIRED_SETUP_STRINGS = (
     "failed to list the GPUs, which hid the others",
 )
 
+REQUIRED_ENGINE_EXES = (
+    "xestrata-engine",
+    "xestrata-device",
+    "xestrata-image",
+    "xestrata-vision",
+    "xestrata-image-qi-train",
+    "xestrata-image-mf-train",
+    "xestrata-image-mf-pre",
+    "xestrata-image-moss-train",
+    "xestrata-image-anima-train",
+    "xestrata-image-p-h3-image-train",
+)
+
 
 @dataclass
 class AssetResult:
@@ -82,6 +95,39 @@ def _extract_7z(asset: Path, dst: Path) -> None:
         raise RuntimeError(f"{sevenz} failed (rc={res.returncode}): {res.stderr.strip()}")
 
 
+def _list_deb(asset: Path) -> list[str]:
+    p1 = subprocess.Popen(["dpkg-deb", "--fsys-tarfile", str(asset)], stdout=subprocess.PIPE)
+    assert p1.stdout is not None
+    p2 = subprocess.run(["tar", "-t"], stdin=p1.stdout, capture_output=True, text=True, check=False)
+    p1.stdout.close()
+    rc1 = p1.wait()
+    if rc1 != 0 or p2.returncode != 0:
+        raise RuntimeError(f"dpkg-deb/tar -t failed (rc={rc1}/{p2.returncode}): {p2.stderr.strip()}")
+    return [line.strip() for line in p2.stdout.splitlines() if line.strip()]
+
+
+def _list_rpm(asset: Path) -> list[str]:
+    cpio_cmd = ["cpio", "-t", "--quiet"] if shutil.which("cpio") else ["busybox", "cpio", "-t"]
+    p1 = subprocess.Popen(["rpm2cpio", str(asset)], stdout=subprocess.PIPE)
+    assert p1.stdout is not None
+    p2 = subprocess.run(cpio_cmd, stdin=p1.stdout, capture_output=True, text=True, check=False)
+    p1.stdout.close()
+    rc1 = p1.wait()
+    if rc1 != 0 or p2.returncode != 0:
+        raise RuntimeError(f"rpm2cpio/cpio -t failed (rc={rc1}/{p2.returncode}): {p2.stderr.strip()}")
+    return [line.strip() for line in p2.stdout.splitlines() if line.strip()]
+
+
+def _list_7z(asset: Path) -> list[str]:
+    sevenz = shutil.which("7z") or shutil.which("7zz")
+    if not sevenz:
+        raise RuntimeError("7z/7zz not installed on PATH")
+    res = subprocess.run([sevenz, "l", "-slt", str(asset)], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"{sevenz} l failed (rc={res.returncode}): {res.stderr.strip()}")
+    return [line[len("Path = "):].strip() for line in res.stdout.splitlines() if line.startswith("Path = ")]
+
+
 def _find_one(root: Path, names: tuple[str, ...]) -> Path | None:
     for name in names:
         found = sorted(root.rglob(name))
@@ -98,6 +144,8 @@ def inspect_extracted(
     allow_missing_commit: bool = False,
     engine_strings: tuple[str, ...] = REQUIRED_ENGINE_STRINGS,
     setup_strings: tuple[str, ...] = REQUIRED_SETUP_STRINGS,
+    required_exes: tuple[str, ...] = REQUIRED_ENGINE_EXES,
+    archive_members: list[str] | None = None,
 ) -> AssetResult:
     res = AssetResult(path=asset)
 
@@ -129,6 +177,17 @@ def inspect_extracted(
             if lit.encode("utf-8") not in blob:
                 res.errors.append(f"engine missing string: {lit!r}")
 
+    members = [m.replace("\\", "/") for m in archive_members] if archive_members is not None else None
+    for exe in required_exes:
+        if exe == "xestrata-engine":
+            continue
+        if members is not None:
+            present = any(m.endswith((f"/engine/{exe}", f"/engine/{exe}.exe")) for m in members)
+        else:
+            present = _find_one(root, (exe, f"{exe}.exe")) is not None
+        if not present:
+            res.errors.append(f"missing {exe}")
+
     setup_py = _find_one(root, ("setup.py",))
     if setup_py is None:
         res.errors.append("missing setup.py")
@@ -155,17 +214,20 @@ def inspect_asset(
             suf = asset.suffix.lower()
             if suf == ".deb":
                 _extract_deb(asset, dst)
+                members = _list_deb(asset)
             elif suf == ".rpm":
                 _extract_rpm(asset, dst)
+                members = _list_rpm(asset)
             elif suf == ".7z":
                 _extract_7z(asset, dst)
+                members = _list_7z(asset)
             else:
                 return AssetResult(path=asset, errors=[f"unsupported asset type: {asset.name}"])
         except RuntimeError as e:
             return AssetResult(path=asset, errors=[str(e)])
         return inspect_extracted(
             asset, dst, expected_commit=expected_commit, allow_missing_commit=allow_missing_commit,
-            engine_strings=engine_strings, setup_strings=setup_strings,
+            engine_strings=engine_strings, setup_strings=setup_strings, archive_members=members,
         )
 
 

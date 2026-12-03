@@ -51,7 +51,7 @@ ALLOWED = [
     r'\bstrata_(?:kitchen|i8_gemm)\w*', r'(?<![\w.])strata_sdpa_aotriton(?![\w.])',
     # CMake's targets and variables, which keep upstream's names (the programs' names are xestrata-*)
     r'--target (?:strata[\w-]*(?:\s+|$))+', r'\bstrata_(?:hip_cxx|warnings|aotriton_win)\b',
-    r'\b_strata_[a-z0-9_]+\b', r'"strata(?:-(?:image|vision))?"',
+    r'\b_strata_[a-z0-9_]+\b', r'"strata(?:-(?:device|image(?:-[a-z0-9-]+)?|vision))?"',
     r'targets="(?:strata[\w-]*\s+)+',
     # a shell script's old name, read after XeStrata's: ${XESTRATA_X:-${STRATA_X:-}}
     r'\$\{STRATA_[A-Z0-9_]+:-',

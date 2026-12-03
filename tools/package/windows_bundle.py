@@ -37,7 +37,11 @@ import launcher_notices
 SYCL_DLLS = ("sycl9.dll", "ur_win_proxy_loader.dll", "ur_adapter_cuda.dll", "ur_adapter_hip.dll",
              "ur_adapter_level_zero.dll", "ur_adapter_level_zero_v2.dll", "xptifw.dll")
 DEVICE_DLLS = "xestrata_dev_*.dll"
-ENGINE_EXES = ("xestrata-engine.exe", "xestrata-device.exe", "xestrata-image.exe", "xestrata-vision.exe")
+ENGINE_EXES = (
+    "xestrata-engine.exe", "xestrata-device.exe", "xestrata-image.exe", "xestrata-vision.exe",
+    "xestrata-image-qi-train.exe", "xestrata-image-mf-train.exe", "xestrata-image-mf-pre.exe",
+    "xestrata-image-moss-train.exe", "xestrata-image-anima-train.exe", "xestrata-image-p-h3-image-train.exe",
+)
 # oneMath and its oneMKL backend (the engine's build folder's bin/), which loads oneMKL where the user installed it
 ONEMATH_DLLS = ("onemath.dll", "onemath_blas_mklgpu.dll", "onemath_blas_cublas.dll", "onemath_blas_rocblas.dll")
 # AMD GPUs' image attention: the engine's module that opens aotriton (on an AMD GPU only), aotriton's library (built

@@ -1683,26 +1683,32 @@ if(STRATA_ENABLE_XE)
   # the smallest training loop (card 5): the model, one step, and the safetensors file it writes
   add_executable(strata-image-mf-train src/image/mf_trainer.cpp src/image/train_sample.cpp
                  src/image/mf_train_main.cpp)
+  strata_utf8_manifest(strata-image-mf-train)
   target_link_libraries(strata-image-mf-train PRIVATE strata_image)
   # a LoRA on Qwen-Image-2.1 as ai-toolkit trains one: its caches, its loop and one step for the reference to check
   add_executable(strata-image-qi-train src/image/qi_train_main.cpp src/image/train_sample.cpp)
+  strata_utf8_manifest(strata-image-qi-train)
   target_link_libraries(strata-image-qi-train PRIVATE strata_image)
   # a LoRA on MOSS-Image as ai-toolkit trains one, from tools/image/mf_pre.py's caches (--cache ms; the samples read
   # by train_sample.cpp's mf_trainer_sample, as the Mage-Flow trainer's are)
   add_executable(strata-image-moss-train src/image/export_train_main.cpp src/image/train_sample.cpp)
+  strata_utf8_manifest(strata-image-moss-train)
   target_compile_definitions(strata-image-moss-train PRIVATE STRATA_TRAIN_MODEL="moss-image")
   target_link_libraries(strata-image-moss-train PRIVATE strata_image)
   # a LoRA on Anima as ai-toolkit trains one, from tools/image/mf_pre.py's caches (--cache an): the same loop
   add_executable(strata-image-anima-train src/image/export_train_main.cpp src/image/train_sample.cpp)
+  strata_utf8_manifest(strata-image-anima-train)
   target_compile_definitions(strata-image-anima-train PRIVATE STRATA_TRAIN_MODEL="anima")
   target_link_libraries(strata-image-anima-train PRIVATE strata_image)
   # a LoRA on P-H3-Image from tools/image/mf_pre.py's caches (--cache p_h3_image): the same loop
   add_executable(strata-image-p-h3-image-train src/image/export_train_main.cpp src/image/train_sample.cpp)
+  strata_utf8_manifest(strata-image-p-h3-image-train)
   target_compile_definitions(strata-image-p-h3-image-train PRIVATE STRATA_TRAIN_MODEL="p-h3-image")
   target_link_libraries(strata-image-p-h3-image-train PRIVATE strata_image)
   # the learning preprocessing's own tool (docs/LORA_TRAIN.md "The latent and text-embedding disk caches"):
   # Mage-VAE's encoder and the text states on the inference's path, one image at a time, for tools/image/mf_pre.py
   add_executable(strata-image-mf-pre src/image/mf_pre.cpp)
+  strata_utf8_manifest(strata-image-mf-pre)
   target_link_libraries(strata-image-mf-pre PRIVATE strata_image)
   add_executable(strata-image-moss-text-probe src/image/moss_text_probe.cpp)
   target_link_libraries(strata-image-moss-text-probe PRIVATE strata_image)
