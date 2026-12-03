@@ -173,14 +173,13 @@ The container moved from Fedora 44 to 45 with this skill's change (2026-11-18): 
 
 - XeStrata: the release's Fedora 45 rpm (`build/release/xe<VERSION>/xestrata-contrib-cuda13.5-*.rpm`) installed by `container/` as a user's Podman install gets it, with the GPU makers' libraries its `BUILD.json` records: the engine `/usr/lib64/xestrata/engine/xestrata-engine`, its tree (`serve/`, `setup.py`) `/usr/share/xestrata`, its profile `/usr/share/xestrata/data/expert-profile.bin`.
   One GPU at a time with `ONEAPI_DEVICE_SELECTOR` (`level_zero:*` for the B70, `cuda:*` for the RTX 4070).
-- upstream: a copy of its newest release tag's tree, built in the same container (`scripts/podman/up_build.py`) by its own setup.py's functions: `build_engine` (CUDA, with NVIDIA's toolkit from its Fedora 44 repository - the only one so far, which the Fedora 45 image uses as well; switch when NVIDIA publishes one of Fedora 45's own) or `build_engine_hip` (HIP, with the development packages of the ROCm the image runs), and `build_image_engine` for its `sd-cli` (CUDA, HIP, Vulkan on Intel).
+- upstream: a copy of its newest release tag's tree, built in the same container (`scripts/podman/up_build.py`) by its own setup.py's functions: `build_engine` (CUDA, with NVIDIA's toolkit from its Fedora 44 repository - the only one so far, which the Fedora 45 image uses as well; switch when NVIDIA publishes one of Fedora 45's own) or `build_engine_hip` (HIP, with the development packages of the ROCm the image runs).
   On Intel its `sycl/` port, built by its `sycl/tools/build.sh` with the oneAPI DPC++ its docs/INTEL.md names (from Intel's repository; `AOT=<device>`: `LOCAL.md`) and run through `scripts/up-sycl.sh` with `UP_SYCL_DIRECT=1`: without its own image, but as its setup configures an Intel card (the arguments get what its `sycl/setup_intel.py` writes: the xe cards' expert profile, the streamed experts, KV streaming from 64K, the VRAM reserve, the prompt chunks; the engine the run-time switches of its `sycl/serve/strata-sycl.sh`).
-- ComfyUI: its checkout's code copied in, its `models/` read where it is, and a venv in the container with the packages of the machine's venv for the GPU at the same versions (PyTorch's from PyTorch's index of its build).
 
-Why one container for all three, not upstream's own `sycl/` image or the host's ComfyUI: the tables compare the engines, so they run on the same OS with the same GPU drivers' user space (Level Zero and the IGC, ROCm, the CUDA runtime; NVIDIA's driver libraries are the host's through CDI, the same for all three).
-Upstream's `sycl/` image is another OS with its own IGC and compute-runtime; the tables of the releases before this change ran XeStrata and ComfyUI on each machine's own drivers, and do not compare with these one to one.
+Why one container for both, not upstream's own `sycl/` image: the tables compare the engines, so they run on the same OS with the same GPU drivers' user space (Level Zero and the IGC, ROCm, the CUDA runtime; NVIDIA's driver libraries are the host's through CDI, the same for both).
+Upstream's `sycl/` image is another OS with its own IGC and compute-runtime; the tables of the releases before this change ran XeStrata on each machine's own drivers, and do not compare with these one to one.
 
-The machine's facts the commands take (`LOCAL.md`): `<data>`, a folder on a disk with room for the work (about 60 GB: the images' build, upstream's builds, ComfyUI's venvs), ComfyUI's checkout and its venv for each GPU, upstream's `AOT` device for the B70, and on the AMD machine where its Podman runs.
+The machine's facts the commands take (`LOCAL.md`): `<data>`, a folder on a disk with room for the work (about 50 GB: the images' build and upstream's builds), upstream's `AOT` device for the B70, and on the AMD machine where its Podman runs.
 Set the machine's measuring mark (`LOCAL.md`) before `image` and remove it after `clean`; no other work on a machine while it measures (no build, no other engine).
 
 ```sh
@@ -188,11 +187,10 @@ o=<data>/records/bench-results/<date>-release-xe<VERSION>   # outside git (the u
 s=<tag tree>/.claude/skills/release/scripts                 # the tag's tree: a worktree of xe<VERSION>, or its git archive on the AMD machine
 export ID=xe<VERSION> WORK=<work>/xestrata-bench-xe<VERSION> MAKERS="intel nvidia"   # the AMD machine: MAKERS=amd
 $s/podman-bench.sh image build/release/xe<VERSION>/xestrata-contrib-cuda13.5-*.rpm
-DATA=<data> OUT=$o COMFY=<ComfyUI> MOUNTS="<ids> <ids-serve>" $s/podman-bench.sh start
+DATA=<data> OUT=$o MOUNTS="<ids> <ids-serve>" $s/podman-bench.sh start
 $s/podman-bench.sh xe                                                # prints XE=... XE_PROFILE=... (also $WORK/XE.env)
 AOT=<device> $s/podman-bench.sh upstream <upstream's tree> intel      # prints UP=... UP_PROFILE=... (also $WORK/upstream-intel/UP.env)
 $s/podman-bench.sh upstream <upstream's tree> nvidia
-COMFY=<ComfyUI> $s/podman-bench.sh comfy <its venv for the GPU>     # each GPU's
 $s/podman-bench.sh run env XE=... UP=... ... bash $s/bench.sh $o B70   # each of the tables below, so
 $s/podman-bench.sh clean                                             # after the last GPU, or after a failure
 ```
@@ -226,45 +224,29 @@ python $u/sync_collect.py $o/serve xe<VERSION> <upstream tag>                 # 
 
 `XE` and `UP` are as above, and so are `XE_ROOT` and `UP_ROOT` (their `serve/server.py`); everyday use runs at a 262144 context with what setup writes for it.
 
-### Gyro-M
+### Sync-M
 
-And one more on the same GPUs and engines (the user's decision of 2026-10-22): agentionai's Gyro-M (the experts' trellis type TQ2_T), generate at 32K and 1K by the upstream merge's `bench_generate.py`, two rounds, the engines alternating and both following one text (`--spec-follow`, upstream's own first run); upstream reads its own pack through the merge's `up-pack.sh` (its references/measure.md, the files table).
-
-```sh
-G=<data>/models/Gyro/Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf
-$r XE=... UP="$u/up-pack.sh" UP_REAL="<upstream's command, as above>" XE_PROFILE=... UP_PROFILE=... DATA=<data> \
-  IDS=<ids-serve> PACK=<data>/packs/gyro-m UP_PACK=<upstream's Gyro-M pack> NATIVE=$G PLE=$G TIERS="32k 1k" ROUNDS=2 \
-  python3 $u/bench_generate.py $o/gyro-m <GPU>
-python $u/sync_collect.py $o/gyro-m xe<VERSION> <upstream tag>                 # matrix.json, the tables
-```
-
-### image generation
-
-And one more on the same GPUs (the user's decision of 2026-10-15; ComfyUI and Mage-Flow-Turbo from 2026-10-23): each engine's image generator as its own setup sets it up on the GPU, one 1024x1024 image from a fixed prompt and seed, of two models: Qwen-Image-2.1-Turbo (8 steps) and Mage-Flow-Turbo (4 steps).
-
-- XeStrata and upstream, by the upstream merge's `bench_image.py` (its references/measure.md, "Image generation": XeStrata's resident engine measured warm, upstream's backend, how its `sd-cli` is built in its tree, the GPUs); two images per engine, alternating, after a warm-up each. upstream has Qwen-Image-2.1-Turbo alone (its `tools/image/qimage.py`): Mage-Flow-Turbo is XeStrata's alone (`IMAGE_MODEL=mage-flow-turbo UP_ROOT=none`), upstream's cell written as not in upstream.
-- ComfyUI, by `bench_comfy.py` beside it, run after them: each image a server started, a warm-up image of another prompt and the measured one, as XeStrata's resident engine is measured. Its DiT as int8_convrot and, where ComfyUI has one (Mage-Flow-Turbo), as bf16, an arm each; its own text encoders (Qwen3-VL-8B int8_convrot, Qwen3-VL-4B bf16). Its copy and venvs in the container (`podman-bench.sh comfy`, "The container"); the commit is `$WORK/ComfyUI/COMMIT`. It prints no VAE time.
-- About 15 minutes a GPU.
+And one more on the same GPUs and engines (replacing Gyro-M, the user's decision of 2026-12-03): Qwen3.8-Flash-Next Sync-M (`<data>/models/sync/sync-m` with `<data>/models/sync/sync-shared/native-gguf/Qwen3.8-Flash-Next-Sync-common.gguf` and `mtp-rt`), generate at 32K and 1K by the upstream merge's `bench_generate.py`, two rounds, the engines alternating and both following one text (`--spec-follow`, upstream's own first run; XeStrata alone if upstream does not support the pack or on a machine without Sync-M stored).
 
 ```sh
-x="XE_ROOT=/usr/share/xestrata XE_IMAGE_EXE=/usr/lib64/xestrata/engine/xestrata-image XE_LIB_DIRS=$XE_LIB_DIRS"
-$r $x UP_ROOT=... DATA=<data> QUANT=<Q8_0, Q6_K on a 12 GB card> UP_IMAGE_BACKEND=... \
-  [XE_IMAGE_PCI=<PCI address> UP_IMAGE_GPU=N] PY=python3 ROUNDS=2 python3 $u/bench_image.py $o/image <GPU>
-$r IMAGE_MODEL=mage-flow-turbo UP_ROOT=none $x DATA=<data> QUANT=Q8_0 [XE_IMAGE_PCI=<PCI address>] PY=python3 \
-  ROUNDS=2 python3 $u/bench_image.py $o/image-mage <GPU>
-$r COMFY=$WORK/ComfyUI VENV=<its venv for the GPU> [ONEAPI_DEVICE_SELECTOR=... | CUDA_VISIBLE_DEVICES=...] ROUNDS=2 \
-  python3 $u/bench_comfy.py $o/image <GPU>
-$r IMAGE_MODEL=mage-flow-turbo COMFY=$WORK/ComfyUI VENV=<...> ROUNDS=2 python3 $u/bench_comfy.py $o/image-mage <GPU>
-python $u/sync_collect.py $o/image xe<VERSION> <upstream tag>                 # matrix-image.json, both in each
-python $u/sync_collect.py $o/image-mage xe<VERSION> <upstream tag>
+S=<data>/models/sync/sync-shared/native-gguf/Qwen3.8-Flash-Next-Sync-common.gguf
+$r XE=... UP=... XE_PROFILE=... UP_PROFILE=... DATA=<data> \
+  IDS=<ids-serve> PACK=<data>/models/sync/sync-m NATIVE=$S PLE=$S EXTRA="--mtp <data>/models/sync/sync-shared/mtp-rt" \
+  TIERS="32k 1k" ROUNDS=2 python3 $u/bench_generate.py $o/sync-m <GPU>
+python $u/sync_collect.py $o/sync-m xe<VERSION> <upstream tag>                  # matrix.json, the tables
 ```
 
-The record goes into `$o/`, in the data folder and never into git (XeStrata's own measurements are not shared, the user's decision of 2026-10-11): a README (the machines, the container (its Fedora 45 and the versions of the GPU libraries in it: the IGC, the compute-runtime, ROCm, the CUDA toolkit), the two engines' commits and builds, the method, the tables and what the numbers say), `matrix.json`, `serve/` (its `matrix-serve.json`, `matrix-usage.json` and runs), `gyro-m/` (its `matrix.json` and runs), `image/` and `image-mage/` (their `matrix-image.json`, runs and images, ComfyUI's commit), and the logs in `runs/` with this PC's paths written as `<repo>` and `<data>` (as the speed-matrix record does).
+### Qwen3.8-27B YASAKANI + Loop + QSA
+
+And one more on the same GPUs (the user's decision of 2026-12-03; image generation benchmarks are no longer included in the release notes): Qwen3.8-27B YASAKANI (`.yskn`) with both the Looped-Qwen3.8-27B adapter (`v3.1/ckpt_200.safetensors`, `--loop-passes 3`, `model-mtp.safetensors`) and the QSA indexer (`qsa-indexers.safetensors`, `--qsa on`), XeStrata alone (not in upstream).
+Run `qwen38_27b_quality.yskn` on cards with 16 GB or more VRAM and `qwen38_27b_light.yskn` on 12 GB cards (e.g. RTX 4070; fallback to `light` if `quality` does not fit), at 1K, 4K and 32K (`<ids>/1k.ids`, `4k.ids`, `32k.ids`), 256 greedy tokens, warm-up then two rounds (median), into `$o/qwen38-27b-yskn-loop-qsa/`.
+
+The record goes into `$o/`, in the data folder and never into git (XeStrata's own measurements are not shared, the user's decision of 2026-10-11): a README (the machines, the container (its Fedora 45 and the versions of the GPU libraries in it: the IGC, the compute-runtime, ROCm, the CUDA toolkit), the two engines' commits and builds, the method, the tables and what the numbers say), `matrix.json`, `serve/` (its `matrix-serve.json`, `matrix-usage.json` and runs), `sync-m/` (its `matrix.json` and runs), `qwen38-27b-yskn-loop-qsa/` (its summary and runs), and the logs in `runs/` with this PC's paths written as `<repo>` and `<data>` (as the speed-matrix record does).
 It is not committed; the release notes carry the tables.
 
 ## 10. The final release (確定報)
 
-The final release is reached a GPU at a time (the user's decision, 2026-10-11): as soon as one GPU's tables are complete (its generate table, its serve and everyday table, its Gyro-M table and its image table), add them to the notes (English and Japanese sections) and update the release (`gh release edit`, below), without waiting for the other GPUs.
+The final release is reached a GPU at a time (the user's decision, 2026-10-11): as soon as one GPU's tables are complete (its generate table including Sync-M, its serve and everyday table, and its Qwen3.8-27B YASAKANI + Loop + QSA table), add them to the notes (English and Japanese sections) and update the release (`gh release edit`, below), without waiting for the other GPUs.
 
 - The comparison section comes after the notes' other sections: its opening lines (the engines' versions, the model, the method), then the note on temperatures and what counts as equal (below) right after them, once, then the GPUs in a fixed order, the B70, the RTX 4070, the RX 9060 XT, each as its tables are done.
 - While some are missing, one line under the done ones names them: B70・RTX 4070: 計測中（後で足す） / B70, RTX 4070: being measured (added later).
@@ -275,11 +257,11 @@ The final release is reached a GPU at a time (the user's decision, 2026-10-11): 
 The tables:
 
 The notes' table is one per GPU, from `bench-collect.py`'s medians (the record's README keeps `bench-collect.py`'s own tables): a row per tier, named by the model's weight type and the length (`IQ3_XXS 1K`), and for prefill and then decode three columns (the LLM terms, in both languages; the user's decision, 2026-10-11): XeStrata's value, upstream's, and the difference (the value columns named with the engine and its version, `XeStrata xe0.1.43.1-1`, `upstream v0.1.41`), marked ✅ where XeStrata is faster and ❌ where it is slower: prefill as a ratio (`✅ 2.1 倍`, `✅ ×2.1`), decode as a percentage (`✅ +14%`; slower: `❌ −3%`).
-Gyro-M's rows, from `gyro-m/`'s medians, come after IQ3_XXS's in the same generate table (`Gyro-M 32K`, `Gyro-M 1K`).
+Sync-M's rows, from `sync-m/`'s medians, come after IQ3_XXS's in the same generate table (`Sync-M 32K`, `Sync-M 1K`).
 Within ±1% (either way) the two count as equal: `≒ 同等（−0.1%）` / `≈ equal (−0.1%)`, for prefill as well.
 A value upstream was stopped in is 計測不能（低速） / not measurable (too slow), its difference `✅`, with the line saying upstream was stopped at 10 tok/s or less; a value that does not fit stays `-`.
 Above each GPU's tables: the GPU (and its memory) and which build of upstream it ran (`sycl/`, CUDA, HIP).
-Each table has a heading line with its temperature: **generate**（温度 0、トークン/秒） / **generate** (temperature 0, tokens/s), and **serve と通常使用**（温度 0.7） / **serve and everyday use** (temperature 0.7).
+Each table has a heading line with its temperature: **generate**（温度 0、トークン/秒） / **generate** (temperature 0, tokens/s), **serve と通常使用**（温度 0.7） / **serve and everyday use** (temperature 0.7), and **Qwen3.8-27B YASAKANI + Loop + QSA**（温度 0、トークン/秒、XeStrata 単独） / **Qwen3.8-27B YASAKANI + Loop + QSA** (temperature 0, tokens/s, XeStrata only).
 
 ```markdown
 **AMD Radeon RX 9060 XT (16 GB)**: upstream v0.1.41 は HIP 版
@@ -309,40 +291,34 @@ Equal there is the upstream merge's check (`judge.py`): prefill within ±1%, the
 | agent decode (tok/s) | 46.2 | 45.0 | ≒ 同等（+3%） |
 ```
 
-Below that, its image table from `image/`'s and `image-mage/`'s medians: a row per model and engine (XeStrata, upstream, ComfyUI's int8 and bf16), with the seconds of an image, of its sampling and of its VAE, which build each engine ran (its backend and the weights), and the difference of the image's seconds against XeStrata's as a ratio of the times, the other's over XeStrata's (`✅ 1.8 倍` / `✅ ×1.8` where XeStrata is faster; slower: `❌ 0.93 倍` / `❌ ×0.93`), within ±1% equal.
-A time that was not measured is `-` (ComfyUI's VAE); upstream's Mage-Flow-Turbo is upstream にない / not in upstream.
-Only upstream decides whether the release goes out (a release slower than upstream is not published): ComfyUI's rows are shown as they are.
+Below that, its Qwen3.8-27B YASAKANI + Loop + QSA table from `qwen38-27b-yskn-loop-qsa/`'s medians (1K, 4K, 32K; naming whether `quality` or `light` was run):
 
 ```markdown
-**画像の生成**（1024×1024、秒）
+**Qwen3.8-27B YASAKANI + Loop + QSA**（温度 0、トークン/秒、XeStrata 単独）
 
-| モデル | エンジン | 1 枚 | サンプリング | VAE | XeStrata との差（1 枚） |
-| --- | --- | ---: | ---: | ---: | --- |
-| Qwen-Image-2.1-Turbo（8 ステップ） | XeStrata xe0.2.2-1（Q8_0） | 7.7 | 6.9 | 0.4 | |
-| | upstream v0.2.2（Vulkan、Q8_0） | 51.6 | 46.2 | 3.0 | ✅ 6.7 倍 |
-| | ComfyUI 7a28332（int8） | 9.7 | 8.1 | - | ✅ 1.3 倍 |
-| Mage-Flow-Turbo（4 ステップ） | XeStrata xe0.2.2-1（FP16） | 1.9 | 1.7 | 0.1 | |
-| | upstream v0.2.2 | upstream にない | | | |
-| | ComfyUI 7a28332（int8） | 1.9 | 1.5 | - | ≒ 同等（+0.5%） |
-| | ComfyUI 7a28332（bf16） | 0.8 | 0.5 | - | ❌ 0.42 倍 |
+| 量子化・長さ | prefill (tok/s) | decode (tok/s) |
+| --- | ---: | ---: |
+| quality 1K | 1,200 | 35.0 |
+| quality 4K | 1,800 | 34.0 |
+| quality 32K | 2,100 | 30.0 |
 ```
 
 Right after the section's opening lines, once (not repeated for each GPU), one note in each language section, with the temperatures and what counts as equal:
 
 ```markdown
 > [!NOTE]
-> - **generate**：温度 0（greedy）。差が ±1% 以内なら ≒ 同等です。
+> - **generate**（IQ3_XXS・Sync-M）：温度 0（greedy）。差が ±1% 以内なら ≒ 同等です。
 > - **serve と通常使用**：温度 0.7 で、それぞれのエンジンが自分の文を書くので、1 回ごとに中央値から 10% 前後ずれることがあります。差が prefill は ±1% 以内、待ち・decode・最初のトークンは ±5% 以内なら ≒ 同等です。
-> - **画像の生成**：決まったプロンプトと種で 1 枚ずつ作った時間です。XeStrata と upstream はそれぞれの setup がその GPU に選ぶ作り方で、ComfyUI は起動して 1 枚作った後の 2 枚目です。差が ±1% 以内なら ≒ 同等です。
-> - どれも、交互に 2 回ずつ測った中央値です。
+> - **Qwen3.8-27B YASAKANI + Loop + QSA**：温度 0（greedy）、XeStrata 単独計測（12 GB カードは `light`、16 GB 以上は `quality`）。
+> - どれも、2 回ずつ測った中央値です（比較項目は交互実行）。
 ```
 
 ```markdown
 > [!NOTE]
-> - **generate**: temperature 0 (greedy). Within ±1% counts as ≈ equal.
+> - **generate** (IQ3_XXS, Sync-M): temperature 0 (greedy). Within ±1% counts as ≈ equal.
 > - **serve and everyday use**: temperature 0.7, each engine writing its own text, so a run can land about 10% off the median. Within ±1% for prefill and ±5% for the wait, decode and first token counts as ≈ equal.
-> - **image generation**: the time of an image from a fixed prompt and seed: XeStrata and upstream as their own setups set them up on the GPU, ComfyUI the second image after its start. Within ±1% counts as ≈ equal.
-> - All are the median of two alternating runs.
+> - **Qwen3.8-27B YASAKANI + Loop + QSA**: temperature 0 (greedy), XeStrata only (`light` on 12 GB cards, `quality` on 16 GB+ cards).
+> - All are the median of two runs (alternating where compared with upstream).
 ```
 
 ```sh
