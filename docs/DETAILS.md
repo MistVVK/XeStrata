@@ -49,9 +49,13 @@ The engine stayed resident and each request started without conversation reuse. 
 | Arc Pro B70 · Qwen3.6-35B-A3B | 32K warm + 96 decode | 7,950.3 |
 | Arc Pro B70 · Qwen3.8-27B | 1K cold / 4K warm | 1,800.8 / 1,756.6 |
 | Arc Pro B70 · Inkling-2-Mini | 3,562 warm | 2,570.0 |
+| RTX 4070 · Qwen3.5-9B | 1K / 4K / 32K warm | 177.2 / 573.9 / 5,660.1 |
+| RTX 4070 · Flash-Next | 1K / 32K warm | 2,108.0 / 16,320.5 |
 | RX 9060 XT · Flash-Next | 32K warm | 24,161.5 |
 | RX 9060 XT · Qwen3.8-27B | 1K cold / 4K warm | 3,329.9 / 3,097.5 |
 | RX 9060 XT · Inkling-2-Mini | 3,562 warm | 3,624.4 |
+
+In a separate B70 run with external MTP weights and `--spec 4`, Flash-Next's 32K warm prefill took 14,444.5 ms with greedy and 14,429.7 ms at temperature 1. Decode over the next 96 tokens ran at 74.15 and 67.43 tokens/s, respectively. The Flash-Next runs in the table did not load external MTP weights. Qwen3.5-9B on the RTX 4070 uses Q4_K_M.
 
 On the RX 9060 XT, Flash-Next with `--kv-grow` read 32K → 1K → 32K. The last 32K took 21,750.6–21,783.7 ms with `XESTRATA_VMM_HOME_PIN=0` and 21,755.4–21,759.7 ms with `=1`. All four output tokens matched for each request; expert slots were moved and returned only with `=0`.
 
