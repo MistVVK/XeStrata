@@ -159,7 +159,7 @@ def main() -> None:
         cmake_args.append(f"-DCMAKE_PREFIX_PATH={a.rocm_prefix}")
     run(cmake_args)
     run(["cmake", "--build", str(eng_build), "--target",
-         "strata", "strata-image", "strata-vision", "onemath_backend_libs", "-j", str(a.jobs)])
+         "strata", "strata-device", "strata-image", "strata-vision", "onemath_backend_libs", "-j", str(a.jobs)])
 
     rocm_lic = build / "rocm-texts"
     collect_rocm_licenses(a.distro, a.rocm_prefix, rocm_lic)
