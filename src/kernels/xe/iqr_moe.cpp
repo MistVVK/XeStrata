@@ -23,6 +23,7 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/matrix_report.hpp"
+#include "strata/kernels/xe/streaming_load.hpp"
 #include "strata/platform/env.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_iqr_moe
 #include "strata/kernels/device_arch_tag.hpp"
@@ -45,6 +46,81 @@ namespace mx = sycl::ext::oneapi::experimental::matrix;
 namespace syclex = sycl::ext::oneapi::experimental;
 namespace xe = strata::kernels::xe;
 using namespace xe_detail;
+
+bool ab_flag_enabled(const char* name) noexcept {
+    if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] == '0' && all[1] == '\0') {
+        return false;
+    }
+    const char* v = strata::env_get(name);
+    return v == nullptr || v[0] == '\0' || !(v[0] == '0' && v[1] == '\0');
+}
+
+bool ab_iqr_stream_enabled() noexcept {
+    static const bool on = ab_flag_enabled("AB_IQR_STREAM");
+    return on;
+}
+
+bool ab_iqr_w2_fuse_enabled() noexcept {
+    static const bool on = ab_flag_enabled("AB_IQR_W2_FUSE");
+    return on;
+}
+
+bool ab_iqr_gather_enabled() noexcept {
+    static const bool on = ab_flag_enabled("AB_IQR_GATHER");
+    return on;
+}
+
+template<int B, bool IS_TRELLIS, bool STREAM>
+inline RawUnit<B, IS_TRELLIS> fetch_unit_opt(const uint32_t* w_u32, uint32_t nkb, uint32_t run_tiles, uint32_t rt,
+                                             uint32_t kb, uint32_t lane, bool live) noexcept {
+    if constexpr (!STREAM) {
+        return fetch_unit<B, IS_TRELLIS>(w_u32, nkb, run_tiles, rt, kb, lane, live);
+    } else {
+        RawUnit<B, IS_TRELLIS> r{};
+        if (!live) return r;
+        constexpr int kUdw = unit_dwords(B);
+        constexpr int kN4 = B / 2;
+        const uint32_t* unit =
+            w_u32 + (static_cast<size_t>(rt) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
+                        static_cast<size_t>(kUdw);
+#pragma unroll
+        for (int g = 0; g < kN4; ++g) {
+            const size_t off = (static_cast<size_t>(g) * 32u + static_cast<size_t>(lane)) * 4u;
+            const uint64_t lo = xe::streaming_load<uint64_t>(reinterpret_cast<const uint64_t*>(unit + off));
+            const uint64_t hi = xe::streaming_load<uint64_t>(reinterpret_cast<const uint64_t*>(unit + off + 2u));
+            r.d[4 * g + 0] = static_cast<uint32_t>(lo);
+            r.d[4 * g + 1] = static_cast<uint32_t>(lo >> 32);
+            r.d[4 * g + 2] = static_cast<uint32_t>(hi);
+            r.d[4 * g + 3] = static_cast<uint32_t>(hi >> 32);
+        }
+        if constexpr ((B & 1) != 0) {
+            const size_t off = static_cast<size_t>(kN4) * 128u + static_cast<size_t>(lane) * 2u;
+            const uint64_t v64 = xe::streaming_load<uint64_t>(reinterpret_cast<const uint64_t*>(unit + off));
+            r.d[4 * kN4 + 0] = static_cast<uint32_t>(v64);
+            r.d[4 * kN4 + 1] = static_cast<uint32_t>(v64 >> 32);
+        }
+        if constexpr (IS_TRELLIS) {
+            if (run_tiles == 1u) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int pdw = (e * 16 * B) >> 5;
+                    r.p[e] = r.d[pdw];
+                }
+            } else {
+                const uint32_t rp = (rt % run_tiles == 0u) ? (rt + run_tiles - 1u) : (rt - 1u);
+                const uint32_t* up =
+                    w_u32 + (static_cast<size_t>(rp) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
+                                static_cast<size_t>(kUdw);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int pdw = (e * 16 * B) >> 5;
+                    r.p[e] = xe::streaming_load<uint32_t>(&up[unit_dword_index(B, static_cast<int>(lane), pdw)]);
+                }
+            }
+        }
+        return r;
+    }
+}
 
 #if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
 #define IQR_MOE_JOINT 0
@@ -766,7 +842,7 @@ struct MoeGatherActKernel {
 // 2. Direct Decode Split-K 0-LUT DP4a MoE GEMV (T = 1..16)
 // ============================================================================
 
-template<int B, bool ROW_F32, int KW, int SG>
+template<int B, bool ROW_F32, int KW, int SG, bool STREAM = false>
 struct IqrMoeDirectMadKernel {
     static constexpr int kWg = KW * SG;
     static constexpr int kVlanesPerLane = 32 / SG;
@@ -826,8 +902,8 @@ struct IqrMoeDirectMadKernel {
 #pragma unroll
             for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                 const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                cur[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave), vlane,
-                                              static_cast<uint32_t>(wave) < c.nkb);
+                cur[vl] = fetch_unit_opt<B, true, STREAM>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave),
+                                                          vlane, static_cast<uint32_t>(wave) < c.nkb);
             }
 
             for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
@@ -835,8 +911,8 @@ struct IqrMoeDirectMadKernel {
 #pragma unroll
                     for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                         const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                        nxt[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb + static_cast<uint32_t>(KW),
-                                                      vlane, true);
+                        nxt[vl] = fetch_unit_opt<B, true, STREAM>(c.w_u32, c.nkb, c.run_tiles, rt,
+                                                                  kb + static_cast<uint32_t>(KW), vlane, true);
                     }
                 }
                 const float as = eval_act_scale(c, xs, static_cast<int>(tok), kb);
@@ -901,6 +977,173 @@ struct IqrMoeDirectMadKernel {
     }
 };
 
+// Fused W2 Down + Router-weighted Combine + optional Shared/Residual epilogue for T == 1 / small-T decode.
+// One work-group owns one 16-row output tile `rt` for token `t`, loops over all `top_k` active experts, accumulates
+// `router_w[s] * W2_k * h_q[s]` in registers, and performs a single sub-group + SLM reduction and a single write to
+// `out`, eliminating `dn_out` DRAM round-trips and the separate Combine launch (zero atomics, deterministic order).
+template<int B, bool ROW_F32, int KW, int SG, bool BF16_OUT, bool STREAM = false>
+struct IqrMoeDirectMadFusedCombineKernel {
+    static constexpr int kWg = KW * SG;
+    static constexpr int kVlanesPerLane = 32 / SG;
+    MoeWeightsDev w;
+    const int8_t* xq;
+    const float* xs;
+    const int32_t* expert_ids;
+    const float* router_w;
+    const void* shared;
+    const float* shared_gate;
+    void* out;
+    int64_t ld_out;
+    uint32_t T;
+    uint32_t top_k;
+    bool add_out;
+    sycl::local_accessor<float, 1> s_red;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const uint32_t n_rt = w.N / 16u;
+            const uint32_t gid = static_cast<uint32_t>(it.get_group(0));
+            const uint32_t t = gid / n_rt;
+            if (t >= T) return;
+            const uint32_t rt = gid - t * n_rt;
+            const uint32_t row0 = rt * 16u;
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int wave = static_cast<int>(sg.get_group_linear_id());
+
+            float acc_tot[16];
+#pragma unroll
+            for (int q = 0; q < 16; ++q) acc_tot[q] = 0.0f;
+
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                const uint32_t s = t * top_k + k;
+                const int32_t e = expert_ids[s];
+                DevCtx c{};
+                if (!resolve_expert_dev(w, e, c)) continue;
+
+                const float rw_k = router_w[s];
+                const uint32_t st_mask = (1u << c.state_bits) - 1u;
+                const uint32_t a24 = c.mad_a24;
+                const uint32_t mb = c.mad_b;
+
+                float acc_k[16];
+                if constexpr (ROW_F32) {
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) acc_k[q] = 0.0f;
+                }
+
+                RawUnit<B, true> cur[kVlanesPerLane];
+                RawUnit<B, true> nxt[kVlanesPerLane];
+#pragma unroll
+                for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                    const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                    cur[vl] = fetch_unit_opt<B, true, STREAM>(c.w_u32, c.nkb, c.run_tiles, rt,
+                                                              static_cast<uint32_t>(wave), vlane,
+                                                              static_cast<uint32_t>(wave) < c.nkb);
+                }
+
+                for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+                    if (kb + static_cast<uint32_t>(KW) < c.nkb) {
+#pragma unroll
+                        for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                            const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                            nxt[vl] = fetch_unit_opt<B, true, STREAM>(c.w_u32, c.nkb, c.run_tiles, rt,
+                                                                      kb + static_cast<uint32_t>(KW), vlane, true);
+                        }
+                    }
+                    const float as = eval_act_scale(c, xs, static_cast<int>(s), kb);
+                    const float cf_as =
+                        ROW_F32 ? (eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) * as) : (as * rw_k);
+
+#pragma unroll
+                    for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                        const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                        uint32_t cw[4][RawUnit<B, true>::NW];
+                        uint32_t mw[4][RawUnit<B, true>::NW];
+                        build_trellis_columns<B>(cur[vl], cw);
+                        build_trellis_mids<B>(cw, mw);
+
+                        const size_t xoff = static_cast<size_t>(s) * static_cast<size_t>(c.K) +
+                                            static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
+                        const uint32_t xv = *reinterpret_cast<const uint32_t*>(xq + xoff);
+                        const int xsum = xe::dp4a(static_cast<int>(xv), 0x7E7E7E7E, 0);
+                        uint32_t xs_rep[4];
+#pragma unroll
+                        for (int e4 = 0; e4 < 4; ++e4) xs_rep[e4] = splat_byte(xv, static_cast<uint32_t>(e4));
+
+                        dispatch_mad24(a24, [&](auto mad24_tag) {
+                            constexpr bool kM24 = decltype(mad24_tag)::value;
+#pragma unroll
+                            for (int q = 0; q < 16; ++q) {
+                                const int r_loc = 15 - q;
+                                int d = -xsum;
+#pragma unroll
+                                for (int e4 = 0; e4 < 4; ++e4) {
+                                    const uint32_t h =
+                                        mad_hash_t<kM24>(trellis_state_fast<B>(cw, mw, q, e4, st_mask), a24, mb);
+                                    d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
+                                }
+                                if constexpr (ROW_F32) {
+                                    acc_k[r_loc] = sycl::fma(static_cast<float>(d), cf_as, acc_k[r_loc]);
+                                } else {
+                                    const float sc =
+                                        eval_fold_scale_dyn(c, row0 + static_cast<uint32_t>(r_loc), kb) * cf_as;
+                                    acc_tot[r_loc] = sycl::fma(static_cast<float>(d), sc, acc_tot[r_loc]);
+                                }
+                            }
+                        });
+                        cur[vl] = nxt[vl];
+                    }
+                }
+
+                if constexpr (ROW_F32) {
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) {
+                        const float rsc =
+                            rw_k * eval_row_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0 + static_cast<uint32_t>(q));
+                        acc_tot[q] = sycl::fma(acc_k[q], rsc, acc_tot[q]);
+                    }
+                }
+            }
+
+            const float rv = reduce16_rows<SG>(sg, lane, acc_tot);
+            if constexpr (SG == 32) {
+                if ((lane & 1) == 0) s_red[static_cast<size_t>(wave) * 16u + static_cast<size_t>(lane >> 1)] = rv;
+            } else {
+                s_red[static_cast<size_t>(wave) * 16u + static_cast<size_t>(lane)] = rv;
+            }
+            sycl::group_barrier(it.get_group());
+
+            if (tid < 16) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int wv = 0; wv < KW; ++wv) sum += s_red[static_cast<size_t>(wv) * 16u + static_cast<size_t>(tid)];
+                const uint32_t r = row0 + static_cast<uint32_t>(tid);
+                const size_t ooff = static_cast<size_t>(t) * static_cast<size_t>(ld_out) + static_cast<size_t>(r);
+                if (add_out) {
+                    if constexpr (BF16_OUT) sum += dev_f32_from_bf16(static_cast<const uint16_t*>(out)[ooff]);
+                    else sum += static_cast<const float*>(out)[ooff];
+                }
+                if (shared != nullptr) {
+                    const float sh_scale =
+                        shared_gate != nullptr ? (1.0f / (1.0f + sycl::exp(-shared_gate[t]))) : 1.0f;
+                    const size_t soff = static_cast<size_t>(t) * static_cast<size_t>(w.N) + static_cast<size_t>(r);
+                    const float sv = BF16_OUT ? dev_f32_from_bf16(static_cast<const uint16_t*>(shared)[soff])
+                                              : static_cast<const float*>(shared)[soff];
+                    sum = sycl::fma(sv, sh_scale, sum);
+                }
+                if constexpr (BF16_OUT) static_cast<uint16_t*>(out)[ooff] = dev_bf16_from_f32(sum);
+                else static_cast<float*>(out)[ooff] = sum;
+            }
+        }
+    }
+};
+
+template<bool STREAM = false>
 struct IqrMoeDirectI8Kernel {
     static constexpr int kWg = 128;  // 4 rows/WG x 32 lanes
     MoeWeightsDev w;
@@ -949,7 +1192,7 @@ struct IqrMoeDirectI8Kernel {
             const float* xsr = xs + static_cast<size_t>(tok) * static_cast<size_t>(ngrp);
             for (uint32_t g = 0u; g < ngrp; ++g) {
                 const size_t off = static_cast<size_t>(g) * 128u + static_cast<size_t>(lane) * 4u;
-                const int wv = *reinterpret_cast<const int*>(w8 + off);
+                const int wv = xe::load_weight<STREAM>(reinterpret_cast<const int*>(w8 + off));
                 const int xv = *reinterpret_cast<const int*>(xr + off);
                 const int d = xe::dp4a(wv, xv, 0);
                 acc = sycl::fma(static_cast<float>(d), dev_f32_from_bf16(sr[g]) * xsr[g], acc);
@@ -961,10 +1204,10 @@ struct IqrMoeDirectI8Kernel {
             const float* xsr = xs + static_cast<size_t>(tok) * static_cast<size_t>(ngrp);
             for (uint32_t g = 0u; g < ngrp; ++g) {
                 const size_t off = static_cast<size_t>(g) * 256u + static_cast<size_t>(lane) * 8u;
-                const u32x2 wv = *reinterpret_cast<const u32x2*>(w8 + off);
+                const uint64_t w64 = xe::load_weight<STREAM>(reinterpret_cast<const uint64_t*>(w8 + off));
                 const u32x2 xv = *reinterpret_cast<const u32x2*>(xr + off);
-                int d = xe::dp4a(static_cast<int>(wv[0]), static_cast<int>(xv[0]), 0);
-                d = xe::dp4a(static_cast<int>(wv[1]), static_cast<int>(xv[1]), d);
+                int d = xe::dp4a(static_cast<int>(static_cast<uint32_t>(w64)), static_cast<int>(xv[0]), 0);
+                d = xe::dp4a(static_cast<int>(static_cast<uint32_t>(w64 >> 32)), static_cast<int>(xv[1]), d);
                 acc = sycl::fma(static_cast<float>(d), static_cast<float>(sr[g]) * r_s2 * xsr[g], acc);
             }
         }
@@ -973,7 +1216,7 @@ struct IqrMoeDirectI8Kernel {
     }
 };
 
-template<int B, int KIND_V>
+template<int B, int KIND_V, bool STREAM = false>
 struct IqrMoeDirectLutKernel {
     static constexpr int KW = 4;
     static constexpr int kWg = KW * 32;
@@ -1034,7 +1277,7 @@ struct IqrMoeDirectLutKernel {
 
         for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
             const auto raw =
-                fetch_unit<B, IS_TR>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane), true);
+                fetch_unit_opt<B, IS_TR, STREAM>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane), true);
             uint32_t wt[16];
             if constexpr (IS_TR) decode_trellis_unit_i8<B, false>(raw, c, lut_ptr, wt);
             else decode_scalar_unit_i8<B, IS_ZERO>(raw, c, lut_ptr, rt, kb, wt);
@@ -2773,11 +3016,11 @@ void validate_weights(const MoeExpertWeights& w, const char* what) {
     }
 }
 
-template<int B, bool ROW_F32, int SG>
+template<int B, bool ROW_F32, int SG, bool STREAM = false>
 sycl::event submit_direct_mad(sycl::queue& q, const MoeWeightsDev& w, const int8_t* xq, const float* xs,
                               const int32_t* expert_ids, float* y_f32, uint16_t* y_bf16, int64_t ldy, uint32_t n_slots,
                               uint32_t top_k, bool a_sorted, bool zero_missing) {
-    using K_t = IqrMoeDirectMadKernel<B, ROW_F32, 4, SG>;
+    using K_t = IqrMoeDirectMadKernel<B, ROW_F32, 4, SG, STREAM>;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> s_red(sycl::range<1>(size_t{4} * size_t{16}), h);
         const size_t groups = static_cast<size_t>(n_slots) * static_cast<size_t>(w.N / 16u);
@@ -2790,26 +3033,31 @@ sycl::event submit_direct_mad(sycl::queue& q, const MoeWeightsDev& w, const int8
 template<int B>
 sycl::event dispatch_direct_mad(sycl::queue& q, const MoeWeightsDev& w, const int8_t* xq, const float* xs,
                                 const int32_t* expert_ids, float* y_f32, uint16_t* y_bf16, int64_t ldy,
-                                uint32_t n_slots, uint32_t top_k, bool a_sorted, bool zero_missing) {
+                                uint32_t n_slots, uint32_t top_k, bool a_sorted, bool zero_missing, bool stream_w) {
     const int sg = pick_gemv_sg(q.get_device());
     const bool rf32 = (w.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32));
-    if (sg == 16) {
-        return rf32 ? submit_direct_mad<B, true, 16>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                                     a_sorted, zero_missing)
-                    : submit_direct_mad<B, false, 16>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                                      a_sorted, zero_missing);
-    }
-    return rf32 ? submit_direct_mad<B, true, 32>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k, a_sorted,
-                                                 zero_missing)
-                : submit_direct_mad<B, false, 32>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                                  a_sorted, zero_missing);
+    auto go = [&](auto st_tag) {
+        constexpr bool kSt = decltype(st_tag)::value;
+        if (sg == 16) {
+            return rf32
+                       ? submit_direct_mad<B, true, 16, kSt>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots,
+                                                             top_k, a_sorted, zero_missing)
+                       : submit_direct_mad<B, false, 16, kSt>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots,
+                                                              top_k, a_sorted, zero_missing);
+        }
+        return rf32 ? submit_direct_mad<B, true, 32, kSt>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
+                                                          a_sorted, zero_missing)
+                    : submit_direct_mad<B, false, 32, kSt>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
+                                                           a_sorted, zero_missing);
+    };
+    return stream_w ? go(std::true_type{}) : go(std::false_type{});
 }
 
-template<int B, int KIND_V>
+template<int B, int KIND_V, bool STREAM = false>
 sycl::event submit_direct_lut(sycl::queue& q, const MoeWeightsDev& w, const int8_t* xq, const float* xs,
                               const int32_t* expert_ids, float* y_f32, uint16_t* y_bf16, int64_t ldy, uint32_t n_slots,
                               uint32_t top_k, bool a_sorted, bool zero_missing) {
-    using K_t = IqrMoeDirectLutKernel<B, KIND_V>;
+    using K_t = IqrMoeDirectLutKernel<B, KIND_V, STREAM>;
     const size_t lut_n = (KIND_V == static_cast<int>(Kind::TrellisLut))
                              ? (size_t{1} << w.state_bits)
                              : (KIND_V == static_cast<int>(Kind::ScalarTable) ? 256u : 4u);
@@ -2826,17 +3074,23 @@ sycl::event submit_direct_lut(sycl::queue& q, const MoeWeightsDev& w, const int8
 template<int B>
 sycl::event dispatch_direct_lut(sycl::queue& q, const MoeWeightsDev& w, const int8_t* xq, const float* xs,
                                 const int32_t* expert_ids, float* y_f32, uint16_t* y_bf16, int64_t ldy,
-                                uint32_t n_slots, uint32_t top_k, bool a_sorted, bool zero_missing) {
-    if (w.kind == static_cast<uint32_t>(Kind::TrellisLut)) {
-        return submit_direct_lut<B, static_cast<int>(Kind::TrellisLut)>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy,
-                                                                        n_slots, top_k, a_sorted, zero_missing);
-    }
-    if (w.kind == static_cast<uint32_t>(Kind::ScalarTable)) {
-        return submit_direct_lut<B, static_cast<int>(Kind::ScalarTable)>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy,
-                                                                         n_slots, top_k, a_sorted, zero_missing);
-    }
-    return submit_direct_lut<B, static_cast<int>(Kind::Zero)>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots,
-                                                              top_k, a_sorted, zero_missing);
+                                uint32_t n_slots, uint32_t top_k, bool a_sorted, bool zero_missing, bool stream_w) {
+    auto go = [&](auto st_tag) {
+        constexpr bool kSt = decltype(st_tag)::value;
+        if (w.kind == static_cast<uint32_t>(Kind::TrellisLut)) {
+            return submit_direct_lut<B, static_cast<int>(Kind::TrellisLut), kSt>(q, w, xq, xs, expert_ids, y_f32,
+                                                                                 y_bf16, ldy, n_slots, top_k, a_sorted,
+                                                                                 zero_missing);
+        }
+        if (w.kind == static_cast<uint32_t>(Kind::ScalarTable)) {
+            return submit_direct_lut<B, static_cast<int>(Kind::ScalarTable), kSt>(q, w, xq, xs, expert_ids, y_f32,
+                                                                                  y_bf16, ldy, n_slots, top_k, a_sorted,
+                                                                                  zero_missing);
+        }
+        return submit_direct_lut<B, static_cast<int>(Kind::Zero), kSt>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy,
+                                                                       n_slots, top_k, a_sorted, zero_missing);
+    };
+    return stream_w ? go(std::true_type{}) : go(std::false_type{});
 }
 
 void launch_moe_direct_impl(const MoeExpertWeights& w, const int8_t* xq, const float* xs, const MoeDirectRoute& route,
@@ -2849,38 +3103,42 @@ void launch_moe_direct_impl(const MoeExpertWeights& w, const int8_t* xq, const f
     const MoeWeightsDev wd = make_weights_dev(w);
     const uint32_t n_slots = static_cast<uint32_t>(route.T) * static_cast<uint32_t>(route.top_k);
     const uint32_t top_k = static_cast<uint32_t>(route.top_k);
+    const bool stream_w = (route.T == 1) && ab_iqr_stream_enabled();
     sycl::event ev;
     if (w.mat.form.kind == Kind::SignedI8) {
-        using K_t = IqrMoeDirectI8Kernel;
         const size_t groups = static_cast<size_t>(n_slots) * static_cast<size_t>((wd.N + 3u) / 4u);
-        ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
-                            K_t{wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k, route.a_sorted,
-                                route.zero_missing});
+        auto go_i8 = [&](auto st_tag) {
+            using K_t = IqrMoeDirectI8Kernel<decltype(st_tag)::value>;
+            return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                  K_t{wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k, route.a_sorted,
+                                      route.zero_missing});
+        };
+        ev = stream_w ? go_i8(std::true_type{}) : go_i8(std::false_type{});
     } else if (w.mat.form.kind == Kind::TrellisMad) {
         switch (w.mat.form.bits) {
             case 2:
                 ev = dispatch_direct_mad<2>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 3:
                 ev = dispatch_direct_mad<3>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 4:
                 ev = dispatch_direct_mad<4>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 5:
                 ev = dispatch_direct_mad<5>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 6:
                 ev = dispatch_direct_mad<6>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 7:
                 ev = dispatch_direct_mad<7>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             default: throw core::DeviceError("iqr::moe_gemm_direct: unsupported TrellisMad bit width");
         }
@@ -2888,32 +3146,115 @@ void launch_moe_direct_impl(const MoeExpertWeights& w, const int8_t* xq, const f
         switch (w.mat.form.bits) {
             case 2:
                 ev = dispatch_direct_lut<2>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 3:
                 ev = dispatch_direct_lut<3>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 4:
                 ev = dispatch_direct_lut<4>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 5:
                 ev = dispatch_direct_lut<5>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 6:
                 ev = dispatch_direct_lut<6>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             case 7:
                 ev = dispatch_direct_lut<7>(q, wd, xq, xs, route.expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                            route.a_sorted, route.zero_missing);
+                                            route.a_sorted, route.zero_missing, stream_w);
                 break;
             default: throw core::DeviceError("iqr::moe_gemm_direct: unsupported bit width");
         }
     }
     finish_launch(stream, ev, "iqr_moe_gemm_direct");
+}
+
+template<int B, bool ROW_F32, int SG, bool BF16_OUT, bool STREAM = false>
+sycl::event submit_direct_mad_fused_combine(sycl::queue& q, const MoeWeightsDev& w, const int8_t* xq, const float* xs,
+                                            const int32_t* expert_ids, const float* router_w, const void* shared,
+                                            const float* shared_gate, void* out, int64_t ld_out, uint32_t T,
+                                            uint32_t top_k, bool add_out) {
+    using K_t = IqrMoeDirectMadFusedCombineKernel<B, ROW_F32, 4, SG, BF16_OUT, STREAM>;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_red(sycl::range<1>(size_t{4} * size_t{16}), h);
+        const size_t groups = static_cast<size_t>(T) * static_cast<size_t>(w.N / 16u);
+        h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                       K_t{w, xq, xs, expert_ids, router_w, shared, shared_gate, out, ld_out, T, top_k, add_out,
+                           s_red});
+    });
+}
+
+template<int B, bool BF16_OUT>
+sycl::event dispatch_direct_mad_fused_combine(sycl::queue& q, const MoeWeightsDev& w, const int8_t* xq, const float* xs,
+                                              const int32_t* expert_ids, const float* router_w, const void* shared,
+                                              const float* shared_gate, void* out, int64_t ld_out, uint32_t T,
+                                              uint32_t top_k, bool add_out, bool stream_w) {
+    const int sg = pick_gemv_sg(q.get_device());
+    const bool rf32 = (w.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32));
+    auto go = [&](auto st_tag) {
+        constexpr bool kSt = decltype(st_tag)::value;
+        if (sg == 16) {
+            return rf32 ? submit_direct_mad_fused_combine<B, true, 16, BF16_OUT, kSt>(
+                              q, w, xq, xs, expert_ids, router_w, shared, shared_gate, out, ld_out, T, top_k, add_out)
+                        : submit_direct_mad_fused_combine<B, false, 16, BF16_OUT, kSt>(
+                              q, w, xq, xs, expert_ids, router_w, shared, shared_gate, out, ld_out, T, top_k, add_out);
+        }
+        return rf32 ? submit_direct_mad_fused_combine<B, true, 32, BF16_OUT, kSt>(
+                          q, w, xq, xs, expert_ids, router_w, shared, shared_gate, out, ld_out, T, top_k, add_out)
+                    : submit_direct_mad_fused_combine<B, false, 32, BF16_OUT, kSt>(
+                          q, w, xq, xs, expert_ids, router_w, shared, shared_gate, out, ld_out, T, top_k, add_out);
+    };
+    return stream_w ? go(std::true_type{}) : go(std::false_type{});
+}
+
+template<bool BF16_OUT>
+void launch_moe_direct_fused_combine_impl(const MoeExpertWeights& w, const int8_t* xq, const float* xs,
+                                          const int32_t* expert_ids, const float* router_w, int T, int top_k,
+                                          const void* shared, const float* shared_gate, void* out, int64_t ld_out,
+                                          bool add_out, void* stream) {
+    auto& q = queue_for(stream);
+    const MoeWeightsDev wd = make_weights_dev(w);
+    const bool stream_w = (T == 1) && ab_iqr_stream_enabled();
+    sycl::event ev;
+    switch (w.mat.form.bits) {
+        case 2:
+            ev = dispatch_direct_mad_fused_combine<2, BF16_OUT>(q, wd, xq, xs, expert_ids, router_w, shared,
+                                                                shared_gate, out, ld_out, static_cast<uint32_t>(T),
+                                                                static_cast<uint32_t>(top_k), add_out, stream_w);
+            break;
+        case 3:
+            ev = dispatch_direct_mad_fused_combine<3, BF16_OUT>(q, wd, xq, xs, expert_ids, router_w, shared,
+                                                                shared_gate, out, ld_out, static_cast<uint32_t>(T),
+                                                                static_cast<uint32_t>(top_k), add_out, stream_w);
+            break;
+        case 4:
+            ev = dispatch_direct_mad_fused_combine<4, BF16_OUT>(q, wd, xq, xs, expert_ids, router_w, shared,
+                                                                shared_gate, out, ld_out, static_cast<uint32_t>(T),
+                                                                static_cast<uint32_t>(top_k), add_out, stream_w);
+            break;
+        case 5:
+            ev = dispatch_direct_mad_fused_combine<5, BF16_OUT>(q, wd, xq, xs, expert_ids, router_w, shared,
+                                                                shared_gate, out, ld_out, static_cast<uint32_t>(T),
+                                                                static_cast<uint32_t>(top_k), add_out, stream_w);
+            break;
+        case 6:
+            ev = dispatch_direct_mad_fused_combine<6, BF16_OUT>(q, wd, xq, xs, expert_ids, router_w, shared,
+                                                                shared_gate, out, ld_out, static_cast<uint32_t>(T),
+                                                                static_cast<uint32_t>(top_k), add_out, stream_w);
+            break;
+        case 7:
+            ev = dispatch_direct_mad_fused_combine<7, BF16_OUT>(q, wd, xq, xs, expert_ids, router_w, shared,
+                                                                shared_gate, out, ld_out, static_cast<uint32_t>(T),
+                                                                static_cast<uint32_t>(top_k), add_out, stream_w);
+            break;
+        default: throw core::DeviceError("iqr::moe_gemm_direct_fused: unsupported TrellisMad bit width");
+    }
+    finish_launch(stream, ev, "iqr_moe_direct_fused_combine");
 }
 
 template<class KT>
@@ -3368,22 +3709,34 @@ void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeig
     if (use_direct) {
         MoeDirectRoute r_gu{expert_ids, T, top_k, false, false};
         MoeDirectRoute r_dn{expert_ids, T, top_k, true, false};
+        const bool fuse_w2 = ab_iqr_w2_fuse_enabled() && dn.mat.form.kind == Kind::TrellisMad &&
+                             dn.mat.form.bits >= 2 && dn.mat.form.bits <= 7;
         if constexpr (BF16_IO) {
             launch_moe_direct_impl(gu, xq, xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows, stream);
             launch_moe_act_had_quant_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q,
                                                 h_s, stream, expert_ids, n_expert, gu.res_slot, gu.fallback_blobs);
-            launch_moe_direct_impl(dn, h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden, stream);
-            launch_moe_combine_impl<true>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out, stream,
-                                          nullptr, shared, shared_gate, add_out, n_expert, dn.res_slot,
-                                          dn.fallback_blobs);
+            if (fuse_w2) {
+                launch_moe_direct_fused_combine_impl<true>(dn, h_q, h_s, expert_ids, router_w, T, top_k, shared,
+                                                           shared_gate, out, ld_out, add_out, stream);
+            } else {
+                launch_moe_direct_impl(dn, h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden, stream);
+                launch_moe_combine_impl<true>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out,
+                                              stream, nullptr, shared, shared_gate, add_out, n_expert, dn.res_slot,
+                                              dn.fallback_blobs);
+            }
         } else {
             launch_moe_direct_impl(gu, xq, xs, r_gu, static_cast<float*>(gu_out), nullptr, gu_rows, stream);
             launch_moe_act_had_quant_impl<false>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q,
                                                  h_s, stream, expert_ids, n_expert, gu.res_slot, gu.fallback_blobs);
-            launch_moe_direct_impl(dn, h_q, h_s, r_dn, static_cast<float*>(dn_out), nullptr, hidden, stream);
-            launch_moe_combine_impl<false>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out, stream,
-                                           nullptr, shared, shared_gate, add_out, n_expert, dn.res_slot,
-                                           dn.fallback_blobs);
+            if (fuse_w2) {
+                launch_moe_direct_fused_combine_impl<false>(dn, h_q, h_s, expert_ids, router_w, T, top_k, shared,
+                                                            shared_gate, out, ld_out, add_out, stream);
+            } else {
+                launch_moe_direct_impl(dn, h_q, h_s, r_dn, static_cast<float*>(dn_out), nullptr, hidden, stream);
+                launch_moe_combine_impl<false>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out,
+                                               stream, nullptr, shared, shared_gate, add_out, n_expert, dn.res_slot,
+                                               dn.fallback_blobs);
+            }
         }
         return;
     }
@@ -3409,7 +3762,7 @@ void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeig
     const size_t xq_sorted_b = align256(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden));
     const size_t xs_sorted_b = align256(static_cast<size_t>(n_slots) * x_ngrp * sizeof(float));
     const size_t dn_out_b = align256(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden) * elem_b);
-    const bool pre_gather_gu = (xq_sorted_b + xs_sorted_b <= dn_out_b) &&
+    const bool pre_gather_gu = ab_iqr_gather_enabled() && (T >= 8) && (xq_sorted_b + xs_sorted_b <= dn_out_b) &&
                                ((reinterpret_cast<uintptr_t>(xq) & 15u) == 0u) && ((hidden & 15) == 0);
     const int8_t* gu_xq = xq;
     const float* gu_xs = xs;
