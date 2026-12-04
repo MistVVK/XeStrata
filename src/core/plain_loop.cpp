@@ -2555,12 +2555,24 @@ bool PlainModel::load_loop(std::string& err) {
         }
     }
 
+    const auto ab_swa_compact_enabled = []() noexcept -> bool {
+        if (const char* v = strata::env_get("AB_SWA_COMPACT"); v != nullptr && v[0] != '\0')
+            return std::strcmp(v, "0") != 0;
+        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0')
+            return std::strcmp(all, "0") != 0;
+        return true;
+    };
     const int swa_need = L.swa_win + L.max_batch;
     int swa_stride = L.swa_win;
     if (L.max_ctx > L.swa_win) {
-        int p = 1;
-        while (p < swa_need && p < L.max_ctx) p <<= 1;
-        swa_stride = std::min(p, L.max_ctx);
+        if (ab_swa_compact_enabled()) {
+            const int aligned = (swa_need + 63) & ~63;
+            swa_stride = std::min(aligned, L.max_ctx);
+        } else {
+            int p = 1;
+            while (p < swa_need && p < L.max_ctx) p <<= 1;
+            swa_stride = std::min(p, L.max_ctx);
+        }
     }
     for (int v = 0; v < L.n_visits; ++v) {
         const int ip = L.sched.visits[(size_t) v].phys_layer;
