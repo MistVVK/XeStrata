@@ -128,8 +128,9 @@ private:
         int layer = -1;
         bool resident = false;
     };
-    void alloc_resident(Layer& l);
-    void load_resident(int i);
+    bool try_alloc_resident(Layer& l);
+    void demote_to_stream(int i);
+    bool load_resident(int i);
     void prefetch_resident(int i);
     void fill_resident(int i);
     void fill(Slot& s, int i);              // the worker: host -> (home or relay ->) slot

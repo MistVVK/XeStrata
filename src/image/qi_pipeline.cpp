@@ -620,12 +620,18 @@ std::vector<uint8_t> QiPipeline::generate(const QiRequest& r, QiTimes* times, Qi
             });
         auto peek = [&](int done, const std::function<void(float*)>& make) { preview(done, make); };
         // The first block can load library workspaces after the initial plan. It also reveals the device's actual
-        // per-allocation cost. Reconcile the remaining resident allocations with free memory before loading them;
-        // the text encoder has finished, so its cached layers can give up room without changing this image.
+        // per-allocation cost. Reconcile the remaining resident allocations with free memory minus the device's
+        // driver/allocator reserve (`vram_room()`) before loading them; the text encoder has finished, so its cached
+        // layers can give up room without changing this image.
         dit_->set_first_block_hook([&] {
-            uint64_t pending = dit_->blocks_pending_physical(), free = free_vram();
-            if (pending <= free) return;
-            const uint64_t shortfall = pending - free;
+            const uint64_t keep = vram_room();
+            auto avail_now = [&] {
+                const uint64_t f = free_vram();
+                return f > keep ? f - keep : 0;
+            };
+            uint64_t pending = dit_->blocks_pending_physical(), avail = avail_now();
+            if (pending <= avail) return;
+            const uint64_t shortfall = pending - avail;
             const uint64_t layers = std::min(p.layers, te_->layers_vram());
             if (layers > te_->layer_min()) {
                 const uint64_t give = std::min(shortfall, layers - te_->layer_min());
@@ -635,19 +641,24 @@ std::vector<uint8_t> QiPipeline::generate(const QiRequest& r, QiTimes* times, Qi
                 p.resident_layers = te_->resident_layers();
             }
             pending = dit_->blocks_pending_physical();
-            free = free_vram();
-            if (pending > free) {
+            avail = avail_now();
+            while (pending > avail) {
                 // The remaining DiT blocks can stream too. The stream accounts for its two slots when it chooses
                 // the resident prefix, and synchronizes before giving up any block already used by this step.
-                const uint64_t give = pending - free;
-                if (control_on_ || p.blocks <= dit_->block_min() + give) plan_too_small(p);
-                p.blocks -= give;
+                const uint64_t give = pending - avail;
+                if (control_on_ || p.blocks <= dit_->block_min()) plan_too_small(p);
+                const uint64_t next = p.blocks > dit_->block_min() + give ? p.blocks - give : dit_->block_min();
+                if (next == p.blocks) plan_too_small(p);
+                p.blocks = next;
                 plan_blocks(*dit_, p.blocks);
                 p.resident_blocks = dit_->resident_blocks();
+                pending = dit_->blocks_pending_physical();
+                avail = avail_now();
             }
         });
         dit_->sample(x, h, w, sigmas, step, ls.after(s_), guided ? r.cfg : 1.0f, peek, &r.guide,
                      r.sampler == "er_sde", r.shift > 0 ? r.shift : 1.0f, r.seed);
+        p.resident_blocks = dit_->resident_blocks();
         dit_->drop_host_prefix();
         if (control_) {   // the conditioning and the stream are this request's
             control_->clear();
