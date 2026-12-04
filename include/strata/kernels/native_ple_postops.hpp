@@ -28,18 +28,16 @@ struct NativePlePostopsBuffers {
 void native_ple_postops(const float* projected_key, const float* hidden,
                         const float* value, const float* history,
                         const PleWeights& weights, const NativePlePostopsBuffers& buffers,
-                        void* stream);
+                        void* stream, int n_embd = 0);
 
 /// The prompt path: T tokens at once, element for element the arithmetic of T calls of native_ple_postops with
-/// the history advanced after each.  `key` (T x 10240) holds the projected keys and is normalized in place;
-/// `hidden` (T x 10240) becomes the result; `value` T x 2560; `query_norm` (T x 10240, the normalized hidden, then
-/// the normalized gated values), `gated` (T x 10240) and `gate` (T x 4) are scratch; `history` (9 rows per
-/// channel) is advanced past the T tokens.
+/// the history advanced after each.
 void native_ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
-                              float* query_norm, float* gated, float* gate, int T, void* stream);
-/// native_ple_postops_batch that also writes the history after each of the T tokens to `snap` (T x 9 x 10240: the
+                              float* query_norm, float* gated, float* gate, int T, void* stream, int n_embd = 0);
+/// native_ple_postops_batch that also writes the history after each of the T tokens to `snap` (T x 9 x hc_dim: the
 /// values T ple_history_advance calls leave), for a verify window's commit (upstream 2e4ddf6e).
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
-                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
+                                   float* query_norm, float* gated, float* gate, int T, float* snap, void* stream,
+                                   int n_embd = 0);
 
 } // namespace strata::kernels

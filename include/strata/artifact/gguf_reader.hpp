@@ -626,12 +626,11 @@ private:
     std::map<std::string, MetaValue> meta_;
 };
 
-// ---- architecture guard (P1.S2). The engine is specialised to ONE model; anything else must be
-// refused with a precise error rather than silently mis-run.
+// ---- architecture guard (P1.S2). Refuses non-qwen4exp models and checks the required metadata keys;
+// exact geometry validation (e.g. Flash-Next 2560/48L vs Qwen4-35B-A3B 2048/40L) lives in geometry_from_spec.
 struct Qwen4ExpGuard {
-    uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
-             head_count_kv = 2;   // 0 = presence-only: pruned variants (GSQ-RCO Coder) legitimately ship
-                                  // fewer experts than the canonical 512; the graph reads the true value
+    uint32_t block_count = 0, hidden = 0, experts = 0, experts_used = 0, head_count = 0,
+             head_count_kv = 2;   // 0 = presence-only (or validated against the supported qwen4exp shapes)
 };
 
 inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {
@@ -655,6 +654,11 @@ inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& wa
         if (!v) return std::string("missing ") + r.key;
         if (r.want && v->u != r.want)
             return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
+    }
+    if (!want.hidden) {
+        const uint64_t h = g.get("qwen4exp.embedding_length")->u;
+        if (h != 2560 && h != 2048)
+            return "qwen4exp.embedding_length = " + std::to_string(h) + ", expected 2560 or 2048";
     }
     return {}; // empty == ok
 }

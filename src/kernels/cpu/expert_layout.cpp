@@ -365,8 +365,9 @@ bool native_row_to_float(int, const void*, float*, int64_t) { return false; }
 size_t native_row_bytes(int, int64_t) { return 0; }
 #endif
 
-bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
-    if (n_layers <= 0 || n_expert <= 0) { err = "expert layout: empty geometry"; return false; }
+bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+                        int64_t n_embd, int64_t n_ff) {
+    if (n_layers <= 0 || n_expert <= 0 || n_embd <= 0 || n_ff <= 0) { err = "expert layout: empty geometry"; return false; }
     ExpertLayout L;
     L.n_layers = n_layers;
     L.n_expert = n_expert;
@@ -481,10 +482,10 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             }
             float p2[3][4];
             for (int m = 0; m < 3; ++m) for (int q = 0; q < 4; ++q) p2[m][q] = tables[(size_t) l][m][q];
-            if (!native_r1q2_fmt((int) gt, (int) dt, expert_embd ? expert_embd : H,
-                                 expert_ff ? expert_ff : FF, p2, f, err)) return false;
-        } else if (!native_fmt((int) gt, (int) dt, expert_embd ? expert_embd : H,
-                               expert_ff ? expert_ff : FF, f, err)) return false;
+            if (!native_r1q2_fmt((int) gt, (int) dt, expert_embd ? expert_embd : n_embd,
+                                 expert_ff ? expert_ff : n_ff, p2, f, err)) return false;
+        } else if (!native_fmt((int) gt, (int) dt, expert_embd ? expert_embd : n_embd,
+                               expert_ff ? expert_ff : n_ff, f, err)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);

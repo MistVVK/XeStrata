@@ -57,9 +57,11 @@ struct ModelGeometry {
 
     // MoE, on every layer
     int64_t n_expert = 512;
+    int64_t n_expert_used = 10;
     int64_t n_ff = 640;
 
     constexpr int64_t hc_dim() const { return hc * n_embd; }
+    constexpr int64_t ple_head_dim() const { return n_embd / 16; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
     constexpr int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }

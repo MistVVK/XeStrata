@@ -39,30 +39,15 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int N = 2560;         // n_embd
 constexpr int HC = 4;           // streams
-constexpr int D = N * HC;       // 10240
-constexpr int LR = 320;         // hc_lr
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int WARP = 32;
-constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 groups of 8 rows; one more for the inject rows
 constexpr int UP_COLS = 32;                      // columns d per `up` group (x 4 streams = 128 rows)
-constexpr int UP_BLOCKS = N / UP_COLS;           // 80
 constexpr int UPM_COLS = 16;                     // columns per multi `up` group (x 4 streams = 64 rows)
-constexpr int UPM_BLOCKS = N / UPM_COLS;         // 160
-// STRATA_HC_Q8 (upstream fe6c5260): `down` on (10 groups of 32 rows + the inject rows) x 16 chunks of 640 columns,
-// each staging its chunk of R' * w_norm (unscaled) for the T tokens and writing the chunk's partial dots and sums of
-// squares; `up` adds them per stream in a fixed order, applies rs and runs the epilogue.  The weights are
-// kNativeQ8Rows' (each row's int8 values, then its fp16 scales): every load aligned.
-constexpr int Q8_RPW = 4;                          // down rows per sub-group
-constexpr int Q8_RG = LR / (WARPS * Q8_RPW);       // 10 row groups (+1: the inject rows)
-constexpr int Q8_KC = 640, Q8_NKC = D / Q8_KC;     // 16 chunks, 4 per stream
-constexpr int Q8_CPS = N / Q8_KC;                  // chunks per stream
-constexpr int Q8_SPB = Q8_KC / 128;                // 5 steps of 4 Q8_0 blocks (8 lanes x 4 values each)
-constexpr int PR = LR + HC;                        // partial rows: the down rows, then the inject rows
-constexpr size_t Q8_ROW_D = (size_t) D / 32 * 34;  // a down row: D int8, then D / 32 scales
-constexpr size_t Q8_ROW_U = (size_t) LR / 32 * 34; // an up row: LR int8, then LR / 32 scales
+constexpr int Q8_RPW = 4;                        // down rows per sub-group
+constexpr int Q8_CPS = 4;                        // chunks per stream (640 for N=2560, 512 for N=2048)
+constexpr int Q8_NKC = HC * Q8_CPS;              // 16 chunks total
 
 using float4 = sycl::float4;
 using uint4 = sycl::uint4;
@@ -111,9 +96,10 @@ inline uint4 load_u4(const uint16_t* p, size_t chunk) { return reinterpret_cast<
 
 // Step 1, shared by the single and multi forms: R' = R (+ the folded previous write), xn = R' * w_norm, per-stream
 // sums of squares reduced by sub-group then over the eight partials in order, rs = rsqrt(ss/N + eps).
-template<class XnStore, class RsStore>
+template<int N, class XnStore, class RsStore>
 inline void norm_step(const sycl::nd_item<1>& it, const FusedGrArgs& a, float* xn, const sycl::local_accessor<float, 1>& part,
                       const sycl::local_accessor<float, 1>& s_rs, XnStore, RsStore write_rs) {
+    constexpr int D = N * HC;
     const sycl::sub_group sg = it.get_sub_group();
     const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
     float gw[HC];
@@ -216,9 +202,12 @@ float gr_tsum(const sycl::sub_group& sg, int lane, float (&a)[P]) {
     return a[0];
 }
 
-template <int T, int COLS, bool DP4A = false>
+template <int N, int LR, int T, int COLS, bool DP4A = false>
 sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
     static_assert(COLS == 16 || COLS == 32, "a work-group's columns");
+    constexpr int PR = LR + HC;
+    constexpr size_t Q8_ROW_U = (size_t) LR / 32 * 34;
+    constexpr int Q8_ST = (LR + 127) / 128;   // 3 for LR=320, 2 for LR=256
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) kFusedGrMaxT * LR / 4), h);
         sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(DP4A ? (size_t) kFusedGrMaxT * LR / 4 : 1), h);
@@ -298,10 +287,10 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                 float mine = 0.0f;
                 if constexpr (DP4A) {
                     constexpr int P = (int) std::bit_ceil((unsigned) T);
-                    constexpr int G = 2;   // at most two of the three weight strips live together
+                    constexpr int G = 2;   // at most two weight strips live together
                     float acc[P]{};
 #pragma unroll
-                    for (int base = 0; base < 3; base += G) {
+                    for (int base = 0; base < Q8_ST; base += G) {
                         uint32_t qw[G];
                         float dw[G];
 #pragma unroll
@@ -324,9 +313,9 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                     }
                     mine = gr_tsum(sg, lane, acc);
                 } else {
-                    float4 w[3];
+                    float4 w[Q8_ST];
 #pragma unroll
-                    for (int st = 0; st < 3; ++st) {
+                    for (int st = 0; st < Q8_ST; ++st) {
                         const int v = 4 * lane + 128 * st;
                         w[st] = v < LR ? q8_four(*reinterpret_cast<const uint32_t*>(qrow + v), drow[v / 32]) : float4(0.0f);
                     }
@@ -334,7 +323,7 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                     for (int k = 0; k < T; ++k) {
                         float acc = 0.0f;
 #pragma unroll
-                        for (int st = 0; st < 3; ++st) {
+                        for (int st = 0; st < Q8_ST; ++st) {
                             const int v = 4 * lane + 128 * st;
                             if (v < LR) {
                                 const float4 x = lo[k * LR / 4 + v / 4];
@@ -379,10 +368,10 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
 
 // Compare on live dispatches: replaying the up kernel would be invalid when R_out aliases R.
 // Ignore one warm-up per arm and require a margin over the legacy route. Do not wait or profile inside graph capture.
-template <int T, int COLS>
+template <int N, int LR, int T, int COLS>
 sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
-    const auto legacy = [&] { return gr_up_q8<T, COLS, false>(q, m, part, ssg); };
-    const auto fast = [&] { return gr_up_q8<T, COLS, true>(q, m, part, ssg); };
+    const auto legacy = [&] { return gr_up_q8<N, LR, T, COLS, false>(q, m, part, ssg); };
+    const auto fast = [&] { return gr_up_q8<N, LR, T, COLS, true>(q, m, part, ssg); };
     static const int mode = strata::env_auto("GR_UP_DP4A");
     if (mode == 0) return legacy();
     const auto device = q.get_device();
@@ -412,7 +401,7 @@ sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part,
     std::lock_guard guard(mu);
     auto& state = per_device.get(device, [] { return DeviceTuning{}; }).states[2 * injects + applies];
     constexpr auto domain = "gr.up_q8_tsum_g2";
-    const auto key = [&] { return core::tune_fields({T, COLS, injects, applies}); };
+    const auto key = [&] { return core::tune_fields({N, LR, T, COLS, injects, applies}); };
     if (!capture && !state.loaded) {
         state.loaded = true;
         const auto v = core::TuneCache(q).get(domain, key());
@@ -456,8 +445,15 @@ sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part,
 
 // STRATA_HC_Q8: the read from the Q8_0 projections (see Q8_RPW above); `part` holds T * Q8_NKC * PR partial dots
 // and then T * Q8_NKC sums of squares.  Another summation order and other weights than the BF16 read.
-template <int T>
+template <int N, int LR, int T>
 sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned long long* stamp_buf, int stamp_i0) {
+    constexpr int D = N * HC;
+    constexpr int Q8_RG = LR / (WARPS * Q8_RPW);
+    constexpr int Q8_KC = N / Q8_CPS;
+    constexpr int Q8_SPB = Q8_KC / 128;
+    constexpr int PR = LR + HC;
+    constexpr size_t Q8_ROW_D = (size_t) D / 32 * 34;
+    static_assert(N % (Q8_CPS * 128) == 0 && LR % (WARPS * Q8_RPW) == 0, "gr_read_q8 geometry");
     float* ssg = part + (size_t) T * Q8_NKC * PR;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) kFusedGrMaxT * Q8_KC / 4), h);
@@ -557,16 +553,18 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
         gpu_stamp(stamp_buf, stamp_i0, &q);
         gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
     }
-    return m.a[0].q8_mixed != nullptr ? gr_up_q8_select<T, 32>(q, m, part, ssg)
-                                      : gr_up_q8_select<T, 16>(q, m, part, ssg);
+    return m.a[0].q8_mixed != nullptr ? gr_up_q8_select<N, LR, T, 32>(q, m, part, ssg)
+                                      : gr_up_q8_select<N, LR, T, 16>(q, m, part, ssg);
 }
 
 // Upstream's latency-hidden up projection (gr_fast): 8 lanes a row instead of a sub-group.  Lane j holds the default
-// kernel's lanes j, j + 8, j + 16 and j + 24 (and chunk 32 + j, lane j's second): the xor tree's stages 16 and 8 are
-// its own adds in the tree's order, stages 4, 2 and 1 are shuffles inside the 8 - bitwise the same sum.  A
-// work-group's 64 rows are 2 passes of 32 groups of 8, their weights and epilogue inputs loaded before the dots.
+// kernel's lanes j, j + 8, j + 16 and j + 24 (and chunk 32 + j when LR == 320): the xor tree's stages 16 and 8 are
+// its own adds in the tree's order, stages 4, 2 and 1 are shuffles inside the 8 - bitwise the same sum.
+template <int N, int LR>
 sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
-    static_assert(LR == 40 * 8 && HC * UPM_COLS == 64 && THREADS == 256, "the kernel's geometry");
+    static_assert((LR == 320 || LR == 256) && HC * UPM_COLS == 64 && THREADS == 256, "the kernel's geometry");
+    constexpr int UPM_BLOCKS = N / UPM_COLS;
+    constexpr bool kHasExtra = (LR == 320);
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::float4, 1> lo(sycl::range<1>(kFusedGrMaxT * LR / 4), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * UPM_COLS), h);
@@ -580,7 +578,7 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
             const int d0 = (int) it.get_group(0) * UPM_COLS;
             const auto& my = tok(m, j < T ? j : 0);   // this lane's token, for its epilogue
             const bool apply = j < T && my.apply;
-            uint4 w[2][5];
+            uint4 w[2][kHasExtra ? 5 : 4];
             float rv[2] = {0.0f, 0.0f}, wn[2] = {0.0f, 0.0f}, rsc[2] = {0.0f, 0.0f}, bo[2] = {0.0f, 0.0f};
             float ip[2] = {0.0f, 0.0f};
 #pragma unroll
@@ -589,7 +587,7 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
                 const uint16_t* wrow = m.a[0].w_up + (size_t) i * LR;
 #pragma unroll
                 for (int qq = 0; qq < 4; ++qq) w[p][qq] = load_u4(wrow, (size_t) j + 8 * (size_t) qq);
-                w[p][4] = load_u4(wrow, 32 + (size_t) j);
+                if constexpr (kHasExtra) w[p][4] = load_u4(wrow, 32 + (size_t) j);
                 if (j < T) {
                     rv[p] = my.R[i];
                     wn[p] = my.w_norm[i];
@@ -618,7 +616,8 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
 #pragma unroll
                 for (int k = 0; k < kFusedGrMaxT; ++k) {
                     if (k >= T) break;
-                    const float p0 = dot(w[p][0], k, j) + dot(w[p][4], k, 32 + j);
+                    float p0 = dot(w[p][0], k, j);
+                    if constexpr (kHasExtra) p0 += dot(w[p][4], k, 32 + j);
                     const float p1 = dot(w[p][1], k, j + 8);
                     const float p2 = dot(w[p][2], k, j + 16);
                     const float p3 = dot(w[p][3], k, j + 24);
@@ -647,45 +646,25 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
     });
 }
 
-}  // namespace
-
-void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
-                         int stamp_i0) {
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr)
-        throw core::DeviceError("fused_gr_read_multi: invalid arguments");
-    GrMulti m;
-    for (int t = 0; t < n_tok; ++t) {
-        m.a[t] = a[t];
-        const FusedGrArgs& x = a[t];
-        // the BF16 projections, or (STRATA_HC_Q8 with the BF16 copies dropped) the Q8_0 ones alone
-        if (!x.R || !x.w_norm || (!(x.w_down && x.w_up) && !x.q8_down) || !x.lo || !x.rs || !x.mixed ||
-            (x.w_inject && !x.inject_out) ||
-            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
-            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
-            x.q8_up != a[0].q8_up || (x.q8_down == nullptr) != (x.q8_up == nullptr) ||
-            (x.q8_mixed != nullptr && x.q8_down == nullptr) || (x.q8_mixed == nullptr) != (a[0].q8_mixed == nullptr))
-            throw core::DeviceError("fused_gr_read_multi: invalid arguments for token " + std::to_string(t));
-    }
-    m.xn = xn_scratch;
-    m.T = n_tok;
-    auto& q = queue_for(stream);
-    if (a[0].q8_down != nullptr) {   // STRATA_HC_Q8: its partials in the scratch (T * 5,200 of its T * 10,240 floats)
-        const auto e = n_tok == 1   ? gr_read_q8<1>(q, m, xn_scratch, stamp_buf, stamp_i0)
-                       : n_tok == 2 ? gr_read_q8<2>(q, m, xn_scratch, stamp_buf, stamp_i0)
-                       : n_tok == 3 ? gr_read_q8<3>(q, m, xn_scratch, stamp_buf, stamp_i0)
-                       : n_tok == 4 ? gr_read_q8<4>(q, m, xn_scratch, stamp_buf, stamp_i0)
-                       : n_tok == 5 ? gr_read_q8<5>(q, m, xn_scratch, stamp_buf, stamp_i0)
-                       : n_tok == 6 ? gr_read_q8<6>(q, m, xn_scratch, stamp_buf, stamp_i0)
-                       : n_tok == 7 ? gr_read_q8<7>(q, m, xn_scratch, stamp_buf, stamp_i0)
-                                    : gr_read_q8<8>(q, m, xn_scratch, stamp_buf, stamp_i0);
+template <int N, int LR>
+void fused_gr_read_multi_impl(sycl::queue& q, const GrMulti& m, int n_tok, float* xn_scratch, void* stream,
+                              unsigned long long* stamp_buf, int stamp_i0) {
+    constexpr int D = N * HC;
+    constexpr int DOWN_BLOCKS = LR / WARPS;
+    constexpr int UPM_BLOCKS = N / UPM_COLS;
+    if (m.a[0].q8_down != nullptr) {   // STRATA_HC_Q8: its partials in the scratch
+        const auto e = n_tok == 1   ? gr_read_q8<N, LR, 1>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                       : n_tok == 2 ? gr_read_q8<N, LR, 2>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                       : n_tok == 3 ? gr_read_q8<N, LR, 3>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                       : n_tok == 4 ? gr_read_q8<N, LR, 4>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                       : n_tok == 5 ? gr_read_q8<N, LR, 5>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                       : n_tok == 6 ? gr_read_q8<N, LR, 6>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                       : n_tok == 7 ? gr_read_q8<N, LR, 7>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                                    : gr_read_q8<N, LR, 8>(q, m, xn_scratch, stamp_buf, stamp_i0);
         if (!stream) core::Runtime::get().wait(e, "fused_gr_read_multi");
         return;
     }
 
-    // Step 1 of the single-token down kernel, one group per token and stream (upstream dbb1c23's split: T groups
-    // left most of the GPU idle).  A work-item visits its stream's elements in the order norm_step does and the
-    // eight sub-group partials are added in the same order, so rs and xn (the product, then the scale) are its bits.
-    // STRATA_HC_SPLIT=0: one group per token (norm_step, or its latency-hidden form with gr_fast).
     const bool fast = gr_fast(q);
     static const bool split = [] {
         const char* v = strata::env_get("HC_SPLIT");
@@ -735,9 +714,6 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             });
         });
     } else if (fast) {
-        // upstream's latency-hidden norm (gr_fast): norm_step with a work-item's NQ float4 of R, w_norm and bo_prev
-        // loaded before any is used and R' * w_norm kept in registers until rs is known - the same values in the same
-        // order
         constexpr int NQ = D / (THREADS * 4);
         static_assert(D % (THREADS * 4) == 0, "whole float4 a work-item");
         q.submit([&](sycl::handler& h) {
@@ -809,16 +785,12 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
                 tok.stage(m, it);
                 const size_t k = it.get_group(0);
                 const auto& ak = tok(m, (int) k);
-                norm_step(it, ak, m.xn + k * D, part, s_rs, 0, [&](int t, float v) { ak.rs[t] = v; });
+                norm_step<N>(it, ak, m.xn + k * D, part, s_rs, 0, [&](int t, float v) { ak.rs[t] = v; });
             });
         });
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, &q);
 
-    // Step 2 for T tokens: one sub-group per (row, token), the token in the second dimension.  A lane sums its 40
-    // chunks (lane + 32 q) in order and the sub-group then reduces by xor, as the single-token kernel does, so each
-    // output is bitwise the single-token one; rows and tokens are independent, so splitting them gives the GPU
-    // T times the sub-groups (one per row alone left most of it idle) and needs no local staging.
     q.submit([&](sycl::handler& h) {
         const TokArgs tok(h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) (DOWN_BLOCKS + 1) * THREADS, (size_t) n_tok),
@@ -854,10 +826,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     });
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
 
-    // The up projection for T tokens: each row of w_up read once, lane k runs token k's epilogue.
-    const auto e = fast ? gr_up_fast(q, m) : q.submit([&](sycl::handler& h) {
-        // float4: a lane reads its 8 values as two 16-byte loads; one float at a time, the lanes' 32-byte stride put 8 of
-        // them on each local-memory bank (RTX 4070: this kernel 53 us -> 40 us)
+    const auto e = fast ? gr_up_fast<N, LR>(q, m) : q.submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::float4, 1> lo(sycl::range<1>(kFusedGrMaxT * LR / 4), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * UPM_COLS), h);
         const TokArgs tok(h);
@@ -868,7 +837,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
             const int T = m.T;
             const int d0 = (int) it.get_group(0) * UPM_COLS;
-            for (int k = 0; k < T; ++k) {   // one choice of m.a[k] a token, not one an element (see tok)
+            for (int k = 0; k < T; ++k) {
                 const float* src = tok(m, k).lo;
                 for (int j = t; j < LR / 4; j += THREADS) {
                     const float* p = src + (size_t) j * 4;
@@ -876,7 +845,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
                 }
             }
             sycl::group_barrier(it.get_group());
-            const auto& my = tok(m, lane < T ? lane : 0);   // this lane's token, for its epilogue
+            const auto& my = tok(m, lane < T ? lane : 0);
             for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
                 const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
                 const uint16_t* wrow = m.a[0].w_up + (size_t) i * LR;
@@ -927,93 +896,13 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     if (!stream) core::Runtime::get().wait(e, "fused_gr_read_multi");
 }
 
-void fused_gr_quantize_q8_0(const uint16_t* src, uint8_t* dst, int64_t nb, void* stream) {
-    if (nb <= 0) return;
-    // ggml's quantize_row_q8_0 of the BF16 values: one sub-group a block
-    q8act::quantize<1, q8act::Mul>(queue_for(stream), nb, 0, q8act::FlatBf16{src}, q8act::Q8_0<>{dst});
-}
-
-namespace {
-bool g_q8_fuse = false;
-}
-void fused_gr_set_q8_fuse(bool on) { g_q8_fuse = on; }
-bool fused_gr_q8_fuse() { return g_q8_fuse; }
-
-void fused_gr_time_q8(const FusedGrArgs& w, int n_tok, int reps, void* stream, double& bf16_us, double& q8_us,
-                      double& q8f_us) {
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || reps < 1 || w.q8_down == nullptr || w.q8_up == nullptr)
-        throw core::DeviceError("fused_gr_time_q8: invalid arguments");
-    auto& q = queue_for(stream);
-    // per token: R, its block output, injection, lo, rs, inject_out, mixed; then the xn scratch, then mixed's q8_1
-    const size_t per = (size_t) D + N + HC + LR + HC + HC + N, q81 = (size_t) N / 32 * 36 / sizeof(float);
-    const size_t total = per * (size_t) n_tok + (size_t) n_tok * D + (size_t) n_tok * q81 + N;
-    float* buf = sycl::malloc_device<float>(total, q);
-    if (buf == nullptr) throw core::DeviceError("fused_gr_time_q8: no device memory for the inputs");
-    q.memset(buf, 0, total * sizeof(float)).wait();
-    float* xn = buf + per * (size_t) n_tok;
-    float* xq = xn + (size_t) n_tok * D;
-    float* mixed = buf + (size_t) n_tok * per;   // the quantize launch's n_tok contiguous rows (the xn scratch)
-    FusedGrArgs a[kFusedGrMaxT];
-    for (int t = 0; t < n_tok; ++t) {
-        float* b = buf + per * (size_t) t;
-        a[t] = w;
-        a[t].R = b; a[t].R_out = b; a[t].apply = true;
-        a[t].bo_prev = b + D; a[t].inj_prev = b + D + N; a[t].lo = b + D + N + HC; a[t].rs = b + D + N + HC + LR;
-        a[t].inject_out = b + D + N + HC + LR + HC; a[t].mixed = b + D + N + HC + LR + (size_t) 2 * HC;
-    }
-    auto run = [&](int form) {   // 0 BF16 + quantize, 1 Q8_0 + quantize, 2 Q8_0 writing the q8_1
-        for (int t = 0; t < n_tok; ++t) {
-            a[t].q8_down = form > 0 ? w.q8_down : nullptr;
-            a[t].q8_up = form > 0 ? w.q8_up : nullptr;
-            a[t].q8_mixed = form == 2 ? (void*) (xq + q81 * (size_t) t) : nullptr;
-        }
-        auto once = [&] {
-            fused_gr_read_multi(a, n_tok, xn, stream);
-            if (form < 2) quantize_q8_1(mixed, xq, N, n_tok, Q81Rule::Decode, stream);
-        };
-        for (int i = 0; i < 3; ++i) once();
-        q.wait();
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < reps; ++i) once();
-        q.wait();
-        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
-    };
-    // the three forms in turn, three times, the fastest of each: one pass right after the load read every form at up to
-    // twice its time on the B70 (BF16 44 against 26 us, Q8_0 50 against 21) and took the BF16 read, keeping 1.17 GiB
-    // of BF16 weights off the expert cache
-    bf16_us = q8_us = q8f_us = 1e30;
-    for (int r = 0; r < 3; ++r) {
-        bf16_us = std::min(bf16_us, run(0));
-        q8_us = std::min(q8_us, run(1));
-        q8f_us = std::min(q8f_us, run(2));
-    }
-    sycl::free(buf, q);
-}
-
-void fused_gr_q8_rows_to_bf16(const uint8_t* q8, uint16_t* dst, int64_t ne0, int64_t ne1, void* stream) {
-    if (ne0 <= 0 || ne1 <= 0) return;
-    if (ne0 % 32 != 0) throw core::DeviceError("fused_gr_q8_rows_to_bf16: a row is not whole Q8_0 blocks");
-    const size_t row = (size_t) ne0 + (size_t) ne0 / 32 * 2;   // kNativeQ8Rows: ne0 int8 values, then the fp16 scales
-    queue_for(stream).parallel_for(sycl::range<1>((size_t) ne0 * (size_t) ne1), [=](sycl::id<1> id) {
-        const size_t r = id[0] / (size_t) ne0, i = id[0] % (size_t) ne0;
-        const uint8_t* q = q8 + r * row;
-        const uint16_t d = (uint16_t) (q[ne0 + i / 32 * 2] | (q[ne0 + i / 32 * 2 + 1] << 8));
-        dst[id[0]] = bf16_from_f32((float) sycl::bit_cast<sycl::half>(d) * (float) (int8_t) q[i]);
-    });
-}
-
-bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
-    return n_embd == N && hc == HC && hc_lr == LR;
-}
-
-void fused_gr_read(const FusedGrArgs& a, void* stream) {
-    if (!a.R || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed ||
-        (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev || !a.R_out)) ||
-        (a.apply && a.inj_prev == a.inject_out))
-        throw core::DeviceError("fused_gr_read: invalid arguments");
+template <int N, int LR>
+void fused_gr_read_impl(const FusedGrArgs& a, void* stream) {
+    constexpr int D = N * HC;
+    constexpr int DOWN_BLOCKS = LR / WARPS;
+    constexpr int UP_BLOCKS = N / UP_COLS;
     auto& q = queue_for(stream);
     const FusedGrArgs args = a;
-    // the down projection (and the inject rows in one extra group), with the norm computed into local memory
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> xn(sycl::range<1>(D), h);
         sycl::local_accessor<float, 1> part(sycl::range<1>((size_t) WARPS * HC), h);
@@ -1024,9 +913,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
             const int lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
             const bool first = it.get_group(0) == 0;
             float* xnp = &xn[0];
-            norm_step(it, args, xnp, part, s_rs, 0, [&](int t, float v) { if (first) args.rs[t] = v; });
+            norm_step<N>(it, args, xnp, part, s_rs, 0, [&](int t, float v) { if (first) args.rs[t] = v; });
             sycl::group_barrier(it.get_group());
-            // one sub-group per output row: 10240 bf16 = 1280 chunks of 8, 40 per lane
             const bool inject_block = (int) it.get_group(0) == DOWN_BLOCKS;
             const int row = inject_block ? warp : (int) it.get_group(0) * WARPS + warp;
             if (inject_block && (args.w_inject == nullptr || warp >= HC)) return;
@@ -1057,7 +945,6 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
             const int d0 = (int) it.get_group(0) * UP_COLS;
             for (int k = t; k < LR; k += THREADS) lo[k] = args.lo[k];
             sycl::group_barrier(it.get_group());
-            // 128 rows (4 streams x 32 columns), 16 per sub-group: 320 bf16 = 40 chunks of 8.
             for (int r = warp; r < HC * UP_COLS; r += WARPS) {
                 const int c = r / UP_COLS, dd = r - c * UP_COLS, i = c * N + d0 + dd;
                 const uint16_t* wrow = args.w_up + (size_t) i * LR;
@@ -1073,7 +960,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
                     float rv = args.R[i];
                     if (args.apply) {
                         rv = sycl::fma(args.bo_prev[d0 + dd], 2.0f * sigmoidf_(args.inj_prev[c] / (float) HC), rv);
-                        args.R_out[i] = rv;                       // this group owns column d0+dd of every stream
+                        args.R_out[i] = rv;
                     }
                     const float x = rv * args.w_norm[i] * args.rs[c];
                     g[c * UP_COLS + dd] = x * sigmoidf_(acc);
@@ -1088,6 +975,129 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         });
     });
     if (!stream) core::Runtime::get().wait(e, "fused_gr_read");
+}
+
+}  // namespace
+
+void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
+                         int stamp_i0) {
+    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr)
+        throw core::DeviceError("fused_gr_read_multi: invalid arguments");
+    GrMulti m;
+    for (int t = 0; t < n_tok; ++t) {
+        m.a[t] = a[t];
+        const FusedGrArgs& x = a[t];
+        if (!x.R || !x.w_norm || (!(x.w_down && x.w_up) && !x.q8_down) || !x.lo || !x.rs || !x.mixed ||
+            (x.w_inject && !x.inject_out) ||
+            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.q8_down != a[0].q8_down ||
+            x.q8_up != a[0].q8_up || (x.q8_down == nullptr) != (x.q8_up == nullptr) ||
+            (x.q8_mixed != nullptr && x.q8_down == nullptr) || (x.q8_mixed == nullptr) != (a[0].q8_mixed == nullptr))
+            throw core::DeviceError("fused_gr_read_multi: invalid arguments for token " + std::to_string(t));
+    }
+    m.xn = xn_scratch;
+    m.T = n_tok;
+    auto& q = queue_for(stream);
+    const int n_embd = a[0].n_embd > 0 ? a[0].n_embd : 2560;
+    const int hc_lr = a[0].hc_lr > 0 ? a[0].hc_lr : 320;
+    if (n_embd == 2560 && hc_lr == 320)
+        fused_gr_read_multi_impl<2560, 320>(q, m, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+    else if (n_embd == 2048 && hc_lr == 256)
+        fused_gr_read_multi_impl<2048, 256>(q, m, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+    else
+        throw core::DeviceError("fused_gr_read_multi: unsupported geometry (" + std::to_string(n_embd) + ", " +
+                                std::to_string(hc_lr) + ")");
+}
+
+void fused_gr_quantize_q8_0(const uint16_t* src, uint8_t* dst, int64_t nb, void* stream) {
+    if (nb <= 0) return;
+    // ggml's quantize_row_q8_0 of the BF16 values: one sub-group a block
+    q8act::quantize<1, q8act::Mul>(queue_for(stream), nb, 0, q8act::FlatBf16{src}, q8act::Q8_0<>{dst});
+}
+
+namespace {
+bool g_q8_fuse = false;
+}
+void fused_gr_set_q8_fuse(bool on) { g_q8_fuse = on; }
+bool fused_gr_q8_fuse() { return g_q8_fuse; }
+
+void fused_gr_time_q8(const FusedGrArgs& w, int n_tok, int reps, void* stream, double& bf16_us, double& q8_us,
+                      double& q8f_us) {
+    if (n_tok < 1 || n_tok > kFusedGrMaxT || reps < 1 || w.q8_down == nullptr || w.q8_up == nullptr)
+        throw core::DeviceError("fused_gr_time_q8: invalid arguments");
+    const int N = w.n_embd > 0 ? w.n_embd : 2560;
+    const int LR = w.hc_lr > 0 ? w.hc_lr : 320;
+    const int D = N * HC;
+    auto& q = queue_for(stream);
+    const size_t per = (size_t) D + N + HC + LR + HC + HC + N, q81 = (size_t) N / 32 * 36 / sizeof(float);
+    const size_t total = per * (size_t) n_tok + (size_t) n_tok * D + (size_t) n_tok * q81 + N;
+    float* buf = sycl::malloc_device<float>(total, q);
+    if (buf == nullptr) throw core::DeviceError("fused_gr_time_q8: no device memory for the inputs");
+    q.memset(buf, 0, total * sizeof(float)).wait();
+    float* xn = buf + per * (size_t) n_tok;
+    float* xq = xn + (size_t) n_tok * D;
+    float* mixed = buf + (size_t) n_tok * per;
+    FusedGrArgs a[kFusedGrMaxT];
+    for (int t = 0; t < n_tok; ++t) {
+        float* b = buf + per * (size_t) t;
+        a[t] = w;
+        a[t].n_embd = N; a[t].hc_lr = LR;
+        a[t].R = b; a[t].R_out = b; a[t].apply = true;
+        a[t].bo_prev = b + D; a[t].inj_prev = b + D + N; a[t].lo = b + D + N + HC; a[t].rs = b + D + N + HC + LR;
+        a[t].inject_out = b + D + N + HC + LR + HC; a[t].mixed = b + D + N + HC + LR + (size_t) 2 * HC;
+    }
+    auto run = [&](int form) {
+        for (int t = 0; t < n_tok; ++t) {
+            a[t].q8_down = form > 0 ? w.q8_down : nullptr;
+            a[t].q8_up = form > 0 ? w.q8_up : nullptr;
+            a[t].q8_mixed = form == 2 ? (void*) (xq + q81 * (size_t) t) : nullptr;
+        }
+        auto once = [&] {
+            fused_gr_read_multi(a, n_tok, xn, stream);
+            if (form < 2) quantize_q8_1(mixed, xq, N, n_tok, Q81Rule::Decode, stream);
+        };
+        for (int i = 0; i < 3; ++i) once();
+        q.wait();
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < reps; ++i) once();
+        q.wait();
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+    };
+    bf16_us = q8_us = q8f_us = 1e30;
+    for (int r = 0; r < 3; ++r) {
+        bf16_us = std::min(bf16_us, run(0));
+        q8_us = std::min(q8_us, run(1));
+        q8f_us = std::min(q8f_us, run(2));
+    }
+    sycl::free(buf, q);
+}
+
+void fused_gr_q8_rows_to_bf16(const uint8_t* q8, uint16_t* dst, int64_t ne0, int64_t ne1, void* stream) {
+    if (ne0 <= 0 || ne1 <= 0) return;
+    if (ne0 % 32 != 0) throw core::DeviceError("fused_gr_q8_rows_to_bf16: a row is not whole Q8_0 blocks");
+    const size_t row = (size_t) ne0 + (size_t) ne0 / 32 * 2;
+    queue_for(stream).parallel_for(sycl::range<1>((size_t) ne0 * (size_t) ne1), [=](sycl::id<1> id) {
+        const size_t r = id[0] / (size_t) ne0, i = id[0] % (size_t) ne0;
+        const uint8_t* q = q8 + r * row;
+        const uint16_t d = (uint16_t) (q[ne0 + i / 32 * 2] | (q[ne0 + i / 32 * 2 + 1] << 8));
+        dst[id[0]] = bf16_from_f32((float) sycl::bit_cast<sycl::half>(d) * (float) (int8_t) q[i]);
+    });
+}
+
+bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
+    return hc == HC && ((n_embd == 2560 && hc_lr == 320) || (n_embd == 2048 && hc_lr == 256));
+}
+
+void fused_gr_read(const FusedGrArgs& a, void* stream) {
+    if (!a.R || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed ||
+        (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev || !a.R_out)) ||
+        (a.apply && a.inj_prev == a.inject_out))
+        throw core::DeviceError("fused_gr_read: invalid arguments");
+    const int n_embd = a.n_embd > 0 ? a.n_embd : 2560;
+    const int hc_lr = a.hc_lr > 0 ? a.hc_lr : 320;
+    if (n_embd == 2560 && hc_lr == 320) fused_gr_read_impl<2560, 320>(a, stream);
+    else if (n_embd == 2048 && hc_lr == 256) fused_gr_read_impl<2048, 256>(a, stream);
+    else throw core::DeviceError("fused_gr_read: unsupported geometry");
 }
 
 namespace {
@@ -1177,17 +1187,18 @@ inline int detect_bf16_path(const sycl::device& d) {
     return -1;
 }
 
-template <int P>
+template <int P, int N, int LR>
 struct FusedGrUpMixKernel {
     using Path = Bf16Path<P>;
     using Ops = typename Path::Ops;
+    static constexpr int D = N * HC;
     static constexpr int TM = Ops::TM, TN = Ops::TN, TK = Ops::TK, SG = Ops::SG;
     static constexpr int WGM = Path::WGM, WGN = Path::WGN, SGM = Path::SGM;
     static constexpr int NSG = WGM * WGN;
     static constexpr int WG = NSG * SG;
     static constexpr int BM = WGM * SGM * TM;   // 64 (32 on P=1)
     static constexpr int BN = WGN * TN;         // 32 (16 on P=1)
-    static constexpr int BK = 32;               // LR=320 is 10 * BK
+    static constexpr int BK = 32;               // LR=320 (10*BK) or LR=256 (8*BK)
     static constexpr int LD = BK + 8;           // 40 (16-byte aligned, bank-conflict padded)
     static constexpr size_t kABBytes = (size_t) (BM + HC * BN) * (size_t) LD * 2u;
     static constexpr size_t kOutBytes = (size_t) NSG * (size_t) (SGM * TM * TN) * 4u;
@@ -1354,11 +1365,11 @@ struct FusedGrUpMixKernel {
     }
 };
 
-template <int P>
+template <int P, int N, int LR>
 void launch_fused_gr_up_mix(sycl::queue& q, const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16,
                             float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h,
                             uint16_t* mixed16_lo) {
-    using K = FusedGrUpMixKernel<P>;
+    using K = FusedGrUpMixKernel<P, N, LR>;
     const size_t t_tiles = (size_t) ((T + K::BM - 1) / K::BM);
     const size_t d_tiles = (size_t) (N / K::BN);
     const auto ev = q.submit([&](sycl::handler& h) {
@@ -1370,29 +1381,31 @@ void launch_fused_gr_up_mix(sycl::queue& q, const uint16_t* lo16, const uint16_t
     if (!stream) core::Runtime::get().wait(ev, "fused_gr_up_mix_bf16");
 }
 
+template <int N, int LR>
+bool dispatch_fused_gr_up_mix(sycl::queue& q, int p, const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16,
+                              float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h,
+                              uint16_t* mixed16_lo) {
+    if (p == 0) { launch_fused_gr_up_mix<0, N, LR>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo); return true; }
+    if (p == 1) { launch_fused_gr_up_mix<1, N, LR>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo); return true; }
+    if (p == 2) { launch_fused_gr_up_mix<2, N, LR>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo); return true; }
+    if (p == 3) { launch_fused_gr_up_mix<3, N, LR>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo); return true; }
+    return false;
+}
+
 }  // namespace
 
 bool fused_gr_up_mix_bf16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, float* mixed,
-                          uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+                          uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo,
+                          int n_embd, int hc_lr) {
     if (T <= 0) return true;
     auto& q = queue_for(stream);
     const int p = detect_bf16_path(q.get_device());
-    if (p == 0) {
-        launch_fused_gr_up_mix<0>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
-        return true;
-    }
-    if (p == 1) {
-        launch_fused_gr_up_mix<1>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
-        return true;
-    }
-    if (p == 2) {
-        launch_fused_gr_up_mix<2>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
-        return true;
-    }
-    if (p == 3) {
-        launch_fused_gr_up_mix<3>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
-        return true;
-    }
+    const int n = n_embd > 0 ? n_embd : 2560;
+    const int lr = hc_lr > 0 ? hc_lr : 320;
+    if (n == 2560 && lr == 320)
+        return dispatch_fused_gr_up_mix<2560, 320>(q, p, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+    if (n == 2048 && lr == 256)
+        return dispatch_fused_gr_up_mix<2048, 256>(q, p, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
     return false;
 }
 

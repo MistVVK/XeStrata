@@ -3740,12 +3740,46 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: dense_nq requires native head and dense projections (--native)\n");
         return 2;
     }
+    // Read the model's geometry, rope keys and PLE hash constants before loading the expert layout or native embedding.
+    strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
+    int64_t K = g.n_expert_used;
+    std::string gguf_rope_type;
+    double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+    bool has_gguf_ple_consts = false;
+    strata::kernels::PleConsts gguf_ple_consts = strata::kernels::ple_artifact_consts();
+    if (!o.native_preset.empty()) {
+        try {
+            strata::GgufFile model_gguf(o.native_preset);
+            strata::ModelSpec spec;
+            std::string spec_err;
+            if (!strata::read_model_spec(model_gguf, spec, spec_err) ||
+                !strata::core::geometry_from_spec(spec, g, spec_err)) {
+                std::fprintf(stderr, "xestrata generate: %s: %s\n", o.native_preset.c_str(), spec_err.c_str());
+                return 1;
+            }
+            K = spec.n_expert_used;
+            gguf_rope_base = spec.rope_base;
+            gguf_rope_type = spec.rope_scaling_type;
+            gguf_rope_factor = spec.rope_scaling_factor;
+            gguf_rope_orig_ctx = spec.rope_scaling_orig_ctx;
+            std::string ple_err;
+            if (strata::kernels::ple_consts_from_gguf(model_gguf, gguf_ple_consts, ple_err)) {
+                has_gguf_ple_consts = true;
+            } else if (!o.ple_gguf.empty() && g.n_embd != strata::core::kCompiledGeometry.n_embd) {
+                std::fprintf(stderr, "xestrata generate: %s: %s\n", o.native_preset.c_str(), ple_err.c_str());
+                return 1;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "xestrata generate: reading the model's geometry from %s: %s\n",
+                         o.native_preset.c_str(), e.what());
+            return 1;
+        }
+    }
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        if (!strata::kernels::cpu::expert_layout_load(o.pack, g.n_layers, g.n_expert, err, g.n_embd, g.n_ff)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
@@ -3980,9 +4014,8 @@ int main(int argc, char** argv) {
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
-        const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.embd_gguf.empty() ? o.native_preset : o.embd_gguf, g0.n_embd, 248320, err)) {
+        if (!native_embed.load(o.embd_gguf.empty() ? o.native_preset : o.embd_gguf, g.n_embd, 248320, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
@@ -4025,19 +4058,8 @@ int main(int argc, char** argv) {
     //   would take, which is not counted here).  A window routes about k x rows experts a layer (rows:
     //   STRATA_SPLIT_ROWS, default 3, the average verify window with MTP drafts).
     if (multi_gpu && split_auto) {
-        // the geometry, as set up below (the canonical one, the model file's MoE shape)
-        strata::core::ModelGeometry ga = strata::core::kCompiledGeometry;
-        int64_t Ka = 10;
-        if (!o.native_preset.empty()) {
-            try {
-                strata::GgufFile model_gguf(o.native_preset);
-                if (const strata::MetaValue* v = model_gguf.get("qwen4exp.embedding_length")) ga.n_embd = (int64_t) v->u;
-                if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) ga.n_expert = (int64_t) v->u;
-                if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) Ka = (int64_t) v->u;
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "xestrata generate: layer split auto: %s (sizes from the default geometry)\n", e.what());
-            }
-        }
+        const strata::core::ModelGeometry& ga = g;
+        int64_t Ka = K;
         if (o.moe_top_k > 0 && o.moe_top_k <= Ka) Ka = o.moe_top_k;
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int ns = (int) split_devs.size() + 1;
@@ -4851,33 +4873,6 @@ int main(int argc, char** argv) {
         }
         strata::kernels::mrope_table_set(d_mrope);
     }
-    strata::core::ModelGeometry g = strata::core::kCompiledGeometry;   // the compiled shape; the model file may lower the expert count below
-    int64_t K = 10;
-    // the model file's rope keys (llama.cpp's names; the artifact ships none today)
-    std::string gguf_rope_type;
-    double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
-    if (!o.native_preset.empty()) {
-        // a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10; the model file
-        // is the authority on its own MoE shape, and every other value it writes must be the geometry's
-        try {
-            strata::GgufFile model_gguf(o.native_preset);
-            strata::ModelSpec spec;
-            std::string err;
-            if (!strata::read_model_spec(model_gguf, spec, err) || !strata::core::geometry_from_spec(spec, g, err)) {
-                std::fprintf(stderr, "xestrata generate: %s: %s\n", o.native_preset.c_str(), err.c_str());
-                return 1;
-            }
-            K = spec.n_expert_used;
-            gguf_rope_base = spec.rope_base;
-            gguf_rope_type = spec.rope_scaling_type;
-            gguf_rope_factor = spec.rope_scaling_factor;
-            gguf_rope_orig_ctx = spec.rope_scaling_orig_ctx;
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "xestrata generate: reading the model's expert shape from %s: %s\n",
-                         o.native_preset.c_str(), e.what());
-            return 1;
-        }
-    }
     const int64_t K_model = K;
     {
         // Pre-warm oneDNN's jit:gemm:any kernel cache on background CPU threads during model / expert-arena loading
@@ -5302,7 +5297,7 @@ int main(int argc, char** argv) {
     // three buffers are the only allocation.
     strata::kernels::PleTable ple_table;
     bool ple_lock_by_policy = false;   // locked in RAM by the residency policy, not by --ple-io ram: #4518 may give it back
-    std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host((size_t) g.n_embd);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
@@ -5527,20 +5522,25 @@ int main(int argc, char** argv) {
             ss.ple.w.key_native_type = wk->native_type;
             ss.ple.w.key_native_q8_1 = wk->native_q8_1;
         }
+        if (ple_table.head_dim() != (int) g.ple_head_dim()) {
+            std::fprintf(stderr, "xestrata generate: PLE table head_dim %d does not match model geometry %lld\n",
+                         ple_table.head_dim(), (long long) g.ple_head_dim());
+            return 1;
+        }
         ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
         ss.ple.w.norm_key = (const float*) wnk->data;
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        ss.ple.consts = has_gguf_ple_consts ? gguf_ple_consts : strata::kernels::ple_artifact_consts();
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
         ss.ple.prev = ss.ple_prev;
         ss.ple.hist = ss.ple_hist;
         ss.ple.emb_host = ple_emb_host.data();
-        if (!strata::gpu::alloc_device((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) ||
-            !strata::gpu::alloc_device((void**) &ple_scratch, strata::core::ple_run_scratch_bytes())) {
+        if (!strata::gpu::alloc_device((void**) &ple_emb_dev, (size_t) g.n_embd * 4) ||
+            !strata::gpu::alloc_device((void**) &ple_scratch, strata::core::ple_run_scratch_bytes((int) g.n_embd))) {
             std::fprintf(stderr, "xestrata generate: the PLE buffers failed\n");
             return 1;
         }
@@ -7394,7 +7394,7 @@ int main(int argc, char** argv) {
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
-        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
+        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, g.n_ff);
         if (!strata::gpu::alloc_device(&hit_scratch, (size_t) sb) ||
             !strata::gpu::alloc_device((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) ||
             !strata::gpu::alloc_device((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) ||
@@ -8511,7 +8511,8 @@ int main(int argc, char** argv) {
                          err.c_str());
             err.clear();
         } else {
-            std::fprintf(stderr, "xestrata generate: token graph captured (48 layers, one launch per token)\n");
+            std::fprintf(stderr, "xestrata generate: token graph captured (%lld layers, one launch per token)\n",
+                         (long long) g.n_layers);
         }
     }
 
@@ -11444,7 +11445,7 @@ int main(int argc, char** argv) {
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
-        constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+        const int64_t kImagePad = ss.ple.consts.image_token_id;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;

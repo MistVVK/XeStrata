@@ -764,7 +764,8 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
                                   grid_groups);
         } else {
             moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
-                                  hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, hit_out, cs, n);   // (<= n a group)
+                                  hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, hit_out, cs, n, (int) N,
+                                  (int) max_ff_);   // (<= n a group)
         }
     };
     // the PCIe share: its flag, and in the kernel mode the copy into staging

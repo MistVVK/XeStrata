@@ -100,22 +100,22 @@ struct PleOut {
 /// `cudaMalloc` three times and `cudaStreamSynchronize` once per call, and inside a graph both are errors -
 /// `ple_block: scratch: operation not permitted when stream is capturing`.  Same defect, same fix as
 /// `shared_expert`.
-uint64_t ple_block_scratch_bytes();
+uint64_t ple_block_scratch_bytes(int n_embd = 0);
 
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
-               PleOut& out, void* scratch, void* stream);
+               PleOut& out, void* scratch, void* stream, int n_embd = 0);
 
 /// Advance the row-fastest normalized history by one token: hist[r,c] = old_hist[r+1,c], then append
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
-/// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
+/// hist and normalized must be nonnull, disjoint device regions of NG_HIST*(NG_HC*n_embd) and (NG_HC*n_embd) floats.
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
-void ple_history_advance(float* hist, const float* normalized, void* stream);
+void ple_history_advance(float* hist, const float* normalized, void* stream, int n_embd = 0);
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();
 
-/// STRATA_PLE_COMPACT: `rows` raw IQ4_NL PLE rows (PleTable::gather_raw_iq4nl, PLE_ROW_BYTES each) to 160 floats
+/// STRATA_PLE_COMPACT: `rows` raw IQ4_NL PLE rows (PleTable::gather_raw_iq4nl) to `head_dim` floats
 /// each, the floats iq4nl_dequant_row writes (d times the code's value, one multiply), on `stream`.
-void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
+void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim = 0);
 
 }  // namespace strata::kernels

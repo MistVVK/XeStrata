@@ -46,6 +46,9 @@ struct FusedGrArgs {
     /// with the Q8_0 read: this token's mixed is also written as q8_1 blocks here (n_embd / 32 of 36 bytes, bitwise
     /// quantize_q8_1's (Decode)) by a 32-column up (upstream 0a379a1f); every token's or none
     void* q8_mixed = nullptr;
+    /// Run-time geometry (0 defaults to Flash-Next 2560 / 320 for existing callers)
+    int n_embd = 0;
+    int hc_lr = 0;
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
@@ -84,6 +87,6 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 /// Returns false when the device has no supported BF16 matrix form (caller falls back to GEMM + elementwise mix).
 bool fused_gr_up_mix_bf16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, float* mixed,
                           uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
-                          uint16_t* mixed16_lo = nullptr);
+                          uint16_t* mixed16_lo = nullptr, int n_embd = 0, int hc_lr = 0);
 
 }  // namespace strata::kernels

@@ -30,6 +30,10 @@
 #include <cstdint>
 #include <string>
 
+namespace strata {
+class GgufFile;
+}
+
 namespace strata::kernels {
 
 // ---- geometry: the model's (the compiled shape's), every other value confirmed against the artifact
@@ -98,8 +102,13 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos_token_id = PLE_EOS_TOKEN_ID;
+    int32_t image_token_id = 248056;
 };
 PleConsts ple_artifact_consts();
+/// Reads `qwen4exp.ple.*` constants from a model GGUF; returns false (leaving `out` at `ple_artifact_consts()`)
+/// if the file omits them, or fills `err` on malformed arrays.
+bool ple_consts_from_gguf(const strata::GgufFile& g, PleConsts& out, std::string& err);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///
@@ -215,6 +224,10 @@ public:
     /// RAM counts as available.  False when the table was not locked (upstream 587a47443, #4518).
     bool unlock();
     uint64_t rows() const;
+    /// Values per head row (160 for Flash-Next, 128 for Qwen4-35B-A3B).
+    int head_dim() const;
+    /// Bytes per head row in the open table.
+    uint32_t row_bytes() const;
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed (the residency policy sizes it).
     uint64_t table_bytes() const;
     /// "IQ4_NL" or "F8_E4M3" (a GGUF from tools/ple_fp8_pack.py: type I8, strata.ple.format = f8_e4m3).

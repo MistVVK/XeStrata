@@ -180,44 +180,85 @@ bool geometry_from_spec(const strata::ModelSpec& s, ModelGeometry& g, std::strin
         err = "architecture '" + s.arch_name + "': these layers are qwen4exp's";
         return false;
     }
-    const ModelGeometry& d = kCompiledGeometry;   // the shape the kernels are compiled for
+    const ModelGeometry& d = kCompiledGeometry;
     // the full-attention layers' K/V heads: the first layer that is not recurrent
     int64_t head_kv = 0;
     for (int64_t l = 0; l < s.n_layer; ++l)
         if (!s.recurrent[(size_t) l]) { head_kv = s.n_head_kv[(size_t) l]; break; }
+    // Fields held fixed across qwen4exp shapes (matching geometry_checks.hpp)
     struct Field {
         const char* key;
         int64_t file;
         int64_t want;
     };
-    const Field fields[] = {
-        {"embedding_length", s.n_embd, d.n_embd},
-        {"block_count (without the MTP layers)", s.n_layer, d.n_layers},
+    const Field fixed[] = {
         {"full_attention_interval", s.full_attention_interval, d.qsa_interval},
         {"ssm.state_size", s.ssm_d_state, d.ssm_state_size},
         {"ssm.group_count", s.ssm_n_group, d.ssm_k_heads},
-        {"ssm.time_step_rank", s.ssm_dt_rank, d.ssm_v_heads},
         {"ssm.conv_kernel", s.ssm_d_conv, d.ssm_d_conv},
-        {"ssm.inner_size", s.ssm_d_inner, d.ssm_value_dim},
-        {"attention.head_count", s.n_head, d.n_head},
         {"attention.head_count_kv", head_kv, d.n_head_kv},
         {"attention.key_length", s.key_length, d.head_dim},
         {"attention.indexer.head_count", s.idx_n_head, d.idx_q_heads},
         {"attention.indexer.key_length", s.idx_key_length, d.idx_key_dim},
         {"hyper_connection.count", s.hc, d.hc},
-        {"hyper_connection.low_rank", s.hc_low_rank, d.hc_lr},
-        {"expert_feed_forward_length", s.n_ff_exp, d.n_ff},
     };
-    for (const Field& f : fields) {
+    for (const Field& f : fixed) {
         if (f.file == 0) continue;   // not written: the default stands
         if (f.file != f.want) {
-            err = "qwen4exp." + std::string(f.key) + " is " + std::to_string(f.file) + ", the kernels are built for " +
+            err = "qwen4exp." + std::string(f.key) + " is " + std::to_string(f.file) + ", the kernels require " +
                   std::to_string(f.want);
             return false;
         }
     }
     g = d;
-    g.n_expert = s.n_expert;
+    if (s.n_embd > 0) g.n_embd = s.n_embd;
+    if (s.n_layer > 0) g.n_layers = s.n_layer;
+    if (s.ssm_dt_rank > 0) g.ssm_v_heads = s.ssm_dt_rank;
+    if (s.n_head > 0) g.n_head = s.n_head;
+    if (s.hc_low_rank > 0) g.hc_lr = s.hc_low_rank;
+    if (s.n_ff_exp > 0) g.n_ff = s.n_ff_exp;
+    if (s.n_expert > 0) g.n_expert = s.n_expert;
+    if (s.n_expert_used > 0) g.n_expert_used = s.n_expert_used;
+    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_state_size * g.ssm_v_heads;
+    g.ssm_value_dim = g.ssm_state_size * g.ssm_v_heads;
+
+    if (s.ssm_d_inner > 0 && s.ssm_d_inner != g.ssm_value_dim) {
+        err = "qwen4exp.ssm.inner_size is " + std::to_string(s.ssm_d_inner) + ", expected " +
+              std::to_string(g.ssm_value_dim);
+        return false;
+    }
+    const bool valid_gr = (g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256);
+    if (!valid_gr) {
+        err = "qwen4exp: unsupported (embedding_length, hyper_connection.low_rank) = (" + std::to_string(g.n_embd) +
+              ", " + std::to_string(g.hc_lr) + "); supported pairs are (2560, 320) and (2048, 256)";
+        return false;
+    }
+    if (g.n_layers <= 0 || g.n_layers % g.qsa_interval != 0) {
+        err = "qwen4exp.block_count (trunk " + std::to_string(g.n_layers) + ") must be a positive multiple of " +
+              std::to_string(g.qsa_interval);
+        return false;
+    }
+    if (g.ssm_v_heads != 32 && g.ssm_v_heads != 48) {
+        err = "qwen4exp.ssm.time_step_rank is " + std::to_string(g.ssm_v_heads) + ", supported values are 32 and 48";
+        return false;
+    }
+    if (g.n_head <= 0 || g.n_head % g.n_head_kv != 0 || g.n_head / g.n_head_kv > 16) {
+        err = "qwen4exp.attention.head_count " + std::to_string(g.n_head) + " is not compatible with head_count_kv " +
+              std::to_string(g.n_head_kv);
+        return false;
+    }
+    if (g.n_ff != 512 && g.n_ff != 640) {
+        err = "qwen4exp.expert_feed_forward_length is " + std::to_string(g.n_ff) + ", supported values are 512 and 640";
+        return false;
+    }
+    if (g.n_expert <= 0 || g.n_expert % 32 != 0 || g.n_expert > 512) {
+        err = "qwen4exp.expert_count is " + std::to_string(g.n_expert) + ", must be a multiple of 32 in 32..512";
+        return false;
+    }
+    if (g.n_expert_used <= 0 || g.n_expert_used > 16 || g.n_expert_used > g.n_expert) {
+        err = "qwen4exp.expert_used_count is " + std::to_string(g.n_expert_used) + ", unsupported";
+        return false;
+    }
     return true;
 }
 

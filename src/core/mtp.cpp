@@ -93,6 +93,10 @@ bool mapped(size_t bytes, void** h, void** d) {
     return strata::gpu::device_pointer(d, *h);
 }
 
+uint64_t s2_blob_bytes(const ModelGeometry& g) {
+    return 3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff * 18ull / 64ull;
+}
+
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
     strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
     s.n_head = g.n_head;
@@ -329,14 +333,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     // ---- the 512 routed experts, one blob each
     if (shared == nullptr) {
-        const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+        const uint64_t bytes = (uint64_t) g.n_expert * s2_blob_bytes(g);
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
         if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
         struct Closer {
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
-        if (!strata::gpu::alloc_device((void**) &experts_, bytes)) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+        if (!strata::gpu::alloc_device((void**) &experts_, bytes)) { err = "mtp: the routed experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
@@ -463,9 +467,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     else
         std::fprintf(stderr, "xestrata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in "
                              "%.2f s (%.0f MiB/s)\n",
-                     (double) vram_ / 1048576.0, (double) g.n_expert * strata::kernels::cpu::BLOB / 1048576.0,
+                     (double) vram_ / 1048576.0, (double) g.n_expert * (double) s2_blob_bytes(g) / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
-                     files_s > 0 ? ((double) g.n_expert * strata::kernels::cpu::BLOB + (double) tensors_.back().off) /
+                     files_s > 0 ? ((double) g.n_expert * (double) s2_blob_bytes(g) + (double) tensors_.back().off) /
                                        1048576.0 / files_s : 0.0);
     return true;
 }
@@ -519,7 +523,7 @@ bool MtpDrafter::experts_to_host(std::string& err) {
         return false;
     }
     const OnDevice on(device_);
-    const uint64_t bytes = (uint64_t) g_->n_expert * strata::kernels::cpu::BLOB;
+    const uint64_t bytes = (uint64_t) g_->n_expert * s2_blob_bytes(*g_);
     uint8_t* h = nullptr;
     if (!strata::gpu::alloc_host((void**) &h, bytes)) {
         err = "mtp: " + std::to_string(bytes >> 20) + " MiB of pinned memory for the routed experts: " +
@@ -908,6 +912,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
@@ -991,13 +996,15 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
         // ---- MoE: router, the 512 resident experts, the shared expert, the combine, the write.  A window of more than
         // one token routes in two launches (one router GEMV, one top-10 over all rows; each row bitwise the single
         // call) and combines in one (upstream 868f2ef0)
-        const bool multi = T > 1 && g.n_expert == 512 && K == 10;
+        const bool multi = T > 1 && (native_router_takes((int) g.n_expert, (int) K) ||
+                                     (K >= 1 && K <= 32 && K < g.n_expert && g.n_expert <= 1024));
         // The shared expert reads mixed_ (and xq_, its scratch) and writes shared_ only: a branch beside the
         // router and the routed experts, joined before the combine (upstream 4a5713fb).  STRATA_MTP_SHARED_BRANCH=0:
         // one queue.
@@ -1025,19 +1032,22 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         if (multi) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N,
                                       (int) g.n_expert, T, cs);
-            native_router_top10_multi(logits_, ids_, w_, T, cs);
+            if (native_router_takes((int) g.n_expert, (int) K))
+                native_router_top10_multi(logits_, ids_, w_, T, cs, (int) g.n_expert);
+            else
+                router_top10(logits_, T, (int) g.n_expert, (int) K, ids_, w_, cs);
         } else
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (g.n_expert == 512 && K == 10)
-                native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            if (native_router_takes((int) g.n_expert, (int) K))
+                native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs, (int) g.n_expert);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) s2_blob_bytes(g), grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+                       hit_xs_, hit_scratch_, parts_, cs, (int) N, (int) g.n_ff);
         if (branch && !strata::gpu::stream_join(cs, side_)) {
             err = std::string("mtp: the shared expert's branch: ") + strata::gpu::last_error();
             return false;
@@ -1060,6 +1070,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         } else

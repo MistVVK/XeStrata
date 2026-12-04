@@ -497,7 +497,7 @@ void Verifier::tune_device(const ModelGeometry& g, void* stream) {
     // and the multi-row BF16 GEMV's form for the window's shapes: the router, the indexer's key and query, the PLE
     // block's key and value
     for (const int64_t n_out : {(int64_t) g.n_expert, (int64_t) g.idx_key_dim, (int64_t) g.idx_q_heads * g.idx_key_dim,
-                                (int64_t) strata::kernels::NG_HC_DIM, (int64_t) g.n_embd})
+                                (int64_t) g.hc_dim(), (int64_t) g.n_embd})
         strata::kernels::bf16_gemv_fp32_mmvf_multi_tune(g.n_embd, n_out, stream);
 }
 
@@ -651,7 +651,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                                     strata::kernels::flash_loop::extra_gdn_slots(lb_, le_ < 0 ? g.n_layers : le_, g.qsa_interval));
     const uint64_t nQ = (uint64_t) (g.n_qsa_layers() +
                                     strata::kernels::flash_loop::extra_qsa_slots(lb_, le_ < 0 ? g.n_layers : le_, g.qsa_interval));
-    const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
+    const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * (uint64_t) g.hc_dim();
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
     max_in_ = max_in;
@@ -739,7 +739,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         redo_hist_ = b.take<float>(HS);
-        ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
+        ple_key_ = b.take<float>(T * (uint64_t) g.hc_dim()); ple_val_ = b.take<float>(T * N);
         tap_dev_ = tap_layers_.empty() ? nullptr : b.take<float>(T * tap_layers_.size() * N);
     };
     Bump count;
@@ -874,7 +874,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     const bool loop_on = strata::kernels::flash_loop::adapter().loaded();
@@ -984,7 +984,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     wait_flag_ge(win_.served_flag(), 1, cs);   // the host answered ring 1 after the late PLE rows
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
-            float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
+            float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes((int) N));
             // the window's residual writes in one launch (each row its own R, block output and injection)
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             // The key and value projections depend only on each row's n-gram embedding: the group's rows go through
@@ -997,15 +997,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             PleWeights pw = ss.ple.w;
             const bool nkey = pw.key_native_data != nullptr && pw.key_bf16 == nullptr;
             const bool batched = ple_batch && n > 1 && (pw.key_bf16 != nullptr || nkey);
+            const int64_t HD_PLE = g.hc_dim();
             if (batched) {
                 try {
                     if (pw.key_bf16 != nullptr) {
-                        bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
-                                                  NG_HC_DIM, N, NG_HC_DIM, n, cs);
+                        bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * HD_PLE,
+                                                  HD_PLE, N, HD_PLE, n, cs);
                     } else {
                         quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, Q81Rule::Decode, cs);
-                        native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
-                                    (int) N, NG_HC_DIM, n, cs);
+                        native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * HD_PLE,
+                                    (int) N, (int) HD_PLE, n, cs);
                     }
                     bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
                 } catch (const std::exception& e) {
@@ -1024,10 +1025,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             const bool ple_pass = df_ple && batched && dec_batch && !batch_rec_;
             if (ple_pass) {
                 try {
-                    native_ple_postops_batch_snap(ple_key_ + (size_t) tb * NG_HC_DIM, Rt(tb), ple_val_ + tb * N,
+                    native_ple_postops_batch_snap(ple_key_ + (size_t) tb * HD_PLE, Rt(tb), ple_val_ + tb * N,
                                                   ss.ple.hist, ss.ple.w, win_.parts(tb),
                                                   win_.hit_out(tb), lo_ + (size_t) tb * g.hc_lr, n,
-                                                  hist_snap_ + (size_t) tb * HS, cs);
+                                                  hist_snap_ + (size_t) tb * HS, cs, (int) N);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE (window): ") + e.what();
                     return false;
@@ -1035,7 +1036,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
             for (int t = tb; t < te && !ple_pass; ++t) {
                 if (batched) {
-                    pw.pre_key = ple_key_ + (size_t) t * NG_HC_DIM;
+                    pw.pre_key = ple_key_ + (size_t) t * HD_PLE;
                     pw.pre_value = ple_val_ + t * N;
                 }
                 if (!dec_batch) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
@@ -1044,8 +1045,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 po.result = Rt(t);
                 float* hist = batch_rec_ ? slot_ss(t).ple_hist : ss.ple.hist;   // the row's own history
                 try {
-                    ple_block(ple_ + t * N, Rt(t), hist, pw, po, ss.ple.scratch, cs);
-                    ple_history_advance(hist, normalized, cs);
+                    ple_block(ple_ + t * N, Rt(t), hist, pw, po, ss.ple.scratch, cs, (int) N);
+                    ple_history_advance(hist, normalized, cs, (int) N);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE: ") + e.what();
                     return false;
@@ -1072,6 +1073,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 }
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+                a.n_embd = (int) N; a.hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, c1 - c0, xn_ + (size_t) c0 * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
@@ -1881,6 +1883,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
                         if (mix_q8) { a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8; }
                         a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;
+                        a.n_embd = (int) N; a.hc_lr = (int) g.hc_lr;
                     }
                     fused_gr_read_multi(fa, c1 - c0, xn_ + (size_t) c0 * HC * N, cs);
                 }
@@ -2098,7 +2101,7 @@ bool Verifier::recover_after_release(std::string& err) {
             ++qi;
         }
         if (ss_->ple.ready() && ple_stage() && redo_hist_ != nullptr && window_redo_on()) {
-            const int64_t HS = (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
+            const int64_t HS = (int64_t) strata::kernels::NG_HIST * g_->hc_dim();
             strata::kernels::copy_from_mapped(ss_->ple.hist, redo_hist_, HS, cs_);
         }
         if (!strata::gpu::stream_sync(cs_)) {
@@ -2321,7 +2324,7 @@ bool Verifier::capture_commit(std::string& err) {
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     if (!strata::gpu::begin_capture(cs_)) {
         err = "verify: begin commit capture failed";
         return false;
@@ -2507,7 +2510,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_win_wait_ms_ = 0.0;
     last_win_pool_ms_ = 0.0;
     if (do_ple && redo_hist_ != nullptr && window_redo_on()) {
-        const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+        const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
         copy_from_mapped(redo_hist_, ss.ple.hist, HS, cs_);
     }
     if (kv_cpu_split) {
@@ -3027,7 +3030,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     if (!strata::gpu::begin_capture(cs_)) { err = "verify: begin batch commit capture failed"; return false; }    bool ok = true;
     try {
         for (int t = 0; t < S; ++t)
@@ -3361,7 +3364,7 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
     const uint64_t R = (uint64_t) rows, C = (uint64_t) g.ssm_conv_channels, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t ID = (uint64_t) g.idx_key_dim;
     const uint64_t nG = (uint64_t) std::max<int64_t>(g.n_gdn_layers(), 1), nQ = (uint64_t) std::max<int64_t>(g.n_qsa_layers(), 1);
-    const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
+    const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * (uint64_t) g.hc_dim();
     const uint64_t CB = 2 + (uint64_t) max_t_, nS = (uint64_t) slots_.size();
     const uint64_t floats[6] = {nG * R * C, nG * R * C, nG * R * HV, nG * R * HV, nQ * R * ID, R * HS};
     uint64_t bytes = (nS * CB * 4 + 255) & ~255ull;
@@ -3402,7 +3405,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     const bool ple = ss_->ple.ready() && ple_stage();
     auto layer_index = [&](int64_t& qsa_index, int64_t& gdn_index) {
         qsa_index = gdn_index = 0;

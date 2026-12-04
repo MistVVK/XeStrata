@@ -32,14 +32,16 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
 
 }  // namespace
 
-void ple_history_advance(float* hist, const float* normalized, void* stream) {
+void ple_history_advance(float* hist, const float* normalized, void* stream, int n_embd) {
     if (hist == nullptr || normalized == nullptr)
         throw std::invalid_argument("ple_history_advance: null history or normalized input");
-    if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
-                normalized, (size_t) NG_HC_DIM * sizeof(float)))
+    const int ne = n_embd > 0 ? n_embd : NG_N_EMBD;
+    const int hc_dim = NG_HC * ne;
+    if (overlap(hist, (size_t) NG_HIST * (size_t) hc_dim * sizeof(float),
+                normalized, (size_t) hc_dim * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
     auto& q = core::Runtime::get().stream(stream);
-    const auto e = q.parallel_for(sycl::range<1>(NG_HC_DIM), [=](sycl::id<1> id) {
+    const auto e = q.parallel_for(sycl::range<1>((size_t) hc_dim), [=](sycl::id<1> id) {
         const int channel = (int) id[0];
         float* column = hist + (size_t) channel * NG_HIST;
         for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
@@ -57,8 +59,10 @@ namespace {
 constexpr int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 }
 
-void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
-    const int64_t n = rows * PLE_HEAD_DIM;
+void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim) {
+    const int hd = head_dim > 0 ? head_dim : PLE_HEAD_DIM;
+    const int rb = (hd / 32) * 18;
+    const int64_t n = rows * (int64_t) hd;
     if (n <= 0) return;
     auto& q = core::Runtime::get().stream(stream);
     // one work-item a value: row r, block b (18 bytes: fp16 d, 16 bytes of codes), element j of 32 (j < 16: the low
@@ -67,9 +71,9 @@ void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* strea
     const auto e = q.parallel_for(sycl::nd_range<1>((size_t) groups * THREADS, THREADS), [=](sycl::nd_item<1> it) {
         const int64_t i = (int64_t) it.get_global_id(0);
         if (i >= n) return;
-        const int64_t r = i / PLE_HEAD_DIM;
-        const int el = (int) (i - r * PLE_HEAD_DIM), b = el >> 5, j = el & 31;
-        const uint8_t* blk = raw + r * PLE_ROW_BYTES + (int64_t) (b * 18);
+        const int64_t r = i / hd;
+        const int el = (int) (i - r * hd), b = el >> 5, j = el & 31;
+        const uint8_t* blk = raw + r * rb + (int64_t) (b * 18);
         const float d = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
         const uint8_t c = blk[2 + (j & 15)];
         out[i] = d * (float) kPleIq4Nl[j < 16 ? (c & 15) : (c >> 4)];
@@ -77,25 +81,28 @@ void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* strea
     if (!stream) core::Runtime::get().wait(e, "ple_iq4nl_dequant");
 }
 
-uint64_t ple_block_scratch_bytes() {
+uint64_t ple_block_scratch_bytes(int n_embd) {
     // five hc_dim floats + n_embd + hc, then the Q8 activation image, each 16-byte aligned because the scratch is
     // cast to float* and uint8_t* at those offsets
-    const size_t f = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
-    const size_t q = (size_t) (NG_N_EMBD / 32) * 34;
+    const int ne = n_embd > 0 ? n_embd : NG_N_EMBD;
+    const int hc_dim = NG_HC * ne;
+    const size_t f = (size_t) (5 * hc_dim + ne + NG_HC) * sizeof(float);
+    const size_t q = (size_t) (ne / 32) * 34;
     return ((f + 15) & ~(size_t) 15) + ((q + 15) & ~(size_t) 15) + 256;
 }
 
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
-               PleOut& out, void* scratch, void* stream) {
+               PleOut& out, void* scratch, void* stream, int n_embd_arg) {
     const bool native_key = w.key_native_data != nullptr && w.key_bf16 == nullptr;
     if (native_key && (!emb || !hidden || !hist_rows || !out.result || !scratch || !stream ||
                        !w.key_native_q8_1 || (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23 && w.key_native_type != 8 &&
                         w.key_native_type != kNativeQ8Rows)))
         throw std::invalid_argument("ple_block: native key requires supported native weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
-    static_assert(NG_N_EMBD == 2560 && NG_HC_DIM == 10240, "native PLE key geometry changed");
+    const int n_embd = n_embd_arg > 0 ? n_embd_arg : NG_N_EMBD;
+    const int hc = NG_HC, hc_dim = hc * n_embd;
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
+    const size_t scratch_bytes = (size_t) ple_block_scratch_bytes(n_embd);
     auto& q = core::Runtime::get().stream(stream);
     void* st = &q;
 
@@ -108,7 +115,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         {out.result, (size_t) hc_dim, "result"}
     };
     for (const auto& item : exports) {
-        if (overlap(item.pointer, item.count * sizeof(float), scratch, (size_t) ple_block_scratch_bytes()))
+        if (overlap(item.pointer, item.count * sizeof(float), scratch, scratch_bytes))
             throw std::invalid_argument(std::string("ple_block: output ") + item.name + " overlaps scratch");
     }
     if (native_key) {
@@ -118,7 +125,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
             (reinterpret_cast<uintptr_t>(w.key_native_q8_1) & 3u))
             throw std::invalid_argument("ple_block: native key buffers require four-byte alignment");
         const struct Region { const void* pointer; size_t bytes; } regions[] = {
-            {scratch, (size_t) ple_block_scratch_bytes()}, {emb, (size_t) n_embd * 4},
+            {scratch, scratch_bytes}, {emb, (size_t) n_embd * 4},
             {hidden, (size_t) hc_dim * 4}, {hist_rows, (size_t) NG_HIST * hc_dim * 4},
             {w.key_native_data, weight_bytes}, {w.value_bf16, (size_t) n_embd * n_embd * 2},
             {w.norm_key, (size_t) hc_dim * 4}, {w.norm_query, (size_t) hc_dim * 4},
@@ -163,7 +170,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     // norm has a distinct destination; the query storage is reused for the normalized gated values after the gate
     // consumes it
     NativePlePostopsBuffers buffers{d_query, d_norm, d_gate, d_gated, d_norm, d_conv, out.result};
-    native_ple_postops(d_key, hidden, d_value, hist_rows, w, buffers, st);
+    native_ple_postops(d_key, hidden, d_value, hist_rows, w, buffers, st, n_embd);
     const float* normalized_key = d_query;
 
     // the intermediates the oracle comparison needs: `key` is the NORMALISED key, `value` the projection before

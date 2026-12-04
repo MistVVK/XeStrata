@@ -643,10 +643,10 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                                                        (int64_t) dst_.size(), d_q8_, d_scratch_, out, s);
             }
         } else {
-            strata::kernels::quantize_q8_0_scaled(xin, d_q8_, d_scales_, n_tok * H, s);
+            strata::kernels::quantize_q8_0_scaled(xin, d_q8_, d_scales_, n_tok * h_, s);
             strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_, groups_,
                                                    (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, out, s,
-                                                   (int) n_tok);
+                                                   (int) n_tok, (int) h_, (int) ff_);
         }
         if (fp16_wire_) {
             strata::kernels::f32_to_f16_bulk(d_out_, zero_copy_ ? h_out16_ : d_out16_, (int64_t) dst_.size() * h_, s);

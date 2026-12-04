@@ -101,17 +101,22 @@ inline float warp_sum(const sycl::sub_group& sg, float v) {
 
 // gate/up rows, one sub-group per row; the output is gate-major (every hit's gate rows first, then every hit's up
 // rows), so the swiglu and the quantizer read contiguous ranges
+template <int Ht, int FFt>
 sycl::event gu_launch(sycl::queue& q, const uint8_t* blob_base, const int32_t* slot_index, long long blob_bytes,
                       const uint8_t* x_q8_0, const float* x_scales, float* gate_up, int n_hits,
                       const int32_t* d_count = nullptr, const int32_t* dst_index = nullptr, int tok_div = 0) {
-    const long long total = (long long) n_hits * 2LL * FF;
+    constexpr int row_gu = Ht / 4;
+    constexpr int row_d = FFt / 4;
+    constexpr int sc_gu = Ht / QK;
+    constexpr size_t o_gu_scales = (size_t) 2 * FFt * row_gu + (size_t) Ht * row_d;
+    const long long total = (long long) n_hits * 2LL * FFt;
     const int warps = THREADS / WARP;
     const size_t groups = (size_t) ((total + warps - 1) / warps);
     return q.parallel_for(sycl::nd_range<1>(groups * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const long long slot = (long long) it.get_group(0) * warps + (long long) sg.get_group_linear_id();
         if (slot >= total) return;   // uniform over the sub-group
-        const long long rows_per_hit = 2LL * FF;
+        const long long rows_per_hit = 2LL * FFt;
         const int h = (int) (slot / rows_per_hit);
         if (d_count != nullptr && h >= *d_count) return;   // token graph: capacity layout, device count
         const int i = (int) (slot % rows_per_hit);
@@ -121,15 +126,15 @@ sycl::event gu_launch(sycl::queue& q, const uint8_t* blob_base, const int32_t* s
         const float* xs = x_scales;
         if (tok_div > 0) {   // a verify window: each hit reads its own token's activation
             const int tok = dst_index[h] / tok_div;
-            xq += (size_t) tok * (size_t) (H / 32) * 34;
-            if (xs != nullptr) xs += (size_t) tok * (size_t) (H / 32);
+            xq += (size_t) tok * (size_t) (Ht / 32) * 34;
+            if (xs != nullptr) xs += (size_t) tok * (size_t) (Ht / 32);
         }
-        const float acc = row_dot_s2_q8(blob + (size_t) i * ROW_GU, blob + O_GU_SCALES + (size_t) i * SC_GU * 2, xq,
-                                        H / 32, lane, xs);
+        const float acc = row_dot_s2_q8(blob + (size_t) i * row_gu, blob + o_gu_scales + (size_t) i * sc_gu * 2, xq,
+                                        Ht / 32, lane, xs);
         const float s = warp_sum(sg, acc);
         if (lane != 0) return;
         const int r = i >> 1;
-        const size_t base = (i & 1) ? ((size_t) n_hits * FF + (size_t) h * FF) : ((size_t) h * FF);
+        const size_t base = (i & 1) ? ((size_t) n_hits * FFt + (size_t) h * FFt) : ((size_t) h * FFt);
         gate_up[base + (size_t) r] = s;
     });
 }
@@ -150,26 +155,33 @@ sycl::event swiglu_q8_launch(sycl::queue& q, float* gate_up, long long n_pairs, 
                                            q8act::Q8_0<>{blocks, scales});
 }
 
+template <int Ht, int FFt>
 sycl::event down_launch(sycl::queue& q, const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
                         long long blob_bytes, const uint8_t* h_q8_0, const float* h_scales, float* out, int n_hits,
                         const int32_t* d_count = nullptr) {
-    const long long total = (long long) n_hits * H;
+    constexpr int row_gu = Ht / 4;
+    constexpr int row_d = FFt / 4;
+    constexpr int sc_gu = Ht / QK;
+    constexpr int sc_d = FFt / QK;
+    constexpr size_t o_d_codes = (size_t) 2 * FFt * row_gu;
+    constexpr size_t o_d_scales = o_d_codes + (size_t) Ht * row_d + (size_t) 2 * FFt * sc_gu * 2;
+    const long long total = (long long) n_hits * Ht;
     const int warps = THREADS / WARP;
     const size_t groups = (size_t) ((total + warps - 1) / warps);
     return q.parallel_for(sycl::nd_range<1>(groups * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const long long row = (long long) it.get_group(0) * warps + (long long) sg.get_group_linear_id();
         if (row >= total) return;
-        const int h = (int) (row / H);
+        const int h = (int) (row / Ht);
         if (d_count != nullptr && h >= *d_count) return;
-        const int r = (int) (row % H);
+        const int r = (int) (row % Ht);
         const int lane = (int) sg.get_local_linear_id();
         const uint8_t* blob = blob_base + (size_t) slot_index[h] * (size_t) blob_bytes;
-        const uint8_t* xb = h_q8_0 + (size_t) h * (size_t) (FF / 32) * 34;
-        const float acc = row_dot_s2_q8(blob + O_D_CODES + (size_t) r * ROW_D, blob + O_D_SCALES + (size_t) r * SC_D * 2,
-                                        xb, FF / 32, lane, h_scales ? h_scales + (size_t) h * (size_t) (FF / 32) : nullptr);
+        const uint8_t* xb = h_q8_0 + (size_t) h * (size_t) (FFt / 32) * 34;
+        const float acc = row_dot_s2_q8(blob + o_d_codes + (size_t) r * row_d, blob + o_d_scales + (size_t) r * sc_d * 2,
+                                        xb, FFt / 32, lane, h_scales ? h_scales + (size_t) h * (size_t) (FFt / 32) : nullptr);
         const float s = warp_sum(sg, acc);
-        if (lane == 0) out[(size_t) dst_index[h] * H + r] = s;
+        if (lane == 0) out[(size_t) dst_index[h] * Ht + r] = s;
     });
 }
 
@@ -230,7 +242,6 @@ sycl::event cpu_order_projection(sycl::queue& q, const uint8_t* blob_base, const
 }
 
 // ---- grouped by expert (a verify window)
-constexpr int GU_CHUNKS = (H / 32 + 31) / 32;   // 3: chunks of a gate/up row per lane (80 chunks / 32 lanes)
 constexpr int GMAX = 8;                          // entries per group (tokens routed to one expert in a window)
 // a group holds one entry per token of the window routed to its expert, and a pass of the kernels below keeps at most
 // GMAX of them (a longer window would drop entries without a word, upstream 64cfe3c): a window of up to GMAX rows is
@@ -264,34 +275,53 @@ uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n
 }
 
 namespace {
-void hit_pipeline(const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
-                  const int32_t* d_count, int64_t n, int64_t blob_bytes, const uint8_t* x_q8_0, void* scratch,
-                  float* out, void* stream, const float* x_scales, int tok_div) {
+template <int Ht, int FFt>
+void hit_pipeline_impl(const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
+                       const int32_t* d_count, int64_t n, int64_t blob_bytes, const uint8_t* x_q8_0, void* scratch,
+                       float* out, void* stream, const float* x_scales, int tok_div) {
     auto& q = Q(stream);
-    const uint64_t gu_bytes = ((uint64_t) n * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
-    const uint64_t q8_bytes = ((uint64_t) n * (uint64_t) (FF / 32) * 34 + 15) & ~15ull;
+    const uint64_t gu_bytes = ((uint64_t) n * (uint64_t) (2 * FFt) * 4 + 15) & ~15ull;
+    const uint64_t q8_bytes = ((uint64_t) n * (uint64_t) (FFt / 32) * 34 + 15) & ~15ull;
     float* gate_up = (float*) scratch;
     uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
     float* h_scales = reinterpret_cast<float*>((uint8_t*) scratch + gu_bytes + q8_bytes);
-    gu_launch(q, blob_base, slot_index, blob_bytes, x_q8_0, x_scales, gate_up, (int) n, d_count, dst_index, tok_div);
+    gu_launch<Ht, FFt>(q, blob_base, slot_index, blob_bytes, x_q8_0, x_scales, gate_up, (int) n, d_count, dst_index,
+                       tok_div);
     void* s = &q;
     if (x_scales != nullptr) {
-        swiglu_q8_launch(q, gate_up, n * (long long) FF, h_q8_0, h_scales);
+        swiglu_q8_launch(q, gate_up, n * (long long) FFt, h_q8_0, h_scales);
     } else {
-        swiglu_launch(q, gate_up, n * (long long) FF);
-        quantize_q8_0(gate_up, h_q8_0, n * (int64_t) FF, s);
+        swiglu_launch(q, gate_up, n * (long long) FFt);
+        quantize_q8_0(gate_up, h_q8_0, n * (int64_t) FFt, s);
     }
-    const auto e = down_launch(q, blob_base, slot_index, dst_index, blob_bytes, h_q8_0,
-                               x_scales != nullptr ? h_scales : nullptr, out, (int) n, d_count);
+    const auto e = down_launch<Ht, FFt>(q, blob_base, slot_index, dst_index, blob_bytes, h_q8_0,
+                                        x_scales != nullptr ? h_scales : nullptr, out, (int) n, d_count);
     if (!stream) core::Runtime::get().wait(e, "moe_hit_grouped_s2");
+}
+
+void hit_pipeline(const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
+                  const int32_t* d_count, int64_t n, int64_t blob_bytes, const uint8_t* x_q8_0, void* scratch,
+                  float* out, void* stream, const float* x_scales, int tok_div, int n_embd, int n_ff) {
+    const int h = n_embd > 0 ? n_embd : H;
+    const int ff = n_ff > 0 ? n_ff : FF;
+    if (h == 2560 && ff == 640) {
+        hit_pipeline_impl<2560, 640>(blob_base, slot_index, dst_index, d_count, n, blob_bytes, x_q8_0, scratch, out,
+                                     stream, x_scales, tok_div);
+    } else if (h == 2048 && ff == 512) {
+        hit_pipeline_impl<2048, 512>(blob_base, slot_index, dst_index, d_count, n, blob_bytes, x_q8_0, scratch, out,
+                                     stream, x_scales, tok_div);
+    } else {
+        fail("moe_hit_grouped_s2: unsupported geometry (" + std::to_string(h) + ", " + std::to_string(ff) + ")");
+    }
 }
 }  // namespace
 
 void moe_hit_grouped_s2(const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
                         int64_t n_hits, int64_t blob_bytes, const uint8_t* x_q8_0, void* scratch, float* out,
-                        void* stream, const float* x_scales) {
+                        void* stream, const float* x_scales, int n_embd, int n_ff) {
     if (n_hits <= 0) return;
-    hit_pipeline(blob_base, slot_index, dst_index, nullptr, n_hits, blob_bytes, x_q8_0, scratch, out, stream, x_scales, 0);
+    hit_pipeline(blob_base, slot_index, dst_index, nullptr, n_hits, blob_bytes, x_q8_0, scratch, out, stream, x_scales,
+                 0, n_embd, n_ff);
 }
 
 void moe_hit_select(const int32_t* ids, const int32_t* res_row, int k, int n_expert, int32_t* slot, int32_t* dst,
@@ -316,9 +346,10 @@ void moe_hit_select(const int32_t* ids, const int32_t* res_row, int k, int n_exp
 
 void moe_hit_grouped_s2_dev(const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
                             const int32_t* d_count, int64_t cap, int64_t blob_bytes, const uint8_t* x_q8_0,
-                            void* scratch, float* out, void* stream, const float* x_scales) {
+                            void* scratch, float* out, void* stream, const float* x_scales, int n_embd, int n_ff) {
     if (cap <= 0) return;
-    hit_pipeline(blob_base, slot_index, dst_index, d_count, cap, blob_bytes, x_q8_0, scratch, out, stream, x_scales, 0);
+    hit_pipeline(blob_base, slot_index, dst_index, d_count, cap, blob_bytes, x_q8_0, scratch, out, stream, x_scales, 0,
+                 n_embd, n_ff);
 }
 
 void moe_hit_select_multi(const int32_t* ids, const int32_t* res_row, int n, int n_expert, int32_t* slot, int32_t* dst,
@@ -342,10 +373,11 @@ void moe_hit_select_multi(const int32_t* ids, const int32_t* res_row, int n, int
 
 void moe_hit_grouped_s2_multi(const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
                               const int32_t* d_count, int64_t cap, int64_t blob_bytes, const uint8_t* x_q8_0,
-                              const float* x_scales, int k_per_token, void* scratch, float* out, void* stream) {
+                              const float* x_scales, int k_per_token, void* scratch, float* out, void* stream,
+                              int n_embd, int n_ff) {
     if (cap <= 0) return;
     hit_pipeline(blob_base, slot_index, dst_index, d_count, cap, blob_bytes, x_q8_0, scratch, out, stream, x_scales,
-                 k_per_token);
+                 k_per_token, n_embd, n_ff);
 }
 
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
@@ -398,51 +430,61 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
 
 void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
-                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream) {
+                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                    int n_embd, int n_ff) {
     moe_grouped_s2_window(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_0, x_scales,
-                          scratch, out, stream, kVerifyNarrowT);
+                          scratch, out, stream, kVerifyNarrowT, n_embd, n_ff);
 }
 
-void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
-                           const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
-                           const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
-                           int window_rows) {
-    if (cap_groups <= 0 || cap_entries <= 0) return;
-    if (window_rows > 2 * GMAX) fail("moe_grouped_s2: a window of " + std::to_string(window_rows) + " rows");
-    const bool second = window_rows > GMAX;   // a group can hold more entries than a pass takes
+namespace {
+template <int Ht, int FFt>
+void moe_grouped_s2_window_impl(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                                const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                                const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                                int window_rows) {
+    constexpr int row_gu = Ht / 4;
+    constexpr int row_d = FFt / 4;
+    constexpr int sc_gu = Ht / QK;
+    constexpr int sc_d = FFt / QK;
+    constexpr size_t o_d_codes = (size_t) 2 * FFt * row_gu;
+    constexpr size_t o_gu_scales = o_d_codes + (size_t) Ht * row_d;
+    constexpr size_t o_d_scales = o_gu_scales + (size_t) 2 * FFt * sc_gu * 2;
+    constexpr int gu_chunks = (Ht / 32 + 31) / 32;
+    static_assert(Ht % D_ROWS == 0 && (2 * FFt) % GU_ROWS == 0 && FFt % 32 == 0, "moe_grouped_s2 geometry");
+    const bool second = window_rows > GMAX;
     auto& q = Q(stream);
-    const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
-    const uint64_t q8_bytes = ((uint64_t) cap_entries * (uint64_t) (FF / 32) * 34 + 15) & ~15ull;
+    const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FFt) * 4 + 15) & ~15ull;
+    const uint64_t q8_bytes = ((uint64_t) cap_entries * (uint64_t) (FFt / 32) * 34 + 15) & ~15ull;
     float* gate_up = (float*) scratch;
     uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
     float* h_scales = reinterpret_cast<float*>((uint8_t*) scratch + gu_bytes + q8_bytes);
     const int cap_e = (int) cap_entries;
     constexpr size_t kGuPadBytes =
-        ((size_t) GMAX * ((size_t) (H / 32) * 9 + 1) + (size_t) GMAX * ((size_t) (H / 32) + 1)) * sizeof(int);
+        ((size_t) GMAX * ((size_t) (Ht / 32) * 9 + 1) + (size_t) GMAX * ((size_t) (Ht / 32) + 1)) * sizeof(int);
     const bool slm_pad =
                          q.get_device().get_info<sycl::info::device::local_mem_size>() >= kGuPadBytes;
     // SKIP: the pass over a group's entries from the SKIP-th on (0: the one pass a narrow window takes, unchanged)
     // PAD: odd-padded SLM chunk stride (9 ints instead of 8) and odd row stride eliminate 8-way bank conflicts.
     const auto gate_up_pass = [&]<int SKIP, bool PAD>() {
     constexpr int kChunkStride = PAD ? 9 : 8;
-    constexpr int kRowQStride = (H / 32) * kChunkStride + (PAD ? 1 : 0);
-    constexpr int kRowDStride = (H / 32) + (PAD ? 1 : 0);
+    constexpr int kRowQStride = (Ht / 32) * kChunkStride + (PAD ? 1 : 0);
+    constexpr int kRowDStride = (Ht / 32) + (PAD ? 1 : 0);
     q.submit([&](sycl::handler& hd) {
         sycl::local_accessor<int, 1> xs_q(sycl::range<1>((size_t) GMAX * (size_t) kRowQStride), hd);   // the entries' int8 activations as words
         sycl::local_accessor<float, 1> xs_d(sycl::range<1>((size_t) GMAX * (size_t) kRowDStride), hd);
-        hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (2 * FF / GU_ROWS) * 256}, {1, 256}),
+        hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (2 * FFt / GU_ROWS) * 256}, {1, 256}),
                         [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int g = (int) it.get_group(0);
-            if (g >= *n_groups) return;   // uniform
+            if (g >= *n_groups) return;
             const int e0 = grp_start[g] + SKIP, ne = sycl::min(grp_start[g + 1] - e0, GMAX);
             if constexpr (SKIP > 0)
-                if (ne <= 0) return;   // uniform: the group fits the first pass
+                if (ne <= 0) return;
             const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
-            for (int i = t; i < ne * (H / 32); i += 256) {
-                const int k = i / (H / 32), c = i - k * (H / 32);
-                const uint8_t* xb = x_q8_0 + (size_t) ent_tok[e0 + k] * (size_t) (H / 32) * 34 + (size_t) c * 34;
-                xs_d[k * kRowDStride + c] = x_scales ? x_scales[(size_t) ent_tok[e0 + k] * (H / 32) + c] : f16_at(xb);
+            for (int i = t; i < ne * (Ht / 32); i += 256) {
+                const int k = i / (Ht / 32), c = i - k * (Ht / 32);
+                const uint8_t* xb = x_q8_0 + (size_t) ent_tok[e0 + k] * (size_t) (Ht / 32) * 34 + (size_t) c * 34;
+                xs_d[k * kRowDStride + c] = x_scales ? x_scales[(size_t) ent_tok[e0 + k] * (Ht / 32) + c] : f16_at(xb);
                 const int8_t* qq = (const int8_t*) (xb + 2);
                 for (int w = 0; w < 8; ++w) {
                     int v;
@@ -455,22 +497,22 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
             const int row0 = (int) it.get_group(1) * GU_ROWS;
             for (int rr = warp; rr < GU_ROWS; rr += 8) {
                 const int i = row0 + rr;
-                const uint8_t* codes = blob + (size_t) i * ROW_GU;
-                const uint8_t* scales = blob + O_GU_SCALES + (size_t) i * SC_GU * 2;
-                uint8_t cb[GU_CHUNKS][8];
-                float dw[GU_CHUNKS];
-                for (int qc = 0; qc < GU_CHUNKS; ++qc) {
+                const uint8_t* codes = blob + (size_t) i * row_gu;
+                const uint8_t* scales = blob + o_gu_scales + (size_t) i * sc_gu * 2;
+                uint8_t cb[gu_chunks][8];
+                float dw[gu_chunks];
+                for (int qc = 0; qc < gu_chunks; ++qc) {
                     const int c = lane + 32 * qc;
-                    if (c < H / 32) {
+                    if (c < Ht / 32) {
                         std::memcpy(cb[qc], codes + (size_t) c * 8, 8);
                         dw[qc] = f16_at(scales + (size_t) (c >> 1) * 2);
                     }
                 }
                 for (int k = 0; k < ne; ++k) {
                     float acc = 0.0f;
-                    for (int qc = 0; qc < GU_CHUNKS; ++qc) {
+                    for (int qc = 0; qc < gu_chunks; ++qc) {
                         const int c = lane + 32 * qc;
-                        if (c >= H / 32) break;
+                        if (c >= Ht / 32) break;
                         int xw[8];
                         for (int j = 0; j < 8; ++j) xw[j] = xs_q[k * kRowQStride + c * kChunkStride + j];
                         acc += chunk_dot(cb[qc], xw, dw[qc], xs_d[k * kRowDStride + c]);
@@ -478,7 +520,7 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
                     const float sum = warp_sum(sg, acc);
                     if (lane == 0) {
                         const int en = e0 + k, r = i >> 1;
-                        const size_t b = (i & 1) ? ((size_t) cap_e * FF + (size_t) en * FF) : ((size_t) en * FF);
+                        const size_t b = (i & 1) ? ((size_t) cap_e * FFt + (size_t) en * FFt) : ((size_t) en * FFt);
                         gate_up[b + (size_t) r] = sum;
                     }
                 }
@@ -495,20 +537,20 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
     }
     void* s = &q;
     if (x_scales != nullptr) {
-        swiglu_q8_launch(q, gate_up, cap_entries * (long long) FF, h_q8_0, h_scales);
+        swiglu_q8_launch(q, gate_up, cap_entries * (long long) FFt, h_q8_0, h_scales);
     } else {
-        swiglu_launch(q, gate_up, cap_entries * (long long) FF);
-        quantize_q8_0(gate_up, h_q8_0, cap_entries * (int64_t) FF, s);
+        swiglu_launch(q, gate_up, cap_entries * (long long) FFt);
+        quantize_q8_0(gate_up, h_q8_0, cap_entries * (int64_t) FFt, s);
     }
     const float* hs = x_scales != nullptr ? h_scales : nullptr;
     const auto down_pass = [&]<int SKIP, bool PAD>() {
     constexpr int kChunkStride = PAD ? 9 : 8;
-    constexpr int kRowQStride = (FF / 32) * kChunkStride + (PAD ? 1 : 0);
-    constexpr int kRowDStride = (FF / 32) + (PAD ? 1 : 0);
+    constexpr int kRowQStride = (FFt / 32) * kChunkStride + (PAD ? 1 : 0);
+    constexpr int kRowDStride = (FFt / 32) + (PAD ? 1 : 0);
     return q.submit([&](sycl::handler& hd) {
         sycl::local_accessor<int, 1> hs_q(sycl::range<1>((size_t) GMAX * (size_t) kRowQStride), hd);
         sycl::local_accessor<float, 1> hs_d(sycl::range<1>((size_t) GMAX * (size_t) kRowDStride), hd);
-        hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (H / D_ROWS) * 256}, {1, 256}),
+        hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (Ht / D_ROWS) * 256}, {1, 256}),
                         [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int g = (int) it.get_group(0);
@@ -517,10 +559,10 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
             if constexpr (SKIP > 0)
                 if (ne <= 0) return;
             const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
-            for (int i = t; i < ne * (FF / 32); i += 256) {
-                const int k = i / (FF / 32), c = i - k * (FF / 32);
-                const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) (FF / 32) * 34 + (size_t) c * 34;
-                hs_d[k * kRowDStride + c] = hs ? hs[(size_t) (e0 + k) * (FF / 32) + c] : f16_at(xb);
+            for (int i = t; i < ne * (FFt / 32); i += 256) {
+                const int k = i / (FFt / 32), c = i - k * (FFt / 32);
+                const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) (FFt / 32) * 34 + (size_t) c * 34;
+                hs_d[k * kRowDStride + c] = hs ? hs[(size_t) (e0 + k) * (FFt / 32) + c] : f16_at(xb);
                 const int8_t* qq = (const int8_t*) (xb + 2);
                 for (int w = 0; w < 8; ++w) {
                     int v;
@@ -533,24 +575,24 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
             const int row0 = (int) it.get_group(1) * D_ROWS;
             for (int rr = warp; rr < D_ROWS; rr += 8) {
                 const int r = row0 + rr;
-                const uint8_t* codes = blob + O_D_CODES + (size_t) r * ROW_D;
-                const uint8_t* scales = blob + O_D_SCALES + (size_t) r * SC_D * 2;
+                const uint8_t* codes = blob + o_d_codes + (size_t) r * row_d;
+                const uint8_t* scales = blob + o_d_scales + (size_t) r * sc_d * 2;
                 const int c = lane;
                 uint8_t cb[8] = {};
                 float dw = 0.0f;
-                if (c < FF / 32) {
+                if (c < FFt / 32) {
                     std::memcpy(cb, codes + (size_t) c * 8, 8);
                     dw = f16_at(scales + (size_t) (c >> 1) * 2);
                 }
                 for (int k = 0; k < ne; ++k) {
                     float acc = 0.0f;
-                    if (c < FF / 32) {
+                    if (c < FFt / 32) {
                         int xw[8];
                         for (int j = 0; j < 8; ++j) xw[j] = hs_q[k * kRowQStride + c * kChunkStride + j];
                         acc += chunk_dot(cb, xw, dw, hs_d[k * kRowDStride + c]);
                     }
                     const float sum = warp_sum(sg, acc);
-                    if (lane == 0) out[(size_t) ent_dst[e0 + k] * H + r] = sum;
+                    if (lane == 0) out[(size_t) ent_dst[e0 + k] * Ht + r] = sum;
                 }
             }
         });
@@ -565,6 +607,25 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
         if (second) e = down_pass.template operator()<GMAX, false>();
     }
     if (!stream) core::Runtime::get().wait(e, "moe_grouped_s2");
+}
+}  // namespace
+
+void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                           const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                           const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                           int window_rows, int n_embd, int n_ff) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (window_rows > 2 * GMAX) fail("moe_grouped_s2: a window of " + std::to_string(window_rows) + " rows");
+    const int h = n_embd > 0 ? n_embd : H;
+    const int ff = n_ff > 0 ? n_ff : FF;
+    if (h == 2560 && ff == 640)
+        moe_grouped_s2_window_impl<2560, 640>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                              x_q8_0, x_scales, scratch, out, stream, window_rows);
+    else if (h == 2048 && ff == 512)
+        moe_grouped_s2_window_impl<2048, 512>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                              x_q8_0, x_scales, scratch, out, stream, window_rows);
+    else
+        fail("moe_grouped_s2: unsupported geometry (" + std::to_string(h) + ", " + std::to_string(ff) + ")");
 }
 
 void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap,

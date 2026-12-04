@@ -24,39 +24,40 @@ namespace strata::prefill {
 /// `xn16_lo` (null: none) takes bf16(x - xn16): W.xn16 + W.xn16_lo is the product with ~16 mantissa bits of x
 /// (STRATA_PREFILL_BF16X2); the other `*_lo` arguments below the same for their BF16 images.
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
-                uint16_t* xn16_lo = nullptr);
+                uint16_t* xn16_lo = nullptr, int n_embd = 2560);
 /// mixed[t, d] = mean_c xn[t,c,d] * sigmoid(gated[t,c,d]), xn = R * rs * w_norm as gr_norm_rs computes it (the same
 /// bits); FP32, BF16 and FP16 (either image may be null).
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
-              int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
+              int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr, int n_embd = 2560);
 /// F-2 (upstream b046845): gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written -
 /// the same bits as the two calls, without reading R back.
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
-                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr);
+                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
+                      int n_embd = 2560);
 /// E4: vectorized gr_norm_rs fused with hc_inject projection (w_inj [HC, D] BF16 -> inj_out [T, HC] FP32) in one
 /// pass per token, eliminating the separate hc_inject GEMM and its global re-read of xn16.
 void gr_norm_rs_inj(const float* R, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint16_t* xn16,
-                    float* inj_out, int64_t T, void* stream);
+                    float* inj_out, int64_t T, void* stream, int n_embd = 2560);
 /// E4: vectorized gr_write (reading bo once per token across all HC streams) fused with next-half gr_norm_rs and
 /// next-half hc_inject projection (safe when inj_next == inj_prev because inj_prev is loaded before the first barrier).
 void gr_write_norm_rs_inj(float* R, const float* bo, const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                           const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next, int64_t T,
-                          void* stream);
+                          void* stream, int n_embd = 2560);
 /// E4 fallback mix: vectorized stream mix reading BF16 xn16 (half the bandwidth of FP32 R) with FP32 accumulation.
 void gr_mix_xn16(const uint16_t* xn16, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
-                 uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
+                 uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr, int n_embd = 2560);
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
-void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo = nullptr);
+void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo = nullptr, int hc_lr = 320);
 /// R[t, c, d] += bo[t, d] * 2 sigmoid(inj[t, c] / hc)   (inj has row stride inj_ld)
-void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
+void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream, int n_embd = 2560);
 /// gr_write, cvec_apply(R, layer, ...) of the loaded control vector and gr_norm_rs of the next half in one pass over R
 /// (upstream 6448f0f7): gr_write's expression, cvec_apply's dot order and two-level sum, gr_norm_rs's sum order and
 /// block_sum - the same bits as the three launches.
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t layer,
                            const float* w_norm_next, float eps, float* rs_out, uint16_t* xn16, int64_t T, void* stream,
-                           uint16_t* xn16_lo = nullptr);
+                           uint16_t* xn16_lo = nullptr, int n_embd = 2560);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
-void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
+void gr_broadcast(const float* e, float* R, int64_t T, void* stream, int n_embd = 2560);
 
 // ---- GDN (state 128, 4 taps; h_k key heads and h_v value heads, C = 2 h_k 128 + h_v 128 conv channels: Qwen3.8's
 // 16 and 48, the defaults, and qwen35moe's 16 and 32 - any other shape throws)
@@ -95,9 +96,10 @@ void moe_route_dispatch_lists(const float* logits, const float* bias, bool sigmo
                               int64_t E, int64_t K, int32_t* idx, float* wt, int32_t* bounds, int32_t* rows, float* w,
                               int32_t* cursor, void* stream, int32_t* slot = nullptr);
 /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
-void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
+void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream,
+                  int n_embd = 2560, int n_ff = 640);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
-void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
+void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream, int64_t width = 640);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, n rows of `width`: Qwen3.8's
 /// 640, qwen35moe's 512; the image engine's blocks), FP16's range saturated; g's and u's rows `ld` apart (0: width),
 /// h16's width apart
@@ -125,13 +127,13 @@ void gather_rows(const float* x, const int32_t* src, float* dst, int64_t n, int6
 void scatter_rows(const float* src, const int32_t* dst_row, float* dst, int64_t n, int64_t width, void* stream);
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream, int k = 10);
+                 int64_t T, void* stream, int k = 10, int n_embd = 2560);
 /// E5 epilogue fusion: fuses moe_combine directly into gr_write + next-half gr_norm_rs + next-half hc_inject in one
 /// pass per token, keeping bo in registers without writing/re-reading T x N FP32 bo to global memory.
 void moe_combine_gr_write_norm_rs_inj(const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                       const float* sg, int k, float* R, const float* inj_prev, int64_t inj_ld,
                                       const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
-                                      uint16_t* xn16, float* inj_next, int64_t T, void* stream);
+                                      uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd = 2560);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
 /// part of moe_combine, written before the routed experts are known.
 /// Layer-major prefill: initialize the super-chunk's MoE output accumulator with the gated shared expert,
@@ -150,8 +152,8 @@ void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off
 /// scaling (rope_scaling.hpp) rides in as the process config - none is today's arithmetic exactly.
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
           const strata::kernels::RopeScaling& scaling, void* stream);
-/// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
-void split_q(const float* q_full, float* q, int64_t T, void* stream);
+/// q_full [T, n_head, 512] (q | gate per head) -> q [T, n_head, 256]
+void split_q(const float* q_full, float* q, int64_t T, void* stream, int64_t n_head = 24);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
 /// (`k_pool`/`v_pool`) or INT8 codes + FP16 scale per 64 (`k_q`...), the decode append's arithmetic.
@@ -169,6 +171,7 @@ void bf16_to_f16(const uint16_t* x, uint16_t* y, int64_t n, void* stream);
 /// y = fp32(fp16(x)): what an FP16 store of x would read back (the FP16 indexer-key experiment)
 void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).
-void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
+void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream,
+                      int n_embd = 2560, int n_ff = 640);
 
 }  // namespace strata::prefill
