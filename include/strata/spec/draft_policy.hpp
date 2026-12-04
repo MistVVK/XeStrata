@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::spec {
 
@@ -210,6 +211,38 @@ public:
     /// Online Solo non-regression guard: true when recent speculative throughput lags measured Solo (T=1) by > 1%.
     bool solo_guarded() const;
 
+    /// Runtime A/B switch for the monotone parametric cycle-time model and batch allocator
+    /// (`XESTRATA_AB_MONO_POLICY`, default 1 = on; 0 or `XESTRATA_AB_ALL=0` falls back to legacy per-width EMA).
+    static bool mono_policy_enabled() noexcept;
+
+    /// Monotone sub-linear verify scaling feature phi(B): phi(1) = 0, phi(2) = 1, strictly increasing for B >= 1.
+    static double verify_phi(int verify_rows) noexcept;
+
+    /// Parametric cycle-time model state for one context bucket:
+    /// T_param(B, d_mtp) = t_base + d_mtp * t_draft + phi(B) * t_verify (all parameters >= 0).
+    struct MonoCycleModel {
+        double t_base = 0.0;
+        double t_draft = 0.0;
+        double t_verify = 0.0;
+        double n = 0.0;
+    };
+
+    /// Current context bucket's parametric cycle-time model parameters.
+    MonoCycleModel mono_model() const { return mono_[(size_t) bk_]; }
+
+    /// Parametric cycle-time prediction (ms) for `verify_rows` and `draft_steps` (< 0 defaults to verify_rows - 1).
+    /// Falls back to `cost_ms` / `wide_cost_ms` when `AB_MONO_POLICY` is off, fixed costs are active, or uninitialized.
+    double cycle_time_ms(int verify_rows, int draft_steps = -1) const;
+
+    /// Huber-clipped online update of the monotone parametric cycle-time model, followed by EWMA blending and PAVA
+    /// monotonicity enforcement over widths 1..kMaxT.
+    void observe_cycle(int verify_rows, int draft_steps, double round_ms);
+
+    /// Multi-slot speculative draft-length allocation using this policy's learned cycle-time parameters and the MoE
+    /// Coupon-Collector step-time model (delegates to `strata::spec::choose_batch_k`).
+    std::vector<int> choose_batch_k(const std::vector<double>& slot_q, int max_k, int max_total_verify = 0,
+                                    int n_experts = 0, int n_active_experts = 0) const;
+
 private:
     enum class Mode { kOff, kOn, kAuto };
     static int ctx_bucket(int64_t pos);
@@ -222,6 +255,8 @@ private:
     bool explore_probe() const;            // 0.4% exploration probe to avoid censored-bandit narrow-width lock-in
     void observe_spec_rate(int t, int accepted, double round_ms);
     void add_cost(int t, double round_ms);
+    void update_mono_model(int b, int verify_rows, int draft_steps, double round_ms);
+    void rebuild_mono_table(int b);
     // fixed costs: see set_fixed_costs and start_calibration
     void calib_add(int bucket, int t, double ms);
     void apply_table();
@@ -237,6 +272,9 @@ private:
     int64_t pos_ = 0;                                      // the context position of the next round
     int bk_ = 0;                                           // the cost table of the next round (0 below kCostBucket)
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_{}, cost_n_{};   // round ms by context and window size
+    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> mono_cost_{};         // monotone-blended round ms
+    std::array<MonoCycleModel, kCtxBuckets> mono_{};                             // parametric cycle-time model
+    bool mono_policy_ = true;                                                    // XESTRATA_AB_MONO_POLICY
     std::array<std::array<double, kWideTiers>, kCtxBuckets> wide_cost_{}, wide_n_{};   // 32 / 48 / 64 row verify ms
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kCtxBuckets> spec_rate_{}, spec_n_{};   // online speculative tok/ms EMA per context bucket
@@ -359,5 +397,29 @@ private:
     int neural_draft_n_ = 0;
     Stats stats_{};
 };
+
+/// Configuration for multi-slot speculative draft-length allocation (`choose_batch_k`) under the MoE
+/// Coupon-Collector step-time model.
+struct BatchSpecConfig {
+    int max_k = 4;                  ///< maximum draft tokens per slot
+    int max_total_verify = 0;       ///< total verify token cap across slots (0 = unlimited)
+    int n_experts = 0;              ///< total MoE experts per layer (0 = dense model)
+    int n_active_experts = 0;       ///< active experts routed per token (top-k)
+    double t_base_ms = 1.0;         ///< fixed per-step overhead (ms)
+    double t_draft_ms = 0.15;       ///< per-draft-step latency (ms)
+    double t_moe_ms = 0.35;         ///< marginal latency per additional active-expert group (ms)
+    double t_attn_ms = 0.05;        ///< marginal per-verify-token attention/KV latency (ms)
+    double harmonic_weight = 0.5;   ///< blend [0..1] between total throughput (0) and harmonic-mean slot rate (1)
+};
+
+/// Step latency (ms) under the MoE Coupon-Collector model:
+/// U(B) = E * (1 - (1 - A / E)^B) unique experts touched by `total_verify` tokens across `max_draft_k` draft steps.
+double moe_coupon_step_ms(int total_verify, int max_draft_k, const BatchSpecConfig& cfg) noexcept;
+
+/// Harmonic-mean multi-slot speculative draft-length allocator: returns `k[i] in [0, cfg.max_k]` for each slot `i`
+/// with expected per-draft acceptance probability `slot_q[i]`, balancing total throughput and harmonic-mean per-slot
+/// rate against `moe_coupon_step_ms`. Respects `XESTRATA_AB_MONO_POLICY` (falls back to independent per-slot rule
+/// when disabled).
+std::vector<int> choose_batch_k(const std::vector<double>& slot_q, const BatchSpecConfig& cfg);
 
 }  // namespace strata::spec
