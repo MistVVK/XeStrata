@@ -23,12 +23,10 @@ namespace {
 
 constexpr int S = 128;
 constexpr int WARP = 32;
-constexpr int COLS = 4;   // columns (sub-groups) per work-group
-
-inline float warp_sum(const sycl::sub_group& sg, float value) {
-    for (int offset = 16; offset > 0; offset >>= 1) value += sycl::permute_group_by_xor(sg, value, offset);
-    return value;
-}
+constexpr int RG = 4;       // row groups per work-group (each owns S / RG = 32 state rows)
+constexpr int RPG = S / RG;
+constexpr int GS_COLS = 32; // consecutive columns per sub-group (128-byte coalesced state accesses)
+constexpr int kWg = GS_COLS * RG;
 
 bool valid_span(const void* pointer, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(pointer);
@@ -66,36 +64,58 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
     const float scale = 1.0f / sycl::sqrt(float(S));
     const int h_k = int(shape.h_k), h_v = int(shape.h_v);
     const bool grouped = gdn_grouped_heads();
-    queue.parallel_for(sycl::nd_range<2>({size_t(h_v), size_t(S) * WARP}, {1, size_t(COLS) * WARP}),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
-        const sycl::sub_group sg = it.get_sub_group();
-        const int head = int(it.get_group(0));
-        const int lane = int(sg.get_local_linear_id());
-        const int col = int(it.get_group(1)) * COLS + int(sg.get_group_linear_id());
-        const int q_head = grouped ? head / (h_v / h_k) : head % h_k;
-        float s_shard[4], k_reg[4], q_reg[4];
-        for (int r = 0; r < 4; ++r) {
-            const int i = r * 32 + lane;
-            s_shard[r] = state[(size_t(i) * h_v + head) * S + col];
-            k_reg[r] = k[q_head * S + i];
-            q_reg[r] = q[q_head * S + i];
-        }
-        const float g_val = sycl::exp(gate[head]);
-        float kv_shard = 0.0f;
-        for (int r = 0; r < 4; ++r) kv_shard += s_shard[r] * k_reg[r];
-        const float kv_col = warp_sum(sg, kv_shard);
-        const float delta_col = (v[head * S + col] - g_val * kv_col) * beta[head];
-        float attn_partial = 0.0f;
-        for (int r = 0; r < 4; ++r) {
-            s_shard[r] = g_val * s_shard[r] + k_reg[r] * delta_col;
-            attn_partial += s_shard[r] * q_reg[r];
-        }
-        const float attn_col = warp_sum(sg, attn_partial);
-        if (lane == 0) output[head * S + col] = attn_col * scale;
-        for (int r = 0; r < 4; ++r) {
-            const int i = r * 32 + lane;
-            state[(size_t(i) * h_v + head) * S + col] = s_shard[r];
-        }
+    queue.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd);
+        sycl::local_accessor<float, 1> sq(sycl::range<1>(S), hd);
+        sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) RG * GS_COLS), hd);
+        hd.parallel_for(sycl::nd_range<1>((size_t) h_v * (S / GS_COLS) * kWg, (size_t) kWg),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(WARP)]] {
+            const int grp = (int) it.get_group(0);
+            const int head = grp / (S / GS_COLS);
+            const int c0 = (grp % (S / GS_COLS)) * GS_COLS;
+            const int tid = (int) it.get_local_id(0);
+            const int lc = tid % GS_COLS;
+            const int rg = tid / GS_COLS;
+            const int col = c0 + lc;
+            const int q_head = grouped ? head / (h_v / h_k) : head % h_k;
+
+            sk[tid] = k[q_head * S + tid];
+            sq[tid] = q[q_head * S + tid];
+            sycl::group_barrier(it.get_group());
+
+            float s[RPG];
+            float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+            const size_t row_stride = (size_t) h_v * S;
+            #pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+
+            const float g_val = sycl::native::exp(gate[head]);
+            float kv = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < RPG; ++r) kv = sycl::fma(s[r], sk[rg * RPG + r], kv);
+            red[rg * GS_COLS + lc] = kv;
+            sycl::group_barrier(it.get_group());
+
+            const float kv_col = red[lc] + red[GS_COLS + lc] + red[2 * GS_COLS + lc] + red[3 * GS_COLS + lc];
+            const float delta_col = (v[head * S + col] - g_val * kv_col) * beta[head];
+
+            float o = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < RPG; ++r) {
+                s[r] = sycl::fma(g_val, s[r], sk[rg * RPG + r] * delta_col);
+                o = sycl::fma(s[r], sq[rg * RPG + r], o);
+            }
+            sycl::group_barrier(it.get_group());
+            red[rg * GS_COLS + lc] = o;
+            sycl::group_barrier(it.get_group());
+
+            if (rg == 0)
+                output[head * S + col] =
+                    (red[lc] + red[GS_COLS + lc] + red[2 * GS_COLS + lc] + red[3 * GS_COLS + lc]) * scale;
+
+            #pragma unroll
+            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        });
     });
 }
 
