@@ -1579,8 +1579,11 @@ if(STRATA_ENABLE_XE)
       # -isystem (not -I): intel/llvm's -fsycl --cuda-path adds the toolkit's include as a late -internal-isystem
       # after /usr/include, so a plain -I gets deduplicated there and picks up /usr/include/cuda_runtime_api.h
       # (e.g. CUDA 12.4) on the host pass instead of the chosen toolkit's, compiling the wrong CUDART_VERSION.
-      set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_OPTIONS
-                   "-isystem${_strata_cudnn_cuda_inc}")
+      # Skip /usr/include itself: passing -isystem/usr/include breaks libstdc++'s #include_next <stdlib.h>.
+      if(NOT _strata_cudnn_cuda_inc STREQUAL "/usr/include")
+        set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_OPTIONS
+                     "-isystem${_strata_cudnn_cuda_inc}")
+      endif()
       set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_DEFINITIONS
                    CUDNN_FRONTEND_SKIP_JSON_LIB)
       if(WIN32)
