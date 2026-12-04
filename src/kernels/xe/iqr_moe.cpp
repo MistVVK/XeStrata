@@ -629,75 +629,84 @@ struct MoeRunMapKernel {
         uint32_t carry_m = 0u;
 
         const uint32_t ne = w.n_expert;
-        for (uint32_t base = 0u; base < ne; base += static_cast<uint32_t>(kWg)) {
-            const uint32_t e = base + static_cast<uint32_t>(tid);
-            uint32_t rs = 0u;
-            uint32_t cnt = 0u;
-            bool live = false;
-            uint32_t ns = 0u;
-            uint32_t nm = 0u;
-            uint32_t rem_small = 0u;
-            uint32_t main_rows = 0u;
+        // Two-pass LPT ordering on mma_map: emit multi-tile (hot) experts before single-tile (cold) experts.
+        // small_map has at most 1 entry per expert and is emitted in pass 0.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint32_t base = 0u; base < ne; base += static_cast<uint32_t>(kWg)) {
+                const uint32_t e = base + static_cast<uint32_t>(tid);
+                uint32_t rs = 0u;
+                uint32_t cnt = 0u;
+                bool live = false;
+                uint32_t ns = 0u;
+                uint32_t nm = 0u;
+                uint32_t rem_small = 0u;
+                uint32_t main_rows = 0u;
 
-            if (e < ne) {
-                const int32_t a_raw = expert_off[e];
-                const int32_t b_raw = expert_off[e + 1u];
-                const uint32_t a = a_raw < 0 ? 0u : (static_cast<uint32_t>(a_raw) < n_slots ? static_cast<uint32_t>(a_raw) : n_slots);
-                const uint32_t b = b_raw < 0 ? 0u : (static_cast<uint32_t>(b_raw) < n_slots ? static_cast<uint32_t>(b_raw) : n_slots);
-                rs = a;
-                cnt = (b > a) ? (b - a) : 0u;
-                if (cnt > 0u) {
-                    live = expert_is_live_dev(w, static_cast<int32_t>(e));
-                    if (live) {
-                        if (small_max > 0u && cnt <= mid_max) {
-                            // Whole run fits the small/mid map: 1..2 rows -> DP4a dot_run, 3..16 -> M_VAL=16 MMA.
-                            ns = 1u;
-                            rem_small = cnt;
-                        } else {
-                            const uint32_t rem = cnt % bm;
-                            if (small_max > 0u && rem >= 1u && rem <= mid_max) {
-                                rem_small = rem;
-                                main_rows = cnt - rem;
+                if (e < ne) {
+                    const int32_t a_raw = expert_off[e];
+                    const int32_t b_raw = expert_off[e + 1u];
+                    const uint32_t a = a_raw < 0 ? 0u : (static_cast<uint32_t>(a_raw) < n_slots ? static_cast<uint32_t>(a_raw) : n_slots);
+                    const uint32_t b = b_raw < 0 ? 0u : (static_cast<uint32_t>(b_raw) < n_slots ? static_cast<uint32_t>(b_raw) : n_slots);
+                    rs = a;
+                    cnt = (b > a) ? (b - a) : 0u;
+                    if (cnt > 0u) {
+                        live = expert_is_live_dev(w, static_cast<int32_t>(e));
+                        if (live) {
+                            if (small_max > 0u && cnt <= mid_max) {
+                                // Whole run fits the small/mid map: 1..2 rows -> DP4a dot_run, 3..16 -> M_VAL=16 MMA.
                                 ns = 1u;
+                                rem_small = cnt;
                             } else {
-                                main_rows = cnt;
+                                const uint32_t rem = cnt % bm;
+                                if (small_max > 0u && rem >= 1u && rem <= mid_max) {
+                                    rem_small = rem;
+                                    main_rows = cnt - rem;
+                                    ns = 1u;
+                                } else {
+                                    main_rows = cnt;
+                                }
+                                nm = (main_rows + bm - 1u) / bm;
                             }
-                            nm = (main_rows + bm - 1u) / bm;
+                        } else if (zero_missing) {
+                            main_rows = cnt;
+                            nm = (cnt + bm - 1u) / bm;
                         }
-                    } else if (zero_missing) {
-                        main_rows = cnt;
-                        nm = (cnt + bm - 1u) / bm;
                     }
                 }
-            }
 
-            const uint32_t inc_s = sycl::inclusive_scan_over_group(grp, ns, sycl::plus<uint32_t>());
-            const uint32_t inc_m = sycl::inclusive_scan_over_group(grp, nm, sycl::plus<uint32_t>());
-            const uint32_t off_s = carry_s + inc_s - ns;
-            const uint32_t off_m = carry_m + inc_m - nm;
+                const uint32_t nm_p = (nm > 0u && ((pass == 0) ? (nm > 1u) : (nm == 1u))) ? nm : 0u;
+                const uint32_t ns_p = (pass == 0) ? ns : 0u;
 
-            if (e < ne && cnt > 0u) {
-                const uint32_t tag_e = live ? e : kTailExpert;
-                uint32_t om = off_m;
-                for (uint32_t r = 0u; r < main_rows; r += bm, ++om) {
-                    if (om < cap_mma) {
-                        const uint32_t len = (main_rows - r < bm) ? (main_rows - r) : bm;
-                        mma_map[om] = RunEntry{tag_e, rs + r, len, 0u};
+                const uint32_t inc_s = sycl::inclusive_scan_over_group(grp, ns_p, sycl::plus<uint32_t>());
+                const uint32_t inc_m = sycl::inclusive_scan_over_group(grp, nm_p, sycl::plus<uint32_t>());
+                const uint32_t off_s = carry_s + inc_s - ns_p;
+                const uint32_t off_m = carry_m + inc_m - nm_p;
+
+                if (e < ne && cnt > 0u) {
+                    if (nm_p > 0u) {
+                        const uint32_t tag_e = live ? e : kTailExpert;
+                        uint32_t om = off_m;
+                        for (uint32_t r = 0u; r < main_rows; r += bm, ++om) {
+                            if (om < cap_mma) {
+                                const uint32_t len = (main_rows - r < bm) ? (main_rows - r) : bm;
+                                mma_map[om] = RunEntry{tag_e, rs + r, len, 0u};
+                            }
+                        }
+                    }
+                    if (ns_p > 0u && rem_small > 0u && off_s < cap_small) {
+                        small_map[off_s] = RunEntry{e, rs + main_rows, rem_small, 0u};
                     }
                 }
-                if (rem_small > 0u && off_s < cap_small) {
-                    small_map[off_s] = RunEntry{e, rs + main_rows, rem_small, 0u};
-                }
-            }
 
-            if (tid == kWg - 1) {
-                s_carry[0] = carry_s + inc_s;
-                s_carry[1] = carry_m + inc_m;
+                if (tid == kWg - 1) {
+                    s_carry[0] = carry_s + inc_s;
+                    s_carry[1] = carry_m + inc_m;
+                }
+                sycl::group_barrier(grp);
+                carry_s = s_carry[0];
+                carry_m = s_carry[1];
+                sycl::group_barrier(grp);
             }
-            sycl::group_barrier(grp);
-            carry_s = s_carry[0];
-            carry_m = s_carry[1];
-            sycl::group_barrier(grp);
         }
 
         if (tid == 0) {
