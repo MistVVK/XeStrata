@@ -810,11 +810,10 @@ void ernie5_5_mxfp4_bf16(const uint8_t* codes, const uint8_t* scales, int64_t ro
         const int64_t b = (int64_t) id[0], r = b / (k / 2), c = 2 * (b % (k / 2));
         const uint8_t q = codes[b], e = scales[r * (k / 32) + c / 32];
         const float sc = e == 0 ? sycl::bit_cast<float>(0x00400000u) : sycl::bit_cast<float>((uint32_t) e << 23);
-        const uint32_t packed = nvfp4_swar4((uint32_t) (q & 0xFu) | ((uint32_t) (q >> 4) << 8));
-        const float v0 = (swar_s8_to_f32(packed, 0) * 0.5f) * sc;
-        const float v1 = (swar_s8_to_f32(packed, 8) * 0.5f) * sc;
-        out[r * k + c] = (uint16_t) (sycl::bit_cast<uint32_t>(v0) >> 16);
-        out[r * k + c + 1] = (uint16_t) (sycl::bit_cast<uint32_t>(v1) >> 16);
+        constexpr float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        auto val = [&](uint8_t code) { return (code & 8 ? -lut[code & 7] : lut[code & 7]) * sc; };
+        out[r * k + c] = (uint16_t) (sycl::bit_cast<uint32_t>(val(q & 15)) >> 16);
+        out[r * k + c + 1] = (uint16_t) (sycl::bit_cast<uint32_t>(val(q >> 4)) >> 16);
     });
     sync_if_needed(stream, event, "ernie5_5_mxfp4_bf16");
 }
