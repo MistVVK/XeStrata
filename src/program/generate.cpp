@@ -5748,6 +5748,24 @@ int main(int argc, char** argv) {
     }
     bool piped_mtp = false;   // STRATA_PIPED_MTP runs (decided with the groups, below)
     int pm_drafts = 0;        // ... with up to this many proposals per slot and window
+    // The draft layer matches the target model's geometry, except its routed expert count may differ when the target
+    // is expert-pruned (e.g. Flash-Next Coder has 256 trunk experts with the 512-expert MTP head); read the router's
+    // row count from dense.txt when available so every model's own MTP head works automatically.  Declared before
+    // `mtp` and `slot_mtp` so it outlives every MtpDrafter reference.
+    strata::core::ModelGeometry draft_geometry = g;
+    if (!o.mtp.empty()) {
+        std::ifstream mtp_idx(o.mtp + "/dense.txt");
+        std::string line;
+        while (std::getline(mtp_idx, line)) {
+            std::string tname, tkind;
+            int64_t trows = 0, tcols = 0;
+            if (std::istringstream(line) >> tname >> tkind >> trows >> tcols && tname == "mlp.gate.weight" &&
+                trows > 0) {
+                draft_geometry.n_expert = trows;
+                break;
+            }
+        }
+    }
     // Allocate the MTP weights before registering the large host arena with both CUDA contexts.
     strata::core::MtpDrafter mtp;
     strata::core::Dflash2Drafter df2;   // --draft dflash2|auto: the DFlash2 block drafter
@@ -5756,9 +5774,6 @@ int main(int argc, char** argv) {
     const std::string df2_vocab = o.draft_model.empty() ? std::string()
         : o.draft_model.substr(0, o.draft_model.find_last_of('/')) + "/draft_vocab.bin";
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;   // --batch-mtp: one a slot
-    // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned, so it always sees
-    // the canonical geometry; `static` because MtpDrafter keeps a reference (the batch slots' draft K/V copies too)
-    static const strata::core::ModelGeometry draft_geometry{};
     // KVA (opt-in, STRATA_KVA=1; unset is the exact prompt read): what only the engine knows.  A layer split across GPUs
     // and the batch slots read their prompts in stages and in pieces, which the one-GPU, one-cold-read rule of the
     // approximate prompt read cannot follow, so they stay on the exact path (and say so here, once).  The draft layer
