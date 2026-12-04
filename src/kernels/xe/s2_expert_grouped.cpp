@@ -16,6 +16,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/platform/env.hpp"
 #include "cuda_intrinsics.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_s2_expert_grouped
 #include "strata/kernels/device_arch_tag.hpp"
@@ -62,6 +63,17 @@ constexpr int WARP = 32;
 
 sycl::queue& Q(void* stream) { return core::Runtime::get().stream(stream); }
 [[noreturn]] void fail(const std::string& what) { throw core::DeviceError(what); }
+
+bool ab_slm_router_enabled() noexcept {
+    static const bool on = [] {
+        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] == '0' && all[1] == '\0') {
+            return false;
+        }
+        const char* v = strata::env_get("AB_SLM_ROUTER");
+        return v == nullptr || v[0] == '\0' || !(v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
 
 inline float f16_at(const uint8_t* p) { return f32_from_f16((uint16_t) (p[0] | (p[1] << 8))); }
 
@@ -416,11 +428,19 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
     uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
     float* h_scales = reinterpret_cast<float*>((uint8_t*) scratch + gu_bytes + q8_bytes);
     const int cap_e = (int) cap_entries;
+    constexpr size_t kGuPadBytes =
+        ((size_t) GMAX * ((size_t) (H / 32) * 9 + 1) + (size_t) GMAX * ((size_t) (H / 32) + 1)) * sizeof(int);
+    const bool slm_pad = ab_slm_router_enabled() &&
+                         q.get_device().get_info<sycl::info::device::local_mem_size>() >= kGuPadBytes;
     // SKIP: the pass over a group's entries from the SKIP-th on (0: the one pass a narrow window takes, unchanged)
-    const auto gate_up_pass = [&]<int SKIP>() {
+    // PAD: odd-padded SLM chunk stride (9 ints instead of 8) and odd row stride eliminate 8-way bank conflicts.
+    const auto gate_up_pass = [&]<int SKIP, bool PAD>() {
+    constexpr int kChunkStride = PAD ? 9 : 8;
+    constexpr int kRowQStride = (H / 32) * kChunkStride + (PAD ? 1 : 0);
+    constexpr int kRowDStride = (H / 32) + (PAD ? 1 : 0);
     q.submit([&](sycl::handler& hd) {
-        sycl::local_accessor<int, 1> xs_q(sycl::range<1>((size_t) GMAX * (H / 4)), hd);   // the entries' int8 activations as words
-        sycl::local_accessor<float, 1> xs_d(sycl::range<1>((size_t) GMAX * (H / 32)), hd);
+        sycl::local_accessor<int, 1> xs_q(sycl::range<1>((size_t) GMAX * (size_t) kRowQStride), hd);   // the entries' int8 activations as words
+        sycl::local_accessor<float, 1> xs_d(sycl::range<1>((size_t) GMAX * (size_t) kRowDStride), hd);
         hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (2 * FF / GU_ROWS) * 256}, {1, 256}),
                         [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
@@ -433,12 +453,12 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
             for (int i = t; i < ne * (H / 32); i += 256) {
                 const int k = i / (H / 32), c = i - k * (H / 32);
                 const uint8_t* xb = x_q8_0 + (size_t) ent_tok[e0 + k] * (size_t) (H / 32) * 34 + (size_t) c * 34;
-                xs_d[k * (H / 32) + c] = x_scales ? x_scales[(size_t) ent_tok[e0 + k] * (H / 32) + c] : f16_at(xb);
+                xs_d[k * kRowDStride + c] = x_scales ? x_scales[(size_t) ent_tok[e0 + k] * (H / 32) + c] : f16_at(xb);
                 const int8_t* qq = (const int8_t*) (xb + 2);
                 for (int w = 0; w < 8; ++w) {
                     int v;
                     std::memcpy(&v, qq + (size_t) 4 * w, 4);
-                    xs_q[k * (H / 4) + c * 8 + w] = v;
+                    xs_q[k * kRowQStride + c * kChunkStride + w] = v;
                 }
             }
             sycl::group_barrier(it.get_group());
@@ -463,8 +483,8 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
                         const int c = lane + 32 * qc;
                         if (c >= H / 32) break;
                         int xw[8];
-                        for (int j = 0; j < 8; ++j) xw[j] = xs_q[k * (H / 4) + c * 8 + j];
-                        acc += chunk_dot(cb[qc], xw, dw[qc], xs_d[k * (H / 32) + c]);
+                        for (int j = 0; j < 8; ++j) xw[j] = xs_q[k * kRowQStride + c * kChunkStride + j];
+                        acc += chunk_dot(cb[qc], xw, dw[qc], xs_d[k * kRowDStride + c]);
                     }
                     const float sum = warp_sum(sg, acc);
                     if (lane == 0) {
@@ -477,8 +497,13 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
         });
     });
     };
-    gate_up_pass.template operator()<0>();
-    if (second) gate_up_pass.template operator()<GMAX>();
+    if (slm_pad) {
+        gate_up_pass.template operator()<0, true>();
+        if (second) gate_up_pass.template operator()<GMAX, true>();
+    } else {
+        gate_up_pass.template operator()<0, false>();
+        if (second) gate_up_pass.template operator()<GMAX, false>();
+    }
     void* s = &q;
     if (x_scales != nullptr) {
         swiglu_q8_launch(q, gate_up, cap_entries * (long long) FF, h_q8_0, h_scales);
@@ -487,10 +512,13 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
         quantize_q8_0(gate_up, h_q8_0, cap_entries * (int64_t) FF, s);
     }
     const float* hs = x_scales != nullptr ? h_scales : nullptr;
-    const auto down_pass = [&]<int SKIP>() {
+    const auto down_pass = [&]<int SKIP, bool PAD>() {
+    constexpr int kChunkStride = PAD ? 9 : 8;
+    constexpr int kRowQStride = (FF / 32) * kChunkStride + (PAD ? 1 : 0);
+    constexpr int kRowDStride = (FF / 32) + (PAD ? 1 : 0);
     return q.submit([&](sycl::handler& hd) {
-        sycl::local_accessor<int, 1> hs_q(sycl::range<1>((size_t) GMAX * (FF / 4)), hd);
-        sycl::local_accessor<float, 1> hs_d(sycl::range<1>((size_t) GMAX * (FF / 32)), hd);
+        sycl::local_accessor<int, 1> hs_q(sycl::range<1>((size_t) GMAX * (size_t) kRowQStride), hd);
+        sycl::local_accessor<float, 1> hs_d(sycl::range<1>((size_t) GMAX * (size_t) kRowDStride), hd);
         hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (H / D_ROWS) * 256}, {1, 256}),
                         [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
@@ -503,12 +531,12 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
             for (int i = t; i < ne * (FF / 32); i += 256) {
                 const int k = i / (FF / 32), c = i - k * (FF / 32);
                 const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) (FF / 32) * 34 + (size_t) c * 34;
-                hs_d[k * (FF / 32) + c] = hs ? hs[(size_t) (e0 + k) * (FF / 32) + c] : f16_at(xb);
+                hs_d[k * kRowDStride + c] = hs ? hs[(size_t) (e0 + k) * (FF / 32) + c] : f16_at(xb);
                 const int8_t* qq = (const int8_t*) (xb + 2);
                 for (int w = 0; w < 8; ++w) {
                     int v;
                     std::memcpy(&v, qq + (size_t) 4 * w, 4);
-                    hs_q[k * (FF / 4) + c * 8 + w] = v;
+                    hs_q[k * kRowQStride + c * kChunkStride + w] = v;
                 }
             }
             sycl::group_barrier(it.get_group());
@@ -529,8 +557,8 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
                     float acc = 0.0f;
                     if (c < FF / 32) {
                         int xw[8];
-                        for (int j = 0; j < 8; ++j) xw[j] = hs_q[k * (FF / 4) + c * 8 + j];
-                        acc += chunk_dot(cb, xw, dw, hs_d[k * (FF / 32) + c]);
+                        for (int j = 0; j < 8; ++j) xw[j] = hs_q[k * kRowQStride + c * kChunkStride + j];
+                        acc += chunk_dot(cb, xw, dw, hs_d[k * kRowDStride + c]);
                     }
                     const float sum = warp_sum(sg, acc);
                     if (lane == 0) out[(size_t) ent_dst[e0 + k] * H + r] = sum;
@@ -539,8 +567,14 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
         });
     });
     };
-    sycl::event e = down_pass.template operator()<0>();
-    if (second) e = down_pass.template operator()<GMAX>();
+    sycl::event e;
+    if (slm_pad) {
+        e = down_pass.template operator()<0, true>();
+        if (second) e = down_pass.template operator()<GMAX, true>();
+    } else {
+        e = down_pass.template operator()<0, false>();
+        if (second) e = down_pass.template operator()<GMAX, false>();
+    }
     if (!stream) core::Runtime::get().wait(e, "moe_grouped_s2");
 }
 
