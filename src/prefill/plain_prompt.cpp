@@ -352,7 +352,8 @@ bool PlainModel::prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& expe
     namespace kc = k::cpu;
     PromptBufs& P = pb_;
     const int64_t N = spec_.n_embd;
-    const kc::NativeFmt& f = kc::expert_layout().fmt[(size_t) ml];
+    const kc::ExpertLayout& lay = kc::expert_layout();
+    const kc::NativeFmt& f = lay.fmt[(size_t) ml];
     // the tokens the CPU's rows read, each quantized once; on the pool, 32 tokens a piece (upstream 431a26db1)
     std::vector<char> quantized((size_t) P.T, 0);
     std::vector<int32_t> toks;
@@ -372,6 +373,7 @@ bool PlainModel::prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& expe
     for (int32_t e : experts) {
         kc::ExpertJobMulti j;
         j.blob = src_->blob(ml, e);
+        j.fmt = lay.mixed() ? &lay.format(ml, e) : nullptr;
         if (j.blob == nullptr) { err = "plain prompt: an expert could not be read for the CPU"; return false; }
         for (int32_t r = start[(size_t) e]; r < start[(size_t) e] + count[(size_t) e]; ++r) {
             const int32_t tok = P.h_src[r];

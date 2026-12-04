@@ -4291,7 +4291,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     bool cpu_maybe = cpu_pool_ != nullptr && cpu_share_on() && !stream_all && m.src != nullptr && !m.cpu_dead &&
                                      !m.latent_ &&
                                      !g_share_blocked.load(std::memory_order_acquire) &&
-                                     lay_c.native && !lay_c.mixed() && !lay_c.fmt.empty();
+                                     lay_c.native && !lay_c.fmt.empty();
                     // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                     // nothing left (upstream 04dbe561, 0.1.41 report: tight RAM, chats failing).  A buffer that cannot be
                     // had ends the share for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0
@@ -4759,9 +4759,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.cpu_jobs.clear();
                             for (int32_t e = 0; e < m.g->n_expert; ++e) {
                                 if (!on_cpu[(size_t) e]) continue;
+                                const strata::kernels::cpu::NativeFmt* ef = lay.mixed() ? &lay.format(l, e) : nullptr;
                                 for (int start = 0; start < m.cnt[(size_t) e]; start += strata::kernels::cpu::MAXT) {
                                     strata::kernels::cpu::ExpertJobMulti j;
                                     j.blob = cpu_blob[(size_t) e];
+                                    j.fmt = ef;
                                     j.nt = std::min(strata::kernels::cpu::MAXT, m.cnt[(size_t) e] - start);
                                     for (int r = 0; r < j.nt; ++r)   // the activations are set on the thread
                                         j.out[r] = m.cpu_rows + (size_t) ((int64_t) m.off[(size_t) e] + start + r - rows_gpu) * N;
