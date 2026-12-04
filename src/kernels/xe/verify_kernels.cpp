@@ -107,13 +107,13 @@ sycl::event gdn_conv_l2_launch(sycl::queue& q, const float* history, const float
             }
             const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
             const float sum = v0 * conv_w[(size_t) c * 4] + v1 * conv_w[c * 4 + 1] + v2 * conv_w[c * 4 + 2] + x * conv_w[c * 4 + 3];
-            float y = sum / (1.0f + sycl::native::exp(-sum));
+            float y = sum / (1.0f + sycl::exp(-sum));
             if ((int) it.get_group(1) < qk_heads) {   // uniform over the work-group
                 const float sq = warp_sum(sg, y * y);
                 if ((tid & 31) == 0) part[tid >> 5] = sq;
                 sycl::group_barrier(it.get_group());
                 const float ss = part[0] + part[1] + part[2] + part[3];
-                y *= sycl::native::rsqrt(ss + eps);
+                y *= sycl::rsqrt(ss + eps);
             }
             h[(size_t) t * C + c] = y;
             if (hist_out != nullptr) {   // the window keeps its one token: [h1, h2, x], gdn_conv_commit's n_keep 1
@@ -265,10 +265,10 @@ sycl::event gdn_ab_launch(sycl::queue& q, const float* x, const WT* w_alpha, con
                     if (!EXACT && t >= T) break;
                     const float a = (sh[t] + sh[MAX_T + t]) + (sh[2 * MAX_T + t] + sh[3 * MAX_T + t]);
                     if (is_beta) {
-                        beta[(size_t) t * h_v + r] = 1.0f / (1.0f + sycl::native::exp(-a));
+                        beta[(size_t) t * h_v + r] = 1.0f / (1.0f + sycl::exp(-a));
                     } else {
                         const float v = a + dt[r];
-                        const float sp = v > 20.0f ? v : sycl::log1p(sycl::native::exp(v));
+                        const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
                         gate[(size_t) t * h_v + r] = sp * ssm_a[r];
                     }
                 }
@@ -358,7 +358,7 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
                 sycl::group_barrier(it.get_group());
                 if (tid < S) { sk[tid] = hk[qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
                 sycl::group_barrier(it.get_group());
-                const float g = sycl::native::exp(gate[(size_t) t * h_v + head]);
+                const float g = sycl::exp(gate[(size_t) t * h_v + head]);
                 float kv = 0.0f;
                 #pragma unroll
                 for (int r = 0; r < RPG; ++r) kv = sycl::fma(s[r], sk[rg * RPG + r], kv);
@@ -383,7 +383,7 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
                 sycl::group_barrier(it.get_group());
                 if (rg == 0 && t >= t_out_begin)
                     y[(size_t) t * value_dim + (size_t) (head * S + col)] =
-                        (red[lc] + red[GS_COLS + lc] + red[2 * GS_COLS + lc] + red[3 * GS_COLS + lc]) * sycl::native::rsqrt((float) S);
+                        (red[lc] + red[GS_COLS + lc] + red[2 * GS_COLS + lc] + red[3 * GS_COLS + lc]) * sycl::rsqrt((float) S);
             }
             if (n_keep != nullptr && n > 0)
                 #pragma unroll
@@ -410,9 +410,9 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
             if ((col & 31) == 0) wsum[col >> 5] = sq_part;
             sycl::group_barrier(it.get_group());
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-            const float scale = sycl::native::rsqrt(ss / (float) S + eps);
+            const float scale = sycl::rsqrt(ss / (float) S + eps);
             const float zz = z[at];
-            const float gz = 1.0f / (1.0f + sycl::native::exp(-zz));
+            const float gz = 1.0f / (1.0f + sycl::exp(-zz));
             const float out = oc * scale * gamma[col] * (silu ? zz * gz : gz);
             y[at] = out;
             if constexpr (Q8)
@@ -461,7 +461,7 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
                 sycl::group_barrier(it.get_group());
                 if (tid < S) sk[tid] = hk[qh * S + tid];
                 sycl::group_barrier(it.get_group());
-                const float g = sycl::native::exp(gate[(size_t) t * h_v + head]);
+                const float g = sycl::exp(gate[(size_t) t * h_v + head]);
                 float kv = 0.0f;
                 #pragma unroll
                 for (int r = 0; r < RPG; ++r) kv = sycl::fma(s[r], sk[rg * RPG + r], kv);
@@ -512,7 +512,7 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
                 sycl::group_barrier(it.get_group());   // the previous token is done with sk/sq/red/wsum
                 if (tid < S) { sk[tid] = hk[qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
                 sycl::group_barrier(it.get_group());
-                const float g = sycl::native::exp(gate[(size_t) t * h_v + head]);
+                const float g = sycl::exp(gate[(size_t) t * h_v + head]);
                 float kv = 0.0f;
                 #pragma unroll
                 for (int r = 0; r < RPG; ++r) kv = sycl::fma(s[r], sk[rg * RPG + r], kv);
@@ -531,7 +531,7 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
                 sycl::group_barrier(it.get_group());
                 float oc = 0.0f, sq_part = 0.0f;
                 if (rg == 0) {
-                    oc = (red[col] + red[S + col] + red[2 * S + col] + red[3 * S + col]) * sycl::native::rsqrt((float) S);
+                    oc = (red[col] + red[S + col] + red[2 * S + col] + red[3 * S + col]) * sycl::rsqrt((float) S);
                     sq_part = oc * oc;
                 }
                 if (t < t_out_begin) continue;   // a replayed token: its state update is needed, its output is not
@@ -540,9 +540,9 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
                 sycl::group_barrier(it.get_group());
                 if (rg == 0) {
                     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-                    const float scale = sycl::native::rsqrt(ss / (float) S + eps);
+                    const float scale = sycl::rsqrt(ss / (float) S + eps);
                     const float zz = z[(size_t) t * value_dim + (size_t) head * S + col];
-                    const float gz = 1.0f / (1.0f + sycl::native::exp(-zz));
+                    const float gz = 1.0f / (1.0f + sycl::exp(-zz));
                     const float out = oc * scale * gamma[col] * (silu ? zz * gz : gz);
                     y[(size_t) t * value_dim + (size_t) (head * S + col)] = out;
                     if constexpr (Q8)
@@ -606,7 +606,7 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
                     if (rg == 0) sk[nxt + col] = hnk[qh * S + col];
                     else if (rg == 1) sq[nxt + col] = hn[qh * S + col];
                 }
-                const float g = sycl::native::exp(gate[(size_t) t * h_v + head]);
+                const float g = sycl::exp(gate[(size_t) t * h_v + head]);
                 float kv = 0.0f;
                 #pragma unroll
                 for (int r = 0; r < RPG; ++r) kv = sycl::fma(s[r], sk[cur + rg * RPG + r], kv);
@@ -625,7 +625,7 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
                 sycl::group_barrier(it.get_group());
                 float oc = 0.0f;
                 if (rg == 0) {
-                    oc = (red_o[col] + red_o[S + col] + red_o[2 * S + col] + red_o[3 * S + col]) * sycl::native::rsqrt((float) S);
+                    oc = (red_o[col] + red_o[S + col] + red_o[2 * S + col] + red_o[3 * S + col]) * sycl::rsqrt((float) S);
                     const float sq_part = warp_sum(sg, oc * oc);
                     if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
                 }
@@ -633,8 +633,8 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
                 if (rg == 0) {
                     const size_t at = (size_t) t * value_dim + (size_t) (head * S + col);
                     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-                    const float scale = sycl::native::rsqrt(ss / (float) S + eps);
-                    const float gz = 1.0f / (1.0f + sycl::native::exp(-z[at]));
+                    const float scale = sycl::rsqrt(ss / (float) S + eps);
+                    const float gz = 1.0f / (1.0f + sycl::exp(-z[at]));
                     const float out = oc * scale * gamma[col] * (silu ? z[at] * gz : gz);
                     y[at] = out;
                     if constexpr (Q8)
@@ -1434,7 +1434,7 @@ sycl::event row_top_prob_launch(sycl::queue& q, const float* logits, int n_rows,
             const float* l = logits + (size_t) t * n_vocab;
             const float m = l[ids[t]];
             float s = 0.0f;
-            for (int i = tid; i < n_vocab; i += WG) s += sycl::native::exp(l[i] - m);
+            for (int i = tid; i < n_vocab; i += WG) s += sycl::exp(l[i] - m);
             s = warp_sum(sg, s);
             if ((tid & 31) == 0) part[tid >> 5] = s;
             sycl::group_barrier(it.get_group());
@@ -1481,7 +1481,7 @@ sycl::event row_top_prob_split(sycl::queue& q, const float* logits, int n_rows, 
         const float* l = logits + (size_t) t * n_vocab;
         const float m = l[ids[t]];
         float s = 0.0f;
-        for (int i = tid; i < n_vocab; i += WG) s += sycl::native::exp(l[i] - m);
+        for (int i = tid; i < n_vocab; i += WG) s += sycl::exp(l[i] - m);
         s = warp_sum(sg, s);
         if ((tid & 31) == 0) sc.part[t * 32 + (tid >> 5)] = s;
         // the last of the row's groups to finish adds the sums
