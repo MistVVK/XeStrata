@@ -4754,15 +4754,31 @@ def vision_elastic_on(cfg: dict) -> bool:
     return v if isinstance(v, bool) else vision.get("gpu") is True and vram_elastic_on(cfg)
 
 
+def _strip_vram_free_mib(args: list[str]) -> list[str]:
+    """Drop --vram-free-mib <N> saved by an older setup run so the engine measures free VRAM fresh at every start."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--vram-free-mib":
+            i += 2
+            continue
+        if args[i].startswith("--vram-free-mib="):
+            i += 1
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
 def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value)."""
     if ernie5_5_kind.is_ernie5_5(cfg):                 # ERNIE 5.5 Flash Preview's engine takes its own options
-        return ernie5_5_kind.engine_args(cfg)
+        return _strip_vram_free_mib(ernie5_5_kind.engine_args(cfg))
     if inkling_kind.is_inkling(cfg):                  # Inkling-2-Mini's engine takes its own options
-        return inkling_kind.engine_args(cfg)
-    args = list(cfg["args"])
+        return _strip_vram_free_mib(inkling_kind.engine_args(cfg))
+    args = _strip_vram_free_mib(list(cfg["args"]))
     # #1322: a config with a "vision" section but without --vision in its args (written by an older setup run, or edited
     # by hand) advertised images and then refused every picture ("this engine was started without --vision").  The
     # section says images are wanted: start the engine with them, and keep the encoder's VRAM free as setup does for a
