@@ -111,6 +111,8 @@ HF_REVISIONS = {
     # 2026-10-07: the commit that adds Swift's IQ3_S (upstream e193161de)
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "99bb8f7f95c7aa7b24a36a7786a4f657b30f5d3d",
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "5348543e0147355ac9cbcb031184a3546350988e",  # 2026-09-29
+    # 2026-12-05: Unsloth's Qwen4-35B-A3B GGUFs, mmproj-BF16.gguf and MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+    "unsloth/Qwen4-35B-A3B-GGUF": "85a51187d937d87d799be9a10fa30732ee31432c",                        # 2026-12-05
     # 2026-11-04: Unsloth's Dynamic v3.1 (UD-Q2_0 to UD-Q4_K_XL); the 5- to 8-bit files are those of 2026-09-30
     "unsloth/Qwen3.8-Flash-Next-GGUF": "d96201194f103c906994f283f504209dc8d2a10c",
     "ornith-ai/Ornith-1.5-35B-A3B-GGUF": "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",                 # 2026-10-11
@@ -168,6 +170,7 @@ HF_REVISIONS = {
     "MistVVK/Qwen3.8-Flash-Next-Twindex": "147c540e0dc6b05706a2e5f48b88d65e35db56bf",               # 2026-11-30
     "MistVVK/Inkling-2-Mini-QSA-Twindex": "c1dc2f7445524b598d449518c62dfbe7bc2d0899",               # 2026-11-30
     "MistVVK/Qwen3.8-27B-QSA-Twindex": "9072443a1f261941faff8d25537d945c8ab35dcd",                  # 2026-11-30
+    "MistVVK/Qwen4-35B-A3B-Twindex": "26aa7e89ab4a82a965426633b27b74f242f121f4",                    # 2026-12-04
     # Inkling-2-Mini YASAKANI (.yskn v2) and Usuzumi-Inkling-2-Mini-A2.5B (v2)
     "yasakani-dev/Inkling-2-Mini-YASAKANI-quality": "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8",     # 2026-12-01
     "shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B": "3fa12ca9f75c409d6365290eb8732e6541528920",         # 2026-12-01
@@ -632,6 +635,24 @@ MODEL_TERMS: dict[str, dict] = {
         "texts": [
             ("hf:MistVVK/Qwen3.8-27B-QSA-Twindex",
              "9072443a1f261941faff8d25537d945c8ab35dcd", "LICENSE", 10280,
+             "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
+        ],
+    },
+    "unsloth/Qwen4-35B-A3B-GGUF": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:unsloth/Qwen4-35B-A3B-GGUF",
+             "85a51187d937d87d799be9a10fa30732ee31432c", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+        ],
+    },
+    "MistVVK/Qwen4-35B-A3B-Twindex": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:MistVVK/Qwen4-35B-A3B-Twindex",
+             "26aa7e89ab4a82a965426633b27b74f242f121f4", "LICENSE", 10280,
              "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
         ],
     },
@@ -1702,6 +1723,134 @@ FAMILIES["edge0"] = {"title": "Edge0 (latent MoE)", "by": "Edge0's latent-MoE di
                      "vision": True, "mmproj_hf": hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"),
                      "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
                      "refusal_cvec": "flash-next", "twindex": "flash-next"}
+# Qwen4-35B-A3B (qwen4exp, 40 layers, 256 experts, PLE + GDN + QSA + HC, Apache-2.0): Unsloth's 2-shard GGUFs,
+# vision encoder (mmproj-BF16.gguf) and dedicated Q8_0 MTP draft layer (MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf).
+_QWEN4_35B = "unsloth/Qwen4-35B-A3B-GGUF"
+_QWEN4_35B_PLE_IQ4 = (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4")
+_QWEN4_35B_PLE_Q5 = (15360344256, "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e")
+_QWEN4_35B_PLE_Q8 = (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")
+QWEN4_35B_SHARDS: dict[str, tuple[int, str]] = {
+    "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": (
+        11876524128, "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295"),
+    "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": (
+        12954108000, "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569"),
+    "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": (
+        14020075616, "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc"),
+    "Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": (
+        15092736096, "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"),
+    "Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": (
+        16161538144, "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a"),
+    "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": (
+        17214963808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
+    "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": (
+        18288935008, "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74"),
+    "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": (
+        19360743520, "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"),
+    "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": (
+        20516282464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"),
+    "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": (
+        21581766752, "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b"),
+    "Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": (
+        22655508576, "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df"),
+    "Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": (
+        23664328800, "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"),
+    "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": (
+        24719106144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
+    "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": (
+        27017822816, "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e"),
+    "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": _QWEN4_35B_PLE_Q5,
+    "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": (
+        27838636640, "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"),
+    "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_Q5,
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": (
+        30450999392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"),
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_Q8,
+    "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": (
+        38232743776, "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f"),
+    "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": _QWEN4_35B_PLE_Q8,
+    "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": (
+        40530169952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
+    "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_Q8,
+    "mmproj-BF16.gguf": (902822144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
+    "mtp-Qwen4-35B-A3B-Q8_0.gguf": (
+        2006805984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"),
+}
+QWEN4_35B_MODELS: dict[str, dict[str, Any]] = {
+    "UD-IQ2_XXS": {"about": "2-bit i-quant (Unsloth Dynamic)", "download_gb": 23.4, "ram_gb": 16, "arena_gb": 8.6,
+                   "vision": True},
+    "UD-IQ2_XS": {"about": "2-bit i-quant (Unsloth Dynamic)", "download_gb": 24.5, "ram_gb": 18, "arena_gb": 9.6,
+                  "vision": True},
+    "UD-IQ2_S": {"about": "2-bit i-quant (Unsloth Dynamic)", "download_gb": 25.5, "ram_gb": 18, "arena_gb": 10.7,
+                 "vision": True},
+    "UD-IQ2_M": {"about": "2-bit i-quant (Unsloth Dynamic)", "download_gb": 26.6, "ram_gb": 20, "arena_gb": 11.8,
+                 "vision": True},
+    "UD-Q2_K_XL": {"about": "2- to 3-bit (Unsloth Dynamic)", "download_gb": 27.7, "ram_gb": 22, "arena_gb": 12.8,
+                   "vision": True},
+    "UD-IQ3_XXS": {"about": "3-bit i-quant (Unsloth Dynamic)", "download_gb": 28.7, "ram_gb": 22, "arena_gb": 13.9,
+                   "vision": True},
+    "UD-IQ3_S": {"about": "3-bit i-quant (Unsloth Dynamic)", "download_gb": 29.8, "ram_gb": 24, "arena_gb": 15.0,
+                 "vision": True},
+    "UD-Q3_K_XL": {"about": "3-bit (Unsloth Dynamic)", "download_gb": 30.9, "ram_gb": 24, "arena_gb": 16.0,
+                   "vision": True},
+    "UD-IQ4_XS": {"about": "4-bit i-quant (Unsloth Dynamic)", "download_gb": 32.0, "ram_gb": 26, "arena_gb": 17.2,
+                  "vision": True},
+    "UD-IQ4_NL": {"about": "4-bit i-quant (Unsloth Dynamic)", "download_gb": 33.1, "ram_gb": 28, "arena_gb": 18.2,
+                  "vision": True},
+    "UD-Q4_K_S": {"about": "4-bit (Unsloth Dynamic)", "download_gb": 34.2, "ram_gb": 28, "arena_gb": 19.3,
+                  "vision": True},
+    "UD-Q4_K_M": {"about": "4-bit (Unsloth Dynamic)", "download_gb": 35.2, "ram_gb": 30, "arena_gb": 20.3,
+                  "vision": True},
+    "UD-Q4_K_XL": {"about": "4-bit (Unsloth Dynamic, verified on B70)", "download_gb": 36.2, "ram_gb": 30,
+                   "arena_gb": 21.4, "vision": True, "tested": True},
+    "UD-Q5_K_M": {"about": "5-bit (Unsloth Dynamic)", "download_gb": 42.4, "ram_gb": 32, "arena_gb": 23.7,
+                  "vision": True},
+    "UD-Q5_K_XL": {"about": "5-bit (Unsloth Dynamic)", "download_gb": 43.2, "ram_gb": 34, "arena_gb": 24.5,
+                   "vision": True},
+    "UD-Q6_K_XL": {"about": "6-bit (Unsloth Dynamic)", "download_gb": 52.2, "ram_gb": 36, "arena_gb": 27.1,
+                   "vision": True},
+    "Q8_0": {"about": "8-bit", "download_gb": 60.0, "ram_gb": 44, "arena_gb": 34.9, "vision": True},
+    "UD-Q8_K_XL": {"about": "8-bit (Unsloth Dynamic)", "download_gb": 62.3, "ram_gb": 46, "arena_gb": 37.2,
+                   "vision": True},
+}
+FAMILIES["qwen4-35b-a3b"] = {
+    "title": "Qwen4-35B-A3B",
+    "by": "Qwen (Apache-2.0), GGUFs and MTP by Unsloth",
+    "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); reads images, ships with MTP and "
+             "Twindex",
+    "hf": hf(_QWEN4_35B) + "{q}/",
+    "file": "Qwen4-35B-A3B-{q}-0000{i}-of-00002.gguf",
+    "shards": 2,
+    "tag": "qwen4-35b-a3b-",
+    "name": "qwen4-35b-a3b",
+    "models": QWEN4_35B_MODELS,
+    "vision": True,
+    "mmproj_hf": hf(_QWEN4_35B),
+    "mmproj": "mmproj-BF16.gguf",
+    "mmproj_file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+    "mtp_gguf": {"repo": _QWEN4_35B, "path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                 "file": "mtp-Qwen4-35B-A3B-Q8_0.gguf", "size": 2006805984,
+                 "sha256": "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"},
+    "mtp_dir": "mtp/rt-qwen4-35b-a3b",
+    "dflash2": False,
+    "profile": "expert-profile-qwen4-35b.bin",
+    "pack_args": ["--compat-bf16"],
+    "sha256": QWEN4_35B_SHARDS,
+    "twindex": "qwen4-35b-a3b",
+    "license": "Apache-2.0: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
+}
 FAMILIES["image-only"] = {"title": "Image generation only (no LLM)",
                           "by": "XeStrata image engine and image tools",
                           "about": "Image generation, editing, upscaling and SVG vectorization without loading a "
@@ -2828,6 +2977,7 @@ for _fn in ("qwen", "swift", "coder", "unsloth", "gyro", "gyro-coder", "signal2"
 # kept; Ornith-1.5's sizes are of two quantizations (a size's own "quantizer").  BASES in the order setup lists them:
 # Qwen3.8-Flash-Next, the model of FIRST_CHOICE's first families, first.
 BASES = {"qwen3.8-flash-next": "Qwen3.8-Flash-Next",
+         "qwen4-35b-a3b": "Qwen4-35B-A3B",
          "qwen3.8-27b": "Qwen3.8-27B",
          "sensenova-loop-9b": "SenseNova-Loop-9B",
          "inkling2-mini": "Inkling-2-Mini",
@@ -2881,6 +3031,7 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "sc117-swift": ("qwen3.8-flash-next", "swift-sc117", "gsq-rco"),
     "huihui-unsloth": ("qwen3.8-flash-next", "huihui-ai", "unsloth"),
     "huihui-swift": ("qwen3.8-flash-next", "swift-huihui-ai", "gsq-rco"),
+    "qwen4-35b-a3b": ("qwen4-35b-a3b", "original", "unsloth"),
     # Qwen3.8-27B: Loop + QSA first (default ON for external add-ons), YASAKANI and IQR-V4 first among quantizers.
     "qwen38-yasakani-loop-qsa": ("qwen3.8-27b", "loop-qsa", "yasakani"),
     "qwen38-iqr-v4-loop-qsa": ("qwen3.8-27b", "loop-qsa", "iqr-v4"),
@@ -3038,6 +3189,7 @@ REPO_PINS: dict[str, dict[str, tuple[int, str]]] = {
     SC117: SC117_FILES,
     SC117_SWIFT: SC117_SWIFT_FILES,
     "AtomicChat/Qwen3.8-Flash-Next-GGUF": ATOMICCHAT_FILES,
+    _QWEN4_35B: QWEN4_35B_SHARDS,
 }
 for _fam in PLAIN_FAMILIES.values():                 # the other models' files, from their own tables
     for _d in _fam["models"].values():
@@ -3138,6 +3290,12 @@ TWINDEX_FITS: dict[str, dict[str, Any]] = {
         "size": 1056832,
         "sha256": "0636cb0f82a96c2ae859564551bcd04e82a1bc03edb831e34df12470c5144734",
     },
+    "qwen4-35b-a3b": {
+        "repo": "MistVVK/Qwen4-35B-A3B-Twindex",
+        "file": "cc95fffa5e744a42facd7840b12149e859c4ddd427a447c2281d5d92cab802fc.twx",
+        "size": 660544,
+        "sha256": "a82c22756ac7477817c8df8c82b5859adbbc25d400681cccf0ac981138c4c95f",
+    },
 }
 for _tw in TWINDEX_FITS.values():
     REPO_PINS.setdefault(_tw["repo"], {})[_tw["file"]] = (_tw["size"], _tw["sha256"])
@@ -3162,6 +3320,10 @@ def family_supports_vision(family: str) -> bool:
         return bool(fam.get("mmproj") or fam.get("vision") or fam.get("embedded_vision"))
     if fam.get("edge0"):
         return bool(fam.get("vision", True))
+    if "models" in fam:
+        return fam.get("vision") is not False or any(
+            d.get("vision", fam.get("vision")) is not False for d in fam["models"].values()
+        )
     return fam.get("vision") is not False or any(
         MODELS[m].get("vision", fam.get("vision")) is not False for m in family_sizes(family) if m in MODELS
     )
@@ -8431,9 +8593,16 @@ def gpu_expert_vram(gpu) -> float:
     return gpu.get("carve_gb", 0.0) if gpu.get("integrated") else gpu["vram_gb"]
 
 
-def low_ram_needed(model, ram) -> bool:
+def model_spec(model: str, family: str | None = None) -> dict[str, Any]:
+    """Size metadata for `model`: the family's own table when it defines one (e.g. Qwen4-35B-A3B), else MODELS."""
+    if family and family in FAMILIES and "models" in FAMILIES[family] and model in FAMILIES[family]["models"]:
+        return FAMILIES[family]["models"][model]
+    return MODELS[model]
+
+
+def low_ram_needed(model, ram, family: str | None = None) -> bool:
     """The model's experts do not fit this PC's RAM with room left for the rest."""
-    return ram < MODELS[model]["arena_gb"] + LOW_RAM_HEADROOM_GB
+    return ram < model_spec(model, family)["arena_gb"] + LOW_RAM_HEADROOM_GB
 
 
 def kv_streaming_ram_gb(ctx, kv) -> float:
@@ -8442,10 +8611,11 @@ def kv_streaming_ram_gb(ctx, kv) -> float:
     return ctx * (13 * KV_CELL_BYTES.get(kv, 1056)) / 1e9
 
 
-def kv_streaming_wanted(model, ctx, kv, ram) -> bool:
+def kv_streaming_wanted(model, ctx, kv, ram, family: str | None = None) -> bool:
     """Does setup stream this model's KV cache on this PC (--kv-resident): from 64K up, when the RAM holds the cache
     beside the model's experts (+1 GB).  The merges' and the release's measurements ask it too (tools/bench_core.py)."""
-    return ctx >= 65536 and ram >= MODELS[model]["arena_gb"] + LOW_RAM_HEADROOM_GB + kv_streaming_ram_gb(ctx, kv) + 1
+    return (ctx >= 65536
+            and ram >= model_spec(model, family)["arena_gb"] + LOW_RAM_HEADROOM_GB + kv_streaming_ram_gb(ctx, kv) + 1)
 
 
 #: The draft layer (MTP) takes about 1 GB of graphics memory out of the expert cache (upstream 671f4573d): its files
@@ -8453,26 +8623,26 @@ def kv_streaming_wanted(model, ctx, kv, ram) -> bool:
 MTP_VRAM_GB = 1.0
 
 
-def low_ram_gpu_gb(model, vram_gb, ctx=32768, kv="int8") -> float:
+def low_ram_gpu_gb(model, vram_gb, ctx=32768, kv="int8", family: str | None = None) -> float:
     """About how many GB of the model's experts the GPU's cache holds: its VRAM less ~5 GB for the dense weights,
     buffers and a 32K context's KV cache (upstream's figure, not measured on an Arc card: unverified), less the KV
     cache of a longer context (in VRAM in the low-RAM mode: its RAM has no room for KV streaming) and ~1 GB for the
     draft layer."""
     kv_tok = 13 * KV_CELL_BYTES.get(kv, 1056)           # bytes per context token: 12 QSA layers + the draft layer
     longer = max(0, ctx - 32768) * kv_tok / 1e9
-    return max(0.0, min(MODELS[model]["arena_gb"], vram_gb - 5 - MTP_VRAM_GB - longer))
+    return max(0.0, min(model_spec(model, family)["arena_gb"], vram_gb - 5 - MTP_VRAM_GB - longer))
 
 
-def low_ram_gpu_share(model, vram_gb, ctx=32768, kv="int8") -> float:
+def low_ram_gpu_share(model, vram_gb, ctx=32768, kv="int8", family: str | None = None) -> float:
     """About how much of the model's experts the GPU holds."""
-    return low_ram_gpu_gb(model, vram_gb, ctx, kv) / MODELS[model]["arena_gb"]
+    return low_ram_gpu_gb(model, vram_gb, ctx, kv, family) / model_spec(model, family)["arena_gb"]
 
 
-def low_ram_resident(model, ram, vram_gb, ctx=32768, kv="int8") -> bool:
+def low_ram_resident(model, ram, vram_gb, ctx=32768, kv="int8", family: str | None = None) -> bool:
     """In the low-RAM mode: the experts the GPU does not hold fit the RAM with the usual room beside them, so they are
     copied into RAM once (--resident-experts) instead of being read through the OS file cache (--mmap-experts, which
     a PC this short of RAM keeps re-reading from the SSD)."""
-    rest = MODELS[model]["arena_gb"] - low_ram_gpu_gb(model, vram_gb, ctx, kv)
+    rest = model_spec(model, family)["arena_gb"] - low_ram_gpu_gb(model, vram_gb, ctx, kv, family)
     return ram >= rest + LOW_RAM_HEADROOM_GB
 
 
@@ -8494,23 +8664,24 @@ def setup_ram_stop(family: str | None, ram: float, need: float) -> None:
     fail(f"RAM: {ram:.0f} GB - the smallest model needs about {need} GB", hint)
 
 
-def low_ram_fits(model, ram, vram_gb) -> bool:
+def low_ram_fits(model, ram, vram_gb, family: str | None = None) -> bool:
     """In the low-RAM mode: the experts the GPU does not hold fit the RAM left beside the rest (as file cache)."""
-    return ram - 6 + max(0.0, vram_gb - 5 - MTP_VRAM_GB) >= MODELS[model]["arena_gb"]
+    return ram - 6 + max(0.0, vram_gb - 5 - MTP_VRAM_GB) >= model_spec(model, family)["arena_gb"]
 
 
 def model_file(fam: dict, model: str, i: int) -> str:
     """Shard i's file name: the family's own form of the size, the size's, or the family's pattern (UD-Q2_0 has three
     shards, not four; huihui-ai's UD-IQ4_XS three, Unsloth's four)."""
-    form = {**MODELS.get(model, {}), **fam.get("forms", {}).get(model, {})}
+    size_entry = fam["models"].get(model, {}) if "models" in fam else MODELS.get(model, {})
+    form = {**size_entry, **fam.get("forms", {}).get(model, {})}
     return form.get("file", fam["file"]).format(q=model, i=i)
 
 
 def family_sizes(family: str) -> list:
-    """A family's sizes in setup's order: a model of PLAIN_FAMILIES, edge0 or image-only as its table lists them;
-    a Flash-Next family's (MODELS) the experimental ones last."""
+    """A family's sizes in setup's order: a model of PLAIN_FAMILIES, edge0, image-only or a family with its own
+    "models" table as its table lists them; a Flash-Next family's (MODELS) the experimental ones last."""
     fam = FAMILIES[family]
-    if fam.get("plain") or fam.get("edge0") or fam.get("image_only"):
+    if fam.get("plain") or fam.get("edge0") or fam.get("image_only") or "models" in fam:
         return list(fam["models"])
     return sorted((m for m in MODELS if family in MODELS[m].get("families", ("qwen", "swift"))),
                   key=lambda m: bool(MODELS[m].get("experimental")))
@@ -8613,7 +8784,8 @@ def size_quality(family: str, size: str) -> tuple:
     if fam.get("edge0") or fam.get("image_only"):
         d = fam["models"][size]
         return (0, d.get("download_gb", 0.0))
-    return (MODELS[size]["arena_gb"], MODELS[size]["download_gb"])
+    d = model_spec(size, family)
+    return (d["arena_gb"], d["download_gb"])
 
 
 def size_fits(family: str, size: str, room: Room) -> bool:
@@ -8635,7 +8807,7 @@ def size_fits(family: str, size: str, room: Room) -> bool:
         if d.get("card_gb"):    # Inkling-2-Mini: every expert on one card (INKLING_CARD_GB; plain_vram is its less 5)
             return room.plain_vram + 5 >= d["card_gb"] and room.ram >= 8
         return room.ram + room.plain_vram >= d["size"] / 1e9 + 8
-    d = MODELS[size]
+    d = model_spec(size, family)
     if family == "sync":
         return room.ram >= d["ram_gb"] and (size != "Sync-S" or room.vram >= 12 or room.ram >= 48)
     if d.get("budget"):
@@ -8643,7 +8815,7 @@ def size_fits(family: str, size: str, room: Room) -> bool:
     if room.ram >= d["ram_gb"]:
         return True
     gsq = family in TIERS and TIERS[family][2] == "gsq-rco"
-    return gsq and low_ram_fits(size, room.ram, room.vram)
+    return gsq and low_ram_fits(size, room.ram, room.vram, family)
 
 
 # The recommendations by quality (the user's decisions of 2026-11-09 and 2026-11-14): a GSQ-RCO family's best size this
@@ -8664,7 +8836,7 @@ def recommend_size(family: str, room: Room, names: list | None = None) -> str:
     if room.on_cpu and fam.get("default") in names:
         return fam["default"]
     order = sorted(names, key=lambda m: size_quality(family, m))
-    kept = [m for m in order if not (not fam.get("plain") and MODELS[m].get("experimental"))
+    kept = [m for m in order if not (not fam.get("plain") and model_spec(m, family).get("experimental"))
             and not (fam.get("plain") and fam["models"][m].get("by_hand"))] or order
     if fam.get("plain"):
         top = [m for m in kept if m not in UNQUANTIZED and
@@ -8732,7 +8904,7 @@ def runs_here(family: str, room: Room) -> bool:
     if fam.get("edge0"):
         return any(size_fits(family, m, room) for m in family_sizes(family))
     return any(size_fits(family, m, room) for m in family_sizes(family)
-               if fam.get("plain") or not MODELS[m].get("experimental"))
+               if fam.get("plain") or not model_spec(m, family).get("experimental"))
 
 
 def gpu_holds_most(size: str, room: Room) -> bool:
@@ -8791,7 +8963,8 @@ def recommend_family(fams: list, room: Room) -> str:
 
 
 def model_shards(fam: dict, model: str) -> int:
-    return fam.get("forms", {}).get(model, MODELS.get(model, {})).get("shards", fam.get("shards", 2))
+    size_entry = fam["models"].get(model, {}) if "models" in fam else MODELS.get(model, {})
+    return fam.get("forms", {}).get(model, size_entry).get("shards", fam.get("shards", 2))
 
 
 def files_gb(family: str, model: str) -> float:
@@ -8817,20 +8990,20 @@ def files_gb(family: str, model: str) -> float:
     return sum(p[0] for p in pins if p) / 1e9
 
 
-def resident_budget_gib(model, ram, kv_ram_gb=0.0, uma=False) -> int:
+def resident_budget_gib(model, ram, kv_ram_gb=0.0, uma=False, family: str | None = None) -> int:
     """UD-Q4_K_XL, UD-IQ4_XS: the GiB of experts the engine keeps in RAM (--resident-budget-gib): the RAM (GB,
     ram_gb()) less 17 (UNSLOTH_BUDGET_LEFT_GB) for the OS, the engine and the file cache the other experts are read
     through, less a KV cache streamed to RAM; at most all of them, at least 8.  A 64 GB PC (~62 GiB): 45, 43 with a
     128K context (24 before upstream 8780e9fdc3: 38 and 36, the 2026-10-03-ud-low-ram record).  A unified-memory GPU
     (`uma`) keeps the 24: there the GPU's expert cache is RAM too, and 17 was measured on discrete cards only."""
     gib = round(ram) - (UNSLOTH_RAM_LEFT_GB if uma else UNSLOTH_BUDGET_LEFT_GB) - math.ceil(kv_ram_gb)
-    return max(8, min(gib, int(MODELS[model]["arena_gb"] / 1.073741824)))
+    return max(8, min(gib, int(model_spec(model, family)["arena_gb"] / 1.073741824)))
 
 
 UMA_EXPERTS = 24576            # the Flash-Next model's experts (48 layers x 512): the most an expert cache can hold
 
 
-def uma_expert_cache(model, ram, budget_gib, kv_ram_gb=0.0):
+def uma_expert_cache(model, ram, budget_gib, kv_ram_gb=0.0, family: str | None = None):
     """On a unified-memory APU the GPU's expert cache and the RAM budget of experts are both RAM (upstream #1715).
     `--expert-cache auto` sizes the cache from the memory the OS can give back at start, which counts all the RAM the
     budget has not taken yet: a 128 GB box with a 55 GiB budget and the desktop open was killed by the OOM killer.  So
@@ -8838,17 +9011,17 @@ def uma_expert_cache(model, ram, budget_gib, kv_ram_gb=0.0):
     to RAM), in slots (an expert is priced at 1.1x the average one: the Q8_0 downs are bigger).  None when no room is
     left (the config keeps `auto`).  A recommendation: the number is in the config's args, and --expert-cache N there
     sets it."""
-    slot_gib = MODELS[model]["arena_gb"] * 1e9 / UMA_EXPERTS * 1.1 / 2**30
+    slot_gib = model_spec(model, family)["arena_gb"] * 1e9 / UMA_EXPERTS * 1.1 / 2**30
     room = ram - UNSLOTH_RAM_LEFT_GB - budget_gib - math.ceil(kv_ram_gb)
     slots = min(UMA_EXPERTS, int(room / slot_gib))
     return slots if slots >= 256 else None
 
 
-def budget_choice(model, ram, asked, uma=False) -> float:
+def budget_choice(model, ram, asked, uma=False, family: str | None = None) -> float:
     """UD-Q4_K_XL's or UD-IQ4_XS's RAM budget: --resident-budget-gib N as given, else the recommendation
     (resident_budget_gib).  More than the recommendation is kept, with what it risks (setup recommends, it never
     forces)."""
-    rec = resident_budget_gib(model, ram, uma=uma)
+    rec = resident_budget_gib(model, ram, uma=uma, family=family)
     if asked is None:
         return rec
     if asked > rec:
@@ -12294,8 +12467,8 @@ def describe() -> dict:
             if f == rec_fam and first_size:              # the first install's offer: its size, also within its quant
                 rec = by_quant[size_quantizer(f, first_size)] = first_size
             for m in names:
-                d = MODELS[m]
-                low = not d.get("budget") and low_ram_needed(m, ram) and low_ram_fits(m, ram, vram)
+                d = model_spec(m, f)
+                low = not d.get("budget") and low_ram_needed(m, ram, f) and low_ram_fits(m, ram, vram, f)
                 fits = (("yes" if size_fits(f, m, room) else "no") if f == "sync" else
                         "budget" if d.get("budget") else "yes" if ram >= d["ram_gb"] else "low-ram" if low else
                         "no")
@@ -12618,9 +12791,10 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         verify_sha256(dst, size, sha, own=True)
     ok(f"model files present: {pack}")
     llama, eng, lib_dirs = prepare_engine(a, gpu)
-    mmproj = Path(a.models_dir) / fam["mmproj"]
+    mmproj_local = fam.get("mmproj_file", fam["mmproj"])
+    mmproj = Path(a.models_dir) / mmproj_local
     if not mmproj.exists():
-        mmproj = find_in(roots, f"models/{fam['mmproj']}") or mmproj
+        mmproj = find_in(roots, f"models/{mmproj_local}") or mmproj
     if vision != "none":
         if not mmproj.exists():
             download(fam["mmproj_hf"] + fam["mmproj"], mmproj, "vision encoder")
@@ -13375,11 +13549,11 @@ def main() -> int:
         return setup_edge0(a, family, fam, gpu, chosen, sel, found, gpu_chosen, ram, roots, elsewhere, port, adopted)
     say()
     # an experimental size sorts last (UD-IQ4_XS before UD-Q4_K_XL); --model takes the names as they are
-    names = sorted((m for m in MODELS if family in MODELS[m].get("families", ("qwen", "swift"))),
-                   key=lambda m: bool(MODELS[m].get("experimental")))
+    names = family_sizes(family)
     if a.model and a.model not in names:
         # upstream #444: say which family has that size, and (with --gguf-dir) which files XeStrata can run at all
-        elsewhere_fams = [f for f in FAMILIES if f in MODELS.get(a.model, {}).get("families", ())]
+        elsewhere_fams = [f for f in FAMILIES if f in MODELS.get(a.model, {}).get("families", ())
+                          or a.model in FAMILIES[f].get("models", {})]
         fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names)
              + (f" (or {a.model}: " + ", ".join(f"--family {f} --model {a.model}" for f in elsewhere_fams) + ")"
                 if elsewhere_fams else "")
@@ -13389,18 +13563,20 @@ def main() -> int:
     vram = gpu_expert_vram(gpu) + sum(max(0.0, gpu_expert_vram(gpu_info(i)) - 5) for i in sel[1:])
     have_size = installed_size(family, names, have)
     for i, m in enumerate(names, 1):
-        d = MODELS[m]
+        d = model_spec(m, family)
         fit = "" if ram >= d["ram_gb"] else f"   <- needs {d['ram_gb']} GB RAM, you have {ram:.0f}"
         if m == have_size:
             fit += "   (installed)"
         if d.get("budget"):
             say(f"  {i}) {m} {d['about']}; download {files_gb(family, m):.1f} GB, keeps ~"
-                f"{resident_budget_gib(m, ram, uma=bool(gpu.get('integrated')))} GB of its {d['arena_gb']:.0f} GB of "
-                f"experts in RAM{fit}")
+                f"{resident_budget_gib(m, ram, uma=bool(gpu.get('integrated')), family=family)} GB of its "
+                f"{d['arena_gb']:.0f} GB of experts in RAM{fit}")
             continue
-        if low_ram_needed(m, ram) and low_ram_fits(m, ram, vram) and a.low_ram != "off":
-            fit = (f"   <- fits in the low-RAM mode (the GPU holds ~{100 * low_ram_gpu_share(m, vram):.0f}%, "
-                   + ("the rest in RAM)" if low_ram_resident(m, ram, vram) else "the rest from the SSD)"))
+        if low_ram_needed(m, ram, family) and low_ram_fits(m, ram, vram, family) and a.low_ram != "off":
+            pct = 100 * low_ram_gpu_share(m, vram, family=family)
+            rest = ("the rest in RAM)" if low_ram_resident(m, ram, vram, family=family)
+                    else "the rest from the SSD)")
+            fit = f"   <- fits in the low-RAM mode (the GPU holds ~{pct:.0f}%, {rest}"
         say(f"  {i}) {m:8s} {d['about']}" + ("" if d.get("custom") else f"; download {files_gb(family, m):.1f} GB") +
             f", uses ~{d['arena_gb']:.0f} GB of RAM{fit}")
     rec = str(names.index(recommend_size(family, room_of(ram, [gpu] + [gpu_info(i) for i in sel[1:]]), names)) + 1)
@@ -13411,32 +13587,34 @@ def main() -> int:
     if have_size is not None:   # setup run again: the installed size, whatever is recommended for a first install
         rec = str(names.index(have_size) + 1)
     model = a.model or names[int(ask("Which size?", [str(i) for i in range(1, len(names) + 1)], rec, a.yes)) - 1]
+    mspec = model_spec(model, family)
     budget = None
-    if MODELS[model].get("budget"):
+    if mspec.get("budget"):
         # Unsloth's UD-Q4_K_XL and UD-IQ4_XS: a RAM budget of their experts, the rest read from the GGUF files in place
         # (not the low-RAM mode's choice: the budget is set by the RAM, whatever the GPU holds)
-        if MODELS[model].get("experimental"):
+        if mspec.get("experimental"):
             warn(f"{model} is EXPERIMENTAL: part of its experts are read from the SSD while it answers, so it is "
                  "slower than the 2-3-bit models")
-        if ram < MODELS[model]["ram_gb"]:
-            confirm_risk(f"{model} needs {MODELS[model]['ram_gb']} GB of RAM or more; this PC has {ram:.0f} GB: "
-                         f"its RAM budget would be {resident_budget_gib(model, ram, uma=bool(gpu.get('integrated')))} "
+        if ram < mspec["ram_gb"]:
+            confirm_risk(f"{model} needs {mspec['ram_gb']} GB of RAM or more; this PC has {ram:.0f} GB: "
+                         f"its RAM budget would be "
+                         f"{resident_budget_gib(model, ram, uma=bool(gpu.get('integrated')), family=family)} "
                          "GiB, so nearly every expert is "
                          "read from the SSD while it answers (very slow), and it may run out of RAM",
-                         bool(a.model), a.yes, f"{model} needs {MODELS[model]['ram_gb']} GB of RAM or more; this PC "
+                         bool(a.model), a.yes, f"{model} needs {mspec['ram_gb']} GB of RAM or more; this PC "
                          f"has {ram:.0f} GB", f"choose one of the 2-3-bit models, or --model {model} --yes to "
                          "install it anyway", "  Install it anyway?")
             warn(f"installing {model} with {ram:.0f} GB of RAM, as you chose")
-        budget = budget_choice(model, ram, a.resident_budget_gib, uma=bool(gpu.get("integrated")))
+        budget = budget_choice(model, ram, a.resident_budget_gib, uma=bool(gpu.get("integrated")), family=family)
         # upstream 86ffdbeb1: on a unified-memory GPU whose own pool holds the experts, the expert cache takes them all
         # and nothing is pinned.  The GPU's own pool is the BIOS carve-out (the OS does not see it), not `uma_gb`: the
         # GTT pool is the RAM itself.  The dense weights and the buffers take their part of the carve-out first, so the
         # experts' room is the carve-out less the file's dense bytes (the download holds experts and dense) and room
         # beside them.
         own_gb = (gpu.get("carve_gb") or 0.0) if gpu.get("integrated") else 0.0
-        dense_gb = max(0.0, MODELS[model]["download_gb"] - MODELS[model]["arena_gb"])
+        dense_gb = max(0.0, mspec["download_gb"] - mspec["arena_gb"])
         if (gpu.get("integrated") and a.resident_budget_gib is None
-                and own_gb >= MODELS[model]["arena_gb"] + dense_gb + UMA_DENSE_ROOM_GB):
+                and own_gb >= mspec["arena_gb"] + dense_gb + UMA_DENSE_ROOM_GB):
             ok(f"{model}'s experts fit the GPU's own memory ({own_gb:.0f} GB BIOS carve-out): the expert cache takes "
                "them all, no RAM copy is pinned")
             budget = None
@@ -13448,12 +13626,12 @@ def main() -> int:
         warn(f"--resident-budget-gib is for UD-Q4_K_XL and UD-IQ4_XS: {model} keeps all of its experts in RAM or in "
              "the low-RAM mode")
     low_ram = budget is None and (a.low_ram in ("on", "resident", "mmap") or
-                                  (a.low_ram == "auto" and low_ram_needed(model, ram)))
+                                  (a.low_ram == "auto" and low_ram_needed(model, ram, family)))
     # (the low-RAM mode's variant is decided once the context is known, below)
-    if not low_ram and budget is None and ram < MODELS[model]["ram_gb"] - 4:
+    if not low_ram and budget is None and ram < mspec["ram_gb"] - 4:
         # #125: a warning and a question, not a stop: the user may accept paging (asked, "no" by default, so an
         # unattended --yes install stops here unless the size was asked for with --model)
-        need_gb, arena = MODELS[model]["ram_gb"], MODELS[model]["arena_gb"]
+        need_gb, arena = mspec["ram_gb"], mspec["arena_gb"]
         confirm_risk(f"{model} needs about {need_gb} GB of RAM and this PC has {ram:.0f} GB: its experts alone are "
                      f"{arena:.0f} GB and must stay in RAM, so Linux will page part of them from disk. Expect it "
                      "to be much slower, and it may not start at all.\n       A smaller size (Q2_0 or IQ2_XS) fits; "
@@ -13487,7 +13665,7 @@ def main() -> int:
     need_gb = ctx_ram_need(model, ctx, low_ram)
     if need_gb is not None and ram < need_gb and ctx > 131072:
         warn(f"{ctx // 1024}K with {model} needs ~{need_gb:.0f} GB of RAM by setup's estimate "
-             f"({MODELS[model]['arena_gb']:.0f} GB of experts + the context + room for the rest); this PC has "
+             f"({mspec['arena_gb']:.0f} GB of experts + the context + room for the rest); this PC has "
              f"{ram:.0f}. Kept as you chose: it may be slower or run out of RAM under load. {rec_ctx // 1024}K is the "
              "recommended size.")
     scaling = a.rope_scaling
@@ -13515,7 +13693,7 @@ def main() -> int:
         ok("KV cache: " + {"i6r": "rotated 6-bit", "i4r": "rotated 4-bit", "int8": "8-bit",
                            "q4_0": "4-bit (Hadamard-rotated)", "k8v4": "8-bit keys, 4-bit values",
                            "fp16": "16-bit"}.get(kv, kv))
-    if MODELS[model].get("vision", fam.get("vision")) is False:     # a size without images
+    if mspec.get("vision", fam.get("vision")) is False:     # a size without images
         vision = "none"
         if a.vision not in (None, "no", "none"):
             warn(f"images are not available with {model} yet: off")
@@ -13550,14 +13728,15 @@ def main() -> int:
     # weights and buffers, this context's KV cache and the image encoder's room.
     resident = False
     if low_ram:
-        arena = MODELS[model]["arena_gb"]
+        arena = mspec["arena_gb"]
         if vision == "gpu" and vis_budget is not None:
             vram -= vision_vram_mib(vis_budget["max_tokens"]) / 1024
         elif vision != "none":
             vram -= VISION[vision]["reserve_mib"] / 1024
-        share = low_ram_gpu_share(model, vram, ctx, kv)
-        rest = arena - low_ram_gpu_gb(model, vram, ctx, kv)
-        resident = a.low_ram == "resident" or (a.low_ram != "mmap" and low_ram_resident(model, ram, vram, ctx, kv))
+        share = low_ram_gpu_share(model, vram, ctx, kv, family)
+        rest = arena - low_ram_gpu_gb(model, vram, ctx, kv, family)
+        resident = a.low_ram == "resident" or (
+            a.low_ram != "mmap" and low_ram_resident(model, ram, vram, ctx, kv, family))
         if resident:
             ok(f"low-RAM mode: the GPU holds ~{100 * share:.0f}% of {model}'s experts ({arena:.0f} GB) and the other "
                f"~{rest:.0f} GB stay in RAM ({ram:.0f} GB), copied once from the model files")
@@ -13605,12 +13784,13 @@ def main() -> int:
     # upstream #425: a download that resumes needs room only for what is still missing - the finished shards and the
     # .part files already on the disk count
     on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9
-    to_fetch = 0 if own or have_model else max(MODELS[model]["download_gb"] - on_disk, 0)
+    to_fetch = 0 if own or have_model else max(mspec["download_gb"] - on_disk, 0)
     # upstream ed15a3d0: count only what step 6 will still write - the AVX-512 Q2_0 conversion when its pack is not
     # there yet, a new MTP draft layer only when none is
     pack_now = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     pack_bin = (pack_now / "experts.bin").exists() and (pack_now / "index.txt").exists()
-    mtp_have = find_in(roots, "mtp/rt/experts.bin") is not None
+    mtp_rel = fam.get("mtp_dir", "mtp/rt")
+    mtp_have = find_in(roots, f"{mtp_rel}/experts.bin") is not None
     q2_avx = model == "Q2_0" and avx512 and family == "qwen"
     margin = 2 if mtp_have else 8                      # working room: a guess, not bytes that will be written
     copy_gb = 40 if q2_avx and not pack_bin else 0     # the Q2_0 experts' pack (goes to the data folder's packs)
@@ -13676,9 +13856,10 @@ def main() -> int:
     if own:
         check_gguf_security(shards, yes=a.yes)
     ok("model files present")
-    mmproj = Path(a.models_dir) / fam["mmproj"]
+    mmproj_local = fam.get("mmproj_file", fam["mmproj"])
+    mmproj = Path(a.models_dir) / mmproj_local
     if not mmproj.exists():
-        mmproj = find_in(roots, f"models/{fam['mmproj']}") or mmproj
+        mmproj = find_in(roots, f"models/{mmproj_local}") or mmproj
     if vision != "none":
         pin = file_pin(fam["mmproj_hf"] + fam["mmproj"])
         near = None if mmproj.exists() else mmproj_beside(
@@ -13736,19 +13917,33 @@ def main() -> int:
                  *fam.get("pack_args", [])], env=env)
             (pack / "source.json").write_text(json.dumps(src, indent=1), encoding="utf-8")
     ok(f"model prepared: {pack}")
-    mtp = (find_in(roots, "mtp/rt/experts.bin") or data / "mtp/rt/experts.bin").parent.parent
-    rt = mtp / "rt"
-    corrupt = (rt / "experts.bin").exists() and mtp_corrupt(mtp, env)
-    if corrupt:
-        say("  The MTP tensors differ from the pinned checkpoint; fetching and rebuilding them.")
-    if corrupt or not (rt / "experts.bin").exists():
-        say("  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen checkpoint:")
-        say("  only its ~5 GB of MTP tensors are downloaded.")
-        fetch_mtp(mtp, env)
-        run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
-             "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
-        run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"), "--out", str(rt)],
-            env=env)
+    mtp_gguf_spec = fam.get("mtp_gguf")
+    if mtp_gguf_spec is not None:
+        rt_rel = fam.get("mtp_dir", "mtp/rt")
+        rt = (find_in(roots, f"{rt_rel}/experts.bin") or data / f"{rt_rel}/experts.bin").parent
+        if not (rt / "experts.bin").exists() or not (rt / "dense.txt").exists():
+            mtp_gguf_path = Path(a.models_dir) / mtp_gguf_spec["file"]
+            if not (mtp_gguf_path.exists() and done(mtp_gguf_path)):
+                say(f"  Downloading the {fam['title']} MTP draft layer (~{mtp_gguf_spec['size'] / 1e9:.1f} GB) ...")
+                download(hf(mtp_gguf_spec["repo"]) + mtp_gguf_spec["path"], mtp_gguf_path, "MTP draft layer")
+            verify_sha256(mtp_gguf_path, mtp_gguf_spec["size"], mtp_gguf_spec["sha256"])
+            run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp_gguf_path),
+                 "--out", str(rt)], env=env)
+    else:
+        mtp = (find_in(roots, "mtp/rt/experts.bin") or data / "mtp/rt/experts.bin").parent.parent
+        rt = mtp / "rt"
+        corrupt = (rt / "experts.bin").exists() and mtp_corrupt(mtp, env)
+        if corrupt:
+            say("  The MTP tensors differ from the pinned checkpoint; fetching and rebuilding them.")
+        if corrupt or not (rt / "experts.bin").exists():
+            say("  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original"
+                " Qwen checkpoint:")
+            say("  only its ~5 GB of MTP tensors are downloaded.")
+            fetch_mtp(mtp, env)
+            run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
+                 "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
+            run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"),
+                 "--out", str(rt)], env=env)
     # a setup run again without --draft-vocab keeps the subset this model's config chose before
     draft_vocab = a.draft_vocab or saved_draft_vocab(CONF / f"xestrata-{tag.lower()}.json")
     refresh_draft_vocab(rt, draft_vocab or "cjk")
@@ -13761,23 +13956,30 @@ def main() -> int:
     # fastest, releasing the others (strata/spec/draft_probe.hpp): where the MTP wins (the B70 and the RTX 4070) the
     # engine is as it is without the pack. A failed download leaves the MTP (auto measures it against no drafter).
     drafting = getattr(a, "drafting", None) or saved_drafting(CONF / f"xestrata-{tag.lower()}.json") or "auto"
+    df2_allowed = fam.get("dflash2", True) is not False
     df2_dir = data / "dflash2"
     df2_pack = df2_dir / "qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
-    if drafting in ("auto", "dflash2"):
-        say("  The DFlash2 drafter (a second way to guess ahead, ~0.5 GB packed) comes from")
-        say("  incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0); it is packed on this PC.")
-        run([sys.executable, str(ROOT / "tools" / "dflash2_fetch.py"), "fetch", "--out", str(df2_dir)],
-            env=env, check=False)
-        have_pack = df2_pack.exists() or (df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack").exists()
-        if not have_pack:   # offline or a failed check: the MTP layer continues (the install goes on)
-            warn("the DFlash2 drafter is not on this PC (the download did not complete): the MTP layer continues")
-            if drafting == "dflash2":
-                drafting = "mtp"
-    # the draft vocabulary beside the pack (when one is present). Several configs share this folder: keep a subset
-    # made by hand, and let each start put back the choice in its own config.
-    have_df2_pack = df2_pack.exists() or (df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack").exists()
-    if have_df2_pack and drafting in ("auto", "dflash2"):
-        refresh_draft_vocab(df2_dir, draft_vocab or "cjk")
+    if not df2_allowed:
+        if drafting == "dflash2":
+            warn(f"{fam['title']} has no DFlash2 drafter; using its MTP draft layer instead")
+            drafting = "mtp"
+        have_df2_pack = False
+    else:
+        if drafting in ("auto", "dflash2"):
+            say("  The DFlash2 drafter (a second way to guess ahead, ~0.5 GB packed) comes from")
+            say("  incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0); it is packed on this PC.")
+            run([sys.executable, str(ROOT / "tools" / "dflash2_fetch.py"), "fetch", "--out", str(df2_dir)],
+                env=env, check=False)
+            have_pack = df2_pack.exists() or (df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack").exists()
+            if not have_pack:   # offline or a failed check: the MTP layer continues (the install goes on)
+                warn("the DFlash2 drafter is not on this PC (the download did not complete): the MTP layer continues")
+                if drafting == "dflash2":
+                    drafting = "mtp"
+        # the draft vocabulary beside the pack (when one is present). Several configs share this folder: keep a subset
+        # made by hand, and let each start put back the choice in its own config.
+        have_df2_pack = df2_pack.exists() or (df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack").exists()
+        if have_df2_pack and drafting in ("auto", "dflash2"):
+            refresh_draft_vocab(df2_dir, draft_vocab or "cjk")
     ok(f"drafting: {drafting}")
 
     # ---- 7. the start script
@@ -13786,7 +13988,7 @@ def main() -> int:
     from gguf_reader import GGUFFile                   # the PLE table's shard: shard 2 (original) or 1 (Swift)
     ple = next((s for s in shards if any(t.name == "per_layer_token_embd.weight" for t in GGUFFile(s).tensors)), None)
     if ple is None:
-        fail("the model has no per_layer_token_embd tensor (is this a Qwen3.8-Flash-Next GGUF?)")
+        fail("the model has no per_layer_token_embd tensor (is this a Qwen3.8-Flash-Next or Qwen4-35B-A3B GGUF?)")
     args = ["--pack", str(pack), "--native", str(shards[0]), "--ple-gguf", str(ple),
             "--expert-profile", str(ROOT / "data" / fam.get("profile", "expert-profile.bin")), "--expert-cache", "auto",
             "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5", "--mtp", str(rt),
@@ -13794,11 +13996,11 @@ def main() -> int:
     df2_use = df2_pack if df2_pack.exists() else df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack"
     if drafting == "off":
         args += ["--draft", "off"]
-    elif drafting == "dflash2" and df2_use.exists():
+    elif drafting == "dflash2" and df2_allowed and df2_use.exists():
         args += ["--draft", "dflash2", "--draft-model", str(df2_use), "--spec", "6"]   # the anchor + up to 7 drafts
     elif drafting == "auto":
         args += ["--draft", "auto"]
-        if df2_use.exists():   # the engine measures DFlash2 against the MTP at its start and keeps the faster
+        if df2_allowed and df2_use.exists():   # the engine measures DFlash2 against the MTP at its start
             args += ["--draft-model", str(df2_use)]
     elif drafting == "mtp":
         args += ["--draft", "mtp"]
@@ -13821,19 +14023,19 @@ def main() -> int:
     # costs ~13.7 KB of RAM per context token with 8-bit KV (1.7 GB at 128K), 10.6 KB with K8V4, 7.5 KB with 4-bit, so
     # only when it fits.
     kv_ram_gb = kv_streaming_ram_gb(ctx, kv)
-    if kv_streaming_wanted(model, ctx, kv, ram):
+    if kv_streaming_wanted(model, ctx, kv, ram, family):
         args += ["--kv-resident", "32768"]
         ok(f"KV streaming on: the context's KV cache lives in RAM ({kv_ram_gb:.1f} GB), more experts fit in VRAM")
         if budget is not None and a.resident_budget_gib is None:   # its RAM comes out of the experts' budget
-            budget = resident_budget_gib(model, ram, kv_ram_gb, uma=bool(gpu.get("integrated")))
+            budget = resident_budget_gib(model, ram, kv_ram_gb, uma=bool(gpu.get("integrated")), family=family)
             ok(f"RAM budget: {budget} GiB (less the KV cache's RAM)")
     elif ctx >= 65536:   # #620: say why, so a regenerated config without --kv-resident is no surprise
-        ok(f"KV streaming off: it needs ~{kv_ram_gb:.1f} GB of RAM beside the ~{MODELS[model]['ram_gb']} GB {model} "
+        ok(f"KV streaming off: it needs ~{kv_ram_gb:.1f} GB of RAM beside the ~{mspec['ram_gb']} GB {model} "
            f"uses, and this PC has {ram:.0f}; the KV cache stays in VRAM (fewer cached experts)")
         # neither RAM nor VRAM holds that KV cache with the experts: the engine stops at start (no expert cache)
-        if low_ram_gpu_gb(model, small, ctx, kv) < MIN_CACHE_GB:
-            smaller = [c for c in CONTEXTS if c < ctx and low_ram_gpu_gb(model, small, c, kv) >= MIN_CACHE_GB]
-            i4 = kv != "i4r" and low_ram_gpu_gb(model, small, ctx, "i4r") >= MIN_CACHE_GB
+        if low_ram_gpu_gb(model, small, ctx, kv, family) < MIN_CACHE_GB:
+            smaller = [c for c in CONTEXTS if c < ctx and low_ram_gpu_gb(model, small, c, kv, family) >= MIN_CACHE_GB]
+            i4 = kv != "i4r" and low_ram_gpu_gb(model, small, ctx, "i4r", family) >= MIN_CACHE_GB
             warn(f"a {ctx // 1024}K context's KV cache leaves the GPU ({small:.0f} GB) no room for the expert cache, "
                  "and the RAM has none for it either: the engine will not start. " +
                  " or ".join(([f"--context {smaller[-1]}"] if smaller else []) + (["--kv i4r"] if i4 else [])) +
@@ -13842,7 +14044,7 @@ def main() -> int:
         args += ["--resident-budget-gib", f"{budget:g}"]
         if gpu.get("integrated") and "--expert-cache" in args:
             # the cache and the budget draw on the same RAM: a number that leaves the OS its room, not `auto`
-            slots = uma_expert_cache(model, ram, budget, kv_ram_gb if "--kv-resident" in args else 0.0)
+            slots = uma_expert_cache(model, ram, budget, kv_ram_gb if "--kv-resident" in args else 0.0, family=family)
             if slots is not None:
                 args[args.index("--expert-cache") + 1] = str(slots)
                 ok(f"expert cache: {slots} slots (not auto): this GPU shares the RAM with the {budget:g} GiB budget, "
@@ -13894,8 +14096,8 @@ def main() -> int:
         cfg["gpu_pci"] = gpu["pci"]                    # the engine takes its GPU by PCI address (XESTRATA_GPU_PCI)
     # for serve/autotune.py's choices ("parallel", "replicas", "split_serve"): the model's files and, of them, the
     # experts the cache holds
-    cfg["model_gb"] = MODELS[model]["download_gb"]
-    cfg["experts_gb"] = MODELS[model]["arena_gb"]
+    cfg["model_gb"] = mspec["download_gb"]
+    cfg["experts_gb"] = mspec["arena_gb"]
     if len(sel) > 1:                                   # --gpus: the layer split's other cards (docs/MULTIGPU.md)
         cfg["gpu_pci"] = gpu["pci"]
         cfg["split_pci"] = [gpu_info(i)["pci"] for i in sel[1:]]
@@ -13921,14 +14123,14 @@ def main() -> int:
         if a.parallel >= 2:
             cfg["parallel"] = a.parallel
             batch_mtp = "--mtp" in args and "--no-batch-mtp" not in args   # as serve/server.py's parallel_args
-            for i, line in enumerate(parallel_note(a.parallel, gpu_expert_vram(gpu), MODELS[model]["arena_gb"], ctx, kv,
+            for i, line in enumerate(parallel_note(a.parallel, gpu_expert_vram(gpu), mspec["arena_gb"], ctx, kv,
                                                    streaming, batch_mtp)):
                 (ok if i == 0 else warn)(line)
         else:
             cfg["parallel"] = 1
             ok("parallel requests: one at a time (--parallel 1)")
     else:                                              # "auto": the server chooses; setup says what that is here
-        for line in parallel_note(None, gpu_expert_vram(gpu), MODELS[model]["arena_gb"], ctx, kv, streaming):
+        for line in parallel_note(None, gpu_expert_vram(gpu), mspec["arena_gb"], ctx, kv, streaming):
             say("  " + line)
     if vision != "none":
         assert vis_budget is not None

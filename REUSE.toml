@@ -43,7 +43,7 @@ SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
 
 [[annotations]]
 path = ["data/expert-profile-glm53.bin", "data/expert-profile-gyro-coder.bin", "data/expert-profile-llmjp.bin",
-        "data/expert-profile-ornith.bin", "data/expert-profile-qwen36.bin"]
+        "data/expert-profile-ornith.bin", "data/expert-profile-qwen36.bin", "data/expert-profile-qwen4-35b.bin"]
 SPDX-FileCopyrightText = "2026 MistVVK and the XeStrata contributors"
 SPDX-License-Identifier = "LGPL-3.0-or-later"
 

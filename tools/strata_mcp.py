@@ -181,6 +181,10 @@ FALLBACK_FAMILIES = {
               "about": "120B and 145B latent sparse MoE, NVFP4 or Q3_K experts; a pre-built pack, ~86 to ~105 GB "
                        "on disk",
               "tag": "edge0-"},
+    "qwen4-35b-a3b": {"title": "Qwen4-35B-A3B",
+                      "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); reads images, "
+                               "ships with MTP and Twindex",
+                      "tag": "qwen4-35b-a3b-"},
     "image-only": {"title": "Image generation only (no LLM)",
                    "about": "Run XeStrata's image generation and editing tools without downloading or loading "
                             "a text model",
