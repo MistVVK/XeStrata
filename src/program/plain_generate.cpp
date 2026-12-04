@@ -3846,18 +3846,7 @@ int plain_main(int argc, char** argv) {
     shared.memory_limit_mib = &conv_memory_limit;
     shared.ram_reserve_mib = &conv_ram_reserve;
     shared.kv_resident = &opt.kv_resident;
-    // --kv-resident's default from the environment (XESTRATA_KV_RESIDENT=auto|off|N); the command line overrides it
-    if (const char* v = strata::env_get("KV_RESIDENT")) {
-        if (std::strcmp(v, "auto") == 0) opt.kv_resident = -1;
-        else if (std::strcmp(v, "off") == 0) opt.kv_resident = 0;
-        else {
-            char* end = nullptr;
-            const long long n = std::strtoll(v, &end, 10);
-            if (end != v && *end == '\0' && n >= 0) opt.kv_resident = n;
-            else std::fprintf(stderr, "xestrata (%s): XESTRATA_KV_RESIDENT takes N, auto or off, not \"%s\"\n",
-                              arch.c_str(), v);
-        }
-    }
+    strata::program::kv_resident_from_env(shared.who, opt.kv_resident);
     if (!strata::program::moe_top_k_from_env(shared)) return 2;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];

@@ -88,6 +88,7 @@
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
@@ -290,7 +291,7 @@ struct Options {
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "i6r";            ///< KV storage: rotated midrise 6-bit (default), i4r on tight VRAM, fp16/int8/…
     bool kv_given = false;             ///< --kv was passed explicitly on CLI
-    int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    int64_t kv_resident = -1;          ///< KV streaming: -1 auto, 0 off (all in VRAM), >0 resident cells per QSA layer
     int kv_grow = -1;                  ///< the elastic K/V (--kv-grow 1, --no-kv-grow 0, STRATA_KV_GROW; -1: by the device)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -686,9 +687,10 @@ void usage() {
                  "                       slightly lower precision (see Strata's bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       i4r/i6r stream with --kv-resident too\n"
-                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
-                 "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
-                 "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
+                 "  --kv-resident N|auto|off  KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
+                 "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. auto (default):\n"
+                 "                       32768 from 64K up when RAM holds the host copy beside the experts; off / 0:\n"
+                 "                       all of it in VRAM. A context of N cells or fewer is not streamed (XESTRATA_KV_RESIDENT)\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; XESTRATA_KV_GROW=1/0 also). --no-kv-grow: the whole\n"
@@ -3007,7 +3009,9 @@ int main(int argc, char** argv) {
     shared.adapt_async_int = &o.adapt_async;
     shared.coupled_draft = &o.coupled_draft;
     shared.kv_grow = &o.kv_grow;
+    shared.kv_resident = &o.kv_resident;
     shared.kv_vram = &o.kv_vram;
+    strata::program::kv_resident_from_env("xestrata generate", o.kv_resident);
     shared.prefix_cache = &o.prefix_cache;
     shared.conversation_save = &o.conversation_save;
     shared.dump_logits = &o.dump_logits;
@@ -3139,7 +3143,6 @@ int main(int argc, char** argv) {
         else if (a == "--loop-ckpt" || a == "--loop-adapter") o.loop_ckpt = next(a.c_str());
         else if (a == "--loop-passes") o.loop_passes = (int) std::strtol(next("--loop-passes"), nullptr, 10);
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
-        else if (a == "--kv-resident") o.kv_resident = std::strtoll(next("--kv-resident"), nullptr, 10);
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--native-flash-attn-short") o.native_flash_attn_short = true;
@@ -3509,10 +3512,6 @@ int main(int argc, char** argv) {
     strata::core::qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V (upstream 2aa8f72)
     strata::core::qsa_set_kv_i4r(o.kv == "i4r" ? 4 : o.kv == "i6r" ? 6 : 0);
-    if (o.kv_resident < 0) {
-        std::fprintf(stderr, "xestrata generate: --kv-resident must be >= 0\n");
-        return 2;
-    }
     if (o.kv_vram <= 0) {
         if (const char* e = strata::env_get("KV_VRAM")) {
             const long long v = std::strtoll(e, nullptr, 10);
@@ -3521,7 +3520,7 @@ int main(int argc, char** argv) {
     }
     o.prefix_cache = strata::core::resolve_prefix_cache_dir(o.prefix_cache);
     if (o.serve && o.conversation_save.empty() && !o.prefix_cache.empty()) o.conversation_save = o.prefix_cache;
-    strata::core::qsa_set_kv_resident(o.kv_resident);
+    strata::core::qsa_set_kv_resident(o.kv_resident > 0 ? o.kv_resident : 0);
     strata::core::qsa_set_kv_vram(o.kv_vram);
     if (o.kv_vram > 0) {
         std::fprintf(stderr, "xestrata generate: split GPU+CPU KV decode: %lld trailing cells/layer in VRAM, "
@@ -5045,6 +5044,52 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
         return 2;
+    }
+
+    // --kv-resident auto: from 64K up, stream QSA K/V from pinned RAM (32768 cells in VRAM) when RAM holds the host
+    // copy beside the experts (setup.py:kv_streaming_wanted / PlainModel::resolve_kv_resident). Explicit --kv-grow,
+    // --kv-vram or --batch keep K/V in VRAM.
+    {
+        const char* ev_grow = strata::env_get("KV_GROW");
+        const bool grow_forced = o.kv_grow > 0 || (ev_grow != nullptr && ev_grow[0] != '\0' && ev_grow[0] != '0');
+        if (o.kv_resident < 0) {
+            if (grow_forced || o.kv_vram > 0 || o.batch > 0 || o.max_context < 65536 || g.n_qsa_layers() <= 0) {
+                o.kv_resident = 0;
+            } else {
+                const int64_t layers = g.n_qsa_layers() + (!o.mtp.empty() ? 1 : 0);
+                const uint64_t hd = (uint64_t) g.head_dim;
+                const uint64_t cell_per_head =
+                    (o.kv == "i4r" || o.kv == "i6r")
+                        ? 2 * (uint64_t) strata::kernels::kv_i4r_bytes_per_head((int) g.head_dim, o.kv == "i4r" ? 4 : 6)
+                    : o.kv == "q4_0" ? 2 * (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                    : o.kv == "k8v4" ? hd + (hd / strata::kernels::KV_Q8_GROUP) * 2 +
+                                           (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                    : o.kv == "int8" ? 2 * (hd + (hd / strata::kernels::KV_Q8_GROUP) * 2)
+                                     : 4 * hd;
+                const uint64_t kv_host =
+                    (uint64_t) layers * (uint64_t) o.max_context * (uint64_t) g.n_head_kv * cell_per_head;
+                const auto& lay = strata::kernels::cpu::expert_layout();
+                const uint64_t experts = lay.total + lay.max_blob;
+                const uint64_t need = experts + (8ull << 30) + kv_host + (1ull << 30);
+                const auto avail = strata::core::available_host_bytes();
+                if (avail && *avail >= need) {
+                    o.kv_resident = 32768;
+                    std::fprintf(stderr,
+                                 "xestrata generate: --kv-resident auto: 32768 resident cells/layer at --max-context "
+                                 "%lld (%.2f GiB host K/V copy, %.1f GiB RAM available; --kv-resident off keeps all "
+                                 "K/V in VRAM)\n",
+                                 (long long) o.max_context, (double) kv_host / 1073741824.0,
+                                 (double) *avail / 1073741824.0);
+                } else {
+                    o.kv_resident = 0;
+                    std::fprintf(stderr,
+                                 "xestrata generate: --kv-resident auto: off (experts + K/V host copy need %.1f GiB "
+                                 "of RAM, %.1f GiB available)\n",
+                                 (double) need / 1073741824.0, avail ? (double) *avail / 1073741824.0 : 0.0);
+                }
+            }
+        }
+        strata::core::qsa_set_kv_resident(o.kv_resident);
     }
 
     // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
@@ -8012,6 +8057,7 @@ int main(int argc, char** argv) {
     struct KvGrow {
         bool on = false;
         bool fresh_only = false;          // #19: elastic K/V active even when cache is at/below floor (new VRAM only)
+        int64_t base_top = 0;             // initial top below the prompt loan (restored when trimmed empty)
         int64_t top = 0, lo = 0;          // slots [lo, top) hold no expert; their whole chunks may be with the K/V
         int64_t floor = 128;              // the cache keeps at least these slots
         int64_t step = 8192;              // the K/V grows in whole steps of cells
@@ -8019,14 +8065,32 @@ int main(int argc, char** argv) {
         int64_t vram_out = 0;             // #19: VMM chunks released back to driver under VRAM pressure
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
+        // --serve: when no prompt loan is active, elastic K/V may raise `top` into the unused loan tail so a long
+        // request never exhausts [floor, top) and OOMs on fresh VRAM; on_top_changed updates lend_first and chunk.
+        std::function<int64_t()> max_top;
+        std::function<void(int64_t)> on_top_changed;
     } kvg;
+    if (const char* v = strata::env_get("KV_GROW_STEP"); v != nullptr && std::strtoll(v, nullptr, 10) > 0)
+        kvg.step = std::strtoll(v, nullptr, 10);
+    // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
+    if (const char* v = strata::env_get("KV_GROW_FLOOR"); v != nullptr && std::strtoll(v, nullptr, 10) > 0)
+        kvg.floor = std::strtoll(v, nullptr, 10);
+    // Minimum slot `first` below the prompt loan so [kvg.floor, first) holds every chunk elastic K/V needs for `cells`.
+    auto kvg_reserve_slots = [&](int64_t cells) -> int64_t {
+        if (!strata::core::qsa_kv_elastic() || xcache.vmm_range() == nullptr || xcache.slots() <= kvg.floor) return 0;
+        const int64_t target = std::min<int64_t>(o.max_context, strata::core::kv_elastic_target(cells, kvg.step));
+        const int64_t need = strata::core::qsa_kv_elastic_need(target);
+        if (need <= 0) return kvg.floor;
+        const uint64_t G = strata::core::vmm_granularity();
+        if (G == 0) return kvg.floor;
+        const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.floor) + G - 1) / G);
+        const uint64_t want_off = (uint64_t) (c0 + need) * G;
+        int64_t top = kvg.floor;
+        while (top < xcache.slots() && xcache.slot_offset(top) < want_off) ++top;
+        return top;
+    };
     strata::core::VramPressureMonitor vpr;
     auto kvg_start = [&](int64_t top) {
-        if (const char* v = strata::env_get("KV_GROW_STEP"); v != nullptr && std::strtoll(v, nullptr, 10) > 0)
-            kvg.step = std::strtoll(v, nullptr, 10);
-        // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
-        if (const char* v = strata::env_get("KV_GROW_FLOOR"); v != nullptr && std::strtoll(v, nullptr, 10) > 0)
-            kvg.floor = std::strtoll(v, nullptr, 10);
         kvg.on = strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
                  !host_res.empty() && srcp != nullptr && top > kvg.floor;
         if (!kvg.on) {
@@ -8035,7 +8099,7 @@ int main(int argc, char** argv) {
             // K/V growth and caused an illegal memory access past KV_GROW_INIT.  Grow into new VRAM only instead.
             if (!strata::core::qsa_kv_elastic()) return;
             kvg.on = kvg.fresh_only = true;
-            kvg.top = kvg.lo = top;
+            kvg.base_top = kvg.top = kvg.lo = top;
             kvg.cells = strata::core::qsa_kv_elastic_cells();
             std::fprintf(stderr, "xestrata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the "
                                  "expert cache (%lld slots, floor %lld) has none to give: K/V grows into new VRAM only\n",
@@ -8045,7 +8109,7 @@ int main(int argc, char** argv) {
                          (long long) kvg.floor);
             return;
         }
-        kvg.top = kvg.lo = top;
+        kvg.base_top = kvg.top = kvg.lo = top;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         std::fprintf(stderr, "xestrata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
                              "cache (%lld slots) gives the K/V room below slot %lld as the context grows; a parked "
@@ -8150,12 +8214,34 @@ int main(int argc, char** argv) {
                         cold.pop_back();
                         host_res[(size_t) oi] = vs;
                         host_res[(size_t) vi] = strata::core::kNotResident;
+                        owner[(size_t) vs] = oi;
                         ++moved;
                     }
                 }
                 if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
                 ++kvg.evicted;
             }
+        }
+        // When [kvg.floor, kvg.top) was exhausted by a long context in --serve, expand upward into the unused prompt
+        // loan tail rather than OOMing on fresh VRAM; on_top_changed shrinks lend_first/chunk to match.
+        if (release <= 0 && (int64_t) kvg.spare.size() + freeable() < need && kvg.max_top) {
+            const int64_t ceiling = kvg.max_top();
+            const int64_t old_top = kvg.top;
+            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.top < ceiling) {
+                if (owner.empty()) {
+                    owner.assign((size_t) xcache.slots(), -1);
+                    for (size_t i = 0; i < host_res.size(); ++i)
+                        if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
+                }
+                const int64_t s = kvg.top++;
+                ++gave;
+                if (const int32_t oi = owner[(size_t) s]; oi >= 0) {
+                    host_res[(size_t) oi] = strata::core::kNotResident;
+                    owner[(size_t) s] = -1;
+                    ++kvg.evicted;
+                }
+            }
+            if (kvg.top != old_top && kvg.on_top_changed) kvg.on_top_changed(kvg.top);
         }
         // the moves still read the slots given up, and a chunk unmapped under a copy would fault it
         if (gave > 0 && !strata::gpu::device_sync()) {
@@ -8338,6 +8424,10 @@ int main(int argc, char** argv) {
         if (!upload_residency()) return false;
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
+        if (kvg.lo == kvg.top && kvg.top > kvg.base_top && kvg.vram_out == 0) {
+            kvg.top = kvg.lo = kvg.base_top;
+            if (kvg.on_top_changed) kvg.on_top_changed(kvg.top);
+        }
         ++kvg.trims;
         std::fprintf(stderr, "xestrata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
                              "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
@@ -8516,10 +8606,13 @@ int main(int argc, char** argv) {
     // 8K prompt 6144/default ring 532-817 tok/s, 8192/96 717-1161 (6 pairs); 32K 4096/default 565-617, 8192/96
     // 1046-1293 (3 pairs); 4K 405-653, 283-712 (3 pairs).  STRATA_PREFILL_RING still wins.
     auto lend_pct = [] { return strata::prefill::lend_pct(strata::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85); };
+    // Minimum slots kept below the prompt loan on CUDA0 (128 normally; raised when elastic K/V needs room below it).
+    int64_t lend_keep = 128;
     auto auto_slots = [&](int64_t c) -> int64_t {
         const int64_t pct = lend_pct();
         auto fits = [&](const strata::core::ExpertCache& x, int64_t k) {
-            return k + 128 <= x.slots() && k * 100 <= pct * x.slots();
+            const int64_t keep = &x == &xcache ? lend_keep : 128;
+            return k + keep <= x.slots() && k * 100 <= pct * x.slots();
         };
         // Try the full streaming ring before shrinking it to 96 slots: on 12 GB cards (RTX 4070) capping the int8
         // group scratch to one group's rows saves ~1.2 GiB at near-zero compute cost and keeps DMA overlapped,
@@ -8587,7 +8680,10 @@ int main(int argc, char** argv) {
             if (c > 0) chunk = c;
             return c > 0 ? k : (int64_t) 0;
         }
-        auto fits = [](const strata::core::ExpertCache& x, int64_t k) { return k + 128 <= x.slots(); };
+        auto fits = [&](const strata::core::ExpertCache& x, int64_t k) {
+            const int64_t keep = &x == &xcache ? lend_keep : 128;
+            return k + keep <= x.slots();
+        };
         for (int64_t c = chunk; c >= 256; c /= 2) {
             const int64_t k = lend_slots(c);
             if (fits(xcache, k) && stages_lend(c, fits)) { chunk = c; return k; }
@@ -11370,6 +11466,19 @@ int main(int argc, char** argv) {
             o.prefill_chunk = c;
             lend_first = (int32_t) std::max<int64_t>(0, live - lend_slots(c));   // laid out again at the next loan
         };
+        if (kvg.on && lend_first >= 0) {
+            kvg.max_top = [&]() -> int64_t {
+                const int64_t min_loan = std::min<int64_t>(xcache.slots(), lend_slots(256));
+                return std::max<int64_t>(kvg.top, xcache.slots() - min_loan);
+            };
+            kvg.on_top_changed = [&](int64_t new_top) {
+                const int64_t room = std::max<int64_t>(0, xcache.slots() - new_top);
+                int64_t c = chunk_full;
+                while (c > 256 && lend_slots(c) > room) c = std::max<int64_t>(256, c / 2 / 256 * 256);
+                o.prefill_chunk = c;
+                lend_first = (int32_t) new_top;
+            };
+        }
         auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
             // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
             char* end = nullptr;
@@ -16532,6 +16641,9 @@ int main(int argc, char** argv) {
         uint64_t borrow_bytes = 0;
         void* prompt_trial = nullptr;
         if (!o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
+            // Reserve enough slots below the prompt loan so elastic K/V can reclaim all needed chunks without hitting
+            // kvg.floor and spilling into fresh VRAM (which OOMs when the cache already filled VRAM).
+            lend_keep = std::max<int64_t>(128, kvg_reserve_slots(n_prompt + o.max_new + 64));
             int64_t chunk = o.prefill_chunk;
             int64_t k = plan_lend(chunk);             // auto: the largest chunk that fits; fixed: halved to fit
             if (k > 0 && chunk > (n_prompt - 1 + 255) / 256 * 256) {   // no bigger than the prompt needs

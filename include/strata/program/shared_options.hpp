@@ -96,8 +96,7 @@ struct SharedOptionFields {
     bool* adapt_async_bool = nullptr;    ///< plain's bool
     bool* coupled_draft = nullptr;
     int* kv_grow = nullptr;
-    /// --kv-resident N|auto|off (the plain engine): -1 auto, 0 off, >0 the resident cells a layer. generate.cpp keeps
-    /// its own parse (N, 0 off; setup decides its auto), so it leaves this null
+    /// --kv-resident N|auto|off (both engines): -1 auto, 0 off, >0 the resident cells a layer.
     int64_t* kv_resident = nullptr;
     /// --kv-vram N|off: simultaneous GPU+CPU split KV decode (keep N trailing cells per layer in VRAM, attend older
     /// cells from pinned host RAM on parallel CPU threads and merge via log-sum-exp partial/finalize). 0: off.
@@ -696,6 +695,20 @@ int parse_conversation_option(const std::string& a, Next&& next, const SharedOpt
     else if (a == "--ram-reserve-mib" && f.ram_reserve_mib) *f.ram_reserve_mib = parsed;
     else if (a == "--conversation-cache-slots" && f.conversation_cache_slots) *f.conversation_cache_slots = (int) parsed;
     return 1;
+}
+
+/// Parse XESTRATA_KV_RESIDENT=auto|off|N into `out` before CLI options override it.
+inline void kv_resident_from_env(const char* who, int64_t& out) {
+    if (const char* v = strata::env_get("KV_RESIDENT")) {
+        if (std::strcmp(v, "auto") == 0) out = -1;
+        else if (std::strcmp(v, "off") == 0) out = 0;
+        else {
+            char* end = nullptr;
+            const long long n = std::strtoll(v, &end, 10);
+            if (end != v && *end == '\0' && n >= 0) out = n;
+            else std::fprintf(stderr, "%s: XESTRATA_KV_RESIDENT takes N, auto or off, not \"%s\"\n", who, v);
+        }
+    }
 }
 
 }  // namespace strata::program
