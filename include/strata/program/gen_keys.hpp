@@ -61,6 +61,9 @@ struct GenKeyFields {
     int* spec_cap = nullptr;              ///< spec=N: the largest window this request checks (N >= 1)
     int* probe = nullptr;                 ///< probe=K: the start's measurement's run K (its own lines only)
     int* qsa = nullptr;                   ///< qsa=0|1: per-request QSA indexer toggle (Inkling2Loop)
+    int* loop_passes = nullptr;           ///< loop_passes=1|T: per-request Looped adapter pass count (1 = stock bypass)
+    float* loop_cd_omega = nullptr;       ///< loop_cd_omega=F: per-request LoopCD-Hidden weight
+    bool* loop_cd_thinking = nullptr;     ///< loop_cd_thinking=0|1: per-request <think>-gated LoopCD-Hidden
     std::vector<int32_t>* allowed = nullptr;
     std::vector<uint64_t>* img_keys = nullptr;
 };
@@ -132,6 +135,10 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
             else if (key == "spec" && f.spec_cap) *f.spec_cap = std::max(1, (int) std::strtol(v, nullptr, 10));
             else if (key == "probe" && f.probe) *f.probe = (int) std::strtol(v, nullptr, 10);
             else if (key == "qsa" && f.qsa) *f.qsa = std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
+            else if (key == "loop_passes" && f.loop_passes) *f.loop_passes = (int) std::strtol(v, nullptr, 10);
+            else if (key == "loop_cd_omega" && f.loop_cd_omega) *f.loop_cd_omega = std::strtof(v, nullptr);
+            else if (key == "loop_cd_thinking" && f.loop_cd_thinking)
+                *f.loop_cd_thinking = std::strtol(v, nullptr, 10) != 0;
             else if (key == "allowed" && f.allowed) {
                 f.allowed->clear();
                 for (const char* q = v; *q != '\0';) {

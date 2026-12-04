@@ -37,7 +37,7 @@ const char* const kQwen38Only[] = {
     "--spec-split", "--no-spec-split", "--spec-oracle", "--spec-corrupt", "--gpu-stages", "--gpu-only-full",
     "--logits-stride", "--graph-only", "--no-capture", "--no-token-graph", "--no-pool",
     "--no-hit-poke", "--no-publish-kernel", "--no-split-rows", "--sync-every-layer", "--pcie-mode",
-    "--batch-cpu-split", "--loop-cd-omega",
+    "--batch-cpu-split", "--loop-cd-omega", "--loop-coda", "--loop-cd-thinking", "--loop-cd-think-ids",
 };
 
 bool listed(const char* const* first, const char* const* last, const std::string& name) {

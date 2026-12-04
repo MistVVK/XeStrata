@@ -210,6 +210,9 @@ public:
     }
     /// Online Solo non-regression guard: true when recent speculative throughput lags measured Solo (T=1) by > 1%.
     bool solo_guarded() const;
+    /// True when the next decode round should skip MTP drafting (either Solo-guarded outside periodic explore probes,
+    /// or probing Solo T=1 to calibrate the Solo reference cost when observed draft acceptance is low).
+    bool skip_mtp_draft() const;
 
     /// True when the monotone parametric cycle-time model and batch allocator are enabled.
     static bool mono_policy_enabled() noexcept;

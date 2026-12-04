@@ -632,10 +632,14 @@ struct Options {
     int moe_ced_native_k = 0;              ///< --moe-ced-native-k N (CED-MoE native normalization top-N)
     std::string llkv_path;                 ///< --llkv-path PATH (ignored: no looped core)
     int llkv_min_tokens = 256;             ///< --llkv-min-tokens N (ignored: no looped core)
-    /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/flash_loop_adapter.hpp). Opt-in.
+    /// Looped Qwen3.8-Flash-Next / Qwen4-35B-A3B recurrent core adapter (strata/kernels/flash_loop_adapter.hpp). Opt-in.
     std::string loop_ckpt;                 ///< --loop-ckpt / --loop-adapter FILE (.safetensors + sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (1 = identity bypass; default 2 when a ckpt is given)
+    std::string loop_coda = "universal";   ///< --loop-coda universal|compact (dual-coda adapter coda LoRA set)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (LoopCD-Hidden extrapolation weight, default 0)
+    bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
+    int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think> token ID)
+    int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think> token ID)
 };
 
 using strata::spec::df2_default_conf;   // --draft-conf 0 (strata/spec/window_rule.hpp)
@@ -821,10 +825,13 @@ void usage() {
                  "  --moe-ced-native-k N  CED-MoE native top-N normalization count (also XESTRATA_MOE_CED_NATIVE_K)\n"
                  "  --llkv-path PATH     looped model LLKV+QSA projector (ignored here; also XESTRATA_LLKV_PATH)\n"
                  "  --llkv-min-tokens N  minimum chunk tokens for LLKV (ignored here; also XESTRATA_LLKV_MIN_TOKENS)\n"
-                 "  --loop-ckpt FILE     Looped Qwen3.8-Flash-Next core adapter (.safetensors + sibling .json); also\n"
-                 "                       --loop-adapter.  Runs T passes over the core layers with per-pass LoRA/state\n"
+                 "  --loop-ckpt FILE     Looped Qwen3.8-Flash-Next / Qwen4-35B-A3B core adapter (.safetensors + optional\n"
+                 "                       sibling .json); also --loop-adapter.  Runs T passes over the core layers\n"
                  "  --loop-passes N      passes over the recurrent core (1 = identity bypass, 2 = default with a ckpt)\n"
+                 "  --loop-coda SET      dual-coda adapter only: universal (GGUF / Ultra / Balanced, default) or compact\n"
                  "  --loop-cd-omega F    LoopCD-Hidden extrapolation weight on the core's last pass (default 0.0)\n"
+                 "  --loop-cd-thinking   gate LoopCD-Hidden to active <think>...</think> spans only\n"
+                 "  --loop-cd-think-ids S E  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -3142,7 +3149,14 @@ int main(int argc, char** argv) {
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--loop-ckpt" || a == "--loop-adapter") o.loop_ckpt = next(a.c_str());
         else if (a == "--loop-passes") o.loop_passes = (int) std::strtol(next("--loop-passes"), nullptr, 10);
+        else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
+        else if (a == "--loop-cd-thinking") o.loop_cd_thinking = true;
+        else if (a == "--loop-cd-think-ids") {
+            o.loop_cd_think_start = (int32_t) std::strtol(next("--loop-cd-think-ids"), nullptr, 10);
+            o.loop_cd_think_end = (int32_t) std::strtol(next("--loop-cd-think-ids"), nullptr, 10);
+            o.loop_cd_thinking = true;
+        }
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--native-flash-attn-short") o.native_flash_attn_short = true;
@@ -4912,8 +4926,10 @@ int main(int argc, char** argv) {
                                  "byte-identical; the checkpoint is not loaded)\n");
         } else {
             std::string loop_sum, loop_err;
+            strata::kernels::flash_loop::set_coda(o.loop_coda);
             if (!strata::kernels::flash_loop::load(o.loop_ckpt, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
-                                                   loop_sum, loop_err)) {
+                                                   loop_sum, loop_err, o.loop_cd_thinking, o.loop_cd_think_start,
+                                                   o.loop_cd_think_end)) {
                 std::fprintf(stderr, "xestrata generate: %s\n", loop_err.c_str());
                 return 2;
             }
@@ -11145,6 +11161,12 @@ int main(int argc, char** argv) {
                     .add("helper_pci", drive.d.remote_count > 0
                                            ? strata::core::device_info(drive.d.remote[0]->device()).pci.c_str() : "none")
                     .add("helper_mib", drive.d.remote_count > 0 ? (long long) (drive.d.remote[0]->gib() * 1024.0) : 0LL)
+                    .add("loop_passes", strata::kernels::flash_loop::adapter().loaded()
+                                            ? strata::kernels::flash_loop::adapter().num_passes : 0)
+                    .add("loop_mode", strata::kernels::flash_loop::adapter().loaded()
+                                          ? strata::kernels::flash_loop::adapter().mode.c_str() : "none")
+                    .add("loop_bypass_effort_off", strata::kernels::flash_loop::adapter().loaded() &&
+                                                       strata::kernels::flash_loop::adapter().bypass_effort_off ? 1 : 0)
                     .print();
             }
             strata::core::start_serve_watchdog();   // the three engines' one (strata/core/watchdog.hpp)
@@ -11235,7 +11257,9 @@ int main(int argc, char** argv) {
         }
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's costs (swapped in per request)
+        strata::spec::DraftPolicy policy_loop_bypass(S);   // loop_passes=1 bypass costs (kept separate from looped costs)
         bool policy_is_df2 = df2_loaded;   // which drafter's costs `policy` holds
+        bool policy_is_loop_bypass = false;   // whether `policy` currently holds loop_passes=1 costs
         strata::spec::DraftCosts dcosts;   // --draft-costs: `policy`'s table, opened at the first request after the start
         bool dc_tried = o.draft_costs.empty();
         strata::spec::DrafterPolicy drafter_policy;   // --draft auto: MTP or DFlash2 per request (kind x context depth)
@@ -11256,6 +11280,7 @@ int main(int argc, char** argv) {
         bool probe_running = false;
         int spec_cap = 0;               // the window the measurement kept (0: S, as configured)
         bool drafting_off = false;      // the measurement kept no drafter (an unused MTP may stay loaded)
+        bool loop_drafting_off = false; // Loop active (passes>=2): probe kept no drafter, while bypass_effort_off keeps MTP for passes=1
         const bool df2_for_probe = df2_deferred;   // DFlash2 is loaded below only to be measured
         std::vector<float> probe_usage;   // the adaptive tier's counts before it
         int probe_stdout = -1;
@@ -11285,7 +11310,11 @@ int main(int argc, char** argv) {
             probe_running = false;
             strata::core::window_choices_paused() = false;
             const long long free_during = free_mib();
-            const strata::spec::DraftProbe judge;
+            const auto& la_pf = strata::kernels::flash_loop::adapter();
+            // When an external Loop adapter is active, MTP was trained on the unlooped base model, so None vs MTP is
+            // an open contest: use a 3% switch margin (still requiring every run of None to beat every run of MTP and
+            // exceed run-to-run spread) rather than the 10% base-model guard.
+            const strata::spec::DraftProbe judge(0.03, la_pf.loaded() ? 0.03 : 0.10);
             const strata::spec::ProbeVerdict v = judge.decide(probe_arms, probe_runs, S_mtp);
             std::fprintf(stderr, "xestrata serve: %s (%.1f s)\n", v.line.c_str(),
                          std::chrono::duration<double>(Clock::now() - probe_t0).count());
@@ -11307,8 +11336,14 @@ int main(int argc, char** argv) {
                 // SAVE is available whenever prompt caching is on, even without a parked-conversation cache or
                 // automatic saves.  Keep the draft K/V for its file layout; the unloaded layer never reads it.
                 const bool conv_needs_mtp = o.prompt_cache > 0;
+                const bool loop_bypass_keeps_mtp =
+                    keep == strata::spec::Drafter::None && la_pf.loaded() && la_pf.bypass_effort_off;
                 if (use_mtp && keep != strata::spec::Drafter::Mtp) {
-                    if (conv_needs_mtp) {
+                    if (loop_bypass_keeps_mtp) {
+                        loop_drafting_off = true;
+                        std::fprintf(stderr, "xestrata serve: Loop active: MTP off for looped requests (kept loaded "
+                                             "for effort-off loop_passes=1 requests)\n");
+                    } else if (conv_needs_mtp) {
                         // a parked or saved conversation carries the draft layer's K/V: that part stays, the rest goes
                         const long long f0 = free_mib();
                         mtp.release_weights(df2_loaded && df2.head_shared());
@@ -11335,7 +11370,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                drafting_off = keep == strata::spec::Drafter::None;
+                drafting_off = keep == strata::spec::Drafter::None && !loop_bypass_keeps_mtp;
                 if (keep == strata::spec::Drafter::Mtp && v.spec > 0 && v.spec != S_mtp) spec_cap = v.spec;
                 if (df2_loaded) {   // it stays: the prompt path's taps for the whole window
                     std::string e;
@@ -11351,7 +11386,9 @@ int main(int argc, char** argv) {
             if (!probe_usage.empty()) drive.d.usage = probe_usage;
             policy = strata::spec::DraftPolicy(S);
             policy_idle = strata::spec::DraftPolicy(S);
+            policy_loop_bypass = strata::spec::DraftPolicy(S);
             policy_is_df2 = df2_loaded;
+            policy_is_loop_bypass = false;
             drafter_policy = strata::spec::DrafterPolicy();
             copy_hybrid_policy = strata::spec::DrafterPolicy::make_copy_hybrid_policy();
             hybrid_ctrl.reset_request();
@@ -11359,14 +11396,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata serve: drafting: %s%s%s; VRAM free %lld MiB before the measurement, %lld with "
                                  "every drafter loaded, %lld now\n",
                          df2_loaded ? "DFlash2"
-                         : use_mtp && !drafting_off ? "the MTP"
-                                                     : "no drafter",
+                         : use_mtp && !drafting_off && !loop_drafting_off ? "the MTP"
+                         : loop_drafting_off ? "no drafter (looped) / MTP (effort-off)"
+                                             : "no drafter",
                          spec_cap > 0 ? (", window " + std::to_string(spec_cap)).c_str() : "",
                          drafting_off && use_mtp ? " (the MTP layer's K/V kept for the conversation cache)" : "",
                          (long long) (probe_free0 >> 20),
                          free_during, free_mib());
             o.spec_auto = false;
-            if (drafting_off) info_spec = 1;
+            if (drafting_off || loop_drafting_off) info_spec = 1;
             else if (spec_cap > 0) info_spec = spec_cap;
             announce();
             return true;
@@ -13072,6 +13110,10 @@ int main(int argc, char** argv) {
             bool req_route_prior = true;
             // script_table=, script_allow=, script_pending=: the script guard's (src/core/script_guard.cpp)
             std::string req_script, req_script_allow, req_script_pending;
+            const auto& la_req = strata::kernels::flash_loop::adapter();
+            int req_loop_passes = la_req.loaded() ? la_req.num_passes : 0;
+            float req_loop_cd_omega = la_req.loaded() ? la_req.cd_omega : o.loop_cd_omega;
+            bool req_loop_cd_thinking = la_req.loaded() ? la_req.cd_thinking : o.loop_cd_thinking;
             std::string emb_path;
             {   // GENI takes the same keys (#75: image requests were always greedy); its embedding file path is
                 // the first token without an = (strata/program/gen_keys.hpp, the two engines' one reader)
@@ -13105,6 +13147,9 @@ int main(int argc, char** argv) {
                 kf.route_prior = &req_route_prior;
                 kf.draft = &req_draft;
                 kf.spec_cap = &req_spec_cap;
+                kf.loop_passes = &req_loop_passes;
+                kf.loop_cd_omega = &req_loop_cd_omega;
+                kf.loop_cd_thinking = &req_loop_cd_thinking;
                 if (probe_running) kf.probe = &req_probe;   // (only the start's own lines carry it)
                 kf.allowed = &req_allowed; kf.img_keys = &req_img_keys;
                 strata::program::parse_gen_keys(endp, kf, geni, &emb_path);
@@ -13150,9 +13195,15 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            const bool req_loop_bypass = la_req.loaded() && req_loop_passes == 1;
+            const int req_loop_passes_eff = la_req.loaded() ? (req_loop_bypass ? 1 : la_req.num_passes) : 1;
+            if (la_req.loaded() && req_loop_bypass != policy_is_loop_bypass) {
+                std::swap(policy, policy_loop_bypass);
+                policy_is_loop_bypass = req_loop_bypass;
+            }
             // --draft-costs: the drafters are settled once the start's measurement has run; with two drafters kept, the
             // requests swap their policies, and one table cannot follow both
-            if (!dc_tried && !probe_running) {
+            if (!dc_tried && !probe_running && !req_loop_bypass) {
                 dc_tried = true;
                 if (df2_loaded && use_mtp && mtp.loaded())
                     std::fprintf(stderr, "xestrata serve: draft costs: off, two drafters are kept (each request picks one)\n");
@@ -13160,9 +13211,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata serve: %s\n", dcosts.open(policy, o.draft_costs, strata::spec::draft_costs_key(
                                      argc, argv, strata::core::devices_key_text(), o.draft_costs_key)).c_str());
             }
-            dcosts.request_start();
+            if (!req_loop_bypass) dcosts.request_start();
             // --draft auto: this request's drafter (the draft= key, else --draft-rule, else the learned policy)
-            const bool req_off = req_draft == "off" || drafting_off;   // no drafter (the suffix lookup may propose)
+            const bool req_off = req_draft == "off" || drafting_off ||
+                                 (!req_loop_bypass && loop_drafting_off && req_draft != "mtp" && !probe_running);
             req_kind = strata::spec::DrafterPolicy::kind_of(ids.data(), n);
             if (df2_loaded) {
                 const std::string& d = !req_draft.empty() ? req_draft : o.draft_rule;
@@ -14425,6 +14477,15 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            if (la_req.loaded()) {
+                sp.set_loop_request(req_loop_passes_eff, req_loop_cd_omega, req_loop_cd_thinking, false);
+                if (!ver.set_loop_request(req_loop_passes_eff, req_loop_cd_omega, req_loop_cd_thinking, false, err) ||
+                    (pipe && !ver_b.set_loop_request(req_loop_passes_eff, req_loop_cd_omega, req_loop_cd_thinking,
+                                                     false, err))) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
+            }
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp && mtp.loaded()) mtp.set_draft_sampling(req_sp);
@@ -14640,6 +14701,12 @@ int main(int argc, char** argv) {
             // the verify windows: the first holds the last prompt token alone
             int64_t p = n - 1;
             int32_t x = (int32_t) ids[(size_t) (n - 1)];
+            if (la_req.loaded() && !req_loop_bypass) {
+                const bool prompt_think = strata::kernels::flash_loop::think_state_after(
+                    ids.data(), n - 1, la_req.think_start_id, la_req.think_end_id, false);
+                ver.set_loop_cd_in_thinking(prompt_think);
+                if (pipe) ver_b.set_loop_cd_in_thinking(prompt_think);
+            }
             // (the drafter writes max_t - 1 drafts: 8 rows with --pipeline-windows 2)
             const size_t DS = (size_t) std::max(S, use_mtp ? mtp.max_t() : 0);
             std::vector<int32_t> drafts(DS, 0), window((size_t) S), outv((size_t) S);
@@ -16160,6 +16227,12 @@ int main(int argc, char** argv) {
                         if (cur_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = cur_df2; }
                     }
                 }
+                // Online MTP auto-skip (Solo non-regression guard / Solo calibration probe): when speculative
+                // throughput lags Solo T=1 (e.g. external Loop lowering acceptance), skip MTP drafting completely.
+                if (!skip_neural_next && cur_mtp && !req_minp_rule && !eos && produced_n < max_new &&
+                    !probe_running && policy.skip_mtp_draft()) {
+                    skip_neural_next = true;
+                }
                 if (cur_mtp && !skip_neural_next && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0),
                                           outv[(size_t) a]);
@@ -16336,7 +16409,10 @@ int main(int argc, char** argv) {
                                            req_copy_hybrid ? strata::spec::DrafterPolicy::Second
                                                            : strata::spec::DrafterPolicy::First,
                                            produced_n, decode_ms);
-            if (const std::string m = dcosts.request_end(); !m.empty()) std::fprintf(stderr, "xestrata serve: %s\n", m.c_str());
+            if (!req_loop_bypass) {
+                if (const std::string m = dcosts.request_end(); !m.empty())
+                    std::fprintf(stderr, "xestrata serve: %s\n", m.c_str());
+            }
             if (gumbel_auto && req_kind_g != 0 && decode_ms > 0.0)   // XESTRATA_SPEC_GUMBEL=auto learn: the same speed
                 gumbel_policy.observe(req_kind_g, n, req_gumbel ? strata::spec::DrafterPolicy::Second
                                                                 : strata::spec::DrafterPolicy::First,
@@ -17503,6 +17579,11 @@ int main(int argc, char** argv) {
         mem_mark("the verifier and the drafter's binding");
         if (use_mtp) mtp.set_draft_sampling(sp);
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
+        if (const auto& la_cli = strata::kernels::flash_loop::adapter(); la_cli.loaded()) {
+            const bool prompt_think = strata::kernels::flash_loop::think_state_after(
+                o.tokens.data(), spec_pos, la_cli.think_start_id, la_cli.think_end_id, false);
+            ver.set_loop_cd_in_thinking(prompt_think);
+        }
         ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
@@ -18349,6 +18430,11 @@ int main(int argc, char** argv) {
                 const bool want_df2 = intra_switch.pick_df2();
                 cur_df2 = want_df2;
                 cur_mtp = !want_df2 && use_mtp && mtp.loaded();
+            }
+            if (!skip_neural_next && cur_mtp && !minp_rule && (int64_t) produced.size() < max_new &&
+                follow.empty() && dump == nullptr && hashes == nullptr && o.spec_corrupt == 0 &&
+                policy.skip_mtp_draft()) {
+                skip_neural_next = true;
             }
             bool drafted = (int64_t) produced.size() >= max_new;
             bool mtp_chain_pending = false;

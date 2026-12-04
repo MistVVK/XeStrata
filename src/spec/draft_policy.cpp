@@ -470,6 +470,14 @@ bool DraftPolicy::solo_guarded() const {
     return spec_rate_[bk_] < (1.0 / cost_[bk_][1]) * kSoloGuardFloor;
 }
 
+bool DraftPolicy::skip_mtp_draft() const {
+    if (fixed_) return false;
+    if (solo_guarded()) return !explore_probe();
+    // Low-acceptance regime (e.g. external Loop adapter shifting token distribution away from MTP): collect kProbes
+    // clean Solo (T=1) rounds so solo_guarded() has an accurate Solo baseline without penalizing high-acceptance runs.
+    return cost_n_[bk_][1] < kProbes && spec_n_[bk_] >= 4.0 && dq_n_ >= 4.0 && draft_q_mean() < 0.70;
+}
+
 bool DraftPolicy::explore_probe() const {
     if (fixed_ || rounds_ < (double) kExplorePeriod) return false;
     return ((uint64_t) rounds_ % (uint64_t) kExplorePeriod) == 0u;
