@@ -2730,6 +2730,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 bool Verifier::tree_verify_supported() const {
     return g_ != nullptr && ss_ != nullptr && next_ == nullptr && lb_ == 0 && le_ == g_->n_layers &&
            res_graph_ && all_resident() && max_t_ >= 2 && !rt_dump_ && !rt_replay_ &&
+           hist_d_ == nullptr && sampling_.logit_bias == nullptr && sampling_.allowed == nullptr &&
            !strata::kernels::flash_loop::adapter().loaded();   // the tree's GDN parent copies walk layers, not passes
 }
 
@@ -2809,9 +2810,12 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
     using namespace strata::kernels;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool trav_tree = sampled && draft_dists_n_ >= tree.n_nodes && strata::core::draft_verify_traversal_active();
-    if (!tree.has_branches() || !tree_verify_supported() || (!sampling_.greedy && !trav_tree) || hist_d_ != nullptr ||
-        sampling_.logit_bias != nullptr || sampling_.allowed != nullptr) {
+    if (!tree.has_branches()) {
         return run(tree.trunk_len, tree.token, pos0, pool, user, out, err);
+    }
+    if (!tree_verify_supported() || (!sampling_.greedy && !trav_tree)) {
+        err = "verify: run_tree called with branches when tree verification is unsupported";
+        return false;
     }
     const OnDevice on_device(device_);
     last_batch_ = false;

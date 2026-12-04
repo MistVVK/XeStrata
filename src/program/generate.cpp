@@ -15772,11 +15772,12 @@ int main(int argc, char** argv) {
                 strata::spec::SpecTree::WalkResult omega_walk;
                 bool ran_tree = false;
                 const bool sampled_tree = !req_sp.greedy && req_sp.temperature > 0.0f && cur_mtp && mtp.coupled() &&
-                                          mtp.n_draft_dists() > 0 && req_bias.empty() &&
+                                          mtp.n_draft_dists() > 0 &&
                                           strata::core::draft_verify_traversal_active();
-                if (T == full_T && !first_window && !from_sfx && !masked && !script.active() && req_logprobs < 0 && fol == nullptr &&
-                    hist_n == 0 && (req_sp.greedy || sampled_tree) && strata::spec::OmegaTreeBuilder::enabled() &&
-                    ver.tree_verify_supported() && p + 2 <= o.max_context && max_new - produced_n > 1) {
+                if (T == full_T && !first_window && !from_sfx && !masked && !script.active() && req_bias.empty() &&
+                    req_logprobs < 0 && fol == nullptr && hist_n == 0 && (req_sp.greedy || sampled_tree) &&
+                    strata::spec::OmegaTreeBuilder::enabled() && ver.tree_verify_supported() &&
+                    p + 2 <= o.max_context && max_new - produced_n > 1) {
                     const int room_d = (int) std::min<int64_t>(o.max_context - p - 1, max_new - produced_n - 1);
                     const int tree_cap = std::min(S, (int) (o.max_context - p));
                     if (req_sp.greedy) {
