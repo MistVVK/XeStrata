@@ -426,7 +426,7 @@ void gr_mix_xn16(const uint16_t* xn16, const float* g, float* mixed, uint16_t* m
         }
         s *= (1.0f / (float) HC);
         const int64_t out = t * N + d;
-        *reinterpret_cast<sycl::float4*>(mixed + out) = s;
+        if (mixed) *reinterpret_cast<sycl::float4*>(mixed + out) = s;
         if (mixed16) {
             const sycl::ushort4 h4(bf(s.x()), bf(s.y()), bf(s.z()), bf(s.w()));
             *reinterpret_cast<sycl::ushort4*>(mixed16 + out) = h4;

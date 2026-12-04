@@ -3815,15 +3815,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     inj_ready = false;
                     pt.mark(kPfHcUp, cs);
+                    // Attention half (half == 0) reads only mixed_h / mixed_bf unless LoRA is active on this layer.
+                    const bool need_mixed_f32 =
+                        (half != 0) ||
+                        (loop_on && (!core::is_qsa_layer(g, l)
+                                         ? la.has_gdn_lora(pass, l)
+                                         : (la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaQ) ||
+                                            la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaK) ||
+                                            la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaV) ||
+                                            la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaO))));
+                    float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                     const bool up_fused =
-                        hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, m.mixed, m.mixed_bf, m.mixed_h,
+                        hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, mixed_out, m.mixed_bf, m.mixed_h,
                                         m.mixed_bf_lo, T, T_gemm, m.cs) &&
-                        strata::kernels::fused_gr_up_mix_bf16(m.lo16, (const uint16_t*) wuv.data, m.xn16, m.mixed,
+                        strata::kernels::fused_gr_up_mix_bf16(m.lo16, (const uint16_t*) wuv.data, m.xn16, mixed_out,
                                                               m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                     if (!up_fused) {
                         if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T_gemm, su, err, 0, nullptr)) return false;
                         pt.mark(kPfHcMix, cs);
-                        gr_mix_xn16(m.xn16, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
+                        gr_mix_xn16(m.xn16, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                     }
                 } else {
                     // F-1: the row scales into the start of xn (the FP32 normalized rows are not written; gr_mix_r
@@ -7098,15 +7108,16 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         }
                         lm_inj_ready = false;
                         pt.mark(kPfHcUp, cs);
+                        float* const mixed_out = (half != 0) ? m.mixed : nullptr;
                         const bool up_fused =
-                            hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, m.mixed, m.mixed_bf, m.mixed_h,
+                            hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, mixed_out, m.mixed_bf, m.mixed_h,
                                             m.mixed_bf_lo, T, T_gemm, cs) &&
-                            strata::kernels::fused_gr_up_mix_bf16(m.lo16, (const uint16_t*) wuv.data, m.xn16, m.mixed,
+                            strata::kernels::fused_gr_up_mix_bf16(m.lo16, (const uint16_t*) wuv.data, m.xn16, mixed_out,
                                                                   m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                         if (!up_fused) {
                             if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T_gemm, su, err, 0, nullptr)) return false;
                             pt.mark(kPfHcMix, cs);
-                            gr_mix_xn16(m.xn16, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
+                            gr_mix_xn16(m.xn16, m.gated, mixed_out, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                         }
                     } else {
                         // (the FFN half's norm ran with the attention half's write: gr_write_norm_rs below)
