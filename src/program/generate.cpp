@@ -9025,6 +9025,7 @@ int main(int argc, char** argv) {
                 lend_stages = true;
             }
             int64_t chunk = o.prefill_chunk;
+            bool own_free_vram = false;
             if (const int64_t k = plan_lend(chunk); k > 0) {
                 if (o.prefill_auto)
                     std::fprintf(stderr, "xestrata serve: prompt chunk auto: %lld tokens%s\n", (long long) chunk,
@@ -9033,6 +9034,25 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata serve: prompt chunk %lld -> %lld tokens so its buffers fit in the "
                                          "expert cache\n", (long long) o.prefill_chunk, (long long) chunk);
                 o.prefill_chunk = chunk;
+                // When every expert already fits in VRAM and free VRAM easily holds the prompt scratch beside the
+                // reserve, draft head and verify graphs, allocate the prompt buffers directly instead of lending and
+                // refilling expert-cache slots on every request.
+                if (stages.empty() && !strata::core::qsa_kv_elastic() &&
+                    (int64_t) xcache.slots() >= (int64_t) g.n_layers * g.n_expert) {
+                    size_t free_b = 0, total_b = 0;
+                    if (strata::gpu::mem_info(&free_b, &total_b)) {
+                        free_b = (size_t) strata::core::counted_free(free_b, start_free_b, o.vram_free_mib);
+                        const uint64_t need_b = strata::prefill::Prefill::bytes_needed(g, ss, chunk);
+                        const uint64_t draft_b = !o.mtp.empty() ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+                        const uint64_t keep_b = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                                                draft_b + (512ull << 20);
+                        if (need_b <= strata::core::max_alloc_bytes() && free_b >= keep_b &&
+                            need_b <= free_b - keep_b) {
+                            own_free_vram = true;
+                        }
+                    }
+                }
+                if (!own_free_vram) {
                 lend_first = (int32_t) (xcache.slots() - k);
                 lend_first_now = lend_first;
                 borrow = xcache.device_slot(lend_first);
@@ -9054,6 +9074,7 @@ int main(int argc, char** argv) {
                                  strata::core::device_info(st->dev).name.c_str(), (long long) st->cache.slots(),
                                  (long long) alone, (long long) kb, pct.c_str());
                 }
+                }
             } else if (o.prefill_auto) {
                 o.prefill_chunk = 1024;   // nothing lendable: small buffers of its own
             }
@@ -9064,7 +9085,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata serve: the prompt path borrows %lld cache slots (%.2f GiB)\n",
                          (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
         else
-            std::fprintf(stderr, "xestrata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+            std::fprintf(stderr, "xestrata serve: the prompt path allocates its own buffers (%s)\n",
+                         (int64_t) xcache.slots() >= (int64_t) g.n_layers * g.n_expert
+                             ? "fits in free VRAM, no cache slots borrowed"
+                             : "too few cache slots to borrow");
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next; with CUDA0's
         // loan each borrows the chunk's buffers from the end of its own GPU's cache (plan_lend chose a chunk they fit)
         std::vector<int32_t> st_lend_first(stages.size(), -1), st_lend_first_now(stages.size(), -1);
@@ -9253,7 +9277,9 @@ int main(int argc, char** argv) {
                     // --batch-mtp: every stage runs the first one's windows of two rows a slot (up to batch_rows rows,
                     // the hand-off's size) and bounds its captured batch layouts like it (upstream 48f2c47d)
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
-                    if (adapt_device_table_lags()) gs.ver.set_always_publish(true);
+                    // Only force host planning when this stage has offloaded experts that the adaptive tier can swap.
+                    if (adapt_device_table_lags() && (int64_t) gs.cache.slots() < (gs.le - gs.lb) * g.n_expert)
+                        gs.ver.set_always_publish(true);
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr,
                                        batch_mtp ? batch_rows : std::max(o.spec, o.batch), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
@@ -9362,7 +9388,9 @@ int main(int argc, char** argv) {
                 stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp: slot rotation makes many layouts (LRU)
-        if (adapt_device_table_lags()) ver.set_always_publish(true);
+        // When every expert is resident in VRAM, the adaptive tier cannot swap any slot, so the resident graph stays valid.
+        if (adapt_device_table_lags() && (int64_t) xcache.slots() < (int64_t) g.n_layers * g.n_expert)
+            ver.set_always_publish(true);
         if (df2_loaded) ver.set_taps(df2.tap_layers());   // the DFlash2 drafter's taps (before init allocates them)
         else if (df2_deferred) ver.set_taps(df2_shape.taps);
         const uint64_t draft_reserve = use_mtp ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
@@ -16803,8 +16831,24 @@ int main(int argc, char** argv) {
                 }
                 if (!defer_draft) (void) auto_slots(chunk);
             }
+            bool own_free_vram = false;
+            if (k > 0 && !defer_draft && !multi_gpu && !strata::core::qsa_kv_elastic()) {
+                size_t free_b = 0, total_b = 0;
+                if (strata::gpu::mem_info(&free_b, &total_b)) {
+                    free_b = (size_t) strata::core::counted_free(free_b, start_free_b, o.vram_free_mib);
+                    const uint64_t need_b = strata::prefill::Prefill::bytes_needed(g, ss, chunk);
+                    const uint64_t draft_b = !o.mtp.empty() ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+                    const uint64_t keep_b = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                                            draft_b + (256ull << 20);
+                    if (need_b <= strata::core::max_alloc_bytes() && free_b >= keep_b &&
+                        need_b <= free_b - keep_b) {
+                        own_free_vram = true;
+                        k = 0;
+                    }
+                }
+            }
             if (o.prefill_auto) {
-                o.prefill_chunk = k > 0 || defer_draft ? chunk : 1024;
+                o.prefill_chunk = (k > 0 || defer_draft || own_free_vram) ? chunk : 1024;
                 std::fprintf(stderr, "xestrata generate: prompt chunk auto: %lld tokens%s\n", (long long) o.prefill_chunk,
                              strata::prefill::Prefill::group_cap() ? " (the int8 group scratch holds one group's rows)" : "");
             } else if (chunk != o.prefill_chunk) {
@@ -17422,7 +17466,9 @@ int main(int argc, char** argv) {
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
         vh.h_res = host_res.empty() ? nullptr : host_res.data();   // every expert resident: windows without the host
-        if (adapt_device_table_lags()) ver.set_always_publish(true);
+        // When every expert is resident in VRAM, the adaptive tier cannot swap any slot, so the resident graph stays valid.
+        if (adapt_device_table_lags() && (int64_t) xcache.slots() < (int64_t) g.n_layers * g.n_expert)
+            ver.set_always_publish(true);
         if (df2_loaded) ver.set_taps(df2.tap_layers());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
