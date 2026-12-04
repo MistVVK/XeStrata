@@ -68,7 +68,7 @@ sycl::event launch_mmvf(sycl::queue& q, const float* x, int64_t ldx, const W* w,
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> partials(sycl::range<1>(NT * 32), h);
         h.parallel_for(sycl::nd_range<1>((size_t) (n_out + (aux.w ? 1 : 0)) * BLOCK_SIZE, BLOCK_SIZE),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(BLOCK_SIZE), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0);
             const size_t rowi = it.get_group(0);
@@ -82,6 +82,7 @@ sycl::event launch_mmvf(sycl::queue& q, const float* x, int64_t ldx, const W* w,
                 sycl::group_barrier(it.get_group());
             }
             float acc[NT];
+            #pragma unroll
             for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
             for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
                 float w0, w1;
@@ -94,6 +95,7 @@ sycl::event launch_mmvf(sycl::queue& q, const float* x, int64_t ldx, const W* w,
                     w0 = weight.x();
                     w1 = weight.y();
                 }
+                #pragma unroll
                 for (int k = 0; k < NT; ++k) {
                     if (k < n_tok) {
                         const float* xin = x + (size_t) k * ldx + 2 * (size_t) pair;
@@ -103,21 +105,28 @@ sycl::event launch_mmvf(sycl::queue& q, const float* x, int64_t ldx, const W* w,
                     }
                 }
             }
+            #pragma unroll
             for (int k = 0; k < NT; ++k) acc[k] = warp_sum(sg, acc[k]);
             if constexpr (BLOCK_SIZE > 32) {
                 // All lanes have the same reduced value; one store avoids a same-value local-memory race.
-                if ((t & 31) == 0)
+                if ((t & 31) == 0) {
+                    #pragma unroll
                     for (int k = 0; k < NT; ++k) partials[k * 32 + t / 32] = acc[k];
+                }
                 sycl::group_barrier(it.get_group());
-                if (t < 32)
+                if (t < 32) {
+                    #pragma unroll
                     for (int k = 0; k < NT; ++k) acc[k] = warp_sum(sg, partials[k * 32 + t]);
+                }
             }
-            if (t == 0)
+            if (t == 0) {
+                #pragma unroll
                 for (int k = 0; k < NT; ++k)
                     if (k < n_tok) {
                         if (is_aux) aux.y[(size_t) k * aux.ldy] = acc[k];
                         else y[(size_t) k * ldy + rowi] = acc[k];
                     }
+            }
         });
     });
 }
@@ -131,7 +140,7 @@ sycl::event launch_mmvf_rows(sycl::queue& q, const float* x, int64_t ldx, const 
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> partials(sycl::range<1>((size_t) RPB * NT * 32), h);
         h.parallel_for(sycl::nd_range<1>((size_t) ((n_out + RPB - 1) / RPB) * BLOCK_SIZE, BLOCK_SIZE),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(BLOCK_SIZE), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0);
             const int64_t o0 = (int64_t) it.get_group(0) * RPB;
@@ -142,20 +151,25 @@ sycl::event launch_mmvf_rows(sycl::queue& q, const float* x, int64_t ldx, const 
                 sycl::group_barrier(it.get_group());
             }
             float acc[RPB][NT];
+            #pragma unroll
             for (int r = 0; r < RPB; ++r)
+                #pragma unroll
                 for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
             for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
                 float in[NT][2];
+                #pragma unroll
                 for (int k = 0; k < NT; ++k)
                     if (k < n_tok) {
                         const float* xin = x + (size_t) k * ldx + 2 * (size_t) pair;
                         in[k][0] = xin[0];
                         in[k][1] = xin[1];
                     }
+                #pragma unroll
                 for (int r = 0; r < RPB; ++r) {
                     if (o0 + r >= n_out) break;
                     const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in)[pair];
                     const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+                    #pragma unroll
                     for (int k = 0; k < NT; ++k)
                         if (k < n_tok) {
                             acc[r][k] = sycl::fma(w0, in[k][0], acc[r][k]);
@@ -163,22 +177,34 @@ sycl::event launch_mmvf_rows(sycl::queue& q, const float* x, int64_t ldx, const 
                         }
                 }
             }
+            #pragma unroll
             for (int r = 0; r < RPB; ++r)
+                #pragma unroll
                 for (int k = 0; k < NT; ++k) acc[r][k] = warp_sum(sg, acc[r][k]);
             if constexpr (BLOCK_SIZE > 32) {
-                if ((t & 31) == 0)
+                if ((t & 31) == 0) {
+                    #pragma unroll
                     for (int r = 0; r < RPB; ++r)
+                        #pragma unroll
                         for (int k = 0; k < NT; ++k) partials[(r * NT + k) * 32 + t / 32] = acc[r][k];
+                }
                 sycl::group_barrier(it.get_group());
-                if (t < 32)
+                if (t < 32) {
+                    #pragma unroll
                     for (int r = 0; r < RPB; ++r)
+                        #pragma unroll
                         for (int k = 0; k < NT; ++k) acc[r][k] = warp_sum(sg, partials[(r * NT + k) * 32 + t]);
+                }
             }
-            if (t == 0)
+            if (t == 0) {
+                #pragma unroll
                 for (int r = 0; r < RPB; ++r)
-                    if (o0 + r < n_out)
+                    if (o0 + r < n_out) {
+                        #pragma unroll
                         for (int k = 0; k < NT; ++k)
                             if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
+                    }
+            }
         });
     });
 }
@@ -221,7 +247,7 @@ sycl::event launch_mmvf_t1_vec(sycl::queue& q, const float* x, const uint16_t* w
     const int64_t n_vec = n_in >> 3;
     return q.parallel_for(
         sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * WARP), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int64_t sg_id = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
             const int64_t row0 = sg_id * R;
@@ -259,6 +285,83 @@ sycl::event launch_mmvf_t1_vec(sycl::queue& q, const float* x, const uint16_t* w
         });
 }
 
+// Multi-token vectorized sub-group BF16 GEMV (NT in 2..8): 1 output row per 32-lane sub-group (8 sub-groups/WG),
+// 128-bit weight loads (8 BF16s) reused across all NT tokens, 2x K-unroll matching launch_mmvf_t1_vec (bitwise
+// identical across all NT splits and T=1), zero local memory and zero work-group barriers. Supports optional aux row.
+template<int NT>
+sycl::event launch_mmvf_multi_vec(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                  int n_in, int64_t n_out, int n_tok_arg, MmvfAux aux = {}) {
+    constexpr int kSgPerWg = 8;
+    const int64_t rows_all = n_out + (aux.w != nullptr ? 1 : 0);
+    const size_t n_wg = (size_t) ((rows_all + kSgPerWg - 1) / kSgPerWg);
+    const size_t wg_threads = (size_t) kSgPerWg * (size_t) WARP;
+    const int64_t n_vec = n_in >> 3;
+    const int64_t ldx4 = ldx >> 2;
+    const int n_tok = n_tok_arg;
+    return q.parallel_for(
+        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * WARP), sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t rowi = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
+            if (rowi >= rows_all) return;
+            const bool is_aux = rowi == n_out;
+            const int lane = (int) sg.get_local_linear_id();
+            const auto* xv = reinterpret_cast<const sycl::float4*>(x);
+            const auto* wr = reinterpret_cast<const sycl::uint4*>(
+                is_aux && aux.w != nullptr ? aux.w : (w + (size_t) rowi * (size_t) n_in));
+            float acc0[NT], acc1[NT];
+            #pragma unroll
+            for (int k = 0; k < NT; ++k) { acc0[k] = 0.0f; acc1[k] = 0.0f; }
+            int64_t v = lane;
+            for (; v + WARP < n_vec; v += (int64_t) WARP * 2) {
+                const sycl::uint4 wa = wr[v];
+                const sycl::uint4 wb = wr[v + WARP];
+                #pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    if (k < n_tok) {
+                        const sycl::float4* xk = xv + (size_t) k * (size_t) ldx4;
+                        acc0[k] = bf16_vec8_fma(wa, xk[2 * v], xk[2 * v + 1], acc0[k]);
+                        acc1[k] = bf16_vec8_fma(wb, xk[2 * (v + WARP)], xk[2 * (v + WARP) + 1], acc1[k]);
+                    }
+                }
+            }
+            if (v < n_vec) {
+                const sycl::uint4 wa = wr[v];
+                #pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    if (k < n_tok) {
+                        const sycl::float4* xk = xv + (size_t) k * (size_t) ldx4;
+                        acc0[k] = bf16_vec8_fma(wa, xk[2 * v], xk[2 * v + 1], acc0[k]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < NT; ++k) acc0[k] = warp_sum(sg, acc0[k] + acc1[k]);
+            if (lane == 0) {
+                #pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    if (k < n_tok) {
+                        if (is_aux) aux.y[(size_t) k * (size_t) aux.ldy] = acc0[k];
+                        else y[(size_t) k * (size_t) ldy + rowi] = acc0[k];
+                    }
+                }
+            }
+        });
+}
+
+bool multi_vec_enabled() {
+    static const bool on = [] {
+        const char* v = strata::env_get("MMVF_MULTI_VEC");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+bool multi_vec_ok(const float* x, int64_t ldx, const uint16_t* w, int64_t n_in, int64_t n_out, const MmvfAux& aux) {
+    return multi_vec_enabled() && n_out >= 128 && (n_in & 7) == 0 && (ldx & 3) == 0 &&
+           (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
+           (aux.w == nullptr || (reinterpret_cast<uintptr_t>(aux.w) & 15u) == 0);
+}
+
 // Single-token fused 3-matrix BF16 GEMV sharing input x (e.g. Q, K, V): R output rows per sub-group, each sub-group
 // staying within one matrix so there is zero branch divergence inside the K loop.
 template<int R>
@@ -276,7 +379,7 @@ sycl::event launch_mmvf_t1_triple(sycl::queue& q, const float* x,
     const int64_t n_vec = n_in >> 3;
     return q.parallel_for(
         sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * WARP), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int64_t sg_id = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
             if (sg_id >= total_sg) return;
@@ -336,7 +439,7 @@ sycl::event launch_mmvf_t1_swiglu(sycl::queue& q, const float* x, const uint16_t
     const int64_t n_vec = n_in >> 3;
     return q.parallel_for(
         sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * WARP), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int64_t sg_id = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
             const int64_t row0 = sg_id * R;
@@ -472,6 +575,16 @@ void dispatch_mmvf(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* 
 // 104a8485); rows: 4 rows a work-group
 void multi_dispatch(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                     int64_t n_in, int64_t n_out, int n_tok, bool rows, const MmvfAux& aux = {}) {
+    if (rows_forced() != 1 && n_tok >= 2 && n_tok <= 8 && multi_vec_ok(x, ldx, w, n_in, n_out, aux)) {
+        switch (n_tok) {
+            case 2: launch_mmvf_multi_vec<2>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
+            case 3: launch_mmvf_multi_vec<3>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
+            case 4: launch_mmvf_multi_vec<4>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
+            case 5: launch_mmvf_multi_vec<5>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
+            case 6: launch_mmvf_multi_vec<6>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
+            default: launch_mmvf_multi_vec<8>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
+        }
+    }
     switch (n_tok) {
         case 2: dispatch_mmvf<2, true>(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, rows, aux); break;
         case 3: dispatch_mmvf<3, true>(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, rows, aux); break;
@@ -513,11 +626,12 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w_aux) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_aux: 2..8 rows, even n_in/ldx, aligned pointers");
     auto& q = queue_for(stream);
-    if (n_out >= 64 && rows_form(q, n_in, n_out, n_tok)) return false;   // the 4-rows form: two launches
     MmvfAux aux;
     aux.w = w_aux;
     aux.y = y_aux;
     aux.ldy = ldy_aux;
+    if (rows_forced() == 1 || (!multi_vec_ok(x, ldx, w, n_in, n_out, aux) && n_out >= 64 && rows_form(q, n_in, n_out, n_tok)))
+        return false;   // the 4-rows form: two launches
     multi_dispatch(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, false, aux);
     return true;
 }

@@ -227,7 +227,8 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * COLS), h);
         sycl::local_accessor<float, 1> mx(sycl::range<1>((size_t) kFusedGrMaxT * COLS), h);
         const TokArgs tok(h);
-        h.parallel_for(sycl::nd_range<1>((size_t) (N / COLS) * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) (N / COLS) * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
@@ -463,7 +464,7 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
         sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) WARPS * kFusedGrMaxT), h);
         const TokArgs tok(h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) (Q8_RG + 1) * THREADS, Q8_NKC), sycl::range<2>(THREADS, 1)),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(THREADS, 1), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id();
@@ -570,7 +571,8 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
         sycl::local_accessor<sycl::float4, 1> lo(sycl::range<1>(kFusedGrMaxT * LR / 4), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * UPM_COLS), h);
         const TokArgs tok(h);
-        h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), j = t & 7, grp = t >> 3;
@@ -694,7 +696,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             sycl::local_accessor<float, 1> part(sycl::range<1>(WARPS), h);
             sycl::local_accessor<float, 1> s_rs(sycl::range<1>(1), h);
             const TokArgs tok(h);
-            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * HC * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * HC * THREADS, THREADS),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
                 tok.stage(m, it);
                 const sycl::sub_group sg = it.get_sub_group();
                 const int k = (int) it.get_group(0) / HC, c = (int) it.get_group(0) % HC;
@@ -741,7 +744,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             sycl::local_accessor<float, 1> part(sycl::range<1>((size_t) WARPS * HC), h);
             sycl::local_accessor<float, 1> s_rs(sycl::range<1>(HC), h);
             const TokArgs tok(h);
-            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * THREADS, THREADS),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
                 tok.stage(m, it);
                 const sycl::sub_group sg = it.get_sub_group();
                 const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id();
@@ -800,7 +804,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             sycl::local_accessor<float, 1> part(sycl::range<1>((size_t) WARPS * HC), h);
             sycl::local_accessor<float, 1> s_rs(sycl::range<1>(HC), h);
             const TokArgs tok(h);
-            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * THREADS, THREADS),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
                 tok.stage(m, it);
                 const size_t k = it.get_group(0);
                 const auto& ak = tok(m, (int) k);
@@ -818,7 +823,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         const TokArgs tok(h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) (DOWN_BLOCKS + 1) * THREADS, (size_t) n_tok),
                                          sycl::range<2>(THREADS, 1)),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(THREADS, 1), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
@@ -856,7 +861,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         sycl::local_accessor<sycl::float4, 1> lo(sycl::range<1>(kFusedGrMaxT * LR / 4), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * UPM_COLS), h);
         const TokArgs tok(h);
-        h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
@@ -1012,7 +1018,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         sycl::local_accessor<float, 1> xn(sycl::range<1>(D), h);
         sycl::local_accessor<float, 1> part(sycl::range<1>((size_t) WARPS * HC), h);
         sycl::local_accessor<float, 1> s_rs(sycl::range<1>(HC), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) (DOWN_BLOCKS + 1) * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) (DOWN_BLOCKS + 1) * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
             const bool first = it.get_group(0) == 0;
@@ -1043,7 +1050,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     const auto e = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> lo(sycl::range<1>(LR), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) HC * UP_COLS), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) UP_BLOCKS * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) UP_BLOCKS * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
             const int d0 = (int) it.get_group(0) * UP_COLS;
