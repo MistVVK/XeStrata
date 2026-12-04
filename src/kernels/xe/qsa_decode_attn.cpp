@@ -12,7 +12,7 @@
 // layers).  A work-group has HD work-items, one per dimension in the value loop; a lane holds HD/32 dimensions in the
 // score loop.  For (256, 12) every expression is the one this file had with HD and G fixed.
 //
-// A warp is a sub-group of 32.  CUDA used the __expf intrinsic here; this uses the precise exp.  Explicit fmaf calls
+// A warp is a sub-group of 32.  CUDA used the __expf intrinsic here; this uses sycl::native::exp.  Explicit fmaf calls
 // stay fused (sycl::fma), and the library's -ffp-contract=off leaves every other multiply-add as written.
 #include "qsa_decode_attn_parts.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_qsa_decode_attn
@@ -333,8 +333,8 @@ void qsa_attn_partial_finalize(const float* o_a, const float* m_a, const float* 
             return;
         }
         const float M = va && vb ? sycl::fmax(ma, mb) : (va ? ma : mb);
-        const float wa = va ? sycl::exp(ma - M) : 0.0f;
-        const float wb = vb ? sycl::exp(mb - M) : 0.0f;
+        const float wa = va ? sycl::native::exp(ma - M) : 0.0f;
+        const float wb = vb ? sycl::native::exp(mb - M) : 0.0f;
         const float L = sycl::fma(l_a[mh], wa, l_b[mh] * wb);
         const float acc = sycl::fma(o_a[off], wa, o_b[off] * wb);
         attn[off] = L > 0.0f ? acc / L : 0.0f;
