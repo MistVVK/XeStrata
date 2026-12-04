@@ -1563,11 +1563,9 @@ struct RelPosFlashKernel {
     auto get(syclex::properties_tag) const {
         if constexpr (P == 0)
             return syclex::properties{sycl::ext::intel::experimental::grf_size<256>,
-                                      syclex::work_group_size<1, WG>,
                                       syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
         else
-            return syclex::properties{syclex::work_group_size<1, WG>,
-                                      syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
+            return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
     }
 
     void operator()(sycl::nd_item<2> it) const {
