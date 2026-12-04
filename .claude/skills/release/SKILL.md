@@ -39,6 +39,16 @@ Stop and report if a tracked file has changes, gh is not logged in, Podman does 
 Untracked files (a record not yet committed, for example) may stay: the packages are built from the tag, and the push takes only commits.
 The newest `xe*` tag is the previous release (none before the first one).
 
+### Pre-release full gate (before tagging)
+
+Ordinary `dev` landings use the lightweight gate (affected targets, touched Windows `.obj` compile checks, affected tests, and diff lints; see `AGENTS.md`). Before creating the release tag in step 3, run the full gate once on the exact `dev` tip commit (skip if already verified on that exact commit):
+
+- Full builds with `-DSTRATA_WERROR=ON`: `build/free`, `build/contrib-llvm`, and `build/windows` cross full link (`free` may be offloaded to `xestrata-ROCm10`).
+- Full test suites: `ctest -j$(nproc)` (including `slow`) on `free` and `contrib-llvm`, `python -m unittest` for `serve/` and `tools/` (the data folder's venv), `dotnet test launcher/Tests`, and `python tools/launcher_i18n.py`.
+- Full repository license check: `.lint/venv/bin/reuse --no-multiprocessing lint`.
+
+Note: this gate verifies `dev` prior to tagging; the built release packages and Windows 7z themselves still follow the rule above (build check alone, no CTest/incus/Windows run inside the release packages unless asked).
+
 ## 2. The version
 
 The version is `$ARGUMENTS` when given, else the one `CMakeLists.txt` makes from `STRATA_UPSTREAM_VERSION` and `XESTRATA_REVISION` (AGENTS.md, "Packages and versions"); the tag is `xe<VERSION>` (the name the program shows, `STRATA_VERSION_NAME`).

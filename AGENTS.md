@@ -50,7 +50,7 @@ XeStrata runs on any Intel Arc GPU (with XMX or without: the DP4a and plain path
 Development, tests, measurements and packages are on Linux; Windows is a target too, built for the MSVC ABI with intel/llvm's clang.
 
 - Host code that differs keeps a `#if defined(_WIN32)` branch beside the Linux one, or goes through `src/platform/`.
-- A C++ change is compiled for Windows with the cross build ([docs/DEVTOOLS.md](docs/DEVTOOLS.md#windows-cross-build)): the files it touches, and the whole build linked when dev is integrated, with no new warnings.
+- A C++ change is compiled for Windows with the cross build ([docs/DEVTOOLS.md](docs/DEVTOOLS.md#windows-cross-build)): the files it touches (`.obj` compile check) on ordinary `dev` landings, and the whole build linked at milestones and before a release, with no new warnings.
 - Running on Windows is checked at milestones; until then a report marks it `unverified`.
 
 ### setup and its entries: the same features
@@ -80,7 +80,7 @@ The dense matrix products (`src/prefill/gemm.cpp`) go through oneMath (XeStrata'
 
 - The free mode must build, run and pass its tests. Nothing may be buildable or runnable only in contrib-llvm except the NVIDIA paths.
 - A non-free dependency goes only on a path contrib-llvm switches on, never bundled; the free mode may be slower without it, never broken.
-- Build and test a SYCL change with intel/llvm only, in both modes (intel/llvm from source: [docs/DEVTOOLS.md](docs/DEVTOOLS.md#intelllvm-from-source)); a change NVIDIA's device compile sees is run on an NVIDIA GPU where there is one (else `unverified`). An extension one compiler lacks needs a fallback (as `sycl_ext_oneapi_clock` in `verify_kernels.cpp`), and a warning either gives counts as new.
+- Build and test a SYCL change with intel/llvm only, in both modes (intel/llvm from source: [docs/DEVTOOLS.md](docs/DEVTOOLS.md#intelllvm-from-source)): on ordinary `dev` landings, building and testing the affected targets in `contrib-llvm` and `free` (offloading `free` to `xestrata-ROCm10` when convenient) suffices; full links in all three configurations (`free`, `contrib-llvm`, Windows cross) run at milestones and before a release. A change NVIDIA's device compile sees is run on an NVIDIA GPU where there is one (else `unverified`). An extension one compiler lacks needs a fallback (as `sycl_ext_oneapi_clock` in `verify_kernels.cpp`), and a warning either gives counts as new.
 - `third_party/nonfree/` stays optional; the model (Qwen3.8-Flash-Next) is outside these rules; non-free tools a developer runs by hand (Intel SDE) are fine as long as nothing bundles or requires them.
 
 ## What goes in
@@ -173,7 +173,7 @@ Before committing, run `tools/lint/run.sh` from the repository root (no argument
 
 - Other projects' files in `third_party/<area>/<project>/` (not XeStrata's `patches/`), community records in `bench/XeStrataBenchResults/`, and license texts in `LICENSES/` are kept as received and get only gitleaks and `reuse lint`.
 - For `third_party/*/*/patches/`, `tools/lint/patches.py` applies each project's patches in order to its pinned upstream source and checks XeStrata's changed lines. An `upstream commit: <full hash>` line marks an unchanged upstream backport: it is applied, but its lines are not checked. The script reports missing source or tools as skipped. To name an upstream clone or release archive, run it with `--source PROJECT=PATH`; the default clones are under `.tools/`.
-- Then run the existing tests the change can affect: CTest in the build folder, as many at once as the CPU has threads and without the slow ones (`ctest -j$(nproc) -LE slow`: the GPUs' tests run side by side as the CPU's do; the ones labelled slow take half a minute or more), and all of them (`ctest -j$(nproc)`) when work goes into dev and for a release; `python -m unittest` for `serve/` and `tools/` (the data folder's venv), `dotnet test launcher/Tests` and `python tools/launcher_i18n.py` for the launchers (the window headless; on a screen only at milestones).
+- Then run the existing tests the change can affect: on ordinary `dev` landings, run only the affected CTest cases (e.g. `ctest -R <pattern>` or `ctest -j$(nproc) -LE slow`: the GPUs' tests run side by side as the CPU's do; the ones labelled slow take half a minute or more), `python -m unittest` for `serve/` and `tools/` (the data folder's venv) when Python changed, and `dotnet test launcher/Tests` + `python tools/launcher_i18n.py` when launchers changed; changes that do not touch C++ skip C++ builds and CTest. Run the full suite (`ctest -j$(nproc)`, `slow` included) alongside full 3-mode links (`free`, `contrib-llvm`, Windows cross) at milestones and before a release (step 1 of `/release`).
 - For memory and undefined-behavior bugs, build in a folder of its own with `-DSTRATA_SANITIZE=address,undefined` and run CTest there (host code only; not under SDE).
 - Do not reformat code with clang-format or the like: the code is formatted by hand, and a reformat would make upstream's changes hard to carry over. Match the surrounding style.
 
