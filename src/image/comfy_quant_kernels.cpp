@@ -861,31 +861,32 @@ void comfy_w4a8_gemm_striped(const ComfyW4A8GemmArgs& a, void* stream) {
     const bool w8_ok = a.x8 != nullptr && a.sx != nullptr &&
                        (prefill::Gemm::i8_usable(stream) || kernels::i8_gemm_ok(stream));
     if (w8_ok) {
-        // Double-buffered N-stripes (up to 4096 rows per stripe) bound peak scratch well below the full matrix while
-        // keeping unpacked stripes hot in L2 for Gemm::w8a8.
+        // Fill as many N-rows per pass as the caller's scratch allows (single-buffer: dequant and GEMM serialize
+        // on the same in-order stream), avoiding small-N wave tail waste when larger scratch is provided.
         int64_t stripe = std::min<int64_t>(a.N, 4096);
+        if (a.scratch != nullptr && a.bf16_out && a.scratch_bytes >= (size_t) a.K) {
+            const int64_t fit = static_cast<int64_t>(a.scratch_bytes / static_cast<size_t>(a.K));
+            if (fit > stripe) stripe = std::min<int64_t>(a.N, fit);
+        }
         if (stripe < a.N) stripe = (stripe / 64) * 64;
         if (stripe <= 0) stripe = a.N;
         const size_t w_buf_bytes = (size_t) stripe * (size_t) a.K;
         const size_t aligned_w = (w_buf_bytes + 255u) & ~size_t(255u);
         const size_t s32_bytes = (size_t) a.T * (size_t) stripe * sizeof(int32_t);
-        const size_t need = 2 * aligned_w + (a.bf16_out ? 0 : s32_bytes);
+        const size_t need = aligned_w + (a.bf16_out ? 0 : s32_bytes);
         uint8_t* base = nullptr;
         if (a.scratch != nullptr && a.scratch_bytes >= need) {
             base = static_cast<uint8_t*>(a.scratch);
         } else {
             // Also include s32 scratch when bf16_out=true in case w8a8 falls back to int32 sums.
-            base = comfy_quant_detail::queue_scratch(q, 2 * aligned_w + s32_bytes);
+            base = comfy_quant_detail::queue_scratch(q, aligned_w + s32_bytes);
         }
         if (base == nullptr) throw std::runtime_error("comfy_w4a8_gemm_striped: no GPU scratch memory");
-        int8_t* slots[2] = {reinterpret_cast<int8_t*>(base), reinterpret_cast<int8_t*>(base + aligned_w)};
-        auto* s32 = reinterpret_cast<int32_t*>(base + 2 * aligned_w);
+        auto* w8 = reinterpret_cast<int8_t*>(base);
+        auto* s32 = reinterpret_cast<int32_t*>(base + aligned_w);
         const int64_t k_half = a.K / 2, k_grp = a.K / a.group;
-        int slot = 0;
         for (int64_t n0 = 0; n0 < a.N; n0 += stripe) {
             const int64_t sn = std::min<int64_t>(stripe, a.N - n0);
-            int8_t* w8 = slots[slot];
-            slot ^= 1;
             comfy_w4a8_dequant_i8(a.codes + n0 * k_half, a.s_rel + n0 * k_grp, a.codebook, 0, sn, sn, a.K, a.group, w8,
                                   stream);
             if (a.bf16_out) {

@@ -81,6 +81,7 @@ public:
 
     /// Configure `LayerStream` block budget (bytes) and release activations/cache as needed.
     void set_block_budget(uint64_t bytes);
+    void trim_blocks(uint64_t bytes) { blocks_stream_.trim(bytes); }
     void drop_activations();
     void drop_blocks();
     int resident_blocks() const { return blocks_stream_.resident(); }
@@ -201,8 +202,9 @@ private:
     float* sin_dev_ = nullptr;           // [T][64] FP32
     int32_t* mod_idx_dev_ = nullptr;     // [T] I32
     float* mod_dev_ = nullptr;           // [6 * 6 * 5376] F32 (up to 2 timesteps * 3 modalities * 6 params)
-    int8_t* w8_unpack_ = nullptr;        // [28672 * 5376] INT8 (154 MiB when w8_usable_ && has_w4a8_)
-    int8_t* w8_unpack_2_ = nullptr;      // [5376 * 14336] INT8 (77 MiB for FC2 so FC1 & FC2 unpack once/block)
+    int8_t* w8_unpack_ = nullptr;        // INT8 unpack / striped scratch (112 MiB fused-capable, else 154 MiB)
+    size_t w8_unpack_bytes_ = 0;
+    int8_t* w8_unpack_2_ = nullptr;      // [5376 * 14336] INT8 (77 MiB, multi-band non-fused only)
     uint16_t* w16_unpack_ = nullptr;     // [28672 * 5376] FP16 (308 MiB when !w8_usable_ && (has_w4a8_ || has_int8_))
     uint16_t* w16_unpack_2_ = nullptr;   // [5376 * 14336] FP16 (154 MiB for FC2 when !w8_usable_)
     int8_t* x8_buf_ = nullptr;           // [band * 14336 + 2 * band * 4] for DitI8Input

@@ -291,13 +291,38 @@ std::vector<uint8_t> PH3ImagePipeline::generate(const QiRequest& r, QiTimes* tim
     const bool text_hit = (r.ids == cached_ids_ && ref_sig == cached_refs_sig_ && cached_text_.rows > 0);
     pl.text_cached = text_hit;
 
-    if (!text_hit) {
-        // Strict sequential unload: release Stage 3/4 VRAM before Stage 2
-        if (dit_) {
-            dit_->drop_activations();
-            dit_->drop_blocks();
+    // Trim only the DiT block VRAM needed for a transient stage (text encode or VAE decode), keeping the rest
+    // resident across images instead of reloading all 50 blocks every request.
+    auto trim_dit_for = [&](uint64_t need) {
+        if (!dit_) return;
+        dit_->drop_activations();
+        if (s_ != nullptr) gpu::stream_sync(s_);
+        const uint64_t b = budget();
+        const uint64_t h = held();
+        uint64_t avail = b > h ? b - h : 0;
+        size_t free_b = 0, total_b = 0;
+        if (gpu::mem_info(&free_b, &total_b)) {
+            const uint64_t room = vram_room();
+            const uint64_t hw_avail = free_b > room ? (uint64_t) free_b - room : 0;
+            avail = std::min(avail, hw_avail);
         }
+        if (need <= avail) return;
+        dit_->trim_blocks(need - avail);
+        if (s_ != nullptr) gpu::stream_sync(s_);
+    };
+
+    if (!text_hit) {
         if (vae_) vae_->drop_all();
+        if (dit_) {
+            uint64_t max_pic_patches = 0;
+            for (const QiRef& ref : r.refs) {
+                auto [rw, rh] = p_h3_image_smart_resize(ref.width, ref.height);
+                max_pic_patches = std::max<uint64_t>(max_pic_patches, (uint64_t) ((rw / 16) * (rh / 16)));
+            }
+            uint64_t need = text_size_->peak_bytes((int64_t) r.ids.size(), (int64_t) max_pic_patches) + (uint64_t{256} << 20);
+            if (!r.refs.empty()) need = std::max<uint64_t>(need, vae_size_->encoder_bytes() + (uint64_t{256} << 20));
+            trim_dit_for(need);
+        }
         if (s_ != nullptr) gpu::stream_sync(s_);
         log_stage_vram("stage2_start", held());
 
@@ -406,10 +431,15 @@ std::vector<uint8_t> PH3ImagePipeline::generate(const QiRequest& r, QiTimes* tim
 
     std::vector<float> v_vid, v_aud;
     for (int i = 0; i < steps; ++i) {
+        const auto t_st0 = std::chrono::steady_clock::now();
         const float sigma = sigmas[static_cast<size_t>(i)];
         const float sigma_next = sigmas[static_cast<size_t>(i) + 1u];
         dit_->step(vid_lat.data(), lat_h, lat_w, aud_lat.data(), cached_refined_.data(), cached_text_.rows,
                    cached_text_.tags, cached_ref_latents_, r.seed, sigma, shift_video, shift_audio, v_vid, v_aud);
+        if (profile_vram_enabled()) {
+            const double st_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_st0).count();
+            std::fprintf(stderr, "[p-h3-image] step %d/%d=%.3fs\n", i + 1, steps, st_s);
+        }
         if (i == 0 || i + 1 == steps) log_vec_stats(i == 0 ? "v_vid_step0" : "v_vid_last", v_vid);
         const float dt = sigma_next - sigma;
         for (int64_t j = 0; j < vid_elems; ++j) vid_lat[(size_t) j] += dt * v_vid[(size_t) j];
@@ -422,10 +452,9 @@ std::vector<uint8_t> PH3ImagePipeline::generate(const QiRequest& r, QiTimes* tim
 
     tm.sampling = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_samp0).count();
 
-    // Strict Stage 3 -> Stage 4 unload: release DiT activations + streamed blocks before loading VAE decoder
-    dit_->drop_activations();
-    dit_->drop_blocks();
-    if (s_ != nullptr) gpu::stream_sync(s_);
+    // Keep as many DiT blocks resident as fit beside the tiled VAE decoder (zero reload on 16+ GB GPUs,
+    // ~30-35 blocks retained on 12 GB GPUs).
+    trim_dit_for(vae_size_->decoder_bytes() + (uint64_t{384} << 20));
     log_stage_vram("stage3_after_dit_drop", held());
 
     // -------------------------------------------------------------------------

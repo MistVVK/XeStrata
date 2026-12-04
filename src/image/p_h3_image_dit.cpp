@@ -14,6 +14,7 @@
 #include "strata/image/safetensors.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/image_attn.hpp"
 #include "strata/platform/env.hpp"
 
@@ -912,6 +913,7 @@ void PH3ImageDit::drop_activations() {
     rs_ = y_buf_ = cos_dev_ = sin_dev_ = mod_dev_ = nullptr;
     mod_idx_dev_ = nullptr;
     w8_unpack_ = nullptr;
+    w8_unpack_bytes_ = 0;
     w8_unpack_2_ = nullptr;
     w16_unpack_ = nullptr;
     w16_unpack_2_ = nullptr;
@@ -938,17 +940,23 @@ uint64_t PH3ImageDit::scratch_bytes(int64_t T) const {
     b += static_cast<uint64_t>(2 * T * (kHeadDim / 2)) * 4u;       // cos_dev_, sin_dev_
     b += static_cast<uint64_t>(T) * 4u;                            // mod_idx_dev_
     b += static_cast<uint64_t>(int64_t{9} * 6 * kHidden) * 4u;     // mod_dev_ (up to 3 unique_t x 3 modalities)
+    const bool fused_w4a8 = !dry_ && s_ != nullptr && w8_usable_ && has_w4a8_ && loras_.bytes() == 0 &&
+                            comfy_w4a8_fused_usable(s_) && kernels::i8_gemm_ok(s_);
     if (w8_usable_) {
         b += static_cast<uint64_t>(nb * kInter) + static_cast<uint64_t>(2 * nb) * 4u;   // DitI8Input
         b += static_cast<uint64_t>(4 * nb) * 4u;                                         // sx_wide_
         if (has_w4a8_) {
-            b += static_cast<uint64_t>(2 * kInter * kHidden);                            // w8_unpack_ (154 MiB)
-            b += static_cast<uint64_t>(kHidden * kInter);                                // w8_unpack_2_ (77 MiB)
+            if (fused_w4a8) {
+                b += static_cast<uint64_t>(kHidden * kInter);                            // w8_unpack_ (73.5 MiB)
+            } else {
+                b += static_cast<uint64_t>(2 * kInter * kHidden);                        // w8_unpack_ (154 MiB)
+                if (T > band_cap_) b += static_cast<uint64_t>(kHidden * kInter);         // w8_unpack_2_ (77 MiB)
+            }
         }
     } else if (has_w4a8_ || has_int8_) {
         b += static_cast<uint64_t>(nb * kInter) * 2u;                                   // h16_rot_
         b += static_cast<uint64_t>(2 * kInter * kHidden) * 2u;                          // w16_unpack_ (308 MiB)
-        b += static_cast<uint64_t>(kHidden * kInter) * 2u;                              // w16_unpack_2_ (154 MiB)
+        if (T > band_cap_) b += static_cast<uint64_t>(kHidden * kInter) * 2u;           // w16_unpack_2_ (154 MiB, multi-band only)
     }
     b += prod_.lora.bytes(nb);
     return b;
@@ -961,7 +969,19 @@ uint64_t PH3ImageDit::held_bytes() const {
 void PH3ImageDit::ensure_activations(int64_t T) {
     if (dry_ || T <= 0) return;
     const bool need_h16 = !w8_usable_ || !(has_w4a8_ || has_int8_) || loras_.bytes() > 0;
-    if (cap_T_ >= T && x_bf16_ != nullptr && (!need_h16 || act_has_h16_)) return;
+    const bool fused_w4a8 = w8_usable_ && has_w4a8_ && loras_.bytes() == 0 && comfy_w4a8_fused_usable(s_) &&
+                            kernels::i8_gemm_ok(s_);
+    const size_t want_w8_bytes =
+        (w8_usable_ && has_w4a8_)
+            ? static_cast<size_t>(fused_w4a8 ? (kHidden * kInter) : (int64_t{2} * kInter * kHidden))
+            : 0;
+    const bool need_unpack2 = T > band_cap_ && !fused_w4a8;
+    const bool has_unpack2 = !need_unpack2 ||
+                             (w8_usable_ ? (!has_w4a8_ || w8_unpack_2_ != nullptr)
+                                         : (!(has_w4a8_ || has_int8_) || w16_unpack_2_ != nullptr));
+    if (cap_T_ >= T && x_bf16_ != nullptr && (!need_h16 || act_has_h16_) && w8_unpack_bytes_ >= want_w8_bytes &&
+        has_unpack2)
+        return;
     drop_activations();
     const int64_t TP = qi_attn_rows(T);
     const int64_t nb = std::min<int64_t>(T, band_cap_);
@@ -996,13 +1016,14 @@ void PH3ImageDit::ensure_activations(int64_t T) {
         prod_.in.cols = kInter;
         prod_.in.regular = true;
         if (has_w4a8_) {
-            w8_unpack_ = alloc<int8_t>(act_allocs_, 2 * kInter * kHidden, what);
-            w8_unpack_2_ = alloc<int8_t>(act_allocs_, kHidden * kInter, what);
+            w8_unpack_ = alloc<int8_t>(act_allocs_, static_cast<int64_t>(want_w8_bytes), what);
+            w8_unpack_bytes_ = want_w8_bytes;
+            if (need_unpack2) w8_unpack_2_ = alloc<int8_t>(act_allocs_, kHidden * kInter, what);
         }
     } else if (has_w4a8_ || has_int8_) {
         h16_rot_ = alloc<uint16_t>(act_allocs_, nb * kInter, what);
         w16_unpack_ = alloc<uint16_t>(act_allocs_, 2 * kInter * kHidden, what);
-        w16_unpack_2_ = alloc<uint16_t>(act_allocs_, kHidden * kInter, what);
+        if (need_unpack2) w16_unpack_2_ = alloc<uint16_t>(act_allocs_, kHidden * kInter, what);
     }
     cap_T_ = T;
     act_bytes_ = scratch_bytes(T);
@@ -1128,6 +1149,32 @@ DitOut PH3ImageDit::run_mat(const MatMeta& m, const uint8_t* blk_dev, const uint
         const auto* s_ch = reinterpret_cast<const float*>(blk_dev + m.off_s2);
         const auto* cb = reinterpret_cast<const float*>(blk_dev + m.off_cb);
         if (w8_usable_) {
+            const float* sx = pre_sx != nullptr ? pre_sx : prod_.in.take(x16, rs, rows, m.k, same_input, s_);
+            const bool no_lora = m.dit_w.baked || m.dit_w.lora == nullptr;
+            if (defer && no_lora && m.group == 16 && m.k % 64 == 0 && comfy_w4a8_fused_usable(s_) &&
+                kernels::i8_gemm_ok(s_)) {
+                ComfyW4A8GemmArgs a;
+                a.x8 = prod_.in.q;
+                a.sx = sx;
+                a.codes = codes;
+                a.s_rel = s_rel;
+                a.s_channel = s_ch;
+                a.codebook = cb;
+                a.out = y;
+                a.T = rows;
+                a.N = m.n;
+                a.K = m.k;
+                a.group = m.group;
+                a.ldy = m.n;
+                a.bf16_out = true;
+                a.scratch = w8_unpack_;
+                a.scratch_bytes = w8_unpack_bytes_;
+                comfy_w4a8_gemm(a, s_);
+                DitOut out;
+                out.bf = reinterpret_cast<const uint16_t*>(y);
+                out.C = m.n;
+                return out;
+            }
             int8_t* u8 = w8_dst != nullptr ? w8_dst : w8_unpack_;
             if (unpack_w4) comfy_w4a8_dequant_i8(codes, s_rel, cb, 0, m.n, m.n, m.k, m.group, u8, s_);
             DitProduct p;
@@ -1136,7 +1183,7 @@ DitOut PH3ImageDit::run_mat(const MatMeta& m, const uint8_t* blk_dev, const uint
             p.x16 = x16;
             p.rs = rs;
             p.x8 = prod_.in.q;
-            p.sx = pre_sx != nullptr ? pre_sx : prod_.in.take(x16, rs, rows, m.k, same_input, s_);
+            p.sx = sx;
             p.w8 = u8;
             p.sw = s_ch;
             p.y = y;
@@ -1269,12 +1316,14 @@ void PH3ImageDit::refine_text(const float* text_5120, int64_t L_text, std::vecto
         uint16_t* saved_rot = h16_rot_;
         uint16_t* saved_w16 = w16_unpack_;
         int8_t* saved_w8 = w8_unpack_;
+        size_t saved_w8_bytes = w8_unpack_bytes_;
         if (w8_usable_) {
             prod_.in.q = rx8;
             prod_.in.rows = L_text;
             prod_.in.cols = kInter;
             prod_.in.regular = true;
             w8_unpack_ = rw8_u;
+            w8_unpack_bytes_ = rw8_u != nullptr ? static_cast<size_t>(2 * kInter * kHidden) : 0;
         } else {
             h16_rot_ = rh16_rot;
             w16_unpack_ = rw16;
@@ -1363,6 +1412,7 @@ void PH3ImageDit::refine_text(const float* text_5120, int64_t L_text, std::vecto
         h16_rot_ = saved_rot;
         w16_unpack_ = saved_w16;
         w8_unpack_ = saved_w8;
+        w8_unpack_bytes_ = saved_w8_bytes;
 
         // Final RMSNorm of token_refiner
         float* fnw_d = alloc<float>(tmp_allocs, kHidden, what);
@@ -1735,15 +1785,18 @@ void PH3ImageDit::step(const float* video_latent, int64_t lat_h, int64_t lat_w, 
                                   w16_unpack_);
             }
             DitOut fc2_out;
+            int8_t* fc2_w8 = w8_unpack_2_ != nullptr ? w8_unpack_2_ : w8_unpack_;
+            uint16_t* fc2_w16 = w16_unpack_2_ != nullptr ? w16_unpack_2_ : w16_unpack_;
+            const bool fc2_unpack = r0 == 0 || (w8_usable_ ? w8_unpack_2_ == nullptr : w16_unpack_2_ == nullptr);
             if (fuse_fc2) {
                 float* sx2 = next_sx();
                 kernels::rows_i8_of(SwiGluI8Vec{fc1_out, kInter}, nb, kInter, x8_buf_, sx2, s_);
-                fc2_out = run_mat(blk.fc2, bdev, nullptr, nullptr, y_buf_, nb, false, r0 == 0, /*defer=*/true,
-                                  w8_unpack_2_, w16_unpack_2_, sx2);
+                fc2_out = run_mat(blk.fc2, bdev, nullptr, nullptr, y_buf_, nb, false, fc2_unpack, /*defer=*/true,
+                                  fc2_w8, fc2_w16, sx2);
             } else {
                 dit_rows::rows16(dit_rows::SwiGlu{fc1_out, kInter}, nb, kInter, h16_, rs_, s_);
-                fc2_out = run_mat(blk.fc2, bdev, h16_, rs_, y_buf_, nb, false, r0 == 0, /*defer=*/true, w8_unpack_2_,
-                                  w16_unpack_2_);
+                fc2_out = run_mat(blk.fc2, bdev, h16_, rs_, y_buf_, nb, false, fc2_unpack, /*defer=*/true, fc2_w8,
+                                  fc2_w16);
             }
             gate_add_tagged(x_bf16_ + r0 * kHidden, fc2_out, mod_dev_, mod_idx_dev_ + r0, nb, kHidden, 5, s_);
         }

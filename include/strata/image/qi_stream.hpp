@@ -92,6 +92,9 @@ public:
     void set_prepare(std::function<void(int, uint8_t*)> prepare) { prepare_ = std::move(prepare); }
     /// Frees every layer's device region and the slots (the budget stays, the layers come back on use).
     void drop();
+    /// Frees at least `bytes` of device memory (slots first, then loaded resident layers from the back) without
+    /// allocating; the next configure() restores the slots and keeps untrimmed resident layers loaded.
+    void trim(uint64_t bytes);
     /// Frees the streamed layers' homes (the engine's cache let go: their RAM back for the other engines); taken again
     /// as the layers stream.
     void drop_homes();
@@ -108,6 +111,7 @@ private:
         std::vector<Span> spans;
         uint64_t bytes = 0;
         uint8_t* d = nullptr;      // resident copy
+        bool resident = false;     // selected to stay resident by configure()
         bool loaded = false;
         bool res_queued = false;   // resident prefetch queued in worker (under mu_)
         bool res_issued = false;   // resident copy queued on copy_ (under mu_)
@@ -136,6 +140,7 @@ private:
     void fill(Slot& s, int i);              // the worker: host -> (home or relay ->) slot
     void worker();
     int slot_of(int i) const;
+    int next_streamed(int after) const;
     void request(int i);
     void choose_source(Slot& s);            // measured on the largest streamed layer, into the process's choice
     void start_homes();                     // the streamed layers' homes taken on homes_thread_
@@ -144,7 +149,7 @@ private:
     void free_homes(int lo, int hi);        // the homes of layers lo .. hi - 1
 
     std::vector<Layer> layers_;
-    uint64_t budget_ = 0, max_bytes_ = 0, allocation_extra_ = 0;
+    uint64_t budget_ = 0, max_bytes_ = 0, slot_bytes_ = 0, allocation_extra_ = 0;
     int resident_ = 0;
     int min_slots_ = 2, slot_count_ = 0;
     bool streaming_ = false, allocation_measured_ = false;

@@ -513,7 +513,9 @@ bool PH3ImageVae::open(const std::string& path, void* stream, std::string& err, 
             return false;
         }
         dec_is_int8_ = file_->has_matrix_quant("decoder.transformer_blocks.0.attn.to_qkv.weight");
-        use_w8_ = !dry_ && dec_is_int8_ && strata::env_get("NO_W8A8") == nullptr && prefill::Gemm::i8_usable(stream);
+        const bool w8_ok = dec_is_int8_ && strata::env_get("NO_W8A8") == nullptr && stream != nullptr &&
+                           prefill::Gemm::i8_usable(stream);
+        use_w8_ = !dry_ && w8_ok;
 
         // Read latents_mean / latents_std (present in file, fallback to vae.py constants)
         if (file_->tensors().find("latents_mean") != nullptr) read_f32_vec(*file_, "latents_mean", latents_mean_);
@@ -526,7 +528,7 @@ bool PH3ImageVae::open(const std::string& path, void* stream, std::string& err, 
         read_f32_vec(*file_, "post_quant_conv.bias", post_quant_b_);
 
         // Estimate decoder & encoder VRAM sizes
-        dec_weight_bytes_ = use_w8_ ? (2314ull << 20) : (4615ull << 20);
+        dec_weight_bytes_ = w8_ok ? (2314ull << 20) : (4615ull << 20);
         enc_weight_bytes_ = 360ull << 20;   // kt=2 FP16 slice (1/3 of 688 MiB F32 -> ~115 MiB weights + scratch)
 
         if (!dry_ && !gemm_.init(stream, 0, err)) return false;
