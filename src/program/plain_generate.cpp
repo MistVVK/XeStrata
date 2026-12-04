@@ -2790,6 +2790,22 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (strata::env_auto("STATE_HASH") == 1) model.log_state_hash(n_end);
         const char* finish = "length";
         long long produced = 0;
+        // Early Prefill Token #1 emit: validate and flush the first token immediately before CPU drafter
+        // prompt ingestion and GPU spec_start() drafting, minimizing TTFT while preventing double emission.
+        bool first_emitted = false;
+        if (ok && !req_prefill && !model.nonfinite_logits()) {
+            if (!picked(next)) {
+                err = cerr;
+                ok = false;
+            } else {
+                std::printf("T %d\n", next);
+                lp_line(next);
+                std::fflush(stdout);
+                first_emitted = true;
+            }
+        }
+        const bool done_after_first =
+            first_emitted && (max_new <= 1 || std::find(eos.begin(), eos.end(), next) != eos.end());
         // with drafts: a window emits the accepted drafts and the token after them, sent one by one; the state holds
         // every one of them but the last, as `live` does.  Under sampling too: a window's row t draws with the counter
         // of its position, as a token a window would, and keeps a draft only where it equals that pick, so the text
@@ -2823,43 +2839,43 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         const double d2_conf = opt.draft_conf > 0.0
                                    ? opt.draft_conf
                                    : (model.spec().n_expert == 0 ? 0.0 : strata::spec::df2_default_conf(model.slots()));
-        if (spec && sfx_active) {
+        if (spec && !done_after_first && sfx_active) {
             sfx.reset();
             sfx.append(ids.data(), ids.size());
             sfx.append(next);
         }
-        if (spec && ngram_on) {
+        if (spec && !done_after_first && ngram_on) {
             ngram_chain.reset();
             ngram_chain.ingest(ids.data(), (int64_t) ids.size());
             ngram_chain.append(next);
         }
-        if (spec && copy_edit_on) {
+        if (spec && !done_after_first && copy_edit_on) {
             copy_edit.reset(ids.data(), ids.size(), (int) std::min<int64_t>(max_new + 64, ctx));
             copy_edit.append(next);
         }
-        if (spec && strata::spec::OmegaTreeBuilder::enabled()) {
+        if (spec && !done_after_first && strata::spec::OmegaTreeBuilder::enabled()) {
             omega.reset(ids.data(), ids.size());
             omega.observe_committed(next);
         }
-        if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
+        if (spec && !done_after_first && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
         std::vector<int32_t> pend;
         size_t at = 0;
         std::vector<uint32_t> script_rows;   // the script guard's masks for a spec window's rows
-        if (spec && script.active())
+        if (spec && !done_after_first && script.active())
             model.set_window_masks([&](const int32_t* win, int T, std::string& e) {
                 script_rows.resize(std::max(script_rows.size(), (size_t) T * (size_t) script.words()));
                 return model.set_allowed_rows(script.fill(win, T, script_rows.data(), false) ? script_rows.data()
                                                                                               : nullptr, T, e);
             });
         int64_t reply_ck = (int64_t) live.size();   // --reply-checkpoint-every: where the last one was taken
-        if (ok && !req_prefill && !picked(next)) {
-            err = cerr;
-            ok = false;
-        }
         while (ok && !req_prefill && !model.nonfinite_logits()) {
-            std::printf("T %d\n", next);
-            lp_line(next);
-            std::fflush(stdout);
+            if (!first_emitted) {
+                std::printf("T %d\n", next);
+                lp_line(next);
+                std::fflush(stdout);
+            } else {
+                first_emitted = false;
+            }
             ++produced;
             strata::core::progress_at("decoding", (int64_t) produced);
             strata::core::progress_beat();
@@ -2965,8 +2981,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 const int64_t p0 = model.pending_pos();
                 const int32_t pending = next;
                 bool ran_tree = false;
-                if (sp.greedy && !script.active() && !used_hybrid_copy && strata::spec::OmegaTreeBuilder::enabled() &&
-                    model.tree_verify_supported() && room_rows > 1) {
+                if ((sp.greedy || sp.temperature > 0.0f) && !script.active() && !used_hybrid_copy &&
+                    strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() && room_rows > 1) {
                     const int32_t* alt = (!used_ce && !ce.tokens.empty()) ? ce.tokens.data() : nullptr;
                     const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), df2_cap - 1) : 0;
                     strata::spec::SpecTree tree;
@@ -3234,8 +3250,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         ext_cnt = n_ext;
                         ext_ptr = ext.data();
                     }
-                    if (sp.greedy && !script.active() && !used_hybrid_copy && strata::spec::OmegaTreeBuilder::enabled() &&
-                        model.tree_verify_supported() && room_rows > 1) {
+                    if ((sp.greedy || sp.temperature > 0.0f) && !script.active() && !used_hybrid_copy &&
+                        strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() && room_rows > 1) {
                         const std::vector<int32_t>& mtp_d = model.pending_drafts();
                         const int32_t* prim = !mtp_d.empty() ? mtp_d.data() : ext_ptr;
                         const int n_prim = !mtp_d.empty() ? std::min((int) mtp_d.size(), wd) : ext_cnt;
@@ -3344,7 +3360,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         model.set_window_masks({});   // (it holds this request's locals)
         // --pipeline-windows 2: a guessed window ahead of the reply is given back before the state is used again
-        if (ok && spec && !model.spec_end(err)) ok = false;
+        if (ok && spec && !done_after_first && !model.spec_end(err)) ok = false;
         if (model.nonfinite_logits()) {
             if (!recover_nonfinite(true, err)) {
                 std::printf("FATAL expert L1 repair failed: %s\n", err.c_str());
