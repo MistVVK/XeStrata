@@ -47,16 +47,18 @@ namespace syclex = sycl::ext::oneapi::experimental;
 namespace xe = strata::kernels::xe;
 using namespace xe_detail;
 
-bool ab_flag_enabled(const char* name) noexcept {
+bool ab_flag_enabled(const char* name, bool def = true) noexcept {
+    if (const char* v = strata::env_get(name); v != nullptr && v[0] != '\0') {
+        return !(v[0] == '0' && v[1] == '\0');
+    }
     if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] == '0' && all[1] == '\0') {
         return false;
     }
-    const char* v = strata::env_get(name);
-    return v == nullptr || v[0] == '\0' || !(v[0] == '0' && v[1] == '\0');
+    return def;
 }
 
 bool ab_iqr_stream_enabled() noexcept {
-    static const bool on = ab_flag_enabled("AB_IQR_STREAM");
+    static const bool on = ab_flag_enabled("AB_IQR_STREAM", false);
     return on;
 }
 

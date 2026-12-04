@@ -42,11 +42,10 @@ void finish_launch(void* stream, const sycl::event& e, const char* what) {
 
 bool ab_iqr_stream_enabled() noexcept {
     static const bool on = [] {
-        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] == '0' && all[1] == '\0') {
-            return false;
+        if (const char* v = strata::env_get("AB_IQR_STREAM"); v != nullptr && v[0] != '\0') {
+            return !(v[0] == '0' && v[1] == '\0');
         }
-        const char* v = strata::env_get("AB_IQR_STREAM");
-        return v == nullptr || v[0] == '\0' || !(v[0] == '0' && v[1] == '\0');
+        return false;
     }();
     return on;
 }

@@ -351,11 +351,13 @@ sycl::event launch_mmvf_multi_vec(sycl::queue& q, const float* x, int64_t ldx, c
 
 bool ab_slm_router_enabled() noexcept {
     static const bool on = [] {
+        if (const char* v = strata::env_get("AB_SLM_ROUTER"); v != nullptr && v[0] != '\0') {
+            return !(v[0] == '0' && v[1] == '\0');
+        }
         if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] == '0' && all[1] == '\0') {
             return false;
         }
-        const char* v = strata::env_get("AB_SLM_ROUTER");
-        return v == nullptr || v[0] == '\0' || !(v[0] == '0' && v[1] == '\0');
+        return true;
     }();
     return on;
 }
