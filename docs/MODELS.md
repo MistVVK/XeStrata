@@ -110,6 +110,7 @@ default.
 | Model | Parameters | RAM / VRAM guideline | Notes |
 | --- | --- | --- | --- |
 | **SenseNova-Loop-9B (QSA)** | 9B (dense, 32L x 56 passes) | Q5_K_M on 20 GB VRAM | **`[Vision]`**, 512K context, Apache-2.0; #3 default recommendation; official QSA GGUF + Twindex `.twx` |
+| **Qwen4-35B-A3B** | 35B (3B active, 40L, 256 experts) | 16-46 GB RAM (30 GB for `UD-Q4_K_XL`; all experts fit on a 32 GB GPU) | **`[Vision]`**, 256K context, Apache-2.0 (`qwen4exp`: PLE + GDN + QSA + HC); [Unsloth GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) + dedicated MTP + [Twindex `.twx`](https://huggingface.co/MistVVK/Qwen4-35B-A3B-Twindex) |
 | **Usuzumi-Inkling-2-Mini-A2.5B (v2)** | MoE (CED-MoE) | 8 GB RAM + VRAM | Manual-only, Apache-2.0, **`[Vision]`**; `CED theta=0.22` + Coda-Preserving LLKV + QSA v3 ON (pre-abliterated, `cvec` skipped) |
 | **ERNIE-5.5** | MoE | 3-tier NVMe streaming | Manual-only; Maya-XS/S/M (Maya-GGUF + DSpark), IndrasMirror (10-shard abliterated GGUF), official MXFP4 safetensors |
 | **Edge0** | 145B / 120B (Latent MoE) | 86-105 GB disk | Manual-only (`--family edge0 --agree-edge0`); **`[Vision]`** + refusal-removal `cvec` ON |

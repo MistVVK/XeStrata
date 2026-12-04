@@ -89,9 +89,9 @@ systems, setup picks the first model that fits in this order:
 | 3 | **SenseNova-Loop-9B (QSA)** | 9B (dense) | Vision support; Q5_K_M on a 20 GB card |
 | 4 | **Qwen3.5-2B** | 2B (dense) | Small GPU or CPU-only PC |
 
-Inkling-2-Mini, Usuzumi-Inkling-2-Mini-A2.5B (v2), ERNIE-5.5, GigaChat 4 37B-A4B, Edge0, Ornith-1.5, llm-jp-4.1,
-Qwen3.6-35B-A3B, Qwen3.5-9B/0.8B, GLM-5.3-Flash, local GGUFs (`--gguf`), and `image-only` mode are also supported. See
-**[docs/MODELS.md](docs/MODELS.md)** for the full catalog.
+Qwen4-35B-A3B, Inkling-2-Mini, Usuzumi-Inkling-2-Mini-A2.5B (v2), ERNIE-5.5, GigaChat 4 37B-A4B, Edge0, Ornith-1.5,
+llm-jp-4.1, Qwen3.6-35B-A3B, Qwen3.5-9B/0.8B, GLM-5.3-Flash, local GGUFs (`--gguf`), and `image-only` mode are also
+supported. See **[docs/MODELS.md](docs/MODELS.md)** for the full catalog.
 
 - **Image generation, editing, and SVG (optional):** Qwen-Image-2.1, Mage-Flow, MageTrail, HunyuanImage 3.0,
   MOSS-Image, Anima, P-H3-Image, Nemotron-Labs-Image-30B-A3B, and **Unlimited-SVG** in Tools

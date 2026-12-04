@@ -75,7 +75,7 @@ AMD GPU の prefill 密行列積は ROCm の rocBLAS / hipBLASLt を使うため
 | 3 | **SenseNova-Loop-9B (QSA)** | 9B（密） | 画像入力対応。20 GB GPU で Q5_K_M |
 | 4 | **Qwen3.5-2B** | 2B（密） | 小容量 GPU・CPU 専用環境向け |
 
-ほかに Inkling-2-Mini、Usuzumi-Inkling-2-Mini-A2.5B (v2)、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Ornith-1.5、llm-jp-4.1、Qwen3.6-35B-A3B、Qwen3.5-9B/0.8B、GLM-5.3-Flash、手元の GGUF（`--gguf`）、およびテキストモデルなしの `image-only` モードを選べます。全モデルのスペック表は **[docs/MODELS.ja.md](docs/MODELS.ja.md)** を参照してください。
+ほかに Qwen4-35B-A3B、Inkling-2-Mini、Usuzumi-Inkling-2-Mini-A2.5B (v2)、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Ornith-1.5、llm-jp-4.1、Qwen3.6-35B-A3B、Qwen3.5-9B/0.8B、GLM-5.3-Flash、手元の GGUF（`--gguf`）、およびテキストモデルなしの `image-only` モードを選べます。全モデルのスペック表は **[docs/MODELS.ja.md](docs/MODELS.ja.md)** を参照してください。
 
 - **画像生成・編集・SVG（任意）**: Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima、P-H3-Image、Nemotron-Labs-Image-30B-A3B、Tools タブの **Unlimited-SVG**（[docs/IMAGE.ja.md](docs/IMAGE.ja.md)）。
 - **翻訳（任意）**: PLaMo 3 Translate（2B / 0.8B / 8B、既定は RAM に応じて自動選択。[docs/TRANSLATE.ja.md](docs/TRANSLATE.ja.md)）。
