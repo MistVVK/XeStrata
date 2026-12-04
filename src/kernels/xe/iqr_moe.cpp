@@ -728,6 +728,40 @@ struct MoeRunMapKernel {
     }
 };
 
+struct MoeGatherActKernel {
+    static constexpr int kWg = 256;
+    const int8_t* xq_in;
+    const float* xs_in;
+    const int32_t* sorted_slots;
+    int8_t* xq_out;
+    float* xs_out;
+    uint32_t hidden;
+    uint32_t x_ngrp;
+    uint32_t top_k;
+
+    [[sycl::reqd_work_group_size(kWg)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t sr = static_cast<uint32_t>(it.get_group(0));
+        const uint32_t tid = static_cast<uint32_t>(it.get_local_id(0));
+        const int32_t sl = sorted_slots[sr];
+        const bool valid = sl >= 0;
+        const uint32_t tok = valid ? (static_cast<uint32_t>(sl) / top_k) : 0u;
+
+        const uint32_t vec_n = hidden >> 4;
+        auto* dst_q = reinterpret_cast<sycl::uint4*>(xq_out + static_cast<size_t>(sr) * hidden);
+        const auto* src_q = reinterpret_cast<const sycl::uint4*>(xq_in + static_cast<size_t>(tok) * hidden);
+        for (uint32_t i = tid; i < vec_n; i += static_cast<uint32_t>(kWg)) {
+            dst_q[i] = valid ? src_q[i] : sycl::uint4(0u);
+        }
+
+        float* dst_s = xs_out + static_cast<size_t>(sr) * x_ngrp;
+        const float* src_s = xs_in + static_cast<size_t>(tok) * x_ngrp;
+        for (uint32_t i = tid; i < x_ngrp; i += static_cast<uint32_t>(kWg)) {
+            dst_s[i] = valid ? src_s[i] : 0.0f;
+        }
+    }
+};
+
 // ============================================================================
 // 2. Direct Decode Split-K 0-LUT DP4a MoE GEMV (T = 1..16)
 // ============================================================================
@@ -3372,17 +3406,38 @@ void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeig
                                            n_expert});
     }
 
-    MoeSortedRoute r_gu{sorted_slots, expert_off, n_slots, top_k, top_k, false, false};
+    const size_t xq_sorted_b = align256(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden));
+    const size_t xs_sorted_b = align256(static_cast<size_t>(n_slots) * x_ngrp * sizeof(float));
+    const size_t dn_out_b = align256(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden) * elem_b);
+    const bool pre_gather_gu = (xq_sorted_b + xs_sorted_b <= dn_out_b) &&
+                               ((reinterpret_cast<uintptr_t>(xq) & 15u) == 0u) && ((hidden & 15) == 0);
+    const int8_t* gu_xq = xq;
+    const float* gu_xs = xs;
+    if (pre_gather_gu) {
+        // Reuse dn_out (unused until the down-projection) to stage sorted activations for contiguous gate/up K-loop reads.
+        auto* xq_sorted = static_cast<int8_t*>(dn_out);
+        auto* xs_sorted = reinterpret_cast<float*>(static_cast<uint8_t*>(dn_out) + xq_sorted_b);
+        q.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(n_slots) * MoeGatherActKernel::kWg, MoeGatherActKernel::kWg),
+            MoeGatherActKernel{xq, xs, sorted_slots, xq_sorted, xs_sorted, static_cast<uint32_t>(hidden),
+                               static_cast<uint32_t>(x_ngrp), static_cast<uint32_t>(top_k)});
+        gu_xq = xq_sorted;
+        gu_xs = xs_sorted;
+    }
+
+    MoeSortedRoute r_gu{sorted_slots, expert_off, n_slots, top_k, top_k, pre_gather_gu, false};
     MoeSortedRoute r_dn{sorted_slots, expert_off, n_slots, top_k, top_k, true, false};
     if constexpr (BF16_IO) {
-        launch_moe_sorted_impl(gu, xq, xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows, run_map_scr, stream);
+        launch_moe_sorted_impl(gu, gu_xq, gu_xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows, run_map_scr,
+                               stream);
         launch_moe_act_had_quant_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q, h_s,
                                             stream, row_expert, n_expert, gu.res_slot, gu.fallback_blobs);
         launch_moe_sorted_impl(dn, h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden, run_map_scr, stream);
         launch_moe_combine_impl<true>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out, stream,
                                       slot_map, shared, shared_gate, add_out, n_expert, dn.res_slot, dn.fallback_blobs);
     } else {
-        launch_moe_sorted_impl(gu, xq, xs, r_gu, static_cast<float*>(gu_out), nullptr, gu_rows, run_map_scr, stream);
+        launch_moe_sorted_impl(gu, gu_xq, gu_xs, r_gu, static_cast<float*>(gu_out), nullptr, gu_rows, run_map_scr,
+                               stream);
         launch_moe_act_had_quant_impl<false>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q, h_s,
                                              stream, row_expert, n_expert, gu.res_slot, gu.fallback_blobs);
         launch_moe_sorted_impl(dn, h_q, h_s, r_dn, static_cast<float*>(dn_out), nullptr, hidden, run_map_scr, stream);
