@@ -890,7 +890,10 @@ void DraftPolicy::take_over_passive() {
             else if (cost_n_[(size_t) k][(size_t) t] > 0 && cost_[(size_t) k][(size_t) t] > 0.0) v = cost_[(size_t) k][(size_t) t];   // live now
             else {
                 bk_ = k;
+                const bool mp = mono_policy_;
+                mono_policy_ = false;
                 v = cost_ms(t);   // never measured: the policy's own prior, as without a table
+                mono_policy_ = mp;
                 bk_ = bk_was;
             }
             if (!(v > 0.0)) v = t > 1 ? learned_[(size_t) k][(size_t) t - 1] : 1.0;
