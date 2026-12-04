@@ -121,15 +121,22 @@ def dequantize(raw: np.ndarray, type_name: str) -> np.ndarray:
     return quants.dequantize(raw, Q[type_name]).astype(np.float32).reshape(-1)
 
 
+def f32_to_bf16_bytes(values: np.ndarray) -> bytes:
+    from _paths import add_gguf_py
+    add_gguf_py()
+    from gguf import GGMLQuantizationType as Q, quants
+    if not np.isfinite(values).all():
+        raise ValueError("cannot convert non-finite weights to BF16")
+    # ggml's round-to-nearest-even conversion, including correct halfway rounding.
+    return quants.quantize(values, Q.BF16).tobytes()
+
+
 def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
     from _paths import add_gguf_py
     add_gguf_py()
     from gguf import GGMLQuantizationType as Q, quants
     values = quants.dequantize(raw, Q[type_name])
-    if not np.isfinite(values).all():
-        raise ValueError("cannot convert non-finite weights to BF16")
-    # ggml's round-to-nearest-even conversion, including correct halfway rounding.
-    return quants.quantize(values, Q.BF16).tobytes()
+    return f32_to_bf16_bytes(values)
 
 
 def f16_values(values: np.ndarray, name: str) -> np.ndarray:
@@ -229,6 +236,84 @@ def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
 
+def layer_index_of(name: str) -> int | None:
+    m = re.match(r"^blk\.(\d+)\.", name)
+    return int(m.group(1)) if m else None
+
+
+def trunk_layer_count(model: Model) -> int | None:
+    """Trunk layer count when the GGUF also bundles nextn/MTP layers (block_count - nextn_predict_layers)."""
+    meta = model.files[0].metadata
+    arch = str(meta.get("general.architecture", "qwen4exp"))
+    bc = meta.get(f"{arch}.block_count")
+    nextn = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+    if bc is not None and nextn > 0:
+        return int(bc) - nextn
+    return None
+
+
+def fused_split_spec(name: str, ne1: int, meta: dict):
+    """Fused Qwen4 trunk tensor -> ((dst1, rows1), (dst2, rows2)), or None for ordinary tensors."""
+    m = re.match(r"^(blk\.\d+\.)(.+)$", name)
+    if not m:
+        return None
+    pfx, tail = m.group(1), m.group(2)
+    arch = str(meta.get("general.architecture", "qwen4exp"))
+    if tail == "attn_qkv_gate.weight":
+        n_group = int(meta.get(f"{arch}.ssm.group_count", 16))
+        d_state = int(meta.get(f"{arch}.ssm.state_size", 128))
+        d_inner = int(meta.get(f"{arch}.ssm.inner_size", 0))
+        conv_dim = 2 * n_group * d_state + d_inner
+        if d_inner <= 0 or conv_dim + d_inner != ne1:
+            raise ValueError(f"{name}: shape ne1={ne1} disagrees with conv_dim({conv_dim}) + inner({d_inner})")
+        return (pfx + "attn_qkv.weight", conv_dim), (pfx + "attn_gate.weight", d_inner)
+    if tail in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+        hc = int(meta.get(f"{arch}.hyper_connection.count", 4))
+        lr = int(meta.get(f"{arch}.hyper_connection.low_rank", 0))
+        if lr <= 0 or lr + hc != ne1:
+            raise ValueError(f"{name}: shape ne1={ne1} disagrees with hc_lr({lr}) + hc({hc})")
+        stem = tail[:-len("_down_inject.weight")]
+        return (pfx + stem + "_down.weight", lr), (pfx + stem + "_inject.weight", hc)
+    if tail == "ssm_beta_alpha.weight":
+        v_heads = int(meta.get(f"{arch}.ssm.time_step_rank", 0))
+        if v_heads <= 0 or 2 * v_heads != ne1:
+            raise ValueError(f"{name}: shape ne1={ne1} disagrees with 2 * time_step_rank({v_heads})")
+        # Upstream llama.cpp qwen4exp stores beta in rows [0..v_heads) and alpha in [v_heads..2*v_heads).
+        return (pfx + "ssm_beta.weight", v_heads), (pfx + "ssm_alpha.weight", v_heads)
+    return None
+
+
+def convert_values(name: str, type_name: str, values: np.ndarray, compat_bf16: bool):
+    """Convert already-dequantized float32 values to FORM[name] (used when splitting fused tensors)."""
+    form = form_of(name)
+    if form is None:
+        return "2", values.astype("<f4").tobytes(), values.size * 4, None
+    rec = {"src_type": type_name, "dst_type": form}
+    if form == "BF16":
+        u = values.view(np.uint32) if type_name == "F32" else None
+        if u is not None and not np.count_nonzero(u & 0xFFFF):
+            if not np.isfinite(values).all():
+                return f"{name} is F32 with non-finite values; refused rather than converted"
+            data = (u >> 16).astype("<u2").tobytes()
+            rec.update(method="f32->bf16: the values are BF16's (low 16 bits zero)", exact=True, max_abs_err=0.0)
+            return "4", data, len(data), rec
+        if not compat_bf16:
+            what = "F32 with values that are not BF16" if type_name == "F32" else type_name
+            return f"{name} is {what}, but the engine requires BF16; use --compat-bf16 (rounds to nearest-even)"
+        data = f32_to_bf16_bytes(values)
+        got = (np.frombuffer(data, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
+        rec.update(method="dequantize->bf16 round-to-nearest-even (--compat-bf16)" if type_name not in FLOAT else
+                   "%s->bf16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
+        rec.update(exact=bool(np.array_equal(got, values)),
+                   max_abs_err=float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0)
+        return "4", data, len(data), rec
+    if form == "F32":
+        data = values.astype("<f4").tobytes()
+        rec.update(method="%s->f32 widening" % type_name.lower(), exact=True, max_abs_err=0.0)
+        return "2", data, len(data), rec
+    return f"{name}: unsupported split target form {form}"
+
+
 def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     """The pack form of one tensor the engine reads from dense.bin: (kind, stored bytes, destination bytes,
     record or None), or an error string.  `record` describes a conversion for conversions.json."""
@@ -280,21 +365,36 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    meta = model.files[0].metadata
+    trunk = trunk_layer_count(model)
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
+        li_ = layer_index_of(t.name)
+        if trunk is not None and li_ is not None and li_ >= trunk:
+            continue
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
+        ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        try:
+            split = fused_split_spec(name, ne1, meta)
+        except ValueError as e:
+            print(str(e))
+            return 1
         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
         # --compat-bf16 to dequantize - except the native PLE key encodings
-        form = form_of(name)
-        native = t.type_name not in FLOAT and (form is None or (
-            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+        if split is not None:
+            form = form_of(split[0][0])
+            native = t.type_name not in FLOAT and form is None
+        else:
+            form = form_of(name)
+            native = t.type_name not in FLOAT and (form is None or (
+                name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
         if t.type_name not in FLOAT and not native and not compat_bf16:
             problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        todo.append((name, g, t, mm, p, native, split))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -307,14 +407,56 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     converted: list[dict] = []
     records: list[dict] = []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
+        for name, g, t, mm, p, native, split in todo:
             ne0 = int(t.shape[0])
             ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
             if native:
-                served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                if split is not None:
+                    for dst_name, dst_rows in split:
+                        served += 1
+                        rows.append([dst_name, "0", "0", "0", "0", "0", "0", str(ne0), str(dst_rows),
+                                     "8", "0", "32"] + ["0"] * 7)
+                else:
+                    served += 1
+                    rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
+            if split is not None:
+                try:
+                    vals = dequantize(raw, t.type_name).reshape(ne1, ne0)
+                except ValueError as e:
+                    print(str(e))
+                    fo.close()
+                    (out / "dense.bin.tmp").unlink(missing_ok=True)
+                    return 1
+                src_sha = hashlib.sha256(raw.tobytes()).hexdigest()
+                row_off = 0
+                for dst_name, dst_rows in split:
+                    part = np.ascontiguousarray(vals[row_off:row_off + dst_rows]).reshape(-1)
+                    row_off += dst_rows
+                    try:
+                        got = convert_values(dst_name, t.type_name, part, compat_bf16)
+                    except ValueError as e:
+                        got = str(e)
+                    if isinstance(got, str):
+                        print(got)
+                        fo.close()
+                        (out / "dense.bin.tmp").unlink(missing_ok=True)
+                        return 1
+                    kind, data, dst_bytes, rec = got
+                    if rec is not None:
+                        rec = {"name": dst_name, "source_name": name, "shard": p.name, **rec,
+                               "source_sha256": src_sha}
+                        records.append(rec)
+                        if "--compat-bf16" in rec["method"]:
+                            converted.append({"name": dst_name, "source_type": t.type_name, "bytes": len(data)})
+                    rows.append([dst_name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes),
+                                 str(ne0), str(dst_rows), "0", "0", "1"] + ["0"] * 7)
+                    fo.write(data)
+                    pad = (-len(data)) % ALIGN
+                    fo.write(b"\0" * pad)
+                    at += len(data) + pad
+                continue
             try:
                 got = convert(name, t.type_name, raw, compat_bf16)
             except ValueError as e:
@@ -443,7 +585,8 @@ def expert_layout(model: Model, src: pathlib.Path):
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
-    n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+    trunk = trunk_layer_count(model)
+    n_layers = trunk if trunk is not None else (1 + max(int(n.split(".")[1]) for n in exps))
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % li].shape[1]) != n_expert for li in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"

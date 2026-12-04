@@ -6784,8 +6784,10 @@ class Service:
         # Qwen3.5-9B template thinks only when enable_thinking is given true (the others think unless it is false)
         kwargs = {"enable_thinking": True, **kwargs}
         effort = kwargs.get("reasoning_effort")
-        off = kwargs.get("enable_thinking") is False
-        if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
+        qwen4 = getattr(self.template, "qwen4_efforts", False)
+        off = kwargs.get("enable_thinking") is False or (qwen4 and effort == "off")
+        default_efforts = (None, "", "high") if qwen4 else (None, "", "xhigh", "high")
+        if not self.effort_end or (not off and effort in default_efforts):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "reasoning")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
@@ -6793,7 +6795,13 @@ class Service:
         mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
         if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
             return full
-        tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
+        if off:
+            tail = ""
+        elif qwen4:
+            q_effort = effort if effort in ("xhigh", "high", "low") else "high"
+            tail = EFFORT_TURN.format(f"Reasoning effort is set to {q_effort}.")
+        else:
+            tail = EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True, *, forced: bool = False) -> list[int]:
@@ -7244,10 +7252,12 @@ class Service:
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when there)."""
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
             effort = kwargs.get("reasoning_effort")
-            off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
+            qwen4 = getattr(self.template, "qwen4_efforts", False)
+            off = kwargs.get("enable_thinking") is False or (qwen4 and effort == "off")
+            default_efforts = (None, "", "high") if qwen4 else (None, "", "xhigh", "high")
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "reasoning")}
                   if self.effort_end and (getattr(self, "inkling", False) or off
-                                          or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+                                          or effort not in default_efforts) else dict(kwargs))
             kw["add_generation_prompt"] = False
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
@@ -14480,7 +14490,7 @@ def card_family(cfg: dict) -> str | None:
         return ernie5_5_kind.ARCH
     if "inkling" in name:
         return "inkling2_loop"
-    if name.startswith(("qwen3.8", "swift")) or "gyro" in name:
+    if name.startswith(("qwen3.8", "qwen4", "swift")) or "gyro" in name:
         return "qwen4exp"
     if name.startswith("qwen3.5") and ("uncensored" in name or "-hauhaucs-" in name):
         return "hauhaucs"

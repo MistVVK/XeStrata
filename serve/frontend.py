@@ -101,6 +101,9 @@ class ChatTemplate:
         self.inkling = "<|content_invoke_tool_json|>" in self.source
         # GigaChat 4's template switches reasoning with `reasoning` (default True) rather than `enable_thinking`
         self.reasoning_switch = "if reasoning is not defined" in self.source
+        # Qwen4's template accepts ('xhigh', 'high', 'low', 'off') with 'high' default and rejects 'medium' or
+        # conflicting enable_thinking / reasoning_effort pairs.
+        self.qwen4_efforts = "('xhigh', 'high', 'low', 'off')" in self.source
         self.caps = self._detect_caps()
         self.thinking = self._thinking_levels()
 
@@ -117,6 +120,8 @@ class ChatTemplate:
             return {"levels": ["none", "low", "high", "max"], "default": "max"}
         if self.harmony:
             return {"levels": ["none", "low", "medium", "high"], "default": "medium"}
+        if self.qwen4_efforts:
+            return {"levels": ["none", "low", "high", "xhigh"], "default": "high"}
         if "reasoning_effort" in self.source:
             return {"levels": ["none", "low", "medium", "high"], "default": "high"}
         if "enable_thinking" in self.source or self.reasoning_switch:
@@ -159,6 +164,17 @@ class ChatTemplate:
             kwargs = {**kwargs, "reasoning_effort": {"low": "low", "medium": "high", "high": "high"}.get(str(effort))}
         elif self.harmony and kwargs.get("reasoning_effort") == "xhigh":   # Harmony's efforts: low, medium and high
             kwargs = {**kwargs, "reasoning_effort": "high"}
+        elif self.qwen4_efforts:
+            off = kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") in ("off", "none")
+            if off:
+                kwargs = {**kwargs, "enable_thinking": False, "reasoning_effort": "off"}
+            else:
+                effort = kwargs.get("reasoning_effort")
+                mapped = {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}.get(str(effort)) \
+                    if effort is not None else None
+                kwargs = {k: v for k, v in kwargs.items() if k != "reasoning_effort"}
+                if mapped is not None:
+                    kwargs["reasoning_effort"] = mapped
         if self.reasoning_switch and "reasoning" not in kwargs and "enable_thinking" in kwargs:
             kwargs = {**kwargs, "reasoning": kwargs["enable_thinking"] is not False}
         text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
