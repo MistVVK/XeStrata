@@ -403,8 +403,8 @@ void DraftPolicy::update_mono_model(int b, int verify_rows, int draft_steps, dou
 void DraftPolicy::rebuild_mono_table(int b) {
     const MonoCycleModel& m = mono_[(size_t) b];
     if (m.n <= 0.0) return;
-    double raw[kMaxT];
-    double wt[kMaxT];
+    double raw[kMaxT] = {};
+    double wt[kMaxT] = {};
     for (int t = 1; t <= kMaxT; ++t) {
         const double param = m.t_base + static_cast<double>(t - 1) * m.t_draft + verify_phi(t) * m.t_verify;
         const double nt = cost_n_[(size_t) b][(size_t) t];

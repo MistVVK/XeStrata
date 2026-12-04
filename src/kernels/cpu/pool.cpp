@@ -387,7 +387,7 @@ struct alignas(64) PoolWarmState {
     static constexpr int kHistSlots = 128;
     static constexpr size_t kPageBytes = 4096;
     static constexpr size_t kLineBytes = 64;
-    static constexpr size_t kPerWorkerBudget = 256 * 1024;
+    static constexpr size_t kPerWorkerBudget = size_t{256} * 1024u;
 
     struct HistEntry {
         uint64_t key = 0;
@@ -410,11 +410,13 @@ struct alignas(64) PoolWarmState {
     }
 
     void publish_targets(const WarmTarget* src, int n) {
-        const int m = (std::min)(n, kMaxTargets);
+        const int m = (src != nullptr && n > 0) ? (std::min)(n, kMaxTargets) : 0;
         const uint64_t s = seq.load(std::memory_order_relaxed);
         seq.store(s + 1, std::memory_order_release);
         count = m;
-        for (int i = 0; i < m; ++i) targets[i] = src[i];
+        if (src != nullptr) {
+            for (int i = 0; i < m; ++i) targets[i] = src[i];
+        }
         seq.store(s + 2, std::memory_order_release);
     }
 
