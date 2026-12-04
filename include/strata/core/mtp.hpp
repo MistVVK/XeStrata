@@ -323,7 +323,7 @@ private:
     double ema_drafts_ = 2.0;   // EMA of steps kept by `more`
     float* probs_ = nullptr;
     // device
-    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr, *ident_ = nullptr;
+    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr;
     int32_t* verify_ids_dev_ = nullptr;   ///< on-device verify pass token ID list [anchor, draft_0, ...]
     float *Rin_ = nullptr, *R_ = nullptr, *emb_ = nullptr, *en_ = nullptr, *e2_ = nullptr, *hn_ = nullptr, *h2_ = nullptr;
     float *mixed_ = nullptr, *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *bo_ = nullptr;

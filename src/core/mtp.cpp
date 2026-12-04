@@ -412,7 +412,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
-        ident_ = b.take<int32_t>(T * (uint64_t) cap_);
         Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
         emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
         hn_ = b.take<float>(T * HC * N); h2_ = b.take<float>(T * HC * N);
@@ -451,12 +450,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     real.base = (uint8_t*) arena_;
     carve(real);
     vram_ += count.used;
-    {
-        std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));
-        for (uint64_t t = 0; t < T; ++t)
-            for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
-        strata::gpu::copy(ident_, id.data(), id.size() * 4);
-    }
     cs_ = strata::gpu::stream_create();
     side_ = cs_ ? strata::gpu::stream_create() : nullptr;
     if (!cs_ || !side_) {
@@ -979,8 +972,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             else if (st_.kv_rot) fwht256_inplace_cuda(qc, NH, cs);
         }
         const QsaAttnPools pools = qsa_attn_pools(st_);
-        if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
-        qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        qsa_dense_attn_batch(qcur_, pools, step, cap_, s, attn_scratch_, attn_, T, cs, window_);
         if (st_.kv_i4r != 0) fwht_i4r(attn_, (int64_t) T * NH, (int) HD, true, cs);
         else if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         for (int t = 0; t < T; ++t)
