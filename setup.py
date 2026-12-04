@@ -198,6 +198,7 @@ HF_REVISIONS = {
     "StillDeadcode/qwen3.8-27b-iqr-v4": "e5f1b3ef70741d705a64a28b852acf3fcefcead7",                # 2026-12-01
     # Looped-Qwen3.8-Flash-Next adapter (alesha-pro, MIT) and Inkling-2-Mini IQR-V4 (.rad v2 by StillDeadcode)
     "alesha-pro/Looped-Qwen3.8-Flash-Next": "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec",            # 2026-12-02
+    "strata-engine/Qwen4-35B-A3B-Strata": "e41f3637798568c4e0f7844bf14c217bbbe0f69e",              # 2026-12-05
     "StillDeadcode/inkling-2-mini-iq4r-v4": "e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e",            # 2026-12-02
 }
 
@@ -472,6 +473,7 @@ MODEL_TERMS: dict[str, dict] = {
     "StillDeadcode/qwen3.8-27b-iqr-v4": {"license": "Apache License", "card": "apache-2.0"},
     "StillDeadcode/inkling-2-mini-iq4r-v4": {"license": "Apache License", "card": "apache-2.0"},
     "alesha-pro/Looped-Qwen3.8-Flash-Next": {"license": "MIT", "card": "mit"},
+    "strata-engine/Qwen4-35B-A3B-Strata": {"license": "Apache License", "card": "apache-2.0"},
     "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive": {
         "license": "Apache License",
         "card": "apache-2.0",
@@ -1849,6 +1851,14 @@ FAMILIES["qwen4-35b-a3b"] = {
     "pack_args": ["--compat-bf16"],
     "sha256": QWEN4_35B_SHARDS,
     "twindex": "qwen4-35b-a3b",
+    "loop_spec": (
+        "strata-engine/Qwen4-35B-A3B-Strata",
+        "Qwen4-35B-A3B",
+        {"Qwen4-35B-A3B-Loop.safetensors": (147355424,
+                                            "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2")},
+        "Qwen4-35B-A3B-Loop.safetensors",
+        "Qwen4-35B-A3B Loop adapter",
+    ),
     "license": "Apache-2.0: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
 }
 FAMILIES["image-only"] = {"title": "Image generation only (no LLM)",
@@ -3089,7 +3099,7 @@ ADDON_QSA_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen3
                    "inkling", "inkling-yasakani", "inkling-unsloth", "inkling-gsq-rco", "inkling-iqr-v4", "usuzumi"}
 ADDON_LOOP_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen38-iqr-v4",
                     "qwen", "unsloth", "gyro", "sync", "atomicchat", "swift", "sc117", "sc117-swift",
-                    "huihui-unsloth", "huihui-swift", "signal2"}
+                    "huihui-unsloth", "huihui-swift", "signal2", "qwen4-35b-a3b"}
 for _f, _d in FAMILIES.items():
     if _f in ADDON_QSA_BASES:
         _d["qsa_addon"] = True
@@ -3205,6 +3215,7 @@ for _kind, _repo in YASAKANI_REPOS.items():
 REPO_PINS[QWEN38_QSA_REPO] = QWEN38_QSA_FILES
 REPO_PINS[QWEN38_LOOP_REPO] = QWEN38_LOOP_FILES
 REPO_PINS[FLASH_LOOP_REPO] = FLASH_LOOP_FILES
+REPO_PINS["strata-engine/Qwen4-35B-A3B-Strata"] = FAMILIES["qwen4-35b-a3b"]["loop_spec"][2]
 
 
 # the translation models' GGUFs (serve/translate.py's MODELS), at HF_REVISIONS' commits: file -> (bytes, sha256)
@@ -6996,27 +7007,35 @@ def fetch_qwen38_adapters(models_root: Path, need_qsa: bool, need_loop: bool) ->
     return out
 
 
-def fetch_flash_loop(data: Path) -> Path:
-    """Fetch alesha-pro's Looped-Qwen3.8-Flash-Next adapter (MIT) into <data>/models/looped-flash-next/ once, checking
-    the pinned size and SHA-256; returns the checkpoint the engine's --loop-ckpt takes."""
-    folder = data / "models" / FLASH_LOOP_DIR
+def fetch_flash_loop(data: Path, fam: dict | None = None) -> tuple[Path, str]:
+    """Fetch a flash_loop adapter (Looped-Qwen3.8-Flash-Next or Qwen4-35B-A3B Loop) once, checking the pinned size
+    and SHA-256; returns `(checkpoint_path, label)`."""
+    spec = (fam or {}).get("loop_spec")
+    if spec:
+        repo, subdir, files, entry, label = spec
+    else:
+        repo, subdir, files, entry, label = (
+            FLASH_LOOP_REPO, FLASH_LOOP_DIR, FLASH_LOOP_FILES, "ckpt_final.safetensors",
+            "Looped-Qwen3.8-Flash-Next adapter",
+        )
+    folder = data / "models" / subdir
     folder.mkdir(parents=True, exist_ok=True)
-    for name, (size, sha) in FLASH_LOOP_FILES.items():
+    for name, (size, sha) in files.items():
         dst = folder / name
         if not dst.exists() or not done(dst):
-            download(hf(FLASH_LOOP_REPO) + name, dst, "Looped-Flash-Next adapter")
+            download(hf(repo) + name, dst, label)
         verify_sha256(dst, size, sha)
-    model_terms.fetch([FLASH_LOOP_REPO], say=warn, timeout=30, terms=MODEL_TERMS)
-    return folder / "ckpt_final.safetensors"
+    model_terms.fetch([repo], say=warn, timeout=30, terms=MODEL_TERMS)
+    return folder / entry, label
 
 
 def flash_loop_args(a, fam: dict) -> list[str]:
-    """The optional Looped adapter for a full Flash-Next model, including the pre-built Sync packs."""
+    """The optional Looped adapter for Flash-Next and Qwen4-35B-A3B models."""
     data = getattr(a, "data_folder", None)
     if not data or not fam.get("loop_addon") or getattr(a, "loop", None) == "off":
         return []
-    ckpt = fetch_flash_loop(Path(data))
-    ok("Looped reasoning: on (Looped-Qwen3.8-Flash-Next adapter)")
+    ckpt, label = fetch_flash_loop(Path(data), fam)
+    ok(f"Looped reasoning: on ({label})")
     return ["--loop-ckpt", str(ckpt), "--loop-passes", str(resolved_loop_passes(a, 2))]
 
 

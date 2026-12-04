@@ -2001,8 +2001,17 @@ class StrataEngine:
             keys += " route_prior=0"
         # "xestrata_draft": this request's drafter under the engine's --draft auto (a new field: no strata_ name)
         dr = sampling.get("xestrata_draft")
-        if isinstance(dr, str) and dr in ("mtp", "dflash2", "df2", "auto"):
+        if isinstance(dr, str) and dr in ("mtp", "dflash2", "df2", "auto", "off"):
             keys += f" draft={dr}"
+        lp = sampling.get("xestrata_loop_passes", sampling.get("loop_passes"))
+        if isinstance(lp, int) and not isinstance(lp, bool) and lp >= 1:
+            keys += f" loop_passes={lp}"
+        lco = sampling.get("loop_cd_omega")
+        if isinstance(lco, (int, float)) and not isinstance(lco, bool):
+            keys += f" loop_cd_omega={float(lco)!r}"
+        lct = sampling.get("loop_cd_thinking")
+        if isinstance(lct, bool):
+            keys += f" loop_cd_thinking={1 if lct else 0}"
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune = sampling.get("strata_tune")
         if isinstance(tune, dict):
@@ -7613,6 +7622,11 @@ class Service:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
         if isinstance(head_tokens, int) and head_tokens > 0 and "xestrata_head_tokens" not in (sampling or {}):
             sampling = {**(sampling or {}), "xestrata_head_tokens": head_tokens}
+        # Dual-coda Loop adapters with bypass_effort_off=1 bypass the recurrent passes when thinking/effort is off.
+        engine_info = getattr(self.engine, "info", None) or {}
+        if (not thinking and engine_info.get("loop_bypass_effort_off") == 1 and
+                "loop_passes" not in (sampling or {}) and "xestrata_loop_passes" not in (sampling or {})):
+            sampling = {**(sampling or {}), "xestrata_loop_passes": 1}
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
