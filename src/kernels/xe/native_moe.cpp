@@ -47,7 +47,7 @@ inline float combine(Part part, const float* w, int k, const float* shared, cons
     }
     if (shared) {
         float sv = *shared;
-        if (gate) sv = sv * (1.0f / (1.0f + sycl::exp(-*gate)));   // sigmoid_scale_rows, rounded before the add
+        if (gate) sv = sv * (1.0f / (1.0f + sycl::native::exp(-*gate)));   // sigmoid_scale_rows, rounded before the add
         sum += sv;
     }
     return sum;
@@ -60,7 +60,7 @@ sycl::event launch(sycl::queue& queue, const float* parts, const float* weights,
                    const int32_t* slot = nullptr, bool add_out = false) {
     static const bool vec_on = strata::env_auto("EXPERT_STREAM_OVERLAP") != 0;
     const auto a16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
-    if (vec_on && n_tok >= 4 && (n_embd & 3) == 0 && k <= 16 && a16(parts) && a16(output) &&
+    if (vec_on && n_tok >= 1 && (n_embd & 3) == 0 && k <= 16 && a16(parts) && a16(output) &&
         (!shared || a16(shared))) {
         // E5: 1 work-group per token, caching per-token slot/weights/gate in SLM once (instead of n_embd times) and
         // streaming parts/shared/output with 16-byte float4 loads/stores in bit-exact ggml multiply-then-add order.
@@ -72,7 +72,7 @@ sycl::event launch(sycl::queue& queue, const float* parts, const float* weights,
             sycl::local_accessor<float, 1> sh_w(sycl::range<1>(16), h);
             sycl::local_accessor<float, 1> sh_sg(sycl::range<1>(1), h);
             h.parallel_for(sycl::nd_range<1>((size_t) n_tok * kWg, kWg),
-                           [=](sycl::nd_item<1> it) {
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] {
                                const int64_t tk = (int64_t) it.get_group(0);
                                const int tid = (int) it.get_local_id(0);
                                if (tid < k) {
@@ -82,7 +82,7 @@ sycl::event launch(sycl::queue& queue, const float* parts, const float* weights,
                                                               : -1;
                                }
                                if (tid == 0) {
-                                   sh_sg[0] = shared_gate ? (1.0f / (1.0f + sycl::exp(-shared_gate[tk]))) : 1.0f;
+                                   sh_sg[0] = shared_gate ? (1.0f / (1.0f + sycl::native::exp(-shared_gate[tk]))) : 1.0f;
                                }
                                sycl::group_barrier(it.get_group());
                                const float sg_scale = sh_sg[0];
@@ -158,7 +158,8 @@ void native_moe_combine_multi_hits(const float* parts, const float* hits, const 
     const size_t cols = (size_t) ((n_embd + WG - 1) / WG) * WG;
     core::Runtime::get().stream(stream).submit([&](sycl::handler& h) {
         sycl::local_accessor<uint8_t, 1> hit(sycl::range<1>((size_t) cap), h);   // entry -> its part has a hit row
-        h.parallel_for(sycl::nd_range<2>({size_t(n_tok), cols}, {1, WG}), [=](sycl::nd_item<2> it) {
+        h.parallel_for(sycl::nd_range<2>({size_t(n_tok), cols}, {1, WG}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, WG)]] {
             const int lid = (int) it.get_local_id(1);
             for (int i = lid; i < cap; i += WG) hit[i] = 0;
             sycl::group_barrier(it.get_group());
