@@ -8864,16 +8864,13 @@ void PlainModel::setup_int2() {
 }
 
 namespace {
-// Runtime A/B switch for CertifiedGreedyHead: XESTRATA_AB_CERT_HEAD overrides XESTRATA_AB_ALL.
-// Returns 0 = disabled, 1 = forced on (any supported type), -1 = default auto-on (bandwidth-beneficial types).
+// Runtime A/B switch for CertifiedGreedyHead: opt-in until channel equilibration + 2-term residual tighten bounds.
+// Returns 0 = disabled (default), 1 = forced on (XESTRATA_AB_CERT_HEAD=1).
 int ab_cert_head_mode() noexcept {
     if (const char* v = strata::env_get("AB_CERT_HEAD"); v != nullptr && v[0] != '\0') {
         return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
     }
-    if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0') {
-        return std::strtol(all, nullptr, 10) != 0 ? -1 : 0;
-    }
-    return -1;
+    return 0;
 }
 }  // namespace
 
