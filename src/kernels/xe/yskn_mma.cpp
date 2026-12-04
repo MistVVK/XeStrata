@@ -50,6 +50,9 @@ using u32x4 = uint32_t __attribute__((ext_vector_type(4)));   // one 16-byte acc
 #if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
 #define YSKN_MMA_JOINT 0
 #define YSKN_MMA_WMMA STRATA_AMD_WMMA
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__) && (STRATA_NV_ARCH < 720)
+#define YSKN_MMA_JOINT 0
+#define YSKN_MMA_WMMA 0
 #else
 #define YSKN_MMA_JOINT 1
 #define YSKN_MMA_WMMA 0

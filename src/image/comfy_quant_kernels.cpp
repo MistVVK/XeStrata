@@ -293,11 +293,7 @@ struct W4A8MatrixKernel {
 
     [[sycl::reqd_work_group_size(LANES), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
     void operator()(sycl::nd_item<1> it) const {
-#if defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__)
-        if constexpr (STRATA_NV_ARCH != 0 && STRATA_NV_ARCH < 720) {
-            (void) it;
-            return;
-        }
+#if defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__) && (STRATA_NV_ARCH >= 720)
         const auto sg = it.get_sub_group();
         const int sgid = (int) sg.get_group_linear_id();
         const int lane = (int) sg.get_local_linear_id();

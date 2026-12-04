@@ -41,6 +41,9 @@ inline auto iqr_global(const E* p) {
 #if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
 #define IQR_MMA_JOINT 0
 #define IQR_MMA_WMMA STRATA_AMD_WMMA
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__) && (STRATA_NV_ARCH < 720)
+#define IQR_MMA_JOINT 0
+#define IQR_MMA_WMMA 0
 #else
 #define IQR_MMA_JOINT 1
 #define IQR_MMA_WMMA 0

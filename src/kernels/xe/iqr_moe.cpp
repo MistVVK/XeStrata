@@ -49,6 +49,9 @@ using namespace xe_detail;
 #if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
 #define IQR_MOE_JOINT 0
 #define IQR_MOE_WMMA STRATA_AMD_WMMA
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__) && (STRATA_NV_ARCH < 720)
+#define IQR_MOE_JOINT 0
+#define IQR_MOE_WMMA 0
 #else
 #define IQR_MOE_JOINT 1
 #define IQR_MOE_WMMA 0
