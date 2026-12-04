@@ -79,7 +79,7 @@ void embed_norm_rows(const float* raw_emb, const float* norm_w, const uint8_t* i
         const auto ev = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sh(16, h);
             h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                           [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                                const int m = (int) it.get_group(0);
                                const int tid = (int) it.get_local_id(0);
                                const auto* sp = src4 + (size_t) m * (size_t) D4;
@@ -89,7 +89,7 @@ void embed_norm_rows(const float* raw_emb, const float* norm_w, const uint8_t* i
                                    const auto v = sp[d];
                                    ss = sycl::fma(v[0], v[0], sycl::fma(v[1], v[1], sycl::fma(v[2], v[2], sycl::fma(v[3], v[3], ss))));
                                }
-                               const float inv = sycl::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
+                               const float inv = sycl::native::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
                                for (int d = tid; d < D4; d += kWg) {
                                    const auto v = sp[d];
                                    const auto w = nw4[d];
@@ -104,7 +104,7 @@ void embed_norm_rows(const float* raw_emb, const float* norm_w, const uint8_t* i
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            float* dst = out + (size_t) m * (size_t) D;
@@ -117,7 +117,7 @@ void embed_norm_rows(const float* raw_emb, const float* norm_w, const uint8_t* i
                            float ss = 0.0f;
                            for (int d = tid; d < D; d += kWg) ss = sycl::fma(src[d], src[d], ss);
                            const float tot = wg_sum16<kWg>(it, ss, sh);
-                           const float inv = sycl::rsqrt(tot / (float) D + eps);
+                           const float inv = sycl::native::rsqrt(tot / (float) D + eps);
                            for (int d = tid; d < D; d += kWg) dst[d] = src[d] * inv * norm_w[d];
                        });
     });
@@ -149,7 +149,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
             sycl::local_accessor<float, 1> sh((size_t) n_red * (size_t) kNsg1, h);
             sycl::local_accessor<float, 1> probs((size_t) n_queries * (size_t) S, h);
             h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg1), sycl::range<1>(kWg1)),
-                           [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg1)]] LOOP_OPS_REQD_SG {
                                const int m = (int) it.get_group(0);
                                const int tid = (int) it.get_local_id(0);
                                const auto sg = it.get_sub_group();
@@ -199,7 +199,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
                                        float tot = 0.0f;
 #pragma unroll
                                        for (int i = 0; i < kNsg1; ++i) tot += sh[(size_t) s * (size_t) kNsg1 + (size_t) i];
-                                       inv_s[s] = sycl::rsqrt(tot / (float) D + eps);
+                                       inv_s[s] = sycl::native::rsqrt(tot / (float) D + eps);
                                    }
                                    for (int qi = 0; qi < n_queries; ++qi) {
                                        float mx = -1e30f;
@@ -213,7 +213,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
                                            mx = sycl::fmax(mx, sc[s]);
                                        }
                                        float sum = 0.0f;
-                                       for (int s = 0; s < S; ++s) { sc[s] = sycl::exp(sc[s] - mx); sum += sc[s]; }
+                                       for (int s = 0; s < S; ++s) { sc[s] = sycl::native::exp(sc[s] - mx); sum += sc[s]; }
                                        const float isum = 1.0f / sum;
                                        for (int s = 0; s < S; ++s) probs[(size_t) qi * (size_t) S + (size_t) s] = sc[s] * isum * inv_s[s];
                                    }
@@ -253,7 +253,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
             sycl::local_accessor<float, 1> inv_s((size_t) S, h);
             sycl::local_accessor<float, 1> probs((size_t) n_queries * (size_t) S, h);
             h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                           [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                                const int m = (int) it.get_group(0);
                                const int tid = (int) it.get_local_id(0);
                                const auto sg = it.get_sub_group();
@@ -303,7 +303,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
                                        float tot = 0.0f;
 #pragma unroll
                                        for (int i = 0; i < 16; ++i) tot += sh[(size_t) s * 16u + (size_t) i];
-                                       inv_s[s] = sycl::rsqrt(tot / (float) D + eps);
+                                       inv_s[s] = sycl::native::rsqrt(tot / (float) D + eps);
                                    }
                                    for (int qi = 0; qi < n_queries; ++qi) {
                                        float mx = -1e30f;
@@ -318,7 +318,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
                                        }
                                        float sum = 0.0f;
                                        for (int s = 0; s < S; ++s) {
-                                           sc[s] = sycl::exp(sc[s] - mx);
+                                           sc[s] = sycl::native::exp(sc[s] - mx);
                                            sum += sc[s];
                                        }
                                        const float isum = 1.0f / sum;
@@ -356,7 +356,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
         sycl::local_accessor<float, 1> inv_s((size_t) S, h);
         sycl::local_accessor<float, 1> probs((size_t) n_queries * (size_t) S, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            const auto grp = it.get_group();
@@ -368,7 +368,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
                                float ss = 0.0f;
                                for (int d = tid; d < D; d += kWg) ss = sycl::fma(sp[d], sp[d], ss);
                                const float tot = wg_sum16<kWg>(it, ss, sh);
-                               if (tid == 0) inv_s[s] = sycl::rsqrt(tot / (float) D + eps);
+                               if (tid == 0) inv_s[s] = sycl::native::rsqrt(tot / (float) D + eps);
                            }
                            sycl::group_barrier(grp);
                            for (int qi = 0; qi < n_queries; ++qi) {
@@ -391,7 +391,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
                                    float sum = 0.0f;
                                    for (int s = 0; s < S; ++s) {
                                        const float p =
-                                           sycl::exp(probs[(size_t) qi * (size_t) S + (size_t) s] - mx);
+                                           sycl::native::exp(probs[(size_t) qi * (size_t) S + (size_t) s] - mx);
                                        probs[(size_t) qi * (size_t) S + (size_t) s] = p;
                                        sum += p;
                                    }
@@ -443,7 +443,7 @@ void attn_res_mix_norm(const float* blocks_buf, const float* cur_buf, const floa
             sycl::local_accessor<float, 1> sh_o((size_t) kNsg1, h);
             sycl::local_accessor<float, 1> probs((size_t) S, h);
             h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg1), sycl::range<1>(kWg1)),
-                           [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg1)]] LOOP_OPS_REQD_SG {
                                const int m = (int) it.get_group(0);
                                const int tid = (int) it.get_local_id(0);
                                const auto sg = it.get_sub_group();
@@ -494,12 +494,12 @@ void attn_res_mix_norm(const float* blocks_buf, const float* cur_buf, const floa
                                            ts += sh[(size_t) s * (size_t) kNsg1 + (size_t) i];
                                            td += sh[(size_t) (S + s) * (size_t) kNsg1 + (size_t) i];
                                        }
-                                       inv_s[s] = sycl::rsqrt(ts / (float) D + eps);
+                                       inv_s[s] = sycl::native::rsqrt(ts / (float) D + eps);
                                        sc[s] = td * inv_s[s] * inv_sqrt_d;
                                        mx = sycl::fmax(mx, sc[s]);
                                    }
                                    float sum = 0.0f;
-                                   for (int s = 0; s < S; ++s) { sc[s] = sycl::exp(sc[s] - mx); sum += sc[s]; }
+                                   for (int s = 0; s < S; ++s) { sc[s] = sycl::native::exp(sc[s] - mx); sum += sc[s]; }
                                    const float isum = 1.0f / sum;
                                    for (int s = 0; s < S; ++s) probs[s] = sc[s] * isum * inv_s[s];
                                }
@@ -527,7 +527,7 @@ void attn_res_mix_norm(const float* blocks_buf, const float* cur_buf, const floa
                                    float tot = 0.0f;
 #pragma unroll
                                    for (int i = 0; i < kNsg1; ++i) tot += sh_o[i];
-                                   sh_o[0] = sycl::rsqrt(tot / (float) D + eps);
+                                   sh_o[0] = sycl::native::rsqrt(tot / (float) D + eps);
                                }
                                sycl::group_barrier(grp);
                                const float oinv = sh_o[0];
@@ -552,7 +552,7 @@ void attn_res_mix_norm(const float* blocks_buf, const float* cur_buf, const floa
         sycl::local_accessor<float, 1> sh_o(16, h);
         sycl::local_accessor<float, 1> probs((size_t) S, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            const auto sg = it.get_sub_group();
@@ -597,12 +597,12 @@ void attn_res_mix_norm(const float* blocks_buf, const float* cur_buf, const floa
                                        ts += sh[(size_t) s * 16u + (size_t) i];
                                        td += sh[(size_t) (S + s) * 16u + (size_t) i];
                                    }
-                                   inv_s[s] = sycl::rsqrt(ts / (float) D + eps);
+                                   inv_s[s] = sycl::native::rsqrt(ts / (float) D + eps);
                                    sc[s] = td * inv_s[s] * inv_sqrt_d;
                                    mx = sycl::fmax(mx, sc[s]);
                                }
                                float sum = 0.0f;
-                               for (int s = 0; s < S; ++s) { sc[s] = sycl::exp(sc[s] - mx); sum += sc[s]; }
+                               for (int s = 0; s < S; ++s) { sc[s] = sycl::native::exp(sc[s] - mx); sum += sc[s]; }
                                const float isum = 1.0f / sum;
                                for (int s = 0; s < S; ++s) probs[s] = sc[s] * isum * inv_s[s];
                            }
@@ -624,7 +624,7 @@ void attn_res_mix_norm(const float* blocks_buf, const float* cur_buf, const floa
                                dst4[d] = acc;
                                oss = sycl::fma(acc[0], acc[0], sycl::fma(acc[1], acc[1], sycl::fma(acc[2], acc[2], sycl::fma(acc[3], acc[3], oss))));
                            }
-                           const float oinv = sycl::rsqrt(wg_sum16<kWg>(it, oss, sh_o) / (float) D + eps);
+                           const float oinv = sycl::native::rsqrt(wg_sum16<kWg>(it, oss, sh_o) / (float) D + eps);
                            for (int d = tid; d < D4; d += kWg) {
                                const auto v = dst4[d];
                                const auto nw = nw4[d];
@@ -648,7 +648,7 @@ void loop_ctrl_cat_rms(const float* cur_buf, const float* msg_buf, float* cat_ou
         const auto ev = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sh(32, h);
             h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                           [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                                const int m = (int) it.get_group(0);
                                const int tid = (int) it.get_local_id(0);
                                const auto sg = it.get_sub_group();
@@ -667,8 +667,8 @@ void loop_ctrl_cat_rms(const float* cur_buf, const float* msg_buf, float* cat_ou
                                sycl::group_barrier(it.get_group());
                                const float tc = lane16_sum(sg, sh[l]);
                                const float tm = lane16_sum(sg, sh[16 + l]);
-                               const float invc = sycl::rsqrt(tc / (float) D + eps);
-                               const float invm = sycl::rsqrt(tm / (float) D + eps);
+                               const float invc = sycl::native::rsqrt(tc / (float) D + eps);
+                               const float invm = sycl::native::rsqrt(tm / (float) D + eps);
                                auto* dst = reinterpret_cast<sycl::vec<float, 4>*>(cat_out) + (size_t) m * (size_t) (2 * D4);
                                for (int d = tid; d < D4; d += kWg) {
                                    const auto cv = cp[d], mv = mp[d];
@@ -683,7 +683,7 @@ void loop_ctrl_cat_rms(const float* cur_buf, const float* msg_buf, float* cat_ou
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            const float* cp = cur_buf + (size_t) m * (size_t) D;
@@ -693,8 +693,8 @@ void loop_ctrl_cat_rms(const float* cur_buf, const float* msg_buf, float* cat_ou
                                ssc = sycl::fma(cp[d], cp[d], ssc);
                                ssm = sycl::fma(mp[d], mp[d], ssm);
                            }
-                           const float invc = sycl::rsqrt(wg_sum16<kWg>(it, ssc, sh) / (float) D + eps);
-                           const float invm = sycl::rsqrt(wg_sum16<kWg>(it, ssm, sh) / (float) D + eps);
+                           const float invc = sycl::native::rsqrt(wg_sum16<kWg>(it, ssc, sh) / (float) D + eps);
+                           const float invm = sycl::native::rsqrt(wg_sum16<kWg>(it, ssm, sh) / (float) D + eps);
                            float* dst = cat_out + (size_t) m * (size_t) (2 * D);
                            for (int d = tid; d < D; d += kWg) {
                                dst[d] = cp[d] * invc;
@@ -718,7 +718,7 @@ void rms_norm_inplace_vec4(sycl::queue& q, std::array<LoopCtrlApply, Count> ctrl
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sh(16, h);
             h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * Count * kWg), sycl::range<1>(kWg)),
-                           [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                                const int row = (int) it.get_group(0), tid = (int) it.get_local_id(0);
                                const int m = Count == 1 ? row : row % M;
                                const auto& c = ctrl[Count == 1 ? 0 : row / M];
@@ -729,7 +729,7 @@ void rms_norm_inplace_vec4(sycl::queue& q, std::array<LoopCtrlApply, Count> ctrl
                                    const auto v = p[d];
                                    ss = sycl::fma(v[0], v[0], sycl::fma(v[1], v[1], sycl::fma(v[2], v[2], sycl::fma(v[3], v[3], ss))));
                                }
-                               const float inv = sycl::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
+                               const float inv = sycl::native::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
                                for (int d = tid; d < D4; d += kWg) {
                                    const auto v = p[d];
                                    const auto w = nw4[d];
@@ -743,14 +743,14 @@ void rms_norm_inplace_vec4(sycl::queue& q, std::array<LoopCtrlApply, Count> ctrl
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * Count * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int row = (int) it.get_group(0), tid = (int) it.get_local_id(0);
                            const int m = Count == 1 ? row : row % M;
                            const auto& c = ctrl[Count == 1 ? 0 : row / M];
                            float* p = c.out + (size_t) m * (size_t) D;
                            float ss = 0.0f;
                            for (int d = tid; d < D; d += kWg) ss = sycl::fma(p[d], p[d], ss);
-                           const float inv = sycl::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
+                           const float inv = sycl::native::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
                            for (int d = tid; d < D; d += kWg) p[d] = p[d] * inv * c.norm[d];
                        });
     });
@@ -773,7 +773,7 @@ sycl::event launch_loop_ctrl_apply_coalesced(sycl::queue& q, const float* cur_bu
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> g_sh((size_t) kBm * (size_t) rank, h);
         h.parallel_for(sycl::nd_range<2>({m_groups, d_groups * kWg}, {1, kWg}),
-                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kWg)]] LOOP_OPS_REQD_SG {
                            const int m0 = (int) it.get_group(0) * kBm;
                            const int mm = sycl::min(kBm, M - m0);
                            const int lid = (int) it.get_local_id(1);
@@ -834,7 +834,7 @@ sycl::event launch_loop_ctrl_apply(sycl::queue& q, const float* cur_buf, const f
         sycl::local_accessor<float, 1> g_sh((size_t) rank, h);
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            if (tid < rank) g_sh[tid] = gate_buf[(size_t) m * (size_t) rank + (size_t) tid];
@@ -876,7 +876,7 @@ sycl::event launch_loop_ctrl_apply(sycl::queue& q, const float* cur_buf, const f
                                ss = sycl::fma(v, v, ss);
                            }
                            if (do_norm) {
-                               const float inv = sycl::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
+                               const float inv = sycl::native::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
                                for (int d = tid; d < D; d += kWg) dst[d] = dst[d] * inv * norm_w[d];
                            }
                        });
@@ -898,7 +898,7 @@ sycl::event launch_loop_ctrl_apply_tiled(sycl::queue& q, std::array<LoopCtrlAppl
         sycl::local_accessor<float, 1> swg((size_t) kTd * kStr, h);
         sycl::local_accessor<float, 1> swf((size_t) kTd * kStr, h);
         h.parallel_for(sycl::nd_range<2>({gm * Count, gd * 256u}, {1, 256u}),
-                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, 256)]] LOOP_OPS_REQD_SG {
                            const size_t group_m = it.get_group(0);
                            const int m0 = (int) (Count == 1 ? group_m : group_m % gm) * kTm;
                            const auto& c = ctrl[Count == 1 ? 0 : group_m / gm];
@@ -1040,7 +1040,7 @@ void post_qkv_fused_m1(float* q_buf, const float* q_scale, float* r_buf, const f
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>((size_t) (n_head + n_head_kv) * kWg, kWg),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int grp_id = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            const int pos = pos_buf[0];
@@ -1136,7 +1136,7 @@ void post_qkv_fused_m1(float* q_buf, const float* q_scale, float* r_buf, const f
                            const float ktot = lane16_sum(sg, l < 8 ? sh[l] : 0.0f);
                            const float vtot = lane16_sum(sg, l < 8 ? sh[8 + l] : 0.0f);
                            const float kfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(ktot) + 1e-6f));
-                           const float vfac = sycl::rsqrt(vtot / (float) head_dim + eps);
+                           const float vfac = sycl::native::rsqrt(vtot / (float) head_dim + eps);
                            if (tid < head_dim) {
                                kc[dst_base + tid] = (sycl::half) (ky0 * kfac);
                                vc[dst_base + tid] = (sycl::half) (vy0 * vfac);
@@ -1158,7 +1158,7 @@ void sconv4_m1_res_or_block(const float* x_in, const float* static_w, float* his
     const size_t groups = (size_t) ((D + kWg - 1) / kWg);
     auto& q = queue_for(stream);
     const auto ev = q.parallel_for(
-        sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+        sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
             const int d = (int) it.get_global_id(0);
             if (d >= D) return;
             const int slot = slot_ids[0];
@@ -1189,7 +1189,7 @@ void moe_reduce_sconv4_add_m1(const float* y_pairs, const float* static_w, float
     const size_t groups = (size_t) ((D + kWg - 1) / kWg);
     auto& q = queue_for(stream);
     const auto ev = q.parallel_for(
-        sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+        sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
             const int d = (int) it.get_global_id(0);
             if (d >= D) return;
             float cur = 0.0f;
@@ -1240,7 +1240,7 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>((size_t) (n_q_grps + kv_groups) * kWg, kWg),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int grp_id = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            const auto sg = it.get_sub_group();
@@ -1375,7 +1375,7 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
                                const float ktot = lane16_sum(sg, l < 8 ? sh[l] : 0.0f);
                                const float vtot = lane16_sum(sg, l < 8 ? sh[8 + l] : 0.0f);
                                const float kfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(ktot) + 1e-6f));
-                               const float vfac = sycl::rsqrt(vtot / (float) head_dim + eps);
+                               const float vfac = sycl::native::rsqrt(vtot / (float) head_dim + eps);
                                const size_t dst_base =
                                    (((size_t) slot * (size_t) kv_stride + (size_t) kpos) * (size_t) n_head_kv + (size_t) kh) *
                                    (size_t) head_dim;
@@ -1419,7 +1419,7 @@ void sconv4_res_or_block_multi(const float* x_in, const float* static_w, float* 
     const size_t groups = (size_t) ((D + kWg - 1) / kWg);
     auto& q = queue_for(stream);
     const auto ev = q.parallel_for(
-        sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+        sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
             const int d = (int) it.get_global_id(0);
             if (d >= D) return;
             const int slot = slot_ids[0];
@@ -1455,7 +1455,7 @@ void moe_reduce_sconv4_add_multi(const float* y_pairs, const float* static_w, fl
     const size_t groups = (size_t) ((D + kWg - 1) / kWg);
     auto& q = queue_for(stream);
     const auto ev = q.parallel_for(
-        sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+        sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
             const int d = (int) it.get_global_id(0);
             if (d >= D) return;
             const int slot = slot_ids[0];
@@ -1510,7 +1510,7 @@ void shortconv4_multi(const float* x_in, const float* static_w, const float* dyn
         const size_t m_blocks = (size_t) ((total_M + kTokPerThr - 1) / kTokPerThr);
         q.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(m_blocks, c_blocks * kWg), sycl::range<2>(1, kWg)),
-            [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+            [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kWg)]] LOOP_OPS_REQD_SG {
                 const int k0 = (int) it.get_group(0) * kTokPerThr;
                 const int c = (int) it.get_group(1) * kWg + (int) it.get_local_id(1);
                 if (c >= C) return;
@@ -1544,7 +1544,7 @@ void shortconv4_multi(const float* x_in, const float* static_w, const float* dyn
                 }
             });
         const auto ev = q.parallel_for(
-            sycl::nd_range<1>(c_blocks * kWg, kWg), [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+            sycl::nd_range<1>(c_blocks * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                 const int c = (int) it.get_global_id(0);
                 if (c >= C) return;
                 const int slot = active_slots[0], off = slot_tok_off[0], cnt = slot_tok_cnt[0];
@@ -1574,7 +1574,7 @@ void shortconv4_multi(const float* x_in, const float* static_w, const float* dyn
     }
     const auto ev = q.parallel_for(
         sycl::nd_range<2>(sycl::range<2>((size_t) n_active_slots, c_blocks * kWg), sycl::range<2>(1, kWg)),
-        [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+        [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kWg)]] LOOP_OPS_REQD_SG {
             const int si = (int) it.get_group(0);
             const int c = (int) it.get_group(1) * kWg + (int) it.get_local_id(1);
             if (c >= C) return;
@@ -1623,7 +1623,7 @@ void qr_l2_clip_tau(float* q_buf, const float* q_scale, float* r_buf, const floa
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(8, h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head * kWg), sycl::range<2>(1, kWg)),
-                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0), h = (int) it.get_group(1), tid = (int) it.get_local_id(1);
                            const float tau = use_tau
                                                  ? (1.0f + log_scale_alpha *
@@ -1689,7 +1689,7 @@ void kv_clip_rms_store_f16(const float* k_in, const float* v_in, uint16_t* k_cac
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(8, h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head_kv * kWg), sycl::range<2>(1, kWg)),
-                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0), kh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
                            const int slot = slot_ids[m], pos = pos_buf[m];
                            if (slot < 0 || pos < 0) return;   // uniform across WG: never write KV for pad rows
@@ -1710,7 +1710,7 @@ void kv_clip_rms_store_f16(const float* k_in, const float* v_in, uint16_t* k_cac
                            const float ktot = wg_sum16<kWg>(it, kss, sh);
                            const float vtot = wg_sum16<kWg>(it, vss, sh);
                            const float kfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(ktot) + 1e-6f));
-                           const float vfac = sycl::rsqrt(vtot / (float) head_dim + eps);
+                           const float vfac = sycl::native::rsqrt(vtot / (float) head_dim + eps);
                            for (int d = tid; d < head_dim; d += kWg) {
                                kc[dst_base + d] = (sycl::half) (k_in[in_base + d] * kfac);
                                vc[dst_base + d] = (sycl::half) (v_in[in_base + d] * vfac);
@@ -1732,7 +1732,7 @@ void kv_clip_rms_store_f16_range(const float* k_in, const float* v_in, uint16_t*
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(8, h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head_kv * kWg), sycl::range<2>(1, kWg)),
-                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0), kh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
                            const int pos = pos_buf[m];
                            if (pos < range_start || pos >= range_end) return;
@@ -1754,7 +1754,7 @@ void kv_clip_rms_store_f16_range(const float* k_in, const float* v_in, uint16_t*
                            const float ktot = wg_sum16<kWg>(it, kss, sh);
                            const float vtot = wg_sum16<kWg>(it, vss, sh);
                            const float kfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(ktot) + 1e-6f));
-                           const float vfac = sycl::rsqrt(vtot / (float) head_dim + eps);
+                           const float vfac = sycl::native::rsqrt(vtot / (float) head_dim + eps);
                            for (int d = tid; d < head_dim; d += kWg) {
                                kc[dst_base + d] = (sycl::half) (k_in[in_base + d] * kfac);
                                vc[dst_base + d] = (sycl::half) (v_in[in_base + d] * vfac);
@@ -1800,13 +1800,13 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
             sycl::local_accessor<float, 1> sh_bp(8, h);
             sycl::local_accessor<int32_t, 1> sh_win(1, h);
             h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                           [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                                const int m = (int) it.get_group(0), tid = (int) it.get_local_id(0);
                                const auto sg = it.get_sub_group();
                                const int w = tid >> 4, l = tid & 15;
                                const float* row = r_logits + (size_t) m * (size_t) n_experts;
                                const bool live = tid < n_experts;
-                               const float my_p = live ? (1.0f / (1.0f + sycl::exp(-row[tid]))) : 0.0f;
+                               const float my_p = live ? (1.0f / (1.0f + sycl::native::exp(-row[tid]))) : 0.0f;
                                float my_s = live ? (r_bias != nullptr ? (my_p + r_bias[tid]) : my_p) : -1e30f;
 
                                int32_t sel[kMaxRouterTopK] = {};
@@ -1897,11 +1897,11 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
         sycl::local_accessor<float, 1> sh_p((size_t) n_experts, h);
         sycl::local_accessor<float, 1> sh_s((size_t) n_experts, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0), tid = (int) it.get_local_id(0);
                            const float* row = r_logits + (size_t) m * (size_t) n_experts;
                            for (int e = tid; e < n_experts; e += kWg) {
-                               const float p = 1.0f / (1.0f + sycl::exp(-row[e]));
+                               const float p = 1.0f / (1.0f + sycl::native::exp(-row[e]));
                                sh_p[e] = p;
                                sh_s[e] = r_bias != nullptr ? (p + r_bias[e]) : p;
                            }
@@ -1988,7 +1988,7 @@ void loop_workspace_entry(const float* anchor, const float* s_prev, const float*
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            const float* ap = anchor + (size_t) m * (size_t) D;
@@ -2004,8 +2004,8 @@ void loop_workspace_entry(const float* anchor, const float* s_prev, const float*
                            const float tot_a = wg_sum16<kWg>(it, ss_a, sh);
                            sycl::group_barrier(it.get_group());
                            const float tot_s = wg_sum16<kWg>(it, ss_s, sh);
-                           const float inv_a = sycl::rsqrt(tot_a / (float) D + eps_norm);
-                           const float inv_s = sycl::rsqrt(tot_s / (float) D + eps_norm);
+                           const float inv_a = sycl::native::rsqrt(tot_a / (float) D + eps_norm);
+                           const float inv_s = sycl::native::rsqrt(tot_s / (float) D + eps_norm);
                            const float rms_a = sycl::sqrt(tot_a / (float) D + eps_match);
                            float ss_ns = 0.0f;
                            for (int d = tid; d < D; d += kWg) {
@@ -2017,7 +2017,7 @@ void loop_workspace_entry(const float* anchor, const float* s_prev, const float*
                            }
                            sycl::group_barrier(it.get_group());
                            const float tot_ns = wg_sum16<kWg>(it, ss_ns, sh);
-                           const float match_scale = rms_a * sycl::rsqrt(tot_ns / (float) D + eps_match);
+                           const float match_scale = rms_a * sycl::native::rsqrt(tot_ns / (float) D + eps_match);
                            for (int d = tid; d < D; d += kWg) {
                                const float s_hat = cat[d] * match_scale;
                                const float av = ap[d];
@@ -2050,7 +2050,7 @@ void loop_cross_pass_mix(const float* m_prev, const float* norm_w, const float* 
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            const float* mp = m_prev + (size_t) m * (size_t) D;
@@ -2058,7 +2058,7 @@ void loop_cross_pass_mix(const float* m_prev, const float* norm_w, const float* 
                            float ss = 0.0f;
                            for (int d = tid; d < D; d += kWg) ss = sycl::fma(mp[d], mp[d], ss);
                            const float tot = wg_sum16<kWg>(it, ss, sh);
-                           const float inv = sycl::rsqrt(tot / (float) D + eps_norm);
+                           const float inv = sycl::native::rsqrt(tot / (float) D + eps_norm);
                            for (int d = tid; d < D; d += kWg) up[d] = mp[d] * inv * norm_w[d];
                        });
     });
@@ -2087,7 +2087,8 @@ void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float
         const size_t go = (size_t) ((n_out + kWg - 1) / kWg) * kWg;
         ev = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sr((size_t) M * (size_t) rank, h);
-            h.parallel_for(sycl::nd_range<1>(sycl::range<1>(go), sycl::range<1>(kWg)), [=](sycl::nd_item<1> it) {
+            h.parallel_for(sycl::nd_range<1>(sycl::range<1>(go), sycl::range<1>(kWg)),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] {
                 const int tid = (int) it.get_local_id(0);
                 const int j = (int) it.get_global_id(0);
                 const int mr = M * rank;
@@ -2110,7 +2111,8 @@ void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float
         ev = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 2> xs(sycl::range<2>(TS, TS + 1), h);
             sycl::local_accessor<float, 2> ws(sycl::range<2>(TS, TS + 1), h);
-            h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gt, go), sycl::range<2>(TS, TS)), [=](sycl::nd_item<2> it) {
+            h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gt, go), sycl::range<2>(TS, TS)),
+                           [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(TS, TS)]] {
                 const int li = (int) it.get_local_id(0), lj = (int) it.get_local_id(1);
                 const int t = (int) it.get_group(0) * TS + li;
                 const int o = (int) it.get_group(1) * TS + lj;
@@ -2140,7 +2142,7 @@ void loop_cd_hidden(float* m_prev, const float* m_ref, float omega, bool rms_mat
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            float* mp = m_prev + (size_t) m * (size_t) D;
@@ -2175,7 +2177,7 @@ void loop_cd_hidden(float* m_prev, const float* m_ref, float omega, bool rms_mat
                                if (tot_cnt > 0.0f) {
                                    const float denom = tot_cnt < 1.0f ? 1.0f : tot_cnt;
                                    scale = sycl::sqrt(tot_kept_ref / denom + eps) *
-                                           sycl::rsqrt(tot_kept_src / denom + eps);
+                                           sycl::native::rsqrt(tot_kept_src / denom + eps);
                                }
                            }
                            for (int d = tid; d < D; d += kWg) {
@@ -2202,9 +2204,9 @@ void loop_gdn_ab_gates(const float* alpha_raw, const float* beta_raw, const floa
         const size_t i = idx[0];
         const int h = (int) (i % (size_t) HV);
         const float v = alpha_raw[i] + dt[h];
-        const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
+        const float sp = v > 20.0f ? v : sycl::log1p(sycl::native::exp(v));
         gate_out[i] = sp * ssm_a[h];
-        beta_out[i] = 1.0f / (1.0f + sycl::exp(-beta_raw[i]));
+        beta_out[i] = 1.0f / (1.0f + sycl::native::exp(-beta_raw[i]));
     });
     finish(stream, ev, "loop_gdn_ab_gates");
 }
@@ -2229,7 +2231,7 @@ void llkv_rms_norm_f16(const float* cur, uint16_t* out_f16, int M, int D, float 
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
                            const float* x = cur + (size_t) m * (size_t) D;
@@ -2237,7 +2239,7 @@ void llkv_rms_norm_f16(const float* cur, uint16_t* out_f16, int M, int D, float 
                            float ss = 0.0f;
                            for (int d = tid; d < D; d += kWg) ss = sycl::fma(x[d], x[d], ss);
                            const float tot = wg_sum16<kWg>(it, ss, sh);
-                           const float inv = sycl::rsqrt(tot / (float) D + eps);
+                           const float inv = sycl::native::rsqrt(tot / (float) D + eps);
                            for (int d = tid; d < D; d += kWg) y[d] = (sycl::half) (x[d] * inv);
                        });
     });
@@ -2253,7 +2255,7 @@ void llkv_bias_silu_f16(const float* in, const float* bias, uint16_t* out_f16, i
     const auto ev = q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
         const size_t i = idx[0];
         const float v = in[i] + bias[i % (size_t) H];
-        dst[i] = (sycl::half) (v / (1.0f + sycl::exp(-v)));
+        dst[i] = (sycl::half) (v / (1.0f + sycl::native::exp(-v)));
     });
     finish(stream, ev, "llkv_bias_silu_f16");
 }
@@ -2273,7 +2275,7 @@ void llkv_residual_kv_clip_rms_store_f16(const uint16_t* src_k_cache, const uint
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(8, h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head_kv * kWg), sycl::range<2>(1, kWg)),
-                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kWg)]] LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0), kh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
                            const int slot = slot_ids[m], pos = pos_buf[m];
                            const size_t in_base = ((size_t) m * (size_t) n_head_kv + (size_t) kh) * (size_t) head_dim;
@@ -2293,7 +2295,7 @@ void llkv_residual_kv_clip_rms_store_f16(const uint16_t* src_k_cache, const uint
                            const float ktot = wg_sum16<kWg>(it, kss, sh);
                            const float vtot = wg_sum16<kWg>(it, vss, sh);
                            const float kfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(ktot) + 1e-6f));
-                           const float vfac = sycl::rsqrt(vtot / (float) head_dim + eps);
+                           const float vfac = sycl::native::rsqrt(vtot / (float) head_dim + eps);
                            for (int d = tid; d < head_dim; d += kWg) {
                                const float khv = (float) skc[kv_base + d] + dk[in_base + d] + bk[b_base + d];
                                const float vhv = (float) svc[kv_base + d] + dv[in_base + d] + bv[b_base + d];
