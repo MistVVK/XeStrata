@@ -510,7 +510,18 @@ double DraftPolicy::draft_q_mean() const { return (dq_ok_ + kPriorN * kDraftPrio
 bool DraftPolicy::mtp_step_pays(int t, double held, double q, double expected) const {
     if (t + 1 > max_t_) return false;
     const double gain = held * q;
-    if (!fixed_ && (cost_n_[bk_][t + 1] < kProbes || stale(t + 1))) return gain >= kProbeHeld;
+    if (!fixed_ && (cost_n_[bk_][t + 1] < kProbes || stale(t + 1))) {
+        if (gain >= kProbeHeld) return true;
+        // If a wider size u > t + 1 is already measured (e.g. T=4 measured while T=3 was rarely hit directly), its
+        // cost bounds cost_ms(t + 1) from above; accept when even that full jump is paid for by this single draft.
+        for (int u = t + 2; u <= max_t_; ++u) {
+            if (cost_n_[bk_][u] >= kProbes && !stale(u)) {
+                const double dc_step = (cost_ms(u) - cost_ms(t)) / (double) (u - t);
+                return dc_step <= 0.0 ? gain > 0.0 : gain / dc_step > expected / cost_ms(t);
+            }
+        }
+        return false;
+    }
     const double dc = cost_ms(t + 1) - cost_ms(t);
     if (dc <= 0.0) return gain > 0.0;   // measured no dearer: the tokens come free
     if (gain / dc > expected / cost_ms(t)) return true;

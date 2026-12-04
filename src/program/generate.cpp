@@ -2405,6 +2405,7 @@ void setup_adapt_fetch(strata::core::ExpertDispatch& d, std::vector<int32_t>& ho
                                : (ok && cache_slots > 0 && total_experts > 0 && cache_slots * 100 < total_experts * 70 ? 2 : 0);
     if (mode <= 0) return;
     d.fetch_admit = mode;
+    d.fetch_admit_cap = d.pcie_num >= 128 ? 4 : 2;
     d.res_mut = host_res.data();
     d.fetch_avail.assign((size_t) n_layers, 0);
     if (const char* v = strata::env_get("ADAPT_FETCH_MIN"); v != nullptr && *v != '\0')
@@ -10358,26 +10359,33 @@ int main(int argc, char** argv) {
                 const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
                 return sl >= 0 ? swap_home((int32_t) l).cache->slot_capacity(sl) : 0;
             };
-            std::vector<Swap> swaps =
-                use_lecar
-                    ? strata::core::choose_swaps_lecar_sized(
-                          drive.d.usage.data(), host_res.data(), lecar_state, g.n_layers, g.n_expert, o.adapt_min_gain,
-                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
-                          lay.mixed(), swap_fits, swap_cap)
-                    : strata::core::choose_swaps_sized(
-                          drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
-                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
-                          lay.mixed(), swap_fits, swap_cap);
-            if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty()) {
-                swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
-                    return (size_t) s.layer < drive.d.fetch_avail.size() && drive.d.fetch_avail[(size_t) s.layer] != 0;
-                }), swaps.end());
+            const bool all_fetch_covered =
+                drive.d.fetch_admit == 2 && (int64_t) drive.d.fetch_avail.size() == g.n_layers &&
+                std::all_of(drive.d.fetch_avail.begin(), drive.d.fetch_avail.end(), [](uint8_t b) { return b != 0; });
+            std::vector<Swap> swaps;
+            if (!all_fetch_covered) {
+                swaps = use_lecar
+                            ? strata::core::choose_swaps_lecar_sized(
+                                  drive.d.usage.data(), host_res.data(), lecar_state, g.n_layers, g.n_expert,
+                                  o.adapt_min_gain, [](int64_t) { return 0; },
+                                  [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); }, lay.mixed(),
+                                  swap_fits, swap_cap)
+                            : strata::core::choose_swaps_sized(
+                                  drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
+                                  [](int64_t) { return 0; },
+                                  [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); }, lay.mixed(),
+                                  swap_fits, swap_cap);
+                if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty()) {
+                    swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
+                        return (size_t) s.layer < drive.d.fetch_avail.size() && drive.d.fetch_avail[(size_t) s.layer] != 0;
+                    }), swaps.end());
+                }
             }
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
             bool main_live = false;
-            if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, swap_home)) return false;
+            if (!swaps.empty() && !resident_stage_swaps(src, host_res, g.n_expert, swaps, swap_home)) return false;
             for (const Swap& s : swaps) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
@@ -16042,7 +16050,8 @@ int main(int argc, char** argv) {
                 // Exclude blocking adaptive-swap join time from window cost pricing: periodic token-count triggers fire
                 // disproportionately on wider windows (e.g. T4 vs T3), biasing cost_[4] upward and collapsing to T3.
                 const double policy_ms_now = std::max(0.1, round_ms_now - adapt_join_ms);
-                if (timed_round && !eos && chain_n == 0) {
+                const bool timed_now = timed_round && !ver.captured_last();
+                if (timed_now && !eos && chain_n == 0) {
                     if (req_copy_hybrid) {
                         hdec.use_copy = from_sfx;
                         hdec.window_rows = hybrid_total_rows;
@@ -16051,7 +16060,7 @@ int main(int argc, char** argv) {
                     } else {
                         policy.observe(from_sfx, T, a, sfx_match, policy_ms_now);
                     }
-                } else if (timed_round && !eos) {   // a chained window: its MTP part, its chain, its cost
+                } else if (timed_now && !eos) {   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm, policy_ms_now);
                 }
                 if (eos) { finish = "stop"; break; }
@@ -17404,25 +17413,33 @@ int main(int argc, char** argv) {
                 const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
                 return sl >= 0 ? xcache.slot_capacity(sl) : 0;
             };
-            std::vector<Swap> swaps =
-                use_lecar
-                    ? strata::core::choose_swaps_lecar_sized(
-                          drive.d.usage.data(), host_res.data(), lecar_state, g.n_layers, g.n_expert, o.adapt_min_gain,
-                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
-                          lay.mixed(), swap_fits, swap_cap)
-                    : strata::core::choose_swaps_sized(
-                          drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
-                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
-                          lay.mixed(), swap_fits, swap_cap);
-            if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty()) {
-                swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
-                    return (size_t) s.layer < drive.d.fetch_avail.size() && drive.d.fetch_avail[(size_t) s.layer] != 0;
-                }), swaps.end());
+            const bool all_fetch_covered =
+                drive.d.fetch_admit == 2 && (int64_t) drive.d.fetch_avail.size() == g.n_layers &&
+                std::all_of(drive.d.fetch_avail.begin(), drive.d.fetch_avail.end(), [](uint8_t b) { return b != 0; });
+            std::vector<Swap> swaps;
+            if (!all_fetch_covered) {
+                swaps = use_lecar
+                            ? strata::core::choose_swaps_lecar_sized(
+                                  drive.d.usage.data(), host_res.data(), lecar_state, g.n_layers, g.n_expert,
+                                  o.adapt_min_gain, [](int64_t) { return 0; },
+                                  [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); }, lay.mixed(),
+                                  swap_fits, swap_cap)
+                            : strata::core::choose_swaps_sized(
+                                  drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
+                                  [](int64_t) { return 0; },
+                                  [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); }, lay.mixed(),
+                                  swap_fits, swap_cap);
+                if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty()) {
+                    swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
+                        return (size_t) s.layer < drive.d.fetch_avail.size() && drive.d.fetch_avail[(size_t) s.layer] != 0;
+                    }), swaps.end());
+                }
             }
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
-            if (!resident_stage_swaps(src, host_res, g.n_expert, swaps,   // this loop refills the first card only
+            if (!swaps.empty() &&
+                !resident_stage_swaps(src, host_res, g.n_expert, swaps,   // this loop refills the first card only
                                       [&](int32_t) { return SwapHome{&xcache, adapt_stream, -1}; }))
                 return false;
             for (const Swap& s : swaps) {

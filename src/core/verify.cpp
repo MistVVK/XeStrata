@@ -767,7 +767,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     real.base = (uint8_t*) arena_;
     carve(real);
     if (dyn_scratch_) {
-        if (!ensure_batch_scratch(std::min(max_t_, 4), err)) return false;
+        // Pre-size through narrow verify + suffix draft widths (<= 8 rows, ~55 KiB for xq_) so the first 6-token
+        // suffix window does not resize the scratch and drop/re-capture all earlier window graphs mid-decode.
+        if (!ensure_batch_scratch(std::min(max_t_, 8), err)) return false;
     }
     {
         const int32_t one = 1;
