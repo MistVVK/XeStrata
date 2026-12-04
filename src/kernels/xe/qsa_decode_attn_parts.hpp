@@ -58,7 +58,7 @@ namespace {   // NOLINT(google-build-namespaces,cert-dcl59-cpp,misc-anonymous-na
 
 constexpr int CHUNK = 64;        // cells per work-group (at most: chunk_of)
 
-bool ab_qsa_union_enabled() noexcept {
+[[maybe_unused]] inline bool ab_qsa_union_enabled() noexcept {
     static const bool enabled = []() noexcept -> bool {
         if (const char* v = strata::env_get("AB_QSA_UNION"); v != nullptr && v[0] != '\0')
             return std::strcmp(v, "0") != 0;
