@@ -537,18 +537,36 @@ public:
     }
 
 private:
-    // evict_oldest() without handing the memory back (make_room's loop)
+    // evict_oldest() without handing the memory back (make_room's loop):
+    // Cost-aware, starvation-preventing eviction scored by (tier, token_len / (age + 1)), breaking ties oldest-first.
     bool drop_oldest(std::vector<SavedConversation>* evicted = nullptr) {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+        size_t victim = SIZE_MAX;
+        int victim_tier = 0;
+        double victim_score = 0.0;
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
-            if (evicted) evicted->push_back(std::move(entries_[i]));
-            erase(i);
-            ++evictions_;
-            return true;
+            int tier = 0;
+            for (const auto& c : entries_[i].checkpoints) {
+                if (!c.reply && !c.ids.empty()) {
+                    tier = 1;
+                    break;
+                }
+            }
+            const uint64_t age = next_serial_ > serials_[i] ? (next_serial_ - serials_[i]) : 0;
+            const double tok_len = (double) std::max<size_t>(1, entries_[i].live.ids.size());
+            const double score = tok_len / (double) (age + 1);
+            if (victim == SIZE_MAX || tier < victim_tier || (tier == victim_tier && score < victim_score)) {
+                victim = i;
+                victim_tier = tier;
+                victim_score = score;
+            }
         }
-        return false;
+        if (victim == SIZE_MAX) return false;
+        bytes_ -= entries_[victim].bytes();
+        if (evicted) evicted->push_back(std::move(entries_[victim]));
+        erase(victim);
+        ++evictions_;
+        return true;
     }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
