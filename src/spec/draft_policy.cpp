@@ -44,16 +44,6 @@ constexpr double kMonoBlendPriorN = 6.0;    // prior sample weight for parametri
 constexpr double kMonoHuberFloorMs = 0.25;  // minimum Huber residual clip (ms)
 constexpr double kMonoHuberRel = 0.35;      // relative Huber residual clip (fraction of predicted ms)
 
-bool ab_mono_policy_enabled() noexcept {
-    if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0') {
-        if (std::strtol(all, nullptr, 10) == 0) return false;
-    }
-    if (const char* v = strata::env_get("AB_MONO_POLICY"); v != nullptr && v[0] != '\0') {
-        return std::strtol(v, nullptr, 10) != 0;
-    }
-    return true;
-}
-
 // Weighted Pool Adjacent Violators Algorithm (PAVA): exact L2 projection onto monotone non-decreasing sequences.
 void pava_nondecreasing(const double* val, const double* wt, int n, double* out) {
     double blk_v[DraftPolicy::kMaxT];
@@ -322,7 +312,7 @@ DraftPolicy::DraftPolicy(int max_t, double margin)
         for (int k = 0; k < kCtxBuckets; ++k) set_fixed_costs(f.n > 0 ? f.ms : nullptr, f.n, k);
 }
 
-bool DraftPolicy::mono_policy_enabled() noexcept { return ab_mono_policy_enabled(); }
+bool DraftPolicy::mono_policy_enabled() noexcept { return true; }
 
 double DraftPolicy::verify_phi(int verify_rows) noexcept {
     if (verify_rows <= 1) return 0.0;
@@ -1235,7 +1225,7 @@ std::vector<int> choose_batch_k(const std::vector<double>& slot_q, const BatchSp
     const int max_tot = cfg.max_total_verify > 0 ? std::max(S, cfg.max_total_verify) : (S * (1 + k_max));
 
     if (!DraftPolicy::mono_policy_enabled()) {
-        // Legacy fallback when XESTRATA_AB_MONO_POLICY=0 or XESTRATA_AB_ALL=0: independent geometric heuristic.
+        // Independent geometric fallback when mono_policy is disabled.
         const int cap_each = std::min(k_max, std::max(0, (max_tot - S) / S));
         for (int i = 0; i < S; ++i) {
             const double q = std::clamp(slot_q[(size_t) i], 0.0, 0.99);

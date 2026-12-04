@@ -349,19 +349,6 @@ sycl::event launch_mmvf_multi_vec(sycl::queue& q, const float* x, int64_t ldx, c
         });
 }
 
-bool ab_slm_router_enabled() noexcept {
-    static const bool on = [] {
-        if (const char* v = strata::env_get("AB_SLM_ROUTER"); v != nullptr && v[0] != '\0') {
-            return !(v[0] == '0' && v[1] == '\0');
-        }
-        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] == '0' && all[1] == '\0') {
-            return false;
-        }
-        return true;
-    }();
-    return on;
-}
-
 // Multi-token vectorized sub-group BF16 GEMV (NT in 2..8) with SLM activation caching: all 8 sub-groups in a
 // work-group cooperatively stage each K-tile of `x` (4 * WARP float4s per token = 512 floats) into local memory once
 // instead of re-reading `x` 8 times from global/L1. Bitwise identical FMA order to launch_mmvf_multi_vec.
@@ -461,7 +448,7 @@ bool multi_vec_enabled() {
     return on;
 }
 bool multi_vec_ok(const float* x, int64_t ldx, const uint16_t* w, int64_t n_in, int64_t n_out, const MmvfAux& aux) {
-    const int64_t min_out = ab_slm_router_enabled() ? 32 : 128;
+    const int64_t min_out = 32;
     return multi_vec_enabled() && n_out >= min_out && (n_in & 7) == 0 && (ldx & 3) == 0 &&
            (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
            (aux.w == nullptr || (reinterpret_cast<uintptr_t>(aux.w) & 15u) == 0);
@@ -684,7 +671,7 @@ void multi_dispatch(sycl::queue& q, const float* x, int64_t ldx, const uint16_t*
         const size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
         auto go_multi = [&]<int NT>() {
             const size_t need = (size_t) NT * (size_t) (4 * WARP) * sizeof(sycl::float4);
-            if (ab_slm_router_enabled() && lmem >= need) {
+            if (lmem >= need) {
                 launch_mmvf_multi_vec_slm<NT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux);
             } else {
                 launch_mmvf_multi_vec<NT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux);

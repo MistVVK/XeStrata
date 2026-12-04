@@ -34,17 +34,6 @@ namespace {
 constexpr int kMaxDRel = 32;
 constexpr int kMaxSplits = 16;
 
-bool ab_relpos_sweep_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        if (const char* v = strata::env_get("AB_RELPOS_SWEEP"); v != nullptr && v[0] != '\0')
-            return std::strcmp(v, "0") != 0;
-        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0')
-            return std::strcmp(all, "0") != 0;
-        return true;
-    }();
-    return enabled;
-}
-
 template <int HD>
 void launch_relpos_split_merge(sycl::queue& q, const float* part_m, const float* part_l, const float* part_o,
                                const float* gate_buf, float* attn_out, int M, int n_head, int n_splits, void* stream) {
@@ -1020,7 +1009,7 @@ void dispatch_relpos_gqa_fast(sycl::queue& q, const float* q_buf, const float* r
     }
     const int n_cu = std::max(1, (int) q.get_device().get_info<sycl::info::device::max_compute_units>());
     const int target_wgs = std::clamp(n_cu * 2, 64, 128);
-    if (M >= 2 && ab_relpos_sweep_enabled()) {
+    if (M >= 2) {
         if (M <= 8) {
             const int m_tiles = (M + 7) / 8;
             const int n_splits = std::clamp(target_wgs / std::max(1, m_tiles * sh.n_head_kv), 1, kMaxSplits);
@@ -2062,7 +2051,7 @@ void dispatch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf
             return;
         }
     }
-    if (sel_ids == nullptr && le16 && (ab_relpos_sweep_enabled() || M <= 8 || M >= 32) && gqa >= 1 && gqa <= 4) {
+    if (sel_ids == nullptr && le16 && gqa >= 1 && gqa <= 4) {
         if (gqa == 1) {
             dispatch_relpos_gqa_fast<HD, 1>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
                                             slot_ids, pos_buf, attn_out, M, sh, pow2, stream);

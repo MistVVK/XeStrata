@@ -1172,68 +1172,40 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 if (tree_cur_ != nullptr) {
                     const strata::spec::SpecTree& tr = *tree_cur_;
-                    const size_t state_b = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size * 4;
-                    const size_t conv_b = ((size_t) gdn_floats - state_b / 4) * 4;
                     const size_t q8_row = (size_t) (ZV / 32) * 36;
-                    static const bool tree_gdn_nocopy = [] {
-                        if (const char* all = strata::env_get("AB_ALL"))
-                            if (all[0] != '\0' && std::strtol(all, nullptr, 10) == 0) return false;
-                        if (const char* e = strata::env_get("AB_TREE_GDN_NOCOPY"))
-                            if (e[0] != '\0') return std::strtol(e, nullptr, 10) != 0;
-                        return true;
-                    }();
-                    if (tree_gdn_nocopy) {
-                        // Zero-copy chain replay: group contiguous parent->child chains into one read-only
-                        // gdn_conv_l2_multi + gdn_step_norm_multi launch and snapshot only branch points that have
-                        // external children (bitwise identical to per-node copy_async replay).
-                        int child_cnt[strata::spec::SpecTree::kMaxNodes] = {};
-                        for (int i = 1; i < te; ++i) {
-                            const int p = tr.parent[i];
-                            if (p >= 0 && p < te) ++child_cnt[p];
-                        }
-                        for (int i0 = 0; i0 < te;) {
-                            int len = 1;
-                            while (i0 + len < te && tr.parent[i0 + len] == i0 + len - 1) ++len;
-                            float* src_s = i0 == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i0]];
-                            const float* src_c = i0 == 0 ? conv : tree_conv_tmp_[(size_t) tr.parent[i0]];
-                            GdnRowCopies conv_snaps{}, st_snaps{};
-                            for (int k = 0; k < len; ++k) {
-                                const int u = i0 + k;
-                                const bool need = (k + 1 < len) ? (child_cnt[u] > 1) : (child_cnt[u] > 0);
-                                if (need) {
-                                    conv_snaps.p[k] = tree_conv_tmp_[(size_t) u];
-                                    st_snaps.p[k] = tree_gdn_tmp_[(size_t) u];
-                                    conv_snaps.n = st_snaps.n = k + 1;
-                                }
+                    // Zero-copy chain replay: group contiguous parent->child chains into one read-only
+                    // gdn_conv_l2_multi + gdn_step_norm_multi launch and snapshot only branch points that have
+                    // external children (bitwise identical to per-node copy_async replay).
+                    int child_cnt[strata::spec::SpecTree::kMaxNodes] = {};
+                    for (int i = 1; i < te; ++i) {
+                        const int p = tr.parent[i];
+                        if (p >= 0 && p < te) ++child_cnt[p];
+                    }
+                    for (int i0 = 0; i0 < te;) {
+                        int len = 1;
+                        while (i0 + len < te && tr.parent[i0 + len] == i0 + len - 1) ++len;
+                        float* src_s = i0 == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i0]];
+                        const float* src_c = i0 == 0 ? conv : tree_conv_tmp_[(size_t) tr.parent[i0]];
+                        GdnRowCopies conv_snaps{}, st_snaps{};
+                        for (int k = 0; k < len; ++k) {
+                            const int u = i0 + k;
+                            const bool need = (k + 1 < len) ? (child_cnt[u] > 1) : (child_cnt[u] > 0);
+                            if (need) {
+                                conv_snaps.p[k] = tree_conv_tmp_[(size_t) u];
+                                st_snaps.p[k] = tree_gdn_tmp_[(size_t) u];
+                                conv_snaps.n = st_snaps.n = k + 1;
                             }
-                            gdn_conv_l2_multi(src_c, qkv + (size_t) i0 * C, (const float*) wc->data,
-                                              hb + (size_t) i0 * C, (int) C, (int) (2 * HK), EPS, len, cs, 0, false,
-                                              conv_snaps.n > 0 ? &conv_snaps : nullptr);
-                            gdn_step_norm_multi(
-                                src_s, hb + (size_t) i0 * C, (int) C, gate + (size_t) i0 * HV,
-                                beta + (size_t) i0 * HV, z_ + (size_t) i0 * ZV, (const float*) wnm->data, EPS,
-                                y_ + (size_t) i0 * ZV, (int) HK, (int) HV, len, nullptr, cs, 0,
-                                qfuse ? (void*) (reinterpret_cast<uint8_t*>(xq_) + (size_t) i0 * q8_row) : nullptr,
-                                st_snaps.n > 0 ? &st_snaps : nullptr);
-                            i0 += len;
                         }
-                    } else {
-                        for (int i = 0; i < te; ++i) {
-                            const float* src_s = i == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i]];
-                            const float* src_c = i == 0 ? conv : tree_conv_tmp_[(size_t) tr.parent[i]];
-                            if (!strata::gpu::copy_async(tree_gdn_tmp_[(size_t) i], src_s, state_b, cs) ||
-                                !strata::gpu::copy_async(tree_conv_tmp_[(size_t) i], src_c, conv_b, cs)) {
-                                err = std::string("verify: tree GDN parent copy: ") + strata::gpu::last_error();
-                                return false;
-                            }
-                            gdn_conv_l2_multi(tree_conv_tmp_[(size_t) i], qkv + (size_t) i * C, (const float*) wc->data,
-                                              hb + (size_t) i * C, (int) C, (int) (2 * HK), EPS, 1, cs, 0, true);
-                            gdn_step_norm_multi(tree_gdn_tmp_[(size_t) i], hb + (size_t) i * C, (int) C,
-                                                gate + (size_t) i * HV, beta + (size_t) i * HV, z_ + (size_t) i * ZV,
-                                                (const float*) wnm->data, EPS, y_ + (size_t) i * ZV, (int) HK, (int) HV,
-                                                1, one_, cs, 0,
-                                                qfuse ? (void*) (reinterpret_cast<uint8_t*>(xq_) + (size_t) i * q8_row) : nullptr);
-                        }
+                        gdn_conv_l2_multi(src_c, qkv + (size_t) i0 * C, (const float*) wc->data,
+                                          hb + (size_t) i0 * C, (int) C, (int) (2 * HK), EPS, len, cs, 0, false,
+                                          conv_snaps.n > 0 ? &conv_snaps : nullptr);
+                        gdn_step_norm_multi(
+                            src_s, hb + (size_t) i0 * C, (int) C, gate + (size_t) i0 * HV,
+                            beta + (size_t) i0 * HV, z_ + (size_t) i0 * ZV, (const float*) wnm->data, EPS,
+                            y_ + (size_t) i0 * ZV, (int) HK, (int) HV, len, nullptr, cs, 0,
+                            qfuse ? (void*) (reinterpret_cast<uint8_t*>(xq_) + (size_t) i0 * q8_row) : nullptr,
+                            st_snaps.n > 0 ? &st_snaps : nullptr);
+                        i0 += len;
                     }
                 } else if (batch_rec_) {   // each slot's recurrence over its own rows, from its own state
                     GdnGroups gg;

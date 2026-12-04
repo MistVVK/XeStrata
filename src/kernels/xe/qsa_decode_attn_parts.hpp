@@ -58,17 +58,6 @@ namespace {   // NOLINT(google-build-namespaces,cert-dcl59-cpp,misc-anonymous-na
 
 constexpr int CHUNK = 64;        // cells per work-group (at most: chunk_of)
 
-[[maybe_unused]] inline bool ab_qsa_union_enabled() noexcept {
-    static const bool enabled = []() noexcept -> bool {
-        if (const char* v = strata::env_get("AB_QSA_UNION"); v != nullptr && v[0] != '\0')
-            return std::strcmp(v, "0") != 0;
-        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0')
-            return std::strcmp(all, "0") != 0;
-        return true;
-    }();
-    return enabled;
-}
-
 // The cells a chunk takes: CHUNK, or for every cell (a dense query, no selection) on a short context fewer, so that its
 // cells spread over kShortChunks chunks of `min_chunk` cells or more: one group took a 64-cell chunk's heads in turn,
 // 11 us a layer on the RTX 4070 where llama.cpp's took 4.  From kShortChunks * CHUNK cells on, whole chunks: smaller
@@ -2429,7 +2418,7 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     constexpr bool kMqInst = (HD == 256 && (G == 12 || G == 8 || G == 6 || G == 4)) ||
                              (HD == 128 && (G == 16 || G == 10 || G == 8 || G == 6));
     if constexpr (kMqInst) {
-        const bool allow_swa_mq = (window == 0) || (window > 0 && ab_qsa_union_enabled());
+        const bool allow_swa_mq = (window >= 0);
         if (ids == nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q > 1 && split == 1 && allow_swa_mq) {
             const bool use_nv = qsa_xe::nv_mma_attn_ok(queue);
             const bool use_nv_fast = use_nv && (kv_mode == 0 || kv_mode == 1);

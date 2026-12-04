@@ -64,19 +64,6 @@ constexpr int WARP = 32;
 sycl::queue& Q(void* stream) { return core::Runtime::get().stream(stream); }
 [[noreturn]] void fail(const std::string& what) { throw core::DeviceError(what); }
 
-bool ab_slm_router_enabled() noexcept {
-    static const bool on = [] {
-        if (const char* v = strata::env_get("AB_SLM_ROUTER"); v != nullptr && v[0] != '\0') {
-            return !(v[0] == '0' && v[1] == '\0');
-        }
-        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] == '0' && all[1] == '\0') {
-            return false;
-        }
-        return true;
-    }();
-    return on;
-}
-
 inline float f16_at(const uint8_t* p) { return f32_from_f16((uint16_t) (p[0] | (p[1] << 8))); }
 
 inline int code_word(unsigned cbyte) {
@@ -432,7 +419,7 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
     const int cap_e = (int) cap_entries;
     constexpr size_t kGuPadBytes =
         ((size_t) GMAX * ((size_t) (H / 32) * 9 + 1) + (size_t) GMAX * ((size_t) (H / 32) + 1)) * sizeof(int);
-    const bool slm_pad = ab_slm_router_enabled() &&
+    const bool slm_pad =
                          q.get_device().get_info<sycl::info::device::local_mem_size>() >= kGuPadBytes;
     // SKIP: the pass over a group's entries from the SKIP-th on (0: the one pass a narrow window takes, unchanged)
     // PAD: odd-padded SLM chunk stride (9 ints instead of 8) and odd row stride eliminate 8-way bank conflicts.

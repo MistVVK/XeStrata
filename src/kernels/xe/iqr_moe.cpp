@@ -46,26 +46,6 @@ namespace syclex = sycl::ext::oneapi::experimental;
 namespace xe = strata::kernels::xe;
 using namespace xe_detail;
 
-bool ab_flag_enabled(const char* name, bool def = true) noexcept {
-    if (const char* v = strata::env_get(name); v != nullptr && v[0] != '\0') {
-        return !(v[0] == '0' && v[1] == '\0');
-    }
-    if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] == '0' && all[1] == '\0') {
-        return false;
-    }
-    return def;
-}
-
-bool ab_iqr_w2_fuse_enabled() noexcept {
-    static const bool on = ab_flag_enabled("AB_IQR_W2_FUSE");
-    return on;
-}
-
-bool ab_iqr_gather_enabled() noexcept {
-    static const bool on = ab_flag_enabled("AB_IQR_GATHER");
-    return on;
-}
-
 uint32_t device_compute_units(const sycl::device& d) {
     static core::PerDevice<uint32_t> cache;
     return cache.get(d, [&d] { return std::max<uint32_t>(1u, d.get_info<sycl::info::device::max_compute_units>()); });
@@ -3672,7 +3652,7 @@ void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeig
         // underutilization on narrow hidden dims (e.g. Inkling-2 hidden=2304 -> 144 WGs across 58 SMs).
         const uint32_t cu = device_compute_units(queue_for(stream).get_device());
         const uint32_t fused_groups = static_cast<uint32_t>(T) * static_cast<uint32_t>(hidden / 16);
-        const bool fuse_w2 = ab_iqr_w2_fuse_enabled() && dn.mat.form.kind == Kind::TrellisMad &&
+        const bool fuse_w2 = dn.mat.form.kind == Kind::TrellisMad &&
                              dn.mat.form.bits >= 2 && dn.mat.form.bits <= 7 &&
                              (top_k == 1 || fused_groups >= 8u * cu);
         if constexpr (BF16_IO) {
@@ -3726,7 +3706,7 @@ void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeig
     const size_t xq_sorted_b = align256(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden));
     const size_t xs_sorted_b = align256(static_cast<size_t>(n_slots) * x_ngrp * sizeof(float));
     const size_t dn_out_b = align256(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden) * elem_b);
-    const bool pre_gather_gu = ab_iqr_gather_enabled() && (T >= 8) && (xq_sorted_b + xs_sorted_b <= dn_out_b) &&
+    const bool pre_gather_gu = (T >= 8) && (xq_sorted_b + xs_sorted_b <= dn_out_b) &&
                                ((reinterpret_cast<uintptr_t>(xq) & 15u) == 0u) && ((hidden & 15) == 0);
     const int8_t* gu_xq = xq;
     const float* gu_xs = xs;

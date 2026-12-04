@@ -374,18 +374,8 @@ int64_t now_ms() {
         .count();
 }
 
-// AB_POOL_WARM (default on; 0 or XESTRATA_AB_ALL=0 disables): while parked between MoE layers, workers warm
-// predicted next-layer expert weights into L2/L3 with PREFETCHT2, polling epoch_ every 4 KiB to abort immediately.
-bool ab_pool_warm() {
-    static const bool on = [] {
-        if (const char* all = strata::env_get("AB_ALL"))
-            if (all[0] != '\0' && std::strtol(all, nullptr, 10) == 0) return false;
-        if (const char* v = strata::env_get("AB_POOL_WARM"))
-            if (v[0] != '\0') return std::strtol(v, nullptr, 10) != 0;
-        return true;
-    }();
-    return on;
-}
+// While parked between MoE layers, workers warm predicted next-layer expert weights into L2/L3 with PREFETCHT2,
+// polling epoch_ every 4 KiB to abort immediately.
 
 struct WarmTarget {
     const uint8_t* ptr = nullptr;
@@ -436,7 +426,7 @@ struct alignas(64) PoolWarmState {
     }
 
     void on_batch_done(const ExpertPool* self, const WarmTarget* cur, int n_cur) {
-        if (!ab_pool_warm() || n_cur <= 0 || owner.load(std::memory_order_relaxed) != self) return;
+        if (n_cur <= 0 || owner.load(std::memory_order_relaxed) != self) return;
         uintptr_t min_p = UINTPTR_MAX;
         for (int i = 0; i < n_cur; ++i) {
             if (cur[i].ptr != nullptr) min_p = (std::min)(min_p, reinterpret_cast<uintptr_t>(cur[i].ptr));
@@ -639,7 +629,7 @@ void ExpertPool::worker(int id) {
         const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-            if (ab_pool_warm() && n_ > 0 && g_warm.owner.load(std::memory_order_relaxed) == this) {
+            if (n_ > 0 && g_warm.owner.load(std::memory_order_relaxed) == this) {
                 const uint64_t s1 = g_warm.seq.load(std::memory_order_acquire);
                 if (s1 != warm_seen && s1 != 0 && (s1 & 1u) == 0) {
                     const int lc = g_warm.count;
@@ -997,7 +987,7 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
     run_phase(2, n * parts_b_);
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (ab_pool_warm()) {
+    {
         WarmTarget wt[PoolWarmState::kMaxTargets];
         const int m = (std::min)(n, PoolWarmState::kMaxTargets);
         for (int e = 0; e < m; ++e) wt[e] = {jobs[e].blob, (size_t) BLOB};
@@ -1048,7 +1038,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     multi_bytes += (int64_t) n * (int64_t) BLOB;
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (ab_pool_warm()) {
+    {
         WarmTarget wt[PoolWarmState::kMaxTargets];
         const int m = (std::min)(n, PoolWarmState::kMaxTargets);
         for (int e = 0; e < m; ++e) wt[e] = {jobs[e].blob, (size_t) BLOB};
@@ -1115,7 +1105,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         multi_bytes += (int64_t) (jobs[e].fmt != nullptr ? jobs[e].fmt->bytes : f.bytes);
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (ab_pool_warm()) {
+    {
         WarmTarget wt[PoolWarmState::kMaxTargets];
         const int m = (std::min)(n, PoolWarmState::kMaxTargets);
         for (int e = 0; e < m; ++e) {

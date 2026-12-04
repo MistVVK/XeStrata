@@ -739,7 +739,7 @@ struct PlainModel::LoopState {
     double spec_ms_check = 0.0, spec_ms_draft = 0.0;
 
     // ---- Activation buffers ----
-    uint8_t* b_scratch_arena = nullptr;   // unified aliased PrefillScratch arena (XESTRATA_AB_LOOP_ARENA=1)
+    uint8_t* b_scratch_arena = nullptr;   // unified aliased PrefillScratch arena
     int32_t *b_meta = nullptr, *h_meta = nullptr;
     uint8_t* h_is_img = nullptr;
     int32_t *b_tok_ids = nullptr, *b_slot_ids = nullptr, *b_pos = nullptr;
@@ -2021,14 +2021,6 @@ bool PlainModel::load_loop(std::string& err) {
     L.batch_slots = std::clamp(opt_.batch_slots, 0, kMaxLoopSlots);
     L.total_slots = 1 + L.batch_slots;
     L.max_ctx = (int) std::max<int64_t>(256, opt_.max_cells);
-    const auto ab_loop_arena_enabled = []() noexcept -> bool {
-        if (const char* v = strata::env_get("AB_LOOP_ARENA"); v != nullptr && v[0] != '\0')
-            return std::strcmp(v, "0") != 0;
-        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0')
-            return std::strcmp(all, "0") != 0;
-        return true;
-    };
-    const bool use_loop_arena = ab_loop_arena_enabled();
     int64_t want_chunk = 512;
     if (opt_.prompt_chunk_given) {
         want_chunk = opt_.prompt_chunk > 0 ? opt_.prompt_chunk : 512;
@@ -2042,21 +2034,15 @@ bool PlainModel::load_loop(std::string& err) {
             const uint64_t kv_glob =
                 (uint64_t) n_glob * (uint64_t) L.max_ctx * (uint64_t) (L.NKV * L.HD) * 4ull;
             const uint64_t avail = vf > kv_glob ? (vf - kv_glob) : 0ull;
-            if (use_loop_arena) {
-                std::error_code ec;
-                const uint64_t model_b = std::filesystem::file_size(opt_.gguf, ec);
-                const uint64_t headroom = (!ec && avail > model_b) ? (avail - model_b) : 0ull;
-                if (headroom >= (5ull << 30)) want_chunk = 4096;
-                else if (headroom >= (3ull << 30) || avail >= (14ull << 30)) want_chunk = 2048;
-                else if (headroom >= (1536ull << 20) || avail >= (9ull << 30)) want_chunk = 1024;
-            } else {
-                if (avail >= (14ull << 30)) want_chunk = 2048;
-                else if (avail >= (11ull << 30)) want_chunk = 1024;
-            }
+            std::error_code ec;
+            const uint64_t model_b = std::filesystem::file_size(opt_.gguf, ec);
+            const uint64_t headroom = (!ec && avail > model_b) ? (avail - model_b) : 0ull;
+            if (headroom >= (5ull << 30)) want_chunk = 4096;
+            else if (headroom >= (3ull << 30) || avail >= (14ull << 30)) want_chunk = 2048;
+            else if (headroom >= (1536ull << 20) || avail >= (9ull << 30)) want_chunk = 1024;
         }
     }
-    const int64_t max_chunk_cap = use_loop_arena ? 4096 : 2048;
-    L.max_batch = (int) std::clamp<int64_t>(want_chunk, 64, max_chunk_cap);
+    L.max_batch = (int) std::clamp<int64_t>(want_chunk, 64, 4096);
     opt_.prompt_chunk = L.max_batch;
     L.ring_cap = std::max(8, opt_.max_t);
     L.logit_cap = std::min(L.max_batch, 64);
@@ -2574,24 +2560,11 @@ bool PlainModel::load_loop(std::string& err) {
         }
     }
 
-    const auto ab_swa_compact_enabled = []() noexcept -> bool {
-        if (const char* v = strata::env_get("AB_SWA_COMPACT"); v != nullptr && v[0] != '\0')
-            return std::strcmp(v, "0") != 0;
-        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0')
-            return std::strcmp(all, "0") != 0;
-        return true;
-    };
     const int swa_need = L.swa_win + L.max_batch;
     int swa_stride = L.swa_win;
     if (L.max_ctx > L.swa_win) {
-        if (ab_swa_compact_enabled()) {
-            const int aligned = (swa_need + 63) & ~63;
-            swa_stride = std::min(aligned, L.max_ctx);
-        } else {
-            int p = 1;
-            while (p < swa_need && p < L.max_ctx) p <<= 1;
-            swa_stride = std::min(p, L.max_ctx);
-        }
+        const int aligned = (swa_need + 63) & ~63;
+        swa_stride = std::min(aligned, L.max_ctx);
     }
     for (int v = 0; v < L.n_visits; ++v) {
         const int ip = L.sched.visits[(size_t) v].phys_layer;
@@ -2655,7 +2628,7 @@ bool PlainModel::load_loop(std::string& err) {
     L.b_bank_blk = L.dalloc<float>(max_bank_slots * MB * (size_t) L.D);
     L.b_bank_out = L.dalloc<float>(MB * (size_t) L.D);
     L.b_msgs = L.dalloc<float>(4u * MB * (size_t) L.D);
-    if (use_loop_arena) {
+    {
         // Unified 2-slot aliased PrefillScratch arena (256-byte aligned slices):
         //   Slot 0 overlays non-overlapping phases:
         //     0-A (Embed):          b_raw_emb, b_img_emb
@@ -2731,34 +2704,6 @@ bool PlainModel::load_loop(std::string& err) {
             L.b_topk_w = reinterpret_cast<float*>(s1 + o); o += sz_tkw;
             L.b_moe_raw = reinterpret_cast<float*>(s1 + o);
         }
-    } else {
-        L.b_raw_emb = L.dalloc<float>(MB * (size_t) L.D);
-        L.b_img_emb = L.dalloc<float>(MB * (size_t) L.D);
-        L.b_res = L.dalloc<float>(MB * (size_t) L.D);
-        L.b_in3 = L.dalloc<float>(3u * MB * (size_t) L.D);
-        L.b_cat = L.dalloc<float>(MB * 2u * (size_t) L.D);
-        L.b_ctrl_gate = L.dalloc<float>(MB * (size_t) std::max(1, L.gate_rank));
-        L.b_q = L.dalloc<float>(MB * (size_t) q_dim);
-        L.b_k_raw = L.dalloc<float>(MB * (size_t) kv_dim);
-        L.b_v_raw = L.dalloc<float>(MB * (size_t) kv_dim);
-        L.b_k = L.dalloc<float>(MB * (size_t) kv_dim);
-        L.b_v = L.dalloc<float>(MB * (size_t) kv_dim);
-        L.b_r = L.dalloc<float>(MB * (size_t) (L.NH * L.d_rel));
-        L.b_kd_taps = L.dalloc<float>(MB * (size_t) (L.NKV * L.sconv_k));
-        L.b_vd_taps = L.dalloc<float>(MB * (size_t) (L.NKV * L.sconv_k));
-        L.b_sinks = L.dalloc<float>(MB * (size_t) L.NH);
-        L.b_gate_attn = L.dalloc<float>(MB * (size_t) q_dim);
-        L.b_attn_out = L.dalloc<float>(MB * (size_t) q_dim);
-        L.b_wo_raw = L.dalloc<float>(MB * (size_t) L.D);
-        L.b_wo = L.dalloc<float>(MB * (size_t) L.D);
-        L.b_mlp_in = L.dalloc<float>(MB * (size_t) L.D);
-        L.b_r_logits = L.dalloc<float>(MB * (size_t) L.E);
-        L.b_topk_idx = L.dalloc<int32_t>(MB * (size_t) L.K);
-        L.b_topk_w = L.dalloc<float>(MB * (size_t) L.K);
-        L.b_moe_raw = L.dalloc<float>(MB * (size_t) L.D);
-        L.b_moe_out = L.dalloc<float>(MB * (size_t) L.D);
-        L.b_h_out = L.dalloc<float>(MB * (size_t) L.D);
-        L.b_h_norm = L.dalloc<float>(MB * (size_t) L.D);
     }
     L.b_logits = L.dalloc<float>((size_t) L.logit_cap * (size_t) L.V_un);
     L.b_out_tok = L.dalloc<int32_t>(MB);

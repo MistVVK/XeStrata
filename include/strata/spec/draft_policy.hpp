@@ -211,8 +211,7 @@ public:
     /// Online Solo non-regression guard: true when recent speculative throughput lags measured Solo (T=1) by > 1%.
     bool solo_guarded() const;
 
-    /// Runtime A/B switch for the monotone parametric cycle-time model and batch allocator
-    /// (`XESTRATA_AB_MONO_POLICY`, default 1 = on; 0 or `XESTRATA_AB_ALL=0` falls back to legacy per-width EMA).
+    /// True when the monotone parametric cycle-time model and batch allocator are enabled.
     static bool mono_policy_enabled() noexcept;
 
     /// Monotone sub-linear verify scaling feature phi(B): phi(1) = 0, phi(2) = 1, strictly increasing for B >= 1.
@@ -231,7 +230,7 @@ public:
     MonoCycleModel mono_model() const { return mono_[(size_t) bk_]; }
 
     /// Parametric cycle-time prediction (ms) for `verify_rows` and `draft_steps` (< 0 defaults to verify_rows - 1).
-    /// Falls back to `cost_ms` / `wide_cost_ms` when `AB_MONO_POLICY` is off, fixed costs are active, or uninitialized.
+    /// Falls back to `cost_ms` / `wide_cost_ms` when fixed costs are active or uninitialized.
     double cycle_time_ms(int verify_rows, int draft_steps = -1) const;
 
     /// Huber-clipped online update of the monotone parametric cycle-time model, followed by EWMA blending and PAVA
@@ -274,7 +273,7 @@ private:
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_{}, cost_n_{};   // round ms by context and window size
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> mono_cost_{};         // monotone-blended round ms
     std::array<MonoCycleModel, kCtxBuckets> mono_{};                             // parametric cycle-time model
-    bool mono_policy_ = true;                                                    // XESTRATA_AB_MONO_POLICY
+    bool mono_policy_ = true;
     std::array<std::array<double, kWideTiers>, kCtxBuckets> wide_cost_{}, wide_n_{};   // 32 / 48 / 64 row verify ms
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kCtxBuckets> spec_rate_{}, spec_n_{};   // online speculative tok/ms EMA per context bucket
@@ -418,7 +417,7 @@ double moe_coupon_step_ms(int total_verify, int max_draft_k, const BatchSpecConf
 
 /// Harmonic-mean multi-slot speculative draft-length allocator: returns `k[i] in [0, cfg.max_k]` for each slot `i`
 /// with expected per-draft acceptance probability `slot_q[i]`, balancing total throughput and harmonic-mean per-slot
-/// rate against `moe_coupon_step_ms`. Respects `XESTRATA_AB_MONO_POLICY` (falls back to independent per-slot rule
+/// rate against `moe_coupon_step_ms`.
 /// when disabled).
 std::vector<int> choose_batch_k(const std::vector<double>& slot_q, const BatchSpecConfig& cfg);
 

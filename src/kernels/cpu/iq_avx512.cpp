@@ -484,17 +484,6 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(accf[t]);
 }
 
-bool ab_cpu_moe_4row() {
-    static const bool on = [] {
-        if (const char* all = strata::env_get("AB_ALL"))
-            if (all[0] != '\0' && std::strtol(all, nullptr, 10) == 0) return false;
-        if (const char* e = strata::env_get("AB_CPU_MOE_4ROW"))
-            if (e[0] != '\0') return std::strtol(e, nullptr, 10) != 0;
-        return true;
-    }();
-    return on;
-}
-
 // Single-token (NT == 1) 4-row unrolled AVX-512 dot: loads each 64-value activation chunk once across 4 weight rows,
 // cutting activation loads to 1/4 while preserving exact per-row integer and FMA order.
 template <int TY>
@@ -569,7 +558,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const float lim = expert_swiglu_limit();
     const int pf = iq_prefetch_bytes();
     if constexpr (NT == 1) {
-        if (ab_cpu_moe_4row()) {
+        {
             int r = r0;
             for (; r + 1 < r1; r += 2) {
                 float gu4[4];
@@ -602,7 +591,7 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int pf = iq_prefetch_bytes();
     if constexpr (NT == 1) {
-        if (ab_cpu_moe_4row()) {
+        {
             const int nb = n / QK_K;
             int r = r0;
             for (; r + 3 < r1; r += 4) {
