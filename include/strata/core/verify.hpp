@@ -95,6 +95,9 @@ public:
     virtual bool set_allowed(const uint32_t* rows, int T, std::string& err) = 0;
     /// STRATA_ROUTE_PRIOR on or off for the next windows on every stage (off: the router's exact routing).
     virtual bool set_route_prior(bool on, std::string& err) = 0;
+    /// Per-request Looped adapter configuration (propagated to every stage).
+    virtual bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) = 0;
+    virtual void set_loop_cd_in_thinking(bool in_thinking) = 0;
     /// Same process: the penalty rows the last stage's head reads, a buffer the engine fills before every window.
     virtual void set_history(const int32_t* history, int history_len) = 0;
     virtual bool read_logits(int rows, float* host, std::string& err) const = 0;
@@ -137,6 +140,8 @@ public:
     bool set_logit_bias(const std::vector<float>& bias, std::string& err) override;
     bool set_allowed(const uint32_t* rows, int T, std::string& err) override;
     bool set_route_prior(bool on, std::string& err) override;
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) override;
+    void set_loop_cd_in_thinking(bool in_thinking) override;
     void set_history(const int32_t* history, int history_len) override;
     bool read_logits(int rows, float* host, std::string& err) const override;
     bool copy_logits(int t, float* host) const override;
@@ -242,6 +247,11 @@ public:
     // STRATA_ROUTE_PRIOR for the next windows (a request's route_prior=0|1): off is the router's exact routing.  The kernel
     // reads lambda from the device, so the captured windows stay as they are.  A no-op without STRATA_ROUTE_PRIOR.
     bool set_route_prior(bool on, std::string& err);
+    /// Per-request Looped adapter configuration (propagated to every stage): `passes == 1` switches to a lazily-captured
+    /// single-pass bypass graph bank; `passes >= 2` runs the looped graphs with live per-token LoopCD / dual-coda flags.
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
+    /// Update committed `<think>` / sticky-`</think>` tracking state on every stage without changing `passes`.
+    void set_loop_cd_in_thinking(bool in_thinking);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -655,6 +665,31 @@ private:
     strata::gpu::Graph* commit_exec_ = nullptr;
     std::vector<strata::gpu::Graph*> segs_[strata::kernels::kWindowMaxT + 1];
     std::vector<strata::gpu::Graph*>* seg_out_ = nullptr;   // the segments of the window being captured
+    // Per-request loop_passes == 1 stock single-pass bypass graph bank (swapped in by select_loop_bypass).
+    struct LoopBypassBank {
+        strata::gpu::Graph* exec[strata::kernels::kWindowMaxT + 1] = {};
+        strata::gpu::Graph* exec_res[strata::kernels::kWindowMaxT + 1] = {};
+        int8_t exec_tw[strata::kernels::kWindowMaxT + 1] = {};
+        int8_t exec_res_tw[strata::kernels::kWindowMaxT + 1] = {};
+        std::vector<strata::gpu::Graph*> segs[strata::kernels::kWindowMaxT + 1];
+        int groups[strata::kernels::kWindowMaxT + 1] = {};
+        strata::gpu::Graph* commit_exec = nullptr;
+        LoopBypassBank() {
+            std::fill_n(exec_tw, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+            std::fill_n(exec_res_tw, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+        }
+    };
+    LoopBypassBank bypass_bank_;
+    bool bypass_loaded_ = false;
+    void select_loop_bypass(bool bypass);
+    // Per-request LoopCD-Hidden / dual-coda per-token flag state (read via mapped staging inside captured graphs).
+    bool loop_req_set_ = false;
+    float loop_cd_omega_ = 0.0f;
+    bool loop_cd_thinking_ = false;
+    bool loop_cd_in_thinking_ = false;
+    float* h_cd_omega_ = nullptr;
+    float* m_cd_omega_ = nullptr;
+    void stage_loop_cd_omega(int T, const int32_t* tokens);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
@@ -719,6 +754,7 @@ private:
     float* R_m0_ = nullptr;                                   // T * hc * n_embd: pass-0 core output (LoopCD reference)
     float* ab_alpha_ = nullptr;                               // T * ssm_v_heads: alpha projection + LoRA, pre-gate
     float* ab_beta_ = nullptr;                                // T * ssm_v_heads: beta projection + LoRA, pre-gate
+    float* cd_omega_ = nullptr;                               // T (padded to 4): per-token LoopCD / dual-coda flag
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr;
     int32_t* ids_ = nullptr;

@@ -796,6 +796,8 @@ struct Prefill::Impl {
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
     float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // Looped adapter residual checkpoints
+    float* cd_omega = nullptr;                                        // Looped adapter per-token LoopCD / dual-coda flag [T]
+    std::vector<float> cd_omega_host;
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     bool xn16_disjoint = false;
     float* mixed = nullptr;
@@ -2493,6 +2495,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok); m.xn = o.take<float>(T * HC, ok);
     if (strata::kernels::flash_loop::adapter().loaded()) {
         m.R_anchor = o.take<float>(T * D, ok); m.R_mprev = o.take<float>(T * D, ok); m.R_m0 = o.take<float>(T * D, ok);
+        m.cd_omega = o.take<float>(T, ok);
     }
     m.xn16_disjoint = false;
     const bool split_xn16 = split_hc_rows();
@@ -2917,7 +2920,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint16_t>((size_t) dynamic_gemm_scratch_elems(g, core::current_device()), ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     f(T * N); f(T * D); f(T * HC);
-    if (strata::kernels::flash_loop::adapter().loaded()) { f(T * D); f(T * D); f(T * D); }   // R_anchor / R_mprev / R_m0
+    if (strata::kernels::flash_loop::adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }   // R_anchor/mprev/m0/cd_omega
     if (!hc_in_region()) o.take<uint8_t>((size_t) hc_set_bytes(T, g), ok);
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
@@ -3558,10 +3561,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::vector<StreamEntry> seq;
         std::vector<size_t> seq_start;
         size_t issued = 0, consumed = 0;
-        // execution schedule (LB..LE-1 when the loop adapter is off; expands the core passes when on)
-        const auto loop_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, LB, LE);
-        const bool loop_on = strata::kernels::flash_loop::adapter().loaded();
+        // execution schedule (LB..LE-1 when the loop adapter is off or bypassed; expands the core passes when on)
         const auto& la = strata::kernels::flash_loop::adapter();
+        const bool loop_on = la.loaded() && !loop_bypass_;
+        const auto loop_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_);
+        const bool chunk_think_before = loop_cd_in_thinking_;
+        if (loop_on && m.cd_omega != nullptr) {
+            const float eff_cd_omega = loop_req_set_ ? loop_cd_omega_ : la.cd_omega;
+            const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la.cd_thinking;
+            if (c0 > 0) strata::gpu::stream_sync(m.cs);
+            m.cd_omega_host.resize((size_t) T);
+            loop_cd_in_thinking_ = strata::kernels::flash_loop::cd_fill_omega(
+                tokens + c0, T, eff_cd_omega, eff_cd_thinking, la.think_start_id, la.think_end_id,
+                loop_cd_in_thinking_, m.cd_omega_host.data());
+            if (!strata::gpu::copy_async(m.cd_omega, m.cd_omega_host.data(), (size_t) T * sizeof(float), m.cs)) {
+                err = std::string("prefill: cd_omega upload: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
         // STRATA_KVA: `kva_layer(l)` - layer l of this chunk has no consumer left for its output: it advances only its
         // state (or, STRATA_KVA_SKIP=moe, skips only its MoE half), so its MoE half and its expert transfers are skipped
         auto kva_layer = [&](int64_t l) {
@@ -3846,12 +3863,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // Attention half (half == 0) reads only mixed_h / mixed_bf unless LoRA is active on this layer.
                     const bool need_mixed_f32 =
                         (half != 0) ||
-                        (loop_on && (!core::is_qsa_layer(g, l)
-                                         ? la.has_gdn_lora(pass, l)
-                                         : (la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaQ) ||
-                                            la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaK) ||
-                                            la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaV) ||
-                                            la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaO))));
+                        (loop_on && (la.has_lora(pass, l, strata::kernels::flash_loop::Target::Attn) ||
+                                     (!core::is_qsa_layer(g, l)
+                                          ? la.has_gdn_lora(pass, l)
+                                          : (la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaQ) ||
+                                             la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaK) ||
+                                             la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaV) ||
+                                             la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaO)))));
                     float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                     const bool up_fused =
                         hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, mixed_out, m.mixed_bf, m.mixed_h,
@@ -5652,9 +5670,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool next_exists_e = (sidx + 1 < loop_plan.size());
                         const int64_t nl_e = next_exists_e ? loop_plan[sidx + 1].layer : LE;
                         const bool loop_mat_e = loop_on && stp.materialize_after;
+                        const bool has_mlp_lora_e =
+                            loop_on && la.dual_coda && la.has_lora(pass, l, strata::kernels::flash_loop::Target::Mlp);
                         const bool steered_e = strata::kernels::cvec().covers(l);
                         if (expert_stream_overlap_enabled() && hc_fuse && m.xn16_disjoint && !dbg_nan_env && !steered_e &&
-                            !loop_mat_e && !strata::kernels::cvec().covers_block_out(l) && next_exists_e &&
+                            !loop_mat_e && !has_mlp_lora_e && !strata::kernels::cvec().covers_block_out(l) && next_exists_e &&
                             !(nl_e == 1 && ple_on) && K >= 1 && K <= 15) {
                             combine_deferred = true;
                         } else {
@@ -5690,6 +5710,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
                 // residual-stream control vector)
+                if (loop_on && la.dual_coda) {
+                    strata::kernels::flash_loop::lora_add_gated(
+                        m.mixed, (int) N, m.bo, (int) N, pass, l,
+                        half == 0 ? strata::kernels::flash_loop::Target::Attn
+                                  : strata::kernels::flash_loop::Target::Mlp,
+                        (int) T, m.cs, m.cd_omega);
+                }
                 if (strata::kernels::cvec().covers_block_out(l)) {
                     try {
                         strata::kernels::cvec_apply_block_out(m.bo, l, T, N, m.cs);
@@ -5763,17 +5790,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (stp.save_anchor_after)
                         strata::gpu::copy_async(m.R_anchor, m.R, (size_t) T * D * 4, m.cs);
                     if (stp.save_mprev_after) {
-                        if (pass == 0 && la.cd_omega != 0.0f)
+                        const float eff_cd_omega = loop_req_set_ ? loop_cd_omega_ : la.cd_omega;
+                        if (pass == 0 && !la.dual_coda && eff_cd_omega != 0.0f)
                             strata::gpu::copy_async(m.R_m0, m.R, (size_t) T * D * 4, m.cs);
-                        if (pass == la.num_passes - 1 && la.cd_omega != 0.0f)
-                            strata::kernels::flash_loop::cd_hidden(m.R, m.R_m0, m.R, la.cd_omega, (int) T, m.cs);
+                        if (pass == la.num_passes - 1 && !la.dual_coda && eff_cd_omega != 0.0f && m.cd_omega != nullptr)
+                            strata::kernels::flash_loop::cd_hidden_per_tok(m.R, m.R_m0, m.R, m.cd_omega, (int) T, m.cs);
                         strata::gpu::copy_async(m.R_mprev, m.R, (size_t) T * D * 4, m.cs);
                     }
                 }
                 // the DFlash2 tap: this layer's completed output (the GR write has landed), the mean of the streams;
                 // a looped core taps only its final pass
                 if (half == 1 && tap_rows > 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
-                    strata::kernels::flash_loop::tap_pass(stp, la)) {
+                    strata::kernels::flash_loop::tap_pass(stp, la, loop_bypass_)) {
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D,
                                                   tap_dev_ + (size_t) tap_slot_[(size_t) l] * N,
                                                   (int64_t) tap_local_.size() * N, N, (int) HC, (int) tap_rows, m.cs);
@@ -5800,6 +5828,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
         if (next_ != nullptr) {
+            if (Prefill* np = next_->local_next(); np != nullptr) np->loop_cd_in_thinking_ = chunk_think_before;
             // the rows to the host buffer the next stage read two chunks ago (it has finished: waited below)
             float* h = m.hand[hand_buf];
             const int hp = m.hand_pieces;
@@ -7470,6 +7499,18 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     return true;
 }
 
+void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking) {
+    const auto& la = strata::kernels::flash_loop::adapter();
+    const bool bypass = la.loaded() && passes == 1;
+    for (Prefill* p = this; p != nullptr; p = p->lm_next()) {
+        p->loop_req_set_ = true;
+        p->loop_bypass_ = bypass;
+        p->loop_cd_omega_ = cd_omega;
+        p->loop_cd_thinking_ = cd_thinking;
+        p->loop_cd_in_thinking_ = in_thinking;
+    }
+}
+
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     // Layer-major prefill (XESTRATA_PREFILL_LAYER_MAJOR=auto|1|0, default auto): automatically switches on for
     // multi-chunk prompts where experts are streamed from host/SSD (small VRAM / small chunk), using free VRAM or a
@@ -7494,7 +7535,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         const double res_frac = total_pairs > 0 ? (double) res_pairs / (double) total_pairs : 1.0;
         return res_frac < 0.85 && (impl_->T <= 2048 || n >= 4 * impl_->T);
     };
-    if (hand_in_ == nullptr && impl_ && !strata::kernels::flash_loop::adapter().loaded() &&
+    if (hand_in_ == nullptr && impl_ && !(strata::kernels::flash_loop::adapter().loaded() && !loop_bypass_) &&
         (mode == LmMode::Force || auto_wants_lm())) {
         std::string why;
         if (lm_prepare_chain(n, why) > 0) {

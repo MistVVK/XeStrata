@@ -2074,15 +2074,22 @@ void loop_cross_pass_mix(const float* m_prev, const float* norm_w, const float* 
     finish(stream, ev, "loop_cross_pass_mix");
 }
 
-void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float* lora_b_eff, float* y, int64_t ldy,
-                   float* rank_scratch, int M, int n_in, int n_out, int rank, void* stream) {
-    if (M <= 0 || n_in <= 0 || n_out <= 0 || rank <= 0) return;
-    if (!x || !lora_a || !lora_b_eff || !y || !rank_scratch)
-        throw core::DeviceError("loop_lora_add: null pointer");
+void loop_lora_proj_a(const float* x, int64_t ldx, const float* lora_a, float* rank_scratch, int M, int n_in, int rank,
+                      void* stream) {
+    if (M <= 0 || n_in <= 0 || rank <= 0) return;
+    if (!x || !lora_a || !rank_scratch) throw core::DeviceError("loop_lora_proj_a: null pointer");
     auto& q = queue_for(stream);
     matmul_f32(x, ldx, lora_a, rank_scratch, rank, n_in, rank, M, &q);
+    if (!stream) core::Runtime::get().finish(q);
+}
+
+void loop_lora_proj_b_add(const float* rank_scratch, const float* lora_b_eff, float* y, int64_t ldy, int M, int n_out,
+                          int rank, void* stream) {
+    if (M <= 0 || n_out <= 0 || rank <= 0) return;
+    if (!rank_scratch || !lora_b_eff || !y) throw core::DeviceError("loop_lora_proj_b_add: null pointer");
+    auto& q = queue_for(stream);
     sycl::event ev;
-    if (M <= 16 && rank <= 64) {
+    if (M <= 16 && M * rank <= 1024) {
         constexpr int kWg = 256;
         const size_t go = (size_t) ((n_out + kWg - 1) / kWg) * kWg;
         ev = q.submit([&](sycl::handler& h) {
@@ -2130,7 +2137,18 @@ void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float
             });
         });
     }
-    finish(stream, ev, "loop_lora_add");
+    finish(stream, ev, "loop_lora_proj_b_add");
+}
+
+void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float* lora_b_eff, float* y, int64_t ldy,
+                   float* rank_scratch, int M, int n_in, int n_out, int rank, void* stream) {
+    if (M <= 0 || n_in <= 0 || n_out <= 0 || rank <= 0) return;
+    if (!x || !lora_a || !lora_b_eff || !y || !rank_scratch)
+        throw core::DeviceError("loop_lora_add: null pointer");
+    auto& q = queue_for(stream);
+    loop_lora_proj_a(x, ldx, lora_a, rank_scratch, M, n_in, rank, &q);
+    loop_lora_proj_b_add(rank_scratch, lora_b_eff, y, ldy, M, n_out, rank, &q);
+    if (!stream) core::Runtime::get().finish(q);
 }
 
 void loop_cd_hidden(float* m_prev, const float* m_ref, float omega, bool rms_match_enabled, float outlier_rms_thresh,

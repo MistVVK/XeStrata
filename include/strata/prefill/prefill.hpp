@@ -333,6 +333,11 @@ public:
         hand_pieces_ = pieces;
     }
 
+    /// Per-request Looped adapter configuration (propagates down `next_` to every stage).
+    void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking);
+    /// Post-prefill `<think>` / sticky-`</think>` tracking state (to hand to `Verifier::set_loop_cd_in_thinking`).
+    bool loop_cd_in_thinking() const { return loop_cd_in_thinking_; }
+
     /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): true while `on_chunk` reports a sub-chunk before the end of
     /// its super-chunk.  The session state is already at the super-chunk's end then, so no checkpoint may be taken.
     /// On a layer split it is the last stage's (the one that reports the rows), asked through the first.
@@ -355,6 +360,11 @@ private:
     bool lm_drain(std::string& err);
     Prefill* lm_next() const { return next_ != nullptr ? next_->local_next() : nullptr; }
     bool lm_mid_ = false;
+    bool loop_req_set_ = false;
+    bool loop_bypass_ = false;
+    float loop_cd_omega_ = 0.0f;
+    bool loop_cd_thinking_ = false;
+    bool loop_cd_in_thinking_ = false;
     std::future<bool> lm_next_run_;   ///< a layer split: the next stage's run of the last super-chunk handed on
     std::string lm_next_err_;
     int64_t stage_lb_ = 0, stage_le_ = -1;

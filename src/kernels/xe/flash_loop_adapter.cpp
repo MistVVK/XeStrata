@@ -190,7 +190,8 @@ bool parse_json(const std::string& text, JsonVal& root) {
     return jp.parse_val(root);
 }
 
-bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err) {
+bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err,
+                          std::map<std::string, std::string>* meta_out = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "flash_loop: cannot open " + path; return false; }
     uint64_t hdr_len = 0;
@@ -210,7 +211,14 @@ bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTen
     const uint64_t data_base = 8ull + hdr_len;
     std::vector<uint8_t> raw;
     for (const auto& [name, val] : root.obj) {
-        if (name == "__metadata__") continue;
+        if (name == "__metadata__") {
+            if (meta_out != nullptr && val.type == JsonVal::kObj) {
+                for (const auto& [mk, mv] : val.obj) {
+                    if (mv.type == JsonVal::kStr) (*meta_out)[mk] = mv.str;
+                }
+            }
+            continue;
+        }
         if (val.type != JsonVal::kObj) continue;
         auto it_dt = val.obj.find("dtype");
         auto it_sh = val.obj.find("shape");
@@ -334,6 +342,7 @@ struct Store {
 
 Adapter g_pub;
 bool g_per_pass_cond = true;
+std::string g_coda_sel;   // empty defaults to "universal"
 Store g_stores[kMaxDevices];
 std::mutex g_store_mutex;
 
@@ -414,10 +423,138 @@ bool upload_folded_lora(Store& st, const std::map<std::string, HostTensor>& tens
     return true;
 }
 
+bool upload_dual_parts(Store& st, const std::map<std::string, HostTensor>& tensors, Adapter& cfg, int& total_hooks,
+                       int& max_in_dim, std::string& err) {
+    constexpr float kLoraScale = 0.25f;
+    auto req = [&](const std::string& name) -> const HostTensor* {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) { err = "flash_loop: missing dual-coda tensor '" + name + "'"; return nullptr; }
+        return &it->second;
+    };
+    const int extra_p = cfg.num_passes - 1;
+    const int core_len = cfg.core_end - cfg.core_start;
+
+    // 1. Cross-pass mixers [core_len]: precompute w1 = 1 + norm.weight and fold sigmoid(gate) into mix_b_eff.
+    st.mixers.resize((size_t) core_len);
+    for (int i = 0; i < core_len; ++i) {
+        const std::string pfx = "mixers." + std::to_string(cfg.core_start + i) + ".";
+        const HostTensor* nw = req(pfx + "norm.weight");
+        const HostTensor* ma = req(pfx + "mix_a.weight");
+        const HostTensor* mb = req(pfx + "mix_b.weight");
+        const HostTensor* gt = req(pfx + "gate.weight");
+        if (!nw || !ma || !mb || !gt) return false;
+        if ((int64_t) nw->data.size() != cfg.hc_dim || (int64_t) gt->data.size() != cfg.hc_dim ||
+            ma->shape.size() != 2 || ma->shape[1] != cfg.hc_dim || mb->shape.size() != 2 ||
+            mb->shape[0] != cfg.hc_dim || mb->shape[1] != ma->shape[0]) {
+            err = "flash_loop: dual-coda mixer shape mismatch at layer " + std::to_string(cfg.core_start + i);
+            return false;
+        }
+        cfg.mixer_rank = (int) ma->shape[0];
+        if (cfg.mixer_rank <= 0 || cfg.mixer_rank > kMaxRank) {
+            err = "flash_loop: dual-coda mixer rank out of range (" + std::to_string(cfg.mixer_rank) + ")";
+            return false;
+        }
+        std::vector<float> w1(nw->data.size());
+        for (size_t j = 0; j < w1.size(); ++j) w1[j] = 1.0f + nw->data[j];
+        std::vector<float> mb_eff((size_t) cfg.hc_dim * (size_t) cfg.mixer_rank);
+        for (int64_t j = 0; j < cfg.hc_dim; ++j) {
+            const float g = 1.0f / (1.0f + std::exp(-gt->data[(size_t) j]));
+            for (int r = 0; r < cfg.mixer_rank; ++r) {
+                const size_t idx = (size_t) j * (size_t) cfg.mixer_rank + (size_t) r;
+                mb_eff[idx] = mb->data[idx] * g;
+            }
+        }
+        auto& mx = st.mixers[(size_t) i];
+        mx.norm_w = st.upload_f32(w1, err);
+        mx.mix_a = st.upload_f32(ma->data, err);
+        float* mb_dev = st.upload_f32(mb_eff, err);
+        if (!mx.norm_w || !mx.mix_a || !mb_dev) return false;
+        mx.mix_b_eff.assign((size_t) extra_p, mb_dev);
+    }
+
+    auto upload_pair = [&](const std::string& an, const std::string& bn, LoraPair& dst) -> bool {
+        const HostTensor* ta = req(an);
+        const HostTensor* tb = req(bn);
+        if (!ta || !tb) return false;
+        if (ta->shape.size() != 2 || tb->shape.size() != 2 || ta->shape[0] != tb->shape[1] ||
+            ta->shape[0] <= 0 || ta->shape[0] > kMaxRank) {
+            err = "flash_loop: invalid dual-coda LoRA shapes for " + an;
+            return false;
+        }
+        std::vector<float> b_eff(tb->data);
+        for (float& v : b_eff) v *= kLoraScale;
+        dst.a = st.upload_f32(ta->data, err);
+        dst.b_eff = st.upload_f32(b_eff, err);
+        if (!dst.a || !dst.b_eff) return false;
+        dst.rank = (int) ta->shape[0];
+        dst.in_dim = (int) ta->shape[1];
+        dst.out_dim = (int) tb->shape[0];
+        ++total_hooks;
+        max_in_dim = std::max(max_in_dim, dst.in_dim);
+        return true;
+    };
+
+    const size_t n_tgt = (size_t) Target::Count;
+    const char* kinds[2] = {"attn", "mlp"};
+    const Target tg[2] = {Target::Attn, Target::Mlp};
+    st.core_loras.resize((size_t) extra_p * (size_t) core_len * n_tgt);
+    for (int p = 0; p < extra_p; ++p) {
+        for (int i = 0; i < core_len; ++i) {
+            for (int k = 0; k < 2; ++k) {
+                const std::string base = "core_lora.pass_" + std::to_string(p + 1) + "." +
+                                         std::to_string(cfg.core_start + i) + "." + kinds[k];
+                LoraPair& dst = st.core_loras[((size_t) p * (size_t) core_len + (size_t) i) * n_tgt + (size_t) tg[k]];
+                if (!upload_pair(base + "_a.weight", base + "_b.weight", dst)) return false;
+            }
+        }
+    }
+
+    const int n_coda = std::min(cfg.coda_lora_layers, (int) (cfg.n_layers - cfg.core_end));
+    cfg.coda_lora_layers = std::max(0, n_coda);
+    st.coda_loras.resize((size_t) cfg.coda_lora_layers * n_tgt);
+    for (int j = 0; j < cfg.coda_lora_layers; ++j) {
+        for (int k = 0; k < 2; ++k) {
+            const std::string base = "coda_lora." + cfg.coda_sel + "." + std::to_string(cfg.core_end + j) + "." +
+                                     kinds[k];
+            LoraPair& dst = st.coda_loras[(size_t) j * n_tgt + (size_t) tg[k]];
+            if (!upload_pair(base + "_a.weight", base + "_b.weight", dst)) return false;
+        }
+    }
+
+    const HostTensor* cd = req("meta.cd_omega");
+    if (!cd) return false;
+    cfg.coda_cd = cd->data;
+    for (float& v : cfg.coda_cd) v = std::min(1.0f, std::max(0.0f, v));
+    if ((int) cfg.coda_cd.size() < cfg.coda_lora_layers) {
+        err = "flash_loop: meta.cd_omega is shorter than coda_lora_layers";
+        return false;
+    }
+    return true;
+}
+
 bool upload_to_store(Store& st, int dev, const std::map<std::string, HostTensor>& tensors, Adapter& cfg,
                      bool per_pass_cond, std::string& err) {
     st.reset();
     st.device = dev;
+
+    if (cfg.dual_coda) {
+        int total_hooks = 0;
+        int max_in_dim = (int) cfg.n_embd;
+        if (!upload_dual_parts(st, tensors, cfg, total_hooks, max_in_dim, err)) {
+            st.reset();
+            return false;
+        }
+        st.max_f16_in = max_in_dim;
+        st.rank_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+        st.u_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
+        if (!st.rank_tmp || !st.u_tmp) {
+            st.reset();
+            return false;
+        }
+        cfg.total_lora_hooks = total_hooks;
+        st.ready = true;
+        return true;
+    }
 
     auto req = [&](const std::string& name) -> const HostTensor* {
         auto it = tensors.find(name);
@@ -750,6 +887,94 @@ sycl::event cd_hidden_kernel(sycl::queue& q, const float* m_cur, const float* m_
     });
 }
 
+// strata_dual_coda_loop_v1 mixer step 1:
+//   dn[t, j] = (m_prev[t, j] - x[t, j]) * rsqrt(mean_j((m_prev - x)^2) + eps) * w1[j]
+// Single RMS over the entire hc_dim vector, w1 = 1 + norm.weight.  One work-group of 256 per token.
+void dual_mix_norm_kernel(sycl::queue& q, const float* x, const float* m_prev, const float* w1, float* dn, int hc_dim,
+                          int nt, float eps) {
+    constexpr int kWg = 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) FLASH_LOOP_REQD_SG {
+                           const int t = (int) it.get_group(0);
+                           const int tid = (int) it.get_local_id(0);
+                           const size_t base = (size_t) t * (size_t) hc_dim;
+                           const float* xp = x + base;
+                           const float* mp = m_prev + base;
+                           float* op = dn + base;
+                           float ss = 0.0f;
+                           for (int k = tid; k < hc_dim; k += kWg) {
+                               const float d = mp[k] - xp[k];
+                               ss = sycl::fma(d, d, ss);
+                           }
+                           const float inv = sycl::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) hc_dim + eps);
+                           for (int k = tid; k < hc_dim; k += kWg) op[k] = (mp[k] - xp[k]) * inv * w1[k];
+                       });
+    });
+}
+
+void silu_inplace_kernel(sycl::queue& q, float* v, int n) {
+    q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        const float a = v[i];
+        v[i] = a / (1.0f + sycl::exp(-a));
+    });
+}
+
+// tmp[t, :] *= cd where flag[t] > 0.5f (dual-coda after-</think> coda LoRA attenuation).
+void scale_rows_flag_kernel(sycl::queue& q, float* tmp, int rank, int nt, const float* flag, float cd) {
+    const size_t total = (size_t) nt * (size_t) rank;
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        const size_t t = i / (size_t) rank;
+        if (flag[t] > 0.5f) tmp[i] *= cd;
+    });
+}
+
+// Per-token LoopCD-Hidden with per-stream RMS match; rows with omega == 0.0f stay bit-exact.
+sycl::event cd_hidden_per_tok_kernel(sycl::queue& q, const float* m_cur, const float* m_ref, float* out,
+                                     const float* omega_per_tok, int n_embd, int hc, int nt, float eps) {
+    constexpr int kWg = 256;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) nt, (size_t) hc * kWg), sycl::range<2>(1, kWg)),
+                       [=](sycl::nd_item<2> it) FLASH_LOOP_REQD_SG {
+                           const int t = (int) it.get_group(0);
+                           const int c = (int) it.get_group(1);
+                           const int tid = (int) it.get_local_id(1);
+                           const float omega = omega_per_tok[t];
+                           const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+                           const float* cr = m_cur + base;
+                           const float* rr = m_ref + base;
+                           float* yr = out + base;
+                           if (omega == 0.0f) {
+                               if (yr != cr) {
+                                   for (int i = tid; i < n_embd; i += kWg) yr[i] = cr[i];
+                               }
+                               return;
+                           }
+                           float sc = 0.0f, sb = 0.0f;
+                           for (int i = tid; i < n_embd; i += kWg) {
+                               const float cv = cr[i];
+                               const float bv = cv + omega * (cv - rr[i]);
+                               sc = sycl::fma(cv, cv, sc);
+                               sb = sycl::fma(bv, bv, sb);
+                           }
+                           const float tot_c = wg_sum16<kWg>(it, sc, sh);
+                           sycl::group_barrier(it.get_group());
+                           const float tot_b = wg_sum16<kWg>(it, sb, sh);
+                           const float scale = sycl::sqrt(tot_c / (float) n_embd + eps) *
+                                               sycl::rsqrt(tot_b / (float) n_embd + eps);
+                           for (int i = tid; i < n_embd; i += kWg) {
+                               const float cv = cr[i];
+                               const float bv = cv + omega * (cv - rr[i]);
+                               yr[i] = bv * scale;
+                           }
+                       });
+    });
+}
+
 void free_all() {
     for (int d = 0; d < kMaxDevices; ++d) {
         if (g_stores[d].device >= 0) {
@@ -791,8 +1016,14 @@ void free() {
     free_all();
 }
 
+void set_coda(const std::string& sel) {
+    std::lock_guard<std::mutex> lock(g_store_mutex);
+    g_coda_sel = sel;
+}
+
 bool load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers, int64_t n_embd,
-          int64_t hc, std::string& summary, std::string& err) {
+          int64_t hc, std::string& summary, std::string& err, bool cd_thinking, int32_t think_start_id,
+          int32_t think_end_id) {
     std::lock_guard<std::mutex> lock(g_store_mutex);
     free_all();
     if (num_passes < 2) {
@@ -803,11 +1034,22 @@ bool load(const std::string& safetensors_path, int num_passes, float cd_omega, i
         err = "flash_loop: --loop-passes > 8 is not supported";
         return false;
     }
+    if (!std::isfinite(cd_omega)) {
+        err = "flash_loop: --loop-cd-omega must be finite";
+        return false;
+    }
+    if (cd_thinking && (think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id)) {
+        err = "flash_loop: --loop-cd-think-ids requires two distinct non-negative token IDs";
+        return false;
+    }
 
     Adapter cfg;
     cfg.mode = "gated_workspace";
     cfg.num_passes = num_passes;
     cfg.cd_omega = cd_omega;
+    cfg.cd_thinking = cd_thinking;
+    cfg.think_start_id = think_start_id;
+    cfg.think_end_id = think_end_id;
     cfg.n_layers = n_layers;
     cfg.n_embd = n_embd;
     cfg.hc = hc;
@@ -855,20 +1097,66 @@ bool load(const std::string& safetensors_path, int num_passes, float cd_omega, i
         }
     }
 
+    std::map<std::string, HostTensor> tensors;
+    std::map<std::string, std::string> meta;
+    if (!load_safetensors_cpu(safetensors_path, tensors, err, &meta)) return false;
+
+    if (auto it_fmt = meta.find("format"); it_fmt != meta.end() && it_fmt->second == "strata_dual_coda_loop_v1") {
+        auto parse_range = [&](const char* key, int& lo, int& hi_excl) {
+            const auto it = meta.find(key);
+            if (it == meta.end()) return false;
+            const std::string& s = it->second;
+            const size_t sep = s.find("..");
+            if (sep == std::string::npos || sep == 0 || sep + 2 >= s.size()) return false;
+            char* ea = nullptr;
+            char* eb = nullptr;
+            const long a = std::strtol(s.c_str(), &ea, 10);
+            const long b = std::strtol(s.c_str() + sep + 2, &eb, 10);
+            if (ea != s.c_str() + sep || eb != s.c_str() + s.size()) return false;
+            lo = (int) a;
+            hi_excl = (int) b + 1;
+            return true;
+        };
+        int cs = 0, ce = 0, ds = 0, de = 0;
+        if (!parse_range("core_layers", cs, ce) || !parse_range("coda_layers", ds, de) || ds != ce) {
+            err = "flash_loop: dual-coda metadata core_layers / coda_layers missing or not adjacent";
+            return false;
+        }
+        const std::string coda_sel = g_coda_sel.empty() ? "universal" : g_coda_sel;
+        if (coda_sel != "universal" && coda_sel != "compact") {
+            err = "flash_loop: --loop-coda must be 'universal' or 'compact' (got '" + coda_sel + "')";
+            return false;
+        }
+        if (num_passes > 3) {
+            err = "flash_loop: dual-coda adapter supports --loop-passes 2 or 3 (got " + std::to_string(num_passes) + ")";
+            return false;
+        }
+        cfg.dual_coda = true;
+        cfg.bypass_effort_off = (meta.count("bypass_effort_off") != 0 && meta["bypass_effort_off"] == "true");
+        cfg.core_start = cs;
+        cfg.core_end = ce;
+        cfg.coda_lora_layers = de - ds;
+        cfg.coda_sel = coda_sel;
+        cfg.mode = "dual_coda";
+        cfg.t_max = 3;
+        // LoopCD-Hidden is unused; cd_omega stays 1.0f so callers upload the sticky </think> per-token flag vector.
+        cfg.cd_omega = 1.0f;
+        cfg.cd_thinking = true;
+        cfg.think_start_id = kStickyClose;
+        cfg.think_end_id = 248069;
+    }
+
     if (cfg.core_start < 0 || cfg.core_end <= cfg.core_start || cfg.core_end > n_layers) {
         err = "flash_loop: invalid core range [" + std::to_string(cfg.core_start) + ", " +
               std::to_string(cfg.core_end) + ") for n_layers=" + std::to_string(n_layers);
         return false;
     }
-    if (cfg.mode != "gated_workspace") {
-        err = "flash_loop: only mode='gated_workspace' is currently implemented (got '";
+    if (cfg.mode != "gated_workspace" && !cfg.dual_coda) {
+        err = "flash_loop: only mode='gated_workspace' or 'dual_coda' is supported (got '";
         err += cfg.mode;
         err += "')";
         return false;
     }
-
-    std::map<std::string, HostTensor> tensors;
-    if (!load_safetensors_cpu(safetensors_path, tensors, err)) return false;
 
     const int dev = core::current_device();
     if (dev < 0 || dev >= kMaxDevices) {
@@ -881,10 +1169,20 @@ bool load(const std::string& safetensors_path, int num_passes, float cd_omega, i
     g_pub = cfg;
     g_per_pass_cond = per_pass_cond;
 
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
-                  cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
-                  cfg.cd_omega);
+    char buf[320];
+    if (cfg.dual_coda) {
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d(%s) hooks=%d mode=%s bypass_effort_off=%d",
+                      cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.coda_sel.c_str(),
+                      cfg.total_lora_hooks, cfg.mode.c_str(), (int) cfg.bypass_effort_off);
+    } else if (cfg.cd_thinking) {
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f cd_thinking=1(%d,%d)",
+                      cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
+                      cfg.mode.c_str(), cfg.cd_omega, (int) cfg.think_start_id, (int) cfg.think_end_id);
+    } else {
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
+                      cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
+                      cfg.cd_omega);
+    }
     summary = buf;
     return true;
 }
@@ -926,7 +1224,7 @@ int64_t extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval
     return n_core_qsa * (int64_t) la.extra_passes();
 }
 
-std::vector<Step> schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
+std::vector<Step> schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi, bool bypass) {
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     if (layer_hi < 0 || layer_hi > n_layers) layer_hi = n_layers;
     if (layer_lo < 0) layer_lo = 0;
@@ -941,7 +1239,7 @@ std::vector<Step> schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer
 
     const Adapter& la = g_pub;
     std::vector<Step> out;
-    if (!la.loaded()) {
+    if (!la.loaded() || bypass) {
         out.reserve((size_t) (layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             Step s;
@@ -1125,7 +1423,16 @@ void workspace_entry(const float* anchor, const float* m_prev, float* R_out, int
     const Adapter& la = g_pub;
     if (!la.loaded() || n_tok <= 0) return;
     Store& st = current_store();
-    if (!st.ready || pass_idx < 0 || pass_idx >= (int) st.we.gs_eff.size()) return;
+    if (!st.ready) return;
+    if (la.dual_coda) {
+        if (R_out != anchor) {
+            auto& q = queue_for(stream);
+            q.memcpy(R_out, anchor, (size_t) n_tok * (size_t) la.hc_dim * sizeof(float));
+            if (!stream) core::Runtime::get().finish(q);
+        }
+        return;
+    }
+    if (pass_idx < 0 || pass_idx >= (int) st.we.gs_eff.size()) return;
     auto& q = queue_for(stream);
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
@@ -1158,6 +1465,22 @@ void cross_pass_mixer(const float* x, const float* m_prev, float* R_out, int pas
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
     const int rank = la.mixer_rank;
+    if (la.dual_coda) {
+        // R_out = x + sigmoid(gate) * mix_b(silu(mix_a(rms(m_prev - x) * (1 + norm))))  (sigmoid(gate) folded in mix_b_eff)
+        for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+            const int nt = std::min(kChunkTok, n_tok - t0);
+            const float* x_ptr = x + (size_t) t0 * (size_t) hc_dim;
+            const float* mp_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
+            float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
+            if (o_ptr != x_ptr) q.memcpy(o_ptr, x_ptr, (size_t) nt * (size_t) hc_dim * sizeof(float));
+            dual_mix_norm_kernel(q, x_ptr, mp_ptr, mx.norm_w, st.u_tmp, hc_dim, nt, kRmsEps);
+            loop_lora_proj_a(st.u_tmp, hc_dim, mx.mix_a, st.rank_tmp, nt, hc_dim, rank, &q);
+            silu_inplace_kernel(q, st.rank_tmp, nt * rank);
+            loop_lora_proj_b_add(st.rank_tmp, mx.mix_b_eff[(size_t) pass_idx], o_ptr, hc_dim, nt, hc_dim, rank, &q);
+        }
+        if (!stream) core::Runtime::get().finish(q);
+        return;
+    }
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
         const float* x_ptr = x + (size_t) t0 * (size_t) hc_dim;
@@ -1186,12 +1509,35 @@ void lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t la
     if (!stream) core::Runtime::get().finish(q);
 }
 
+void lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, Target target, int n_tok,
+                    void* stream, const float* flag) {
+    const LoraPair* lp = g_pub.lora(pass, layer, target);
+    if (!lp || n_tok <= 0) return;
+    const bool coda = layer >= g_pub.core_end;
+    float cd = 1.0f;
+    if (coda && flag != nullptr) {
+        const size_t j = (size_t) (layer - g_pub.core_end);
+        if (j < g_pub.coda_cd.size()) cd = g_pub.coda_cd[j];
+    }
+    const bool gate = coda && flag != nullptr && cd != 1.0f;
+    Store& st = current_store();
+    auto& q = queue_for(stream);
+    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+        const int nt = std::min(kChunkTok, n_tok - t0);
+        loop_lora_proj_a(x + (size_t) t0 * (size_t) x_ld, x_ld, lp->a, st.rank_tmp, nt, lp->in_dim, lp->rank, &q);
+        if (gate) scale_rows_flag_kernel(q, st.rank_tmp, lp->rank, nt, flag + t0, cd);
+        loop_lora_proj_b_add(st.rank_tmp, lp->b_eff, y + (size_t) t0 * (size_t) y_ld, y_ld, nt, lp->out_dim, lp->rank,
+                             &q);
+    }
+    if (!stream) core::Runtime::get().finish(q);
+}
+
 void lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer, Target target,
                   int n_tok, void* stream) {
     const LoraPair* lp = g_pub.lora(pass, layer, target);
     if (!lp || n_tok <= 0) return;
     Store& st = current_store();
-    if (lp->in_dim > st.max_f16_in) return;
+    if (lp->in_dim > st.max_f16_in || !st.f16_tmp) return;
     auto& q = queue_for(stream);
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1204,10 +1550,20 @@ void lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass,
 
 void cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream) {
     const Adapter& la = g_pub;
-    if (!la.loaded() || omega == 0.0f || n_tok <= 0) return;
+    if (!la.loaded() || la.dual_coda || omega == 0.0f || n_tok <= 0) return;
     auto& q = queue_for(stream);
     const sycl::event ev = cd_hidden_kernel(q, m_cur, m_ref, R_out, omega, (int) la.n_embd, (int) la.hc, n_tok, kRmsEps);
     finish(stream, ev, "flash_loop::cd_hidden");
+}
+
+void cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok, int n_tok,
+                       void* stream) {
+    const Adapter& la = g_pub;
+    if (!la.loaded() || la.dual_coda || omega_per_tok == nullptr || n_tok <= 0) return;
+    auto& q = queue_for(stream);
+    const sycl::event ev = cd_hidden_per_tok_kernel(q, m_cur, m_ref, R_out, omega_per_tok, (int) la.n_embd,
+                                                    (int) la.hc, n_tok, kRmsEps);
+    finish(stream, ev, "flash_loop::cd_hidden_per_tok");
 }
 
 }  // namespace strata::kernels::flash_loop

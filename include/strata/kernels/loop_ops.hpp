@@ -132,9 +132,15 @@ void loop_cross_pass_mix(const float* m_prev, const float* norm_w, const float* 
                          const float* g_eff, const float* dk_eff, float* x, float* u_scratch, float* rank_scratch,
                          float* delta_scratch, int M, int D, int rank, float eps_norm, void* stream);
 
-/// Looped Qwen3.8-27B pre-folded rank-`rank` LoRA residual addition in FP32:
-///   y[m, j] += ((x[m] @ lora_a^T) @ lora_b_eff^T)[j]
+/// Looped Qwen3.8-27B / Flash-Next low-rank projections in FP32:
+///   loop_lora_proj_a:     rank_scratch[m, r] = (x[m] @ lora_a^T)[r]
+///   loop_lora_proj_b_add: y[m, j] += (rank_scratch[m] @ lora_b_eff^T)[j]
+///   loop_lora_add:        proj_a followed by proj_b_add.
 /// `lora_a` is [rank, n_in] and `lora_b_eff` is [n_out, rank]; `rank_scratch` holds [M, rank].
+void loop_lora_proj_a(const float* x, int64_t ldx, const float* lora_a, float* rank_scratch, int M, int n_in, int rank,
+                      void* stream);
+void loop_lora_proj_b_add(const float* rank_scratch, const float* lora_b_eff, float* y, int64_t ldy, int M, int n_out,
+                          int rank, void* stream);
 void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float* lora_b_eff, float* y, int64_t ldy,
                    float* rank_scratch, int M, int n_in, int n_out, int rank, void* stream);
 
