@@ -1260,7 +1260,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     const char* e = strata::env_get("DF_QB_Q4");
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
-                const bool qb = dec_batch && n > 1 && (!st.kv_q4 || qb_q4);
+                const bool qb = dec_batch && (!st.kv_q4 || qb_q4);
                 if (!mixed_q8) quantize_q8_1(xm, xq_, (int) N, n, Q81Rule::Decode, cs);
                 // the query side on branches (upstream 2e4ddf6e): q with its split, norm, RoPE and rotation on side 0, the
                 // indexer query on side 1, beside the K/V side; side 1 joins before the block scores, side 0 before
@@ -1599,7 +1599,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         bool published = false;
         const bool batch_router_ok =
             native_router_takes((int) NE, (int) K) || (K >= 1 && K <= 32 && K < NE && NE <= 1024);
-        if ((loop_on || (dec_batch && n > 1)) && w_router != nullptr && batch_router_ok) {
+        if ((loop_on || dec_batch) && w_router != nullptr && batch_router_ok) {
             try {
                 // the shared expert's scalar gate as one more work-group of the router's launch (upstream b08cf3e1)
                 const WeightRef* w_sg = v.get("ffn_gate_inp_shexp.weight");
@@ -1694,7 +1694,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 gate_later_[grp] = shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data,
                                                        sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
                                                        sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs,
-                                                       lfuse_gate && dec_batch && n > 1,
+                                                       lfuse_gate && dec_batch,
                                                        g_ready, qdedup ? (const void*) win_.nat_xq(tb) : nullptr,
                                                        loop_on ? pass : -1, loop_on ? l : -1);
             } catch (const std::exception& e) {
@@ -1742,7 +1742,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
         }
         if (!win_.experts(l, ring, grp, G, tb, n, cs, err, mode)) return false;
-        if (dec_batch && n > 1) {   // one launch for the window's rows
+        if (dec_batch) {   // one launch for the window's rows
             try {
                 win_.combine(grp, tb, n, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr,
                              cs);
