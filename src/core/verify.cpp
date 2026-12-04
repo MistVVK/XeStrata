@@ -343,6 +343,17 @@ bool head_mix_multi_enabled() {
     }();
     return on;
 }
+// Runtime A/B switch for CertifiedGreedyHead: XESTRATA_AB_CERT_HEAD overrides XESTRATA_AB_ALL.
+// Returns 0 = disabled, 1 = forced on (any supported type), -1 = default auto-on (bandwidth-beneficial types).
+int ab_cert_head_mode() noexcept {
+    if (const char* v = strata::env_get("AB_CERT_HEAD"); v != nullptr && v[0] != '\0') {
+        return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
+    }
+    if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0') {
+        return std::strtol(all, nullptr, 10) != 0 ? -1 : 0;
+    }
+    return -1;
+}
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
 struct Bump {
@@ -483,7 +494,8 @@ Verifier::~Verifier() {
     if (fetch_side_) strata::gpu::stream_destroy(fetch_side_);
     if (commit_done_) strata::gpu::event_destroy(commit_done_);
     if (arena_) strata::gpu::free(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_cand_, h_nf_, h_route_, h_rw_, h_rpl_ids_, h_rpl_w_};
+    cert_head_.reset();
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_cert_, h_cand_, h_nf_, h_route_, h_rw_, h_rpl_ids_, h_rpl_w_};
     for (void* h : hosts)
         if (h) strata::gpu::free(h);
 }
@@ -664,6 +676,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
+              mapped(T * 4 + 16, (void**) &h_cert_, (void**) &m_cert_) &&
               mapped((size_t) std::max(max_t, (int) strata::kernels::kVerifyNarrowT) *
                          strata::kernels::kNonfiniteBlocks * 4,
                      (void**) &h_nf_, (void**) &m_nf_) &&
@@ -845,8 +858,94 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // a latent pack keeps the host plan: the plan's activation-row rewrite reads the doorbell's mapped ids, which
     // the resident / device-plan graphs do not write (their speed is a later measurement)
     if (win_.latent()) { device_plan_ = false; res_graph_ = false; }
+    {
+        const int cert_mode = ab_cert_head_mode();
+        if (cert_mode != 0 && last_stage() && head_ != nullptr && head_->loaded() && head_->row_bytes() > 0 &&
+            n_vocab_ > 0 && DraftHeadInt4::type_supported(head_->type(), (int) g.n_embd) &&
+            (cert_mode == 1 || DraftHeadInt4::auto_beneficial(head_->type(), (int) g.n_embd))) {
+            auto ch = std::make_unique<CertifiedGreedyHead>();
+            std::string cerr;
+            if (ch->build_from_device(head_->type(), head_->weights(), head_->row_bytes(), n_vocab_, (int) g.n_embd,
+                                      nullptr, head_->row_bytes(), cs_, cerr)) {
+                std::fprintf(stderr, "xestrata verify: certified greedy head over %lld tokens (%.1f MiB)\n",
+                             (long long) n_vocab_, (double) ch->bytes() / 1048576.0);
+                cert_head_ = std::move(ch);
+            } else {
+                std::fprintf(stderr, "xestrata verify: certified greedy head disabled (%s)\n", cerr.c_str());
+            }
+        }
+    }
     std::fprintf(stderr, "xestrata verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t,
                  (double) count.used / 1048576.0);
+    return true;
+}
+
+bool Verifier::cert_head_use_in_window(int T) const {
+    if (!cert_head_ || !cert_head_->built() || !last_stage() || head_ == nullptr || !head_->loaded() ||
+        h_cert_ == nullptr || m_cert_ == nullptr || g_ == nullptr || T < 1 || T > max_t_) {
+        return false;
+    }
+    if (T == 1) return true;
+    // For short multi-token windows (T >= 2), only run T sequential 4-bit proxy passes when
+    // T passes of the ~4.26 bpw proxy still read less weight bandwidth than 1 pass of the exact head.
+    const size_t int4_rb =
+        static_cast<size_t>(g_->n_embd / 2) + static_cast<size_t>(g_->n_embd / 32) + sizeof(float);
+    return head_->row_bytes() * 10 >= int4_rb * 12 * static_cast<size_t>(T);
+}
+
+bool Verifier::ensure_head_logits(int T, std::string& err) const {
+    if (head_logits_valid_ || head_ == nullptr || !head_->loaded() || !last_stage()) return true;
+    const int rows = T > 0 ? T : head_logits_t_;
+    if (rows <= 0) return true;
+    const OnDevice on_device(device_);
+    try {
+        strata::kernels::quantize_q8_1(head_mixed_, xq_, (int) g_->n_embd, rows, strata::kernels::Q81Rule::Decode, cs_);
+        strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) g_->n_embd,
+                                     (int) n_vocab_, rows, cs_);
+        if (nan_guard_on())
+            strata::kernels::logits_nonfinite_rows(head_logits_, rows, (int) n_vocab_, m_nf_, cs_);
+    } catch (const std::exception& e) {
+        err = std::string("verify head fallback: ") + e.what();
+        return false;
+    }
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("verify head fallback: ") + strata::gpu::last_error();
+        return false;
+    }
+    head_logits_valid_ = true;
+    return true;
+}
+
+bool Verifier::resolve_cert_head_greedy(int T, std::string& err) {
+    if (head_logits_valid_ || !last_stage() || head_ == nullptr || !head_->loaded()) return true;
+    bool all_cert = true;
+    for (int t = 0; t < T; ++t) {
+        if (((volatile int32_t*) h_cert_)[t] == 0) {
+            all_cert = false;
+            break;
+        }
+    }
+    if (all_cert) return true;
+    const OnDevice on_device(device_);
+    try {
+        strata::kernels::quantize_q8_1(head_mixed_, xq_, (int) g_->n_embd, T, strata::kernels::Q81Rule::Decode, cs_);
+        strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) g_->n_embd,
+                                     (int) n_vocab_, T, cs_);
+        strata::kernels::SamplerParams sp;
+        sp.greedy = true;
+        sp.temperature = 0.0f;
+        strata::kernels::sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs_);
+        if (nan_guard_on())
+            strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs_);
+    } catch (const std::exception& e) {
+        err = std::string("verify cert head fallback: ") + e.what();
+        return false;
+    }
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("verify cert head fallback: ") + strata::gpu::last_error();
+        return false;
+    }
+    head_logits_valid_ = true;
     return true;
 }
 
@@ -1929,22 +2028,42 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }
         if (head_ != nullptr && head_->loaded()) {
             try {
-                quantize_q8_1(head_mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
-                native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                if (cert_head_use_in_window(T)) {
+                    const auto* head_bytes = static_cast<const uint8_t*>(head_->weights());
+                    for (int t = 0; t < T; ++t) {
+                        const float* row_x = head_mixed_ + (size_t) t * (size_t) N;
+                        auto exact_fn = [this, row_x, N](const uint8_t* rows, int n, float* y, void* stream) {
+                            quantize_q8_1(row_x, xq_, (int) N, 1, Q81Rule::Decode, stream);
+                            native_mmvq(head_->type(), rows, xq_, y, (int) N, n, 1, stream);
+                        };
+                        cert_head_->greedy_try_device(row_x, head_bytes, exact_fn, nullptr, m_out_ + t, nullptr, cs);
+                        copy_i32_from_mapped(m_cert_ + t, cert_head_->certified_device(), 1, cs);
+                    }
+                } else {
+                    quantize_q8_1(head_mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
+                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                    SamplerParams sp;
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                    sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
+                    // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
+                    if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+                }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
             }
+        } else {
+            // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
+            // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
+            // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+            SamplerParams sp;
+            sp.greedy = true;
+            sp.temperature = 0.0f;
+            sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
+            // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
+            if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         }
-        // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
-        // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
-        // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.0f;
-        sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
-        // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
-        if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
     }
     stamp(g.n_layers, 1, 0);
     return true;
@@ -2528,6 +2647,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!ple_late && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
     }
     win_.reset();
+    if (cert_head_use_in_window(T) && nan_guard_on() && h_nf_ != nullptr) {
+        std::memset(h_nf_, 0, (size_t) T * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+    }
     last_t_ = T;
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
@@ -2615,9 +2737,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return next_->run(T, tokens, pos0, pool, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    head_logits_t_ = T;
+    head_logits_valid_ = !cert_head_use_in_window(T);
     bool used_traversal = false;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
                            sampling_.allowed != nullptr)) {
+        if (!head_logits_valid_ && !ensure_head_logits(T, err)) return false;
         if (sampled && T > 1 && draft_dists_n_ > 0 && strata::core::draft_verify_traversal_active()) {
             if (!try_traversal_verify(T, tokens, pos0, out, err)) {
                 if (!err.empty()) return false;
@@ -2634,6 +2759,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
+    } else if (!head_logits_valid_) {
+        if (!resolve_cert_head_greedy(T, err)) return false;
     }
     draft_dists_n_ = 0;
     if (!used_traversal) {
@@ -2643,6 +2770,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (static const bool dbg = strata::env_get("DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
         static bool reported = false;
         if (!reported) {
+            std::string dbg_err;
+            if (!head_logits_valid_) (void) ensure_head_logits(T, dbg_err);
             std::vector<float> h((size_t) T * (size_t) n_vocab_);
             strata::gpu::copy(h.data(), head_logits_, h.size() * 4);
             for (int t = 0; t < T && !reported; ++t) {
@@ -2817,12 +2946,18 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
             v.qsa_below_bound_ = prev_below;
         }
     } guard{*this, prev_res_rec, prev_tw, prev_below};
+    if (cert_head_use_in_window(M) && nan_guard_on() && h_nf_ != nullptr) {
+        std::memset(h_nf_, 0, (size_t) M * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+    }
     if (!record_window(M, cs_, err)) return false;
     if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("verify: tree window sync: ") + strata::gpu::last_error();
         return false;
     }
+    head_logits_t_ = M;
+    head_logits_valid_ = !cert_head_use_in_window(M);
     if (trav_tree) {
+        if (!head_logits_valid_ && !ensure_head_logits(M, err)) return false;
         if (!ensure_cand_buf(err)) return false;
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
@@ -2841,6 +2976,7 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
         (void) tree.walk_traversal(rows, draft_dists_, n_vocab_, sampling_.seed, (uint64_t) pos0, {}, M, out);
         draft_dists_n_ = 0;
     } else {
+        if (!head_logits_valid_ && !resolve_cert_head_greedy(M, err)) return false;
         for (int t = 0; t < M; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     }
     note_nonfinite(M, nullptr);
@@ -2941,6 +3077,7 @@ void Verifier::accumulate_profile(const unsigned long long* stamps) {
 
 bool Verifier::read_logits(int rows, float* host, std::string& err) const {
     if (le_ < g_->n_layers) return next_ != nullptr && next_->read_logits(rows, host, err);
+    if (!head_logits_valid_ && !ensure_head_logits(rows, err)) return false;
     const OnDevice on_device(device_);   // a layer split's last stage: its GPU's queue, not the caller's
     if (!strata::gpu::copy(host, head_logits_, (size_t) rows * (size_t) n_vocab_ * 4)) {
         err = "verify: reading the head's logits back failed";
@@ -3248,6 +3385,9 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         for (int64_t j = 0; j < max_t_; ++j) c[2 + j] = j < t - first ? (int32_t) pos[first + j] : -1;
     }
     win_.reset();
+    if (cert_head_use_in_window(S) && nan_guard_on() && h_nf_ != nullptr) {
+        std::memset(h_nf_, 0, (size_t) S * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+    }
     last_t_ = S;
     row_base_ = hbase;   // commit_slots' graph key until the next stage_batch
     last_batch_ = true;
@@ -3740,6 +3880,22 @@ bool Verifier::sample_rows(int S, std::string& err) {
         sp.allowed = allowed_on_ ? allowed_device_ + (size_t) t * words : nullptr;
         any = true;
     }
+    head_logits_t_ = S;
+    head_logits_valid_ = !cert_head_use_in_window(S);
+    if (!head_logits_valid_) {
+        bool need_greedy_fallback = false;
+        for (int t = 0; t < S; ++t) {
+            if (params[(size_t) t].penalty_last_n == -1 && ((volatile int32_t*) h_cert_)[t] == 0) {
+                need_greedy_fallback = true;
+                break;
+            }
+        }
+        if (need_greedy_fallback) {
+            if (!resolve_cert_head_greedy(S, err)) return false;
+        } else if (any) {
+            if (!ensure_head_logits(S, err)) return false;
+        }
+    }
     if (any) {
         const OnDevice on_params(device_);
         if (slot_params_cap_ < (size_t) S) {
@@ -3817,6 +3973,10 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 bool Verifier::copy_logits(int t, float* host) const {
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    if (!head_logits_valid_) {
+        std::string ferr;
+        if (!ensure_head_logits(head_logits_t_ > t ? head_logits_t_ : (t + 1), ferr)) return false;
+    }
     const OnDevice on_device(device_);   // as read_logits
     return strata::gpu::copy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float));
 }
@@ -3828,6 +3988,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         err = "window_logprobs: no head logits for this window";
         return false;
     }
+    if (!head_logits_valid_ && !ensure_head_logits(T, err)) return false;
     // run() synchronized its stream before returning, so the head of this window is complete
     std::vector<float> h((size_t) T * (size_t) n_vocab_);
     const OnDevice on_device(device_);   // as read_logits
@@ -4031,6 +4192,9 @@ bool Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
         }
         if (!ss.ple.table->gather_batch(rows, (size_t) T, h_ple_, err)) return false;
     }
+    if (cert_head_use_in_window(T) && nan_guard_on() && h_nf_ != nullptr) {
+        std::memset(h_nf_, 0, (size_t) T * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
+    }
     last_t_ = T;
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
@@ -4176,9 +4340,12 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    head_logits_t_ = T;
+    head_logits_valid_ = !cert_head_use_in_window(T);
     bool used_traversal = false;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
                            sampling_.allowed != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
+        if (!head_logits_valid_ && !ensure_head_logits(T, err)) return false;
         if (sampled && out != nullptr && T > 1 && draft_dists_n_ > 0 && strata::core::draft_verify_traversal_active()) {
             if (!try_traversal_verify(T, last_tokens_, last_pos0_, out, err)) {
                 if (!err.empty()) return false;
@@ -4195,6 +4362,8 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
                 return false;
             }
         }
+    } else if (!head_logits_valid_) {
+        if (!resolve_cert_head_greedy(T, err)) return false;
     }
     draft_dists_n_ = 0;
     if (out != nullptr && !used_traversal)

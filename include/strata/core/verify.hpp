@@ -26,6 +26,7 @@
 
 #include <cstdio>
 
+#include "strata/core/draft_head.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/kv_split_decode.hpp"
 #include "strata/core/layer.hpp"
@@ -40,6 +41,7 @@
 #include <cstdint>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -638,6 +640,12 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
+    std::unique_ptr<CertifiedGreedyHead> cert_head_;
+    mutable bool head_logits_valid_ = true;
+    mutable int head_logits_t_ = 0;
+    bool cert_head_use_in_window(int T) const;
+    bool ensure_head_logits(int T, std::string& err) const;
+    bool resolve_cert_head_greedy(int T, std::string& err);
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
@@ -663,6 +671,7 @@ private:
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
+    int32_t* h_cert_ = nullptr;  int32_t* m_cert_ = nullptr;    // T CertifiedGreedyHead exactness flags
     strata::kernels::SampleCandidates* h_cand_ = nullptr;       // mapped: T filtered candidate rows (traversal)
     strata::kernels::SampleCandidates* m_cand_ = nullptr;
     strata::spec::DraftDist draft_dists_[strata::kernels::kWindowMaxT] = {};
