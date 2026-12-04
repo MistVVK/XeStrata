@@ -207,6 +207,8 @@ public:
     bool cost_aware() const {
         return mode_ == Mode::kOn || (mode_ == Mode::kAuto && ctx_bucket(pos_) >= kCostBucket);
     }
+    /// Online Solo non-regression guard: true when recent speculative throughput lags measured Solo (T=1) by > 1%.
+    bool solo_guarded() const;
 
 private:
     enum class Mode { kOff, kOn, kAuto };
@@ -217,6 +219,8 @@ private:
     double draft_q(float p) const;         // a draft's acceptance, from its probability and the calibration
     double draft_q_mean() const;           // the mean acceptance of a tested draft
     bool mtp_step_pays(int t, double held, double q, double expected) const;
+    bool explore_probe() const;            // 0.4% exploration probe to avoid censored-bandit narrow-width lock-in
+    void observe_spec_rate(int t, int accepted, double round_ms);
     void add_cost(int t, double round_ms);
     // fixed costs: see set_fixed_costs and start_calibration
     void calib_add(int bucket, int t, double ms);
@@ -235,6 +239,7 @@ private:
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_{}, cost_n_{};   // round ms by context and window size
     std::array<std::array<double, kWideTiers>, kCtxBuckets> wide_cost_{}, wide_n_{};   // 32 / 48 / 64 row verify ms
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
+    std::array<double, kCtxBuckets> spec_rate_{}, spec_n_{};   // online speculative tok/ms EMA per context bucket
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     double long_ok_ = 0.0, long_bad_ = 0.0;                // 48+ token match continuation counts, decayed
     double contig_ok_ = 0.0, contig_bad_ = 0.0;            // contiguous copy-cursor continuation counts, decayed

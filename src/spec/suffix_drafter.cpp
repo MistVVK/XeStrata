@@ -131,6 +131,18 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     return k;
 }
 
+namespace {
+// LZ77 periodic overlap copy: when a matched continuation reaches the end of history and at least
+// one full period repeated (`match_len >= period`), extend the proposal up to `max_k` by repeating the period.
+int periodic_copy(int32_t* out, int k, int max_k, int match_len, size_t source_pos, size_t hist_size) {
+    if (k <= 0 || k >= max_k || source_pos + (size_t) k != hist_size) return k;
+    const int period = k;
+    if (match_len < period) return k;
+    for (int i = period; i < max_k; ++i) out[i] = out[i - period];
+    return max_k;
+}
+}  // namespace
+
 SuffixDrafter::CopyProposal SuffixDrafter::propose_copy(int max_k, int32_t* out) {
     CopyProposal p;
     if (max_k <= 0 || out == nullptr) return p;
@@ -138,6 +150,7 @@ SuffixDrafter::CopyProposal SuffixDrafter::propose_copy(int max_k, int32_t* out)
     p.match_len = last_match_;
     p.source_pos = last_source_pos_;
     p.contiguous = last_contiguous_;
+    p.n = periodic_copy(out, p.n, max_k, p.match_len, p.source_pos, hist_.size());
     return p;
 }
 

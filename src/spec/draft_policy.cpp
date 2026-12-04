@@ -37,6 +37,9 @@ constexpr double kStaleRounds = 300.0;
 // drafts must have of holding for a size whose cost is only guessed to be tried (as chain()'s 0.6 for a lookup)
 constexpr double kDraftPrior = 0.7;
 constexpr double kProbeHeld = 0.5;
+constexpr double kSoloGuardFloor = 0.99;    // retreat to Solo (T=1) when speculative tok/ms < 99% of Solo reference
+constexpr double kSoloGuardMinRounds = 8.0; // speculative rounds required before the Solo guard can engage
+constexpr int kExplorePeriod = 250;         // 0.4% (1/250) periodic +1 probe against censored-bandit narrow lock-in
 
 // Price a table whose sizes were not all reached by real rounds.  A wider window cannot cost less than a narrower
 // one: a size without real rounds is priced on the straight line between the nearest real sizes around it, and the
@@ -350,6 +353,25 @@ double DraftPolicy::cost_ms(int t) const {
 
 bool DraftPolicy::stale(int t) const { return !fixed_ && cost_n_[bk_][t] > 0 && rounds_ - last_[bk_][t] > kStaleRounds; }
 
+bool DraftPolicy::solo_guarded() const {
+    if (fixed_ || cost_n_[bk_][1] < kProbes || !(cost_[bk_][1] > 0.0) || spec_n_[bk_] < kSoloGuardMinRounds)
+        return false;
+    return spec_rate_[bk_] < (1.0 / cost_[bk_][1]) * kSoloGuardFloor;
+}
+
+bool DraftPolicy::explore_probe() const {
+    if (fixed_ || rounds_ < (double) kExplorePeriod) return false;
+    return ((uint64_t) rounds_ % (uint64_t) kExplorePeriod) == 0u;
+}
+
+void DraftPolicy::observe_spec_rate(int t, int accepted, double round_ms) {
+    if (fixed_ || t < 2 || !(round_ms > 0.0)) return;
+    const double rate = (double) (std::max(0, accepted) + 1) / round_ms;
+    const double alpha = spec_n_[bk_] > 0.0 ? std::max(kCostAlpha, 1.0 / (spec_n_[bk_] + 1.0)) : 1.0;
+    spec_rate_[bk_] = spec_n_[bk_] > 0.0 ? (1.0 - alpha) * spec_rate_[bk_] + alpha * rate : rate;
+    spec_n_[bk_] += 1.0;
+}
+
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
     return prior_tokens(t);
@@ -453,7 +475,8 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
     if (lookup_k <= 0) return p;
-    const double base = mtp_tokens(p.t) / cost_ms(p.t);
+    const double mtp_base = mtp_tokens(p.t) / cost_ms(p.t);
+    const double base = (solo_guarded() && cost_[bk_][1] > 0.0) ? std::max(mtp_base, 1.0 / cost_[bk_][1]) : mtp_base;
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
@@ -482,7 +505,10 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
-    if (round_ms > 0) add_cost(t, round_ms);
+    if (round_ms > 0) {
+        add_cost(t, round_ms);
+        observe_spec_rate(t, accepted, round_ms);
+    }
     rounds_ += 1.0;
     if (lookup) {
         const int b = bucket(match);
@@ -534,6 +560,9 @@ bool DraftPolicy::mtp_step_pays(int t, double held, double q, double expected) c
 
 int DraftPolicy::mtp_window(const float* probs, int max_t) const {
     max_t = std::clamp(max_t, 1, max_t_);
+    if (solo_guarded()) {
+        return (explore_probe() && max_t >= 2 && draft_q(probs[0]) > 0.0) ? 2 : 1;
+    }
     int t = 1;
     double held = 1.0, expected = 1.0;
     while (t < max_t) {
@@ -543,12 +572,16 @@ int DraftPolicy::mtp_window(const float* probs, int max_t) const {
         held *= q;
         ++t;
     }
+    if (t < max_t && explore_probe() && draft_q(probs[t - 1]) > 0.0) ++t;
     return t;
 }
 
 bool DraftPolicy::mtp_extend(const float* probs, int n, int max_t) const {
     max_t = std::clamp(max_t, 1, max_t_);
     if (n < 0 || n + 1 >= max_t) return false;
+    if (solo_guarded()) {
+        return explore_probe() && n == 0 && max_t >= 2;
+    }
     double held = 1.0, expected = 1.0;
     for (int t = 1; t <= n; ++t) {   // the drafts made must pay first, each at its own probability
         const double q = draft_q(probs[t - 1]);
@@ -556,7 +589,8 @@ bool DraftPolicy::mtp_extend(const float* probs, int n, int max_t) const {
         expected += held * q;
         held *= q;
     }
-    return mtp_step_pays(n + 1, held, draft_q_mean(), expected);
+    if (mtp_step_pays(n + 1, held, draft_q_mean(), expected)) return true;
+    return explore_probe() && draft_q_mean() > 0.0;
 }
 
 void DraftPolicy::observe_mtp_drafts(const float* probs, int t, int accepted) {
@@ -604,7 +638,10 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
 
 void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
     const int t = std::clamp(t_mtp + k, 1, kMaxT);
-    if (round_ms > 0) add_cost(t, round_ms);
+    if (round_ms > 0) {
+        add_cost(t, round_ms);
+        observe_spec_rate(t, accepted, round_ms);
+    }
     rounds_ += 1.0;
     // the MTP part is an ordinary MTP window as far as its own drafts go
     const int mtp_acc = std::min(accepted, t_mtp - 1);
