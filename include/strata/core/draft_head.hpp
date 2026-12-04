@@ -150,12 +150,18 @@ public:
     void logits(const float* x, const uint8_t* head_rows, const Exact& exact, float* out, void* stream,
                 const int32_t* pos = nullptr) const;
 
-    /// Host-callable 100% mathematically certified exact greedy argmax: runs `greedy_pick` with Cauchy-Schwarz bounds
-    /// and invokes `full_exact` if the exactness certificate did not clear every partition.
+    /// Host-callable 100% mathematically certified exact greedy argmax: when `AB_CERT_HEAD` is enabled and a
+    /// `CertifiedGreedyHead` is attached via `attach_cert_head()`, runs the 4-bit ULP-certified ballot-compacted path;
+    /// otherwise runs `greedy_pick` with Cauchy-Schwarz bounds and invokes `full_greedy` if the exactness certificate
+    /// did not clear every partition.
     bool exact_greedy_verified(const float* x, const uint8_t* head_rows, const Exact& exact,
                                const std::function<void(int32_t*, float*, void*)>& full_greedy,
                                const int32_t* vocab_map, int32_t* out_id, float* out_prob, void* stream,
                                bool* used_fallback = nullptr) const;
+
+    /// Optionally attaches a built `CertifiedGreedyHead` so `exact_greedy_verified()` prefers the 4-bit CERT_HEAD path
+    /// when `XESTRATA_AB_CERT_HEAD` is enabled. Non-owning pointer (caller manages lifetime).
+    void attach_cert_head(const class CertifiedGreedyHead* cert) noexcept { cert_head_ = cert; }
 
     /// Benchmarks `greedy_pick` vs `full_greedy` on `stream` after warm-up; respects XESTRATA_DRAFT_SKETCH=0|1.
     bool choose(const float* x, const uint8_t* head_rows, const Exact& exact,
@@ -187,6 +193,7 @@ private:
     int n_cand_ = 0;
     size_t exact_row_bytes_ = 0;
     bool use_i1_ = false;
+    const class CertifiedGreedyHead* cert_head_ = nullptr;
 };
 
 /// Dynamic hot-vocabulary shortlist for speculative draft heads (MTP and DSpark):
@@ -284,14 +291,23 @@ public:
 
     /// Build from host rows: row `i` in [0, n_rows) of `type` and width `n_in` (multiple of 128 or 64) at `row(i)`.
     bool build(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row, std::string& err);
+    /// Same as `build()`, and also computes conservative per-row L2 quantization error norms (`row_err_device()`) for
+    /// 0-ULP certified greedy verification (`CertifiedGreedyHead`).
+    bool build_with_error(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row,
+                          std::string& err);
 
     /// Build directly from a device head table `head_rows_dev` (`type`, `row_bytes` bytes/row; 0 infers from `type`)
     /// in bounded chunks through pinned host memory.  When `subset_ids_dev` is non-null, gathers and quantizes those
     /// `n_rows` subset rows on the fly without allocating a full-precision subset copy in VRAM.
     bool build_from_device(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows, int n_in,
                            const int32_t* subset_ids_dev, void* stream, std::string& err);
+    /// Same as `build_from_device()`, and also computes conservative per-row L2 quantization error norms.
+    bool build_from_device_with_error(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows, int n_in,
+                                      const int32_t* subset_ids_dev, void* stream, std::string& err);
 
     bool built() const { return q_pack_ != nullptr; }
+    bool has_row_err() const { return row_err_ != nullptr; }
+    const float* row_err_device() const { return row_err_; }
     uint64_t bytes() const { return bytes_; }
     int64_t num_rows() const { return n_rows_; }
     int n_in() const { return n_in_; }
@@ -307,17 +323,110 @@ public:
                 const char* who, bool replaces_copy = false, uint64_t orig_bytes = 0);
 
 private:
+    bool build_impl(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row,
+                    bool compute_row_err, std::string& err);
+    bool build_from_device_impl(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows, int n_in,
+                                const int32_t* subset_ids_dev, bool compute_row_err, void* stream, std::string& err);
     void release_device();
 
     uint32_t* q_pack_ = nullptr;
     uint16_t* u_pack_ = nullptr;
     float* d_row_ = nullptr;
     int8_t* signs_ = nullptr;
+    float* row_err_ = nullptr;  // [n_rows] conservative upper bound on ||H w_v - w_hat_v||_2
     uint64_t bytes_ = 0;
     int64_t n_rows_ = 0;
     int64_t stride_n_ = 0;
     int n_in_ = 0;
     int had_block_ = 0;
+};
+
+/// Hardware-independent, 3-vendor SYCL 0-ULP target greedy LM head (`CERT_HEAD`):
+/// - Computes all vocabulary proxy logits via `DraftHeadInt4` (4-bit Hadamard + INT4-G16).
+/// - Bounds every token's true logit with conservative IEEE-754 ULP factor `(1 + k * 2^-23)` plus per-row
+///   quantization error norm `row_err[v] * ||x||_2`.
+/// - Dynamically compacts only candidates whose upper bound can match or exceed the tentative top-1 lower bound
+///   using portable SYCL sub-group ballot (`sycl::ext::oneapi::group_ballot`).
+/// - Evaluates only that small candidate set through the exact target LM head; sets device-side overflow/certified
+///   flags with zero host synchronization so callers can capture the full path in a SYCL graph and fall back to the
+///   full vocabulary when candidates overflow.
+/// Controlled by `XESTRATA_AB_CERT_HEAD` (default 1 = on; 0 or `XESTRATA_AB_ALL=0` disables and falls back).
+class CertifiedGreedyHead {
+public:
+    using Exact = DraftHeadInt2::Exact;
+
+    static constexpr int kDefaultMaxCandidates = 256;
+    static constexpr int kMaxCandidatesLimit = 2048;
+
+    CertifiedGreedyHead() = default;
+    ~CertifiedGreedyHead();
+    CertifiedGreedyHead(const CertifiedGreedyHead&) = delete;
+    CertifiedGreedyHead& operator=(const CertifiedGreedyHead&) = delete;
+
+    /// Runtime A/B switch (`XESTRATA_AB_CERT_HEAD`, default 1; disabled when 0 or `XESTRATA_AB_ALL=0`).
+    static bool enabled() noexcept;
+    /// Estimated total device VRAM bytes for `n_rows` vocabulary rows and `max_cand` exact verification slots.
+    static uint64_t estimate_bytes(int64_t n_rows, int n_in, size_t exact_row_bytes,
+                                   int max_cand = kDefaultMaxCandidates);
+
+    /// Build 4-bit proxy, conservative per-row quantization error norms, and graph-safe scratch from host rows.
+    bool build(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row,
+               size_t exact_row_bytes, std::string& err, int max_cand = kDefaultMaxCandidates);
+
+    /// Build directly from a device target LM head table in bounded chunks.
+    bool build_from_device(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows, int n_in,
+                           const int32_t* subset_ids_dev, size_t exact_row_bytes, void* stream, std::string& err,
+                           int max_cand = kDefaultMaxCandidates);
+
+    bool built() const { return int4_.built() && int4_.has_row_err() && cand_ids_ != nullptr; }
+    uint64_t bytes() const { return bytes_; }
+    int64_t num_rows() const { return int4_.num_rows(); }
+    int n_in() const { return int4_.n_in(); }
+    int max_candidates() const { return max_cand_; }
+
+    /// Device-side status flags updated by `greedy_try_device` (graph-capture safe, no host sync required).
+    const int32_t* certified_device() const { return certified_; }
+    const int32_t* overflow_device() const { return overflow_; }
+    const uint32_t* cand_count_device() const { return cand_count_; }
+
+    /// Graph-safe, host-sync-free 0-ULP candidate selection + exact evaluation:
+    /// Writes `*certified_device() = 1` and exact `(out_id, out_prob)` when the candidate set fits within
+    /// `max_candidates()` and is mathematically certified; otherwise sets `*overflow_device() = 1` and
+    /// `*certified_device() = 0` so a subsequent device-side fallback can run without host synchronization.
+    void greedy_try_device(const float* x, const uint8_t* head_rows, const Exact& exact, const int32_t* vocab_map,
+                           int32_t* out_id, float* out_prob, void* stream) const;
+
+    /// Graph-safe device merge: overwrites `(out_id, out_prob)` with `(fallback_id, fallback_prob)` iff
+    /// `*certified_device() == 0`.
+    void select_fallback_device(const int32_t* fallback_id, const float* fallback_prob, int32_t* out_id,
+                                float* out_prob, void* stream) const;
+
+    /// Clean entry point for `PlainModel` / `Verify`: runs `greedy_try_device` when `enabled() && built()`, and falls
+    /// back to `full_greedy` if `AB_CERT_HEAD` is disabled or the device-side certificate did not pass.
+    bool exact_greedy_verified(const float* x, const uint8_t* head_rows, const Exact& exact,
+                               const std::function<void(int32_t*, float*, void*)>& full_greedy,
+                               const int32_t* vocab_map, int32_t* out_id, float* out_prob, void* stream,
+                               bool* used_fallback = nullptr) const;
+
+private:
+    bool alloc_scratch(size_t exact_row_bytes, int max_cand, std::string& err);
+    void release_scratch();
+
+    DraftHeadInt4 int4_;
+    float* proxy_scores_ = nullptr;   // [n_rows] 4-bit proxy logits
+    float* x_norm_ = nullptr;         // [1] conservative upper bound on ||x||_2
+    float* part_tau_ = nullptr;       // [n_part] partial max lower bounds
+    float* tau_ = nullptr;            // [1] global max conservative lower bound
+    int32_t* cand_ids_ = nullptr;     // [max_cand] compacted candidate token IDs
+    uint8_t* cand_rows_ = nullptr;    // [max_cand, exact_row_bytes] gathered exact head rows
+    float* cand_y_ = nullptr;         // [max_cand] exact verified candidate logits
+    uint32_t* cand_count_ = nullptr;  // [1] number of compacted candidates (may exceed max_cand on overflow)
+    int32_t* overflow_ = nullptr;     // [1] 1 if candidate buffer overflowed or inputs were non-finite
+    int32_t* certified_ = nullptr;    // [1] 1 iff 0-ULP greedy argmax is certified
+    int max_cand_ = 0;
+    int n_part_ = 0;
+    size_t exact_row_bytes_ = 0;
+    uint64_t bytes_ = 0;
 };
 
 }  // namespace strata::core
