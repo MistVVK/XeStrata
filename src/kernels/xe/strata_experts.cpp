@@ -49,21 +49,6 @@ inline bool device_has_sg16(const sycl::queue& q) {
 
 inline float h2f_bits(uint16_t b) { return (float) sycl::bit_cast<sycl::half>(b); }
 
-constexpr float kE2m1Lut[16] = {
-    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-   -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-};
-
-inline float e2m1_lut(uint32_t nib) { return kE2m1Lut[nib & 15u]; }
-
-// Doubled E2M1 codes to pair with nvfp4::ue4m3_half (same exact arithmetic as native NVFP4).
-constexpr float kNvfp4DoubledLut[16] = {
-    0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
-    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
-};
-
-inline float nvfp4_lut(uint32_t nib) { return kNvfp4DoubledLut[nib & 15u]; }
-
 inline float u32_s8_to_f32(uint32_t w, int shift) {
     const uint32_t b = (w >> shift) & 0xFFu;
     return (float) (b < 128u ? (int32_t) b : (int32_t) b - 256);
@@ -71,6 +56,73 @@ inline float u32_s8_to_f32(uint32_t w, int shift) {
 
 inline uint32_t ld32_bytes(const uint8_t* p) {
     return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
+
+// 4-element SWAR unpack for doubled NVFP4 E2M1 codes (0,1,2,3,4,6,8,12 and negatives as signed int8).
+inline uint32_t nvfp4_swar4(uint32_t nib4) {
+    const uint32_t x = nib4 & 0x07070707u;
+    const uint32_t b2 = (x >> 2) & 0x01010101u;
+    const uint32_t b1 = (x >> 1) & 0x01010101u;
+    const uint32_t b0 = x & 0x01010101u;
+    const uint32_t b21 = b2 & b1;
+    const uint32_t mag = x + (b2 & b0) + ((b21 + (b21 & b0)) << 1);
+    const uint32_t neg = (nib4 >> 3) & (b2 | b1 | b0);
+    return (mag ^ (neg * 0xFFu)) + neg;
+}
+
+// Unpack 8 bytes (16 interleaved SF4 E2M1 nibbles: even in low, odd in high) to 16 doubled FP32 values (pair with 0.5f * scale).
+inline void sf4_unpack16_f32(const uint8_t* p, float (&dst)[16]) {
+    const uint32_t w0 = ld32_bytes(p);
+    const uint32_t w1 = ld32_bytes(p + 4u);
+    const uint32_t lo0 = nvfp4_swar4(w0);
+    const uint32_t hi0 = nvfp4_swar4(w0 >> 4);
+    const uint32_t lo1 = nvfp4_swar4(w1);
+    const uint32_t hi1 = nvfp4_swar4(w1 >> 4);
+#pragma unroll
+    for (size_t j = 0; j < 4u; ++j) {
+        const int sh = (int) (j * 8u);
+        dst[2u * j] = u32_s8_to_f32(lo0, sh);
+        dst[2u * j + 1u] = u32_s8_to_f32(hi0, sh);
+        dst[8u + 2u * j] = u32_s8_to_f32(lo1, sh);
+        dst[8u + 2u * j + 1u] = u32_s8_to_f32(hi1, sh);
+    }
+}
+
+// Dot 8 bytes of interleaved SF4 E2M1 nibbles (doubled) against 16 floats (pair with 0.5f * scale).
+inline float sf4_dot16_f32(const uint8_t* p, const float* xp) {
+    const uint32_t w0 = ld32_bytes(p);
+    const uint32_t w1 = ld32_bytes(p + 4u);
+    const uint32_t lo0 = nvfp4_swar4(w0);
+    const uint32_t hi0 = nvfp4_swar4(w0 >> 4);
+    const uint32_t lo1 = nvfp4_swar4(w1);
+    const uint32_t hi1 = nvfp4_swar4(w1 >> 4);
+    float d = 0.0f;
+#pragma unroll
+    for (size_t j = 0; j < 4u; ++j) {
+        const int sh = (int) (j * 8u);
+        d = sycl::fma(u32_s8_to_f32(lo0, sh), xp[2u * j], d);
+        d = sycl::fma(u32_s8_to_f32(hi0, sh), xp[2u * j + 1u], d);
+        d = sycl::fma(u32_s8_to_f32(lo1, sh), xp[8u + 2u * j], d);
+        d = sycl::fma(u32_s8_to_f32(hi1, sh), xp[8u + 2u * j + 1u], d);
+    }
+    return d;
+}
+
+// Unpack 8 bytes of split-half GGUF NVFP4 nibbles (0..7 low, 8..15 high) to 16 doubled FP32 values (pair with nvfp4::ue4m3_half).
+inline void nvfp4_split16_f32(const uint8_t* p, float (&dst)[16]) {
+    const uint32_t w0 = ld32_bytes(p);
+    const uint32_t w1 = ld32_bytes(p + 4u);
+    const uint32_t v0 = nvfp4_swar4(w0);
+    const uint32_t v1 = nvfp4_swar4(w1);
+    const uint32_t v2 = nvfp4_swar4(w0 >> 4);
+    const uint32_t v3 = nvfp4_swar4(w1 >> 4);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        dst[j] = u32_s8_to_f32(v0, j * 8);
+        dst[4 + j] = u32_s8_to_f32(v1, j * 8);
+        dst[8 + j] = u32_s8_to_f32(v2, j * 8);
+        dst[12 + j] = u32_s8_to_f32(v3, j * 8);
+    }
 }
 
 inline float e4m3_to_f32(uint32_t c) {
@@ -151,8 +203,12 @@ inline void sk_q8(const uint8_t* pl, int j, int* q) {
 
 #if defined(__SYCL_DEVICE_ONLY__) && (defined(__NVPTX__) || defined(__AMDGCN__))
 #define STRATA_EX_REQD_SG [[sycl::reqd_sub_group_size(32)]]
+#define STRATA_EX_REQD_WG1(X) [[sycl::reqd_work_group_size(X), sycl::reqd_sub_group_size(32)]]
+#define STRATA_EX_REQD_WG2(X, Y) [[sycl::reqd_work_group_size(X, Y), sycl::reqd_sub_group_size(32)]]
 #else
 #define STRATA_EX_REQD_SG [[sycl::reqd_sub_group_size(16)]]
+#define STRATA_EX_REQD_WG1(X) [[sycl::reqd_work_group_size(X), sycl::reqd_sub_group_size(16)]]
+#define STRATA_EX_REQD_WG2(X, Y) [[sycl::reqd_work_group_size(X, Y), sycl::reqd_sub_group_size(16)]]
 #endif
 
 // 16 logical lanes on both 16-wide (Intel) and 32-wide (NVIDIA/AMD) hardware sub-groups: host and device agree on
@@ -705,7 +761,7 @@ void launch_linear_sk_q8_tm(sycl::queue& q, const uint8_t* W, int N, int K, cons
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> s_xq(sycl::range<1>((size_t) TM * 80u), h);
         h.parallel_for(sycl::nd_range<2>({m_tiles, groups * 256u}, {1, 256u}),
-                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, 256) {
             const int m0 = (int) it.get_group(0) * TM;
             const int mm = sycl::min(TM, M - m0);
             const int lid = (int) it.get_local_id(1);
@@ -962,7 +1018,7 @@ void launch_linear_sk(sycl::queue& q, const uint8_t* W, int N, int K, const floa
     const size_t groups = (size_t) ((N + kRowsPerWg - 1) / kRowsPerWg);
     if (M == 1) {
         q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg),
-                       [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
             auto sg = it.get_sub_group();
             const int lid = (int) it.get_local_id(0);
             const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
@@ -997,7 +1053,7 @@ void launch_linear_sk(sycl::queue& q, const uint8_t* W, int N, int K, const floa
         return;
     }
     q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg),
-                   [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                   [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
         auto sg = it.get_sub_group();
         const int lid = (int) it.get_local_id(0);
         const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
@@ -1074,7 +1130,7 @@ void strata_quantize_q8_1_g64(const float* X, int M, int K, StrataQ8_1_G64* out,
     const size_t total_blk = (size_t) M * (size_t) nb;
     const size_t groups = (total_blk + 15u) / 16u;
     Q(stream).parallel_for(sycl::nd_range<1>(groups * 256u, 256u),
-                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(256) {
         auto sg = it.get_sub_group();
         const int lid = (int) it.get_local_id(0);
         const size_t bidx = (size_t) it.get_group(0) * 16u + (size_t) (lid >> 4);
@@ -1130,7 +1186,7 @@ void strata_quantize_x_q8(const float* X, int M, int K, int8_t* xq, float* xsc, 
         Q(stream).submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> slm(sycl::range<1>(kWg / kLane), h);
             h.parallel_for(sycl::nd_range<1>((size_t) M * kWg, kWg),
-                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
                 const int m = (int) it.get_group(0), tid = (int) it.get_local_id(0);
                 const auto* xp4 = reinterpret_cast<const sycl::vec<float, 4>*>(X + (size_t) m * (size_t) K);
                 float amax = 0.0f;
@@ -1159,7 +1215,7 @@ void strata_quantize_x_q8(const float* X, int M, int K, int8_t* xq, float* xsc, 
     Q(stream).submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> slm(sycl::range<1>(kWg / kLane), h);
         h.parallel_for(sycl::nd_range<1>((size_t) M * kWg, kWg),
-                       [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
             const int m = (int) it.get_group(0), tid = (int) it.get_local_id(0);
             const float* xp = X + (size_t) m * (size_t) K;
             float amax = 0.0f;
@@ -1203,7 +1259,7 @@ void strata_linear_q8row_prequant(const uint8_t* W, int N, int N_total, int K, c
     const auto* xq4 = reinterpret_cast<const int32_t*>(xq);
     const int K4 = K >> 2;
     q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg),
-                   [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                   [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
         auto sg = it.get_sub_group();
         const int lid = (int) it.get_local_id(0);
         const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
@@ -1237,14 +1293,8 @@ namespace {
 template <bool SF4>
 inline float fp4fp8_codes(const uint8_t* wr, const uint8_t* sr, int b, float (&w)[16]) {
     if constexpr (SF4) {
-        const auto p = *reinterpret_cast<const sycl::vec<uint32_t, 2>*>(wr + (size_t) b * 8u);
-#pragma unroll
-        for (size_t j = 0; j < 8; ++j) {
-            const uint32_t byte = (p[(int) (j >> 2)] >> ((j & 3u) * 8u)) & 0xFFu;
-            w[2u * j] = e2m1_lut(byte & 15u);
-            w[2u * j + 1u] = e2m1_lut(byte >> 4);
-        }
-        return e4m3_to_f32(sr[b]);
+        sf4_unpack16_f32(wr + (size_t) b * 8u, w);
+        return e4m3_to_f32(sr[b]) * 0.5f;
     } else {
         const auto p = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wr + (size_t) b * 16u);
 #pragma unroll
@@ -1276,7 +1326,7 @@ template <bool SF4>
 void launch_linear_fp4fp8(sycl::queue& q, const uint8_t* W, int N, int Nt, int K, const float* X, float* Y, int M) {
     const int nb = K >> 4;
     const size_t groups = (size_t) ((N + kRowsPerWg - 1) / kRowsPerWg);
-    q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+    q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
         auto sg = it.get_sub_group();
         const int lid = (int) it.get_local_id(0);
         const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
@@ -1365,7 +1415,7 @@ void strata_linear_decode(int32_t fmt, const uint8_t* W, int N, int N_total, int
         const auto* wb = reinterpret_cast<const uint16_t*>(W);
         if (M == 1 && (K & 3) == 0 && (reinterpret_cast<uintptr_t>(X) & 15u) == 0) {
             q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg),
-                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
                 auto sg = it.get_sub_group();
                 const int lid = (int) it.get_local_id(0);
                 const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
@@ -1386,7 +1436,7 @@ void strata_linear_decode(int32_t fmt, const uint8_t* W, int N, int N_total, int
             return;
         }
         q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg),
-                       [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
             auto sg = it.get_sub_group();
             const int lid = (int) it.get_local_id(0);
             const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
@@ -1424,7 +1474,7 @@ void strata_linear_decode(int32_t fmt, const uint8_t* W, int N, int N_total, int
                 q.submit([&](sycl::handler& h) {
                     sycl::local_accessor<float, 1> slm(sycl::range<1>(kWg / kLane), h);
                     h.parallel_for(sycl::nd_range<1>((size_t) N * kWg, kWg),
-                                   [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                                   [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
                         const int row = (int) it.get_group(0);
                         const int tid = (int) it.get_local_id(0);
                         const auto* wp = wf4 + (size_t) row * (size_t) K4;
@@ -1446,7 +1496,7 @@ void strata_linear_decode(int32_t fmt, const uint8_t* W, int N, int N_total, int
             q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> slm(sycl::range<1>((size_t) kNsg * kMt), h);
                 h.parallel_for(sycl::nd_range<2>({n_mt, (size_t) N * kWg}, {1, kWg}),
-                               [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                               [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, kWg) {
                     const int m0 = (int) it.get_group(0) * kMt;
                     const int mm = sycl::min(kMt, M - m0);
                     const int row = (int) it.get_group(1);
@@ -1492,7 +1542,7 @@ void strata_linear_decode(int32_t fmt, const uint8_t* W, int N, int N_total, int
                 sycl::local_accessor<float, 1> sx(sycl::range<1>((size_t) kTm * kStr), h);
                 sycl::local_accessor<float, 1> sw(sycl::range<1>((size_t) kTn * kStr), h);
                 h.parallel_for(sycl::nd_range<2>({gn * 256u, gm}, {256u, 1}),
-                               [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                               [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(256, 1) {
                     const int lid = (int) it.get_local_id(0);
                     const int n0 = (int) it.get_group(0) * kTn;
                     const int m0 = (int) it.get_group(1) * kTm;
@@ -1586,7 +1636,7 @@ void strata_linear_decode(int32_t fmt, const uint8_t* W, int N, int N_total, int
         constexpr int kBm = 16;
         const size_t n_m_tiles = (size_t) ((M + kBm - 1) / kBm);
         q.parallel_for(sycl::nd_range<2>({groups * kWg, n_m_tiles}, {kWg, 1}),
-                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(kWg, 1) {
             auto sg = it.get_sub_group();
             const int lid = (int) it.get_local_id(0);
             const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
@@ -1959,7 +2009,7 @@ void launch_moe_gu_situ_q8(sycl::queue& q, const StrataExpertDev* ex_layer, cons
         sycl::local_accessor<uint32_t, 1> s_xq(sycl::range<1>((size_t) TM * 80u), h);
         sycl::local_accessor<float, 1> sh_h(sycl::range<1>((size_t) TM * 64u), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) max_tiles, gx * 256u}, {1, 256u}),
-                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, 256) {
             const int t_idx = (int) it.get_group(0);
             if (t_idx >= n_tiles_dev[0]) return;
             const int blk_idx = (int) it.get_group(1);
@@ -2000,17 +2050,13 @@ void launch_moe_gu_situ_q8(sycl::queue& q, const StrataExpertDev* ex_layer, cons
                 const uint8_t* pu = pb + (size_t) (2 * r + 1) * row_p;
                 const uint8_t* su_p = sb + (size_t) (2 * r + 1) * (size_t) nb16;
                 for (int b = g; b < nb16; b += 4) {
-                    const float scg = e4m3_to_f32(sg_p[b]) * outer;
-                    const float scu = e4m3_to_f32(su_p[b]) * outer;
+                    const float scg = e4m3_to_f32(sg_p[b]) * outer * 0.5f;
+                    const float scu = e4m3_to_f32(su_p[b]) * outer * 0.5f;
                     const uint8_t* bg = pg + (size_t) b * 8u;
                     const uint8_t* bu = pu + (size_t) b * 8u;
                     float wg[16], wu[16];
-                    for (size_t j = 0; j < 8u; ++j) {
-                        wg[2u * j] = e2m1_lut(bg[j] & 15u);
-                        wg[2u * j + 1u] = e2m1_lut(bg[j] >> 4);
-                        wu[2u * j] = e2m1_lut(bu[j] & 15u);
-                        wu[2u * j + 1u] = e2m1_lut(bu[j] >> 4);
-                    }
+                    sf4_unpack16_f32(bg, wg);
+                    sf4_unpack16_f32(bu, wu);
                     for (int i = 0; i < mm; ++i) {
                         const float* xp = x_in + (size_t) tk[i] * (size_t) hidden + (size_t) b * 16u;
                         float dg = 0.0f, du = 0.0f;
@@ -2146,7 +2192,7 @@ void launch_moe_down_q8(sycl::queue& q, const StrataExpertDev* ex_layer, const f
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> s_hq(sycl::range<1>((size_t) TM * 80u), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) max_tiles, gx * 128u}, {1, 128u}),
-                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, 128) {
             const int t_idx = (int) it.get_group(0);
             if (t_idx >= n_tiles_dev[0]) return;
             const int lid = (int) it.get_local_id(1);
@@ -2179,17 +2225,13 @@ void launch_moe_down_q8(sycl::queue& q, const StrataExpertDev* ex_layer, const f
                 const uint8_t* p1 = pb + (size_t) (2 * rp + 1) * row_p;
                 const uint8_t* s1 = sb + (size_t) (2 * rp + 1) * (size_t) nb16;
                 for (int b = g; b < nb16; b += 4) {
-                    const float sc0 = e4m3_to_f32(s0[b]) * outer;
-                    const float sc1 = e4m3_to_f32(s1[b]) * outer;
+                    const float sc0 = e4m3_to_f32(s0[b]) * outer * 0.5f;
+                    const float sc1 = e4m3_to_f32(s1[b]) * outer * 0.5f;
                     const uint8_t* b0 = p0 + (size_t) b * 8u;
                     const uint8_t* b1 = p1 + (size_t) b * 8u;
                     float w0[16], w1[16];
-                    for (size_t j = 0; j < 8u; ++j) {
-                        w0[2u * j] = e2m1_lut(b0[j] & 15u);
-                        w0[2u * j + 1u] = e2m1_lut(b0[j] >> 4);
-                        w1[2u * j] = e2m1_lut(b1[j] & 15u);
-                        w1[2u * j + 1u] = e2m1_lut(b1[j] >> 4);
-                    }
+                    sf4_unpack16_f32(b0, w0);
+                    sf4_unpack16_f32(b1, w1);
                     for (int i = 0; i < mm; ++i) {
                         const float* xp = h_f32 + (size_t) pid[i] * (size_t) inter + (size_t) b * 16u;
                         float d0 = 0.0f, d1 = 0.0f;
@@ -2337,7 +2379,7 @@ void launch_moe_gu_situ_q8_sk(sycl::queue& q, const StrataExpertDev* ex_layer, c
         sycl::local_accessor<uint32_t, 1> s_xq(sycl::range<1>(TM > 1 ? ((size_t) TM * 80u) : 1u), h);
         sycl::local_accessor<float, 1> sh_h(sycl::range<1>((size_t) TM * 64u), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) max_tiles, gx * 256u}, {1, 256u}),
-                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, 256) {
             const int t_idx = (int) it.get_group(0);
             if (t_idx >= n_tiles_dev[0]) return;
             const int e = tile_exp[t_idx];
@@ -2497,7 +2539,7 @@ void launch_moe_down_q8_sk(sycl::queue& q, const StrataExpertDev* ex_layer, cons
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> s_hq(sycl::range<1>(TM > 1 ? ((size_t) TM * 80u) : 1u), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) max_tiles, gx * 128u}, {1, 128u}),
-                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, 128) {
             const int t_idx = (int) it.get_group(0);
             if (t_idx >= n_tiles_dev[0]) return;
             const int e = tile_exp[t_idx];
@@ -3179,14 +3221,19 @@ struct MoeSf4Mx8TcKernel {
                 if (tid < kWR) {
                     const uint8_t* rp = w_pb + (size_t) pr_sf4 * (size_t) (K >> 1) + (size_t) k32 * 16u;
                     const uint8_t* rs = w_sb + (size_t) pr_sf4 * (size_t) (K >> 4) + (size_t) k32 * 2u;
-                    s_wsc[tid * 2 + 0] = e4m3_to_f32(rs[0]) * sf4_outer;
-                    s_wsc[tid * 2 + 1] = e4m3_to_f32(rs[1]) * sf4_outer;
+                    s_wsc[tid * 2 + 0] = e4m3_to_f32(rs[0]) * sf4_outer * 0.5f;
+                    s_wsc[tid * 2 + 1] = e4m3_to_f32(rs[1]) * sf4_outer * 0.5f;
                     sycl::half* dst = s_w + (size_t) tid * kStr;
 #pragma unroll
-                    for (int j = 0; j < 16; ++j) {
-                        const uint8_t b = rp[j];
-                        dst[2 * j + 0] = (sycl::half) e2m1_lut(b & 15u);
-                        dst[2 * j + 1] = (sycl::half) e2m1_lut(b >> 4);
+                    for (int c = 0; c < 4; ++c) {
+                        const uint32_t w = ld32_bytes(rp + (size_t) c * 4u);
+                        const uint32_t lo = nvfp4_swar4(w);
+                        const uint32_t hi = nvfp4_swar4(w >> 4);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            dst[c * 8 + 2 * j + 0] = (sycl::half) u32_s8_to_f32(lo, j * 8);
+                            dst[c * 8 + 2 * j + 1] = (sycl::half) u32_s8_to_f32(hi, j * 8);
+                        }
                     }
                 }
             } else {
@@ -3476,7 +3523,7 @@ void strata_moe_sf4_mx8_gu(const StrataExpertDev* ex_layer, const float* x_in, c
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh_h(sycl::range<1>(256u), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) max_tiles, gx * 256u}, {1, 256u}),
-                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, 256) {
             const int t_idx = (int) it.get_group(0);
             if (t_idx >= n_tiles_dev[0]) return;
             const int e = tile_exp[t_idx];
@@ -3519,17 +3566,13 @@ void strata_moe_sf4_mx8_gu(const StrataExpertDev* ex_layer, const float* x_in, c
                     const uint8_t* pu = pb + (size_t) (2 * r + 1) * row_p;
                     const uint8_t* su_p = sb + (size_t) (2 * r + 1) * (size_t) nb16;
                     for (int b = g; b < nb16; b += 4) {
-                        const float scg = e4m3_to_f32(sg_p[b]) * outer;
-                        const float scu = e4m3_to_f32(su_p[b]) * outer;
+                        const float scg = e4m3_to_f32(sg_p[b]) * outer * 0.5f;
+                        const float scu = e4m3_to_f32(su_p[b]) * outer * 0.5f;
                         const uint8_t* bg = pg + (size_t) b * 8u;
                         const uint8_t* bu = pu + (size_t) b * 8u;
                         float wg[16], wu[16];
-                        for (size_t j = 0; j < 8u; ++j) {
-                            wg[2u * j] = e2m1_lut(bg[j] & 15u);
-                            wg[2u * j + 1u] = e2m1_lut(bg[j] >> 4);
-                            wu[2u * j] = e2m1_lut(bu[j] & 15u);
-                            wu[2u * j + 1u] = e2m1_lut(bu[j] >> 4);
-                        }
+                        sf4_unpack16_f32(bg, wg);
+                        sf4_unpack16_f32(bu, wu);
                         for (int i = 0; i < mm; ++i) {
                             const float* xp = x_in + (size_t) tk[i] * (size_t) hidden + (size_t) b * 16u;
                             float dg = 0.0f, du = 0.0f;
@@ -3646,7 +3689,7 @@ void strata_moe_sf4_mx8_dn(const StrataExpertDev* ex_layer, const float* topk_w,
     const int n_pairs = hidden >> 1;
     const size_t gx = (size_t) ((n_pairs + kPairsPerWg - 1) / kPairsPerWg);
     q.parallel_for(sycl::nd_range<2>({(size_t) max_tiles, gx * 128u}, {1, 128u}),
-                           [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+                           [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, 128) {
         const int t_idx = (int) it.get_group(0);
         if (t_idx >= n_tiles_dev[0]) return;
         const int e = tile_exp[t_idx];
@@ -3681,17 +3724,13 @@ void strata_moe_sf4_mx8_dn(const StrataExpertDev* ex_layer, const float* topk_w,
                 const uint8_t* p1 = pb + (size_t) (2 * rp + 1) * row_p;
                 const uint8_t* s1 = sb + (size_t) (2 * rp + 1) * (size_t) nb16;
                 for (int b = g; b < nb16; b += 4) {
-                    const float sc0 = e4m3_to_f32(s0[b]) * outer;
-                    const float sc1 = e4m3_to_f32(s1[b]) * outer;
+                    const float sc0 = e4m3_to_f32(s0[b]) * outer * 0.5f;
+                    const float sc1 = e4m3_to_f32(s1[b]) * outer * 0.5f;
                     const uint8_t* b0 = p0 + (size_t) b * 8u;
                     const uint8_t* b1 = p1 + (size_t) b * 8u;
                     float w0[16], w1[16];
-                    for (size_t j = 0; j < 8u; ++j) {
-                        w0[2u * j] = e2m1_lut(b0[j] & 15u);
-                        w0[2u * j + 1u] = e2m1_lut(b0[j] >> 4);
-                        w1[2u * j] = e2m1_lut(b1[j] & 15u);
-                        w1[2u * j + 1u] = e2m1_lut(b1[j] >> 4);
-                    }
+                    sf4_unpack16_f32(b0, w0);
+                    sf4_unpack16_f32(b1, w1);
                     for (int i = 0; i < mm; ++i) {
                         const float* xp = h_f32 + (size_t) pid[i] * (size_t) inter + (size_t) b * 16u;
                         float d0 = 0.0f, d1 = 0.0f;
@@ -3938,7 +3977,7 @@ void strata_moe_situ_invsq_quant_mmq(const StrataExpertDev* ex_layer, const floa
     auto* x8 = static_cast<int8_t*>(hq_mmq);
     auto* xs = reinterpret_cast<float*>(x8 + (size_t) P * (size_t) inter);
     Q(stream).parallel_for(sycl::nd_range<1>(groups * 256u, 256u),
-                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(256) {
         auto sg = it.get_sub_group();
         const int lid = (int) it.get_local_id(0);
         const size_t blk_g = (size_t) it.get_group(0) * 64u + (size_t) (lid >> 2);
@@ -4161,7 +4200,7 @@ void strata_moe_gu_situ(const StrataExpertDev* ex_layer, const float* x_in, cons
     if (single_tok) {
         Q(stream).parallel_for(
             sycl::nd_range<2>({(size_t) max_uniq, gx * kWg}, {1, kWg}),
-            [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+            [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, kWg) {
                 const int y = (int) it.get_group(0);
                 if (y >= n_uniq_dev[0]) return;
                 auto sg = it.get_sub_group();
@@ -4192,19 +4231,13 @@ void strata_moe_gu_situ(const StrataExpertDev* ex_layer, const float* x_in, cons
                         const uint8_t* pu = pb + (size_t) (2 * r + 1) * row_p;
                         const uint8_t* su_p = sb + (size_t) (2 * r + 1) * (size_t) nb16;
                         for (int b = lane; b < nb16; b += kLane) {
-                            const float scg = e4m3_to_f32(sg_p[b]) * outer;
-                            const float scu = e4m3_to_f32(su_p[b]) * outer;
+                            const float scg = e4m3_to_f32(sg_p[b]) * outer * 0.5f;
+                            const float scu = e4m3_to_f32(su_p[b]) * outer * 0.5f;
                             const uint8_t* bg = pg + (size_t) b * 8u;
                             const uint8_t* bu = pu + (size_t) b * 8u;
                             const float* xp = x_row + (size_t) b * 16u;
-                            float dg = 0.0f, du = 0.0f;
-                            for (size_t j = 0; j < 8; ++j) {
-                                const float x0 = xp[2 * j], x1 = xp[2 * j + 1];
-                                dg = sycl::fma(e2m1_lut(bg[j] & 15u), x0, dg);
-                                dg = sycl::fma(e2m1_lut(bg[j] >> 4), x1, dg);
-                                du = sycl::fma(e2m1_lut(bu[j] & 15u), x0, du);
-                                du = sycl::fma(e2m1_lut(bu[j] >> 4), x1, du);
-                            }
+                            const float dg = sf4_dot16_f32(bg, xp);
+                            const float du = sf4_dot16_f32(bu, xp);
                             ag = sycl::fma(dg, scg, ag);
                             au = sycl::fma(du, scu, au);
                         }
@@ -4257,7 +4290,7 @@ void strata_moe_gu_situ(const StrataExpertDev* ex_layer, const float* x_in, cons
 
     Q(stream).parallel_for(
         sycl::nd_range<2>({(size_t) max_uniq, gx * kWg}, {1, kWg}),
-        [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+        [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, kWg) {
             const int y = (int) it.get_group(0);
             if (y >= n_uniq_dev[0]) return;
             auto sg = it.get_sub_group();
@@ -4292,17 +4325,13 @@ void strata_moe_gu_situ(const StrataExpertDev* ex_layer, const float* x_in, cons
                     const uint8_t* pu = pb + (size_t) (2 * r + 1) * row_p;
                     const uint8_t* su_p = sb + (size_t) (2 * r + 1) * (size_t) nb16;
                     for (int b = lane; b < nb16; b += kLane) {
-                        const float scg = e4m3_to_f32(sg_p[b]) * outer;
-                        const float scu = e4m3_to_f32(su_p[b]) * outer;
+                        const float scg = e4m3_to_f32(sg_p[b]) * outer * 0.5f;
+                        const float scu = e4m3_to_f32(su_p[b]) * outer * 0.5f;
                         const uint8_t* bg = pg + (size_t) b * 8u;
                         const uint8_t* bu = pu + (size_t) b * 8u;
                         float wg[16], wu[16];
-                        for (size_t j = 0; j < 8; ++j) {
-                            wg[2 * j] = e2m1_lut(bg[j] & 15u);
-                            wg[2 * j + 1] = e2m1_lut(bg[j] >> 4);
-                            wu[2 * j] = e2m1_lut(bu[j] & 15u);
-                            wu[2 * j + 1] = e2m1_lut(bu[j] >> 4);
-                        }
+                        sf4_unpack16_f32(bg, wg);
+                        sf4_unpack16_f32(bu, wu);
                         for (int i = 0; i < mm; ++i) {
                             const float* xp = x_in + (size_t) tk[i] * (size_t) hidden + (size_t) b * 16u;
                             float dg = 0.0f, du = 0.0f;
@@ -4373,7 +4402,7 @@ void strata_moe_down(const StrataExpertDev* ex_layer, const float* topk_w, const
     if (single_tok) {
         Q(stream).parallel_for(
             sycl::nd_range<2>({(size_t) max_uniq, gx * kWg}, {1, kWg}),
-            [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+            [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, kWg) {
                 const int yy = (int) it.get_group(0);
                 if (yy >= n_uniq_dev[0]) return;
                 auto sg = it.get_sub_group();
@@ -4401,19 +4430,13 @@ void strata_moe_down(const StrataExpertDev* ex_layer, const float* topk_w, const
                         const uint8_t* p1 = pb + (size_t) (2 * rp + 1) * row_p;
                         const uint8_t* s1 = sb + (size_t) (2 * rp + 1) * (size_t) nb16;
                         for (int b = lane; b < nb16; b += kLane) {
-                            const float sc0 = e4m3_to_f32(s0[b]) * outer;
-                            const float sc1 = e4m3_to_f32(s1[b]) * outer;
+                            const float sc0 = e4m3_to_f32(s0[b]) * outer * 0.5f;
+                            const float sc1 = e4m3_to_f32(s1[b]) * outer * 0.5f;
                             const uint8_t* b0 = p0 + (size_t) b * 8u;
                             const uint8_t* b1 = p1 + (size_t) b * 8u;
                             const float* xp = h_row + (size_t) b * 16u;
-                            float d0 = 0.0f, d1 = 0.0f;
-                            for (size_t j = 0; j < 8; ++j) {
-                                const float x0 = xp[2 * j], x1 = xp[2 * j + 1];
-                                d0 = sycl::fma(e2m1_lut(b0[j] & 15u), x0, d0);
-                                d0 = sycl::fma(e2m1_lut(b0[j] >> 4), x1, d0);
-                                d1 = sycl::fma(e2m1_lut(b1[j] & 15u), x0, d1);
-                                d1 = sycl::fma(e2m1_lut(b1[j] >> 4), x1, d1);
-                            }
+                            const float d0 = sf4_dot16_f32(b0, xp);
+                            const float d1 = sf4_dot16_f32(b1, xp);
                             a0 = sycl::fma(d0, sc0, a0);
                             a1 = sycl::fma(d1, sc1, a1);
                         }
@@ -4464,7 +4487,7 @@ void strata_moe_down(const StrataExpertDev* ex_layer, const float* topk_w, const
 
     Q(stream).parallel_for(
         sycl::nd_range<2>({(size_t) max_uniq, gx * kWg}, {1, kWg}),
-        [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+        [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, kWg) {
             const int yy = (int) it.get_group(0);
             if (yy >= n_uniq_dev[0]) return;
             auto sg = it.get_sub_group();
@@ -4494,17 +4517,13 @@ void strata_moe_down(const StrataExpertDev* ex_layer, const float* topk_w, const
                     const uint8_t* p1 = pb + (size_t) (2 * rp + 1) * row_p;
                     const uint8_t* s1 = sb + (size_t) (2 * rp + 1) * (size_t) nb16;
                     for (int b = lane; b < nb16; b += kLane) {
-                        const float sc0 = e4m3_to_f32(s0[b]) * outer;
-                        const float sc1 = e4m3_to_f32(s1[b]) * outer;
+                        const float sc0 = e4m3_to_f32(s0[b]) * outer * 0.5f;
+                        const float sc1 = e4m3_to_f32(s1[b]) * outer * 0.5f;
                         const uint8_t* b0 = p0 + (size_t) b * 8u;
                         const uint8_t* b1 = p1 + (size_t) b * 8u;
                         float w0[16], w1[16];
-                        for (size_t j = 0; j < 8; ++j) {
-                            w0[2 * j] = e2m1_lut(b0[j] & 15u);
-                            w0[2 * j + 1] = e2m1_lut(b0[j] >> 4);
-                            w1[2 * j] = e2m1_lut(b1[j] & 15u);
-                            w1[2 * j + 1] = e2m1_lut(b1[j] >> 4);
-                        }
+                        sf4_unpack16_f32(b0, w0);
+                        sf4_unpack16_f32(b1, w1);
                         for (int i = 0; i < mm; ++i) {
                             const float* xp = h_act + (size_t) pid[i] * (size_t) inter + (size_t) b * 16u;
                             float d0 = 0.0f, d1 = 0.0f;
@@ -4591,7 +4610,7 @@ void launch_dequant_expert_gu_sk(sycl::queue& q, const uint8_t* body, int hidden
     const int n_rows = 2 * inter;
     const int nsb = hidden >> 8;
     const size_t groups = (size_t) ((n_rows + 15) / 16);
-    q.parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+    q.parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(256) {
         const int sg = (int) it.get_local_id(0) >> 4;
         const int lane = (int) it.get_local_id(0) & 15;
         const int row = (int) it.get_group(0) * 16 + sg;
@@ -4627,7 +4646,7 @@ void launch_dequant_expert_dn_sk(sycl::queue& q, const uint8_t* body, uint64_t d
     const int n_pairs = hidden >> 1;
     const int pair_sb = (2 * inter) >> 8;
     const size_t groups = (size_t) ((n_pairs + 15) / 16);
-    q.parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+    q.parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(256) {
         const int sg = (int) it.get_local_id(0) >> 4;
         const int lane = (int) it.get_local_id(0) & 15;
         const int rp = (int) it.get_group(0) * 16 + sg;
@@ -4674,7 +4693,7 @@ void strata_dequant_expert_gu_f16(StrataExpertDev ed, int hidden, int inter, uin
     }
     const int n_rows = 2 * inter;
     const size_t groups = (size_t) ((n_rows + 15) / 16);
-    Q(stream).parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+    Q(stream).parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(256) {
         const int sg = (int) it.get_local_id(0) >> 4;
         const int lane = (int) it.get_local_id(0) & 15;
         const int row = (int) it.get_group(0) * 16 + sg;
@@ -4691,14 +4710,19 @@ void strata_dequant_expert_gu_f16(StrataExpertDev ed, int hidden, int inter, uin
             const uint8_t* pr = pb + (size_t) row * row_p;
             const uint8_t* sr = sb + (size_t) row * (size_t) nb16;
             for (int b = lane; b < nb16; b += 16) {
-                const float sc = e4m3_to_f32(sr[b]) * outer;
+                const float sc = e4m3_to_f32(sr[b]) * outer * 0.5f;
                 const uint8_t* bp = pr + (size_t) b * 8u;
+                const uint32_t w0 = ld32_bytes(bp);
+                const uint32_t w1 = ld32_bytes(bp + 4u);
+                const uint32_t lo0 = nvfp4_swar4(w0), hi0 = nvfp4_swar4(w0 >> 4);
+                const uint32_t lo1 = nvfp4_swar4(w1), hi1 = nvfp4_swar4(w1 >> 4);
                 sycl::vec<sycl::half, 8> v0, v1;
+#pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    v0[2 * j] = (sycl::half) (e2m1_lut(bp[j] & 15u) * sc);
-                    v0[2 * j + 1] = (sycl::half) (e2m1_lut(bp[j] >> 4) * sc);
-                    v1[2 * j] = (sycl::half) (e2m1_lut(bp[4 + j] & 15u) * sc);
-                    v1[2 * j + 1] = (sycl::half) (e2m1_lut(bp[4 + j] >> 4) * sc);
+                    v0[2 * j] = (sycl::half) (u32_s8_to_f32(lo0, j * 8) * sc);
+                    v0[2 * j + 1] = (sycl::half) (u32_s8_to_f32(hi0, j * 8) * sc);
+                    v1[2 * j] = (sycl::half) (u32_s8_to_f32(lo1, j * 8) * sc);
+                    v1[2 * j + 1] = (sycl::half) (u32_s8_to_f32(hi1, j * 8) * sc);
                 }
                 sycl::half* o = dst + (size_t) b * 16u;
                 *reinterpret_cast<sycl::vec<sycl::half, 8>*>(o) = v0;
@@ -4749,7 +4773,7 @@ void strata_dequant_expert_dn_f16(StrataExpertDev ed, int hidden, int inter, uin
     }
     const int n_pairs = hidden >> 1;
     const size_t groups = (size_t) ((n_pairs + 15) / 16);
-    Q(stream).parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+    Q(stream).parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(256) {
         const int sg = (int) it.get_local_id(0) >> 4;
         const int lane = (int) it.get_local_id(0) & 15;
         const int rp = (int) it.get_group(0) * 16 + sg;
@@ -4769,20 +4793,27 @@ void strata_dequant_expert_dn_f16(StrataExpertDev ed, int hidden, int inter, uin
             const uint8_t* p1 = pb + (size_t) (2 * rp + 1) * row_p;
             const uint8_t* s1 = sb + (size_t) (2 * rp + 1) * (size_t) nb16;
             for (int b = lane; b < nb16; b += 16) {
-                const float sc0 = e4m3_to_f32(s0[b]) * outer;
-                const float sc1 = e4m3_to_f32(s1[b]) * outer;
+                const float sc0 = e4m3_to_f32(s0[b]) * outer * 0.5f;
+                const float sc1 = e4m3_to_f32(s1[b]) * outer * 0.5f;
                 const uint8_t* b0 = p0 + (size_t) b * 8u;
                 const uint8_t* b1 = p1 + (size_t) b * 8u;
+                const uint32_t a0 = ld32_bytes(b0), a1 = ld32_bytes(b0 + 4u);
+                const uint32_t c0 = ld32_bytes(b1), c1 = ld32_bytes(b1 + 4u);
+                const uint32_t alo0 = nvfp4_swar4(a0), ahi0 = nvfp4_swar4(a0 >> 4);
+                const uint32_t alo1 = nvfp4_swar4(a1), ahi1 = nvfp4_swar4(a1 >> 4);
+                const uint32_t clo0 = nvfp4_swar4(c0), chi0 = nvfp4_swar4(c0 >> 4);
+                const uint32_t clo1 = nvfp4_swar4(c1), chi1 = nvfp4_swar4(c1 >> 4);
                 sycl::vec<sycl::half, 8> u0, u1, w0, w1;
+#pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    u0[2 * j] = (sycl::half) (e2m1_lut(b0[j] & 15u) * sc0);
-                    u0[2 * j + 1] = (sycl::half) (e2m1_lut(b0[j] >> 4) * sc0);
-                    u1[2 * j] = (sycl::half) (e2m1_lut(b0[4 + j] & 15u) * sc0);
-                    u1[2 * j + 1] = (sycl::half) (e2m1_lut(b0[4 + j] >> 4) * sc0);
-                    w0[2 * j] = (sycl::half) (e2m1_lut(b1[j] & 15u) * sc1);
-                    w0[2 * j + 1] = (sycl::half) (e2m1_lut(b1[j] >> 4) * sc1);
-                    w1[2 * j] = (sycl::half) (e2m1_lut(b1[4 + j] & 15u) * sc1);
-                    w1[2 * j + 1] = (sycl::half) (e2m1_lut(b1[4 + j] >> 4) * sc1);
+                    u0[2 * j] = (sycl::half) (u32_s8_to_f32(alo0, j * 8) * sc0);
+                    u0[2 * j + 1] = (sycl::half) (u32_s8_to_f32(ahi0, j * 8) * sc0);
+                    u1[2 * j] = (sycl::half) (u32_s8_to_f32(alo1, j * 8) * sc0);
+                    u1[2 * j + 1] = (sycl::half) (u32_s8_to_f32(ahi1, j * 8) * sc0);
+                    w0[2 * j] = (sycl::half) (u32_s8_to_f32(clo0, j * 8) * sc1);
+                    w0[2 * j + 1] = (sycl::half) (u32_s8_to_f32(chi0, j * 8) * sc1);
+                    w1[2 * j] = (sycl::half) (u32_s8_to_f32(clo1, j * 8) * sc1);
+                    w1[2 * j + 1] = (sycl::half) (u32_s8_to_f32(chi1, j * 8) * sc1);
                 }
                 *reinterpret_cast<sycl::vec<sycl::half, 8>*>(d0 + (size_t) b * 16u) = u0;
                 *reinterpret_cast<sycl::vec<sycl::half, 8>*>(d0 + (size_t) b * 16u + 8) = u1;
@@ -4970,11 +5001,21 @@ inline void gguf_row_dot_m1(const uint8_t* rp, const float* x, int n_in, int lan
             const auto x1 = *reinterpret_cast<const sycl::vec<float, 4>*>(xp + 4);
             const auto x2 = *reinterpret_cast<const sycl::vec<float, 4>*>(xp + 8);
             const auto x3 = *reinterpret_cast<const sycl::vec<float, 4>*>(xp + 12);
+            const uint32_t w_lo = ld32_bytes(qp);
+            const uint32_t w_hi = ld32_bytes(qp + 4u);
+            const uint32_t v0 = nvfp4_swar4(w_lo);
+            const uint32_t v1 = nvfp4_swar4(w_hi);
+            const uint32_t v2 = nvfp4_swar4(w_lo >> 4);
+            const uint32_t v3 = nvfp4_swar4(w_hi >> 4);
             float s = 0.0f;
-            for (int j = 0; j < 4; ++j) s += nvfp4_lut(qp[j] & 15u) * x0[j];
-            for (int j = 0; j < 4; ++j) s += nvfp4_lut(qp[4 + j] & 15u) * x1[j];
-            for (int j = 0; j < 4; ++j) s += nvfp4_lut(qp[j] >> 4) * x2[j];
-            for (int j = 0; j < 4; ++j) s += nvfp4_lut(qp[4 + j] >> 4) * x3[j];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s += u32_s8_to_f32(v0, j * 8) * x0[j];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s += u32_s8_to_f32(v1, j * 8) * x1[j];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s += u32_s8_to_f32(v2, j * 8) * x2[j];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s += u32_s8_to_f32(v3, j * 8) * x3[j];
             acc += s * d;
         }
     } else {
@@ -4996,7 +5037,7 @@ void launch_gguf_moe_gu_f32(sycl::queue& q, uint64_t up_off, uint64_t tail_off, 
     const size_t gx = (size_t) ((inter + kRowsPerWg - 1) / kRowsPerWg);
     q.parallel_for(
         sycl::nd_range<2>({(size_t) max_groups, gx * kWg}, {1, kWg}),
-        [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+        [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, kWg) {
             const int g = (int) it.get_group(0);
             if (g >= n_groups[0]) return;
             auto sg = it.get_sub_group();
@@ -5041,12 +5082,8 @@ void launch_gguf_moe_gu_f32(sycl::queue& q, uint64_t up_off, uint64_t tail_off, 
                             const uint8_t* qg = bg + 4u + (size_t) sb * 8u;
                             const uint8_t* qu = bu + 4u + (size_t) sb * 8u;
                             float wg[16], wu[16];
-                            for (int j = 0; j < 8; ++j) {
-                                wg[j] = nvfp4_lut(qg[j] & 15u);
-                                wg[8 + j] = nvfp4_lut(qg[j] >> 4);
-                                wu[j] = nvfp4_lut(qu[j] & 15u);
-                                wu[8 + j] = nvfp4_lut(qu[j] >> 4);
-                            }
+                            nvfp4_split16_f32(qg, wg);
+                            nvfp4_split16_f32(qu, wu);
                             for (int i = 0; i < mm; ++i) {
                                 const float* xp = x_in + (size_t) tk[i] * (size_t) hidden + (size_t) sf * 16u;
                                 float dg = 0.0f, du = 0.0f;
@@ -5089,7 +5126,7 @@ void launch_gguf_moe_down_f32(sycl::queue& q, uint64_t down_off, uint64_t tail_o
     const size_t gx = (size_t) ((n_pairs + kRowsPerWg - 1) / kRowsPerWg);
     q.parallel_for(
         sycl::nd_range<2>({(size_t) max_groups, gx * kWg}, {1, kWg}),
-        [=](sycl::nd_item<2> it) STRATA_EX_REQD_SG {
+        [=](sycl::nd_item<2> it) STRATA_EX_REQD_WG2(1, kWg) {
             const int g = (int) it.get_group(0);
             if (g >= n_groups[0]) return;
             auto sg = it.get_sub_group();
@@ -5133,12 +5170,8 @@ void launch_gguf_moe_down_f32(sycl::queue& q, uint64_t down_off, uint64_t tail_o
                             const uint8_t* q0 = b0 + 4u + (size_t) sb * 8u;
                             const uint8_t* q1 = b1 + 4u + (size_t) sb * 8u;
                             float w0[16], w1[16];
-                            for (int j = 0; j < 8; ++j) {
-                                w0[j] = nvfp4_lut(q0[j] & 15u);
-                                w0[8 + j] = nvfp4_lut(q0[j] >> 4);
-                                w1[j] = nvfp4_lut(q1[j] & 15u);
-                                w1[8 + j] = nvfp4_lut(q1[j] >> 4);
-                            }
+                            nvfp4_split16_f32(q0, w0);
+                            nvfp4_split16_f32(q1, w1);
                             for (int i = 0; i < mm; ++i) {
                                 const float* xp = h_act + (size_t) (c0 + i) * (size_t) inter + (size_t) sf * 16u;
                                 float d0 = 0.0f, d1 = 0.0f;
@@ -5180,11 +5213,17 @@ inline void gguf_dequant_row_f16(const uint8_t* src, int cols, int lane, float t
             const uint8_t* blk = src + (size_t) b * 36u;
             const float sc = nvfp4::ue4m3_half(blk[sb]) * tail_s;
             const uint8_t* qp = blk + 4u + (size_t) sb * 8u;
+            const uint32_t w_lo = ld32_bytes(qp);
+            const uint32_t w_hi = ld32_bytes(qp + 4u);
+            const uint32_t p0 = nvfp4_swar4(w_lo), p1 = nvfp4_swar4(w_hi);
+            const uint32_t p2 = nvfp4_swar4(w_lo >> 4), p3 = nvfp4_swar4(w_hi >> 4);
             sycl::vec<sycl::half, 8> v0, v1;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                v0[j] = (sycl::half) (nvfp4_lut(qp[j] & 15u) * sc);
-                v1[j] = (sycl::half) (nvfp4_lut(qp[j] >> 4) * sc);
+            for (int j = 0; j < 4; ++j) {
+                v0[j] = (sycl::half) (u32_s8_to_f32(p0, j * 8) * sc);
+                v0[4 + j] = (sycl::half) (u32_s8_to_f32(p1, j * 8) * sc);
+                v1[j] = (sycl::half) (u32_s8_to_f32(p2, j * 8) * sc);
+                v1[4 + j] = (sycl::half) (u32_s8_to_f32(p3, j * 8) * sc);
             }
             sycl::half* o = dst + (size_t) sf * 16u;
             *reinterpret_cast<sycl::vec<sycl::half, 8>*>(o) = v0;
@@ -5225,7 +5264,7 @@ void launch_gguf_dequant_gu_f16(sycl::queue& q, const uint8_t* blob, uint64_t up
     const size_t g_rowb = (size_t) (hidden / kGQ) * kGBlk;
     const size_t u_rowb = (size_t) (hidden / kUQ) * kUBlk;
     const size_t groups = (size_t) ((inter + 15) / 16);
-    q.parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+    q.parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(256) {
         const int sg = (int) it.get_local_id(0) >> 4;
         const int lane = (int) it.get_local_id(0) & 15;
         const int r = (int) it.get_group(0) * 16 + sg;
@@ -5246,7 +5285,7 @@ void launch_gguf_dequant_dn_f16(sycl::queue& q, const uint8_t* blob, uint64_t do
     constexpr int kQ = (DT == 40) ? 64 : 32;
     const size_t rowb = (size_t) (inter / kQ) * kBlk;
     const size_t groups = (size_t) ((hidden + 15) / 16);
-    q.parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+    q.parallel_for(sycl::nd_range<1>(groups * 256u, 256u), [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(256) {
         const int sg = (int) it.get_local_id(0) >> 4;
         const int lane = (int) it.get_local_id(0) & 15;
         const int r = (int) it.get_group(0) * 16 + sg;
@@ -5308,7 +5347,7 @@ void gguf_linear_q8_0_f32(int32_t w_type, const void* W_blocks, int N, int K, co
         const int K4 = K >> 2;
         if (M == 1) {
             q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg),
-                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                           [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
                 auto sg = it.get_sub_group();
                 const int lid = (int) it.get_local_id(0);
                 const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
@@ -5335,7 +5374,7 @@ void gguf_linear_q8_0_f32(int32_t w_type, const void* W_blocks, int N, int K, co
             return;
         }
         q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg),
-                       [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                       [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
             auto sg = it.get_sub_group();
             const int lid = (int) it.get_local_id(0);
             const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
@@ -5371,7 +5410,7 @@ void gguf_linear_q8_0_f32(int32_t w_type, const void* W_blocks, int N, int K, co
     }
     if (w_type != 8) throw std::invalid_argument("linear q8_0 f32: unsupported weight type " + std::to_string(w_type));
     q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg),
-                   [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+                   [=](sycl::nd_item<1> it) STRATA_EX_REQD_WG1(kWg) {
         auto sg = it.get_sub_group();
         const int lid = (int) it.get_local_id(0);
         const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
