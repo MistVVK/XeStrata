@@ -739,6 +739,7 @@ struct PlainModel::LoopState {
     double spec_ms_check = 0.0, spec_ms_draft = 0.0;
 
     // ---- Activation buffers ----
+    uint8_t* b_scratch_arena = nullptr;   // unified aliased PrefillScratch arena (XESTRATA_AB_LOOP_ARENA=1)
     int32_t *b_meta = nullptr, *h_meta = nullptr;
     uint8_t* h_is_img = nullptr;
     int32_t *b_tok_ids = nullptr, *b_slot_ids = nullptr, *b_pos = nullptr;
@@ -2020,6 +2021,14 @@ bool PlainModel::load_loop(std::string& err) {
     L.batch_slots = std::clamp(opt_.batch_slots, 0, kMaxLoopSlots);
     L.total_slots = 1 + L.batch_slots;
     L.max_ctx = (int) std::max<int64_t>(256, opt_.max_cells);
+    const auto ab_loop_arena_enabled = []() noexcept -> bool {
+        if (const char* v = strata::env_get("AB_LOOP_ARENA"); v != nullptr && v[0] != '\0')
+            return std::strcmp(v, "0") != 0;
+        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0')
+            return std::strcmp(all, "0") != 0;
+        return true;
+    };
+    const bool use_loop_arena = ab_loop_arena_enabled();
     int64_t want_chunk = 512;
     if (opt_.prompt_chunk_given) {
         want_chunk = opt_.prompt_chunk > 0 ? opt_.prompt_chunk : 512;
@@ -2033,11 +2042,21 @@ bool PlainModel::load_loop(std::string& err) {
             const uint64_t kv_glob =
                 (uint64_t) n_glob * (uint64_t) L.max_ctx * (uint64_t) (L.NKV * L.HD) * 4ull;
             const uint64_t avail = vf > kv_glob ? (vf - kv_glob) : 0ull;
-            if (avail >= (14ull << 30)) want_chunk = 2048;
-            else if (avail >= (11ull << 30)) want_chunk = 1024;
+            if (use_loop_arena) {
+                std::error_code ec;
+                const uint64_t model_b = std::filesystem::file_size(opt_.gguf, ec);
+                const uint64_t headroom = (!ec && avail > model_b) ? (avail - model_b) : 0ull;
+                if (headroom >= (5ull << 30)) want_chunk = 4096;
+                else if (headroom >= (3ull << 30) || avail >= (14ull << 30)) want_chunk = 2048;
+                else if (headroom >= (1536ull << 20) || avail >= (9ull << 30)) want_chunk = 1024;
+            } else {
+                if (avail >= (14ull << 30)) want_chunk = 2048;
+                else if (avail >= (11ull << 30)) want_chunk = 1024;
+            }
         }
     }
-    L.max_batch = (int) std::clamp<int64_t>(want_chunk, 64, 2048);
+    const int64_t max_chunk_cap = use_loop_arena ? 4096 : 2048;
+    L.max_batch = (int) std::clamp<int64_t>(want_chunk, 64, max_chunk_cap);
     opt_.prompt_chunk = L.max_batch;
     L.ring_cap = std::max(8, opt_.max_t);
     L.logit_cap = std::min(L.max_batch, 64);
@@ -2626,43 +2645,121 @@ bool PlainModel::load_loop(std::string& err) {
     L.b_slot_ids = L.dalloc<int32_t>(MB);
     L.b_pos = L.dalloc<int32_t>(MB);
     L.b_is_img = L.dalloc<uint8_t>(MB);
-    L.b_raw_emb = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_img_emb = L.dalloc<float>(MB * (size_t) L.D);
     L.b_active_slots = L.dalloc<int32_t>((size_t) L.total_slots);
     L.b_slot_tok_off = L.dalloc<int32_t>((size_t) L.total_slots);
     L.b_slot_tok_cnt = L.dalloc<int32_t>((size_t) L.total_slots);
     L.b_slot_tok_idx = L.dalloc<int32_t>(MB);
     L.b_cur = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_res = L.dalloc<float>(MB * (size_t) L.D);
     L.b_blocks = L.dalloc<float>(max_blk_slots * MB * (size_t) L.D);
     L.b_prelude = L.dalloc<float>(MB * (size_t) L.D);
     L.b_bank_blk = L.dalloc<float>(max_bank_slots * MB * (size_t) L.D);
     L.b_bank_out = L.dalloc<float>(MB * (size_t) L.D);
     L.b_msgs = L.dalloc<float>(4u * MB * (size_t) L.D);
-    L.b_in3 = L.dalloc<float>(3u * MB * (size_t) L.D);
-    L.b_cat = L.dalloc<float>(MB * 2u * (size_t) L.D);
-    L.b_ctrl_gate = L.dalloc<float>(MB * (size_t) std::max(1, L.gate_rank));
-    L.b_q = L.dalloc<float>(MB * (size_t) q_dim);
-    L.b_k_raw = L.dalloc<float>(MB * (size_t) kv_dim);
-    L.b_v_raw = L.dalloc<float>(MB * (size_t) kv_dim);
-    L.b_k = L.dalloc<float>(MB * (size_t) kv_dim);
-    L.b_v = L.dalloc<float>(MB * (size_t) kv_dim);
-    L.b_r = L.dalloc<float>(MB * (size_t) (L.NH * L.d_rel));
-    L.b_kd_taps = L.dalloc<float>(MB * (size_t) (L.NKV * L.sconv_k));
-    L.b_vd_taps = L.dalloc<float>(MB * (size_t) (L.NKV * L.sconv_k));
-    L.b_sinks = L.dalloc<float>(MB * (size_t) L.NH);
-    L.b_gate_attn = L.dalloc<float>(MB * (size_t) q_dim);
-    L.b_attn_out = L.dalloc<float>(MB * (size_t) q_dim);
-    L.b_wo_raw = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_wo = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_mlp_in = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_r_logits = L.dalloc<float>(MB * (size_t) L.E);
-    L.b_topk_idx = L.dalloc<int32_t>(MB * (size_t) L.K);
-    L.b_topk_w = L.dalloc<float>(MB * (size_t) L.K);
-    L.b_moe_raw = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_moe_out = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_h_out = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_h_norm = L.dalloc<float>(MB * (size_t) L.D);
+    if (use_loop_arena) {
+        // Unified 2-slot aliased PrefillScratch arena (256-byte aligned slices):
+        //   Slot 0 overlays non-overlapping phases:
+        //     0-A (Embed):          b_raw_emb, b_img_emb
+        //     0-B (Attn Q/R/G/S):   b_q, b_r, b_sinks, b_gate_attn
+        //     0-C (Ctrl / Out):     b_wo_raw, b_wo, b_cat, b_ctrl_gate, b_moe_out
+        //     0-D (Final Norm):     b_h_norm
+        //   Slot 1 overlays phases live concurrently with Slot 0:
+        //     1-A (Attn In + KV):   b_in3, b_k_raw, b_v_raw, b_k, b_v, b_kd_taps, b_vd_taps
+        //     1-B (Attn Out):       b_attn_out
+        //     1-C (MLP / MoE):      b_mlp_in, b_r_logits, b_topk_idx, b_topk_w, b_moe_raw
+        auto a256 = [](size_t n) noexcept -> size_t { return (n + 255u) & ~size_t{255u}; };
+        const size_t sz_d = a256(MB * (size_t) L.D * sizeof(float));
+        const size_t sz_q = a256(MB * (size_t) q_dim * sizeof(float));
+        const size_t sz_kv = a256(MB * (size_t) kv_dim * sizeof(float));
+        const size_t sz_r = a256(MB * (size_t) (L.NH * L.d_rel) * sizeof(float));
+        const size_t sz_sinks = a256(MB * (size_t) L.NH * sizeof(float));
+        const size_t sz_taps = a256(MB * (size_t) (L.NKV * L.sconv_k) * sizeof(float));
+        const size_t sz_in3 = a256(3u * MB * (size_t) L.D * sizeof(float));
+        const size_t sz_cat = a256(2u * MB * (size_t) L.D * sizeof(float));
+        const size_t sz_cgate = a256(MB * (size_t) std::max(1, L.gate_rank) * sizeof(float));
+        const size_t sz_rlog = a256(MB * (size_t) L.E * sizeof(float));
+        const size_t sz_tki = a256(MB * (size_t) L.K * sizeof(int32_t));
+        const size_t sz_tkw = a256(MB * (size_t) L.K * sizeof(float));
+
+        const size_t s0_a = 2u * sz_d;
+        const size_t s0_b = sz_q + sz_r + sz_sinks + sz_q;
+        const size_t s0_c = sz_d + sz_d + sz_cat + sz_cgate + sz_d;
+        const size_t s0_bytes = std::max({s0_a, s0_b, s0_c, sz_d});
+
+        const size_t s1_a = sz_in3 + 4u * sz_kv + 2u * sz_taps;
+        const size_t s1_b = sz_q;
+        const size_t s1_c = sz_d + sz_rlog + sz_tki + sz_tkw + sz_d;
+        const size_t s1_bytes = std::max({s1_a, s1_b, s1_c});
+
+        L.b_scratch_arena = L.dalloc<uint8_t>(s0_bytes + s1_bytes);
+        if (L.b_scratch_arena) {
+            uint8_t* const s0 = L.b_scratch_arena;
+            uint8_t* const s1 = L.b_scratch_arena + s0_bytes;
+            // Slot 0-A (Embed)
+            L.b_raw_emb = reinterpret_cast<float*>(s0);
+            L.b_img_emb = reinterpret_cast<float*>(s0 + sz_d);
+            // Slot 0-B (Attention Q/R/Sink/Gate)
+            size_t o = 0;
+            L.b_q = reinterpret_cast<float*>(s0 + o); o += sz_q;
+            L.b_r = reinterpret_cast<float*>(s0 + o); o += sz_r;
+            L.b_sinks = reinterpret_cast<float*>(s0 + o); o += sz_sinks;
+            L.b_gate_attn = reinterpret_cast<float*>(s0 + o);
+            // Slot 0-C (Controller + Wo + MoE post-sconv)
+            o = 0;
+            L.b_wo_raw = reinterpret_cast<float*>(s0 + o); o += sz_d;
+            L.b_wo = reinterpret_cast<float*>(s0 + o); o += sz_d;
+            L.b_cat = reinterpret_cast<float*>(s0 + o); o += sz_cat;
+            L.b_ctrl_gate = reinterpret_cast<float*>(s0 + o); o += sz_cgate;
+            L.b_moe_out = reinterpret_cast<float*>(s0 + o);
+            // Slot 0-D (Final Norm)
+            L.b_h_norm = reinterpret_cast<float*>(s0);
+            // Slot 1-A (Attention Input + KV)
+            o = 0;
+            L.b_in3 = reinterpret_cast<float*>(s1 + o); o += sz_in3;
+            L.b_k_raw = reinterpret_cast<float*>(s1 + o); o += sz_kv;
+            L.b_v_raw = reinterpret_cast<float*>(s1 + o); o += sz_kv;
+            L.b_k = reinterpret_cast<float*>(s1 + o); o += sz_kv;
+            L.b_v = reinterpret_cast<float*>(s1 + o); o += sz_kv;
+            L.b_kd_taps = reinterpret_cast<float*>(s1 + o); o += sz_taps;
+            L.b_vd_taps = reinterpret_cast<float*>(s1 + o);
+            // Slot 1-B (Attention Output)
+            L.b_attn_out = reinterpret_cast<float*>(s1);
+            // Slot 1-C (MLP / MoE)
+            o = 0;
+            L.b_mlp_in = reinterpret_cast<float*>(s1 + o); o += sz_d;
+            L.b_r_logits = reinterpret_cast<float*>(s1 + o); o += sz_rlog;
+            L.b_topk_idx = reinterpret_cast<int32_t*>(s1 + o); o += sz_tki;
+            L.b_topk_w = reinterpret_cast<float*>(s1 + o); o += sz_tkw;
+            L.b_moe_raw = reinterpret_cast<float*>(s1 + o);
+        }
+    } else {
+        L.b_raw_emb = L.dalloc<float>(MB * (size_t) L.D);
+        L.b_img_emb = L.dalloc<float>(MB * (size_t) L.D);
+        L.b_res = L.dalloc<float>(MB * (size_t) L.D);
+        L.b_in3 = L.dalloc<float>(3u * MB * (size_t) L.D);
+        L.b_cat = L.dalloc<float>(MB * 2u * (size_t) L.D);
+        L.b_ctrl_gate = L.dalloc<float>(MB * (size_t) std::max(1, L.gate_rank));
+        L.b_q = L.dalloc<float>(MB * (size_t) q_dim);
+        L.b_k_raw = L.dalloc<float>(MB * (size_t) kv_dim);
+        L.b_v_raw = L.dalloc<float>(MB * (size_t) kv_dim);
+        L.b_k = L.dalloc<float>(MB * (size_t) kv_dim);
+        L.b_v = L.dalloc<float>(MB * (size_t) kv_dim);
+        L.b_r = L.dalloc<float>(MB * (size_t) (L.NH * L.d_rel));
+        L.b_kd_taps = L.dalloc<float>(MB * (size_t) (L.NKV * L.sconv_k));
+        L.b_vd_taps = L.dalloc<float>(MB * (size_t) (L.NKV * L.sconv_k));
+        L.b_sinks = L.dalloc<float>(MB * (size_t) L.NH);
+        L.b_gate_attn = L.dalloc<float>(MB * (size_t) q_dim);
+        L.b_attn_out = L.dalloc<float>(MB * (size_t) q_dim);
+        L.b_wo_raw = L.dalloc<float>(MB * (size_t) L.D);
+        L.b_wo = L.dalloc<float>(MB * (size_t) L.D);
+        L.b_mlp_in = L.dalloc<float>(MB * (size_t) L.D);
+        L.b_r_logits = L.dalloc<float>(MB * (size_t) L.E);
+        L.b_topk_idx = L.dalloc<int32_t>(MB * (size_t) L.K);
+        L.b_topk_w = L.dalloc<float>(MB * (size_t) L.K);
+        L.b_moe_raw = L.dalloc<float>(MB * (size_t) L.D);
+        L.b_moe_out = L.dalloc<float>(MB * (size_t) L.D);
+        L.b_h_out = L.dalloc<float>(MB * (size_t) L.D);
+        L.b_h_norm = L.dalloc<float>(MB * (size_t) L.D);
+    }
     L.b_logits = L.dalloc<float>((size_t) L.logit_cap * (size_t) L.V_un);
     L.b_out_tok = L.dalloc<int32_t>(MB);
     L.b_xq8 = L.dalloc<uint8_t>(k::native_q8_1_bytes((int) max_x_in, std::max(16, opt_.max_t)));
@@ -2672,8 +2769,8 @@ bool PlainModel::load_loop(std::string& err) {
     L.d_ced_active_dec = L.dalloc<uint32_t>(1);
     L.slot_hist.resize((size_t) L.total_slots);
     L.slot_bias_dev.assign((size_t) L.total_slots, nullptr);
-    if (!L.b_meta || !L.h_meta || !L.h_is_img || !L.h_dspark_tok || !L.b_cur || !L.b_logits || !L.b_xq8 ||
-        !L.h_emb_stage || !L.h_out_stage || !L.slot_sp_dev || !L.d_ced_active_dec) {
+    if (!L.b_meta || !L.h_meta || !L.h_is_img || !L.h_dspark_tok || !L.b_cur || !L.b_raw_emb || !L.b_h_norm ||
+        !L.b_logits || !L.b_xq8 || !L.h_emb_stage || !L.h_out_stage || !L.slot_sp_dev || !L.d_ced_active_dec) {
         err = "plain loop: no VRAM for activation buffers";
         return false;
     }
@@ -3625,19 +3722,10 @@ bool PlainModel::load_loop(std::string& err) {
         strata::gpu::memset_async(L.b_slot_ids, 0, (size_t) wm * sizeof(int32_t), cs_);
         strata::gpu::memset_async(L.b_pos, 0, (size_t) wm * sizeof(int32_t), cs_);
         strata::gpu::memset_async(L.b_raw_emb, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_wo_raw, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
         strata::gpu::memset_async(L.b_wo, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_mlp_in, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_r_logits, 0, (size_t) wm * (size_t) L.E * sizeof(float), cs_);
         if (L.s_moe_yp) {
             strata::gpu::memset_async(L.s_moe_yp, 0, (size_t) wm * (size_t) L.K * (size_t) L.D * sizeof(float), cs_);
         }
-        strata::gpu::memset_async(L.b_q, 0, (size_t) wm * (size_t) (L.NH * L.HD) * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_r, 0, (size_t) wm * (size_t) (L.NH * L.d_rel) * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_sinks, 0, (size_t) wm * (size_t) L.NH * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_gate_attn, 0, (size_t) wm * (size_t) (L.NH * L.HD) * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_k_raw, 0, (size_t) wm * (size_t) kv_dim * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_v_raw, 0, (size_t) wm * (size_t) kv_dim * sizeof(float), cs_);
         strata::gpu::memset_async(L.kv_k[0], 0, (size_t) wm * (size_t) kv_dim * sizeof(uint16_t), cs_);
         strata::gpu::memset_async(L.kv_v[0], 0, (size_t) wm * (size_t) kv_dim * sizeof(uint16_t), cs_);
         if (L.is_rad) {
@@ -3651,6 +3739,12 @@ bool PlainModel::load_loop(std::string& err) {
             strata::gpu::memset_async(L.b_cur, 0, (size_t) L.D * sizeof(float), cs_);
         }
         k::add_inplace(L.b_cur, L.b_wo, std::min(L.D, 64), cs_);
+        strata::gpu::memset_async(L.b_q, 0, (size_t) wm * (size_t) (L.NH * L.HD) * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_r, 0, (size_t) wm * (size_t) (L.NH * L.d_rel) * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_sinks, 0, (size_t) wm * (size_t) L.NH * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_gate_attn, 0, (size_t) wm * (size_t) (L.NH * L.HD) * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_k_raw, 0, (size_t) wm * (size_t) kv_dim * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_v_raw, 0, (size_t) wm * (size_t) kv_dim * sizeof(float), cs_);
         k::RelPosAttnShape wsh{};
         wsh.n_head = L.NH;
         wsh.n_head_kv = L.NKV;
@@ -3672,15 +3766,19 @@ bool PlainModel::load_loop(std::string& err) {
             const auto& sl0 = L.slayers[0];
             strata::gpu::memset_async(L.b_in3, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
             loop_linear_strata(L, *sl0.wq, L.b_in3, L.b_q, wm, -1, cs_);
-            loop_linear_strata(L, *sl0.wrouter, L.b_in3, L.b_r_logits, wm, -1, cs_);
+            strata::gpu::memset_async(L.b_mlp_in, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            loop_linear_strata(L, *sl0.wrouter, L.b_mlp_in, L.b_r_logits, wm, -1, cs_);
             strata::gpu::memset_async(L.b_topk_idx, 0, (size_t) wm * (size_t) L.K * sizeof(int32_t), cs_);
             strata::gpu::memset_async(L.b_topk_w, 0, (size_t) wm * (size_t) L.K * sizeof(float), cs_);
-            strata::gpu::memset_async(L.b_mlp_in, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
             loop_run_moe_rad(L, 0, wm, L.K, nullptr, cs_);
             strata::gpu::memset_async(L.b_h_norm, 0, (size_t) L.D * sizeof(float), cs_);
             loop_linear_strata(L, *L.s_unembed, L.b_h_norm, L.b_logits, 1, L.V_un, cs_);
         }
         if (L.is_strata && !L.is_rad && !L.slayers.empty()) {
+            strata::gpu::memset_async(L.b_wo_raw, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            strata::gpu::memset_async(L.b_wo, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            strata::gpu::memset_async(L.b_mlp_in, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            strata::gpu::memset_async(L.b_r_logits, 0, (size_t) wm * (size_t) L.E * sizeof(float), cs_);
             const auto& sl0 = L.slayers[0];
             if (wm >= 2 && L.D >= 64) {
                 k::strata_linear_decode(k::kStrataFmtF32, reinterpret_cast<const uint8_t*>(L.b_cur), 16, 16, 64,
