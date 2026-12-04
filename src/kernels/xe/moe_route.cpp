@@ -50,7 +50,8 @@ sycl::event submit_histogram(sycl::queue& q, const int32_t* idx, int64_t n, int6
         const int32_t min_ok = allow_neg1 ? -1 : 0;
         return q.submit([&](sycl::handler& h) {
             sycl::local_accessor<int32_t, 1> shist(sycl::range<1>(static_cast<size_t>(E + 1)), h);
-            h.parallel_for(sycl::nd_range<1>(n_groups * kHistWg, kHistWg), [=](sycl::nd_item<1> it) {
+            h.parallel_for(sycl::nd_range<1>(n_groups * kHistWg, kHistWg),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kHistWg)]] {
                 const int64_t lid = static_cast<int64_t>(it.get_local_id(0));
                 const int64_t lsz = static_cast<int64_t>(it.get_local_range(0));
                 for (int64_t e = lid; e <= E; e += lsz) shist[e] = 0;
@@ -168,7 +169,8 @@ void submit_block_counts(sycl::queue& q, const int32_t* idx, int64_t n, int64_t 
                                     sycl::access::address_space::local_space>;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int32_t, 1> hist(sycl::range<1>(static_cast<size_t>(E)), h);
-        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(blocks) * kRouteWg, kRouteWg), [=](sycl::nd_item<1> it) {
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(blocks) * kRouteWg, kRouteWg),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kRouteWg)]] {
             const int64_t b = static_cast<int64_t>(it.get_group(0));
             const int64_t lid = static_cast<int64_t>(it.get_local_id(0));
             const int64_t wg = static_cast<int64_t>(kRouteWg);
@@ -185,7 +187,7 @@ void submit_block_counts(sycl::queue& q, const int32_t* idx, int64_t n, int64_t 
     });
     const size_t scan_wg =
         std::min<size_t>(kScanWg, q.get_device().get_info<sycl::info::device::max_work_group_size>());
-    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E) * scan_wg, scan_wg), [=](sycl::nd_item<1> it) {
+    const auto scan_body = [=](sycl::nd_item<1> it) {
         const auto grp = it.get_group();
         const int64_t e = static_cast<int64_t>(it.get_group(0));
         const int64_t lid = static_cast<int64_t>(it.get_local_id(0));
@@ -199,7 +201,13 @@ void submit_block_counts(sycl::queue& q, const int32_t* idx, int64_t n, int64_t 
             carry += sycl::reduce_over_group(grp, c, sycl::plus<int32_t>());
         }
         if (total != nullptr && lid == 0) total[e] = carry;
-    });
+    };
+    if (scan_wg == kScanWg) {
+        q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E) * kScanWg, kScanWg),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kScanWg)]] { scan_body(it); });
+    } else {
+        q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E) * scan_wg, scan_wg), scan_body);
+    }
 }
 
 // (3): expert e's entries of block b from base[e] + blk[b][e] on, in the order of i
@@ -210,7 +218,8 @@ sycl::event submit_ordered_scatter(sycl::queue& q, const int32_t* idx, const flo
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int32_t, 1> cur(sycl::range<1>(static_cast<size_t>(E)), h);
         sycl::local_accessor<int32_t, 1> step(sycl::range<1>(kRouteWg), h);
-        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(blocks) * kRouteWg, kRouteWg), [=](sycl::nd_item<1> it) {
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(blocks) * kRouteWg, kRouteWg),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kRouteWg)]] {
             const int64_t b = static_cast<int64_t>(it.get_group(0));
             const int lid = static_cast<int>(it.get_local_id(0));
             const int64_t wg = static_cast<int64_t>(kRouteWg);
@@ -313,7 +322,7 @@ void moe_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, 
     int32_t* const cur = blk != nullptr ? nullptr : cursor;
     const size_t scan_wg = std::min<size_t>(
         moe_route_detail::kScanWg, q.get_device().get_info<sycl::info::device::max_work_group_size>());
-    q.parallel_for(sycl::nd_range<1>(scan_wg, scan_wg), [=](sycl::nd_item<1> it) {
+    const auto list_scan = [=](sycl::nd_item<1> it) {
         const auto grp = it.get_group();
         const int64_t lid = static_cast<int64_t>(it.get_local_id(0));
         const int64_t wgsz = static_cast<int64_t>(it.get_local_range(0));
@@ -334,7 +343,13 @@ void moe_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, 
             sycl::group_barrier(grp);
         }
         if (lid == 0) bounds[E] = carry;
-    });
+    };
+    if (scan_wg == moe_route_detail::kScanWg) {
+        q.parallel_for(sycl::nd_range<1>(moe_route_detail::kScanWg, moe_route_detail::kScanWg),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(moe_route_detail::kScanWg)]] { list_scan(it); });
+    } else {
+        q.parallel_for(sycl::nd_range<1>(scan_wg, scan_wg), list_scan);
+    }
     // 3. Scatter each (t, k) entry into its expert's slice.
     const sycl::event e =
         blk != nullptr ? moe_route_detail::submit_ordered_scatter(q, idx, wt, T, K, E, chunk, blocks, blk, bounds, rows,

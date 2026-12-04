@@ -60,6 +60,58 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
 }
 
+// Single-token (NT == 1) 4-row unrolled Fmt32 dot (IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_S, IQ1_S, IQ1_M):
+// loads each 32-value activation chunk once across 4 weight rows, cutting activation loads to 1/4 while preserving
+// exact per-row integer and FMA order.
+template <int TY> STRATA_ROWS_FN
+inline void row_dot4_t1(const uint8_t* row0, const uint8_t* row1, const uint8_t* row2, const uint8_t* row3,
+                        int nblocks, const block_q8_K* y, float* res4) {
+    const int pf = prefetch_distance();
+    __m256 accf0 = _mm256_setzero_ps(), accf1 = _mm256_setzero_ps();
+    __m256 accf2 = _mm256_setzero_ps(), accf3 = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const size_t boff = (size_t) i * Fmt32<TY>::bytes;
+        const uint8_t* blk0 = row0 + boff;
+        const uint8_t* blk1 = row1 + boff;
+        const uint8_t* blk2 = row2 + boff;
+        const uint8_t* blk3 = row3 + boff;
+        rows_ahead(blk0, pf);
+        rows_ahead(blk1, pf);
+        rows_ahead(blk2, pf);
+        rows_ahead(blk3, pf);
+        __m256i acci0 = _mm256_setzero_si256(), acci1 = _mm256_setzero_si256();
+        __m256i acci2 = _mm256_setzero_si256(), acci3 = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                const int off = 64 * j + 32 * half;
+                const __m256i yv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y[i].qs + off));
+                __m256i g, sgn, sc;
+                Fmt32<TY>::decode(blk0, j, half, g, sgn, sc);
+                acci0 = madd_add(acci0, _mm256_maddubs_epi16(g, _mm256_sign_epi8(yv, sgn)), sc);
+                Fmt32<TY>::decode(blk1, j, half, g, sgn, sc);
+                acci1 = madd_add(acci1, _mm256_maddubs_epi16(g, _mm256_sign_epi8(yv, sgn)), sc);
+                Fmt32<TY>::decode(blk2, j, half, g, sgn, sc);
+                acci2 = madd_add(acci2, _mm256_maddubs_epi16(g, _mm256_sign_epi8(yv, sgn)), sc);
+                Fmt32<TY>::decode(blk3, j, half, g, sgn, sc);
+                acci3 = madd_add(acci3, _mm256_maddubs_epi16(g, _mm256_sign_epi8(yv, sgn)), sc);
+            }
+        }
+        const float yd = y[i].d;
+        accf0 = _mm256_fmadd_ps(_mm256_set1_ps((block_d<TY>(blk0) * Fmt32<TY>::K) * yd),
+                                _mm256_cvtepi32_ps(acci0), accf0);
+        accf1 = _mm256_fmadd_ps(_mm256_set1_ps((block_d<TY>(blk1) * Fmt32<TY>::K) * yd),
+                                _mm256_cvtepi32_ps(acci1), accf1);
+        accf2 = _mm256_fmadd_ps(_mm256_set1_ps((block_d<TY>(blk2) * Fmt32<TY>::K) * yd),
+                                _mm256_cvtepi32_ps(acci2), accf2);
+        accf3 = _mm256_fmadd_ps(_mm256_set1_ps((block_d<TY>(blk3) * Fmt32<TY>::K) * yd),
+                                _mm256_cvtepi32_ps(acci3), accf3);
+    }
+    res4[0] = hsum8(accf0);
+    res4[1] = hsum8(accf1);
+    res4[2] = hsum8(accf2);
+    res4[3] = hsum8(accf3);
+}
+
 // The (block k0, block k0 + 1) sums of tokens t and t + 1 (8 int32 lanes each: e, o, e2, o2) in one go:
 // [token t's even, its odd, token t + 1's even, its odd] (exact).
 STRATA_ROWS_FN inline __m128 pair_sums2(__m256i e, __m256i o, __m256i e2, __m256i o2) {
@@ -577,6 +629,27 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
         }
         return;
     }
+    constexpr bool kFmt32 = TY != 17 && TY != 12 && TY != 13 && TY != 14 && TY != 10 && TY != 11;
+    if constexpr (NT == 1 && kFmt32) {
+        {
+            int r = r0;
+            for (; r + 1 < r1; r += 2) {
+                float gu4[4];
+                row_dot4_t1<TY>(blob + (size_t) r * gu_row, blob + (size_t) (r + 1) * gu_row,
+                                blob + up_off + (size_t) r * gu_row, blob + up_off + (size_t) (r + 1) * gu_row,
+                                nb, y[0], gu4);
+                ff[0][r] = swiglu_host(gu4[0], gu4[2], lim);
+                ff[0][r + 1] = swiglu_host(gu4[1], gu4[3], lim);
+            }
+            for (; r < r1; ++r) {
+                float g1[1], u1[1];
+                row_dot_any<TY, 1>(blob + (size_t) r * gu_row, nb, y, g1);
+                row_dot_any<TY, 1>(blob + up_off + (size_t) r * gu_row, nb, y, u1);
+                ff[0][r] = swiglu_host(g1[0], u1[0], lim);
+            }
+            return;
+        }
+    }
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
         row_dot_any<TY, NT>(blob + (size_t) r * gu_row, nb, y, g);
@@ -604,6 +677,28 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
             out[0][r] = res[0];
         }
         return;
+    }
+    constexpr bool kFmt32 = TY != 17 && TY != 12 && TY != 13 && TY != 14 && TY != 10 && TY != 11;
+    if constexpr (NT == 1 && kFmt32) {
+        {
+            const int nb = n / QK_K;
+            int r = r0;
+            for (; r + 3 < r1; r += 4) {
+                float res4[4];
+                row_dot4_t1<TY>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes,
+                                w + (size_t) (r + 2) * row_bytes, w + (size_t) (r + 3) * row_bytes, nb, y[0], res4);
+                out[0][r] = res4[0];
+                out[0][r + 1] = res4[1];
+                out[0][r + 2] = res4[2];
+                out[0][r + 3] = res4[3];
+            }
+            for (; r < r1; ++r) {
+                float res[1];
+                row_dot_any<TY, 1>(w + (size_t) r * row_bytes, nb, y, res);
+                out[0][r] = res[0];
+            }
+            return;
+        }
     }
     float res[NT];
     for (int r = r0; r < r1; ++r) {
@@ -875,7 +970,54 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
     const __m128i m4b = _mm_set1_epi8(0x0f);
     const int nb = n / QK4_NL;
     const int pf = prefetch_distance();
-    for (int r = r0; r < r1; ++r) {
+    int r = r0;
+    if constexpr (NT == 1) {
+        {
+            const block_q8_0* const y0 = y[0];
+            for (; r + 3 < r1; r += 4) {
+                const uint8_t* row0 = w + (size_t) r * row_bytes;
+                const uint8_t* row1 = w + (size_t) (r + 1) * row_bytes;
+                const uint8_t* row2 = w + (size_t) (r + 2) * row_bytes;
+                const uint8_t* row3 = w + (size_t) (r + 3) * row_bytes;
+                __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+                __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+                for (int ib = 0; ib < nb; ++ib) {
+                    const size_t boff = (size_t) ib * sizeof(block_iq4_nl);
+                    const uint8_t* blk0 = row0 + boff;
+                    const uint8_t* blk1 = row1 + boff;
+                    const uint8_t* blk2 = row2 + boff;
+                    const uint8_t* blk3 = row3 + boff;
+                    rows_ahead(blk0, pf);
+                    rows_ahead(blk1, pf);
+                    rows_ahead(blk2, pf);
+                    rows_ahead(blk3, pf);
+                    const block_q8_0& b = y0[ib];
+                    const __m256i q8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.qs));
+                    const float yd = h2f(b.d);
+                    auto step = [&](const uint8_t* blk, __m256& acc) {
+                        const __m128i bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+                        const __m128i lo = _mm_and_si128(bits, m4b);
+                        const __m128i hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4b);
+                        const __m256i q4 = _mm256_inserti128_si256(
+                            _mm256_castsi128_si256(_mm_shuffle_epi8(values, lo)),
+                            _mm_shuffle_epi8(values, hi), 1);
+                        const __m256i aq = _mm256_sign_epi8(q4, q4);
+                        const __m256i p = dot4u(aq, _mm256_sign_epi8(q8, q4));
+                        acc = _mm256_fmadd_ps(_mm256_set1_ps(h2f(u16(blk)) * yd), _mm256_cvtepi32_ps(p), acc);
+                    };
+                    step(blk0, acc0);
+                    step(blk1, acc1);
+                    step(blk2, acc2);
+                    step(blk3, acc3);
+                }
+                out[0][r] = hsum8(acc0);
+                out[0][r + 1] = hsum8(acc1);
+                out[0][r + 2] = hsum8(acc2);
+                out[0][r + 3] = hsum8(acc3);
+            }
+        }
+    }
+    for (; r < r1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
         __m256 accf[NT];
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();

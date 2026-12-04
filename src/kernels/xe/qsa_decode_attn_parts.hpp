@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -775,7 +776,7 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
     });
 }
 
-// Multi-query dense decode chunk kernel (ids == nullptr, !ROWS, window == 0): one work-group processes up to QB
+// Multi-query dense/SWA decode chunk kernel (ids == nullptr, !ROWS, window >= 0): one work-group processes up to QB
 // consecutive queries for one KV head and one chunk-slot, reading each K and V cell ONCE from DRAM (or host copy for
 // streamed KV) for all QB queries (cutting 32K/64K speculative-verify KV bandwidth by up to 8-16x across all 3 GPUs).
 // All run_acc accesses use compile-time constant indices so the accumulators stay in registers (no local-memory spills)
@@ -783,7 +784,7 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
 template <int HD, int G, int KV_MODE>
 sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAttnPools pools, const int32_t* step_all,
                             int n_kv_heads, int page_size, float scale, float* part_acc_all, float* part_m_all,
-                            float* part_l_all, int n_slots, size_t n_q, long long scratch_stride) {
+                            float* part_l_all, int n_slots, size_t n_q, long long scratch_stride, int window = 0) {
     static_assert(G >= 1 && G <= 16, "reduce4 handles up to 16 heads");
     static_assert(HD % 128 == 0 && HD <= 256, "a lane holds HD/32 dimensions inside one Q4_0 half");
     constexpr int THREADS = HD;
@@ -828,8 +829,13 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                 if (t < QHP) salpha[t] = 0.0f;
                 sycl::group_barrier(grp);
                 int max_all = 0;
-                for (int qb = 0; qb < q_here; ++qb) max_all = sycl::max(max_all, snall[qb]);
-                if (first * CHUNK >= max_all) {
+                int min_lo_raw = 0x7fffffff;
+                for (int qb = 0; qb < q_here; ++qb) {
+                    max_all = sycl::max(max_all, snall[qb]);
+                    if (window > 0) min_lo_raw = sycl::min(min_lo_raw, sycl::max(0, snall[qb] - window));
+                }
+                const int min_lo = (window > 0 && q_here > 0) ? (min_lo_raw & ~(CHUNK - 1)) : 0;
+                if (min_lo + first * CHUNK >= max_all) {
                     if (t < G) {
                         for (int qb = 0; qb < q_here; ++qb) {
                             const size_t z = z0 + (size_t) qb;
@@ -853,8 +859,8 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                 for (int i = 0; i < QHP; ++i) run_acc[i] = 0.0f;
                 const size_t q_stride = (size_t) (n_kv_heads * G) * HD;
                 const int n_qh = q_here * G;
-                for (int chunk = first; chunk * CHUNK < max_all; chunk += n_slots) {
-                    const int c0 = chunk * CHUNK;
+                for (int chunk = first; min_lo + chunk * CHUNK < max_all; chunk += n_slots) {
+                    const int c0 = min_lo + chunk * CHUNK;
                     const int n_here = sycl::min(CHUNK, max_all - c0);
                     if (t < CHUNK) {
                         long long r = -1;
@@ -897,6 +903,7 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                             const int qb = qh / G;
                             const int h = qh - qb * G;
                             const int q_lim = snall[qb];
+                            const int q_lo = window > 0 ? sycl::max(0, q_lim - window) : 0;
                             const float* qz = q_all + (z0 + (size_t) qb) * q_stride + (size_t) (kvh * G + h) * HD +
                                               (size_t) lane * N;
                             float qv[N];
@@ -915,7 +922,8 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                                 for (int dk = 0; dk < 4; ++dk) {
                                     const int k = k0 + dk;
                                     const int c = c_base + k;
-                                    if (k < k_here && srow[c] >= 0 && (c0 + c) < q_lim) {
+                                    const int cell = c0 + c;
+                                    if (k < k_here && srow[c] >= 0 && cell >= q_lo && cell < q_lim) {
                                         float s = sk[((size_t) k * N) * WARP + (size_t) lane] * qv[0];
 #pragma unroll
                                         for (int e = 1; e < N; ++e)
@@ -929,7 +937,9 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                                 const int k_out = k0 + head_of_lane4(lane);
                                 if ((lane & 7) == 0 && k_out < k_here) {
                                     const int c = c_base + k_out;
-                                    sp_f[(size_t) c * QHP + qh] = (srow[c] >= 0 && (c0 + c) < q_lim) ? sc * scale : -FLT_MAX;
+                                    const int cell = c0 + c;
+                                    sp_f[(size_t) c * QHP + qh] =
+                                        (srow[c] >= 0 && cell >= q_lo && cell < q_lim) ? sc * scale : -FLT_MAX;
                                 }
                             }
                         }
@@ -945,12 +955,15 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                             continue;
                         }
                         const int qb = qh / G;
-                        const int n_q_here = sycl::min(n_here, sycl::max(0, snall[qb] - c0));
+                        const int q_lim = snall[qb];
+                        const int q_lo = window > 0 ? sycl::max(0, q_lim - window) : 0;
+                        const int c_lo = sycl::max(0, q_lo - c0);
+                        const int n_q_here = sycl::min(n_here, sycl::max(0, q_lim - c0));
                         float mx = -FLT_MAX;
 #pragma unroll
                         for (int k = 0; k < PER; ++k) {
                             const int c = lane + WARP * k;
-                            if (c < n_q_here) mx = sycl::fmax(mx, sp_f[(size_t) c * QHP + qh]);
+                            if (c >= c_lo && c < n_q_here) mx = sycl::fmax(mx, sp_f[(size_t) c * QHP + qh]);
                         }
                         const float m = warp_max(sg, mx);
                         const float rm = srm[qh];
@@ -960,7 +973,7 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
 #pragma unroll
                         for (int k = 0; k < PER; ++k) {
                             const int c = lane + WARP * k;
-                            const float e = (c < n_q_here && srow[c] >= 0 && m != -FLT_MAX)
+                            const float e = (c >= c_lo && c < n_q_here && srow[c] >= 0 && m != -FLT_MAX)
                                                 ? sycl::native::exp(sp_f[(size_t) c * QHP + qh] - m2)
                                                 : 0.0f;
                             sp_f[(size_t) c * QHP + qh] = e;
@@ -1170,6 +1183,7 @@ struct ChunkMqNvKernel {
     int n_slots;
     size_t n_q;
     long long scratch_stride;
+    int window;
     sycl::local_accessor<sycl::half, 1> s_kv;
     sycl::local_accessor<float, 1> s_part;
     sycl::local_accessor<sycl::half, 1> s_p;
@@ -1215,8 +1229,13 @@ struct ChunkMqNvKernel {
         }
         sycl::group_barrier(grp);
         int max_all = 0;
-        for (int qb = 0; qb < q_here; ++qb) max_all = sycl::max(max_all, snall[qb]);
-        if (first * CHUNK >= max_all) {
+        int min_lo_raw = 0x7fffffff;
+        for (int qb = 0; qb < q_here; ++qb) {
+            max_all = sycl::max(max_all, snall[qb]);
+            if (window > 0) min_lo_raw = sycl::min(min_lo_raw, sycl::max(0, snall[qb] - window));
+        }
+        const int min_lo = (window > 0 && q_here > 0) ? (min_lo_raw & ~(CHUNK - 1)) : 0;
+        if (min_lo + first * CHUNK >= max_all) {
             for (int r = t; r < n_qh; r += THREADS) {
                 const int qb = r / G;
                 const int h = r - qb * G;
@@ -1329,8 +1348,8 @@ struct ChunkMqNvKernel {
         constexpr float kLn2 = 0.6931471805599453f;
         const float scale_log2 = scale * kLog2E;
 
-        for (int chunk = first; chunk * CHUNK < max_all; chunk += n_slots) {
-            const int c0 = chunk * CHUNK;
+        for (int chunk = first; min_lo + chunk * CHUNK < max_all; chunk += n_slots) {
+            const int c0 = min_lo + chunk * CHUNK;
             const int n_here = sycl::min(CHUNK, max_all - c0);
             if (t < CHUNK) {
                 long long r = -1;
@@ -1410,7 +1429,10 @@ struct ChunkMqNvKernel {
                     }
                     const int qb = r / G;
                     const int c = c_base + col;
-                    const bool valid = col < k_here && srow[c] >= 0 && (c0 + c) < snall[qb];
+                    const int q_lim = snall[qb];
+                    const int q_lo = window > 0 ? sycl::max(0, q_lim - window) : 0;
+                    const int cell = c0 + c;
+                    const bool valid = col < k_here && srow[c] >= 0 && cell >= q_lo && cell < q_lim;
                     float sc = -FLT_MAX;
                     if (valid) {
                         const float sum = s_part_raw[(size_t) (0 * QHM + r) * KV_CH + col] +
@@ -1528,7 +1550,7 @@ template <int HD, int G, int KV_MODE>
 sycl::event launch_chunk_mq_nv(sycl::queue& queue, const float* q_all, const QsaAttnPools pools,
                                const int32_t* step_all, int n_kv_heads, int page_size, float scale,
                                float* part_acc_all, float* part_m_all, float* part_l_all, int n_slots, size_t n_q,
-                               long long scratch_stride) {
+                               long long scratch_stride, int window = 0) {
     static_assert(HD == 128 || HD == 256, "HD must be 128 or 256");
     using K = ChunkMqNvKernel<HD, G, KV_MODE>;
     const size_t n_q_blocks = (n_q + (size_t) K::QB - 1) / (size_t) K::QB;
@@ -1546,6 +1568,7 @@ sycl::event launch_chunk_mq_nv(sycl::queue& queue, const float* q_all, const Qsa
             n_slots,
             n_q,
             scratch_stride,
+            window,
             sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) K::WARPS * K::KV_CH * K::D_WARP), hd),
             sycl::local_accessor<float, 1>(sycl::range<1>((size_t) K::WARPS * K::QHM * K::KV_CH), hd),
             sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) K::QHM * K::KV_CH), hd),
@@ -1596,6 +1619,7 @@ struct ChunkMqNvFastKernel {
     int n_slots;
     size_t n_q;
     long long scratch_stride;
+    int window;
     sycl::local_accessor<uint8_t, 1> s_kv;
     sycl::local_accessor<sycl::half, 1> s_h16;
     sycl::local_accessor<uint16_t, 1> s_sc;
@@ -1627,8 +1651,13 @@ struct ChunkMqNvFastKernel {
         if (t < QB) snall[t] = t < q_here ? step_all[(z0 + (size_t) t) * kStepCount + kStepNKv] : 0;
         sycl::group_barrier(grp);
         int max_all = 0;
-        for (int qb = 0; qb < q_here; ++qb) max_all = sycl::max(max_all, snall[qb]);
-        if (first * CHUNK >= max_all) {
+        int min_lo_raw = 0x7fffffff;
+        for (int qb = 0; qb < q_here; ++qb) {
+            max_all = sycl::max(max_all, snall[qb]);
+            if (window > 0) min_lo_raw = sycl::min(min_lo_raw, sycl::max(0, snall[qb] - window));
+        }
+        const int min_lo = (window > 0 && q_here > 0) ? (min_lo_raw & ~(CHUNK - 1)) : 0;
+        if (min_lo + first * CHUNK >= max_all) {
             for (int r = t; r < n_qh; r += THREADS) {
                 const int qb = r / G, h = r - qb * G;
                 const size_t z = z0 + (size_t) qb;
@@ -1638,7 +1667,7 @@ struct ChunkMqNvFastKernel {
             return;
         }
 
-        const int rem_cells = max_all - first * CHUNK;
+        const int rem_cells = max_all - (min_lo + first * CHUNK);
         const int stride_cells = n_slots * CHUNK;
         const int full_chunks = rem_cells / stride_cells;
         const int tail_cells = rem_cells - full_chunks * stride_cells;
@@ -1660,7 +1689,7 @@ struct ChunkMqNvFastKernel {
         auto cell0_of = [&](int ti) -> int {
             const int ch_ord = ti / TILES_PER_CHUNK;
             const int sub = ti - ch_ord * TILES_PER_CHUNK;
-            return (first + ch_ord * n_slots) * CHUNK + sub * KT;
+            return min_lo + (first + ch_ord * n_slots) * CHUNK + sub * KT;
         };
 
         auto row_of_cell = [&](int cell, long long tile_row0) -> long long {
@@ -1799,6 +1828,8 @@ struct ChunkMqNvFastKernel {
         const int r1 = warp * 16 + gid + 8;
         const int q_lim0 = r0 < n_qh ? snall[r0 / G] : 0;
         const int q_lim1 = r1 < n_qh ? snall[r1 / G] : 0;
+        const int q_lo0 = (window > 0 && r0 < n_qh) ? sycl::max(0, q_lim0 - window) : 0;
+        const int q_lo1 = (window > 0 && r1 < n_qh) ? sycl::max(0, q_lim1 - window) : 0;
         uint32_t qa[K_STEPS][4];
         {
             const float* q0 =
@@ -1909,10 +1940,10 @@ struct ChunkMqNvFastKernel {
                 const int k_odd = k_even + 1;
                 const bool pg_e = cell_ok(k_even);
                 const bool pg_o = cell_ok(k_odd);
-                s[j][0] = (pg_e && k_even < q_lim0) ? s[j][0] * scale_log2 : -FLT_MAX;
-                s[j][1] = (pg_o && k_odd < q_lim0) ? s[j][1] * scale_log2 : -FLT_MAX;
-                s[j][2] = (pg_e && k_even < q_lim1) ? s[j][2] * scale_log2 : -FLT_MAX;
-                s[j][3] = (pg_o && k_odd < q_lim1) ? s[j][3] * scale_log2 : -FLT_MAX;
+                s[j][0] = (pg_e && k_even >= q_lo0 && k_even < q_lim0) ? s[j][0] * scale_log2 : -FLT_MAX;
+                s[j][1] = (pg_o && k_odd >= q_lo0 && k_odd < q_lim0) ? s[j][1] * scale_log2 : -FLT_MAX;
+                s[j][2] = (pg_e && k_even >= q_lo1 && k_even < q_lim1) ? s[j][2] * scale_log2 : -FLT_MAX;
+                s[j][3] = (pg_o && k_odd >= q_lo1 && k_odd < q_lim1) ? s[j][3] * scale_log2 : -FLT_MAX;
                 x0 = sycl::fmax(x0, sycl::fmax(s[j][0], s[j][1]));
                 x1 = sycl::fmax(x1, sycl::fmax(s[j][2], s[j][3]));
             }
@@ -2028,13 +2059,13 @@ template <int HD, int G, int KV_MODE>
 sycl::event launch_chunk_mq_nv_fast(sycl::queue& queue, const float* q_all, const QsaAttnPools pools,
                                     const int32_t* step_all, int n_kv_heads, int page_size, float scale,
                                     float* part_acc_all, float* part_m_all, float* part_l_all, int n_slots, size_t n_q,
-                                    long long scratch_stride) {
+                                    long long scratch_stride, int window = 0) {
     using K = ChunkMqNvFastKernel<HD, G, KV_MODE>;
     const size_t n_q_blocks = (n_q + (size_t) K::QB - 1) / (size_t) K::QB;
     return queue.submit([&](sycl::handler& hd) {
         K kern{
             q_all, pools, step_all, n_kv_heads, page_size, scale, part_acc_all, part_m_all, part_l_all, n_slots, n_q,
-            scratch_stride,
+            scratch_stride, window,
             sycl::local_accessor<uint8_t, 1>(sycl::range<1>((size_t) K::KV_BYTES), hd),
             sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) K::H16_HALVES), hd),
             sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) K::SC_HALVES), hd),
@@ -2387,14 +2418,17 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     constexpr bool kMqInst = (HD == 256 && (G == 12 || G == 8 || G == 6 || G == 4)) ||
                              (HD == 128 && (G == 16 || G == 10 || G == 8 || G == 6));
     if constexpr (kMqInst) {
-        if (ids == nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q > 1 && split == 1 && window == 0) {
+        const bool allow_swa_mq = (window >= 0);
+        if (ids == nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q > 1 && split == 1 && allow_swa_mq) {
             const bool use_nv = qsa_xe::nv_mma_attn_ok(queue);
             const bool use_nv_fast = use_nv && (kv_mode == 0 || kv_mode == 1);
             const int qb = use_nv_fast ? ((G <= 6) ? 8 : (G <= 12) ? 4 : 2)
                          : use_nv      ? ((G <= 8) ? 8 : (G <= 12) ? 4 : 2)
                                        : ((G <= 6) ? 8 : (G <= 8) ? 4 : 2);
             const size_t n_q_blocks = (n_q + (size_t) qb - 1) / (size_t) qb;
-            const int n_slots = slots_for(queue, cap, nkv, n_q_blocks);
+            const int64_t eff_cap =
+                window > 0 ? std::min<int64_t>(cap, (int64_t) window + (int64_t) n_q + CHUNK) : cap;
+            const int n_slots = slots_for(queue, eff_cap, nkv, n_q_blocks);
             float* part_acc = scratch;
             float* part_m = scratch + (size_t) n_slots * s.n_head * HD;
             float* part_l = part_m + (size_t) n_slots * s.n_head;
@@ -2402,49 +2436,50 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
             if (use_nv) {
                 if (kv_mode == 5)
                     launch_chunk_mq_nv<HD, G, 5>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
-                                                 n_slots, n_q, stride);
+                                                 n_slots, n_q, stride, window);
                 else if (kv_mode == 4)
                     launch_chunk_mq_nv<HD, G, 4>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
-                                                 n_slots, n_q, stride);
+                                                 n_slots, n_q, stride, window);
                 else if (kv_mode == 3)
                     launch_chunk_mq_nv<HD, G, 3>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
-                                                 n_slots, n_q, stride);
+                                                 n_slots, n_q, stride, window);
                 else if (kv_mode == 2)
                     launch_chunk_mq_nv<HD, G, 2>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
-                                                 n_slots, n_q, stride);
+                                                 n_slots, n_q, stride, window);
                 else if (kv_mode == 1)
                     launch_chunk_mq_nv_fast<HD, G, 1>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
-                                                      n_slots, n_q, stride);
+                                                      n_slots, n_q, stride, window);
                 else
                     launch_chunk_mq_nv_fast<HD, G, 0>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
-                                                      n_slots, n_q, stride);
+                                                      n_slots, n_q, stride, window);
             } else {
                 if (kv_mode == 5)
                     launch_chunk_mq<HD, G, 5>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
-                                              n_q, stride);
+                                              n_q, stride, window);
                 else if (kv_mode == 4)
                     launch_chunk_mq<HD, G, 4>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
-                                              n_q, stride);
+                                              n_q, stride, window);
                 else if (kv_mode == 3)
                     launch_chunk_mq<HD, G, 3>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
-                                              n_q, stride);
+                                              n_q, stride, window);
                 else if (kv_mode == 2)
                     launch_chunk_mq<HD, G, 2>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
-                                              n_q, stride);
+                                              n_q, stride, window);
                 else if (kv_mode == 1)
                     launch_chunk_mq<HD, G, 1>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
-                                              n_q, stride);
+                                              n_q, stride, window);
                 else
                     launch_chunk_mq<HD, G, 0>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
-                                              n_q, stride);
+                                              n_q, stride, window);
             }
             static const int merge_mode = strata::env_auto("ATTN_MERGE_PREFETCH");
             const bool prefetch = merge_mode >= 0 ? merge_mode == 1 : merge_prefetch<HD, G>(queue, n_slots, (size_t) s.n_head);
+            const int32_t* merge_steps = window > 0 ? nullptr : steps;
             const auto e = prefetch
                 ? launch_merge<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
-                                            stride, steps, true, 0, CHUNK, out_m, out_l)
+                                            stride, merge_steps, true, 0, CHUNK, out_m, out_l)
                 : launch_merge<HD, G, false>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
-                                             stride, steps, true, 0, CHUNK, out_m, out_l);
+                                             stride, merge_steps, true, 0, CHUNK, out_m, out_l);
             if (!stream) core::Runtime::get().wait(e, "qsa_decode_attn");
             return;
         }

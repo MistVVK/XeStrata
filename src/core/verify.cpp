@@ -1172,24 +1172,40 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 if (tree_cur_ != nullptr) {
                     const strata::spec::SpecTree& tr = *tree_cur_;
-                    const size_t state_b = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size * 4;
-                    const size_t conv_b = ((size_t) gdn_floats - state_b / 4) * 4;
                     const size_t q8_row = (size_t) (ZV / 32) * 36;
-                    for (int i = 0; i < te; ++i) {
-                        const float* src_s = i == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i]];
-                        const float* src_c = i == 0 ? conv : tree_conv_tmp_[(size_t) tr.parent[i]];
-                        if (!strata::gpu::copy_async(tree_gdn_tmp_[(size_t) i], src_s, state_b, cs) ||
-                            !strata::gpu::copy_async(tree_conv_tmp_[(size_t) i], src_c, conv_b, cs)) {
-                            err = std::string("verify: tree GDN parent copy: ") + strata::gpu::last_error();
-                            return false;
+                    // Zero-copy chain replay: group contiguous parent->child chains into one read-only
+                    // gdn_conv_l2_multi + gdn_step_norm_multi launch and snapshot only branch points that have
+                    // external children (bitwise identical to per-node copy_async replay).
+                    int child_cnt[strata::spec::SpecTree::kMaxNodes] = {};
+                    for (int i = 1; i < te; ++i) {
+                        const int p = tr.parent[i];
+                        if (p >= 0 && p < te) ++child_cnt[p];
+                    }
+                    for (int i0 = 0; i0 < te;) {
+                        int len = 1;
+                        while (i0 + len < te && tr.parent[i0 + len] == i0 + len - 1) ++len;
+                        float* src_s = i0 == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i0]];
+                        const float* src_c = i0 == 0 ? conv : tree_conv_tmp_[(size_t) tr.parent[i0]];
+                        GdnRowCopies conv_snaps{}, st_snaps{};
+                        for (int k = 0; k < len; ++k) {
+                            const int u = i0 + k;
+                            const bool need = (k + 1 < len) ? (child_cnt[u] > 1) : (child_cnt[u] > 0);
+                            if (need) {
+                                conv_snaps.p[k] = tree_conv_tmp_[(size_t) u];
+                                st_snaps.p[k] = tree_gdn_tmp_[(size_t) u];
+                                conv_snaps.n = st_snaps.n = k + 1;
+                            }
                         }
-                        gdn_conv_l2_multi(tree_conv_tmp_[(size_t) i], qkv + (size_t) i * C, (const float*) wc->data,
-                                          hb + (size_t) i * C, (int) C, (int) (2 * HK), EPS, 1, cs, 0, true);
-                        gdn_step_norm_multi(tree_gdn_tmp_[(size_t) i], hb + (size_t) i * C, (int) C,
-                                            gate + (size_t) i * HV, beta + (size_t) i * HV, z_ + (size_t) i * ZV,
-                                            (const float*) wnm->data, EPS, y_ + (size_t) i * ZV, (int) HK, (int) HV,
-                                            1, one_, cs, 0,
-                                            qfuse ? (void*) (reinterpret_cast<uint8_t*>(xq_) + (size_t) i * q8_row) : nullptr);
+                        gdn_conv_l2_multi(src_c, qkv + (size_t) i0 * C, (const float*) wc->data,
+                                          hb + (size_t) i0 * C, (int) C, (int) (2 * HK), EPS, len, cs, 0, false,
+                                          conv_snaps.n > 0 ? &conv_snaps : nullptr);
+                        gdn_step_norm_multi(
+                            src_s, hb + (size_t) i0 * C, (int) C, gate + (size_t) i0 * HV,
+                            beta + (size_t) i0 * HV, z_ + (size_t) i0 * ZV, (const float*) wnm->data, EPS,
+                            y_ + (size_t) i0 * ZV, (int) HK, (int) HV, len, nullptr, cs, 0,
+                            qfuse ? (void*) (reinterpret_cast<uint8_t*>(xq_) + (size_t) i0 * q8_row) : nullptr,
+                            st_snaps.n > 0 ? &st_snaps : nullptr);
+                        i0 += len;
                     }
                 } else if (batch_rec_) {   // each slot's recurrence over its own rows, from its own state
                     GdnGroups gg;
@@ -1260,7 +1276,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     const char* e = strata::env_get("DF_QB_Q4");
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
-                const bool qb = dec_batch && n > 1 && (!st.kv_q4 || qb_q4);
+                const bool qb = dec_batch && (!st.kv_q4 || qb_q4);
                 if (!mixed_q8) quantize_q8_1(xm, xq_, (int) N, n, Q81Rule::Decode, cs);
                 // the query side on branches (upstream 2e4ddf6e): q with its split, norm, RoPE and rotation on side 0, the
                 // indexer query on side 1, beside the K/V side; side 1 joins before the block scores, side 0 before
@@ -1599,7 +1615,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         bool published = false;
         const bool batch_router_ok =
             native_router_takes((int) NE, (int) K) || (K >= 1 && K <= 32 && K < NE && NE <= 1024);
-        if ((loop_on || (dec_batch && n > 1)) && w_router != nullptr && batch_router_ok) {
+        if ((loop_on || dec_batch) && w_router != nullptr && batch_router_ok) {
             try {
                 // the shared expert's scalar gate as one more work-group of the router's launch (upstream b08cf3e1)
                 const WeightRef* w_sg = v.get("ffn_gate_inp_shexp.weight");
@@ -1694,7 +1710,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 gate_later_[grp] = shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data,
                                                        sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
                                                        sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs,
-                                                       lfuse_gate && dec_batch && n > 1,
+                                                       lfuse_gate && dec_batch,
                                                        g_ready, qdedup ? (const void*) win_.nat_xq(tb) : nullptr,
                                                        loop_on ? pass : -1, loop_on ? l : -1);
             } catch (const std::exception& e) {
@@ -1742,7 +1758,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
         }
         if (!win_.experts(l, ring, grp, G, tb, n, cs, err, mode)) return false;
-        if (dec_batch && n > 1) {   // one launch for the window's rows
+        if (dec_batch) {   // one launch for the window's rows
             try {
                 win_.combine(grp, tb, n, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr,
                              cs);

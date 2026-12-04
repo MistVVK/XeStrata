@@ -403,25 +403,31 @@ RunMap build_run_map(sycl::queue& q, const int32_t* bounds, int n, int64_t rows,
         const int64_t lid = static_cast<int64_t>(it.get_local_id(0));
         const int64_t wgsz = static_cast<int64_t>(it.get_local_range(0));
         uint32_t carry = 0u;
-        for (int64_t base = 0; base < n; base += wgsz) {
-            const int64_t ex = base + lid;
-            uint32_t nt = 0u;
-            if (ex < n) {
-                const int32_t cnt = bounds[ex + 1] - bounds[ex];
-                if (cnt > 0) nt = static_cast<uint32_t>((cnt + wm - 1) / wm);
-            }
-            const uint32_t exc = sycl::exclusive_scan_over_group(grp, nt, 0u, sycl::plus<uint32_t>());
-            const uint32_t sum = sycl::reduce_over_group(grp, nt, sycl::plus<uint32_t>());
-            const uint32_t out0 = carry + exc;
-            for (uint32_t t = 0u; t < nt; ++t) {
-                const uint32_t dst_i = out0 + t;
-                if (static_cast<int64_t>(dst_i) < cap) {
-                    entries[dst_i] = static_cast<uint64_t>(static_cast<uint32_t>(ex)) |
-                                     (static_cast<uint64_t>(t * static_cast<uint32_t>(wm)) << 32);
+        // Two-pass LPT ordering: emit multi-tile (hot) experts before single-tile (cold) experts to reduce wave-tail bubbles.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int64_t base = 0; base < n; base += wgsz) {
+                const int64_t ex = base + lid;
+                uint32_t nt = 0u;
+                if (ex < n) {
+                    const int32_t cnt = bounds[ex + 1] - bounds[ex];
+                    if (cnt > 0) {
+                        const uint32_t tiles = static_cast<uint32_t>((cnt + wm - 1) / wm);
+                        if ((pass == 0) ? (tiles > 1u) : (tiles == 1u)) nt = tiles;
+                    }
                 }
+                const uint32_t exc = sycl::exclusive_scan_over_group(grp, nt, 0u, sycl::plus<uint32_t>());
+                const uint32_t sum = sycl::reduce_over_group(grp, nt, sycl::plus<uint32_t>());
+                const uint32_t out0 = carry + exc;
+                for (uint32_t t = 0u; t < nt; ++t) {
+                    const uint32_t dst_i = out0 + t;
+                    if (static_cast<int64_t>(dst_i) < cap) {
+                        entries[dst_i] = static_cast<uint64_t>(static_cast<uint32_t>(ex)) |
+                                         (static_cast<uint64_t>(t * static_cast<uint32_t>(wm)) << 32);
+                    }
+                }
+                carry += sum;
+                sycl::group_barrier(grp);
             }
-            carry += sum;
-            sycl::group_barrier(grp);
         }
         if (lid == 0) count[0] = carry < static_cast<uint32_t>(cap) ? carry : static_cast<uint32_t>(cap);
     });

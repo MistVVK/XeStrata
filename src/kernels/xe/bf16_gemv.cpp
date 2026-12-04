@@ -349,6 +349,97 @@ sycl::event launch_mmvf_multi_vec(sycl::queue& q, const float* x, int64_t ldx, c
         });
 }
 
+// Multi-token vectorized sub-group BF16 GEMV (NT in 2..8) with SLM activation caching: all 8 sub-groups in a
+// work-group cooperatively stage each K-tile of `x` (4 * WARP float4s per token = 512 floats) into local memory once
+// instead of re-reading `x` 8 times from global/L1. Bitwise identical FMA order to launch_mmvf_multi_vec.
+template<int NT>
+sycl::event launch_mmvf_multi_vec_slm(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y,
+                                      int64_t ldy, int n_in, int64_t n_out, int n_tok_arg, MmvfAux aux = {}) {
+    constexpr int kSgPerWg = 8;
+    constexpr int kTileF4 = 4 * WARP;   // 128 float4s = 512 floats = 2 * WARP vec8s
+    const int64_t rows_all = n_out + (aux.w != nullptr ? 1 : 0);
+    const size_t n_wg = (size_t) ((rows_all + kSgPerWg - 1) / kSgPerWg);
+    const size_t wg_threads = (size_t) kSgPerWg * (size_t) WARP;
+    const int64_t n_vec = n_in >> 3;
+    const int64_t ldx4 = ldx >> 2;
+    const int n_tok = n_tok_arg;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::float4, 1> x_slm(sycl::range<1>((size_t) NT * (size_t) kTileF4), h);
+        h.parallel_for(
+            sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * WARP), sycl::reqd_sub_group_size(WARP)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int tid = (int) it.get_local_id(0);
+                const int lane = (int) sg.get_local_linear_id();
+                const int64_t rowi = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
+                const bool active = rowi < rows_all;
+                const bool is_aux = rowi == n_out;
+                const auto* xv = reinterpret_cast<const sycl::float4*>(x);
+                const auto* wr = active ? reinterpret_cast<const sycl::uint4*>(
+                                              is_aux && aux.w != nullptr ? aux.w : (w + (size_t) rowi * (size_t) n_in))
+                                        : nullptr;
+                float acc0[NT], acc1[NT];
+                #pragma unroll
+                for (int k = 0; k < NT; ++k) { acc0[k] = 0.0f; acc1[k] = 0.0f; }
+
+                for (int64_t v0 = 0; v0 < n_vec; v0 += (int64_t) WARP * 2) {
+                    const int rem_f4 = (int) sycl::min<int64_t>((int64_t) kTileF4, (n_vec - v0) * 2);
+                    const int total_f4 = n_tok * rem_f4;
+                    for (int idx = tid; idx < total_f4; idx += (int) wg_threads) {
+                        const int k = idx / rem_f4;
+                        const int j = idx - k * rem_f4;
+                        x_slm[(size_t) k * (size_t) kTileF4 + (size_t) j] =
+                            xv[(size_t) k * (size_t) ldx4 + (size_t) (2 * v0 + j)];
+                    }
+                    sycl::group_barrier(it.get_group());
+
+                    if (active) {
+                        const int64_t v = v0 + lane;
+                        if (v + WARP < n_vec) {
+                            const sycl::uint4 wa = wr[v];
+                            const sycl::uint4 wb = wr[v + WARP];
+                            #pragma unroll
+                            for (int k = 0; k < NT; ++k) {
+                                if (k < n_tok) {
+                                    const size_t base = (size_t) k * (size_t) kTileF4;
+                                    acc0[k] = bf16_vec8_fma(wa, x_slm[base + (size_t) (2 * lane)],
+                                                            x_slm[base + (size_t) (2 * lane + 1)], acc0[k]);
+                                    acc1[k] = bf16_vec8_fma(wb, x_slm[base + (size_t) (2 * (lane + WARP))],
+                                                            x_slm[base + (size_t) (2 * (lane + WARP) + 1)], acc1[k]);
+                                }
+                            }
+                        } else if (v < n_vec) {
+                            const sycl::uint4 wa = wr[v];
+                            #pragma unroll
+                            for (int k = 0; k < NT; ++k) {
+                                if (k < n_tok) {
+                                    const size_t base = (size_t) k * (size_t) kTileF4;
+                                    acc0[k] = bf16_vec8_fma(wa, x_slm[base + (size_t) (2 * lane)],
+                                                            x_slm[base + (size_t) (2 * lane + 1)], acc0[k]);
+                                }
+                            }
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                }
+
+                if (active) {
+                    #pragma unroll
+                    for (int k = 0; k < NT; ++k) acc0[k] = warp_sum(sg, acc0[k] + acc1[k]);
+                    if (lane == 0) {
+                        #pragma unroll
+                        for (int k = 0; k < NT; ++k) {
+                            if (k < n_tok) {
+                                if (is_aux) aux.y[(size_t) k * (size_t) aux.ldy] = acc0[k];
+                                else y[(size_t) k * (size_t) ldy + rowi] = acc0[k];
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
 bool multi_vec_enabled() {
     static const bool on = [] {
         const char* v = strata::env_get("MMVF_MULTI_VEC");
@@ -357,7 +448,8 @@ bool multi_vec_enabled() {
     return on;
 }
 bool multi_vec_ok(const float* x, int64_t ldx, const uint16_t* w, int64_t n_in, int64_t n_out, const MmvfAux& aux) {
-    return multi_vec_enabled() && n_out >= 128 && (n_in & 7) == 0 && (ldx & 3) == 0 &&
+    const int64_t min_out = 32;
+    return multi_vec_enabled() && n_out >= min_out && (n_in & 7) == 0 && (ldx & 3) == 0 &&
            (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
            (aux.w == nullptr || (reinterpret_cast<uintptr_t>(aux.w) & 15u) == 0);
 }
@@ -576,13 +668,22 @@ void dispatch_mmvf(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* 
 void multi_dispatch(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                     int64_t n_in, int64_t n_out, int n_tok, bool rows, const MmvfAux& aux = {}) {
     if (rows_forced() != 1 && n_tok >= 2 && n_tok <= 8 && multi_vec_ok(x, ldx, w, n_in, n_out, aux)) {
+        const size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
+        auto go_multi = [&]<int NT>() {
+            const size_t need = (size_t) NT * (size_t) (4 * WARP) * sizeof(sycl::float4);
+            if (lmem >= need) {
+                launch_mmvf_multi_vec_slm<NT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux);
+            } else {
+                launch_mmvf_multi_vec<NT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux);
+            }
+        };
         switch (n_tok) {
-            case 2: launch_mmvf_multi_vec<2>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
-            case 3: launch_mmvf_multi_vec<3>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
-            case 4: launch_mmvf_multi_vec<4>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
-            case 5: launch_mmvf_multi_vec<5>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
-            case 6: launch_mmvf_multi_vec<6>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
-            default: launch_mmvf_multi_vec<8>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); return;
+            case 2: go_multi.template operator()<2>(); return;
+            case 3: go_multi.template operator()<3>(); return;
+            case 4: go_multi.template operator()<4>(); return;
+            case 5: go_multi.template operator()<5>(); return;
+            case 6: go_multi.template operator()<6>(); return;
+            default: go_multi.template operator()<8>(); return;
         }
     }
     switch (n_tok) {

@@ -484,15 +484,100 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(accf[t]);
 }
 
+// Single-token (NT == 1) 4-row unrolled AVX-512 dot: loads each 64-value activation chunk once across 4 weight rows,
+// cutting activation loads to 1/4 while preserving exact per-row integer and FMA order.
+template <int TY>
+inline void row_dot4_t1(const uint8_t* row0, const uint8_t* row1, const uint8_t* row2, const uint8_t* row3,
+                        int nblocks, const block_q8_K* y, float* res4, int prefetch_ahead) {
+    __m512 accf0 = _mm512_setzero_ps(), accf1 = _mm512_setzero_ps();
+    __m512 accf2 = _mm512_setzero_ps(), accf3 = _mm512_setzero_ps();
+    const __m512i zero = _mm512_setzero_si512();
+    for (int i = 0; i < nblocks; ++i) {
+        const size_t boff = (size_t) i * Fmt<TY>::bytes;
+        const uint8_t* blk[4] = {row0 + boff, row1 + boff, row2 + boff, row3 + boff};
+        if (prefetch_ahead > 0) {
+            for (int r = 0; r < 4; ++r) {
+                const uint8_t* ahead = blk[r] + (size_t) prefetch_ahead;
+                _mm_prefetch((const char*) ahead, _MM_HINT_T0);
+                _mm_prefetch((const char*) ahead + 64, _MM_HINT_T0);
+            }
+        }
+        __m512i acci[4] = {zero, zero, zero, zero};
+        auto dot_row = [&](int r, __m512i yv, __m512i g, __mmask64 m, __m512i sc) {
+            const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
+            acci[r] = _mm512_add_epi32(acci[r], _mm512_madd_epi16(_mm512_maddubs_epi16(g, ys), sc));
+        };
+        if constexpr (TY == 18 || TY == 21) {
+            for (int j = 0; j < 4; j += 2) {
+                const __m512i yv0 = _mm512_loadu_si512((const void*) (y[i].qs + 64 * (ptrdiff_t) j));
+                const __m512i yv1 = _mm512_loadu_si512((const void*) (y[i].qs + 64 * (ptrdiff_t) (j + 1)));
+                for (int r = 0; r < 4; ++r) {
+                    __m512i g[2]{};
+                    const bool decoded = use_code_table() && Fmt<TY>::grids(blk[r], j, g);
+                    __m512i sc;
+                    __mmask64 m;
+                    Fmt<TY>::decode(blk[r], j, g[0], m, sc, decoded);
+                    dot_row(r, yv0, g[0], m, sc);
+                    Fmt<TY>::decode(blk[r], j + 1, g[1], m, sc, decoded);
+                    dot_row(r, yv1, g[1], m, sc);
+                }
+            }
+        } else {
+            for (int j = 0; j < 4; ++j) {
+                const __m512i yv = _mm512_loadu_si512((const void*) (y[i].qs + 64 * (ptrdiff_t) j));
+                for (int r = 0; r < 4; ++r) {
+                    __m512i g, sc;
+                    __mmask64 m;
+                    Fmt<TY>::decode(blk[r], j, g, m, sc);
+                    dot_row(r, yv, g, m, sc);
+                }
+            }
+        }
+        const float yd = y[i].d;
+        accf0 = _mm512_fmadd_ps(_mm512_set1_ps((block_d<TY>(blk[0]) * Fmt<TY>::K) * yd),
+                                _mm512_cvtepi32_ps(acci[0]), accf0);
+        accf1 = _mm512_fmadd_ps(_mm512_set1_ps((block_d<TY>(blk[1]) * Fmt<TY>::K) * yd),
+                                _mm512_cvtepi32_ps(acci[1]), accf1);
+        accf2 = _mm512_fmadd_ps(_mm512_set1_ps((block_d<TY>(blk[2]) * Fmt<TY>::K) * yd),
+                                _mm512_cvtepi32_ps(acci[2]), accf2);
+        accf3 = _mm512_fmadd_ps(_mm512_set1_ps((block_d<TY>(blk[3]) * Fmt<TY>::K) * yd),
+                                _mm512_cvtepi32_ps(acci[3]), accf3);
+    }
+    res4[0] = _mm512_reduce_add_ps(accf0);
+    res4[1] = _mm512_reduce_add_ps(accf1);
+    res4[2] = _mm512_reduce_add_ps(accf2);
+    res4[3] = _mm512_reduce_add_ps(accf3);
+}
+
 template <int TY, int NT>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
-    float g[NT], u[NT];
     const float lim = expert_swiglu_limit();
     const int pf = iq_prefetch_bytes();
+    if constexpr (NT == 1) {
+        {
+            int r = r0;
+            for (; r + 1 < r1; r += 2) {
+                float gu4[4];
+                row_dot4_t1<TY>(blob + (size_t) r * gu_row, blob + (size_t) (r + 1) * gu_row,
+                                blob + up_off + (size_t) r * gu_row, blob + up_off + (size_t) (r + 1) * gu_row,
+                                nb, y[0], gu4, pf);
+                ff[0][r] = swiglu_host(gu4[0], gu4[2], lim);
+                ff[0][r + 1] = swiglu_host(gu4[1], gu4[3], lim);
+            }
+            for (; r < r1; ++r) {
+                float g1[1], u1[1];
+                row_dot<TY, 1>(blob + (size_t) r * gu_row, nb, y, g1, pf);
+                row_dot<TY, 1>(blob + up_off + (size_t) r * gu_row, nb, y, u1, pf);
+                ff[0][r] = swiglu_host(g1[0], u1[0], lim);
+            }
+            return;
+        }
+    }
+    float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
         row_dot<TY, NT>(blob + (size_t) r * gu_row, nb, y, g, pf);
         row_dot<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u, pf);
@@ -504,8 +589,30 @@ template <int TY, int NT>
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
-    float res[NT];
     const int pf = iq_prefetch_bytes();
+    if constexpr (NT == 1) {
+        {
+            const int nb = n / QK_K;
+            int r = r0;
+            for (; r + 3 < r1; r += 4) {
+                float res4[4];
+                row_dot4_t1<TY>(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes,
+                                w + (size_t) (r + 2) * row_bytes, w + (size_t) (r + 3) * row_bytes,
+                                nb, y[0], res4, pf);
+                out[0][r] = res4[0];
+                out[0][r + 1] = res4[1];
+                out[0][r + 2] = res4[2];
+                out[0][r + 3] = res4[3];
+            }
+            for (; r < r1; ++r) {
+                float res[1];
+                row_dot<TY, 1>(w + (size_t) r * row_bytes, nb, y, res, pf);
+                out[0][r] = res[0];
+            }
+            return;
+        }
+    }
+    float res[NT];
     for (int r = r0; r < r1; ++r) {
         row_dot<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res, pf);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];

@@ -7419,6 +7419,25 @@ class Service:
             return None
         return self._thinking_opener_token(parser, inkling)
 
+    def _tool_call_opener_ids(self) -> list[int]:
+        """Single-token tool-call opener IDs to mask via logit_bias when tool_choice is 'none'."""
+        info = getattr(self.engine, "info", {}) or {}
+        if info.get("logit_bias") != 1 or self.tok is None:
+            return []
+        tokens = getattr(self.tok, "tokens", None)
+        n_vocab = len(tokens) if tokens else None
+        ids: list[int] = []
+        for marker in (CALL_START, "<|tool_call|>", "<|call|>", "<function_calls>"):
+            try:
+                tids = self.tok.encode(marker, parse_special=True)
+            except Exception:
+                continue
+            if isinstance(tids, list) and len(tids) == 1 and isinstance(tids[0], int):
+                tid = tids[0]
+                if tid >= 0 and (n_vocab is None or tid < n_vocab) and tid not in ids:
+                    ids.append(tid)
+        return ids
+
     def _loop_noted(self, act, written: int):
         """A loop the guard broke: a line in the server window, and the Monitor's count."""
         print(f"[xestrata] loop guard: {act.describe()}"
@@ -7664,6 +7683,10 @@ class Service:
                     last_print = time.time()
                     prompt, thought, wraps, pass_n = ids, 0, 0, 0  # thought: reasoning tokens; wraps: wrap-ups
                     reopen_ban_id: int | None = None               # reasoning_no_reopen: banned opener token after wrap
+                    if (not thinking and tools and not harmony
+                            and (getattr(self.engine, "info", {}) or {}).get("logit_bias") == 1):
+                        reopen_ban_id = self._thinking_opener_token(parser, inkling)
+                    tool_ban_ids: list[int] = self._tool_call_opener_ids() if kind == "none" else []
                     for ev in opening:
                         yield "event", ev
                     while True:
@@ -7698,9 +7721,12 @@ class Service:
                             sg.active = sg.active or parser.state not in ("reasoning", "rcall")
                             sg.restart = False
                             smp_call, n_call = sg.sampling(smp_call, n_call, raw_ids)
-                        if reopen_ban_id is not None:
+                        if reopen_ban_id is not None or tool_ban_ids:
                             merged_bias = bias_api.normalize((smp_call or {}).get("logit_bias"))
-                            merged_bias[reopen_ban_id] = -100.0
+                            if reopen_ban_id is not None:
+                                merged_bias[reopen_ban_id] = -100.0
+                            for tid in tool_ban_ids:
+                                merged_bias[tid] = -100.0
                             smp_call = {**(smp_call or {}), "logit_bias": merged_bias}
                         if ((pass_n or envvars.get("INKLING_PROMPT_CKPT") == "0") and self.inkling
                                 and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1"):
@@ -12698,7 +12724,9 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)   # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
+            prompt_tools = tools
+            tool_none = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            if tool_none:   # keep system-prompt tools for prefix cache when logit_bias can mask tool openers
                 tools = None
             tools, choice = allowed_tools(req.get("tool_choice"), tools)   # the tools it lists, and its mode
             force = forced_call(choice, tools,                      # a bad value is a 400 before anything is sent
@@ -12837,7 +12865,9 @@ def make_handler(svc: Service):
             # prepare writes the resolved prefix back into req, or {} when it cannot mark one. Keep the words the
             # request gave: a later choice prepares again and must not read that result as a new request.
             prefix_spec = req.get("strata_prefix")
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            prepare_tools = prompt_tools if (tool_none and prompt_tools and svc._tool_call_opener_ids()) else tools
+            ids, thinking, max_new = svc.prepare(messages, prepare_tools, kw, max_new, force=force, req=req,
+                                                 cancel=cancel)
             form = getattr(svc.template, "call_form", "qwen")
             # the engine writes the answer, or a strict tool's call, under its schema when it can (structured.py): one
             # grammar cannot allow a call and hold the answer to the schema, so with tools only the calls have one
@@ -12864,7 +12894,7 @@ def make_handler(svc: Service):
                     sub = {**req, "seed": req["seed"] + k} if k and type(req.get("seed")) is int else req
                     if k and prefix_spec is not None:
                         sub = {**sub, "strata_prefix": prefix_spec}
-                    got = first if k == 0 else svc.prepare(messages, tools, kw, max_req, force=force, req=sub,
+                    got = first if k == 0 else svc.prepare(messages, prepare_tools, kw, max_req, force=force, req=sub,
                                                            cancel=cancel)
                     c = openai_chunks(svc, sub, *got[:2], tools, got[2], cancel, force=force)
                     return structured_chunks(c, validator) if validator is not None else c

@@ -93,7 +93,8 @@ sycl::event gdn_conv_l2_launch(sycl::queue& q, const float* history, const float
                                const CP cp) {
     return q.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> part(sycl::range<1>(S / WARP), hd);
-        hd.parallel_for(sycl::nd_range<2>({(size_t) n_tok, (size_t) C}, {1, S}), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        hd.parallel_for(sycl::nd_range<2>({(size_t) n_tok, (size_t) C}, {1, S}),
+                        [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, S), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int t = t_begin + (int) it.get_group(0);
             const int tid = (int) it.get_local_id(1);
@@ -210,7 +211,8 @@ sycl::event gdn_ab_launch(sycl::queue& q, const float* x, const WT* w_alpha, con
     const size_t groups = (size_t) h_v * 2;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(sycl::range<1>((size_t) kWarps * MAX_T), h);
-        h.parallel_for(sycl::nd_range<1>(groups * kThreads, kThreads), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>(groups * kThreads, kThreads),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kThreads), sycl::reqd_sub_group_size(WARP)]] {
             const int T = EXACT ? MAX_T : T_arg;
             const sycl::sub_group sg = it.get_sub_group();
             const int row = (int) it.get_group(0);
@@ -337,7 +339,7 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), sq(sycl::range<1>(S), hd),
             red(sycl::range<1>((size_t) RG * GS_COLS), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) h_v * (S / GS_COLS) * GS_COLS * RG, (size_t) GS_COLS * RG),
-                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(GS_COLS * RG), sycl::reqd_sub_group_size(WARP)]] {
             const int grp = (int) it.get_group(0), head = grp / (S / GS_COLS), c0 = (grp % (S / GS_COLS)) * GS_COLS;
             const int tid = (int) it.get_local_id(0), lc = tid % GS_COLS, rg = tid / GS_COLS, col = c0 + lc;
             const int qh = grouped ? head / (h_v / h_k) : head % h_k;
@@ -394,7 +396,8 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
     return q.submit([&](sycl::handler& hd) {
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
         sycl::local_accessor<float, 1> wsum(sycl::range<1>(S / WARP), hd);
-        hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rows * S, S), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rows * S, S),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(S), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int grp = (int) it.get_group(0), head = grp % h_v, t = grp / h_v + t_out_begin;
             const int col = (int) it.get_local_id(0);
@@ -434,7 +437,7 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), red(sycl::range<1>((size_t) RG * GS_COLS), hd);
         const int per_layer = h_v * (S / GS_COLS);
         hd.parallel_for(sycl::nd_range<1>((size_t) n_layers * per_layer * GS_COLS * RG, (size_t) GS_COLS * RG),
-                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(GS_COLS * RG), sycl::reqd_sub_group_size(WARP)]] {
             const int n = *n_keep;
             if (n <= 0) return;   // the whole launch
             const int z = (int) it.get_group(0) / per_layer;
@@ -870,7 +873,8 @@ bool graph_branch_pays(void* stream, void* side0, void* side1) {
     if (buf == nullptr) return false;
     // a kernel of a small projection's size (16 work-groups, a few microseconds)
     auto small = [](sycl::queue& on, float* p) {
-        on.parallel_for(sycl::nd_range<1>((size_t) 16 * 256, 256), [=](sycl::nd_item<1> it) {
+        on.parallel_for(sycl::nd_range<1>((size_t) 16 * 256, 256),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(256)]] {
             float v = (float) it.get_global_id(0);
             for (int i = 0; i < 256; ++i) v = sycl::fma(v, 0.999f, 0.5f);
             p[it.get_global_id(0)] = v;
@@ -985,7 +989,7 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int32_t, 1> s_ids(sycl::range<1>(WG), h);
         sycl::local_accessor<int32_t, 1> s_excl(sycl::range<1>(WG), h);
-        h.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) {
+        h.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG)]] {
             const auto grp = it.get_group();
             const int t = (int) it.get_local_id(0);
             bool bad = false;
@@ -1140,7 +1144,7 @@ void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, 
                                  void* stream) {
     if (n <= 0) return;
     const int ni = (int) n;
-    Q(stream).parallel_for(sycl::nd_range<1>(128, 128), [=](sycl::nd_item<1> it) {
+    Q(stream).parallel_for(sycl::nd_range<1>(128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(128)]] {
         if (*reinterpret_cast<const volatile uint32_t*>(skip) == value) return;
         for (int i = (int) it.get_local_id(0); i < ni; i += 128) dst[i] = reinterpret_cast<const volatile int32_t*>(src)[i];
     });
@@ -1154,7 +1158,7 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
     using f32x4 = float __attribute__((ext_vector_type(4)));
     const long long n4 = n / 4;   // the CUDA kernel moved whole float4s: n is a multiple of 4
     const size_t groups = (size_t) std::min<long long>((n4 + 255) / 256, 64);
-    Q(stream).parallel_for(sycl::nd_range<1>(groups * 256, 256), [=](sycl::nd_item<1> it) {
+    Q(stream).parallel_for(sycl::nd_range<1>(groups * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(256)]] {
         uint32_t flag = 0;
         if (it.get_local_id(0) == 0) flag = *reinterpret_cast<const volatile uint32_t*>(skip);
         const bool zero = sycl::group_broadcast(it.get_group(), flag) == value;
@@ -1211,7 +1215,7 @@ sycl::event fetch_blobs_on(sycl::queue& q, const unsigned long long* src, const 
     auto* d = reinterpret_cast<u32x4*>(dst);
     const size_t items = groups * 256;
     const long long limit = (long long) cap;
-    return q.parallel_for(sycl::nd_range<1>(items, 256), [=](sycl::nd_item<1> it) {
+    return q.parallel_for(sycl::nd_range<1>(items, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(256)]] {
         const long long nb = (long long) *n < limit ? (long long) *n : limit;
         const long long total = nb * per;
         const long long stride = (long long) it.get_global_range(0);
@@ -1293,7 +1297,7 @@ void fetch_r1q2_blobs(const unsigned long long* src, const int32_t* count, uint8
     const int fixed = fetch_groups_fixed();
     const int groups = fixed > 0 ? fixed : fetch_groups().get(q.get_device(), [&] { return fetch_groups_default(q); });
     const size_t items = (size_t) groups * 256, per = (size_t) stride / 16;
-    auto event = q.parallel_for(sycl::nd_range<1>(items, 256), [=](sycl::nd_item<1> it) {
+    auto event = q.parallel_for(sycl::nd_range<1>(items, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(256)]] {
         // the groups this window fetches, not the staging's cap: a layer with no PCIe share (every expert in VRAM)
         // walked cap x stride / 16 items for nothing, 80 us a layer on the B70 (Sync-S, 2026-11-20)
         const size_t n = (size_t) sycl::clamp(*count, 0, cap);
@@ -1424,7 +1428,7 @@ sycl::event row_top_prob_launch(sycl::queue& q, const float* logits, int n_rows,
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> part(sycl::range<1>(WG / 32), h);
         h.parallel_for<TopProbKernel<WG>>(sycl::nd_range<1>((size_t) n_rows * WG, WG),
-                                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_group(0), tid = (int) it.get_local_id(0);
             const float* l = logits + (size_t) t * n_vocab;
@@ -1469,7 +1473,8 @@ sycl::event row_top_prob_split(sycl::queue& q, const float* logits, int n_rows, 
                                float* probs, TopScratch sc) {
     constexpr int LW = WG / TOP_SPLIT;
     static_assert(LW % 32 == 0, "whole sub-groups a group");
-    return q.parallel_for(sycl::nd_range<1>((size_t) n_rows * TOP_SPLIT * LW, LW), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+    return q.parallel_for(sycl::nd_range<1>((size_t) n_rows * TOP_SPLIT * LW, LW),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(LW), sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int grp = (int) it.get_group(0), t = grp / TOP_SPLIT, b = grp % TOP_SPLIT;
         const int tid = b * LW + (int) it.get_local_id(0);   // the one-group kernel's work-item
@@ -1532,7 +1537,7 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
     // bits (exponent all ones), so a fast-math build cannot fold it away.
     const auto e = Q(stream).parallel_for(
         sycl::nd_range<2>(sycl::range<2>((size_t) n_rows, (size_t) kNonfiniteBlocks * WG), sycl::range<2>(1, WG)),
-        [=](sycl::nd_item<2> it) {
+        [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, WG)]] {
             const int row = (int) it.get_group(0), b = (int) it.get_group(1);
             const float* l = logits + (size_t) row * (size_t) n;
             const int lo = b * per_block, hi = sycl::min(n, lo + per_block);
@@ -1553,7 +1558,9 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
 
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream) {
     const long long stride = (long long) ids_stride;
-    const auto e = Q(stream).parallel_for(sycl::nd_range<2>({(size_t) n, (size_t) 8 * 256}, {1, 256}), [=](sycl::nd_item<2> it) {
+    const auto e = Q(stream).parallel_for(
+        sycl::nd_range<2>({(size_t) n, (size_t) 8 * 256}, {1, 256}),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, 256)]] {
         const int q = (int) it.get_group(0);
         int32_t* st = steps + (size_t) q * 4;
         const int n_kv = st[1];

@@ -43,10 +43,21 @@ inline float e8m0_dev(uint8_t e) {
     return sycl::bit_cast<float>((uint32_t) e << 23);
 }
 
-inline float e2m1_dev(uint8_t code) {
-    constexpr float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const float v = lut[code & 7u];
-    return (code & 8u) ? -v : v;
+// 4-element SWAR unpack for doubled E2M1 codes (0,1,2,3,4,6,8,12 and negatives as signed int8).
+inline uint32_t nvfp4_swar4(uint32_t nib4) {
+    const uint32_t x = nib4 & 0x07070707u;
+    const uint32_t b2 = (x >> 2) & 0x01010101u;
+    const uint32_t b1 = (x >> 1) & 0x01010101u;
+    const uint32_t b0 = x & 0x01010101u;
+    const uint32_t b21 = b2 & b1;
+    const uint32_t mag = x + (b2 & b0) + ((b21 + (b21 & b0)) << 1);
+    const uint32_t neg = (nib4 >> 3) & (b2 | b1 | b0);
+    return (mag ^ (neg * 0xFFu)) + neg;
+}
+
+inline float swar_s8_to_f32(uint32_t packed, int shift) {
+    const uint32_t b = (packed >> shift) & 0xFFu;
+    return (float) (b < 128u ? (int32_t) b : (int32_t) b - 256);
 }
 
 inline float e4m3_to_f32_dev(uint8_t b) {
@@ -108,18 +119,24 @@ inline float mxfp4_dot16(const uint8_t* codes8, const float* x16) {
     uint32_t w0 = 0, w1 = 0;
     std::memcpy(&w0, codes8, 4);
     std::memcpy(&w1, codes8 + 4, 4);
+    const uint32_t lo0 = nvfp4_swar4(w0);
+    const uint32_t hi0 = nvfp4_swar4(w0 >> 4);
+    const uint32_t lo1 = nvfp4_swar4(w1);
+    const uint32_t hi1 = nvfp4_swar4(w1 >> 4);
     float acc = 0.0f;
+#pragma unroll
     for (int64_t i = 0; i < 4; ++i) {
-        const uint32_t byte = (w0 >> (i * 8)) & 0xFFu;
-        acc = sycl::fma(e2m1_dev((uint8_t) (byte & 0xFu)), x16[2 * i], acc);
-        acc = sycl::fma(e2m1_dev((uint8_t) (byte >> 4)), x16[2 * i + 1], acc);
+        const int sh = (int) (i * 8);
+        acc = sycl::fma(swar_s8_to_f32(lo0, sh), x16[2 * i], acc);
+        acc = sycl::fma(swar_s8_to_f32(hi0, sh), x16[2 * i + 1], acc);
     }
+#pragma unroll
     for (int64_t i = 0; i < 4; ++i) {
-        const uint32_t byte = (w1 >> (i * 8)) & 0xFFu;
-        acc = sycl::fma(e2m1_dev((uint8_t) (byte & 0xFu)), x16[8 + 2 * i], acc);
-        acc = sycl::fma(e2m1_dev((uint8_t) (byte >> 4)), x16[8 + 2 * i + 1], acc);
+        const int sh = (int) (i * 8);
+        acc = sycl::fma(swar_s8_to_f32(lo1, sh), x16[8 + 2 * i], acc);
+        acc = sycl::fma(swar_s8_to_f32(hi1, sh), x16[8 + 2 * i + 1], acc);
     }
-    return acc;
+    return acc * 0.5f;
 }
 
 /// FP32 heads [T][H][hd] in place, column d of a head read and written at (d + off) mod hd: the shared kernel rotates

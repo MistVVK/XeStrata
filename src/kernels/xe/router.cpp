@@ -70,7 +70,7 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
         for (int mask = 16; mask; mask >>= 1) maximum = sycl::fmax(maximum, sycl::permute_group_by_xor(sg, maximum, mask));
         float sum = 0.0f;
         for (int i = 0; i < NPL; ++i) {
-            values[i] = sycl::exp(values[i] - maximum);
+            values[i] = (full || lane + i * 32 < n_expert) ? sycl::native::exp(values[i] - maximum) : 0.0f;
             sum += values[i];
         }
         for (int mask = 16; mask; mask >>= 1) sum += sycl::permute_group_by_xor(sg, sum, mask);
@@ -133,19 +133,30 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
 // a token a sub-group, 8 tokens a work-group from 8 tokens on (the prompt's rows; each token's arithmetic as alone): a
 // work-group of one sub-group a token ran 2,048 tokens of 512 experts 3% slower on the RTX 4070 (0.0132 ms against
 // the prompt's former kernel's 0.0128)
+template <int NPL, int PER>
+sycl::event launch_native_router_per(sycl::queue& q, const float* logits_all, int32_t* ids_all, float* weights_all,
+                                     int n_tok, int n_expert, int k, bool norm, float scale, int ced_native_k,
+                                     float ced_theta) {
+    return q.parallel_for(
+        sycl::nd_range<1>((size_t) ((n_tok + PER - 1) / PER) * PER * WARP, (size_t) PER * WARP),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(PER * WARP), sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const size_t tok = it.get_group(0) * PER + sg.get_group_linear_id();
+            if (tok >= (size_t) n_tok) return;   // uniform over the sub-group
+            top10_token<NPL>(sg, logits_all + tok * n_expert, ids_all + tok * k, weights_all + tok * k, nullptr,
+                             nullptr, n_expert, k, norm, scale, ced_native_k, ced_theta);
+        });
+}
+
 template <int NPL>
 sycl::event launch_native_router(sycl::queue& q, const float* logits_all, int32_t* ids_all, float* weights_all, int n_tok,
                                  int n_expert, int k, bool norm = true, float scale = 1.0f, int ced_native_k = 0,
                                  float ced_theta = 0.0f) {
-    const int per = n_tok >= 8 ? 8 : 1;
-    return q.parallel_for(sycl::nd_range<1>((size_t) ((n_tok + per - 1) / per) * per * WARP, (size_t) per * WARP),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-        const sycl::sub_group sg = it.get_sub_group();
-        const size_t tok = it.get_group(0) * per + sg.get_group_linear_id();
-        if (tok >= (size_t) n_tok) return;   // uniform over the sub-group
-        top10_token<NPL>(sg, logits_all + tok * n_expert, ids_all + tok * k, weights_all + tok * k, nullptr, nullptr,
-                         n_expert, k, norm, scale, ced_native_k, ced_theta);
-    });
+    if (n_tok >= 8)
+        return launch_native_router_per<NPL, 8>(q, logits_all, ids_all, weights_all, n_tok, n_expert, k, norm, scale,
+                                                ced_native_k, ced_theta);
+    return launch_native_router_per<NPL, 1>(q, logits_all, ids_all, weights_all, n_tok, n_expert, k, norm, scale,
+                                            ced_native_k, ced_theta);
 }
 
 // NPL: the fewest values a lane that hold n_expert (<= 1,024)
@@ -276,7 +287,7 @@ template <int NPL>
 void route_prior_launch(sycl::queue& q, const float* logits, const int32_t* res_layer, const float* lambda_d,
                         int32_t* ids, float* weights, int n_tok, unsigned long long* stats) {
     q.parallel_for(sycl::nd_range<1>((size_t) n_tok * WARP, WARP), [=](sycl::nd_item<1> it)
-                   [[sycl::reqd_sub_group_size(WARP)]] {
+                   [[sycl::reqd_work_group_size(WARP), sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const size_t tok = it.get_group(0);
         const float* lg = logits + tok * NPL * 32;
@@ -303,7 +314,7 @@ void route_prior_launch(sycl::queue& q, const float* logits, const int32_t* res_
         }
         for (int m = 16; m; m >>= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, m));
         float z = 0.0f;
-        for (int i = 0; i < NPL; ++i) z += sycl::exp(l[i] - mx);
+        for (int i = 0; i < NPL; ++i) z += sycl::native::exp(l[i] - mx);
         z = sycl::reduce_over_group(sg, z, sycl::plus<float>());
         int swaps = 0;
         float dropped = 0.0f;
@@ -322,7 +333,7 @@ void route_prior_launch(sycl::queue& q, const float* logits, const int32_t* res_
             }
             // the next non-resident one up has a larger logit and the next resident candidate a smaller one: stop
             if (be >= (1 << 30) || !(best + lambda > le)) break;
-            dropped += sycl::exp(le - mx) / z;
+            dropped += sycl::native::exp(le - mx) / z;
             idl[r] = be;
             if ((be & 31) == lane) cand &= ~(1 << (be >> 5));
             ++swaps;
@@ -339,12 +350,12 @@ void route_prior_launch(sycl::queue& q, const float* logits, const int32_t* res_
         }
         if (swaps == 0) return;
         float sp = 0.0f;
-        for (int r = 0; r < 10; ++r) sp += sycl::exp(lg[idl[r]] - mx);
+        for (int r = 0; r < 10; ++r) sp += sycl::native::exp(lg[idl[r]] - mx);
         if (lane < 10) {
             int e = idl[0];
             for (int r = 1; r < 10; ++r) if (lane == r) e = idl[r];
             id[lane] = e;
-            w[lane] = sycl::exp(lg[e] - mx) / sycl::fmax(sp, 1e-30f);
+            w[lane] = sycl::native::exp(lg[e] - mx) / sycl::fmax(sp, 1e-30f);
         }
     });
 }
@@ -382,7 +393,8 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
     }();
     if (!serial_env) {
         queue_for(stream, true).parallel_for(
-            sycl::nd_range<1>((size_t) n_tok * WARP, WARP), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            sycl::nd_range<1>((size_t) n_tok * WARP, WARP),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WARP), sycl::reqd_sub_group_size(WARP)]] {
                 const sycl::sub_group sg = it.get_sub_group();
                 const int lane = (int) sg.get_local_linear_id();
                 const size_t t = it.get_group_linear_id();
@@ -419,7 +431,7 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
                     float m = -INFINITY;
                     for (int r = 0; r < 10; ++r) m = sycl::fmax(m, l[id[r]]);
                     float ex[10], sum = 0.0f;
-                    for (int r = 0; r < 10; ++r) { ex[r] = sycl::exp(l[id[r]] - m); sum += ex[r]; }
+                    for (int r = 0; r < 10; ++r) { ex[r] = sycl::native::exp(l[id[r]] - m); sum += ex[r]; }
                     for (int r = 0; r < 10; ++r) weights[t * 10 + r] = ex[r] / sum;
                 }
                 if (stats) {
@@ -459,7 +471,7 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
             float m = -INFINITY;
             for (int r = 0; r < 10; ++r) m = sycl::fmax(m, l[id[r]]);
             float ex[10], sum = 0.0f;
-            for (int r = 0; r < 10; ++r) { ex[r] = sycl::exp(l[id[r]] - m); sum += ex[r]; }
+            for (int r = 0; r < 10; ++r) { ex[r] = sycl::native::exp(l[id[r]] - m); sum += ex[r]; }
             for (int r = 0; r < 10; ++r) weights[t * 10 + r] = ex[r] / sum;
         }
         if (stats) {

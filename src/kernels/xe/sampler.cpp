@@ -83,8 +83,13 @@ inline D gumbel_noise(uint64_t seed, uint64_t counter, uint32_t token) {
         const D u = ((D) (h >> 12) + 0.5) * (1.0 / 4503599627370496.0);   // (0, 1), never 0 or 1
         return -sycl::log(-sycl::log(u));
     } else {
-        const D u = ((D) (uint32_t) (h >> 41) + 0.5f) * (1.0f / 8388608.0f);
-        return -sycl::log(-sycl::log(u));
+        // Exact 64-bit dyadic uniform v = 1 - u in [2^-64, 1 - 2^-24] via 64-bit clz so the upper Gumbel tail
+        // -log(-log1p(-v)) retains full FP32 mantissa precision down to v = 2^-64 (G up to ~44.36) without FP64.
+        const uint64_t nz = h | 1ull;
+        const uint32_t lz = (uint32_t) sycl::clz(nz);
+        const uint32_t mant = (uint32_t) ((nz << lz) >> 40) & 0x7FFFFFu;
+        const float v = sycl::bit_cast<float>(((126u - lz) << 23) | mant);
+        return -sycl::log(-sycl::log1p(-v));
     }
 }
 
@@ -407,7 +412,7 @@ sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int
         sycl::local_accessor<int, 1> sel_ids(sycl::range<1>(KMAX), h);
         sycl::local_accessor<float, 1> sel_logit(sycl::range<1>(KMAX), h);
         h.parallel_for<SampleKernel<THREADS, D>>(sycl::nd_range<1>((size_t) n_tokens * THREADS, THREADS),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0);
             const int tid = (int) it.get_local_id(0);
             const sycl::sub_group sg = it.get_sub_group();
@@ -508,7 +513,7 @@ sycl::event split_stage1(sycl::queue& q, const float* logits, int n_tokens, int 
         sycl::local_accessor<float, 1> sv(sycl::range<1>(SPLIT_T / WARP), h);
         sycl::local_accessor<int, 1> si(sycl::range<1>(SPLIT_T / WARP + 1), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) nb * SPLIT_T}, {1, (size_t) SPLIT_T}),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, SPLIT_T), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0), j = (int) it.get_group(1), tid = (int) it.get_local_id(1);
             const int base = j * SPLIT_BL, n = sycl::min(SPLIT_BL, n_vocab - base);
             const float* l = logits + (size_t) t * n_vocab;
@@ -580,7 +585,7 @@ sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParam
         sycl::local_accessor<int, 1> sel_ids(sycl::range<1>(KMAX), h);
         sycl::local_accessor<float, 1> sel_logit(sycl::range<1>(KMAX), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) SPLIT_T}, {1, (size_t) SPLIT_T}),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, SPLIT_T), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0), tid = (int) it.get_local_id(1);
             const sycl::sub_group sg = it.get_sub_group();
             for (int c = tid; c < m; c += SPLIT_T) {
@@ -702,7 +707,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                 sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
                 h.parallel_for(
                     sycl::nd_range<2>({(size_t) n_tokens, (size_t) kGreedyBlocks * kGreedyWg}, {1, kGreedyWg}),
-                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kGreedyWg), sycl::reqd_sub_group_size(WARP)]] {
                         const int t = (int) it.get_group(0);
                         const int blk = (int) it.get_group(1);
                         const int tid = (int) it.get_local_id(1);
@@ -737,7 +742,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                 sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
                 h.parallel_for(
                     sycl::nd_range<2>({(size_t) n_tokens, kGreedyBlocks}, {1, kGreedyBlocks}),
-                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kGreedyBlocks), sycl::reqd_sub_group_size(WARP)]] {
                         const int t = (int) it.get_group(0);
                         const int tid = (int) it.get_local_id(1);
                         float wv = bv[(size_t) t * kGreedyBlocks + (size_t) tid];

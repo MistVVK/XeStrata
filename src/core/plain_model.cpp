@@ -7321,9 +7321,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             proj(b.q, hn_, qcur_, T, false);
             proj(b.k, hn_, kcur_, T, false);
             proj(b.v, hn_, vcur_, T, false);
-            for (int t = 0; t < T; ++t)
-                kv_append_cells((size_t) a, -1, step_ + (size_t) t * k::kStepCount, 1,
-                                kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, cs);
+            kv_append_cells((size_t) a, -1, step_, T, kcur_, vcur_, cs);
             if (eager_kv_split_ && kv_streamed((size_t) a)) {
                 if (!kv_split_.attend_dense(qcur_, kv_pools((size_t) a), step_, h_step_, opt_.max_cells, qs,
                                             attn_scratch_, attn_, T, window_of(b), cs, err))
@@ -7439,21 +7437,36 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             // GDN state & conv history, leaving gdn_state_ / gdn_conv_ untouched until commit_tree commits the winning
             // accepted path (100% bitwise identical to sequential autoregressive GDN recurrence).
             const strata::spec::SpecTree& tr = *tree_cur_;
-            for (int i = 0; i < T; ++i) {
-                const float* src_s = i == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i]];
-                const float* src_c = i == 0 ? hist : tree_conv_tmp_[(size_t) tr.parent[i]];
-                if (!strata::gpu::copy_async(tree_gdn_tmp_[(size_t) i], src_s, state_bytes_, cs) ||
-                    !strata::gpu::copy_async(tree_conv_tmp_[(size_t) i], src_c, conv_bytes_, cs)) {
-                    err = std::string("plain model: tree GDN parent copy: ") + strata::gpu::last_error();
-                    return false;
+            int child_cnt[strata::spec::SpecTree::kMaxNodes] = {};
+            for (int i = 1; i < T; ++i) {
+                const int p = tr.parent[i];
+                if (p >= 0 && p < T) ++child_cnt[p];
+            }
+            for (int i0 = 0; i0 < T;) {
+                int len = 1;
+                while (i0 + len < T && tr.parent[i0 + len] == i0 + len - 1) ++len;
+                float* src_s = i0 == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i0]];
+                const float* src_c = i0 == 0 ? hist : tree_conv_tmp_[(size_t) tr.parent[i0]];
+                k::GdnRowCopies conv_snaps{}, st_snaps{};
+                for (int k = 0; k < len; ++k) {
+                    const int u = i0 + k;
+                    const bool need = (k + 1 < len) ? (child_cnt[u] > 1) : (child_cnt[u] > 0);
+                    if (need) {
+                        conv_snaps.p[k] = tree_conv_tmp_[(size_t) u];
+                        st_snaps.p[k] = tree_gdn_tmp_[(size_t) u];
+                        conv_snaps.n = st_snaps.n = k + 1;
+                    }
                 }
-                k::gdn_conv_l2_multi(tree_conv_tmp_[(size_t) i], qkv_buf + (size_t) i * C, b.conv,
-                                     hc_buf + (size_t) i * C, (int) C, (int) (2 * HK), eps, 1, cs, 0, true, nullptr);
-                k::gdn_step_norm_multi(tree_gdn_tmp_[(size_t) i], hc_buf + (size_t) i * C, (int) C,
-                                       gate_buf + (size_t) i * HV, beta_buf + (size_t) i * HV,
-                                       z_buf + (size_t) i * ZV, b.ssm_norm, eps, y_ + (size_t) i * ZV,
-                                       (int) HK, (int) HV, 1, counts_ + 1, cs, 0,
-                                       q8_out ? (void*) (xq_ + (size_t) i * q8_row) : nullptr, nullptr);
+                k::gdn_conv_l2_multi(src_c, qkv_buf + (size_t) i0 * C, b.conv,
+                                     hc_buf + (size_t) i0 * C, (int) C, (int) (2 * HK), eps, len, cs, 0, false,
+                                     conv_snaps.n > 0 ? &conv_snaps : nullptr);
+                k::gdn_step_norm_multi(src_s, hc_buf + (size_t) i0 * C, (int) C,
+                                       gate_buf + (size_t) i0 * HV, beta_buf + (size_t) i0 * HV,
+                                       z_buf + (size_t) i0 * ZV, b.ssm_norm, eps, y_ + (size_t) i0 * ZV,
+                                       (int) HK, (int) HV, len, nullptr, cs, 0,
+                                       q8_out ? (void*) (xq_ + (size_t) i0 * q8_row) : nullptr,
+                                       st_snaps.n > 0 ? &st_snaps : nullptr);
+                i0 += len;
             }
         } else if (rows)
             for (int t = 0; t < T;) {   // a slot's rows from its own state (--batch-mtp: two, the state after the first kept)
@@ -7505,9 +7518,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         } else if (opt_.kv_q4 == 2) {
             k::fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
-        for (int t = 0; t < T; ++t)
-            kv_append_cells((size_t) a, -1, step_ + (size_t) t * k::kStepCount, 1,
-                            kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, cs);
+        kv_append_cells((size_t) a, -1, step_, T, kcur_, vcur_, cs);
 
         if (b.q.iq != nullptr && iqr_x_cur == hn_ && iqr_k_cur == (int) N && iqr_t_cur == T) {
             const int64_t s_stride = N / (iqr_act_mode_ == 1 ? 256 : 128);
@@ -7598,14 +7609,19 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         } else if (opt_.kv_q4 == 2) {
             k::fwht256_inplace_cuda(vc, (int64_t) T * NKV, cs);
         }
-        for (int t = 0; t < T; ++t)
-            kv_append_cells((size_t) a, rows ? row_slot_[(size_t) t] : -1, step_ + (size_t) t * k::kStepCount, 1,
-                            kcur_ + (size_t) t * NKV * HD, vc + (size_t) t * NKV * HD, cs);
-        if (sparse_qsa_ && qsa_short_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
-            // dense runtime override (!qsa_runtime_on_): keep indexer keys current, attend densely
-            const QsaWeights& w = qsa_weights_[(size_t) a];
-            const auto& ib = qsa_index_[(size_t) a];
-            proj(w.k, hn_, qsa_raw_, T, false);
+        if (!rows) {
+            kv_append_cells((size_t) a, -1, step_, T, kcur_, vc, cs);
+        } else {
+            for (int t = 0; t < T; ++t)
+                kv_append_cells((size_t) a, row_slot_[(size_t) t], step_ + (size_t) t * k::kStepCount, 1,
+                                kcur_ + (size_t) t * NKV * HD, vc + (size_t) t * NKV * HD, cs);
+        }
+        auto append_qsa_indexer = [&](const QsaWeights& w, const k::QsaIndexerBuffers& ib) -> bool {
+            if (!rows && (T == 1 || qsa_tail_snap_[(size_t) a].empty())) {
+                k::native_qsa_indexer_append_steps(qsa_raw_, step_ + k::kStepPos, k::kStepCount, T, 0, w.k_norm, eps,
+                                                   ib, qs, opt_.max_cells, rs, cs, w.block_norm, qsa_bf16_table_);
+                return true;
+            }
             for (int t = 0; t < T; ++t) {
                 k::native_qsa_indexer_append(qsa_raw_ + (size_t) t * 128, step_ + (size_t) t * k::kStepCount,
                                              0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm,
@@ -7615,6 +7631,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                     err = "plain model: copying the QSA tail"; return false;
                 }
             }
+            return true;
+        };
+        if (sparse_qsa_ && qsa_short_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
+            // dense runtime override (!qsa_runtime_on_): keep indexer keys current, attend densely
+            const QsaWeights& w = qsa_weights_[(size_t) a];
+            const auto& ib = qsa_index_[(size_t) a];
+            proj(w.k, hn_, qsa_raw_, T, false);
+            if (!append_qsa_indexer(w, ib)) return false;
             if (twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a])) {
                 const k::TwindexRopeArgs rp = k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0);
                 twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
@@ -7634,15 +7658,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             const QsaWeights& w = qsa_weights_[(size_t) a];
             const auto& ib = qsa_index_[(size_t) a];
             proj(w.k, hn_, qsa_raw_, T, false);
-            for (int t = 0; t < T; ++t) {
-                k::native_qsa_indexer_append(qsa_raw_ + (size_t) t * 128, step_ + (size_t) t * k::kStepCount,
-                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm,
-                                             qsa_bf16_table_);
-                if (t < T - 1 && t < (int) qsa_tail_snap_[(size_t) a].size() &&
-                    !strata::gpu::copy_async(qsa_tail_snap_[(size_t) a][(size_t) t], ib.tail, size_t(3) * 128 * 4, cs)) {
-                    err = "plain model: copying the QSA tail"; return false;
-                }
-            }
+            if (!append_qsa_indexer(w, ib)) return false;
             if (twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a])) {
                 const k::TwindexRopeArgs rp = k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0);
                 twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
@@ -7673,15 +7689,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             proj(w.k, hn_, qsa_raw_, T, false);
             k::native_qsa_rms_norm_rope(qsa_query_, 128, w.q_norm, qsa_query_, T * 4, 128, 64, eps, rs, pos_k, cs,
                                         qsa_bf16_table_);
-            for (int t = 0; t < T; ++t) {
-                k::native_qsa_indexer_append(qsa_raw_ + (size_t) t * 128, step_ + (size_t) t * k::kStepCount,
-                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm,
-                                             qsa_bf16_table_);
-                if (t < T - 1 && t < (int) qsa_tail_snap_[(size_t) a].size() &&
-                    !strata::gpu::copy_async(qsa_tail_snap_[(size_t) a][(size_t) t], ib.tail, size_t(3) * 128 * 4, cs)) {
-                    err = "plain model: copying the QSA tail"; return false;
-                }
-            }
+            if (!append_qsa_indexer(w, ib)) return false;
             const bool tw_ready =
                 twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a]);
             const k::TwindexRopeArgs tw_rp =

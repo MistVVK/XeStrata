@@ -15654,20 +15654,61 @@ int main(int argc, char** argv) {
                 tr("window", p, T);
                 const Clock::time_point tw0 = Clock::now();
                 dt_pre += std::chrono::duration<double, std::milli>(tw0 - round0).count();
-                // Multi-branch / multi-level speculative tree (omega mode): when greedy & unmasked & resident, pack
-                // primary drafts + CopyIndex/EditCopy divergence + online n-gram alternatives into one ancestor-masked
-                // parallel tree verify pass.
+                // Multi-branch / multi-level speculative tree (omega mode): pack primary drafts + alternatives into
+                // one ancestor-masked parallel tree verify pass. Under temperature sampling (T > 0), build a
+                // Plackett-Luce sibling tree from MTP draft distributions and verify via Traversal Verification.
                 strata::spec::SpecTree omega_tree;
                 strata::spec::SpecTree::WalkResult omega_walk;
                 bool ran_tree = false;
+                const bool sampled_tree = !req_sp.greedy && req_sp.temperature > 0.0f && cur_mtp && mtp.coupled() &&
+                                          mtp.n_draft_dists() > 0 && req_bias.empty() &&
+                                          strata::core::draft_verify_traversal_active();
                 if (T == full_T && !first_window && !from_sfx && !masked && !script.active() && req_logprobs < 0 && fol == nullptr &&
-                    hist_n == 0 && req_sp.greedy && strata::spec::OmegaTreeBuilder::enabled() &&
+                    hist_n == 0 && (req_sp.greedy || sampled_tree) && strata::spec::OmegaTreeBuilder::enabled() &&
                     ver.tree_verify_supported() && p + 2 <= o.max_context && max_new - produced_n > 1) {
                     const int room_d = (int) std::min<int64_t>(o.max_context - p - 1, max_new - produced_n - 1);
-                    const int32_t* alt = (!ce.tokens.empty()) ? ce.tokens.data() : nullptr;
-                    const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), S - 1) : 0;
-                    omega.build(omega_tree, x, window.data() + 1, T - 1, dprob.data(), alt, n_alt,
-                                std::min(S, (int) (o.max_context - p)), room_d);
+                    const int tree_cap = std::min(S, (int) (o.max_context - p));
+                    if (req_sp.greedy) {
+                        const int32_t* alt = (!ce.tokens.empty()) ? ce.tokens.data() : nullptr;
+                        const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), S - 1) : 0;
+                        omega.build(omega_tree, x, window.data() + 1, T - 1, dprob.data(), alt, n_alt,
+                                    tree_cap, room_d);
+                        ver.set_draft_dists(nullptr, 0);
+                    } else {
+                        strata::spec::DraftDist node_states[strata::spec::SpecTree::kMaxNodes] = {};
+                        const int nd = std::min(T - 1, mtp.n_draft_dists());
+                        if (nd >= 1 && tree_cap >= 3 && room_d >= 1 && mtp.draft_dists()[0].status == 1 &&
+                            mtp.draft_dists()[0].count >= 2) {
+                            omega_tree.reset(x);
+                            node_states[0] = mtp.draft_dists()[0];
+                            const int max_kids = strata::spec::OmegaTreeBuilder::mode() >= 3 ? 4 : 3;
+                            const int want0 = std::min({max_kids, node_states[0].count, tree_cap - 1});
+                            const uint64_t node_key = (uint64_t) p ^ 0x9e3779b97f4a7c15ull;
+                            if (want0 >= 2 &&
+                                omega_tree.add_sampled_siblings(0, node_states[0], node_key, want0, tree_cap, room_d) >= 2) {
+                                int cur = -1;
+                                for (int c = 1; c < omega_tree.n_nodes; ++c) {
+                                    if (omega_tree.parent[c] == 0 && omega_tree.token[c] == window[1]) {
+                                        cur = c;
+                                        break;
+                                    }
+                                }
+                                if (cur >= 0) {
+                                    for (int d = 1; d < nd && omega_tree.n_nodes < tree_cap && omega_tree.depth[cur] < room_d;
+                                         ++d) {
+                                        if (mtp.draft_dists()[d].status != 1) break;
+                                        node_states[cur] = mtp.draft_dists()[d];
+                                        node_states[cur].nkids = 1;
+                                        node_states[cur].scheme = 0;
+                                        const int nxt = omega_tree.add_node(cur, window[(size_t) d + 1]);
+                                        if (nxt < 0) break;
+                                        cur = nxt;
+                                    }
+                                }
+                                ver.set_draft_dists(node_states, omega_tree.n_nodes);
+                            }
+                        }
+                    }
                     if (omega_tree.has_branches()) {
                         if (!ver.run_tree(omega_tree, p, win_pool_fn, win_pool_user, outv.data(), err) ||
                             drive.d.failed) {
@@ -15797,6 +15838,45 @@ int main(int argc, char** argv) {
                     if (!ver.set_allowed(nullptr, 0, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
                 script.commit(outv.data(), a + 1);
+                // Early Prefill Token #1 emit: flush the first token immediately once grammar/script/finite checks
+                // pass, before KV/GDN commit and adapt threads add TTFT tail latency.
+                auto emit_logprobs = [&](int row_i) {
+                    if (req_logprobs < 0) return;   // row i of this window's head logits is the distribution token i came from
+                    static std::vector<float> lrow;
+                    static std::vector<int32_t> lord;
+                    lrow.resize((size_t) ver.vocab());
+                    if (!ver.copy_logits(row_i, lrow.data())) {
+                        std::printf("LP nan\n");
+                        return;
+                    }
+                    float mx = -INFINITY;
+                    for (const float v : lrow) mx = std::max(mx, v);
+                    double se = 0.0;
+                    for (const float v : lrow) se += std::exp((double) v - mx);
+                    const double lse = (double) mx + std::log(se);
+                    std::printf("LP %.6f", (double) lrow[(size_t) outv[(size_t) row_i]] - lse);
+                    if (!req_allowed.empty()) {
+                        for (const int32_t id : req_allowed) {   // never the chosen one or an id past the vocabulary
+                            if (id == outv[(size_t) row_i] || id < 0 || (size_t) id >= lrow.size()) continue;
+                            std::printf(" %d:%.6f", (int) id, (double) lrow[(size_t) id] - lse);
+                        }
+                    } else if (req_logprobs > 0) {
+                        lord.resize(lrow.size());
+                        for (size_t v = 0; v < lrow.size(); ++v) lord[v] = (int32_t) v;
+                        std::partial_sort(lord.begin(), lord.begin() + req_logprobs, lord.end(),
+                                          [&](int32_t x1, int32_t x2) { return lrow[(size_t) x1] > lrow[(size_t) x2]; });
+                        for (int j = 0; j < req_logprobs; ++j)
+                            std::printf(" %d:%.6f", lord[(size_t) j], (double) lrow[(size_t) lord[(size_t) j]] - lse);
+                    }
+                    std::printf("\n");
+                };
+                bool first_tok_emitted = false;
+                if (first_window && ver.nonfinite_row() < 0 && produced_n < max_new) {
+                    std::printf("T %d\n", (int) outv[0]);
+                    emit_logprobs(0);
+                    std::fflush(stdout);
+                    first_tok_emitted = true;
+                }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window && neural_ran_this_round) {
@@ -15859,35 +15939,9 @@ int main(int argc, char** argv) {
                 first_window = false;
                 bool eos = false;
                 for (int i = 0; i <= a && produced_n < max_new && !eos; ++i) {
-                    std::printf("T %d\n", (int) outv[(size_t) i]);
-                    if (req_logprobs >= 0) {   // row i of this window's head logits is the distribution token i came from
-                        static std::vector<float> lrow;
-                        static std::vector<int32_t> lord;
-                        lrow.resize((size_t) ver.vocab());
-                        if (!ver.copy_logits(i, lrow.data())) {
-                            std::printf("LP nan\n");
-                        } else {
-                            float mx = -INFINITY;
-                            for (const float v : lrow) mx = std::max(mx, v);
-                            double se = 0.0;
-                            for (const float v : lrow) se += std::exp((double) v - mx);
-                            const double lse = (double) mx + std::log(se);
-                            std::printf("LP %.6f", (double) lrow[(size_t) outv[(size_t) i]] - lse);
-                            if (!req_allowed.empty()) {
-                                for (const int32_t id : req_allowed) {   // never the chosen one or an id past the vocabulary
-                                    if (id == outv[(size_t) i] || id < 0 || (size_t) id >= lrow.size()) continue;
-                                    std::printf(" %d:%.6f", (int) id, (double) lrow[(size_t) id] - lse);
-                                }
-                            } else if (req_logprobs > 0) {
-                                lord.resize(lrow.size());
-                                for (size_t v = 0; v < lrow.size(); ++v) lord[v] = (int32_t) v;
-                                std::partial_sort(lord.begin(), lord.begin() + req_logprobs, lord.end(),
-                                                  [&](int32_t x1, int32_t x2) { return lrow[(size_t) x1] > lrow[(size_t) x2]; });
-                                for (int j = 0; j < req_logprobs; ++j)
-                                    std::printf(" %d:%.6f", lord[(size_t) j], (double) lrow[(size_t) lord[(size_t) j]] - lse);
-                            }
-                            std::printf("\n");
-                        }
+                    if (!(i == 0 && first_tok_emitted)) {
+                        std::printf("T %d\n", (int) outv[(size_t) i]);
+                        emit_logprobs(i);
                     }
                     strata::core::progress_beat();
                     ++produced_n;

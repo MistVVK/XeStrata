@@ -373,6 +373,82 @@ int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+
+// While parked between MoE layers, workers warm predicted next-layer expert weights into L2/L3 with PREFETCHT2,
+// polling epoch_ every 4 KiB to abort immediately.
+
+struct WarmTarget {
+    const uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+};
+
+struct alignas(64) PoolWarmState {
+    static constexpr int kMaxTargets = 16;
+    static constexpr int kHistSlots = 128;
+    static constexpr size_t kPageBytes = 4096;
+    static constexpr size_t kLineBytes = 64;
+    static constexpr size_t kPerWorkerBudget = size_t{256} * 1024u;
+
+    struct HistEntry {
+        uint64_t key = 0;
+        int count = 0;
+        WarmTarget next[kMaxTargets]{};
+    };
+
+    std::atomic<const ExpertPool*> owner{nullptr};
+    alignas(64) std::atomic<uint64_t> seq{0};   // seqlock: odd while host updates, even when stable
+    int count = 0;
+    WarmTarget targets[kMaxTargets]{};
+
+    // Host-thread-only layer-transition table (reset on pool bind/unbind).
+    HistEntry hist[kHistSlots]{};
+    uint64_t prev_key = 0;
+    bool has_prev = false;
+
+    static size_t slot_of(uint64_t key) {
+        return (size_t) ((key ^ (key >> 7) ^ (key >> 14)) & (uint64_t) (kHistSlots - 1));
+    }
+
+    void publish_targets(const WarmTarget* src, int n) {
+        const int m = (src != nullptr && n > 0) ? (std::min)(n, kMaxTargets) : 0;
+        const uint64_t s = seq.load(std::memory_order_relaxed);
+        seq.store(s + 1, std::memory_order_release);
+        count = m;
+        if (src != nullptr) {
+            for (int i = 0; i < m; ++i) targets[i] = src[i];
+        }
+        seq.store(s + 2, std::memory_order_release);
+    }
+
+    void reset_host() {
+        publish_targets(nullptr, 0);
+        for (HistEntry& e : hist) { e.key = 0; e.count = 0; }
+        prev_key = 0;
+        has_prev = false;
+    }
+
+    void on_batch_done(const ExpertPool* self, const WarmTarget* cur, int n_cur) {
+        if (n_cur <= 0 || owner.load(std::memory_order_relaxed) != self) return;
+        uintptr_t min_p = UINTPTR_MAX;
+        for (int i = 0; i < n_cur; ++i) {
+            if (cur[i].ptr != nullptr) min_p = (std::min)(min_p, reinterpret_cast<uintptr_t>(cur[i].ptr));
+        }
+        if (min_p == UINTPTR_MAX) return;
+        const uint64_t cur_key = ((uint64_t) (min_p >> 20)) ^ ((uint64_t) cur[0].bytes * 0x9e3779b97f4a7c15ull);
+        if (has_prev && prev_key != cur_key) {
+            HistEntry& p = hist[slot_of(prev_key)];
+            p.key = prev_key;
+            p.count = (std::min)(n_cur, kMaxTargets);
+            for (int i = 0; i < p.count; ++i) p.next[i] = cur[i];
+        }
+        prev_key = cur_key;
+        has_prev = true;
+        const HistEntry& h = hist[slot_of(cur_key)];
+        if (h.key == cur_key && h.count > 0) publish_targets(h.next, h.count);
+    }
+};
+
+PoolWarmState g_warm;
 }  // namespace
 
 void ExpertPool::diag(std::FILE* f) const {
@@ -468,6 +544,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, int first_core,
     if (!generic) {
         g_diag_pool.store(this);
         strata::core::diag_pool_fn().store(&diag_active_pool);
+        g_warm.reset_host();
+        g_warm.owner.store(this, std::memory_order_release);
         // Lazy-grow split buffers: start with 16 native slots (~1.5 MiB vs ~15 MiB upfront) and grow up to
         // kMaxSplitMulti on demand; split_ and split_multi_q2_ are allocated only on Q2_0 paths.
         split_multi_.resize(16);
@@ -505,6 +583,9 @@ std::string ExpertPool::placement_line() const {
 ExpertPool::~ExpertPool() {
     const ExpertPool* self = this;
     g_diag_pool.compare_exchange_strong(self, nullptr);
+    self = this;
+    if (g_warm.owner.compare_exchange_strong(self, nullptr, std::memory_order_acq_rel))
+        g_warm.reset_host();
     stop_.store(true, std::memory_order_release);
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
@@ -526,6 +607,7 @@ void ExpertPool::publish() {
 
 void ExpertPool::worker(int id) {
     uint32_t seen = 0;
+    uint64_t warm_seen = 0;
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction.  Counting only
     // on the RETURN from a drain leaves `parked_` at 0 until each worker has finished one batch, and the first
     // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
@@ -549,6 +631,44 @@ void ExpertPool::worker(int id) {
         const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
+            if (n_ > 0 && g_warm.owner.load(std::memory_order_relaxed) == this) {
+                const uint64_t s1 = g_warm.seq.load(std::memory_order_acquire);
+                if (s1 != warm_seen && s1 != 0 && (s1 & 1u) == 0) {
+                    const int lc = g_warm.count;
+                    WarmTarget local[PoolWarmState::kMaxTargets];
+                    const int m = (std::min)(lc, PoolWarmState::kMaxTargets);
+                    for (int ti = 0; ti < m; ++ti) local[ti] = g_warm.targets[ti];
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (g_warm.seq.load(std::memory_order_acquire) == s1) {
+                        warm_seen = s1;
+                        size_t warmed = 0;
+                        bool aborted = false;
+                        for (int ti = 0; ti < m && warmed < PoolWarmState::kPerWorkerBudget && !aborted; ++ti) {
+                            const uint8_t* base = local[ti].ptr;
+                            const size_t total = local[ti].bytes;
+                            if (base == nullptr || total == 0) continue;
+                            const size_t n_pages =
+                                (total + PoolWarmState::kPageBytes - 1) / PoolWarmState::kPageBytes;
+                            for (size_t pg = (size_t) id;
+                                 pg < n_pages && warmed < PoolWarmState::kPerWorkerBudget; pg += (size_t) n_) {
+                                if (epoch_.load(std::memory_order_acquire) != seen ||
+                                    stop_.load(std::memory_order_relaxed) ||
+                                    g_warm.seq.load(std::memory_order_relaxed) != s1) {
+                                    aborted = true;
+                                    break;
+                                }
+                                const size_t off = pg * PoolWarmState::kPageBytes;
+                                const size_t len = (std::min)(PoolWarmState::kPageBytes, total - off);
+                                const char* p = reinterpret_cast<const char*>(base + off);
+                                for (size_t b = 0; b < len; b += PoolWarmState::kLineBytes)
+                                    _mm_prefetch(p + b, _MM_HINT_T2);
+                                warmed += len;
+                            }
+                        }
+                        if (aborted) continue;
+                    }
+                }
+            }
             if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
                 const uint64_t now = __rdtsc();
                 const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
@@ -869,6 +989,12 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
     run_phase(2, n * parts_b_);
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    {
+        WarmTarget wt[PoolWarmState::kMaxTargets];
+        const int m = (std::min)(n, PoolWarmState::kMaxTargets);
+        for (int e = 0; e < m; ++e) wt[e] = {jobs[e].blob, (size_t) BLOB};
+        g_warm.on_batch_done(this, wt, m);
+    }
 }
 
 int ExpertPool::phase_tasks(int64_t rows) const {
@@ -914,6 +1040,12 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     multi_bytes += (int64_t) n * (int64_t) BLOB;
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    {
+        WarmTarget wt[PoolWarmState::kMaxTargets];
+        const int m = (std::min)(n, PoolWarmState::kMaxTargets);
+        for (int e = 0; e < m; ++e) wt[e] = {jobs[e].blob, (size_t) BLOB};
+        g_warm.on_batch_done(this, wt, m);
+    }
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
@@ -975,6 +1107,15 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         multi_bytes += (int64_t) (jobs[e].fmt != nullptr ? jobs[e].fmt->bytes : f.bytes);
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    {
+        WarmTarget wt[PoolWarmState::kMaxTargets];
+        const int m = (std::min)(n, PoolWarmState::kMaxTargets);
+        for (int e = 0; e < m; ++e) {
+            const size_t sz = (size_t) (jobs[e].fmt != nullptr ? jobs[e].fmt->bytes : f.bytes);
+            wt[e] = {jobs[e].blob, sz};
+        }
+        g_warm.on_batch_done(this, wt, m);
+    }
 }
 
 void ExpertPool::run(ExpertJob* jobs, int n) {

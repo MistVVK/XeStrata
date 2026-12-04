@@ -1325,7 +1325,7 @@ struct FusedGrUpMixKernel {
             if (t < T) {
                 const int64_t out_i = t * N + (d_sg + cc);
                 const float val = mix_acc[i] * (1.0f / (float) HC);
-                mixed[out_i] = val;
+                if (mixed != nullptr) mixed[out_i] = val;
                 if (mixed16 != nullptr) {
                     const uint16_t hb = bf16_from_f32(val);
                     mixed16[out_i] = hb;

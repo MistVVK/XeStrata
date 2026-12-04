@@ -37,6 +37,40 @@ constexpr double kStaleRounds = 300.0;
 // drafts must have of holding for a size whose cost is only guessed to be tried (as chain()'s 0.6 for a lookup)
 constexpr double kDraftPrior = 0.7;
 constexpr double kProbeHeld = 0.5;
+constexpr double kSoloGuardFloor = 0.99;    // retreat to Solo (T=1) when speculative tok/ms < 99% of Solo reference
+constexpr double kSoloGuardMinRounds = 8.0; // speculative rounds required before the Solo guard can engage
+constexpr int kExplorePeriod = 250;         // 0.4% (1/250) periodic +1 probe against censored-bandit narrow lock-in
+constexpr double kMonoBlendPriorN = 6.0;    // prior sample weight for parametric model vs per-width EWMA
+constexpr double kMonoHuberFloorMs = 0.25;  // minimum Huber residual clip (ms)
+constexpr double kMonoHuberRel = 0.35;      // relative Huber residual clip (fraction of predicted ms)
+
+// Weighted Pool Adjacent Violators Algorithm (PAVA): exact L2 projection onto monotone non-decreasing sequences.
+void pava_nondecreasing(const double* val, const double* wt, int n, double* out) {
+    double blk_v[DraftPolicy::kMaxT];
+    double blk_w[DraftPolicy::kMaxT];
+    int blk_c[DraftPolicy::kMaxT];
+    int nb = 0;
+    for (int i = 0; i < n; ++i) {
+        double v = val[i];
+        double w = wt[i] > 0.0 ? wt[i] : 1.0;
+        int c = 1;
+        while (nb > 0 && blk_v[nb - 1] > v) {
+            const double nw = blk_w[nb - 1] + w;
+            v = (blk_v[nb - 1] * blk_w[nb - 1] + v * w) / nw;
+            w = nw;
+            c += blk_c[nb - 1];
+            --nb;
+        }
+        blk_v[nb] = v;
+        blk_w[nb] = w;
+        blk_c[nb] = c;
+        ++nb;
+    }
+    int pos = 0;
+    for (int b = 0; b < nb; ++b) {
+        for (int j = 0; j < blk_c[b]; ++j) out[pos++] = blk_v[b];
+    }
+}
 
 // Price a table whose sizes were not all reached by real rounds.  A wider window cannot cost less than a narrower
 // one: a size without real rounds is priced on the straight line between the nearest real sizes around it, and the
@@ -267,7 +301,7 @@ std::string draft_costs_key(int argc, char** argv, const std::string& devices, c
 // ---------------------------------------------------------------------------------------------------- DraftPolicy
 
 DraftPolicy::DraftPolicy(int max_t, double margin)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin) {
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), mono_policy_(mono_policy_enabled()) {
     const char* v = strata::env_get("SPEC_COST");
     if (v == nullptr || v[0] == '\0' || v[0] == 'a' || v[0] == 'A')
         mode_ = Mode::kAuto;
@@ -276,6 +310,13 @@ DraftPolicy::DraftPolicy(int max_t, double margin)
     const FixedEnv& f = fixed_env();
     if (f.on)
         for (int k = 0; k < kCtxBuckets; ++k) set_fixed_costs(f.n > 0 ? f.ms : nullptr, f.n, k);
+}
+
+bool DraftPolicy::mono_policy_enabled() noexcept { return true; }
+
+double DraftPolicy::verify_phi(int verify_rows) noexcept {
+    if (verify_rows <= 1) return 0.0;
+    return std::pow(static_cast<double>(verify_rows - 1), 0.85);
 }
 
 int DraftPolicy::ctx_bucket(int64_t pos) { return pos < 6144 ? 0 : pos < 24576 ? 1 : 2; }
@@ -303,7 +344,10 @@ void DraftPolicy::fill_bucket(int b) {
                 // a guess the bucket's own rounds soon replace; a fixed table's copy is fixed too
                 cost_n_[b][t] = fixed_ ? cost_n_[o][t] : std::min(cost_n_[o][t], 1.0);
                 last_[b][t] = last_[o][t];
+                mono_cost_[b][t] = mono_cost_[o][t];
             }
+            mono_[b] = mono_[o];
+            if (!fixed_) mono_[b].n = std::min(mono_[o].n, 1.0);
             return;
         }
 }
@@ -320,6 +364,75 @@ void DraftPolicy::add_cost(int t, double round_ms) {
     last_[bk_][t] = rounds_;
 }
 
+void DraftPolicy::update_mono_model(int b, int verify_rows, int draft_steps, double round_ms) {
+    if (!mono_policy_ || fixed_ || !(round_ms > 0.0) || !std::isfinite(round_ms)) return;
+    const int B = std::clamp(verify_rows, 1, kCopyMaxRows);
+    const int d = std::max(0, draft_steps);
+    const double phi = verify_phi(B);
+    MonoCycleModel& m = mono_[(size_t) b];
+    if (m.n <= 0.0) {
+        const double shape = B <= kMaxT ? kShape[B] : (kShape[kMaxT] + 0.35 * static_cast<double>(B - kMaxT));
+        m.t_base = std::max(1e-3, round_ms / std::max(1.0, shape));
+        const double rem = std::max(0.0, round_ms - m.t_base);
+        const double denom = phi + 0.25 * static_cast<double>(d);
+        if (denom > 0.0) {
+            m.t_verify = rem / denom;
+            m.t_draft = 0.25 * m.t_verify;
+        } else {
+            m.t_verify = 0.15 * m.t_base;
+            m.t_draft = 0.0;
+        }
+        m.n = 1.0;
+    } else {
+        const double dd = static_cast<double>(d);
+        const double pred = m.t_base + dd * m.t_draft + phi * m.t_verify;
+        const double res = round_ms - pred;
+        const double delta = std::max(kMonoHuberFloorMs, kMonoHuberRel * std::max(1e-3, pred));
+        const double clipped = std::clamp(res, -delta, delta);
+        const double norm2 = 1.0 + dd * dd + phi * phi;
+        const double eta = std::max(0.06, 1.0 / (m.n + 2.0));
+        const double step = eta * clipped / norm2;
+        m.t_base = std::max(1e-3, m.t_base + step);
+        m.t_draft = std::max(0.0, m.t_draft + step * dd);
+        m.t_verify = std::max(0.0, m.t_verify + step * phi);
+        m.n += 1.0;
+    }
+    rebuild_mono_table(b);
+}
+
+void DraftPolicy::rebuild_mono_table(int b) {
+    const MonoCycleModel& m = mono_[(size_t) b];
+    if (m.n <= 0.0) return;
+    double raw[kMaxT] = {};
+    double wt[kMaxT] = {};
+    for (int t = 1; t <= kMaxT; ++t) {
+        const double param = m.t_base + static_cast<double>(t - 1) * m.t_draft + verify_phi(t) * m.t_verify;
+        const double nt = cost_n_[(size_t) b][(size_t) t];
+        const double cw = (nt > 0.0 && cost_[(size_t) b][(size_t) t] > 0.0) ? (nt / (nt + kMonoBlendPriorN)) : 0.0;
+        raw[t - 1] = cw > 0.0 ? ((1.0 - cw) * param + cw * cost_[(size_t) b][(size_t) t]) : param;
+        wt[t - 1] = nt + kMonoBlendPriorN;
+    }
+    double mono_out[kMaxT];
+    pava_nondecreasing(raw, wt, kMaxT, mono_out);
+    for (int t = 1; t <= kMaxT; ++t) {
+        mono_cost_[(size_t) b][(size_t) t] = std::max(1e-3, mono_out[t - 1]);
+    }
+}
+
+double DraftPolicy::cycle_time_ms(int verify_rows, int draft_steps) const {
+    const int B = std::clamp(verify_rows, 1, kCopyMaxRows);
+    const int d = draft_steps >= 0 ? draft_steps : (B - 1);
+    const MonoCycleModel& m = mono_[(size_t) bk_];
+    if (!mono_policy_ || fixed_ || m.n <= 0.0) {
+        return B <= kMaxT ? cost_ms(B) : wide_cost_ms(B);
+    }
+    return std::max(1e-3, m.t_base + static_cast<double>(d) * m.t_draft + verify_phi(B) * m.t_verify);
+}
+
+void DraftPolicy::observe_cycle(int verify_rows, int draft_steps, double round_ms) {
+    update_mono_model(bk_, verify_rows, draft_steps, round_ms);
+}
+
 int DraftPolicy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
 }
@@ -331,6 +444,7 @@ double DraftPolicy::lookup_rate(int match) const {
 
 double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
+    if (!fixed_ && mono_policy_ && mono_[bk_].n > 0.0 && mono_cost_[bk_][t] > 0.0) return mono_cost_[bk_][t];
     if (cost_n_[bk_][t] > 0) return cost_[bk_][t];
     // scale from the nearest measured size below: a round's fixed part flattens the measured curve at its small end,
     // and scaled from there the wider sizes came out too dear to be tried (Gyro-M on the RX 9060 XT: 46 ms at one
@@ -349,6 +463,25 @@ double DraftPolicy::cost_ms(int t) const {
 }
 
 bool DraftPolicy::stale(int t) const { return !fixed_ && cost_n_[bk_][t] > 0 && rounds_ - last_[bk_][t] > kStaleRounds; }
+
+bool DraftPolicy::solo_guarded() const {
+    if (fixed_ || cost_n_[bk_][1] < kProbes || !(cost_[bk_][1] > 0.0) || spec_n_[bk_] < kSoloGuardMinRounds)
+        return false;
+    return spec_rate_[bk_] < (1.0 / cost_[bk_][1]) * kSoloGuardFloor;
+}
+
+bool DraftPolicy::explore_probe() const {
+    if (fixed_ || rounds_ < (double) kExplorePeriod) return false;
+    return ((uint64_t) rounds_ % (uint64_t) kExplorePeriod) == 0u;
+}
+
+void DraftPolicy::observe_spec_rate(int t, int accepted, double round_ms) {
+    if (fixed_ || t < 2 || !(round_ms > 0.0)) return;
+    const double rate = (double) (std::max(0, accepted) + 1) / round_ms;
+    const double alpha = spec_n_[bk_] > 0.0 ? std::max(kCostAlpha, 1.0 / (spec_n_[bk_] + 1.0)) : 1.0;
+    spec_rate_[bk_] = spec_n_[bk_] > 0.0 ? (1.0 - alpha) * spec_rate_[bk_] + alpha * rate : rate;
+    spec_n_[bk_] += 1.0;
+}
 
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
@@ -428,6 +561,7 @@ void DraftPolicy::observe_wide(bool is_copy, int rows, int accepted, int match, 
                 ? (1.0 - alpha) * wide_cost_[bk_][tier] + alpha * scaled
                 : scaled;
             wide_n_[bk_][tier] += 1.0;
+            update_mono_model(bk_, rows, is_copy ? 0 : (rows - 1), round_ms);
         }
         rounds_ += 1.0;
         if (is_copy) {
@@ -453,7 +587,8 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
     if (lookup_k <= 0) return p;
-    const double base = mtp_tokens(p.t) / cost_ms(p.t);
+    const double mtp_base = mtp_tokens(p.t) / cost_ms(p.t);
+    const double base = (solo_guarded() && cost_[bk_][1] > 0.0) ? std::max(mtp_base, 1.0 / cost_[bk_][1]) : mtp_base;
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
@@ -482,7 +617,11 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
-    if (round_ms > 0) add_cost(t, round_ms);
+    if (round_ms > 0) {
+        add_cost(t, round_ms);
+        update_mono_model(bk_, t, lookup ? 0 : (t - 1), round_ms);
+        observe_spec_rate(t, accepted, round_ms);
+    }
     rounds_ += 1.0;
     if (lookup) {
         const int b = bucket(match);
@@ -534,6 +673,9 @@ bool DraftPolicy::mtp_step_pays(int t, double held, double q, double expected) c
 
 int DraftPolicy::mtp_window(const float* probs, int max_t) const {
     max_t = std::clamp(max_t, 1, max_t_);
+    if (solo_guarded()) {
+        return (explore_probe() && max_t >= 2 && draft_q(probs[0]) > 0.0) ? 2 : 1;
+    }
     int t = 1;
     double held = 1.0, expected = 1.0;
     while (t < max_t) {
@@ -543,12 +685,16 @@ int DraftPolicy::mtp_window(const float* probs, int max_t) const {
         held *= q;
         ++t;
     }
+    if (t < max_t && explore_probe() && draft_q(probs[t - 1]) > 0.0) ++t;
     return t;
 }
 
 bool DraftPolicy::mtp_extend(const float* probs, int n, int max_t) const {
     max_t = std::clamp(max_t, 1, max_t_);
     if (n < 0 || n + 1 >= max_t) return false;
+    if (solo_guarded()) {
+        return explore_probe() && n == 0 && max_t >= 2;
+    }
     double held = 1.0, expected = 1.0;
     for (int t = 1; t <= n; ++t) {   // the drafts made must pay first, each at its own probability
         const double q = draft_q(probs[t - 1]);
@@ -556,7 +702,8 @@ bool DraftPolicy::mtp_extend(const float* probs, int n, int max_t) const {
         expected += held * q;
         held *= q;
     }
-    return mtp_step_pays(n + 1, held, draft_q_mean(), expected);
+    if (mtp_step_pays(n + 1, held, draft_q_mean(), expected)) return true;
+    return explore_probe() && draft_q_mean() > 0.0;
 }
 
 void DraftPolicy::observe_mtp_drafts(const float* probs, int t, int accepted) {
@@ -604,7 +751,11 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
 
 void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
     const int t = std::clamp(t_mtp + k, 1, kMaxT);
-    if (round_ms > 0) add_cost(t, round_ms);
+    if (round_ms > 0) {
+        add_cost(t, round_ms);
+        update_mono_model(bk_, t, std::max(0, t_mtp - 1), round_ms);
+        observe_spec_rate(t, accepted, round_ms);
+    }
     rounds_ += 1.0;
     // the MTP part is an ordinary MTP window as far as its own drafts go
     const int mtp_acc = std::min(accepted, t_mtp - 1);
@@ -729,7 +880,10 @@ void DraftPolicy::take_over_passive() {
             else if (cost_n_[(size_t) k][(size_t) t] > 0 && cost_[(size_t) k][(size_t) t] > 0.0) v = cost_[(size_t) k][(size_t) t];   // live now
             else {
                 bk_ = k;
+                const bool mp = mono_policy_;
+                mono_policy_ = false;
                 v = cost_ms(t);   // never measured: the policy's own prior, as without a table
+                mono_policy_ = mp;
                 bk_ = bk_was;
             }
             if (!(v > 0.0)) v = t > 1 ? learned_[(size_t) k][(size_t) t - 1] : 1.0;
@@ -1023,6 +1177,155 @@ void HybridDraftController::observe(DraftPolicy& policy, const Decision& dec, in
         copy_streak_ = 0;
         row_cap_ = DraftPolicy::kMaxT;
     }
+}
+
+// ---------------------------------------------------------------------------------------------------- Multi-slot batch k
+
+namespace {
+
+double expected_tokens_for_k(double q, int k) noexcept {
+    if (k <= 0) return 1.0;
+    if (q <= 0.0) return 1.0;
+    if (q >= 1.0 - 1e-6) return 1.0 + static_cast<double>(k);
+    return (1.0 - std::pow(q, k + 1)) / (1.0 - q);
+}
+
+}  // namespace
+
+double moe_coupon_step_ms(int total_verify, int max_draft_k, const BatchSpecConfig& cfg) noexcept {
+    const int B = std::max(1, total_verify);
+    const int d_max = std::max(0, max_draft_k);
+    const double t_base = std::max(1e-6, cfg.t_base_ms);
+    const double t_draft = std::max(0.0, cfg.t_draft_ms);
+    const double t_moe = std::max(0.0, cfg.t_moe_ms);
+    const double t_attn = std::max(0.0, cfg.t_attn_ms);
+
+    double moe_term = 0.0;
+    if (cfg.n_experts > 0 && cfg.n_active_experts > 0 && cfg.n_active_experts < cfg.n_experts) {
+        const double E = static_cast<double>(cfg.n_experts);
+        const double A = static_cast<double>(cfg.n_active_experts);
+        const double p = A / E;
+        const double u_b = E * (1.0 - std::pow(1.0 - p, B));
+        const double extra_groups = std::max(0.0, u_b - A) / std::max(1.0, A);
+        moe_term = t_moe * extra_groups;
+    } else {
+        moe_term = t_moe * DraftPolicy::verify_phi(B);
+    }
+    return std::max(1e-6, t_base + static_cast<double>(d_max) * t_draft + moe_term +
+                              t_attn * static_cast<double>(B - 1));
+}
+
+std::vector<int> choose_batch_k(const std::vector<double>& slot_q, const BatchSpecConfig& cfg) {
+    const int S = static_cast<int>(slot_q.size());
+    std::vector<int> best_k((size_t) S, 0);
+    if (S <= 0) return best_k;
+    const int k_max = std::max(0, cfg.max_k);
+    if (k_max == 0) return best_k;
+
+    const int max_tot = cfg.max_total_verify > 0 ? std::max(S, cfg.max_total_verify) : (S * (1 + k_max));
+
+    if (!DraftPolicy::mono_policy_enabled()) {
+        // Independent geometric fallback when mono_policy is disabled.
+        const int cap_each = std::min(k_max, std::max(0, (max_tot - S) / S));
+        for (int i = 0; i < S; ++i) {
+            const double q = std::clamp(slot_q[(size_t) i], 0.0, 0.99);
+            const int k = q >= 0.5 ? static_cast<int>(std::floor(q / (1.0 - q))) : 0;
+            best_k[(size_t) i] = std::clamp(k, 0, cap_each);
+        }
+        return best_k;
+    }
+
+    std::vector<double> qv((size_t) S, 0.0);
+    for (int i = 0; i < S; ++i) qv[(size_t) i] = std::clamp(slot_q[(size_t) i], 0.0, 0.999);
+
+    const double h_w = std::clamp(cfg.harmonic_weight, 0.0, 1.0);
+    auto score_alloc = [&](const std::vector<int>& ks, int tot_b, int d_max) {
+        const double step_ms = moe_coupon_step_ms(tot_b, d_max, cfg);
+        double sum_e = 0.0;
+        double sum_inv_e = 0.0;
+        for (int i = 0; i < S; ++i) {
+            const double ei = expected_tokens_for_k(qv[(size_t) i], ks[(size_t) i]);
+            sum_e += ei;
+            sum_inv_e += 1.0 / std::max(1.0, ei);
+        }
+        const double r_sum = sum_e / step_ms;
+        // Scaled harmonic mean S * (S / (step_ms * sum(1/E_i))) has the same units as total tok/ms.
+        const double r_harm_scaled =
+            (static_cast<double>(S) * static_cast<double>(S)) / (step_ms * std::max(1e-9, sum_inv_e));
+        return (1.0 - h_w) * r_sum + h_w * r_harm_scaled;
+    };
+
+    double best_score = score_alloc(best_k, S, 0);
+
+    // Search over synchronized batch draft depth d_max in [1..k_max].
+    // For each d_max, greedily allocate +1 draft token to the slot maximizing marginal blended utility
+    // (exact for concave E_i(k_i) and harmonic-mean weighting 1 / E_i^2).
+    std::vector<int> cur_k((size_t) S, 0);
+    std::vector<double> cur_e((size_t) S, 1.0);
+    std::vector<double> cur_qp((size_t) S, 1.0);  // q_i^(k_i + 1)
+
+    for (int d_max = 1; d_max <= k_max; ++d_max) {
+        std::fill(cur_k.begin(), cur_k.end(), 0);
+        std::fill(cur_e.begin(), cur_e.end(), 1.0);
+        for (int i = 0; i < S; ++i) cur_qp[(size_t) i] = qv[(size_t) i];
+
+        int tot_b = S;
+        int actual_d = 0;
+        const int budget_extra = std::min(max_tot - S, S * d_max);
+        for (int step = 0; step < budget_extra; ++step) {
+            int pick = -1;
+            double best_gain = 0.0;
+            for (int i = 0; i < S; ++i) {
+                if (cur_k[(size_t) i] >= d_max) continue;
+                const double de = cur_qp[(size_t) i];
+                if (de <= 1e-6) continue;
+                // Marginal utility combines total-token gain (de) and harmonic-mean gain (de / (E * (E + de))).
+                const double e0 = cur_e[(size_t) i];
+                const double harm_gain = de / (e0 * (e0 + de));
+                const double gain = (1.0 - h_w) * de + h_w * (static_cast<double>(S) * harm_gain);
+                if (gain > best_gain) {
+                    best_gain = gain;
+                    pick = i;
+                }
+            }
+            if (pick < 0) break;
+            cur_k[(size_t) pick] += 1;
+            cur_e[(size_t) pick] += cur_qp[(size_t) pick];
+            cur_qp[(size_t) pick] *= qv[(size_t) pick];
+            ++tot_b;
+            actual_d = std::max(actual_d, cur_k[(size_t) pick]);
+            const double sc = score_alloc(cur_k, tot_b, actual_d);
+            if (sc > best_score) {
+                best_score = sc;
+                best_k = cur_k;
+            }
+        }
+    }
+    return best_k;
+}
+
+std::vector<int> DraftPolicy::choose_batch_k(const std::vector<double>& slot_q, int max_k, int max_total_verify,
+                                             int n_experts, int n_active_experts) const {
+    BatchSpecConfig cfg;
+    cfg.max_k = std::max(0, max_k);
+    cfg.max_total_verify = std::max(0, max_total_verify);
+    cfg.n_experts = std::max(0, n_experts);
+    cfg.n_active_experts = std::max(0, n_active_experts);
+    const MonoCycleModel& m = mono_[(size_t) bk_];
+    if (mono_policy_ && !fixed_ && m.n > 0.0) {
+        cfg.t_base_ms = m.t_base;
+        cfg.t_draft_ms = m.t_draft;
+        cfg.t_moe_ms = m.t_verify * 0.80;
+        cfg.t_attn_ms = m.t_verify * 0.20;
+    } else {
+        const double c1 = std::max(1e-3, cost_ms(1));
+        const double c2 = std::max(c1, cost_ms(2));
+        cfg.t_base_ms = c1;
+        cfg.t_draft_ms = std::max(0.0, (c2 - c1) * 0.25);
+        cfg.t_moe_ms = std::max(0.0, (c2 - c1) * 0.60);
+        cfg.t_attn_ms = std::max(0.0, (c2 - c1) * 0.15);
+    }
+    return strata::spec::choose_batch_k(slot_q, cfg);
 }
 
 }  // namespace strata::spec

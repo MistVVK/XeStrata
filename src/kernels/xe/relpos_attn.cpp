@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string>
 
 #if defined(__SYCL_DEVICE_ONLY__) && (defined(__NVPTX__) || defined(__AMDGCN__))
@@ -32,6 +33,35 @@ namespace {
 
 constexpr int kMaxDRel = 32;
 constexpr int kMaxSplits = 16;
+
+template <int HD>
+void launch_relpos_split_merge(sycl::queue& q, const float* part_m, const float* part_l, const float* part_o,
+                               const float* gate_buf, float* attn_out, int M, int n_head, int n_splits, void* stream) {
+    const auto ev = q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head * (size_t) HD), sycl::range<2>(1, (size_t) HD)),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, HD)]] RELPOS_REQD_SG {
+            const int m = (int) it.get_group(0);
+            const int head = (int) it.get_group(1);
+            const int d = (int) it.get_local_id(1);
+            const size_t base = ((size_t) m * (size_t) n_head + (size_t) head) * (size_t) n_splits;
+            float gm = -1e30f;
+            for (int sp = 0; sp < n_splits; ++sp) {
+                if (part_l[base + (size_t) sp] > 0.0f) gm = sycl::fmax(gm, part_m[base + (size_t) sp]);
+            }
+            float gl = 0.0f, go = 0.0f;
+            for (int sp = 0; sp < n_splits; ++sp) {
+                const float pl = part_l[base + (size_t) sp];
+                if (pl <= 0.0f) continue;
+                const float w = sycl::native::exp(part_m[base + (size_t) sp] - gm);
+                gl = sycl::fma(pl, w, gl);
+                go = sycl::fma(part_o[(base + (size_t) sp) * HD + (size_t) d], w, go);
+            }
+            const size_t oidx = ((size_t) m * (size_t) n_head + (size_t) head) * HD + (size_t) d;
+            const float val = gl > 0.0f ? (go / gl) : 0.0f;
+            attn_out[oidx] = val / (1.0f + sycl::native::exp(-gate_buf[oidx]));
+        });
+    if (!stream) core::Runtime::get().wait(ev, "relpos_sink_gqa_attn");
+}
 
 struct SplitScratch {
     sycl::queue q_;
@@ -101,7 +131,7 @@ void launch_relpos_split_decode(sycl::queue& q, const float* q_buf, const float*
         sycl::local_accessor<float, 1> sh_o((size_t) 8 * HD, h);
         const sycl::nd_range<2> nr(sycl::range<2>((size_t) M * (size_t) n_head_kv, (size_t) n_splits * 128u),
                                    sycl::range<2>(1, 128u));
-        h.parallel_for(nr, [=](sycl::nd_item<2> it) RELPOS_REQD_SG {
+        h.parallel_for(nr, [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, 128)]] RELPOS_REQD_SG {
             const int g0 = (int) it.get_group(0);
             const int m = g0 / n_head_kv;
             const int kh = g0 - m * n_head_kv;
@@ -211,8 +241,8 @@ void launch_relpos_split_decode(sycl::queue& q, const float* q_buf, const float*
 #pragma unroll
                     for (int g = 0; g < GQA; ++g) {
                         const float mn = sycl::fmax(m_max[g], sc[g]);
-                        const float corr = l_sum[g] > 0.0f ? sycl::exp(m_max[g] - mn) : 0.0f;
-                        const float p = sycl::exp(sc[g] - mn);
+                        const float corr = l_sum[g] > 0.0f ? sycl::native::exp(m_max[g] - mn) : 0.0f;
+                        const float p = sycl::native::exp(sc[g] - mn);
                         l_sum[g] = sycl::fma(l_sum[g], corr, p);
                         m_max[g] = mn;
 #pragma unroll
@@ -237,7 +267,7 @@ void launch_relpos_split_decode(sycl::queue& q, const float* q_buf, const float*
                     float gl = 0.0f, go[DPL] = {};
                     for (int s = 0; s < 8; ++s) {
                         if (sh_l[s] <= 0.0f) continue;
-                        const float w = sycl::exp(sh_m[s] - gm);
+                        const float w = sycl::native::exp(sh_m[s] - gm);
                         gl = sycl::fma(sh_l[s], w, gl);
 #pragma unroll
                         for (int u = 0; u < DPL; ++u) go[u] = sycl::fma(sh_o[(size_t) s * HD + lane_off + u], w, go[u]);
@@ -259,30 +289,322 @@ void launch_relpos_split_decode(sycl::queue& q, const float* q_buf, const float*
         });
     });
 
-    const auto ev = q.parallel_for(
-        sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head * (size_t) HD), sycl::range<2>(1, (size_t) HD)),
-        [=](sycl::nd_item<2> it) RELPOS_REQD_SG {
-            const int m = (int) it.get_group(0);
-            const int head = (int) it.get_group(1);
-            const int d = (int) it.get_local_id(1);
-            const size_t base = ((size_t) m * (size_t) n_head + (size_t) head) * (size_t) n_splits;
-            float gm = -1e30f;
-            for (int sp = 0; sp < n_splits; ++sp) {
-                if (part_l[base + (size_t) sp] > 0.0f) gm = sycl::fmax(gm, part_m[base + (size_t) sp]);
+    launch_relpos_split_merge<HD>(q, part_m, part_l, part_o, gate_buf, attn_out, M, n_head, n_splits, stream);
+}
+
+// Single-KV-Sweep Split-K Verify FlashDecoding (M = 2..31, d_rel <= 16, gqa <= 4, dense/SWA KV).
+// BQ (8 or 16) logical 16-lane sub-groups hold one query token each and cooperatively stage BK=16 FP16 K/V tiles in
+// SLM so every KV entry is loaded once across all BQ tokens and GQA heads while Split-K saturates the GPU.
+template <int HD, int GQA, bool SWA_POW2, int BQ>
+void launch_relpos_split_verify(sycl::queue& q, const float* q_buf, const float* r_buf, const float* rel_proj_pad,
+                                const float* sinks_buf, const float* gate_buf, const sycl::half* k_cache,
+                                const sycl::half* v_cache, const int32_t* slot_ids, const int32_t* pos_buf,
+                                float* attn_out, int M, const RelPosAttnShape& sh, int n_splits, void* stream) {
+    constexpr int kWg = BQ * 16;
+    constexpr int kBk = 16;
+    constexpr int DPL = HD / 16;
+    constexpr int kHd4 = HD / 4;
+    const int n_head = sh.n_head;
+    const int n_head_kv = sh.n_head_kv;
+    const int d_rel = sh.d_rel;
+    const int rel_extent = sh.rel_extent;
+    const int rel_stride = rel_extent + 1;
+    const int is_swa = sh.is_swa;
+    const int swa_win = sh.swa_win;
+    const int kv_stride = sh.kv_stride;
+    const int swa_mask = kv_stride - 1;
+    const size_t kv_row_stride = (size_t) n_head_kv * HD;
+    const float scale = 1.0f / std::sqrt((float) HD);
+    const size_t m_tiles = (size_t) ((M + BQ - 1) / BQ);
+
+    float* part_m = nullptr;
+    float* part_l = nullptr;
+    float* part_o = nullptr;
+    if (n_splits > 1) {
+        const size_t n_slots_ml = (size_t) M * (size_t) n_head * (size_t) n_splits;
+        const size_t need = n_slots_ml * (size_t) (2 + HD);
+        auto& scratch = core::Runtime::of_queue(q).queue_item<SplitScratch>(q);
+        scratch.ensure(need);
+        part_m = scratch.buf;
+        part_l = part_m + n_slots_ml;
+        part_o = part_l + n_slots_ml;
+    }
+
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::vec<sycl::half, 4>, 1> sh_k((size_t) kBk * kHd4, h);
+        sycl::local_accessor<sycl::vec<sycl::half, 4>, 1> sh_v((size_t) kBk * kHd4, h);
+        sycl::local_accessor<int32_t, 1> sh_meta(6, h);  // [slot0, unif, k_min, k_max, pmin, max_len]
+        const sycl::nd_range<2> nr(sycl::range<2>(m_tiles * (size_t) n_head_kv, (size_t) n_splits * (size_t) kWg),
+                                   sycl::range<2>(1, (size_t) kWg));
+        h.parallel_for(nr, [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kWg)]] RELPOS_REQD_SG {
+            const int g0 = (int) it.get_group(0);
+            const int mt = g0 / n_head_kv;
+            const int kh = g0 - mt * n_head_kv;
+            const int m0 = mt * BQ;
+            const int mm = sycl::min(BQ, M - m0);
+            const int sp = (int) it.get_group(1);
+            const int tid = (int) it.get_local_id(1);
+            const int sg_idx = tid >> 4;
+            const int lane = tid & 15;
+            const sycl::sub_group sg = it.get_sub_group();
+            const bool m_live = sg_idx < mm;
+            const int m = m0 + (m_live ? sg_idx : 0);
+            const int my_slot = slot_ids[m];
+            const int my_qpos = pos_buf[m];
+
+            if (tid == 0) {
+                const int s0 = slot_ids[m0];
+                int unif = 1;
+                int pmin = pos_buf[m0], pmax = pos_buf[m0];
+                int max_len = (pmax + 1) - (is_swa ? sycl::max(0, pmax - swa_win + 1) : 0);
+                for (int i = 1; i < mm; ++i) {
+                    if (slot_ids[m0 + i] != s0) unif = 0;
+                    const int p = pos_buf[m0 + i];
+                    if (p < pmin) pmin = p;
+                    if (p > pmax) pmax = p;
+                    const int l = (p + 1) - (is_swa ? sycl::max(0, p - swa_win + 1) : 0);
+                    if (l > max_len) max_len = l;
+                }
+                sh_meta[0] = s0;
+                sh_meta[1] = unif;
+                sh_meta[2] = is_swa ? sycl::max(0, pmin - swa_win + 1) : 0;
+                sh_meta[3] = pmax + 1;
+                sh_meta[4] = pmin;
+                sh_meta[5] = max_len;
             }
-            float gl = 0.0f, go = 0.0f;
-            for (int sp = 0; sp < n_splits; ++sp) {
-                const float pl = part_l[base + (size_t) sp];
-                if (pl <= 0.0f) continue;
-                const float w = sycl::exp(part_m[base + (size_t) sp] - gm);
-                gl = sycl::fma(pl, w, gl);
-                go = sycl::fma(part_o[(base + (size_t) sp) * HD + (size_t) d], w, go);
+            sycl::group_barrier(it.get_group());
+
+            const int h_base = kh * GQA;
+            const bool unif_slot = sh_meta[1] != 0;
+            int sp_start = sh_meta[2];
+            int sp_end = sh_meta[3];
+            if (unif_slot) {
+                const int len = sp_end - sp_start;
+                if (len <= 64) {
+                    if (sp > 0) sp_start = sp_end;
+                } else {
+                    const int chunk = (len + n_splits - 1) / n_splits;
+                    sp_start = sh_meta[2] + sp * chunk;
+                    sp_end = sycl::min(sh_meta[3], sp_start + chunk);
+                }
+                if (sp > 0 && sp_start >= sp_end) {
+                    if (m_live && lane < GQA) {
+                        const size_t pidx = ((size_t) m * (size_t) n_head + (size_t) (h_base + lane)) *
+                                                (size_t) n_splits +
+                                            (size_t) sp;
+                        part_m[pidx] = -1e30f;
+                        part_l[pidx] = 0.0f;
+                    }
+                    return;
+                }
             }
-            const size_t oidx = ((size_t) m * (size_t) n_head + (size_t) head) * HD + (size_t) d;
-            const float val = gl > 0.0f ? (go / gl) : 0.0f;
-            attn_out[oidx] = val / (1.0f + sycl::exp(-gate_buf[oidx]));
+
+            const size_t lane_off = (size_t) lane * DPL;
+            const size_t lane_v4 = (size_t) lane * (DPL / 4);
+            float qv[GQA][DPL], o_acc[GQA][DPL];
+            float r_lane[GQA], m_max[GQA], l_sum[GQA];
+            const bool fold_sink = (sp == 0);
+#pragma unroll
+            for (int g = 0; g < GQA; ++g) {
+                const int head = h_base + g;
+                r_lane[g] = (lane < d_rel) ? r_buf[((size_t) m * (size_t) n_head + (size_t) head) * (size_t) d_rel +
+                                                   (size_t) lane]
+                                           : 0.0f;
+                const float* qp = q_buf + ((size_t) m * (size_t) n_head + (size_t) head) * HD + lane_off;
+#pragma unroll
+                for (int u = 0; u < DPL; ++u) {
+                    qv[g][u] = qp[u] * scale;
+                    o_acc[g][u] = 0.0f;
+                }
+                m_max[g] = fold_sink ? sinks_buf[(size_t) m * (size_t) n_head + (size_t) head] : -1e30f;
+                l_sum[g] = fold_sink ? 1.0f : 0.0f;
+            }
+            const float* rel_row = rel_proj_pad + ((lane < d_rel) ? (size_t) lane * (size_t) rel_stride : 0u);
+
+            if (unif_slot) {
+                const int slot0 = sh_meta[0];
+                const int pmin_tile = sh_meta[4];
+                const size_t slot_base = (size_t) slot0 * (size_t) kv_stride;
+                const sycl::half* k_base = k_cache + slot_base * kv_row_stride + (size_t) kh * HD;
+                const sycl::half* v_base = v_cache + slot_base * kv_row_stride + (size_t) kh * HD;
+
+                for (int k0 = sp_start; k0 < sp_end; k0 += kBk) {
+                    const int bk_cur = sycl::min(kBk, sp_end - k0);
+                    const int tot_v4 = bk_cur * kHd4;
+                    for (int idx = tid; idx < tot_v4; idx += kWg) {
+                        const int j = idx / kHd4;
+                        const int c4 = idx & (kHd4 - 1);
+                        const int kk = k0 + j;
+                        int kidx = kk;
+                        if (is_swa) {
+                            if constexpr (SWA_POW2) kidx = kk & swa_mask;
+                            else kidx = kk % kv_stride;
+                        }
+                        const size_t off = (size_t) kidx * kv_row_stride + (size_t) c4 * 4u;
+                        sh_k[idx] = *reinterpret_cast<const sycl::vec<sycl::half, 4>*>(k_base + off);
+                        sh_v[idx] = *reinterpret_cast<const sycl::vec<sycl::half, 4>*>(v_base + off);
+                    }
+                    sycl::group_barrier(it.get_group());
+
+                    const bool rel_active = (pmin_tile - (k0 + bk_cur - 1)) < rel_extent;
+                    for (int j = 0; j < bk_cur; ++j) {
+                        const int kk = k0 + j;
+                        const bool valid = m_live && (kk <= my_qpos) && (!is_swa || (my_qpos - kk < swa_win));
+                        const size_t row_v4 = (size_t) j * kHd4 + lane_v4;
+                        float kreg[DPL];
+#pragma unroll
+                        for (int u4 = 0; u4 < DPL / 4; ++u4) {
+                            const auto kv4 = sh_k[row_v4 + (size_t) u4];
+                            kreg[u4 * 4 + 0] = (float) kv4[0];
+                            kreg[u4 * 4 + 1] = (float) kv4[1];
+                            kreg[u4 * 4 + 2] = (float) kv4[2];
+                            kreg[u4 * 4 + 3] = (float) kv4[3];
+                        }
+                        float sc[GQA];
+#pragma unroll
+                        for (int g = 0; g < GQA; ++g) {
+                            float dt = 0.0f;
+#pragma unroll
+                            for (int u = 0; u < DPL; ++u) dt = sycl::fma(qv[g][u], kreg[u], dt);
+                            sc[g] = lane16_sum(sg, dt);
+                        }
+                        if (rel_active) {
+                            const int dist = sycl::min(sycl::max(0, my_qpos - kk), rel_extent);
+                            const float rv = rel_row[dist];
+#pragma unroll
+                            for (int g = 0; g < GQA; ++g) sc[g] += lane16_sum(sg, r_lane[g] * rv);
+                        }
+                        if (valid) {
+                            float vreg[DPL];
+#pragma unroll
+                            for (int u4 = 0; u4 < DPL / 4; ++u4) {
+                                const auto vv4 = sh_v[row_v4 + (size_t) u4];
+                                vreg[u4 * 4 + 0] = (float) vv4[0];
+                                vreg[u4 * 4 + 1] = (float) vv4[1];
+                                vreg[u4 * 4 + 2] = (float) vv4[2];
+                                vreg[u4 * 4 + 3] = (float) vv4[3];
+                            }
+#pragma unroll
+                            for (int g = 0; g < GQA; ++g) {
+                                const float mn = sycl::fmax(m_max[g], sc[g]);
+                                const float corr = l_sum[g] > 0.0f ? sycl::native::exp(m_max[g] - mn) : 0.0f;
+                                const float p = sycl::native::exp(sc[g] - mn);
+                                l_sum[g] = sycl::fma(l_sum[g], corr, p);
+                                m_max[g] = mn;
+#pragma unroll
+                                for (int u = 0; u < DPL; ++u) o_acc[g][u] = sycl::fma(p, vreg[u], o_acc[g][u] * corr);
+                            }
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                }
+            } else {
+                const int my_k_start = is_swa ? sycl::max(0, my_qpos - swa_win + 1) : 0;
+                const int my_k_end = my_qpos + 1;
+                const int my_len = my_k_end - my_k_start;
+                int my_sp_start = my_k_start;
+                int my_sp_end = my_k_end;
+                if (my_len <= 64) {
+                    if (sp > 0) my_sp_start = my_k_end;
+                } else {
+                    const int chunk = (my_len + n_splits - 1) / n_splits;
+                    my_sp_start = my_k_start + sp * chunk;
+                    my_sp_end = sycl::min(my_k_end, my_sp_start + chunk);
+                }
+                const int tile_max_len = sh_meta[5];
+                const int max_steps =
+                    (tile_max_len <= 64) ? (sp == 0 ? tile_max_len : 0) : ((tile_max_len + n_splits - 1) / n_splits);
+                const size_t slot_base = (size_t) my_slot * (size_t) kv_stride;
+                const sycl::half* k_slot = k_cache + slot_base * kv_row_stride + (size_t) kh * HD + lane_off;
+                const sycl::half* v_slot = v_cache + slot_base * kv_row_stride + (size_t) kh * HD + lane_off;
+                for (int step = 0; step < max_steps; ++step) {
+                    const int kk = sycl::min(my_sp_start + step, sycl::max(my_k_start, my_sp_end - 1));
+                    const bool valid = m_live && (my_sp_start + step < my_sp_end);
+                    int kidx = kk;
+                    if (is_swa) {
+                        if constexpr (SWA_POW2) kidx = kk & swa_mask;
+                        else kidx = kk % kv_stride;
+                    }
+                    const size_t kv_off = (size_t) kidx * kv_row_stride;
+                    const sycl::half* kp = k_slot + kv_off;
+                    float kreg[DPL];
+#pragma unroll
+                    for (int u = 0; u < DPL; u += 4) {
+                        const auto kv4 = *reinterpret_cast<const sycl::vec<sycl::half, 4>*>(kp + u);
+                        kreg[u + 0] = (float) kv4[0];
+                        kreg[u + 1] = (float) kv4[1];
+                        kreg[u + 2] = (float) kv4[2];
+                        kreg[u + 3] = (float) kv4[3];
+                    }
+                    const int dist = sycl::min(sycl::max(0, my_qpos - kk), rel_extent);
+                    const float rv = rel_row[dist];
+                    float sc[GQA];
+#pragma unroll
+                    for (int g = 0; g < GQA; ++g) {
+                        float dt = 0.0f;
+#pragma unroll
+                        for (int u = 0; u < DPL; ++u) dt = sycl::fma(qv[g][u], kreg[u], dt);
+                        sc[g] = lane16_sum(sg, dt) + lane16_sum(sg, r_lane[g] * rv);
+                    }
+                    if (valid) {
+                        const sycl::half* vp = v_slot + kv_off;
+                        float vreg[DPL];
+#pragma unroll
+                        for (int u = 0; u < DPL; u += 4) {
+                            const auto vv4 = *reinterpret_cast<const sycl::vec<sycl::half, 4>*>(vp + u);
+                            vreg[u + 0] = (float) vv4[0];
+                            vreg[u + 1] = (float) vv4[1];
+                            vreg[u + 2] = (float) vv4[2];
+                            vreg[u + 3] = (float) vv4[3];
+                        }
+#pragma unroll
+                        for (int g = 0; g < GQA; ++g) {
+                            const float mn = sycl::fmax(m_max[g], sc[g]);
+                            const float corr = l_sum[g] > 0.0f ? sycl::native::exp(m_max[g] - mn) : 0.0f;
+                            const float p = sycl::native::exp(sc[g] - mn);
+                            l_sum[g] = sycl::fma(l_sum[g], corr, p);
+                            m_max[g] = mn;
+#pragma unroll
+                            for (int u = 0; u < DPL; ++u) o_acc[g][u] = sycl::fma(p, vreg[u], o_acc[g][u] * corr);
+                        }
+                    }
+                }
+            }
+
+            if (m_live) {
+                if (n_splits == 1) {
+#pragma unroll
+                    for (int g = 0; g < GQA; ++g) {
+                        const int head = h_base + g;
+                        const float il = l_sum[g] > 0.0f ? (1.0f / l_sum[g]) : 0.0f;
+                        const float* gp = gate_buf + ((size_t) m * (size_t) n_head + (size_t) head) * HD + lane_off;
+                        float* op = attn_out + ((size_t) m * (size_t) n_head + (size_t) head) * HD + lane_off;
+#pragma unroll
+                        for (int u = 0; u < DPL; ++u) op[u] = (o_acc[g][u] * il) / (1.0f + sycl::native::exp(-gp[u]));
+                    }
+                } else {
+#pragma unroll
+                    for (int g = 0; g < GQA; ++g) {
+                        const size_t pidx = ((size_t) m * (size_t) n_head + (size_t) (h_base + g)) * (size_t) n_splits +
+                                            (size_t) sp;
+                        if (lane == 0) {
+                            part_m[pidx] = m_max[g];
+                            part_l[pidx] = l_sum[g];
+                        }
+                        float* dst = part_o + pidx * HD + lane_off;
+#pragma unroll
+                        for (int u = 0; u < DPL; ++u) dst[u] = o_acc[g][u];
+                    }
+                }
+            }
         });
-    if (!stream) core::Runtime::get().wait(ev, "relpos_sink_gqa_attn");
+    });
+
+    if (n_splits > 1) {
+        launch_relpos_split_merge<HD>(q, part_m, part_l, part_o, gate_buf, attn_out, M, n_head, n_splits, stream);
+    } else if (!stream) {
+        core::Runtime::get().wait(ev, "relpos_sink_gqa_attn");
+    }
 }
 
 // Prefill Shared-KV Multi-Query Tiled FlashAttention: 8 query tokens x GQA heads share BK=16 FP16 K/V tiles in SLM.
@@ -313,7 +635,7 @@ void launch_relpos_prefill_tiled(sycl::queue& q, const float* q_buf, const float
         sycl::local_accessor<sycl::vec<sycl::half, 4>, 1> sh_v((size_t) kBk * kHd4, h);
         sycl::local_accessor<int32_t, 1> sh_meta(5, h);  // [slot0, uniform_slot, k_min, k_max, pmin]
         const sycl::nd_range<2> nr(sycl::range<2>(m_tiles, (size_t) n_head_kv * 128u), sycl::range<2>(1, 128u));
-        h.parallel_for(nr, [=](sycl::nd_item<2> it) RELPOS_REQD_SG {
+        h.parallel_for(nr, [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, 128)]] RELPOS_REQD_SG {
             const int m0 = (int) it.get_group(0) * kBq;
             const int mm = sycl::min(kBq, M - m0);
             const int kh = (int) it.get_group(1);
@@ -434,8 +756,8 @@ void launch_relpos_prefill_tiled(sycl::queue& q, const float* q_buf, const float
 #pragma unroll
                             for (int g = 0; g < GQA; ++g) {
                                 const float mn = sycl::fmax(m_max[g], sc[g]);
-                                const float corr = sycl::exp(m_max[g] - mn);
-                                const float p = sycl::exp(sc[g] - mn);
+                                const float corr = sycl::native::exp(m_max[g] - mn);
+                                const float p = sycl::native::exp(sc[g] - mn);
                                 l_sum[g] = sycl::fma(l_sum[g], corr, p);
                                 m_max[g] = mn;
 #pragma unroll
@@ -496,8 +818,8 @@ void launch_relpos_prefill_tiled(sycl::queue& q, const float* q_buf, const float
 #pragma unroll
                         for (int g = 0; g < GQA; ++g) {
                             const float mn = sycl::fmax(m_max[g], sc[g]);
-                            const float corr = sycl::exp(m_max[g] - mn);
-                            const float p = sycl::exp(sc[g] - mn);
+                            const float corr = sycl::native::exp(m_max[g] - mn);
+                            const float p = sycl::native::exp(sc[g] - mn);
                             l_sum[g] = sycl::fma(l_sum[g], corr, p);
                             m_max[g] = mn;
 #pragma unroll
@@ -515,7 +837,7 @@ void launch_relpos_prefill_tiled(sycl::queue& q, const float* q_buf, const float
                     const float* gp = gate_buf + ((size_t) m * (size_t) n_head + (size_t) head) * HD + lane_off;
                     float* op = attn_out + ((size_t) m * (size_t) n_head + (size_t) head) * HD + lane_off;
 #pragma unroll
-                    for (int u = 0; u < DPL; ++u) op[u] = (o_acc[g][u] * il) / (1.0f + sycl::exp(-gp[u]));
+                    for (int u = 0; u < DPL; ++u) op[u] = (o_acc[g][u] * il) / (1.0f + sycl::native::exp(-gp[u]));
                 }
             }
         });
@@ -551,7 +873,7 @@ void launch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf, 
         sycl::local_accessor<float, 1> sh_o(kShO, h);
         sycl::local_accessor<float, 1> sh_r(kShR, h);
         const sycl::nd_range<2> nr(sycl::range<2>((size_t) M, (size_t) n_head * 128), sycl::range<2>(1, 128));
-        h.parallel_for(nr, [=](sycl::nd_item<2> it) RELPOS_REQD_SG {
+        h.parallel_for(nr, [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, 128)]] RELPOS_REQD_SG {
             const int m = (int) it.get_group(0), head = (int) it.get_group(1);
             const int tid = (int) it.get_local_id(1);
             const int sg_idx = tid >> 4, lane = tid & 15;
@@ -625,8 +947,8 @@ void launch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf, 
 
                 if (live) {
                     const float mn = sycl::fmax(m_max, sc);
-                    const float corr = sycl::exp(m_max - mn);
-                    const float p = sycl::exp(sc - mn);
+                    const float corr = sycl::native::exp(m_max - mn);
+                    const float p = sycl::native::exp(sc - mn);
                     l_sum = sycl::fma(l_sum, corr, p);
                     m_max = mn;
                     const sycl::half* vp = v_slot + kv_off;
@@ -654,7 +976,7 @@ void launch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf, 
                 for (int s = 0; s < 8; ++s) gm = sycl::fmax(gm, sh_m[s]);
                 float gl = 0.0f, go[DPL] = {};
                 for (int s = 0; s < 8; ++s) {
-                    const float w = sycl::exp(sh_m[s] - gm);
+                    const float w = sycl::native::exp(sh_m[s] - gm);
                     gl = sycl::fma(sh_l[s], w, gl);
 #pragma unroll
                     for (int u = 0; u < DPL; ++u) go[u] = sycl::fma(sh_o[(size_t) s * HD + lane_off + u], w, go[u]);
@@ -663,7 +985,7 @@ void launch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf, 
                 const float* gp = gate_buf + ((size_t) m * n_head + head) * HD + lane_off;
                 float* op = attn_out + ((size_t) m * n_head + head) * HD + lane_off;
 #pragma unroll
-                for (int u = 0; u < DPL; ++u) op[u] = (go[u] * il) / (1.0f + sycl::exp(-gp[u]));
+                for (int u = 0; u < DPL; ++u) op[u] = (go[u] * il) / (1.0f + sycl::native::exp(-gp[u]));
             }
         });
     });
@@ -687,6 +1009,34 @@ void dispatch_relpos_gqa_fast(sycl::queue& q, const float* q_buf, const float* r
     }
     const int n_cu = std::max(1, (int) q.get_device().get_info<sycl::info::device::max_compute_units>());
     const int target_wgs = std::clamp(n_cu * 2, 64, 128);
+    if (M >= 2) {
+        if (M <= 8) {
+            const int m_tiles = (M + 7) / 8;
+            const int n_splits = std::clamp(target_wgs / std::max(1, m_tiles * sh.n_head_kv), 1, kMaxSplits);
+            if (pow2) {
+                launch_relpos_split_verify<HD, GQA, true, 8>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf,
+                                                             k_cache, v_cache, slot_ids, pos_buf, attn_out, M, sh,
+                                                             n_splits, stream);
+            } else {
+                launch_relpos_split_verify<HD, GQA, false, 8>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf,
+                                                              k_cache, v_cache, slot_ids, pos_buf, attn_out, M, sh,
+                                                              n_splits, stream);
+            }
+        } else {
+            const int m_tiles = (M + 15) / 16;
+            const int n_splits = std::clamp(target_wgs / std::max(1, m_tiles * sh.n_head_kv), 1, kMaxSplits);
+            if (pow2) {
+                launch_relpos_split_verify<HD, GQA, true, 16>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf,
+                                                              k_cache, v_cache, slot_ids, pos_buf, attn_out, M, sh,
+                                                              n_splits, stream);
+            } else {
+                launch_relpos_split_verify<HD, GQA, false, 16>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf,
+                                                               k_cache, v_cache, slot_ids, pos_buf, attn_out, M, sh,
+                                                               n_splits, stream);
+            }
+        }
+        return;
+    }
     const int n_splits = std::clamp(target_wgs / std::max(1, M * sh.n_head_kv), 1, kMaxSplits);
     if (pow2) {
         launch_relpos_split_decode<HD, GQA, true>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
@@ -737,7 +1087,7 @@ struct RelPosPrefillTcKernel {
     sycl::local_accessor<int32_t, 1> s_meta_acc;
     sycl::local_accessor<float, 1> s_state_acc;
 
-    [[sycl::reqd_sub_group_size(32)]] void operator()(sycl::nd_item<2> it) const {
+    [[sycl::reqd_work_group_size(1, 128), sycl::reqd_sub_group_size(32)]] void operator()(sycl::nd_item<2> it) const {
 #if STRATA_NV_MMA || STRATA_AMD_WMMA
         const int m0 = (int) it.get_group(0) * kBq;
         const int mm = sycl::min(kBq, M - m0);
@@ -849,8 +1199,8 @@ struct RelPosPrefillTcKernel {
                     const int dist = sycl::min(sycl::max(0, my_qpos - kk), rel_extent);
                     const float sc = lane16_sum(sg, dt) + lane16_sum(sg, r_l * rel_row[dist]);
                     const float mn = sycl::fmax(mx, sc);
-                    const float corr = sycl::exp(mx - mn);
-                    const float p = sycl::exp(sc - mn);
+                    const float corr = sycl::native::exp(mx - mn);
+                    const float p = sycl::native::exp(sc - mn);
                     ls = sycl::fma(ls, corr, p);
                     mx = mn;
 #pragma unroll
@@ -861,7 +1211,7 @@ struct RelPosPrefillTcKernel {
 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
                     const float gv = gate_buf[obase + (size_t) u];
-                    attn_out[obase + (size_t) u] = (oa[u] * inv_l) / (1.0f + sycl::exp(-gv));
+                    attn_out[obase + (size_t) u] = (oa[u] * inv_l) / (1.0f + sycl::native::exp(-gv));
                 }
             }
             return;
@@ -925,16 +1275,17 @@ struct RelPosPrefillTcKernel {
             const sycl::half* k_r1 = s_kv + (size_t) (g + 8) * kLd;
 #pragma unroll
             for (int kd = 0; kd < kHd; kd += 16) {
+                const ptrdiff_t k2t = (ptrdiff_t) kd + 2 * (ptrdiff_t) tig;
                 uint32_t a[4] = {
-                    *reinterpret_cast<const uint32_t*>(q_r0 + kd + 2 * tig),
-                    *reinterpret_cast<const uint32_t*>(q_r1 + kd + 2 * tig),
-                    *reinterpret_cast<const uint32_t*>(q_r0 + kd + 8 + 2 * tig),
-                    *reinterpret_cast<const uint32_t*>(q_r1 + kd + 8 + 2 * tig),
+                    *reinterpret_cast<const uint32_t*>(q_r0 + k2t),
+                    *reinterpret_cast<const uint32_t*>(q_r1 + k2t),
+                    *reinterpret_cast<const uint32_t*>(q_r0 + k2t + 8),
+                    *reinterpret_cast<const uint32_t*>(q_r1 + k2t + 8),
                 };
-                const uint32_t b0_0 = *reinterpret_cast<const uint32_t*>(k_r0 + kd + 2 * tig);
-                const uint32_t b0_1 = *reinterpret_cast<const uint32_t*>(k_r0 + kd + 8 + 2 * tig);
-                const uint32_t b1_0 = *reinterpret_cast<const uint32_t*>(k_r1 + kd + 2 * tig);
-                const uint32_t b1_1 = *reinterpret_cast<const uint32_t*>(k_r1 + kd + 8 + 2 * tig);
+                const uint32_t b0_0 = *reinterpret_cast<const uint32_t*>(k_r0 + k2t);
+                const uint32_t b0_1 = *reinterpret_cast<const uint32_t*>(k_r0 + k2t + 8);
+                const uint32_t b1_0 = *reinterpret_cast<const uint32_t*>(k_r1 + k2t);
+                const uint32_t b1_1 = *reinterpret_cast<const uint32_t*>(k_r1 + k2t + 8);
                 xe::nv::mma_f16<false>(s0, a, b0_0, b0_1);
                 xe::nv::mma_f16<false>(s1, a, b1_0, b1_1);
             }
@@ -985,8 +1336,8 @@ struct RelPosPrefillTcKernel {
                 const float old_m = s_m_max[qr];
                 const float new_m = sycl::fmax(old_m, rmax);
                 const bool any_v = rmax > -1e29f;
-                const float corr = any_v ? sycl::exp(old_m - new_m) : 1.0f;
-                const float p = (valid && any_v) ? sycl::exp(sc - new_m) : 0.0f;
+                const float corr = any_v ? sycl::native::exp(old_m - new_m) : 1.0f;
+                const float p = (valid && any_v) ? sycl::native::exp(sc - new_m) : 0.0f;
                 const float psum = lane16_sum(sg, p);
                 if (j == 0) {
                     s_m_max[qr] = new_m;
@@ -1041,11 +1392,13 @@ struct RelPosPrefillTcKernel {
 
             // 5. O += (P * kPScale)[16, 16] @ V[16, 128].
 #if STRATA_NV_MMA
+            const ptrdiff_t p0 = (ptrdiff_t) g * 16 + 2 * (ptrdiff_t) tig;
+            const ptrdiff_t p1 = (ptrdiff_t) (g + 8) * 16 + 2 * (ptrdiff_t) tig;
             uint32_t pa[4] = {
-                *reinterpret_cast<const uint32_t*>(s_pw + g * 16 + 2 * tig),
-                *reinterpret_cast<const uint32_t*>(s_pw + (g + 8) * 16 + 2 * tig),
-                *reinterpret_cast<const uint32_t*>(s_pw + g * 16 + 8 + 2 * tig),
-                *reinterpret_cast<const uint32_t*>(s_pw + (g + 8) * 16 + 8 + 2 * tig),
+                *reinterpret_cast<const uint32_t*>(s_pw + p0),
+                *reinterpret_cast<const uint32_t*>(s_pw + p1),
+                *reinterpret_cast<const uint32_t*>(s_pw + p0 + 8),
+                *reinterpret_cast<const uint32_t*>(s_pw + p1 + 8),
             };
 #pragma unroll
             for (int nt = 0; nt < 16; ++nt) {
@@ -1079,14 +1432,14 @@ struct RelPosPrefillTcKernel {
         const size_t base1 = ((size_t) (m0 + qr1) * (size_t) n_head + (size_t) head) * kHd;
 #pragma unroll
         for (int nt = 0; nt < 16; ++nt) {
-            const size_t c0 = (size_t) (nt * 8 + 2 * tig);
+            const size_t c0 = (size_t) nt * 8u + (size_t) tig * 2u;
             if (qr0 < mm) {
-                attn_out[base0 + c0 + 0] = (o_acc[nt][0] * inv0) / (1.0f + sycl::exp(-gate_buf[base0 + c0 + 0]));
-                attn_out[base0 + c0 + 1] = (o_acc[nt][1] * inv0) / (1.0f + sycl::exp(-gate_buf[base0 + c0 + 1]));
+                attn_out[base0 + c0 + 0] = (o_acc[nt][0] * inv0) / (1.0f + sycl::native::exp(-gate_buf[base0 + c0 + 0]));
+                attn_out[base0 + c0 + 1] = (o_acc[nt][1] * inv0) / (1.0f + sycl::native::exp(-gate_buf[base0 + c0 + 1]));
             }
             if (qr1 < mm) {
-                attn_out[base1 + c0 + 0] = (o_acc[nt][2] * inv1) / (1.0f + sycl::exp(-gate_buf[base1 + c0 + 0]));
-                attn_out[base1 + c0 + 1] = (o_acc[nt][3] * inv1) / (1.0f + sycl::exp(-gate_buf[base1 + c0 + 1]));
+                attn_out[base1 + c0 + 0] = (o_acc[nt][2] * inv1) / (1.0f + sycl::native::exp(-gate_buf[base1 + c0 + 0]));
+                attn_out[base1 + c0 + 1] = (o_acc[nt][3] * inv1) / (1.0f + sycl::native::exp(-gate_buf[base1 + c0 + 1]));
             }
         }
 #elif STRATA_AMD_WMMA
@@ -1099,7 +1452,7 @@ struct RelPosPrefillTcKernel {
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 const size_t col = (size_t) (nt * 16 + lo);
-                attn_out[base + col] = (o_acc[nt].v[e] * inv) / (1.0f + sycl::exp(-gate_buf[base + col]));
+                attn_out[base + col] = (o_acc[nt].v[e] * inv) / (1.0f + sycl::native::exp(-gate_buf[base + col]));
             }
         }
 #endif
@@ -1310,8 +1663,8 @@ struct RelPosFlashKernel {
                         sc += sycl::reduce_over_group(sg, rdt, sycl::plus<float>());
                     }
                     const float mn = sycl::fmax(mx, sc);
-                    const float corr = sycl::exp(mx - mn);
-                    const float p = sycl::exp(sc - mn);
+                    const float corr = sycl::native::exp(mx - mn);
+                    const float p = sycl::native::exp(sc - mn);
                     ls = sycl::fma(ls, corr, p);
                     mx = mn;
 #pragma unroll
@@ -1322,7 +1675,7 @@ struct RelPosFlashKernel {
 #pragma unroll
                 for (int u = 0; u < DPL; ++u) {
                     attn_out[obase + (size_t) u] =
-                        (oa[u] * inv_l) / (1.0f + sycl::exp(-gate_buf[obase + (size_t) u]));
+                        (oa[u] * inv_l) / (1.0f + sycl::native::exp(-gate_buf[obase + (size_t) u]));
                 }
             }
             return;
@@ -1517,7 +1870,7 @@ struct RelPosFlashKernel {
                 const bool move = row_live && (mx_ > m_old + kTau);
                 const float m_new = move ? mx_ : m_old;
                 if (sycl::any_of_group(sg, move)) {
-                    const float corr = move ? sycl::exp(m_old - m_new) : 1.0f;
+                    const float corr = move ? sycl::native::exp(m_old - m_new) : 1.0f;
                     sycl::group_barrier(sg);
                     if (part == 0) rows[roff + (size_t) (TM + r)] *= corr;
                     float f[TM];
@@ -1590,7 +1943,7 @@ struct RelPosFlashKernel {
                     const int head = (int) (kvh * gqa + (row - (int64_t) m * gqa));
                     const float inv_l = 1.0f / rows[roff + (size_t) (TM + rr)];
                     const size_t oidx = ((size_t) m * (size_t) n_head + (size_t) head) * HD + (size_t) (nt * TN + cc);
-                    attn_out[oidx] = (st[soff + (size_t) e] * inv_l) / (1.0f + sycl::exp(-gate_buf[oidx]));
+                    attn_out[oidx] = (st[soff + (size_t) e] * inv_l) / (1.0f + sycl::native::exp(-gate_buf[oidx]));
                 }
             }
             sycl::group_barrier(sg);
@@ -1696,7 +2049,7 @@ void dispatch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf
             return;
         }
     }
-    if (sel_ids == nullptr && le16 && (M <= 8 || M >= 32) && gqa >= 1 && gqa <= 4) {
+    if (sel_ids == nullptr && le16 && gqa >= 1 && gqa <= 4) {
         if (gqa == 1) {
             dispatch_relpos_gqa_fast<HD, 1>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
                                             slot_ids, pos_buf, attn_out, M, sh, pow2, stream);
@@ -1760,7 +2113,7 @@ void launch_relpos_attn_partial(sycl::queue& q, const float* q_buf, const float*
         sycl::local_accessor<float, 1> sh_o(kShO, h);
         sycl::local_accessor<float, 1> sh_r(kShR, h);
         const sycl::nd_range<2> nr(sycl::range<2>((size_t) M, (size_t) n_head * 128), sycl::range<2>(1, 128));
-        h.parallel_for(nr, [=](sycl::nd_item<2> it) RELPOS_REQD_SG {
+        h.parallel_for(nr, [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, 128)]] RELPOS_REQD_SG {
             const int m = (int) it.get_group(0), head = (int) it.get_group(1);
             const int tid = (int) it.get_local_id(1);
             const int sg_idx = tid >> 4, lane = tid & 15;
@@ -1826,8 +2179,8 @@ void launch_relpos_attn_partial(sycl::queue& q, const float* q_buf, const float*
 
                     if (live) {
                         const float mn = sycl::fmax(m_max, sc);
-                        const float corr = l_sum > 0.0f ? sycl::exp(m_max - mn) : 0.0f;
-                        const float p = sycl::exp(sc - mn);
+                        const float corr = l_sum > 0.0f ? sycl::native::exp(m_max - mn) : 0.0f;
+                        const float p = sycl::native::exp(sc - mn);
                         l_sum = sycl::fma(l_sum, corr, p);
                         m_max = mn;
                         const sycl::half* vp = v_slot + kv_off;
@@ -1858,7 +2211,7 @@ void launch_relpos_attn_partial(sycl::queue& q, const float* q_buf, const float*
                 float gl = 0.0f, go[DPL] = {};
                 for (int s = 0; s < 8; ++s) {
                     if (sh_l[s] <= 0.0f) continue;
-                    const float w = sycl::exp(sh_m[s] - gm);
+                    const float w = sycl::native::exp(sh_m[s] - gm);
                     gl = sycl::fma(sh_l[s], w, gl);
 #pragma unroll
                     for (int u = 0; u < DPL; ++u) go[u] = sycl::fma(sh_o[(size_t) s * HD + lane_off + u], w, go[u]);
@@ -1876,8 +2229,8 @@ void launch_relpos_attn_partial(sycl::queue& q, const float* q_buf, const float*
                     const float om = run_m[ridx];
                     const float ol = run_l[ridx];
                     const float mn = ol > 0.0f ? sycl::fmax(om, gm) : gm;
-                    const float wo = ol > 0.0f ? sycl::exp(om - mn) : 0.0f;
-                    const float wn = sycl::exp(gm - mn);
+                    const float wo = ol > 0.0f ? sycl::native::exp(om - mn) : 0.0f;
+                    const float wn = sycl::native::exp(gm - mn);
 #pragma unroll
                     for (int u = 0; u < DPL; ++u) ro[u] = sycl::fma(go[u], wn, ro[u] * wo);
                     if (lane == 0) {
@@ -1979,7 +2332,7 @@ void relpos_sink_gqa_attn_finalize(const float* run_l, const float* run_o, const
         const size_t ridx = i / (size_t) head_dim;
         const float rl = run_l[ridx];
         float v = rl > 0.0f ? (run_o[i] / rl) : 0.0f;
-        if (gate_buf != nullptr) v /= (1.0f + sycl::exp(-gate_buf[i]));
+        if (gate_buf != nullptr) v /= (1.0f + sycl::native::exp(-gate_buf[i]));
         attn_out[i] = v;
     });
     if (!stream) core::Runtime::get().wait(ev, "relpos_sink_gqa_attn_finalize");
