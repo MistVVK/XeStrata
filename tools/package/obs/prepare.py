@@ -9,7 +9,7 @@ downloads and caches upstream archives with SHA-256 / SHA-512 verification, and 
 OBS package directories under --out (default: build/obs/):
 
   xestrata-rocm7-stubs/  (build-only ROCm 7.2 headers + ELF link stubs for Debian 13 & Ubuntu 24.04)
-  xestrata-intel-llvm/   (build-only intel/llvm DPC++ toolchain for all 10 targets)
+  xestrata-intel-llvm/   (published intel/llvm DPC++ toolchain for all 10 targets)
   xestrata-free/         (published XeStrata free package for all 10 targets)
   xestrata-gui/          (published optional GUI for the 6 .NET 10 targets)
   project.meta.xml       (OBS project _meta)
@@ -430,9 +430,9 @@ def prepare_intel_llvm(out_root: Path, cache: Path, project: str, ref: str, rev:
     (pkg_dir / "_meta").write_text(
         recipes.render_package_meta(
             project, "xestrata-intel-llvm",
-            "intel/llvm DPC++ toolchain for XeStrata (build-only)",
-            "Build-only intel/llvm DPC++ toolchain with XeStrata patches and ROCm device libraries.",
-            publish=False,
+            "intel/llvm DPC++ toolchain for XeStrata",
+            "intel/llvm DPC++ toolchain with XeStrata patches and ROCm device libraries.",
+            publish=True,
         ),
         encoding="utf-8",
     )

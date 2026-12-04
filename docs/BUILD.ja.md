@@ -88,7 +88,7 @@ tools/package/build.sh windows cuda12.4       # XeStrata-<版>-windows-x64.7z
 自由ソフトウェア版 **`xestrata-free`**（10 ディストリビューション）と **`xestrata-gui`**（公式 .NET 10 パッケージを持つ 6 ディストリビューション）は、openSUSE Build Service（`home:MistVVKs:xestrata`）でビルド・公開しています（入れ方: [INSTALL.ja.md](INSTALL.ja.md#1-linuxnvidia-gpu-なしobs)）。
 
 - **対象（10 系統・`x86_64`）**: Debian 13、Ubuntu 24.04 / 26.04 / 26.10、Fedora 44 / 45、openSUSE Leap 16.1 / Slowroll / Tumbleweed、Arch Linux。
-- **4 パッケージ分割**: オフラインの OBS ワーカーでビルドするため、`xestrata-rocm7-stubs`（Debian 13 / Ubuntu 24.04 向け ROCm 7.2 スタブ、非公開）と `xestrata-intel-llvm`（全 10 系統向け `intel/llvm`、非公開）をビルド専用にし、`xestrata-free` と `xestrata-gui` のみを公開します。
+- **4 パッケージ分割**: オフラインの OBS ワーカーでビルドするため、`xestrata-rocm7-stubs`（Debian 13 / Ubuntu 24.04 向け ROCm 7.2 スタブ、非公開）をビルド専用とし、`xestrata-intel-llvm`（全 10 系統向け `intel/llvm`）・`xestrata-free`・`xestrata-gui` を公開します。
 - **ソース準備**: `python3 tools/package/obs/prepare.py --ref <git-ref>` が上流アーカイブ・MIT 版 AOTriton 共有ライブラリ・オフライン NuGet キャッシュ・各形式レシピ（`.spec` / `debian.*` / `PKGBUILD`）を `build/obs/` へ生成します。
 
 ## Podman

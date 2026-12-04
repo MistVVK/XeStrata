@@ -103,8 +103,8 @@ The free-software package **`xestrata-free`** (10 distributions) and **`xestrata
 - **Targets (10, `x86_64`):** Debian 13, Ubuntu 24.04 / 26.04 / 26.10, Fedora 44 / 45, openSUSE Leap 16.1 / Slowroll /
   Tumbleweed, and Arch Linux.
 - **Four-package split:** because OBS workers build offline, `xestrata-rocm7-stubs` (ROCm 7.2 stubs for Debian 13 and
-  Ubuntu 24.04, unpublished) and `xestrata-intel-llvm` (`intel/llvm` for all 10 targets, unpublished) are build-only;
-  only `xestrata-free` and `xestrata-gui` are published.
+  Ubuntu 24.04, unpublished) is build-only, while `xestrata-intel-llvm` (`intel/llvm` for all 10 targets),
+  `xestrata-free`, and `xestrata-gui` are published.
 - **Staging sources:** `python3 tools/package/obs/prepare.py --ref <git-ref>` stages pinned upstream archives, the MIT
   AOTriton shared library, offline NuGet caches, and `.spec` / `debian.*` / `PKGBUILD` recipes under `build/obs/`.
 

@@ -161,7 +161,7 @@ gh release list --repo MistVVK/XeStrata --limit 1000 --json tagName,isLatest -q 
 
 ### OBS (`xestrata-free` and `xestrata-gui`)
 
-Update the OBS project `home:MistVVKs:xestrata` from the release tag `xe<VERSION>` so all 10 Linux distributions publish the new `xestrata-free` and `xestrata-gui` packages (`xestrata-intel-llvm` and `xestrata-rocm7-stubs` stay untouched unless `tools/intel_llvm_build.py` or `third_party/main/intel-llvm/patches/` changed; both keep `<publish><disable/></publish>`):
+Update the OBS project `home:MistVVKs:xestrata` from the release tag `xe<VERSION>` so all 10 Linux distributions publish the new `xestrata-free` and `xestrata-gui` packages (`xestrata-intel-llvm` is also published and stays untouched unless `tools/intel_llvm_build.py` or `third_party/main/intel-llvm/patches/` changed; only `xestrata-rocm7-stubs` keeps `<publish><disable/></publish>`):
 
 ```sh
 python3 tools/package/obs/prepare.py --ref xe<VERSION> --only free gui
