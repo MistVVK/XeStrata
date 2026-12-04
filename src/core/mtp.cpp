@@ -560,19 +560,23 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
     if (dhead_ == nullptr && owns_draft_head_ && !full_head_env())
         bytes += (uint64_t) DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_) * (head_row_bytes + 4);
-    // the draft head's fast path (2-stage sketch or 2-bit), an upper bound (dropped where it does not measure faster)
-    if (sketch_ == nullptr && int2_ == nullptr && owns_draft_head_ && !coupled_draft_env() && g_ != nullptr) {
+    // the draft head's fast path (2-stage sketch or 2-bit), an upper bound (dropped where it does not measure faster);
+    // greedy drafting uses it even when coupled sampling is enabled for sampled requests.
+    if (sketch_ == nullptr && int2_ == nullptr && owns_draft_head_ && g_ != nullptr) {
         const int64_t sub = full_head_env() ? 0 : DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_);
         const int64_t rows = sub > 0 ? sub : n_vocab;
+        const char* int2_env = strata::env_get("DRAFT_INT2");
+        const bool force_int2 = int2_env != nullptr && int2_env[0] != 0 && std::strtol(int2_env, nullptr, 10) != 0;
+        const int sk_mode = DraftHeadSketch::env_mode();
+        const bool try_sketch = !force_int2 && sk_mode != 0 && (sk_mode == 1 || rows >= DraftHeadSketch::kMinVocab);
         uint64_t fast_bytes = 0;
-        if (DraftHeadSketch::env_mode() != 0 && (rows >= DraftHeadSketch::kMinVocab || DraftHeadSketch::env_mode() == 1))
-            fast_bytes = std::max(fast_bytes, DraftHeadSketch::estimate_bytes(rows, (int) g_->n_embd, (size_t) head_row_bytes));
-        if (int2_allowed(g_->n_embd)) {
+        if (try_sketch) {
+            fast_bytes = DraftHeadSketch::estimate_bytes(rows, (int) g_->n_embd, (size_t) head_row_bytes);
+        } else if (int2_allowed(g_->n_embd)) {
             constexpr int kMaxCand = strata::kernels::kTopKMax;
-            const uint64_t int2_b = (uint64_t) rows * strata::kernels::int2_row_bytes((int) g_->n_embd) +
-                                    (uint64_t) kMaxCand * (8 + head_row_bytes) +
-                                    strata::kernels::topk_scratch_bytes(rows, kMaxCand);
-            fast_bytes = std::max(fast_bytes, int2_b);
+            fast_bytes = (uint64_t) rows * strata::kernels::int2_row_bytes((int) g_->n_embd) +
+                         (uint64_t) kMaxCand * (8 + head_row_bytes) +
+                         strata::kernels::topk_scratch_bytes(rows, kMaxCand);
         }
         bytes += fast_bytes;
     }
@@ -692,12 +696,14 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (shared != nullptr) {
         sketch_ = shared->sketch_;
         int2_ = shared->int2_;
-    } else if (!coupled_draft_env()) {
-        if (DraftShortlist::env_cap() > 0 && dhead_ == nullptr && !full_head_env() && setup_shortlist()) {
+    } else {
+        if (DraftShortlist::env_cap() > 0 && dhead_ == nullptr && !full_head_env() && !coupled_draft_env() &&
+            setup_shortlist()) {
             // Explicit XESTRATA_MTP_SHORTLIST=N requested; skip sketch and 2-bit heads.
         } else {
-            if (sketch_ == nullptr && int2_ == nullptr) setup_fast_head();   // coupled sampling reads the whole head's logits
-            if (sketch_ == nullptr && int2_ == nullptr && dhead_ == nullptr && !full_head_env()) (void) setup_shortlist();
+            if (sketch_ == nullptr && int2_ == nullptr) setup_fast_head();   // used by greedy graphs; coupled uses full logits
+            if (sketch_ == nullptr && int2_ == nullptr && dhead_ == nullptr && !full_head_env() && !coupled_draft_env())
+                (void) setup_shortlist();
         }
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
@@ -1093,7 +1099,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 return true;
             }
             sketch_->logits(sample_, rows, exact, head_logits_, cs, pos);
-        } else if (int2_ != nullptr && T == 1) {   // the head at 2 bits, its best rows taken again from the head
+        } else if (int2_ != nullptr && T == 1 && !coupled_rec_) {   // the head at 2 bits, its best rows taken again from the head
             const int type = head_->type();
             int2_->logits(sample_, (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights()),
                           [this, type, N](const uint8_t* r, int n, float* y, void* s) {

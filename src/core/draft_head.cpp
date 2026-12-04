@@ -27,6 +27,9 @@ namespace k = strata::kernels;
 
 namespace {
 
+size_t head_row_bytes_for_type(int type, int n_in);
+bool head_row_to_float(int type, const uint8_t* src, float* dst, int n_in);
+
 // The candidates taken again: 16 kept the rerank at 4-5 us of a draft step on the B70 and the RTX 4070, and the
 // top-k at 22-58 us (32: 39-126, 64: 74-222; records/2026-10-26-plan/d1).  STRATA_DRAFT_INT2_K sets it (1..64).
 int candidates() {
@@ -184,7 +187,7 @@ bool DraftHeadInt2::build(int type, int64_t n_rows, int n_in, const std::functio
         err = "the draft head's rows are not whole groups of 128";
         return false;
     }
-    if (k::cpu::native_row_bytes(type, n_in) == 0) {
+    if (head_row_bytes_for_type(type, n_in) == 0) {
         err = "the draft head's type has no host dequantizer";
         return false;
     }
@@ -202,7 +205,7 @@ bool DraftHeadInt2::build(int type, int64_t n_rows, int n_in, const std::functio
             constexpr int64_t kStep = 256;
             for (int64_t r0 = next.fetch_add(kStep); r0 < n_rows && !bad; r0 = next.fetch_add(kStep))
                 for (int64_t r = r0; r < std::min(n_rows, r0 + kStep); ++r) {
-                    if (!k::cpu::native_row_to_float(type, row(r), f.data(), n_in)) { bad = true; break; }
+                    if (!head_row_to_float(type, row(r), f.data(), n_in)) { bad = true; break; }
                     k::int2_pack_rows(f.data(), 1, n_in, host.data() + (size_t) r * rb);
                 }
         });
@@ -437,7 +440,7 @@ bool DraftHeadSketch::build(int type, int64_t n_rows, int n_in, const std::funct
         err = "the draft sketch head shape is out of range";
         return false;
     }
-    if (k::cpu::native_row_bytes(type, n_in) == 0) {
+    if (head_row_bytes_for_type(type, n_in) == 0) {
         err = "the draft sketch head's type has no host dequantizer";
         return false;
     }
@@ -484,7 +487,7 @@ bool DraftHeadSketch::build(int type, int64_t n_rows, int n_in, const std::funct
                     for (int64_t r0 = next.fetch_add(kStep); r0 < n_rows && !bad; r0 = next.fetch_add(kStep)) {
                         const int64_t r1 = std::min(n_rows, r0 + kStep);
                         for (int64_t r = r0; r < r1; ++r) {
-                            if (!k::cpu::native_row_to_float(type, row(r), f.data(), n_in)) { bad = true; break; }
+                            if (!head_row_to_float(type, row(r), f.data(), n_in)) { bad = true; break; }
                             const int64_t p = r & (k::kSketchStrata - 1);
                             const int64_t idx = r / k::kSketchStrata;
                             const size_t slot = (size_t) (p * stride + idx);
@@ -574,7 +577,7 @@ bool DraftHeadSketch::build(int type, int64_t n_rows, int n_in, const std::funct
                     const int64_t s1 = std::min(n_sample, s0 + kChunk);
                     for (int64_t s = s0; s < s1; ++s) {
                         const int64_t r = (s * n_rows) / n_sample;
-                        if (!k::cpu::native_row_to_float(type, row(r), sample_rows.data() + (size_t) s * (size_t) n_in, n_in)) {
+                        if (!head_row_to_float(type, row(r), sample_rows.data() + (size_t) s * (size_t) n_in, n_in)) {
                             bad = true;
                             break;
                         }
@@ -669,7 +672,7 @@ bool DraftHeadSketch::build(int type, int64_t n_rows, int n_in, const std::funct
                 for (int64_t r0 = next.fetch_add(kStep); r0 < n_rows && !bad; r0 = next.fetch_add(kStep)) {
                     const int64_t r1 = std::min(n_rows, r0 + kStep);
                     for (int64_t r = r0; r < r1; ++r) {
-                        if (!k::cpu::native_row_to_float(type, row(r), f.data(), n_in)) { bad = true; break; }
+                        if (!head_row_to_float(type, row(r), f.data(), n_in)) { bad = true; break; }
                         double f_norm2 = 0.0;
                         for (int j = 0; j < n_in; ++j) f_norm2 += (double) f[(size_t) j] * (double) f[(size_t) j];
                         int kk = 0;
