@@ -122,19 +122,25 @@ struct Int2 { int x, y; };
 inline int load_int(const void* p, int i) { return static_cast<const int*>(p)[i]; }
 
 // Unaligned 32-bit load from a 2-byte aligned address (Q3_K 110 B, Q6_K 210 B, Q4_0 18 B, Q8_0 34 B):
-// compiles to a single 32-bit load on GPUs with hardware unaligned global loads (RDNA, Xe) and safe 16-bit pair on PTX.
+// two 16-bit loads so NVPTX/SPIR-V never decompose memcpy(void*) into four 1-byte loads, while RDNA/Xe merge them.
 inline int load_int_b2(const void* ptr, int i32) {
-    int v;
-    std::memcpy(&v, static_cast<const uint16_t*>(ptr) + (size_t) 2 * i32, sizeof(v));
-    return v;
+    const auto* p = static_cast<const uint16_t*>(ptr) + (size_t) 2 * i32;
+    return (int) ((uint32_t) p[0] | ((uint32_t) p[1] << 16));
 }
 
-// Unaligned 64-bit load via memcpy into uint64_t: compiles to a single 64-bit global load where hardware supports it
-// and safe narrower loads where alignment is restricted, preserving little-endian layout.
-inline Int2 ld64u(const void* ptr) {
-    uint64_t raw;
-    std::memcpy(&raw, ptr, sizeof(raw));
-    return {static_cast<int>(static_cast<uint32_t>(raw)), static_cast<int>(static_cast<uint32_t>(raw >> 32))};
+// 4-byte aligned 64-bit load (Q4_K, Q5_K, IQ4_XS, Q8_1, Q6_K_ROWS, Q8_0_ROWS): emits two 32-bit loads instead of
+// eight 1-byte loads from std::memcpy(void*) on NVPTX/SPIR-V.
+inline Int2 ld64_a4(const void* ptr) {
+    const auto* p = static_cast<const int*>(ptr);
+    return {p[0], p[1]};
+}
+
+// 2-byte aligned 64-bit load (Q6_K 210 B, Q8_0 34 B): four 16-bit loads on strict-alignment targets instead of eight
+// 1-byte loads from std::memcpy(void*).
+inline Int2 ld64_a2(const void* ptr) {
+    const auto* p = static_cast<const uint16_t*>(ptr);
+    return {(int) ((uint32_t) p[0] | ((uint32_t) p[1] << 16)),
+            (int) ((uint32_t) p[2] | ((uint32_t) p[3] << 16))};
 }
 
 // The pinned nonlinear IQ4 codebook and its CUDA two-stage byte lookup.
@@ -258,8 +264,8 @@ inline Q45KX load_q45k_x(const Q81Block* bq8, int iqs) {
     for (int i = 0; i < 2; ++i) {
         const Q81Block* bq8i = bq8 + bq8_offset + i;
         xv.d8[i] = low(bq8i->ds);
-        xv.u0[i] = ld64u(bq8i->qs + (size_t) 8 * sub);
-        xv.u1[i] = ld64u(bq8i->qs + 16 + (size_t) 8 * sub);
+        xv.u0[i] = ld64_a4(bq8i->qs + (size_t) 8 * sub);
+        xv.u1[i] = ld64_a4(bq8i->qs + 16 + (size_t) 8 * sub);
         int s2 = dp4a(0x01010101, xv.u0[i].x, 0);
         s2 = dp4a(0x01010101, xv.u0[i].y, s2);
         s2 = dp4a(0x01010101, xv.u1[i].x, s2);
@@ -280,10 +286,10 @@ struct Q5KTraits {
         const int sub = iqs & 1;
         const uint8_t* ql = bq5->qs + (size_t) 16 * bq8_offset + (size_t) 8 * sub;
         const uint8_t* qh = bq5->qh + (size_t) 8 * sub;
-        r.vl0 = ld64u(ql);
-        r.vl1 = ld64u(ql + 16);
-        const Int2 h0 = ld64u(qh);
-        const Int2 h1 = ld64u(qh + 16);
+        r.vl0 = ld64_a4(ql);
+        r.vl1 = ld64_a4(ql + 16);
+        const Int2 h0 = ld64_a4(qh);
+        const Int2 h1 = ld64_a4(qh + 16);
         r.vh0 = {static_cast<int>(static_cast<uint32_t>(h0.x) >> bq8_offset),
                  static_cast<int>(static_cast<uint32_t>(h0.y) >> bq8_offset)};
         r.vh1 = {static_cast<int>(static_cast<uint32_t>(h1.x) >> bq8_offset),
@@ -325,8 +331,8 @@ struct Q4KTraits {
         const int bq8_offset = 2 * (iqs / 2);
         const int sub = iqs & 1;
         const uint8_t* ql = bq4->qs + (size_t) 16 * bq8_offset + (size_t) 8 * sub;
-        r.v0 = ld64u(ql);
-        r.v1 = ld64u(ql + 16);
+        r.v0 = ld64_a4(ql);
+        r.v1 = ld64_a4(ql + 16);
         uint16_t aux[2];
         unpack_k_scales(bq4->scales, bq8_offset, aux);
         for (int k = 0; k < 4; ++k) r.sc[k] = (uint8_t) (aux[k / 2] >> (8 * (k % 2)));
@@ -482,8 +488,8 @@ struct Q6KTraits {
         W r;
         const int scale_offset = 8 * (iqs / 8) + (iqs % 8) / 2;
         const int vh_shift = 2 * ((iqs % 8) / 4);
-        r.vl = ld64u(w->ql + (size_t) 8 * iqs);
-        const Int2 qh = ld64u(w->qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
+        r.vl = ld64_a2(w->ql + (size_t) 8 * iqs);
+        const Int2 qh = ld64_a2(w->qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
         r.vh = {static_cast<int>(static_cast<uint32_t>(qh.x) >> vh_shift),
                 static_cast<int>(static_cast<uint32_t>(qh.y) >> vh_shift)};
         const int8_t* sp = w->scales + scale_offset;
@@ -498,7 +504,7 @@ struct Q6KTraits {
         const int q8_byte = 8 * (iqs % 4);
         for (int i = 0; i < 2; ++i) {
             const Q81Block& bx = x[bq8_offset + 2 * i];
-            xv.u[i] = ld64u(bx.qs + q8_byte);
+            xv.u[i] = ld64_a4(bx.qs + q8_byte);
             xv.d8[i] = low(bx.ds);
         }
         return xv;
@@ -530,8 +536,8 @@ struct Q6KRowTraits : Q6KTraits {
         W r;
         const int scale_offset = 8 * (iqs / 8) + (iqs % 8) / 2;
         const int vh_shift = 2 * ((iqs % 8) / 4);
-        r.vl = ld64u(ql + (size_t) 8 * iqs);
-        const Int2 qhv = ld64u(qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
+        r.vl = ld64_a4(ql + (size_t) 8 * iqs);
+        const Int2 qhv = ld64_a4(qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
         r.vh = {static_cast<int>(static_cast<uint32_t>(qhv.x) >> vh_shift),
                 static_cast<int>(static_cast<uint32_t>(qhv.y) >> vh_shift)};
         const int8_t* sp = reinterpret_cast<const int8_t*>(base + std::size_t(bpr) * 192 + std::size_t(kbx) * 16) + scale_offset;
@@ -553,8 +559,8 @@ struct IQ4XSTraits {
     static W load(const Block* w, int iqs) {
         W r;
         const uint8_t* qp = w->qs + (size_t) 4 * iqs;
-        const Int2 q0 = ld64u(qp);
-        const Int2 q1 = ld64u(qp + 8);
+        const Int2 q0 = ld64_a4(qp);
+        const Int2 q1 = ld64_a4(qp + 8);
         r.v[0] = iq4_table_lookup(q0.x);
         r.v[1] = iq4_table_lookup(q0.y);
         r.v[2] = iq4_table_lookup(q1.x);
@@ -566,10 +572,10 @@ struct IQ4XSTraits {
     static X load_x(const Q81Block* x, int iqs) {
         X xv;
         const Q81Block& bx = x[iqs / 4];
-        xv.u0[0] = ld64u(bx.qs);
-        xv.u0[1] = ld64u(bx.qs + 8);
-        xv.u1[0] = ld64u(bx.qs + 16);
-        xv.u1[1] = ld64u(bx.qs + 24);
+        xv.u0[0] = ld64_a4(bx.qs);
+        xv.u0[1] = ld64_a4(bx.qs + 8);
+        xv.u1[0] = ld64_a4(bx.qs + 16);
+        xv.u1[1] = ld64_a4(bx.qs + 24);
         xv.d8 = low(bx.ds);
         return xv;
     }
@@ -609,10 +615,10 @@ struct SmallTraits<Q80Block, 8> {
     struct W { Int2 q; float d; };
     struct X { Int2 u; float d1; };
     static W load(const Block* w, int iqs) {
-        return W{ld64u(w->qs + (size_t) 4 * iqs), (float) w->d};
+        return W{ld64_a2(w->qs + (size_t) 4 * iqs), (float) w->d};
     }
     static X load_x(const Q81Block* x, int iqs) {
-        return X{ld64u(x->qs + (size_t) 4 * iqs), low(x->ds)};
+        return X{ld64_a4(x->qs + (size_t) 4 * iqs), low(x->ds)};
     }
     static float apply_x(const W& r, const X& xv) {
         int sumi = dp4a(r.q.x, xv.u.x, 0);
@@ -641,7 +647,7 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> partial(sycl::range<1>(PW * NCOLS * PARTIAL_ROWS * WARP), h);
         h.parallel_for(sycl::nd_range<1>(groups * NW * WARP, (size_t) NW * WARP),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(NW * WARP), sycl::reqd_sub_group_size(WARP)]] {
             constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
             const sycl::sub_group sg = it.get_sub_group();
             const int ty = (int) sg.get_group_linear_id(), tx = (int) sg.get_local_linear_id();
@@ -747,7 +753,7 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
     const int rows_all = weights2 ? 2 * n_out : n_out;
     const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
     return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
         int row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
@@ -770,9 +776,11 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
                 wv = F::load_row(static_cast<const uint8_t*>(wsrc), row, kbx, blocks_per_row, kqs);
             else
                 wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+            #pragma unroll
             for (int j = 0; j < NCOLS; ++j)
                 tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
         }
+        #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
             const float s = warp_sum(sg, tmp[j]);
             if (lane == 0) ydst[std::size_t(j) * n_out + row] = s;
@@ -791,7 +799,7 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
     const int sg_total = (n_out + 1) / 2;
     const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
     return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
         const int row0 = ((int) it.get_group(0) * RPG + (int) sg.get_group_linear_id()) * 2;
@@ -811,6 +819,7 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
                 w0 = F::load(w + std::size_t(row0) * blocks_per_row + kbx, kqs);
                 if (has1) w1 = F::load(w + std::size_t(row0 + 1) * blocks_per_row + kbx, kqs);
             }
+            #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 const Q81Block* xj = x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY;
                 if constexpr (requires { F::load_x; }) {
@@ -823,6 +832,7 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
                 }
             }
         }
+        #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
             const float s0 = warp_sum(sg, tmp0[j]);
             const float s1 = warp_sum(sg, tmp1[j]);
@@ -846,7 +856,7 @@ sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_
     const int sg_total = (n_out + rows_per_sg - 1) / rows_per_sg;
     const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
     return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
         const int row_base = ((int) it.get_group(0) * RPG + (int) sg.get_group_linear_id()) * rows_per_sg;
@@ -863,9 +873,11 @@ sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_
                     wv = F::load_row(static_cast<const uint8_t*>(weights), row, kbx, blocks_per_row, kqs);
                 else
                     wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+                #pragma unroll
                 for (int j = 0; j < NCOLS; ++j)
                     tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
             }
+            #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 const float s = warp_sum(sg, tmp[j]);
                 if (lane == 0) y[std::size_t(j) * n_out + row] = s;
@@ -897,7 +909,7 @@ struct Q80RowTraits {
     static W load_row(const uint8_t* weights, int row, int kbx, int bpr, int iqs) {
         const uint8_t* base = weights + std::size_t(row) * bpr * sizeof(Q80Block);
         const uint8_t* qs = base + std::size_t(kbx) * 32;
-        return W{ld64u(qs + (size_t) 4 * iqs),
+        return W{ld64_a4(qs + (size_t) 4 * iqs),
                  (float) *reinterpret_cast<const half*>(base + std::size_t(bpr) * 32 + std::size_t(kbx) * 2)};
     }
     static X load_x(const Q81Block* x, int iqs) { return Q80Traits::load_x(x, iqs); }
