@@ -15,8 +15,6 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
-#include "strata/kernels/xe/streaming_load.hpp"
-#include "strata/platform/env.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_iqr
 #include "strata/kernels/device_arch_tag.hpp"
 
@@ -38,68 +36,6 @@ sycl::queue& queue_for(void* stream) { return core::Runtime::get().stream(stream
 
 void finish_launch(void* stream, const sycl::event& e, const char* what) {
     if (!stream) core::Runtime::get().wait(e, what);
-}
-
-bool ab_iqr_stream_enabled() noexcept {
-    static const bool on = [] {
-        if (const char* v = strata::env_get("AB_IQR_STREAM"); v != nullptr && v[0] != '\0') {
-            return !(v[0] == '0' && v[1] == '\0');
-        }
-        return false;
-    }();
-    return on;
-}
-
-template<int B, bool IS_TRELLIS, bool STREAM>
-inline RawUnit<B, IS_TRELLIS> fetch_unit_opt(const uint32_t* w_u32, uint32_t nkb, uint32_t run_tiles, uint32_t rt,
-                                             uint32_t kb, uint32_t lane, bool live) noexcept {
-    if constexpr (!STREAM) {
-        return fetch_unit<B, IS_TRELLIS>(w_u32, nkb, run_tiles, rt, kb, lane, live);
-    } else {
-        RawUnit<B, IS_TRELLIS> r{};
-        if (!live) return r;
-        constexpr int kUdw = unit_dwords(B);
-        constexpr int kN4 = B / 2;
-        const uint32_t* unit =
-            w_u32 + (static_cast<size_t>(rt) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
-                        static_cast<size_t>(kUdw);
-#pragma unroll
-        for (int g = 0; g < kN4; ++g) {
-            const size_t off = (static_cast<size_t>(g) * 32u + static_cast<size_t>(lane)) * 4u;
-            const uint64_t lo = xe::streaming_load<uint64_t>(reinterpret_cast<const uint64_t*>(unit + off));
-            const uint64_t hi = xe::streaming_load<uint64_t>(reinterpret_cast<const uint64_t*>(unit + off + 2u));
-            r.d[4 * g + 0] = static_cast<uint32_t>(lo);
-            r.d[4 * g + 1] = static_cast<uint32_t>(lo >> 32);
-            r.d[4 * g + 2] = static_cast<uint32_t>(hi);
-            r.d[4 * g + 3] = static_cast<uint32_t>(hi >> 32);
-        }
-        if constexpr ((B & 1) != 0) {
-            const size_t off = static_cast<size_t>(kN4) * 128u + static_cast<size_t>(lane) * 2u;
-            const uint64_t v64 = xe::streaming_load<uint64_t>(reinterpret_cast<const uint64_t*>(unit + off));
-            r.d[4 * kN4 + 0] = static_cast<uint32_t>(v64);
-            r.d[4 * kN4 + 1] = static_cast<uint32_t>(v64 >> 32);
-        }
-        if constexpr (IS_TRELLIS) {
-            if (run_tiles == 1u) {
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const int pdw = (e * 16 * B) >> 5;
-                    r.p[e] = r.d[pdw];
-                }
-            } else {
-                const uint32_t rp = (rt % run_tiles == 0u) ? (rt + run_tiles - 1u) : (rt - 1u);
-                const uint32_t* up =
-                    w_u32 + (static_cast<size_t>(rp) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
-                                static_cast<size_t>(kUdw);
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const int pdw = (e * 16 * B) >> 5;
-                    r.p[e] = xe::streaming_load<uint32_t>(&up[unit_dword_index(B, static_cast<int>(lane), pdw)]);
-                }
-            }
-        }
-        return r;
-    }
 }
 
 [[maybe_unused]] inline int8_t dev_quant_i8(float x) noexcept {
@@ -767,7 +703,7 @@ inline float reduce16_rows(const sycl::sub_group& sg, int lane, const float (&a)
 // 3. Split-K 0-LUT DP4a GEMV for TrellisMad (M = 1 and small MT = 1..4)
 // ============================================================================
 
-template<int B, int SC, int MT, int KW, int SG, bool BF16_OUT, bool STREAM = false>
+template<int B, int SC, int MT, int KW, int SG, bool BF16_OUT>
 struct IqrGemvMadKernel {
     static constexpr int kWg = KW * SG;
     static constexpr int kVlanesPerLane = 32 / SG;   // 1 for SG32, 2 for SG16
@@ -808,8 +744,8 @@ struct IqrGemvMadKernel {
 #pragma unroll
             for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                 const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                cur[vl] = fetch_unit_opt<B, true, STREAM>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave),
-                                                          vlane, static_cast<uint32_t>(wave) < c.nkb);
+                cur[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave), vlane,
+                                              static_cast<uint32_t>(wave) < c.nkb);
             }
 
             for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
@@ -817,8 +753,8 @@ struct IqrGemvMadKernel {
 #pragma unroll
                     for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                         const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                        nxt[vl] = fetch_unit_opt<B, true, STREAM>(c.w_u32, c.nkb, c.run_tiles, rt,
-                                                                  kb + static_cast<uint32_t>(KW), vlane, true);
+                        nxt[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb + static_cast<uint32_t>(KW),
+                                                      vlane, true);
                     }
                 }
 
@@ -951,7 +887,7 @@ struct IqrGemvMadKernel {
 // 4. Split-K DP4a GEMV for TrellisLut / ScalarTable / Zero
 // ============================================================================
 
-template<int B, int KIND_V, int SC, int KW, bool BF16_OUT, bool STREAM = false>
+template<int B, int KIND_V, int SC, int KW, bool BF16_OUT>
 struct IqrGemvLutKernel {
     static constexpr int kWg = KW * 32;
     static constexpr bool IS_TR = (KIND_V == static_cast<int>(Kind::TrellisLut));
@@ -992,8 +928,7 @@ struct IqrGemvLutKernel {
 
             for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
                 const auto raw =
-                    fetch_unit_opt<B, IS_TR, STREAM>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane),
-                                                     true);
+                    fetch_unit<B, IS_TR>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane), true);
                 uint32_t w[16];
                 if constexpr (IS_TR) {
                     decode_trellis_unit_i8<B, false>(raw, c, lut_ptr, w);
@@ -1036,7 +971,7 @@ struct IqrGemvLutKernel {
 // 5. Split-K DP4a GEMV for SignedI8 (group=128 bf16 or group=256 u8*bf16)
 // ============================================================================
 
-template<int SC, bool BF16_OUT, bool STREAM = false>
+template<int SC, bool BF16_OUT>
 struct IqrGemvI8Kernel {
     static constexpr int kWg = 128;   // 4 rows/WG x 32 lanes per row
     DevCtx c;
@@ -1069,7 +1004,7 @@ struct IqrGemvI8Kernel {
                     static_cast<const uint16_t*>(c.scale) + static_cast<size_t>(r) * static_cast<size_t>(ngrp);
                 for (uint32_t g = 0; g < ngrp; ++g) {
                     const size_t off = static_cast<size_t>(g) * 128u + static_cast<size_t>(lane) * 4u;
-                    const int wv = xe::load_weight<STREAM>(reinterpret_cast<const int*>(w8 + off));
+                    const int wv = *reinterpret_cast<const int*>(w8 + off);
                     const int xv = *reinterpret_cast<const int*>(xr + off);
                     const int d = xe::dp4a(wv, xv, 0);
                     acc = sycl::fma(static_cast<float>(d), dev_f32_from_bf16(sr[g]) * xsr[g], acc);
@@ -1079,10 +1014,10 @@ struct IqrGemvI8Kernel {
                     static_cast<const uint8_t*>(c.scale) + static_cast<size_t>(r) * static_cast<size_t>(ngrp);
                 for (uint32_t g = 0; g < ngrp; ++g) {
                     const size_t off = static_cast<size_t>(g) * 256u + static_cast<size_t>(lane) * 8u;
-                    const uint64_t w64 = xe::load_weight<STREAM>(reinterpret_cast<const uint64_t*>(w8 + off));
+                    const u32x2 wv = *reinterpret_cast<const u32x2*>(w8 + off);
                     const u32x2 xv = *reinterpret_cast<const u32x2*>(xr + off);
-                    int d = xe::dp4a(static_cast<int>(static_cast<uint32_t>(w64)), static_cast<int>(xv[0]), 0);
-                    d = xe::dp4a(static_cast<int>(static_cast<uint32_t>(w64 >> 32)), static_cast<int>(xv[1]), d);
+                    int d = xe::dp4a(static_cast<int>(wv[0]), static_cast<int>(xv[0]), 0);
+                    d = xe::dp4a(static_cast<int>(wv[1]), static_cast<int>(xv[1]), d);
                     const float ws = static_cast<float>(sr[g]) * r_s2;
                     acc = sycl::fma(static_cast<float>(d), ws * xsr[g], acc);
                 }
@@ -1120,7 +1055,7 @@ struct VheadArg {
     uint32_t nkb = 0;
 };
 
-template<int B, int KW, int SG, bool STREAM = false>
+template<int B, int KW, int SG>
 inline void vhead_dp4a_class(const sycl::nd_item<1>& it, const VheadArg& h, const VheadClassArg& cl, uint32_t rt,
                              const int8_t* xh, const int8_t* xl, const float* xs, int M, float* logits,
                              int64_t ld_logits, float* s_red) noexcept {
@@ -1144,9 +1079,8 @@ inline void vhead_dp4a_class(const sycl::nd_item<1>& it, const VheadArg& h, cons
 #pragma unroll
         for (int vl = 0; vl < kVlanesPerLane; ++vl) {
             const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-            cur[vl] = fetch_unit_opt<B, true, STREAM>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt,
-                                                      static_cast<uint32_t>(wave), vlane,
-                                                      static_cast<uint32_t>(wave) < cl.c.nkb);
+            cur[vl] = fetch_unit<B, true>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt, static_cast<uint32_t>(wave), vlane,
+                                          static_cast<uint32_t>(wave) < cl.c.nkb);
         }
 
         for (uint32_t kb = static_cast<uint32_t>(wave); kb < cl.c.nkb; kb += static_cast<uint32_t>(KW)) {
@@ -1154,8 +1088,8 @@ inline void vhead_dp4a_class(const sycl::nd_item<1>& it, const VheadArg& h, cons
 #pragma unroll
                 for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                     const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                    nxt[vl] = fetch_unit_opt<B, true, STREAM>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt,
-                                                              kb + static_cast<uint32_t>(KW), vlane, true);
+                    nxt[vl] = fetch_unit<B, true>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt,
+                                                  kb + static_cast<uint32_t>(KW), vlane, true);
                 }
             }
             const float cf = eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(cl.c, row0, kb);
@@ -1228,7 +1162,7 @@ inline void vhead_dp4a_class(const sycl::nd_item<1>& it, const VheadArg& h, cons
     }
 }
 
-template<int KW, int SG, bool STREAM = false>
+template<int KW, int SG>
 struct VheadDp4aKernel {
     static constexpr int kWg = KW * SG;
     VheadArg h;
@@ -1254,12 +1188,12 @@ struct VheadDp4aKernel {
             const uint32_t rt = gx - cl.blk0;
             float* red = &s_red[0];
             switch (cl.bits) {
-                case 2u: vhead_dp4a_class<2, KW, SG, STREAM>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
-                case 3u: vhead_dp4a_class<3, KW, SG, STREAM>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
-                case 4u: vhead_dp4a_class<4, KW, SG, STREAM>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
-                case 5u: vhead_dp4a_class<5, KW, SG, STREAM>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
-                case 6u: vhead_dp4a_class<6, KW, SG, STREAM>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
-                case 7u: vhead_dp4a_class<7, KW, SG, STREAM>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 2u: vhead_dp4a_class<2, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 3u: vhead_dp4a_class<3, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 4u: vhead_dp4a_class<4, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 5u: vhead_dp4a_class<5, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 6u: vhead_dp4a_class<6, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 7u: vhead_dp4a_class<7, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
                 default: break;
             }
         }
@@ -1581,10 +1515,10 @@ void launch_gated_had_quant(const void* gate_up, const void* up_opt, int M, int 
     finish_launch(stream, ev, "iqr_gated_had_quant_i8");
 }
 
-template<int B, int SC, int MT, int KW, int SG, bool BF16_OUT, bool STREAM = false>
+template<int B, int SC, int MT, int KW, int SG, bool BF16_OUT>
 sycl::event submit_gemv_mad(sycl::queue& q, const DevCtx& c, const int8_t* xq, const float* xs, float* y_f32,
                             uint16_t* y_bf16, int64_t ldy, int m0, int m_cnt, bool add) {
-    using K_t = IqrGemvMadKernel<B, SC, MT, KW, SG, BF16_OUT, STREAM>;
+    using K_t = IqrGemvMadKernel<B, SC, MT, KW, SG, BF16_OUT>;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> s_red(sycl::range<1>(static_cast<size_t>(KW) * 16u * static_cast<size_t>(MT)), h);
         const size_t groups = static_cast<size_t>(c.N / 16u);
@@ -1600,19 +1534,12 @@ sycl::event dispatch_gemv_mad_kw(sycl::queue& q, const DevCtx& c, const int8_t* 
     const bool use_kw8 = (c.N < 4096u) && (c.nkb >= 8u);
     sycl::event last;
     if (M == 1) {
-        const bool stream_w = ab_iqr_stream_enabled();
-        auto go_t1 = [&](auto st_tag) {
-            constexpr bool kSt = decltype(st_tag)::value;
-            if (sg == 16) {
-                return use_kw8
-                           ? submit_gemv_mad<B, SC, 1, 8, 16, BF16_OUT, kSt>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add)
-                           : submit_gemv_mad<B, SC, 1, 4, 16, BF16_OUT, kSt>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add);
-            }
-            return use_kw8
-                       ? submit_gemv_mad<B, SC, 1, 8, 32, BF16_OUT, kSt>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add)
-                       : submit_gemv_mad<B, SC, 1, 4, 32, BF16_OUT, kSt>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add);
-        };
-        return stream_w ? go_t1(std::true_type{}) : go_t1(std::false_type{});
+        if (sg == 16) {
+            return use_kw8 ? submit_gemv_mad<B, SC, 1, 8, 16, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add)
+                           : submit_gemv_mad<B, SC, 1, 4, 16, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add);
+        }
+        return use_kw8 ? submit_gemv_mad<B, SC, 1, 8, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add)
+                       : submit_gemv_mad<B, SC, 1, 4, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add);
     }
     for (int m0 = 0; m0 < M; m0 += 4) {
         const int mc = std::min(4, M - m0);
@@ -1650,21 +1577,17 @@ sycl::event dispatch_gemv_mad_sc(sycl::queue& q, const DevCtx& c, const int8_t* 
 template<int B, int KIND_V, int SC, bool BF16_OUT>
 sycl::event submit_gemv_lut(sycl::queue& q, const DevCtx& c, const int8_t* xq, const float* xs, int M, float* y_f32,
                             uint16_t* y_bf16, int64_t ldy, bool add) {
+    using K_t = IqrGemvLutKernel<B, KIND_V, SC, 4, BF16_OUT>;
     const size_t lut_n = (KIND_V == static_cast<int>(Kind::TrellisLut))
                              ? (size_t{1} << c.state_bits)
                              : (KIND_V == static_cast<int>(Kind::ScalarTable) ? 256u : 4u);
-    auto go = [&](auto st_tag) {
-        constexpr bool kSt = decltype(st_tag)::value;
-        using K_t = IqrGemvLutKernel<B, KIND_V, SC, 4, BF16_OUT, kSt>;
-        return q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<int8_t, 1> s_lut(sycl::range<1>(lut_n), h);
-            sycl::local_accessor<float, 1> s_red(sycl::range<1>(64u), h);
-            const size_t groups = static_cast<size_t>(c.N / 16u);
-            h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
-                           K_t{c, xq, xs, y_f32, y_bf16, ldy, M, add, s_lut, s_red});
-        });
-    };
-    return (M == 1 && ab_iqr_stream_enabled()) ? go(std::true_type{}) : go(std::false_type{});
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int8_t, 1> s_lut(sycl::range<1>(lut_n), h);
+        sycl::local_accessor<float, 1> s_red(sycl::range<1>(64u), h);
+        const size_t groups = static_cast<size_t>(c.N / 16u);
+        h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                       K_t{c, xq, xs, y_f32, y_bf16, ldy, M, add, s_lut, s_red});
+    });
 }
 
 template<int B, bool BF16_OUT>
@@ -1726,19 +1649,15 @@ void launch_gemm_impl(const WeightDev& w, const int8_t* xq, const float* xs, int
     sycl::event ev;
     if (w.form.kind == Kind::SignedI8) {
         const size_t groups = static_cast<size_t>((w.rows + 3) / 4);
-        const bool stream_w = (M == 1) && ab_iqr_stream_enabled();
-        auto go_i8 = [&](auto st_tag) {
-            constexpr bool kSt = decltype(st_tag)::value;
-            if (w.form.scale == ScaleKind::U8Group256RowBf16) {
-                using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::U8Group256RowBf16), OUT16, kSt>;
-                return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
-                                      K_t{c, xq, xs, y_f32, y_16, ldy, M, flag});
-            }
-            using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::Bf16Group128), OUT16, kSt>;
-            return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
-                                  K_t{c, xq, xs, y_f32, y_16, ldy, M, flag});
-        };
-        ev = stream_w ? go_i8(std::true_type{}) : go_i8(std::false_type{});
+        if (w.form.scale == ScaleKind::U8Group256RowBf16) {
+            using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::U8Group256RowBf16), OUT16>;
+            ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                K_t{c, xq, xs, y_f32, y_16, ldy, M, flag});
+        } else {
+            using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::Bf16Group128), OUT16>;
+            ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                K_t{c, xq, xs, y_f32, y_16, ldy, M, flag});
+        }
     } else if (w.form.kind == Kind::TrellisMad) {
         switch (w.form.bits) {
             case 2: ev = dispatch_gemv_mad_sc<2, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
@@ -1828,25 +1747,22 @@ void launch_logits_vocab_impl(const VheadDev& head, const void* x, int64_t ldx, 
     }
 
     const int sg = pick_gemv_sg(q.get_device());
-    const bool stream_w = (M == 1) && ab_iqr_stream_enabled();
-    auto go_vh = [&](auto st_tag) {
-        constexpr bool kSt = decltype(st_tag)::value;
-        if (sg == 16) {
-            using K_t = VheadDp4aKernel<4, 16, kSt>;
-            return q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<float, 1> s_red(sycl::range<1>(64u), h);
-                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(total_blocks) * K_t::kWg, K_t::kWg),
-                               K_t{arg, xh, xl, xs, M, logits, ld_logits, s_red});
-            });
-        }
-        using K_t = VheadDp4aKernel<4, 32, kSt>;
-        return q.submit([&](sycl::handler& h) {
+    sycl::event ev;
+    if (sg == 16) {
+        using K_t = VheadDp4aKernel<4, 16>;
+        ev = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> s_red(sycl::range<1>(64u), h);
             h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(total_blocks) * K_t::kWg, K_t::kWg),
                            K_t{arg, xh, xl, xs, M, logits, ld_logits, s_red});
         });
-    };
-    const sycl::event ev = stream_w ? go_vh(std::true_type{}) : go_vh(std::false_type{});
+    } else {
+        using K_t = VheadDp4aKernel<4, 32>;
+        ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> s_red(sycl::range<1>(64u), h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(total_blocks) * K_t::kWg, K_t::kWg),
+                           K_t{arg, xh, xl, xs, M, logits, ld_logits, s_red});
+        });
+    }
     finish_launch(stream, ev, "iqr_logits_vocab");
 }
 

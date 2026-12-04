@@ -511,10 +511,9 @@ PlainModel::~PlainModel() {
     free_gdn_rec();
     strata::gpu::free(hist_dev_);
     twindex_.reset();
-    cert_head_.reset();
     for (void* p : allocs_) strata::gpu::free(p);
-    for (void* p : {(void*) h_emb_, (void*) h_step_, (void*) h_pos_, (void*) h_out_, (void*) h_cert_, (void*) h_cand_,
-                    (void*) h_prob_, (void*) h_nonfinite_, (void*) fill_tmp_, (void*) hand_host_, (void*) h_rroute_})
+    for (void* p : {(void*) h_emb_, (void*) h_step_, (void*) h_pos_, (void*) h_out_, (void*) h_cand_, (void*) h_prob_,
+                    (void*) h_nonfinite_, (void*) fill_tmp_, (void*) hand_host_, (void*) h_rroute_})
         strata::gpu::free(p);
     if (swap_ev_ != nullptr) strata::gpu::event_destroy(swap_ev_);
     for (auto* e : qsa_prof_win_ev_) if (e != nullptr) strata::gpu::event_destroy(e);
@@ -3680,8 +3679,7 @@ bool PlainModel::load_qwen(std::string& err) {
     if (!mapped(T * N * 4, (void**) &h_emb_, (void**) &m_emb_) ||
         !mapped(T * k::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) ||
         !mapped(T * (NH + NKV) * 4, (void**) &h_pos_, (void**) &m_pos_) ||
-        !mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) ||
-        !mapped(T * 4 + 16, (void**) &h_cert_, (void**) &m_cert_) || !mapped(16, (void**) &h_prob_, (void**) &m_prob_) ||
+        !mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) || !mapped(16, (void**) &h_prob_, (void**) &m_prob_) ||
         (!first() && !mapped(T * (uint64_t) hand_w_ * 4, (void**) &h_in_, (void**) &m_in_)) ||
         (!last() && !mapped(T * (uint64_t) hand_w_ * 4, (void**) &h_hand_, (void**) &m_hand_))) {
         err = "plain model: mapped staging allocation failed";
@@ -3745,7 +3743,6 @@ bool PlainModel::load_qwen(std::string& err) {
         xq_dyn_.set_batch_cap(init_cap);
     }
     setup_int2();   // before the expert tier takes what VRAM is left
-    setup_cert_head();
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
     if (opt_.prompt_chunk > 0 && first() && last() && (dense_ || tier_whole_))
         dynamic_chunk_cap_ = prefill::dynamic_chunk_cap(dev_);
@@ -8529,8 +8526,7 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
         return true;
     }
     k::native_qsa_rms_norm_weighted(x_, out_norm_, hn_, (int) N, T, eps, cs);
-    if (cert_head_use_in_window(T)) run_cert_head(hn_, T, cs);
-    else head_logits(hn_, T, cs);   // the tokens are picked after the graph (forward), with the run's sampler
+    head_logits(hn_, T, cs);   // the tokens are picked after the graph (forward), with the run's sampler
     if (prof) {
         if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_win_ev_[1], cs);
         else k::gpu_stamp(qsa_prof_dev_, 1, cs);
@@ -8861,89 +8857,6 @@ void PlainModel::setup_int2() {
     if (s != nullptr) strata::gpu::stream_destroy(s);
     if (on) int2_ = std::move(h);
     else (void) setup_shortlist();
-}
-
-namespace {
-// Runtime A/B switch for CertifiedGreedyHead: opt-in until channel equilibration + 2-term residual tighten bounds.
-// Returns 0 = disabled (default), 1 = forced on (XESTRATA_AB_CERT_HEAD=1).
-int ab_cert_head_mode() noexcept {
-    if (const char* v = strata::env_get("AB_CERT_HEAD"); v != nullptr && v[0] != '\0') {
-        return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
-    }
-    return 0;
-}
-}  // namespace
-
-void PlainModel::setup_cert_head() {
-    cert_head_.reset();
-    cert_head_exact_rb_ = 0;
-    const int mode = ab_cert_head_mode();
-    if (mode == 0 || !last() || opt_.encoder || opt_.dry || cpu_ != nullptr || glm_ || ernie_ || loop_) return;
-    if (spec_.final_logit_softcap > 0.0) return;
-    // .rad vhead / IQR tile-packed weights, .yskn, and Hadamard-rotated heads do not expose row-contiguous GGUF blocks.
-    if (rad_vhead_ != nullptr || head_.iq != nullptr || head_.yk != nullptr || head_.hdmd_block > 0 ||
-        head_.data == nullptr || head_.n_in <= 0 || head_.n_out <= 0) {
-        return;
-    }
-    if (!DraftHeadInt4::type_supported(head_.type, head_.n_in)) return;
-    if (mode != 1 && !DraftHeadInt4::auto_beneficial(head_.type, head_.n_in)) return;
-    const int gguf_type = head_.type == k::kNativeQ8Rows    ? kQ80
-                          : head_.type == k::kNativeQ6KRows ? kQ6K
-                                                            : head_.type;
-    const size_t exact_rb = (head_.type == kBF16 || head_.type == kF16) ? static_cast<size_t>(head_.n_in) * 2
-                            : head_.type == kF32                        ? static_cast<size_t>(head_.n_in) * 4
-                                                                        : k::cpu::native_row_bytes(gguf_type, head_.n_in);
-    if (exact_rb == 0) return;
-    auto ch = std::make_unique<CertifiedGreedyHead>();
-    std::string cerr;
-    if (ch->build_from_device(head_.type, head_.data, exact_rb, head_.n_out, head_.n_in, nullptr, exact_rb, cs_,
-                              cerr)) {
-        std::fprintf(stderr, "xestrata plain: certified greedy head over %lld tokens (%.1f MiB)\n",
-                     (long long) head_.n_out, static_cast<double>(ch->bytes()) / 1048576.0);
-        cert_head_ = std::move(ch);
-        cert_head_exact_rb_ = exact_rb;
-    } else {
-        std::fprintf(stderr, "xestrata plain: certified greedy head disabled (%s)\n", cerr.c_str());
-    }
-}
-
-bool PlainModel::cert_head_use_in_window(int T) const {
-    if (!cert_head_ || !cert_head_->built() || !last() || glm_ || ernie_ || loop_ || cert_head_exact_rb_ == 0 ||
-        h_cert_ == nullptr || m_cert_ == nullptr || T < 1 || T > opt_.max_t) {
-        return false;
-    }
-    if (T == 1) return true;
-    const size_t int4_rb =
-        static_cast<size_t>(head_.n_in / 2) + static_cast<size_t>(head_.n_in / 32) + sizeof(float);
-    return cert_head_exact_rb_ * 10 >= int4_rb * 12 * static_cast<size_t>(T);
-}
-
-bool PlainModel::is_pure_greedy() const {
-    if (!sampler_.greedy || sampler_.temperature > 0.0f) return false;
-    if (bias_on_ || allowed_on_) return false;
-    if (hist_len_ > 0 && sampler_.penalty_last_n > 0) return false;
-    if (capture_cands_) return false;
-    return true;
-}
-
-void PlainModel::run_cert_head(const float* x, int T, strata::gpu::Stream cs) const {
-    const auto* head_bytes = static_cast<const uint8_t*>(head_.data);
-    const int n_in = head_.n_in;
-    for (int t = 0; t < T; ++t) {
-        const float* row_x = x + static_cast<size_t>(t) * static_cast<size_t>(n_in);
-        auto exact_fn = [this, row_x, n_in](const uint8_t* rows, int n, float* y, void* s) {
-            if (head_.type == kBF16) {
-                k::bf16_gemv_fp32_mmvf_multi(row_x, n_in, reinterpret_cast<const uint16_t*>(rows), y, n, n_in, n, 1, s);
-            } else if (head_.type == kF32) {
-                k::f32_gemv_fp32_mmvf_multi(row_x, n_in, reinterpret_cast<const float*>(rows), y, n, n_in, n, 1, s);
-            } else {
-                k::quantize_q8_1(row_x, xq_, n_in, 1, k::Q81Rule::Decode, s);
-                k::native_mmvq(head_.type, rows, xq_, y, n_in, n, 1, s);
-            }
-        };
-        cert_head_->greedy_try_device(row_x, head_bytes, exact_fn, nullptr, m_out_ + t, nullptr, cs);
-        k::copy_i32_from_mapped(m_cert_ + t, cert_head_->certified_device(), 1, cs);
-    }
 }
 
 // The graph of a window of T rows, the trunk's or (`mtp`) the MTP layer's, recorded once.
@@ -9352,19 +9265,9 @@ bool PlainModel::forward(const int32_t* tokens, int T, int64_t pos, int32_t* out
     PlainModel& t = tail();
     const OnDevice on(t.dev_);
     for (int i = 0; i < T; ++i) out[i] = ((volatile int32_t*) t.h_out_)[i];
-    if (logits != nullptr) {
-        if (!t.head_logits_valid_) {
-            t.head_logits(t.hn_, T, t.cs_);
-            if (!strata::gpu::stream_sync(t.cs_)) {
-                err = std::string("plain model: head logits: ") + strata::gpu::last_error();
-                return false;
-            }
-            t.head_logits_valid_ = true;
-        }
-        if (!strata::gpu::copy(logits, t.logits_, (size_t) T * (size_t) n_vocab_ * 4)) {
-            err = "plain model: reading the logits failed";
-            return false;
-        }
+    if (logits != nullptr && !strata::gpu::copy(logits, t.logits_, (size_t) T * (size_t) n_vocab_ * 4)) {
+        err = "plain model: reading the logits failed";
+        return false;
     }
     t.last_T_ = T;
     t.mtp_h_set_ = false;
@@ -9440,19 +9343,9 @@ bool PlainModel::forward_run(const int32_t* tokens, int64_t n, int64_t pos, int3
     const OnDevice on(t.dev_);
     const int T = wins.back().T;
     for (int i = 0; i < T; ++i) out[i] = ((volatile int32_t*) t.h_out_)[i];
-    if (logits != nullptr) {
-        if (!t.head_logits_valid_) {
-            t.head_logits(t.hn_, T, t.cs_);
-            if (!strata::gpu::stream_sync(t.cs_)) {
-                err = std::string("plain model: head logits: ") + strata::gpu::last_error();
-                return false;
-            }
-            t.head_logits_valid_ = true;
-        }
-        if (!strata::gpu::copy(logits, t.logits_, (size_t) T * (size_t) n_vocab_ * 4)) {
-            err = "plain model: reading the logits failed";
-            return false;
-        }
+    if (logits != nullptr && !strata::gpu::copy(logits, t.logits_, (size_t) T * (size_t) n_vocab_ * 4)) {
+        err = "plain model: reading the logits failed";
+        return false;
     }
     t.last_T_ = T;
     t.mtp_h_set_ = false;
@@ -9584,41 +9477,10 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     if (!ok) return false;
     if (T > 1 && !defer && gdn_rec_qkv_ != nullptr && !commit_gdn_stage(T, T, err)) return false;
     if (cpu_tail_ != nullptr && !tail_and_head(T, pos, err)) return false;
-    const bool cert_in_win = cert_head_use_in_window(T);
-    if (last()) {
-        if (cert_in_win) {
-            head_logits_valid_ = false;
-            if (!is_pure_greedy()) {
-                head_logits(hn_, T, cs_);
-                pick(logits_, T, pos, m_out_, cs_);
-                head_logits_valid_ = true;
-            }
-        } else {
-            pick(logits_, T, pos, m_out_, cs_);
-            head_logits_valid_ = true;
-        }
-    }
+    if (last()) pick(logits_, T, pos, m_out_, cs_);
     if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("plain model: the window: ") + strata::gpu::last_error();
         return false;
-    }
-    if (last() && cert_in_win && !head_logits_valid_) {
-        bool all_cert = true;
-        for (int t = 0; t < T; ++t) {
-            if (((volatile int32_t*) h_cert_)[t] == 0) {
-                all_cert = false;
-                break;
-            }
-        }
-        if (!all_cert) {
-            head_logits(hn_, T, cs_);
-            pick(logits_, T, pos, m_out_, cs_);
-            if (!strata::gpu::stream_sync(cs_)) {
-                err = std::string("plain model: cert head fallback: ") + strata::gpu::last_error();
-                return false;
-            }
-            head_logits_valid_ = true;
-        }
     }
     res_count();
     if (vpr_.active() && !vram_pressure_tick(false, err)) return false;

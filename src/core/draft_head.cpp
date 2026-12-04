@@ -4,14 +4,11 @@
 #include "strata/core/draft_head.hpp"
 
 #include "strata/core/gpu.hpp"
-#include "strata/core/runtime.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/draft_head.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
-
-#include <sycl/sycl.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -21,7 +18,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <numeric>
 #include <thread>
 #include <vector>
@@ -811,15 +807,6 @@ bool DraftHeadSketch::exact_greedy_verified(const float* x, const uint8_t* head_
                                             const std::function<void(int32_t*, float*, void*)>& full_greedy,
                                             const int32_t* vocab_map, int32_t* out_id, float* out_prob, void* stream,
                                             bool* used_fallback) const {
-    if (CertifiedGreedyHead::enabled() && cert_head_ != nullptr && cert_head_->built()) {
-        return cert_head_->exact_greedy_verified(x, head_rows, exact, full_greedy, vocab_map, out_id, out_prob, stream,
-                                                 used_fallback);
-    }
-    if (!built()) {
-        if (used_fallback != nullptr) *used_fallback = true;
-        full_greedy(out_id, out_prob, stream);
-        return stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync();
-    }
     greedy_pick(x, head_rows, exact, vocab_map, out_id, out_prob, stream, /*compute_bounds=*/true);
     int32_t cert = 0;
     if (!gpu::copy_async(&cert, certified_, sizeof cert, stream) ||
@@ -1133,90 +1120,19 @@ bool head_row_to_float(int type, const uint8_t* src, float* dst, int n_in) {
     return k::cpu::native_row_to_float(type, src, dst, n_in);
 }
 
-// Conservative upper bound on ||H w_v - w_hat_v||_2 for each row in [col0, col0 + cnt) packed by int4_pack_rows.
-void compute_int4_row_errors(const float* rows, int64_t col0, int64_t cnt, int n_in, int64_t stride_n,
-                             const int8_t* signs, const uint32_t* q_pack, const uint16_t* u_pack, const float* d_row,
-                             float* row_err_out) {
-    std::vector<float> w_rot(static_cast<size_t>(n_in));
-    const int n_kb = n_in / 64;
-    for (int64_t i = 0; i < cnt; ++i) {
-        const int64_t col = col0 + i;
-        std::memcpy(w_rot.data(), rows + static_cast<size_t>(i) * static_cast<size_t>(n_in),
-                    static_cast<size_t>(n_in) * sizeof(float));
-        k::int4_hadamard_row(w_rot.data(), n_in, signs);
-        const double d = static_cast<double>(d_row[col]);
-        double err2 = 0.0;
-        for (int kb = 0; kb < n_kb; ++kb) {
-            const uint32_t u4 =
-                static_cast<uint32_t>(u_pack[static_cast<size_t>(kb) * static_cast<size_t>(stride_n) +
-                                             static_cast<size_t>(col)]);
-            for (int g4 = 0; g4 < 4; ++g4) {
-                const int g = kb * 4 + g4;
-                const double ug = static_cast<double>(((u4 >> (4 * g4)) & 0xFu) + 1u);
-                const double sc = d * ug;
-                const uint32_t wa = q_pack[static_cast<size_t>(g * 2 + 0) * static_cast<size_t>(stride_n) +
-                                           static_cast<size_t>(col)];
-                const uint32_t wb = q_pack[static_cast<size_t>(g * 2 + 1) * static_cast<size_t>(stride_n) +
-                                           static_cast<size_t>(col)];
-                const int q[16] = {
-                    static_cast<int>(wa & 0xFu) - 8,         static_cast<int>((wa >> 8) & 0xFu) - 8,
-                    static_cast<int>((wa >> 16) & 0xFu) - 8, static_cast<int>((wa >> 24) & 0xFu) - 8,
-                    static_cast<int>((wa >> 4) & 0xFu) - 8,  static_cast<int>((wa >> 12) & 0xFu) - 8,
-                    static_cast<int>((wa >> 20) & 0xFu) - 8, static_cast<int>((wa >> 28) & 0xFu) - 8,
-                    static_cast<int>(wb & 0xFu) - 8,         static_cast<int>((wb >> 8) & 0xFu) - 8,
-                    static_cast<int>((wb >> 16) & 0xFu) - 8, static_cast<int>((wb >> 24) & 0xFu) - 8,
-                    static_cast<int>((wb >> 4) & 0xFu) - 8,  static_cast<int>((wb >> 12) & 0xFu) - 8,
-                    static_cast<int>((wb >> 20) & 0xFu) - 8, static_cast<int>((wb >> 28) & 0xFu) - 8,
-                };
-                const float* wg = w_rot.data() + static_cast<size_t>(g) * 16;
-                for (int j = 0; j < 16; ++j) {
-                    const double diff = static_cast<double>(wg[j]) - sc * static_cast<double>(q[j]);
-                    err2 += diff * diff;
-                }
-            }
-        }
-        float err = static_cast<float>(std::sqrt(std::max(0.0, err2)));
-        if (std::isfinite(err) && err > 0.0f) {
-            // Round up by 1 ULP to guarantee a strict upper bound in FP32.
-            err = std::nextafter(err, std::numeric_limits<float>::infinity());
-        }
-        row_err_out[col] = err;
-    }
-}
-
-bool ab_cert_head_enabled() noexcept {
-    if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] != '\0') {
-        if (std::strtol(all, nullptr, 10) == 0) return false;
-    }
-    if (const char* v = strata::env_get("AB_CERT_HEAD"); v != nullptr && v[0] != '\0') {
-        return std::strtol(v, nullptr, 10) != 0;
-    }
-    return true;
-}
-
-int cert_choose_wg(const sycl::device& dev) {
-    const size_t limit = std::min(dev.get_info<sycl::info::device::max_work_group_size>(),
-                                  dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
-    int wg = 1;
-    while (static_cast<size_t>(wg) * 2 <= limit && wg < 256) wg *= 2;
-    return wg;
-}
-
 }  // namespace
 
 DraftHeadInt4::~DraftHeadInt4() { release_device(); }
 
 void DraftHeadInt4::release_device() {
     for (const void* p : {static_cast<const void*>(q_pack_), static_cast<const void*>(u_pack_),
-                          static_cast<const void*>(d_row_), static_cast<const void*>(signs_),
-                          static_cast<const void*>(row_err_)}) {
+                          static_cast<const void*>(d_row_), static_cast<const void*>(signs_)}) {
         if (p != nullptr) gpu::free(p);
     }
     q_pack_ = nullptr;
     u_pack_ = nullptr;
     d_row_ = nullptr;
     signs_ = nullptr;
-    row_err_ = nullptr;
     bytes_ = 0;
     n_rows_ = 0;
     stride_n_ = 0;
@@ -1261,16 +1177,6 @@ uint64_t DraftHeadInt4::estimate_bytes(int64_t n_rows, int n_in) {
 
 bool DraftHeadInt4::build(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row,
                           std::string& err) {
-    return build_impl(type, n_rows, n_in, row, /*compute_row_err=*/false, err);
-}
-
-bool DraftHeadInt4::build_with_error(int type, int64_t n_rows, int n_in,
-                                     const std::function<const uint8_t*(int64_t)>& row, std::string& err) {
-    return build_impl(type, n_rows, n_in, row, /*compute_row_err=*/true, err);
-}
-
-bool DraftHeadInt4::build_impl(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row,
-                               bool compute_row_err, std::string& err) {
     release_device();
     const int had_blk = k::int4_had_block(n_in);
     if (n_rows <= 0 || had_blk == 0) {
@@ -1281,8 +1187,7 @@ bool DraftHeadInt4::build_impl(int type, int64_t n_rows, int n_in, const std::fu
         err = "the INT4-G16 draft head's source type has no host dequantizer";
         return false;
     }
-    const uint64_t need_bytes =
-        estimate_bytes(n_rows, n_in) + (compute_row_err ? static_cast<uint64_t>(n_rows) * sizeof(float) : 0u);
+    const uint64_t need_bytes = estimate_bytes(n_rows, n_in);
     if (env_mode() != 1) {
         size_t free_b = 0, total_b = 0;
         if (gpu::mem_info(&free_b, &total_b) && free_b > 0) {
@@ -1300,7 +1205,6 @@ bool DraftHeadInt4::build_impl(int type, int64_t n_rows, int n_in, const std::fu
     std::vector<uint32_t> h_q(static_cast<size_t>(n_in / 8) * static_cast<size_t>(stride_n), 0u);
     std::vector<uint16_t> h_u(static_cast<size_t>(n_in / 64) * static_cast<size_t>(stride_n), 0u);
     std::vector<float> h_d(static_cast<size_t>(n_rows), 0.0f);
-    std::vector<float> h_err(compute_row_err ? static_cast<size_t>(n_rows) : 0u, 0.0f);
 
     std::atomic<int64_t> next{0};
     std::atomic<bool> bad{false};
@@ -1323,10 +1227,6 @@ bool DraftHeadInt4::build_impl(int type, int64_t n_rows, int n_in, const std::fu
                 if (bad) break;
                 k::int4_pack_rows(buf.data(), r0, cnt, n_in, stride_n, h_signs.data(), h_q.data(), h_u.data(),
                                   h_d.data());
-                if (compute_row_err) {
-                    compute_int4_row_errors(buf.data(), r0, cnt, n_in, stride_n, h_signs.data(), h_q.data(), h_u.data(),
-                                            h_d.data(), h_err.data());
-                }
             }
         });
     }
@@ -1340,18 +1240,15 @@ bool DraftHeadInt4::build_impl(int type, int64_t n_rows, int n_in, const std::fu
     const size_t u_bytes = h_u.size() * sizeof(uint16_t);
     const size_t d_bytes = h_d.size() * sizeof(float);
     const size_t s_bytes = h_signs.size() * sizeof(int8_t);
-    const size_t err_bytes = h_err.size() * sizeof(float);
     if (!gpu::alloc_device(&q_pack_, q_bytes) || !gpu::alloc_device(&u_pack_, u_bytes) ||
         !gpu::alloc_device(&d_row_, d_bytes) || !gpu::alloc_device(&signs_, s_bytes) ||
-        (compute_row_err && !gpu::alloc_device(&row_err_, err_bytes)) ||
         !gpu::copy(q_pack_, h_q.data(), q_bytes) || !gpu::copy(u_pack_, h_u.data(), u_bytes) ||
-        !gpu::copy(d_row_, h_d.data(), d_bytes) || !gpu::copy(signs_, h_signs.data(), s_bytes) ||
-        (compute_row_err && !gpu::copy(row_err_, h_err.data(), err_bytes))) {
+        !gpu::copy(d_row_, h_d.data(), d_bytes) || !gpu::copy(signs_, h_signs.data(), s_bytes)) {
         release_device();
         err = "no VRAM for the INT4-G16 draft head";
         return false;
     }
-    bytes_ = static_cast<uint64_t>(q_bytes + u_bytes + d_bytes + s_bytes + err_bytes);
+    bytes_ = static_cast<uint64_t>(q_bytes + u_bytes + d_bytes + s_bytes);
     n_rows_ = n_rows;
     stride_n_ = stride_n;
     n_in_ = n_in;
@@ -1361,20 +1258,6 @@ bool DraftHeadInt4::build_impl(int type, int64_t n_rows, int n_in, const std::fu
 
 bool DraftHeadInt4::build_from_device(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows, int n_in,
                                       const int32_t* subset_ids_dev, void* stream, std::string& err) {
-    return build_from_device_impl(type, head_rows_dev, row_bytes, n_rows, n_in, subset_ids_dev,
-                                  /*compute_row_err=*/false, stream, err);
-}
-
-bool DraftHeadInt4::build_from_device_with_error(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows,
-                                                 int n_in, const int32_t* subset_ids_dev, void* stream,
-                                                 std::string& err) {
-    return build_from_device_impl(type, head_rows_dev, row_bytes, n_rows, n_in, subset_ids_dev,
-                                  /*compute_row_err=*/true, stream, err);
-}
-
-bool DraftHeadInt4::build_from_device_impl(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows,
-                                           int n_in, const int32_t* subset_ids_dev, bool compute_row_err, void* stream,
-                                           std::string& err) {
     release_device();
     const int had_blk = k::int4_had_block(n_in);
     if (head_rows_dev == nullptr || n_rows <= 0 || had_blk == 0) {
@@ -1391,8 +1274,7 @@ bool DraftHeadInt4::build_from_device_impl(int type, const void* head_rows_dev, 
         err = "the INT4-G16 draft head's row stride is smaller than its type's row size";
         return false;
     }
-    const uint64_t need_bytes =
-        estimate_bytes(n_rows, n_in) + (compute_row_err ? static_cast<uint64_t>(n_rows) * sizeof(float) : 0u);
+    const uint64_t need_bytes = estimate_bytes(n_rows, n_in);
     if (env_mode() != 1) {
         size_t free_b = 0, total_b = 0;
         if (gpu::mem_info(&free_b, &total_b) && free_b > 0) {
@@ -1435,7 +1317,6 @@ bool DraftHeadInt4::build_from_device_impl(int type, const void* head_rows_dev, 
     std::vector<uint32_t> h_q(static_cast<size_t>(n_in / 8) * static_cast<size_t>(stride_n), 0u);
     std::vector<uint16_t> h_u(static_cast<size_t>(n_in / 64) * static_cast<size_t>(stride_n), 0u);
     std::vector<float> h_d(static_cast<size_t>(n_rows), 0.0f);
-    std::vector<float> h_err(compute_row_err ? static_cast<size_t>(n_rows) : 0u, 0.0f);
 
     const auto* dev_base = static_cast<const uint8_t*>(head_rows_dev);
     const int threads = static_cast<int>(std::clamp<unsigned>(std::thread::hardware_concurrency() / 2, 1u, 16u));
@@ -1483,10 +1364,6 @@ bool DraftHeadInt4::build_from_device_impl(int type, const void* head_rows_dev, 
                     if (bad) break;
                     k::int4_pack_rows(buf.data(), c0 + l0, n_sub, n_in, stride_n, h_signs.data(), h_q.data(),
                                       h_u.data(), h_d.data());
-                    if (compute_row_err) {
-                        compute_int4_row_errors(buf.data(), c0 + l0, n_sub, n_in, stride_n, h_signs.data(), h_q.data(),
-                                                h_u.data(), h_d.data(), h_err.data());
-                    }
                 }
             });
         }
@@ -1505,18 +1382,15 @@ bool DraftHeadInt4::build_from_device_impl(int type, const void* head_rows_dev, 
     const size_t u_bytes = h_u.size() * sizeof(uint16_t);
     const size_t d_bytes = h_d.size() * sizeof(float);
     const size_t s_bytes = h_signs.size() * sizeof(int8_t);
-    const size_t err_bytes = h_err.size() * sizeof(float);
     if (!gpu::alloc_device(&q_pack_, q_bytes) || !gpu::alloc_device(&u_pack_, u_bytes) ||
         !gpu::alloc_device(&d_row_, d_bytes) || !gpu::alloc_device(&signs_, s_bytes) ||
-        (compute_row_err && !gpu::alloc_device(&row_err_, err_bytes)) ||
         !gpu::copy(q_pack_, h_q.data(), q_bytes) || !gpu::copy(u_pack_, h_u.data(), u_bytes) ||
-        !gpu::copy(d_row_, h_d.data(), d_bytes) || !gpu::copy(signs_, h_signs.data(), s_bytes) ||
-        (compute_row_err && !gpu::copy(row_err_, h_err.data(), err_bytes))) {
+        !gpu::copy(d_row_, h_d.data(), d_bytes) || !gpu::copy(signs_, h_signs.data(), s_bytes)) {
         release_device();
         err = "no VRAM for the INT4-G16 draft head";
         return false;
     }
-    bytes_ = static_cast<uint64_t>(q_bytes + u_bytes + d_bytes + s_bytes + err_bytes);
+    bytes_ = static_cast<uint64_t>(q_bytes + u_bytes + d_bytes + s_bytes);
     n_rows_ = n_rows;
     stride_n_ = stride_n;
     n_in_ = n_in;
@@ -1586,312 +1460,6 @@ bool DraftHeadInt4::choose(const float* x, int n_batch, const std::function<void
                      full_us, on ? "INT4-G16" : "as it is");
     }
     return on;
-}
-
-// ---------------------------------------------------------------------------------------------------- CertifiedGreedyHead
-
-CertifiedGreedyHead::~CertifiedGreedyHead() { release_scratch(); }
-
-bool CertifiedGreedyHead::enabled() noexcept { return ab_cert_head_enabled(); }
-
-uint64_t CertifiedGreedyHead::estimate_bytes(int64_t n_rows, int n_in, size_t exact_row_bytes, int max_cand) {
-    if (n_rows <= 0 || k::int4_had_block(n_in) == 0 || exact_row_bytes == 0) return 0;
-    const int mc = std::clamp(max_cand, 1, kMaxCandidatesLimit);
-    const uint64_t proxy_b = DraftHeadInt4::estimate_bytes(n_rows, n_in) + static_cast<uint64_t>(n_rows) * sizeof(float);
-    const uint64_t scores_b = static_cast<uint64_t>(n_rows) * sizeof(float);
-    const uint64_t cand_b =
-        static_cast<uint64_t>(mc) * (sizeof(int32_t) + exact_row_bytes + sizeof(float)) + 256 * sizeof(float) + 64;
-    return proxy_b + scores_b + cand_b;
-}
-
-void CertifiedGreedyHead::release_scratch() {
-    for (const void* p : {static_cast<const void*>(proxy_scores_), static_cast<const void*>(x_norm_),
-                          static_cast<const void*>(part_tau_), static_cast<const void*>(tau_),
-                          static_cast<const void*>(cand_ids_), static_cast<const void*>(cand_rows_),
-                          static_cast<const void*>(cand_y_), static_cast<const void*>(cand_count_),
-                          static_cast<const void*>(overflow_), static_cast<const void*>(certified_)}) {
-        if (p != nullptr) gpu::free(p);
-    }
-    proxy_scores_ = nullptr;
-    x_norm_ = nullptr;
-    part_tau_ = nullptr;
-    tau_ = nullptr;
-    cand_ids_ = nullptr;
-    cand_rows_ = nullptr;
-    cand_y_ = nullptr;
-    cand_count_ = nullptr;
-    overflow_ = nullptr;
-    certified_ = nullptr;
-    max_cand_ = 0;
-    n_part_ = 0;
-    exact_row_bytes_ = 0;
-    bytes_ = 0;
-}
-
-bool CertifiedGreedyHead::alloc_scratch(size_t exact_row_bytes, int max_cand, std::string& err) {
-    release_scratch();
-    const int64_t n_rows = int4_.num_rows();
-    if (n_rows <= 0 || exact_row_bytes == 0) {
-        err = "certified greedy head: invalid shape";
-        return false;
-    }
-    const int mc = static_cast<int>(std::min<int64_t>(std::clamp(max_cand, 1, kMaxCandidatesLimit), n_rows));
-    const int n_part = static_cast<int>(std::clamp<int64_t>((n_rows + 1023) / 1024, 1, 256));
-    const size_t scores_b = static_cast<size_t>(n_rows) * sizeof(float);
-    const size_t part_b = static_cast<size_t>(n_part) * sizeof(float);
-    const size_t ids_b = static_cast<size_t>(mc) * sizeof(int32_t);
-    const size_t rows_b = static_cast<size_t>(mc) * exact_row_bytes;
-    const size_t y_b = static_cast<size_t>(mc) * sizeof(float);
-
-    if (!gpu::alloc_device(&proxy_scores_, scores_b) || !gpu::alloc_device(&x_norm_, sizeof(float)) ||
-        !gpu::alloc_device(&part_tau_, part_b) || !gpu::alloc_device(&tau_, sizeof(float)) ||
-        !gpu::alloc_device(&cand_ids_, ids_b) || !gpu::alloc_device(&cand_rows_, rows_b) ||
-        !gpu::alloc_device(&cand_y_, y_b) || !gpu::alloc_device(&cand_count_, sizeof(uint32_t)) ||
-        !gpu::alloc_device(&overflow_, sizeof(int32_t)) || !gpu::alloc_device(&certified_, sizeof(int32_t))) {
-        release_scratch();
-        err = "no VRAM for certified greedy head scratch";
-        return false;
-    }
-    max_cand_ = mc;
-    n_part_ = n_part;
-    exact_row_bytes_ = exact_row_bytes;
-    bytes_ = int4_.bytes() + static_cast<uint64_t>(scores_b + part_b + ids_b + rows_b + y_b + 2 * sizeof(float) +
-                                                   sizeof(uint32_t) + 2 * sizeof(int32_t));
-    return true;
-}
-
-bool CertifiedGreedyHead::build(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row,
-                                size_t exact_row_bytes, std::string& err, int max_cand) {
-    release_scratch();
-    if (!int4_.build_with_error(type, n_rows, n_in, row, err)) return false;
-    return alloc_scratch(exact_row_bytes, max_cand, err);
-}
-
-bool CertifiedGreedyHead::build_from_device(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows,
-                                            int n_in, const int32_t* subset_ids_dev, size_t exact_row_bytes,
-                                            void* stream, std::string& err, int max_cand) {
-    release_scratch();
-    if (!int4_.build_from_device_with_error(type, head_rows_dev, row_bytes, n_rows, n_in, subset_ids_dev, stream, err))
-        return false;
-    return alloc_scratch(exact_row_bytes, max_cand, err);
-}
-
-void CertifiedGreedyHead::greedy_try_device(const float* x, const uint8_t* head_rows, const Exact& exact,
-                                            const int32_t* vocab_map, int32_t* out_id, float* out_prob,
-                                            void* stream) const {
-    if (!built() || x == nullptr || head_rows == nullptr) return;
-    auto& q = Runtime::get().stream(stream);
-    const int wg = cert_choose_wg(q.get_device());
-    const int64_t n_rows = int4_.num_rows();
-    const int n_in = int4_.n_in();
-    // Conservative IEEE-754 FP32 ULP multiplier: (1 + k * 2^-23) covering FWHT + dot accumulation + bound algebra.
-    constexpr float kUlp23 = 1.1920928955078125e-7f;  // 2^-23
-    const float ulp_eps = static_cast<float>(n_in + 32) * kUlp23;
-    const float ulp_mul = 1.0f + ulp_eps;
-    const float norm_ulp_mul = 1.0f + static_cast<float>(n_in + 16) * kUlp23;
-
-    // Stage 0: conservative upper bound on ||x||_2.
-    float* d_xnorm = x_norm_;
-    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(wg), static_cast<size_t>(wg)), [=](sycl::nd_item<1> it) {
-        const int lid = static_cast<int>(it.get_local_id(0));
-        float sum = 0.0f;
-        for (int i = lid; i < n_in; i += wg) {
-            const float v = x[i];
-            sum = sycl::fma(v, v, sum);
-        }
-        const float tot = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-        if (lid == 0) {
-            d_xnorm[0] = sycl::isfinite(tot) ? (sycl::sqrt(sycl::fmax(0.0f, tot)) * norm_ulp_mul)
-                                             : std::numeric_limits<float>::infinity();
-        }
-    });
-
-    // Stage 1: 4-bit proxy logits for the entire vocabulary (M=1 FP32-activation fused path).
-    int4_.logits(x, 1, proxy_scores_, stream);
-
-    // Stage 2a: partial max of conservative lower bounds L_v = s_v - (row_err[v] * ||x||_2 * (1 + k*2^-23) + |s_v| * k*2^-23).
-    const float* d_scores = proxy_scores_;
-    const float* d_row_err = int4_.row_err_device();
-    float* d_part_tau = part_tau_;
-    const int n_part = n_part_;
-    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_part) * static_cast<size_t>(wg), static_cast<size_t>(wg)),
-                   [=](sycl::nd_item<1> it) {
-                       const int gid = static_cast<int>(it.get_group(0));
-                       const int lid = static_cast<int>(it.get_local_id(0));
-                       const float xn = d_xnorm[0];
-                       float best = -std::numeric_limits<float>::infinity();
-                       const int64_t stride = static_cast<int64_t>(n_part) * static_cast<int64_t>(wg);
-                       for (int64_t v = static_cast<int64_t>(gid) * wg + lid; v < n_rows; v += stride) {
-                           const float s = d_scores[v];
-                           const float rad = d_row_err[v] * xn * ulp_mul + sycl::fabs(s) * ulp_eps;
-                           const float lb = s - rad;
-                           if (sycl::isfinite(lb) && lb > best) best = lb;
-                       }
-                       const float gbest = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>());
-                       if (lid == 0) d_part_tau[gid] = gbest;
-                   });
-
-    // Stage 2b: final tau reduction + reset of device-side counters/flags (zero extra memset launches).
-    float* d_tau = tau_;
-    uint32_t* d_cnt = cand_count_;
-    int32_t* d_ovf = overflow_;
-    int32_t* d_cert = certified_;
-    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(wg), static_cast<size_t>(wg)), [=](sycl::nd_item<1> it) {
-        const int lid = static_cast<int>(it.get_local_id(0));
-        float best = -std::numeric_limits<float>::infinity();
-        for (int i = lid; i < n_part; i += wg) {
-            const float v = d_part_tau[i];
-            if (v > best) best = v;
-        }
-        const float tau_val = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>());
-        if (lid == 0) {
-            d_tau[0] = tau_val;
-            d_cnt[0] = 0u;
-            const bool ok = sycl::isfinite(d_xnorm[0]) && sycl::isfinite(tau_val);
-            d_ovf[0] = ok ? 0 : 1;
-            d_cert[0] = 0;
-        }
-    });
-
-    // Stage 3: dynamic candidate compaction via portable SYCL sub-group ballot.
-    // Only tokens whose conservative upper bound U_v >= tau can beat or tie the tentative top-1.
-    int32_t* d_cids = cand_ids_;
-    const int max_cand = max_cand_;
-    const size_t compact_groups = static_cast<size_t>((n_rows + wg - 1) / wg);
-    q.parallel_for(sycl::nd_range<1>(compact_groups * static_cast<size_t>(wg), static_cast<size_t>(wg)),
-                   [=](sycl::nd_item<1> it) {
-                       const int64_t v = static_cast<int64_t>(it.get_global_id(0));
-                       const bool valid = v < n_rows;
-                       const float xn = d_xnorm[0];
-                       const float tau_val = d_tau[0];
-                       bool keep = false;
-                       if (valid) {
-                           const float s = d_scores[v];
-                           const float rad = d_row_err[v] * xn * ulp_mul + sycl::fabs(s) * ulp_eps;
-                           const float ub = s + rad;
-                           keep = !sycl::isfinite(ub) || !sycl::isfinite(tau_val) || ub >= tau_val;
-                       }
-                       const sycl::sub_group sg = it.get_sub_group();
-                       const auto mask = sycl::ext::oneapi::group_ballot(sg, keep);
-                       const uint32_t sg_cnt = static_cast<uint32_t>(mask.count());
-                       if (sg_cnt > 0u) {
-                           const uint32_t rank =
-                               sycl::exclusive_scan_over_group(sg, keep ? 1u : 0u, sycl::plus<uint32_t>());
-                           uint32_t base = 0u;
-                           if (sg.leader()) {
-                               sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                                sycl::access::address_space::global_space>
-                                   cnt_ref(*d_cnt);
-                               base = cnt_ref.fetch_add(sg_cnt);
-                           }
-                           base = sycl::group_broadcast(sg, base);
-                           if (keep) {
-                               const uint32_t pos = base + rank;
-                               if (pos < static_cast<uint32_t>(max_cand)) {
-                                   d_cids[pos] = static_cast<int32_t>(v);
-                               } else {
-                                   *d_ovf = 1;
-                               }
-                           }
-                       }
-                   });
-
-    // Stage 4a: pad unused candidate slots with a valid token ID so fixed-size gather_rows + exact() remain graph-safe.
-    const size_t pad_groups = static_cast<size_t>((max_cand + wg - 1) / wg);
-    q.parallel_for(sycl::nd_range<1>(pad_groups * static_cast<size_t>(wg), static_cast<size_t>(wg)),
-                   [=](sycl::nd_item<1> it) {
-                       const int i = static_cast<int>(it.get_global_id(0));
-                       const uint32_t cnt = d_cnt[0];
-                       if (i == 0 && cnt == 0u) *d_ovf = 1;
-                       if (i < max_cand && static_cast<uint32_t>(i) >= cnt) {
-                           d_cids[i] = cnt > 0u ? d_cids[0] : 0;
-                       }
-                   });
-
-    // Stage 4b: gather and evaluate only the fixed-upper-bound candidate rows with the exact target LM head.
-    k::gather_rows(head_rows, static_cast<int64_t>(exact_row_bytes_), cand_ids_, max_cand_, cand_rows_, stream);
-    exact(cand_rows_, max_cand_, cand_y_, stream);
-
-    // Stage 4c: exact argmax (lowest token ID breaks ties) + softmax probability over valid candidates [0..cnt).
-    const float* d_cy = cand_y_;
-    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(wg), static_cast<size_t>(wg)), [=](sycl::nd_item<1> it) {
-        const int lid = static_cast<int>(it.get_local_id(0));
-        const auto grp = it.get_group();
-        const uint32_t raw_cnt = d_cnt[0];
-        const int ovf = d_ovf[0];
-        const int n_valid =
-            (ovf == 0 && raw_cnt > 0u && raw_cnt <= static_cast<uint32_t>(max_cand)) ? static_cast<int>(raw_cnt) : 0;
-
-        float best = -std::numeric_limits<float>::infinity();
-        int32_t best_id = std::numeric_limits<int32_t>::max();
-        for (int i = lid; i < n_valid; i += wg) {
-            const float val = d_cy[i];
-            const int32_t id = d_cids[i];
-            if (val > best || (val == best && id < best_id)) {
-                best = val;
-                best_id = id;
-            }
-        }
-        const float gmax = sycl::reduce_over_group(grp, best, sycl::maximum<float>());
-        const int32_t winner = sycl::reduce_over_group(
-            grp, (best == gmax && best_id != std::numeric_limits<int32_t>::max()) ? best_id
-                                                                                  : std::numeric_limits<int32_t>::max(),
-            sycl::minimum<int32_t>());
-
-        float exp_sum = 0.0f;
-        if (n_valid > 0 && sycl::isfinite(gmax)) {
-            for (int i = lid; i < n_valid; i += wg) exp_sum += sycl::exp(d_cy[i] - gmax);
-        }
-        const float gsum = sycl::reduce_over_group(grp, exp_sum, sycl::plus<float>());
-
-        if (lid == 0) {
-            if (n_valid > 0 && sycl::isfinite(gmax) && winner != std::numeric_limits<int32_t>::max()) {
-                if (out_id != nullptr) *out_id = vocab_map != nullptr ? vocab_map[winner] : winner;
-                if (out_prob != nullptr) *out_prob = gsum > 0.0f ? (1.0f / gsum) : 1.0f;
-                *d_cert = 1;
-            } else {
-                *d_cert = 0;
-                *d_ovf = 1;
-            }
-        }
-    });
-}
-
-void CertifiedGreedyHead::select_fallback_device(const int32_t* fallback_id, const float* fallback_prob,
-                                                 int32_t* out_id, float* out_prob, void* stream) const {
-    if (!built()) return;
-    auto& q = Runtime::get().stream(stream);
-    const int32_t* d_cert = certified_;
-    q.single_task([=]() {
-        if (*d_cert == 0) {
-            if (out_id != nullptr && fallback_id != nullptr) *out_id = *fallback_id;
-            if (out_prob != nullptr && fallback_prob != nullptr) *out_prob = *fallback_prob;
-        }
-    });
-}
-
-bool CertifiedGreedyHead::exact_greedy_verified(const float* x, const uint8_t* head_rows, const Exact& exact,
-                                                const std::function<void(int32_t*, float*, void*)>& full_greedy,
-                                                const int32_t* vocab_map, int32_t* out_id, float* out_prob,
-                                                void* stream, bool* used_fallback) const {
-    if (!enabled() || !built()) {
-        if (used_fallback != nullptr) *used_fallback = true;
-        full_greedy(out_id, out_prob, stream);
-        return stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync();
-    }
-    greedy_try_device(x, head_rows, exact, vocab_map, out_id, out_prob, stream);
-    int32_t cert = 0;
-    if (!gpu::copy_async(&cert, certified_, sizeof cert, stream) ||
-        !(stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync())) {
-        return false;
-    }
-    if (cert != 0) {
-        if (used_fallback != nullptr) *used_fallback = false;
-        return true;
-    }
-    if (used_fallback != nullptr) *used_fallback = true;
-    full_greedy(out_id, out_prob, stream);
-    return stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync();
 }
 
 }  // namespace strata::core

@@ -1290,10 +1290,6 @@ private:
     bool mtp_tail_only_ok(int T) const;
     /// int2_ from the model file's head rows, kept where it measures faster (a failure keeps the head as it is).
     void setup_int2();
-    void setup_cert_head();
-    bool cert_head_use_in_window(int T) const;
-    bool is_pure_greedy() const;
-    void run_cert_head(const float* x, int T, strata::gpu::Stream cs) const;
     /// One block over the window's T rows of x_ (MoE layer `ml` of the tiers, ring `ring` + 1): a segmented window's
     /// graphs go into `segs`.  `tail_only` (record_mtp when T > 1): update K/V for all T rows, then run Q, attention,
     /// O and FFN/MoE for row T - 1 only.
@@ -1905,9 +1901,6 @@ private:
     std::unique_ptr<DraftSubset> subset_;   ///< the token subset dhead_, dvocab_ and n_dvocab_ come from
     std::unique_ptr<DraftShortlist> shortlist_;   ///< dynamic hot-vocabulary shortlist (null: off)
     std::unique_ptr<DraftHeadInt2> int2_;   ///< the drafts' head at 2 bits (null: as it is)
-    std::unique_ptr<CertifiedGreedyHead> cert_head_;   ///< 0-ULP target greedy head (null: off)
-    size_t cert_head_exact_rb_ = 0;
-    bool head_logits_valid_ = true;
     std::unique_ptr<ForesightSwap> fs_swap_; ///< opt-in XESTRATA_FS_SLOTS VRAM swap slots (root owns)
     RamAdapt2State ram_adapt2_;              ///< opt-in XESTRATA_RAM_ADAPT2 async staged RAM promotions
     ConversationArena conv_arena_;           ///< idle tool-gap NVMe<->RAM adaptive expert arena
@@ -2008,7 +2001,6 @@ private:
     int32_t *h_step_ = nullptr, *m_step_ = nullptr;              ///< mapped: T x kStepCount
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr;                ///< mapped: T x n_head, then T x n_head_kv
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;                ///< mapped: T picked tokens
-    int32_t *h_cert_ = nullptr, *m_cert_ = nullptr;              ///< mapped: T CertifiedGreedyHead exactness flags
     strata::kernels::SampleCandidates *h_cand_ = nullptr, *m_cand_ = nullptr;   ///< mapped: T filtered candidates
     bool capture_cands_ = false;
     bool ensure_cand_buf(std::string& err);

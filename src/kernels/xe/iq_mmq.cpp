@@ -53,65 +53,26 @@ struct SplitBuf {
     size_t n = 0;
 };
 
-// Per-queue compact tile-run map buffer for iq_mmq_grouped (E1 zero-sync, E2 imbalanced-MoE padding elimination, and
-// 2-bucket cold/hot splitting).  Two independent slots allow cold (1..2 rows) and hot (>= 3 rows) launches to overlap
-// on the same stream without aliasing run-map memory.
+// Per-queue compact tile-run map buffer for iq_mmq_grouped (E1 zero-sync & E2 imbalanced-MoE padding elimination).
 // Tracked via gpu::alloc_device/gpu::free with graph_epoch_bump() on reallocation/destruction (W0-3/W0-4).
 struct RunMapBuf {
-    struct Slot {
-        uint64_t* entries = nullptr;
-        uint32_t* count = nullptr;
-        int64_t cap = 0;
-    };
     explicit RunMapBuf(sycl::queue& q) : q(q) {}
     ~RunMapBuf() {
-        for (Slot& s : slots) {
-            if (s.entries != nullptr) {
-                gpu::free(s.entries);
-                core::graph_epoch_bump();
-            }
-            if (s.count != nullptr) {
-                gpu::free(s.count);
-                core::graph_epoch_bump();
-            }
+        if (entries != nullptr) {
+            gpu::free(entries);
+            core::graph_epoch_bump();
+        }
+        if (count != nullptr) {
+            gpu::free(count);
+            core::graph_epoch_bump();
         }
     }
     sycl::queue q;
     std::mutex mu;
-    Slot slots[2]{};
+    uint64_t* entries = nullptr;
+    uint32_t* count = nullptr;
+    int64_t cap = 0;
 };
-
-struct RunMapBucketFilter {
-    bool active = false;
-    int slot = 0;
-    int32_t min_cnt = 1;
-    int32_t max_cnt = std::numeric_limits<int32_t>::max();
-    int64_t real_rows = 0;
-};
-thread_local RunMapBucketFilter t_bucket_filter{};
-
-struct ScopedRunMapBucketFilter {
-    RunMapBucketFilter prev;
-    explicit ScopedRunMapBucketFilter(const RunMapBucketFilter& next) noexcept : prev(t_bucket_filter) {
-        t_bucket_filter = next;
-    }
-    ~ScopedRunMapBucketFilter() noexcept { t_bucket_filter = prev; }
-    ScopedRunMapBucketFilter(const ScopedRunMapBucketFilter&) = delete;
-    ScopedRunMapBucketFilter& operator=(const ScopedRunMapBucketFilter&) = delete;
-};
-
-bool ab_iq_mmq_2bucket_enabled() noexcept {
-    static const bool on = [] {
-        if (const char* v = strata::env_get("AB_IQ_MMQ_2BUCKET"); v != nullptr && v[0] != '\0') {
-            return !(v[0] == '0' && v[1] == '\0');
-        }
-        if (const char* all = strata::env_get("AB_ALL"); all != nullptr && all[0] == '0' && all[1] == '\0') {
-            return false;
-        }
-        return true;
-    }();
-    return on;
-}
 
 // Whether an int32 accumulator of Intel's 8 x N shape holds, in lane l, column l with element i in row i (the order
 // intel_body applies the scales in): 1 when it does.
@@ -391,61 +352,50 @@ bool moe_large_m_enabled_impl() noexcept {
     return on;
 }
 
-static bool ensure_run_map_slot(RunMapBuf::Slot& s, sycl::queue& q, int64_t need) {
+static bool ensure_run_map_buf(RunMapBuf& b, sycl::queue& q, int64_t need) {
     if (need <= 0) return false;
-    if (s.entries != nullptr && s.count != nullptr && s.cap >= need) return true;
+    if (b.entries != nullptr && b.count != nullptr && b.cap >= need) return true;
     q.wait();
     const core::OnDevice on(core::Runtime::of_queue(q).ordinal());
-    if (s.count == nullptr) {
-        s.count = static_cast<uint32_t*>(gpu::alloc_device(sizeof(uint32_t)));
-        if (s.count == nullptr) return false;
+    if (b.count == nullptr) {
+        b.count = static_cast<uint32_t*>(gpu::alloc_device(sizeof(uint32_t)));
+        if (b.count == nullptr) return false;
     }
-    if (s.cap < need) {
-        const int64_t alloc_cap = std::max<int64_t>(need, s.cap > 0 ? s.cap * 2 : 512);
+    if (b.cap < need) {
+        const int64_t alloc_cap = std::max<int64_t>(need, b.cap > 0 ? b.cap * 2 : 512);
         auto* next = static_cast<uint64_t*>(gpu::alloc_device(static_cast<size_t>(alloc_cap) * sizeof(uint64_t)));
         if (next == nullptr) {
             next = static_cast<uint64_t*>(gpu::alloc_device(static_cast<size_t>(need) * sizeof(uint64_t)));
             if (next == nullptr) return false;
-            if (s.entries != nullptr) {
-                gpu::free(s.entries);
+            if (b.entries != nullptr) {
+                gpu::free(b.entries);
                 core::graph_epoch_bump();
             }
-            s.entries = next;
-            s.cap = need;
+            b.entries = next;
+            b.cap = need;
             return true;
         }
-        if (s.entries != nullptr) {
-            gpu::free(s.entries);
+        if (b.entries != nullptr) {
+            gpu::free(b.entries);
             core::graph_epoch_bump();
         }
-        s.entries = next;
-        s.cap = alloc_cap;
+        b.entries = next;
+        b.cap = alloc_cap;
     }
     return true;
 }
 
-static bool ensure_run_map_buf(RunMapBuf& b, sycl::queue& q, int64_t need, int slot = 0) {
-    return ensure_run_map_slot(b.slots[slot & 1], q, need);
-}
-
 RunMap build_run_map(sycl::queue& q, const int32_t* bounds, int n, int64_t rows, int wm) {
     if (bounds == nullptr || n <= 0 || rows <= 0 || wm <= 0) return {};
-    const RunMapBucketFilter bf = t_bucket_filter;
-    const int slot = bf.active ? (bf.slot & 1) : 0;
-    const int64_t eff_rows = (bf.active && bf.real_rows > 0) ? bf.real_rows : rows;
-    const int32_t min_cnt = bf.active ? bf.min_cnt : 1;
-    const int32_t max_cnt = bf.active ? bf.max_cnt : std::numeric_limits<int32_t>::max();
-    const int64_t cap = (bf.active && max_cnt <= wm)
-                            ? (std::min<int64_t>(eff_rows, static_cast<int64_t>(n)) + 1)
-                            : (std::min<int64_t>(eff_rows, static_cast<int64_t>(n)) + eff_rows / wm + 1);
+    const int64_t cap = std::min<int64_t>(rows, static_cast<int64_t>(n)) + rows / wm + 1;
     RunMapBuf& b = core::Runtime::of_queue(q).queue_item<RunMapBuf>(q);
     uint64_t* entries = nullptr;
     uint32_t* count = nullptr;
     {
         std::lock_guard<std::mutex> lock(b.mu);
-        if (!ensure_run_map_buf(b, q, cap, slot)) return {};
-        entries = b.slots[slot].entries;
-        count = b.slots[slot].count;
+        if (!ensure_run_map_buf(b, q, cap)) return {};
+        entries = b.entries;
+        count = b.count;
     }
     const size_t scan_wg = std::min<size_t>(256, q.get_device().get_info<sycl::info::device::max_work_group_size>());
     q.parallel_for(sycl::nd_range<1>(scan_wg, scan_wg), [=](sycl::nd_item<1> it) {
@@ -460,7 +410,7 @@ RunMap build_run_map(sycl::queue& q, const int32_t* bounds, int n, int64_t rows,
                 uint32_t nt = 0u;
                 if (ex < n) {
                     const int32_t cnt = bounds[ex + 1] - bounds[ex];
-                    if (cnt >= min_cnt && cnt <= max_cnt) {
+                    if (cnt > 0) {
                         const uint32_t tiles = static_cast<uint32_t>((cnt + wm - 1) / wm);
                         if ((pass == 0) ? (tiles > 1u) : (tiles == 1u)) nt = tiles;
                     }
@@ -763,29 +713,6 @@ sycl::event iq_mmq_grouped(sycl::queue& q, int t, const void* w, size_t expert_b
                            int n, const void* xq, int64_t total_rows, const int32_t* bounds, int64_t max_rows,
                            const int32_t* ids, float* dst, int64_t ld_dst, const uint8_t* const* wtab, size_t woff,
                            int64_t rows) {
-    // Dual-Regime 2-bucket MoE dispatch (AB_IQ_MMQ_2BUCKET): separate cold experts (1..2 rows) onto the smallest
-    // WM=16 tile while hot experts (>= 3 rows) keep the wide WM=32/64/128 MMA tile, avoiding wasted padded rows.
-    const int64_t eff_rows = rows > 0 ? rows : total_rows;
-    if (ab_iq_mmq_2bucket_enabled() && bounds != nullptr && n >= 8 && eff_rows >= 16 && iq_mmq_usable(q)) {
-        const int64_t mean_rows = eff_rows / n;
-        const int64_t est_eff_max =
-            eff_rows <= 32 ? eff_rows : std::min<int64_t>(eff_rows, std::max<int64_t>(mean_rows * 2, 1));
-        const bool skip_q4_esimd = (t == 2 && max_rows > 0 && intel_shape_of(q) == 1);
-        if (!skip_q4_esimd && est_eff_max > 16 && mean_rows <= 64) {
-            {
-                const ScopedRunMapBucketFilter cold({true, 0, 1, 2, eff_rows});
-                (void) product(q, t,
-                               {w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, 0, ids, dst,
-                                ld_dst, std::min<int64_t>(eff_rows, 16)},
-                               nullptr, nullptr);
-            }
-            const ScopedRunMapBucketFilter hot({true, 1, 3, std::numeric_limits<int32_t>::max(), eff_rows});
-            return product(q, t,
-                           {w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, 0, ids, dst,
-                            ld_dst, eff_rows},
-                           nullptr, nullptr);
-        }
-    }
     return product(q, t, {w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows, ids, dst,
                           ld_dst, rows}, nullptr, nullptr);
 }
@@ -967,7 +894,7 @@ bool iq_mmq_run_map_reserve(sycl::queue& q, int64_t max_runs) {
     if (max_runs <= 0) return true;
     RunMapBuf& b = core::Runtime::of_queue(q).queue_item<RunMapBuf>(q);
     std::lock_guard<std::mutex> lock(b.mu);
-    return iq_mmq_xe::ensure_run_map_buf(b, q, max_runs, 0) && iq_mmq_xe::ensure_run_map_buf(b, q, max_runs, 1);
+    return iq_mmq_xe::ensure_run_map_buf(b, q, max_runs);
 }
 
 bool iq_mmq_split_reserve(sycl::queue& q, size_t floats) {
