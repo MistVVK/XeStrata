@@ -138,28 +138,67 @@ void tq_rows_avx2(int ty, const uint8_t* w, size_t row_bytes, int n, const TqAct
 
 
 namespace {
-// Precomputed AVX2 vpshufb + vpsrlvd extraction plans for bih3 K = 2..14.
-// Each 8-state group spans at most 15 bytes in `padded` (at K=14: (7*14+7)/8 + 2 = 15 <= 16), so every
-// group loads via one 128-bit load broadcast to 256 bits, one vpshufb, and one vpsrlvd with zero scalar loop.
+// Precomputed direct-load AVX2 vpshufb + vpsrlvd extraction plans for bih3 K = 2..14 (zero stack copy).
+// For K >= 4 (nb = 4*K >= 16): groups g = 1..3 never wrap and fit in one in-bounds 16-byte load at
+// base[g] = min(bmin, nb - 16); group g = 0 merges non-wrapped bytes from E = code[nb-16..nb-1] (shuf[0])
+// with wrapped bytes 0..1 from F = code[0..15] (shuf0_f).  For K = 2, 3 (nb = 8, 12): the whole block is
+// loaded into F and every group reads directly via modulo indices in shuf[g].
 struct Bih3Plan {
     alignas(32) uint8_t shuf[4][32];
+    alignas(32) uint8_t shuf0_f[32];
     alignas(32) uint32_t shift[4][8];
     int base[4];
 };
 
 constexpr Bih3Plan make_bih3_plan(int k) {
     Bih3Plan p{};
+    const int nb = 4 * k;
+    for (int i = 0; i < 32; ++i) p.shuf0_f[i] = 0x80u;
     for (int g = 0; g < 4; ++g) {
-        const int bmin = ((31 - (8 * g + 7)) * k) / 8;
-        p.base[g] = bmin;
-        for (int j = 0; j < 8; ++j) {
-            const int bit = (31 - (8 * g + j)) * k;
-            const int off = bit / 8 - bmin;
-            p.shuf[g][4 * j + 0] = (uint8_t) off;
-            p.shuf[g][4 * j + 1] = (uint8_t) (off + 1);
-            p.shuf[g][4 * j + 2] = (uint8_t) (off + 2);
-            p.shuf[g][4 * j + 3] = 0x80u;
-            p.shift[g][j] = (uint32_t) (bit % 8);
+        if (nb < 16) {
+            p.base[g] = 0;
+            for (int j = 0; j < 8; ++j) {
+                const int bit = (31 - (8 * g + j)) * k;
+                const int i0 = bit / 8;
+                p.shuf[g][4 * j + 0] = (uint8_t) (i0 % nb);
+                p.shuf[g][4 * j + 1] = (uint8_t) ((i0 + 1) % nb);
+                p.shuf[g][4 * j + 2] = (uint8_t) ((i0 + 2) % nb);
+                p.shuf[g][4 * j + 3] = 0x80u;
+                p.shift[g][j] = (uint32_t) (bit % 8);
+            }
+        } else if (g == 0) {
+            const int ebase = nb - 16;
+            p.base[0] = ebase;
+            for (int j = 0; j < 8; ++j) {
+                const int bit = (31 - j) * k;
+                const int i0 = bit / 8;
+                for (int b = 0; b < 3; ++b) {
+                    const int idx = i0 + b;
+                    if (idx < nb) {
+                        p.shuf[0][4 * j + b] = (uint8_t) (idx - ebase);
+                        p.shuf0_f[4 * j + b] = 0x80u;
+                    } else {
+                        p.shuf[0][4 * j + b] = 0x80u;
+                        p.shuf0_f[4 * j + b] = (uint8_t) (idx - nb);
+                    }
+                }
+                p.shuf[0][4 * j + 3] = 0x80u;
+                p.shuf0_f[4 * j + 3] = 0x80u;
+                p.shift[0][j] = (uint32_t) (bit % 8);
+            }
+        } else {
+            const int bmin = ((31 - (8 * g + 7)) * k) / 8;
+            const int base = bmin <= nb - 16 ? bmin : nb - 16;
+            p.base[g] = base;
+            for (int j = 0; j < 8; ++j) {
+                const int bit = (31 - (8 * g + j)) * k;
+                const int off = bit / 8 - base;
+                p.shuf[g][4 * j + 0] = (uint8_t) off;
+                p.shuf[g][4 * j + 1] = (uint8_t) (off + 1);
+                p.shuf[g][4 * j + 2] = (uint8_t) (off + 2);
+                p.shuf[g][4 * j + 3] = 0x80u;
+                p.shift[g][j] = (uint32_t) (bit % 8);
+            }
         }
     }
     return p;
@@ -198,32 +237,32 @@ namespace bih3_avx512vnni {
 }
 }  // namespace
 
-void bih3_rows_x86(Bih3Isa isa, int type, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a,
+void bih3_rows_x86(Bih3Isa isa, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
                     int nt, float* const* out, int r0, int r1, const TqR1q2Scales& scales) {
     switch (isa) {
-        case Bih3Isa::avx512vnni: bih3_avx512vnni::rows(type, w, row_bytes, n, a, nt, out, r0, r1, scales); return;
+        case Bih3Isa::avx512vnni: bih3_avx512vnni::rows(type, w, row_bytes, n, act, nt, out, r0, r1, scales); return;
 #if STRATA_AVXVNNI
-        case Bih3Isa::avxvnni: bih3_avxvnni::rows(type, w, row_bytes, n, a, nt, out, r0, r1, scales); return;
+        case Bih3Isa::avxvnni: bih3_avxvnni::rows(type, w, row_bytes, n, act, nt, out, r0, r1, scales); return;
 #endif
-        case Bih3Isa::avx2: bih3_avx2::rows(type, w, row_bytes, n, a, nt, out, r0, r1, scales); return;
+        case Bih3Isa::avx2: bih3_avx2::rows(type, w, row_bytes, n, act, nt, out, r0, r1, scales); return;
         default: std::abort();
     }
 }
 
 void bih3_gu_rows_x86(Bih3Isa isa, int type, const uint8_t* blob, size_t row_bytes, size_t up_off, int n,
-                       const TqAct* const* a, int nt, float* const* ff, int r0, int r1,
+                       const void* const* act, int nt, float* const* ff, int r0, int r1,
                        const TqR1q2Scales& gate, const TqR1q2Scales& up) {
     switch (isa) {
         case Bih3Isa::avx512vnni:
-            bih3_avx512vnni::gu_rows(type, blob, row_bytes, up_off, n, a, nt, ff, r0, r1, gate, up);
+            bih3_avx512vnni::gu_rows(type, blob, row_bytes, up_off, n, act, nt, ff, r0, r1, gate, up);
             return;
 #if STRATA_AVXVNNI
         case Bih3Isa::avxvnni:
-            bih3_avxvnni::gu_rows(type, blob, row_bytes, up_off, n, a, nt, ff, r0, r1, gate, up);
+            bih3_avxvnni::gu_rows(type, blob, row_bytes, up_off, n, act, nt, ff, r0, r1, gate, up);
             return;
 #endif
         case Bih3Isa::avx2:
-            bih3_avx2::gu_rows(type, blob, row_bytes, up_off, n, a, nt, ff, r0, r1, gate, up);
+            bih3_avx2::gu_rows(type, blob, row_bytes, up_off, n, act, nt, ff, r0, r1, gate, up);
             return;
         default: std::abort();
     }

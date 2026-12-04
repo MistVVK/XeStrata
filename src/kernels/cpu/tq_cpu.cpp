@@ -315,13 +315,13 @@ void tq_bih3_r1q2_rows_isa(Bih3Isa isa, int type, const uint8_t* w, size_t row_b
         r0 < 0 || r1 < r0 || row_bytes < (size_t) nb * 4 * (size_t) k ||
         scales.qbytes < (size_t) (nb + 3) / 4) std::abort();
     if (!bih3_isa_ok(isa)) std::abort();
-    const ActSet& a = unpack_all(act, n, nt);
 #if defined(STRATA_TQ_X86)
     if (isa != Bih3Isa::scalar) {
-        tq_detail::bih3_rows_x86(isa, type, w, row_bytes, n, a.ptr, nt, out, r0, r1, scales);
+        tq_detail::bih3_rows_x86(isa, type, w, row_bytes, n, act, nt, out, r0, r1, scales);
         return;
     }
 #endif
+    const ActSet& a = unpack_all(act, n, nt);
     for (int r = r0; r < r1; ++r) {
         float acc[kTqMaxTokens][4] = {};
         const uint8_t* qr = scales.q + (size_t) r * scales.qbytes;
@@ -363,8 +363,7 @@ void tq_bih3_r1q2_gu_rows_isa(Bih3Isa isa, int type, const uint8_t* blob, size_t
     if (r0 == r1) return;
 #if defined(STRATA_TQ_X86)
     if (isa != Bih3Isa::scalar) {
-        const ActSet& a = unpack_all(act, n, nt);
-        tq_detail::bih3_gu_rows_x86(isa, type, blob, row_bytes, up_off, n, a.ptr, nt, ff, r0, r1, gate, up);
+        tq_detail::bih3_gu_rows_x86(isa, type, blob, row_bytes, up_off, n, act, nt, ff, r0, r1, gate, up);
         return;
     }
 #endif
