@@ -181,9 +181,9 @@ set -- -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
   -DSTRATA_LICENSE="$license" -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
   -DSTRATA_PORTABLE=ON -DSTRATA_GGML_DIR="$llama" -DSTRATA_PACKAGE=ON -DSTRATA_PACKAGE_NAME="$pkgname" \
   -DSTRATA_HIP_ARCHS=rocblas
-# the device links' outputs, kept for the next build of the variant (reuse.sh)
+# the device links' outputs, kept across variants of the same distribution (keyed per target family and toolchain)
 if [ "$reuse" = 1 ]; then
-  set -- "$@" -DSTRATA_DEVICE_LINK_CACHE="/cache/devlink/$variant"
+  set -- "$@" -DSTRATA_DEVICE_LINK_CACHE="/cache/devlink/common"
 fi
 if [ "$license" = contrib ]; then
   # the PTX version: the toolkit's (empty); the driver must support this CUDA version

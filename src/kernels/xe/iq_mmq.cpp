@@ -22,7 +22,7 @@
 // The activations' blocks are q8_act.hpp's (iq_mmq_quantize).
 //
 // In source files of their own, so their kernels are in device images apart from the Intel-only ones: the kernels and
-// their launches are iq_mmq_kernels.hpp's, the types' by_rows split over this source and iq_mmq_part<1..5>.cpp
+// their launches are iq_mmq_kernels.hpp's, the types' by_rows split over this source and iq_mmq_part<1..14>.cpp
 // (STRATA_IQ_MMQ_TYPES_<n>).  The state they share (the parts' buffer, the forms chosen for the GPU, Intel's XMX
 // shape) is this source's alone.
 #include "iq_mmq_kernels.hpp"
@@ -518,6 +518,15 @@ sycl::event product(sycl::queue& q, int t, const iq_mmq_xe::Product& p, const Iq
         STRATA_IQ_MMQ_TYPES_3(STRATA_MMQ_PART) return iq_mmq_xe::part3(q, t, p, ep, declined);
         STRATA_IQ_MMQ_TYPES_4(STRATA_MMQ_PART) return iq_mmq_xe::part4(q, t, p, ep, declined);
         STRATA_IQ_MMQ_TYPES_5(STRATA_MMQ_PART) return iq_mmq_xe::part5(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_6(STRATA_MMQ_PART) return iq_mmq_xe::part6(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_7(STRATA_MMQ_PART) return iq_mmq_xe::part7(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_8(STRATA_MMQ_PART) return iq_mmq_xe::part8(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_9(STRATA_MMQ_PART) return iq_mmq_xe::part9(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_10(STRATA_MMQ_PART) return iq_mmq_xe::part10(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_11(STRATA_MMQ_PART) return iq_mmq_xe::part11(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_12(STRATA_MMQ_PART) return iq_mmq_xe::part12(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_13(STRATA_MMQ_PART) return iq_mmq_xe::part13(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_14(STRATA_MMQ_PART) return iq_mmq_xe::part14(q, t, p, ep, declined);
         default:
             if (ep != nullptr) *declined = true;
             return {};

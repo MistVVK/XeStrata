@@ -330,7 +330,11 @@ if(STRATA_ENABLE_XE)
   # STRATA_HIP_ARCHS each NVIDIA and AMD architecture's code.  Without them no -fsycl-targets: the compiler's default,
   # SPIR-V alone.
   set(_strata_sycl_targets "")
-  set(_strata_sycl_list spir64)
+  set(_strata_sycl_host_list spir64)
+  set(_strata_cuda_targets "")
+  set(_strata_cuda_opts "")
+  set(_strata_hip_targets "")
+  set(_strata_hip_opts "")
   set(_strata_sycl_opts "")
   if(_strata_cuda_archs)
     if(NOT STRATA_LICENSE STREQUAL "contrib")
@@ -373,12 +377,13 @@ if(STRATA_ENABLE_XE)
     set(_strata_generic_opts "")
     foreach(arch IN LISTS _strata_cuda_archs)
       if(arch STREQUAL _strata_cuda_generic)          # no SYCL name for it (sm_120): the generic NVIDIA target
-        list(APPEND _strata_sycl_targets nvptx64-nvidia-cuda)
+        list(APPEND _strata_cuda_targets nvptx64-nvidia-cuda)
         set(_strata_generic_opts -Xsycl-target-backend=nvptx64-nvidia-cuda --cuda-gpu-arch=${arch})
       else()
-        list(APPEND _strata_sycl_targets nvidia_gpu_${arch})
+        list(APPEND _strata_cuda_targets nvidia_gpu_${arch})
       endif()
     endforeach()
+    list(APPEND _strata_sycl_targets ${_strata_cuda_targets})
     set(_strata_cuda_base_opts ${_strata_cuda_opts})  # oneMath's backend: the toolkit and PTX, its own architecture
     list(APPEND _strata_cuda_opts ${_strata_generic_opts})
     string(JOIN " " _strata_cuda_str ${_strata_cuda_opts})
@@ -395,27 +400,47 @@ if(STRATA_ENABLE_XE)
                           "targets (intel/llvm built with CUDA: tools/intel_llvm_build.py --contrib; NVIDIA's CUDA "
                           "toolkit)")
     endif()
-    set(_strata_sycl_list ${_strata_sycl_targets})
     set(_strata_sycl_opts ${_strata_cuda_opts})
   endif()
   if(_strata_hip_archs)
     strata_hip_choose("${_strata_hip_archs}" _strata_hip_targets _strata_hip_opts)
-    list(APPEND _strata_sycl_list ${_strata_hip_targets})
+    list(APPEND _strata_sycl_host_list ${_strata_hip_targets})
     list(APPEND _strata_sycl_opts ${_strata_hip_opts})
   endif()
-  if(_strata_cuda_archs OR _strata_hip_archs)
-    list(JOIN _strata_sycl_list "," _strata_sycl_list)
-    set(_strata_sycl_targets "-fsycl-targets=${_strata_sycl_list}" ${_strata_sycl_opts})
+  # Separate host + SPIR-V/AMD compilation from NVIDIA device compilation so that SPIR-V and AMD objects (and their
+  # device links) are invariant to CUDA targets/toolkit versions, and NVIDIA device compilation runs in parallel.
+  set(_strata_sycl_host_compile_opts "")
+  if(_strata_hip_archs)
+    list(JOIN _strata_sycl_host_list "," _strata_sycl_host_csv)
+    set(_strata_sycl_host_compile_opts "-fsycl-targets=${_strata_sycl_host_csv}" ${_strata_hip_opts})
+  endif()
+  set(_strata_sycl_nv_compile_opts "")
+  if(_strata_cuda_targets)
+    list(JOIN _strata_cuda_targets "," _strata_cuda_csv)
+    set(_strata_sycl_nv_compile_opts "-fsycl-targets=${_strata_cuda_csv}" ${_strata_cuda_opts})
+  endif()
+  set(_strata_device_split "")
+  if(_strata_cuda_targets OR _strata_hip_targets)
+    set(_strata_device_split spir64 ${_strata_hip_targets} ${_strata_cuda_targets})
   endif()
   add_library(strata_sycl INTERFACE)
   # CUDA divides and takes square roots with IEEE rounding by default; SYCL device code does not unless asked, and
   # quantize_act_parity sees the one-ulp difference in Q8_K's 1/iscale.
-  target_compile_options(strata_sycl INTERFACE -fsycl ${_strata_sycl_targets} -foffload-fp32-prec-div
-                         -foffload-fp32-prec-sqrt)
+  target_compile_options(strata_sycl INTERFACE -fsycl -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
+  set(_strata_cond_dev "$<NOT:$<BOOL:$<TARGET_PROPERTY:STRATA_NO_SYCL_DEVICE>>>")
+  set(_strata_cond_nv_prop "$<BOOL:$<TARGET_PROPERTY:STRATA_SYCL_NVIDIA_ONLY>>")
+  set(_strata_cond_host "$<AND:${_strata_cond_dev},$<NOT:${_strata_cond_nv_prop}>>")
+  set(_strata_cond_nv "$<AND:${_strata_cond_dev},${_strata_cond_nv_prop}>")
+  foreach(opt IN LISTS _strata_sycl_host_compile_opts)
+    target_compile_options(strata_sycl INTERFACE "$<${_strata_cond_host}:${opt}>")
+  endforeach()
+  foreach(opt IN LISTS _strata_sycl_nv_compile_opts)
+    target_compile_options(strata_sycl INTERFACE "$<${_strata_cond_nv}:${opt}>")
+  endforeach()
   # SPV_KHR_integer_dot_product carries CUDA's __dp4a (src/kernels/xe/cuda_intrinsics.hpp); with several targets,
   # the translator's option names the SPIR-V one.
   set(_strata_spirv_translator -Xspirv-translator)
-  if(_strata_sycl_targets)
+  if(_strata_device_split)
     set(_strata_spirv_translator -Xspirv-translator=spir64)
   endif()
   # The device code is linked once for each library and program, from its own objects (-fsycl-link, at the end of
@@ -433,10 +458,6 @@ if(STRATA_ENABLE_XE)
   cmake_host_system_information(RESULT _strata_link_jobs QUERY NUMBER_OF_LOGICAL_CORES)
   set(_strata_sycl_device_link -fsycl -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
   set(_strata_spirv_link ${_strata_spirv_translator} --spirv-ext=+SPV_KHR_integer_dot_product)
-  set(_strata_device_split "")
-  if(_strata_sycl_targets)
-    string(REPLACE "," ";" _strata_device_split "${_strata_sycl_list}")
-  endif()
   list(LENGTH _strata_device_split _strata_device_n)
   if(_strata_device_n GREATER 1)
     # Links at once: one per 5 threads, each with 5 of them for its images, and no more than one per 8 GiB of memory
@@ -457,42 +478,62 @@ if(STRATA_ENABLE_XE)
     endif()
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS strata_device_link=${_strata_link_pool})
     math(EXPR _strata_link_jobs "(${_strata_link_jobs} + ${_strata_link_pool} - 1) / ${_strata_link_pool}")
-  else()
-    list(APPEND _strata_sycl_device_link ${_strata_sycl_targets})
   endif()
   list(APPEND _strata_sycl_device_link -fsycl-max-parallel-link-jobs=${_strata_link_jobs})
   # STRATA_DEVICE_LINK_CACHE (the packages' builds, tools/package/container.sh): each device link runs through
   # cmake/StrataDeviceLinkCache.cmake, which takes its output from that folder where everything that decides it is
-  # the same as an earlier build's (the objects, the command, the toolchain's programs and device libraries, CUDA's and
-  # ROCm's), else links and keeps it there.  The toolchain's key is taken here, once a configure.
+  # the same as an earlier build's (the objects, the command, and the target family's toolchain programs and device
+  # libraries), else links and keeps it there.  Keyed per target family (spir64, amd, nvidia) so CUDA toolkit
+  # differences never invalidate spir64 or AMD device links across variants sharing one cache folder.
   set(STRATA_DEVICE_LINK_CACHE "" CACHE PATH
       "A folder keeping the SYCL device links' outputs for the next build (the packages'); empty: none")
-  set(_strata_device_link_cache "")
+  set(_strata_tool_key_spir64 "")
+  set(_strata_tool_key_amd "")
+  set(_strata_tool_key_nv "")
   if(STRATA_DEVICE_LINK_CACHE)
+    # Hash a sorted list of toolchain files into a single SHA-256 key.
+    function(strata_hash_tool_files files out_key)
+      set(sorted ${files})
+      list(SORT sorted)
+      set(text "")
+      foreach(item IN LISTS sorted)
+        file(SHA256 "${item}" digest)
+        string(APPEND text "${item} ${digest}\n")
+      endforeach()
+      string(SHA256 key "${text}")
+      set(${out_key} "${key}" PARENT_SCOPE)
+    endfunction()
     get_filename_component(_strata_tool_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
-    file(GLOB_RECURSE _strata_tool_files LIST_DIRECTORIES false "${_strata_tool_bin}/*"
-         "${_strata_tool_bin}/../lib/*.bc")
-    foreach(opt IN LISTS _strata_sycl_opts)
-      if(opt MATCHES "^--cuda-path=(.*)$")
-        file(GLOB_RECURSE _strata_cuda_files LIST_DIRECTORIES false "${CMAKE_MATCH_1}/bin/ptxas*"
-             "${CMAKE_MATCH_1}/bin/fatbinary*" "${CMAKE_MATCH_1}/nvvm/libdevice/*.bc")
-        list(APPEND _strata_tool_files ${_strata_cuda_files})
-      elseif(opt MATCHES "^--rocm-device-lib-path=(.*)$")
-        file(GLOB_RECURSE _strata_rocm_files LIST_DIRECTORIES false "${CMAKE_MATCH_1}/*.bc")
-        list(APPEND _strata_tool_files ${_strata_rocm_files})
+    file(GLOB_RECURSE _strata_bin_files LIST_DIRECTORIES false "${_strata_tool_bin}/*")
+    file(GLOB_RECURSE _strata_bc_files LIST_DIRECTORIES false "${_strata_tool_bin}/../lib/*.bc")
+    # opencl-aot is unused by spir64 JIT / AMD / NVIDIA device links and varies across CUDA-version builds.
+    list(FILTER _strata_bin_files EXCLUDE REGEX "/opencl-aot(\\.exe)?$")
+    set(_strata_bc_common ${_strata_bc_files})
+    list(FILTER _strata_bc_common EXCLUDE REGEX "(nvptx64|amdgcn)")
+    set(_strata_bc_amd ${_strata_bc_files})
+    list(FILTER _strata_bc_amd EXCLUDE REGEX "nvptx64")
+    set(_strata_bc_nv ${_strata_bc_files})
+    list(FILTER _strata_bc_nv EXCLUDE REGEX "amdgcn")
+    strata_hash_tool_files("${_strata_bin_files};${_strata_bc_common}" _strata_tool_key_spir64)
+    set(_strata_rocm_files "")
+    foreach(opt IN LISTS _strata_hip_opts)
+      if(opt MATCHES "^--rocm-device-lib-path=(.*)$")
+        file(GLOB_RECURSE _f LIST_DIRECTORIES false "${CMAKE_MATCH_1}/*.bc")
+        list(APPEND _strata_rocm_files ${_f})
       endif()
     endforeach()
-    list(SORT _strata_tool_files)
-    set(_strata_tool_text "")
-    foreach(tool_file IN LISTS _strata_tool_files)
-      file(SHA256 "${tool_file}" _strata_tool_hash)
-      string(APPEND _strata_tool_text "${tool_file} ${_strata_tool_hash}\n")
+    strata_hash_tool_files("${_strata_bin_files};${_strata_bc_amd};${_strata_rocm_files}" _strata_tool_key_amd)
+    set(_strata_cuda_files "")
+    foreach(opt IN LISTS _strata_cuda_opts)
+      if(opt MATCHES "^--cuda-path=(.*)$")
+        file(GLOB_RECURSE _f LIST_DIRECTORIES false "${CMAKE_MATCH_1}/bin/ptxas*"
+             "${CMAKE_MATCH_1}/bin/fatbinary*" "${CMAKE_MATCH_1}/nvvm/libdevice/*.bc")
+        list(APPEND _strata_cuda_files ${_f})
+      endif()
     endforeach()
-    string(SHA256 _strata_tool_key "${_strata_tool_text}")
-    list(LENGTH _strata_tool_files _strata_tool_n)
-    message(STATUS "SYCL device links kept in ${STRATA_DEVICE_LINK_CACHE} (the toolchain's ${_strata_tool_n} files: "
-                   "${_strata_tool_key})")
-    set(_strata_device_link_cache ${CMAKE_COMMAND} -DDIR=${STRATA_DEVICE_LINK_CACHE} -DTOOLKEY=${_strata_tool_key})
+    strata_hash_tool_files("${_strata_bin_files};${_strata_bc_nv};${_strata_cuda_files}" _strata_tool_key_nv)
+    message(STATUS "SYCL device links kept in ${STRATA_DEVICE_LINK_CACHE} (spir64=${_strata_tool_key_spir64}, "
+                   "amd=${_strata_tool_key_amd}, nv=${_strata_tool_key_nv})")
   endif()
   if(CMAKE_CXX_COMPILER_TARGET)
     list(APPEND _strata_sycl_device_link --target=${CMAKE_CXX_COMPILER_TARGET})
@@ -582,19 +623,28 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/mma_gemm.cpp src/kernels/xe/iq_mmq.cpp src/kernels/xe/prompt_attn.cpp
                                     src/kernels/xe/iq_mmq_part1.cpp src/kernels/xe/iq_mmq_part2.cpp
                                     src/kernels/xe/iq_mmq_part3.cpp src/kernels/xe/iq_mmq_part4.cpp
-                                    src/kernels/xe/iq_mmq_part5.cpp
+                                    src/kernels/xe/iq_mmq_part5.cpp src/kernels/xe/iq_mmq_part6.cpp
+                                    src/kernels/xe/iq_mmq_part7.cpp src/kernels/xe/iq_mmq_part8.cpp
+                                    src/kernels/xe/iq_mmq_part9.cpp src/kernels/xe/iq_mmq_part10.cpp
+                                    src/kernels/xe/iq_mmq_part11.cpp src/kernels/xe/iq_mmq_part12.cpp
+                                    src/kernels/xe/iq_mmq_part13.cpp src/kernels/xe/iq_mmq_part14.cpp
                                     src/kernels/xe/flash_attn.cpp src/kernels/xe/flash_attn_bwd.cpp
                                     src/kernels/xe/qsa_prompt_attn_esimd.cpp
                                     src/kernels/xe/flash_attn_i8.cpp
                                     src/kernels/xe/i8_gemm.cpp src/kernels/xe/rows_i8.cpp
-                                    src/kernels/xe/cublaslt_gemm.cpp src/kernels/xe/fp8_gemm.cpp
+                                    src/kernels/xe/fp8_gemm.cpp
                                     src/kernels/xe/sdpa_aotriton.cpp
                                     src/core/tune_cache.cpp src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
                                     src/kernels/xe/mamba2.cpp
                                     src/kernels/xe/ernie5_5.cpp
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp src/kernels/xe/shead.cpp
                                     src/kernels/xe/rad_ops.cpp)
-  target_link_libraries(strata_kernels PUBLIC strata_core strata_ngram)
+  # Host-only CUDA runtime/library wrappers (cublasLt, cuDNN, CUTLASS images): kept out of strata_kernels so their
+  # CUDA-version-specific headers and cubins never invalidate strata_kernels' SPIR-V / AMD ccache or device links.
+  add_library(strata_kernels_cuda_host STATIC src/kernels/xe/cublaslt_gemm.cpp)
+  set_target_properties(strata_kernels_cuda_host PROPERTIES STRATA_NO_SYCL_DEVICE ON)
+  target_link_libraries(strata_kernels_cuda_host PUBLIC strata_core)
+  target_link_libraries(strata_kernels PUBLIC strata_core strata_ngram strata_kernels_cuda_host)
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/main/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/main/ggml)
   # Packed embeddings require separate multiply/add rounding; parity also checks signed zero.
@@ -701,8 +751,10 @@ if(STRATA_ENABLE_XE)
                 -MD -MF ${_strata_cutlass_host}.d
         DEPENDS ${_strata_cutlass_src} ${_strata_cutlass_hdr} DEPFILE ${_strata_cutlass_host}.d
         COMMENT "CUTLASS's int8 product: its parameters" VERBATIM)
-      target_sources(strata_kernels PRIVATE ${_strata_cutlass_dir}/i8_gemm_cutlass_images.cpp ${_strata_cutlass_host})
+      target_sources(strata_kernels_cuda_host PRIVATE ${_strata_cutlass_dir}/i8_gemm_cutlass_images.cpp
+                     ${_strata_cutlass_host})
       set_source_files_properties(${_strata_cutlass_host} PROPERTIES EXTERNAL_OBJECT ON GENERATED ON)
+      target_include_directories(strata_kernels_cuda_host PRIVATE src/kernels/cuda)
       target_include_directories(strata_kernels PRIVATE src/kernels/cuda)
       set_property(SOURCE src/kernels/xe/i8_gemm.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_CUTLASS=1)
       set(_strata_cutlass ON)   # its license text goes with the packages
@@ -1104,9 +1156,9 @@ if(STRATA_ENABLE_XE)
       if(_strata_cublaslt_inc)
         set_property(SOURCE src/kernels/xe/cublaslt_gemm.cpp src/core/vram_budget.cpp src/prefill/gemm.cpp
                      APPEND PROPERTY COMPILE_DEFINITIONS STRATA_CUDA_CUBLASLT=1)
-        target_include_directories(strata_kernels SYSTEM PRIVATE "${_strata_cublaslt_inc}")
+        target_include_directories(strata_kernels_cuda_host SYSTEM PRIVATE "${_strata_cublaslt_inc}")
         if(NOT WIN32)
-          target_link_libraries(strata_kernels PRIVATE ${CMAKE_DL_LIBS})
+          target_link_libraries(strata_kernels_cuda_host PRIVATE ${CMAKE_DL_LIBS})
         endif()
       endif()
     endif()
@@ -1512,8 +1564,8 @@ if(STRATA_ENABLE_XE)
         URL_HASH SHA256=135a2c56c91dc6b1eca6a75369a0c8c8a3747da95c099be31b4f2a9788f91ce6
         DOWNLOAD_EXTRACT_TIMESTAMP FALSE SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cudnn_fe-src
         SUBBUILD_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cudnn_fe-subbuild)
-      # built into the kernels' library: the plain models' prompt attention shares the SDPA (kernels::cudnn_sdpa)
-      target_sources(strata_kernels PRIVATE src/kernels/xe/sdpa_cudnn.cpp)
+      # built into strata_kernels_cuda_host (linked publicly by strata_kernels): plain models share kernels::cudnn_sdpa
+      target_sources(strata_kernels_cuda_host PRIVATE src/kernels/xe/sdpa_cudnn.cpp)
       # the CUDA runtime's headers cudnn.h includes: on Windows the cross build's (above, oneMath's cuBLAS), as the
       # toolkit's can sit among the build machine's C library's
       set(_strata_cudnn_cuda_inc ${_strata_cuda_root}/include)
@@ -1522,7 +1574,7 @@ if(STRATA_ENABLE_XE)
       endif()
       # cudnn-frontend and cuDNN's headers are third-party: system includes keep clang-tidy's analyzer from
       # reporting their own fields (cudnn-frontend's uninitialized INode::tag) as findings in this source.
-      target_include_directories(strata_kernels SYSTEM PRIVATE
+      target_include_directories(strata_kernels_cuda_host SYSTEM PRIVATE
                    ${strata_cudnn_fe_SOURCE_DIR}/include ${_strata_cudnn_inc})
       # -isystem (not -I): intel/llvm's -fsycl --cuda-path adds the toolkit's include as a late -internal-isystem
       # after /usr/include, so a plain -I gets deduplicated there and picks up /usr/include/cuda_runtime_api.h
@@ -1545,9 +1597,10 @@ if(STRATA_ENABLE_XE)
         math(EXPR _strata_cudart_major "${_strata_cudart_ver} / 1000")
         # and NVRTC, which only cudnn-frontend's experimental engines call (Sm100RmsNormSiluEngine: no graph of the
         # engine's), so its DLL (nvrtc64_120_0.dll) is never loaded
-        target_link_libraries(strata_kernels PRIVATE ${_strata_cudnn_lib} "${STRATA_CUDA_WINDOWS_LIBS}/cudart.lib"
+        target_link_libraries(strata_kernels_cuda_host PRIVATE ${_strata_cudnn_lib}
+                              "${STRATA_CUDA_WINDOWS_LIBS}/cudart.lib"
                               "${STRATA_CUDA_WINDOWS_LIBS}/nvrtc.lib" delayimp)
-        target_link_options(strata_kernels INTERFACE "LINKER:/DELAYLOAD:cudnn64_9.dll"
+        target_link_options(strata_kernels_cuda_host INTERFACE "LINKER:/DELAYLOAD:cudnn64_9.dll"
                             "LINKER:/DELAYLOAD:cudart64_${_strata_cudart_major}.dll"
                             "LINKER:/DELAYLOAD:nvrtc64_${_strata_cudart_major}0_0.dll")
       else()
@@ -1559,7 +1612,7 @@ if(STRATA_ENABLE_XE)
                    src/image/yolo_detect.cpp src/image/hunyuanimage3_vae.cpp src/upscale/esrgan.cpp
                    src/image/aux_net.cpp src/image/qi_attn_train.cpp src/kernels/xe/prompt_attn.cpp
                    APPEND PROPERTY COMPILE_DEFINITIONS STRATA_CUDNN=1)
-      target_link_libraries(strata_kernels PRIVATE ${CMAKE_DL_LIBS})
+      target_link_libraries(strata_kernels_cuda_host PRIVATE ${CMAKE_DL_LIBS})
       set(_strata_cudnn_frontend ON)   # its license text goes with the packages
     else()
       message(STATUS "cuDNN's headers (cudnn.h) not found: the image attention on NVIDIA GPUs takes XeStrata's own "
@@ -2557,6 +2610,12 @@ if(STRATA_ENABLE_XE)
     if(target STREQUAL "strata_sycl")
       set(uses TRUE)
     else()
+      get_target_property(no_dev ${target} STRATA_NO_SYCL_DEVICE)
+      if(no_dev)
+        set_property(GLOBAL PROPERTY STRATA_SYCL_USER_${target} FALSE)
+        set(${out} FALSE PARENT_SCOPE)
+        return()
+      endif()
       get_target_property(type ${target} TYPE)
       set(libs "")
       if(NOT type STREQUAL "INTERFACE_LIBRARY")
@@ -2606,6 +2665,59 @@ if(STRATA_ENABLE_XE)
     set(${out_symbol} "${stem}.symbol" PARENT_SCOPE)
   endfunction()
 
+  # Companion OBJECT library compiling only NVIDIA device code for `tgt` (runs in parallel with host + SPIR-V/AMD).
+  function(strata_sycl_nvidia_objects tgt type out_target)
+    get_target_property(srcs ${tgt} SOURCES)
+    get_target_property(sdir ${tgt} SOURCE_DIR)
+    set(nv_srcs "")
+    if(srcs)
+      foreach(src IN LISTS srcs)
+        if(src MATCHES "^\\$<" OR NOT src MATCHES "\\.(cpp|cc|cxx|CPP|CC|CXX)$")
+          continue()
+        endif()
+        set(full "${src}")
+        if(NOT IS_ABSOLUTE "${full}")
+          set(full "${sdir}/${src}")
+        endif()
+        get_source_file_property(ext_obj "${full}" EXTERNAL_OBJECT)
+        if(ext_obj)
+          continue()
+        endif()
+        if(sdir STREQUAL CMAKE_SOURCE_DIR)
+          list(APPEND nv_srcs "${src}")
+        else()
+          list(APPEND nv_srcs "${full}")
+        endif()
+      endforeach()
+    endif()
+    if(NOT nv_srcs)
+      set(${out_target} "" PARENT_SCOPE)
+      return()
+    endif()
+    set(nv_tgt "${tgt}_sycl_nv")
+    add_library(${nv_tgt} OBJECT ${nv_srcs})
+    set_target_properties(${nv_tgt} PROPERTIES STRATA_SYCL_NVIDIA_ONLY ON)
+    foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS POSITION_INDEPENDENT_CODE CXX_STANDARD
+                 CXX_STANDARD_REQUIRED CXX_EXTENSIONS)
+      get_target_property(val ${tgt} ${prop})
+      if(val)
+        set_target_properties(${nv_tgt} PROPERTIES ${prop} "${val}")
+      endif()
+    endforeach()
+    if(type STREQUAL "SHARED_LIBRARY" OR type STREQUAL "MODULE_LIBRARY")
+      set_target_properties(${nv_tgt} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endif()
+    get_target_property(libs ${tgt} LINK_LIBRARIES)
+    if(libs)
+      target_link_libraries(${nv_tgt} PRIVATE ${libs})
+    endif()
+    get_target_property(deps ${tgt} MANUALLY_ADDED_DEPENDENCIES)
+    if(deps)
+      add_dependencies(${nv_tgt} ${deps})
+    endif()
+    set(${out_target} "${nv_tgt}" PARENT_SCOPE)
+  endfunction()
+
   # Link one of a target's device objects, with the same cache and job pool as the unsplit build.
   function(strata_sycl_device_object tgt part device_target type out)
     set(pic "")
@@ -2616,26 +2728,35 @@ if(STRATA_ENABLE_XE)
         set(pic_suffix .pic)
       endif()
     endif()
+    set(obj_tgt "${tgt}")
     set(flags ${_strata_spirv_link})
     set(pool "")
+    set(toolkey "${_strata_tool_key_spir64}")
     if(part)
-      set(flags -fsycl-targets=${device_target} ${_strata_sycl_opts})
       if(device_target STREQUAL "spir64")
-        list(APPEND flags ${_strata_spirv_link})
+        set(flags -fsycl-targets=spir64 ${_strata_spirv_link})
+        set(toolkey "${_strata_tool_key_spir64}")
+      elseif(device_target MATCHES "^amd_gpu_")
+        set(flags -fsycl-targets=${device_target} ${_strata_hip_opts})
+        set(toolkey "${_strata_tool_key_amd}")
+      else()
+        set(obj_tgt "${tgt}_sycl_nv")
+        set(flags -fsycl-targets=${device_target} ${_strata_cuda_opts})
+        set(toolkey "${_strata_tool_key_nv}")
       endif()
       set(pool JOB_POOL strata_device_link)
     endif()
     set(stem "${tgt}${part}${pic_suffix}")
     set(one "${CMAKE_BINARY_DIR}/sycl-device/${stem}${CMAKE_CXX_OUTPUT_EXTENSION}")
     set(cache "")
-    if(_strata_device_link_cache)
-      set(cache ${_strata_device_link_cache} "-DNAME=${stem}" "-DOUT=${one}"
-                -P "${CMAKE_SOURCE_DIR}/cmake/StrataDeviceLinkCache.cmake" --)
+    if(STRATA_DEVICE_LINK_CACHE AND toolkey)
+      set(cache ${CMAKE_COMMAND} "-DDIR=${STRATA_DEVICE_LINK_CACHE}" "-DTOOLKEY=${toolkey}"
+                "-DNAME=${stem}" "-DOUT=${one}" -P "${CMAKE_SOURCE_DIR}/cmake/StrataDeviceLinkCache.cmake" --)
     endif()
     add_custom_command(OUTPUT "${one}"
       COMMAND ${cache} ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} ${flags} ${pic} -fsycl-link
-              "$<TARGET_OBJECTS:${tgt}>" -o "${one}"
-      DEPENDS "$<TARGET_OBJECTS:${tgt}>" ${pool}
+              "$<TARGET_OBJECTS:${obj_tgt}>" -o "${one}"
+      DEPENDS "$<TARGET_OBJECTS:${obj_tgt}>" ${pool}
       COMMENT "SYCL device code of ${tgt} for ${device_target}" COMMAND_EXPAND_LISTS VERBATIM)
     set(${out} "${one}" PARENT_SCOPE)
   endfunction()
@@ -2665,10 +2786,17 @@ if(STRATA_ENABLE_XE)
     if(NOT targets_to_build)
       set(targets_to_build spir64)
     endif()
+    set(nv_obj_tgt "")
+    if(_strata_cuda_targets)
+      strata_sycl_nvidia_objects(${tgt} ${type} nv_obj_tgt)
+    endif()
     foreach(device_target IN LISTS targets_to_build)
       set(part "")
       if(_strata_device_n GREATER 1)
         set(part .${device_target})
+      endif()
+      if(device_target MATCHES "^(nvidia_gpu_|nvptx64)" AND NOT nv_obj_tgt)
+        continue()
       endif()
       strata_sycl_device_object(${tgt} "${part}" "${device_target}" "${type}" one)
       if(type STREQUAL "STATIC_LIBRARY")

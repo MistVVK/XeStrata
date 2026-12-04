@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/iq_mmq_kernels.hpp - the int8 expert products' kernels and their launches (by_rows), shared by
-// iq_mmq.cpp and iq_mmq_part<1..5>.cpp: each source instantiates its own types (STRATA_IQ_MMQ_TYPES_<n>).  How the
+// iq_mmq.cpp and iq_mmq_part<1..14>.cpp: each source instantiates its own types (STRATA_IQ_MMQ_TYPES_<n>).  How the
 // products work: iq_mmq.cpp.
 #pragma once
 
@@ -88,16 +88,21 @@ struct Product {
 // split so that no one source's compile for every target is the build's longest chain (iq_mmq.cpp alone took
 // 4,330 s of a contrib package's 18 targets, 28-thread host, 2026-11-26).  Each type's kernels are in its part's device
 // image alone.
-#define STRATA_IQ_MMQ_TYPES_0(X) X(16) X(17) X(18) X(kIqMmqFx + 16) X(kIqMmqFx + 17) X(kIqMmqFx + 18) X(2) X(8)
-#define STRATA_IQ_MMQ_TYPES_1(X) X(6) X(7) X(10) X(11) X(12) X(13) X(14)
-#define STRATA_IQ_MMQ_TYPES_2(X) X(kNativeQ6KRows) X(kNativeQ8Rows) X(kBih3Planes) X(kBih3Code) X(20) X(21) X(22)
-#define STRATA_IQ_MMQ_TYPES_3(X) \
-    X(23) X(29) X(19) X(42) X(40) X(kIqMmqFx + 20) X(kIqMmqFx + 21) X(kIqMmqFx + 22) X(kIqMmqFx + 42)
-#define STRATA_IQ_MMQ_TYPES_4(X) \
-    X(kStrataSk + 2) X(kStrataSk + 3) X(kStrataSk + 4) X(kStrataSk + 5) X(kStrataSk + 6) X(kStrataSk + 8) X(kStrataQ8Row)
-#define STRATA_IQ_MMQ_TYPES_5(X)                                                                                \
-    X(kStrataSkPaired + 2) X(kStrataSkPaired + 3) X(kStrataSkPaired + 4) X(kStrataSkPaired + 5) X(kStrataSkPaired + 6) \
-    X(kStrataSkPaired + 8) X(142)
+#define STRATA_IQ_MMQ_TYPES_0(X) X(16) X(17) X(18)
+#define STRATA_IQ_MMQ_TYPES_1(X) X(kIqMmqFx + 16) X(kIqMmqFx + 17) X(kIqMmqFx + 18)
+#define STRATA_IQ_MMQ_TYPES_2(X) X(2) X(8) X(6)
+#define STRATA_IQ_MMQ_TYPES_3(X) X(7) X(10) X(11)
+#define STRATA_IQ_MMQ_TYPES_4(X) X(12) X(13) X(14)
+#define STRATA_IQ_MMQ_TYPES_5(X) X(kNativeQ6KRows) X(kNativeQ8Rows) X(kBih3Planes)
+#define STRATA_IQ_MMQ_TYPES_6(X) X(kBih3Code) X(20) X(21)
+#define STRATA_IQ_MMQ_TYPES_7(X) X(22) X(23) X(29)
+#define STRATA_IQ_MMQ_TYPES_8(X) X(19) X(42) X(40)
+#define STRATA_IQ_MMQ_TYPES_9(X) X(kIqMmqFx + 20) X(kIqMmqFx + 21) X(kIqMmqFx + 22)
+#define STRATA_IQ_MMQ_TYPES_10(X) X(kIqMmqFx + 42) X(kStrataSk + 2) X(kStrataSk + 3)
+#define STRATA_IQ_MMQ_TYPES_11(X) X(kStrataSk + 4) X(kStrataSk + 5) X(kStrataSk + 6)
+#define STRATA_IQ_MMQ_TYPES_12(X) X(kStrataSk + 8) X(kStrataQ8Row) X(142)
+#define STRATA_IQ_MMQ_TYPES_13(X) X(kStrataSkPaired + 2) X(kStrataSkPaired + 3) X(kStrataSkPaired + 4)
+#define STRATA_IQ_MMQ_TYPES_14(X) X(kStrataSkPaired + 5) X(kStrataSkPaired + 6) X(kStrataSkPaired + 8)
 // part n's product of type t (iq_mmq_grouped), or with ep its gate/up product's last step (iq_mmq_grouped_swiglu,
 // *declined where not taken)
 sycl::event part1(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
@@ -105,6 +110,15 @@ sycl::event part2(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep
 sycl::event part3(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
 sycl::event part4(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
 sycl::event part5(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part6(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part7(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part8(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part9(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part10(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part11(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part12(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part13(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part14(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
 }  // namespace strata::kernels::iq_mmq_xe
 
 // Internal to each source that includes this (as they were in iq_mmq.cpp alone): the device compiler keeps a

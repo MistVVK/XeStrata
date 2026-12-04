@@ -9,8 +9,8 @@
 #   toolchain (intel_llvm_build.py with its TAG, the patches, the base image, the build's settings and the GPU makers'
 #   packages it builds against), so a change to any of them builds it again.  intel_llvm_build.py takes a restored
 #   install as its own finished build (XESTRATA.json);
-# - the engine's SYCL device links' outputs (/cache/devlink/<variant>, container.sh's STRATA_DEVICE_LINK_CACHE), one
-#   per link and key: cmake/StrataDeviceLinkCache.cmake hashes the objects, the command and the toolchain.
+# - the engine's SYCL device links' outputs (/cache/devlink/common, container.sh's STRATA_DEVICE_LINK_CACHE), one
+#   per link, target family and toolchain key: cmake/StrataDeviceLinkCache.cmake hashes the objects, command and tools.
 #
 # And the build's times, step by step (lap), for its log and BUILDINFO.
 reuse=1
