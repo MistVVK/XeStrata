@@ -37,6 +37,7 @@
 #pragma once
 
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/xe/streaming_load.hpp"
 #include "cuda_intrinsics.hpp"
 #include "iq_bits.hpp"
 
@@ -119,28 +120,37 @@ inline float low(const half2& v) { return (float) v[0]; }
 inline float high(const half2& v) { return (float) v[1]; }
 struct Int2 { int x, y; };
 
-inline int load_int(const void* p, int i) { return static_cast<const int*>(p)[i]; }
+template <bool Stream = false>
+inline int load_int(const void* p, int i) { return xe::load_weight<Stream>(static_cast<const int*>(p) + i); }
 
 // Unaligned 32-bit load from a 2-byte aligned address (Q3_K 110 B, Q6_K 210 B, Q4_0 18 B, Q8_0 34 B):
 // two 16-bit loads so NVPTX/SPIR-V never decompose memcpy(void*) into four 1-byte loads, while RDNA/Xe merge them.
+template <bool Stream = false>
 inline int load_int_b2(const void* ptr, int i32) {
     const auto* p = static_cast<const uint16_t*>(ptr) + (size_t) 2 * i32;
-    return (int) ((uint32_t) p[0] | ((uint32_t) p[1] << 16));
+    const uint32_t lo = xe::load_weight<Stream>(p);
+    const uint32_t hi = xe::load_weight<Stream>(p + 1);
+    return (int) (lo | (hi << 16));
 }
 
 // 4-byte aligned 64-bit load (Q4_K, Q5_K, IQ4_XS, Q8_1, Q6_K_ROWS, Q8_0_ROWS): emits two 32-bit loads instead of
 // eight 1-byte loads from std::memcpy(void*) on NVPTX/SPIR-V.
+template <bool Stream = false>
 inline Int2 ld64_a4(const void* ptr) {
     const auto* p = static_cast<const int*>(ptr);
-    return {p[0], p[1]};
+    return {xe::load_weight<Stream>(p), xe::load_weight<Stream>(p + 1)};
 }
 
 // 2-byte aligned 64-bit load (Q6_K 210 B, Q8_0 34 B): four 16-bit loads on strict-alignment targets instead of eight
 // 1-byte loads from std::memcpy(void*).
+template <bool Stream = false>
 inline Int2 ld64_a2(const void* ptr) {
     const auto* p = static_cast<const uint16_t*>(ptr);
-    return {(int) ((uint32_t) p[0] | ((uint32_t) p[1] << 16)),
-            (int) ((uint32_t) p[2] | ((uint32_t) p[3] << 16))};
+    const uint32_t w0 = xe::load_weight<Stream>(p);
+    const uint32_t w1 = xe::load_weight<Stream>(p + 1);
+    const uint32_t w2 = xe::load_weight<Stream>(p + 2);
+    const uint32_t w3 = xe::load_weight<Stream>(p + 3);
+    return {(int) (w0 | (w1 << 16)), (int) (w2 | (w3 << 16))};
 }
 
 // The pinned nonlinear IQ4 codebook and its CUDA two-stage byte lookup.
@@ -185,22 +195,24 @@ inline float q2_q8_dot_impl(int v, const int* u, const uint8_t* scales, const ha
 // RTX 4070, the integer form 9e-8 (KERNEL-STAGE1, mmvq_duel --parity).  Q4_0 takes sum((q - 8) u) as
 // sum(q u) - 8 sum(u), the activations' sum a dp4a with ones: the same integer as iq_kernels.cpp's centred codes, and
 // on the B70 as fast as the CUDA chain at one column (centring each word was 2.5% slower there, -1.6% in the decode).
+template <bool Stream = false>
 inline float small_q8_dot(const Q40Block* w, const Q81Block* x, int iqs) {
     int sumi = 0, sumu = 0;
     for (int i = 0; i < 2; ++i) {
-        const int v = load_int_b2(w->qs, iqs + i);
+        const int v = load_int_b2<Stream>(w->qs, iqs + i);
         const int u0 = load_int(x->qs, iqs + i), u1 = load_int(x->qs, iqs + i + 4);
         sumi = dp4a((v >> 0) & 0x0f0f0f0f, u0, sumi);
         sumi = dp4a((v >> 4) & 0x0f0f0f0f, u1, sumi);
         sumu = dp4a(0x01010101, u1, dp4a(0x01010101, u0, sumu));
     }
-    return (float) w->d * low(x->ds) * (float) (sumi - 8 * sumu);
+    return (float) xe::load_weight<Stream>(&w->d) * low(x->ds) * (float) (sumi - 8 * sumu);
 }
+template <bool Stream = false>
 inline float small_q8_dot(const Q50Block* w, const Q81Block* x, int iqs) {
     int sumi = 0, sumu = 0;
     for (int i = 0; i < 2; ++i) {
-        const int vl = load_int_b2(w->qs, iqs + i);
-        const int vh = load_int_b2(w->qh, 0) >> (4 * (iqs + i));
+        const int vl = load_int_b2<Stream>(w->qs, iqs + i);
+        const int vh = load_int_b2<Stream>(w->qh, 0) >> (4 * (iqs + i));
         int vi0 = (vl >> 0) & 0x0f0f0f0f;
         vi0 |= (vh << 4) & 0x00000010;
         vi0 |= (vh << 11) & 0x00001000;
@@ -215,36 +227,39 @@ inline float small_q8_dot(const Q50Block* w, const Q81Block* x, int iqs) {
         sumi = dp4a(vi1, load_int(x->qs, iqs + i + 4), sumi);
         sumu = dp4a(0x01010101, load_int(x->qs, iqs + i + 4), dp4a(0x01010101, load_int(x->qs, iqs + i), sumu));
     }
-    return (float) w->d * low(x->ds) * (float) (sumi - 16 * sumu);
+    return (float) xe::load_weight<Stream>(&w->d) * low(x->ds) * (float) (sumi - 16 * sumu);
 }
+template <bool Stream = false>
 inline float small_q8_dot(const Q80Block* w, const Q81Block* x, int iqs) {
     int sumi = 0;
-    for (int i = 0; i < 2; ++i) sumi = dp4a(load_int_b2(w->qs, iqs + i), load_int(x->qs, iqs + i), sumi);
-    const float d0 = (float) w->d;
+    for (int i = 0; i < 2; ++i) sumi = dp4a(load_int_b2<Stream>(w->qs, iqs + i), load_int(x->qs, iqs + i), sumi);
+    const float d0 = (float) xe::load_weight<Stream>(&w->d);
     const float d1 = low(x->ds);
     return d0 * d1 * float(sumi);
 }
+template <bool Stream = false>
 inline float small_q8_dot(const IQ4NLBlock* w, const Q81Block* x, int iqs) {
     int sumi = 0;
     for (int i = 0; i < 2; ++i) {
-        const Int2 v = iq4_table_lookup(load_int_b2(w->qs, iqs + i));
+        const Int2 v = iq4_table_lookup(load_int_b2<Stream>(w->qs, iqs + i));
         sumi = dp4a(v.x, load_int(x->qs, iqs + i), sumi);
         sumi = dp4a(v.y, load_int(x->qs, iqs + i + 4), sumi);
     }
-    return (float) w->d * low(x->ds) * (float) sumi;
+    return (float) xe::load_weight<Stream>(&w->d) * low(x->ds) * (float) sumi;
 }
 
 // ---------------------------------------------------------------- per-format iteration traits
 // `load` is everything that depends only on the weight block; `apply` is the activation loads and the pinned
 // expression, once per column.  Thread-to-block mapping, blocks per iteration and the small-K rule are the
 // CUDA ncols = 1 kernels'.
+template <bool Stream = false>
 inline void unpack_k_scales(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(scales8);
     const int j = bq8_offset / 2;
     const int jm = j & 1;
-    const uint32_t s0 = scales[jm];
-    const uint32_t s2 = scales[jm + 2];
-    const uint32_t s4 = scales[jm + 4];
+    const uint32_t s0 = xe::load_weight<Stream>(scales + jm);
+    const uint32_t s2 = xe::load_weight<Stream>(scales + jm + 2);
+    const uint32_t s4 = xe::load_weight<Stream>(scales + jm + 4);
     const uint32_t hi = uint32_t(-int32_t(j >= 2));
     aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
     aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
@@ -280,24 +295,25 @@ struct Q5KTraits {
     static constexpr int DIV = QK, T = 8, KBY = QK / Q8K, BPI = WARPS * WARP / 8;
     static int kqs(int tid) { return tid % 8; }
     struct W { Int2 vl0, vl1, vh0, vh1; uint8_t sc[4]; half2 dm; };
+    template <bool Stream = false>
     static W load(const Block* bq5, int iqs) {
         W r;
         const int bq8_offset = 2 * (iqs / 2);
         const int sub = iqs & 1;
         const uint8_t* ql = bq5->qs + (size_t) 16 * bq8_offset + (size_t) 8 * sub;
         const uint8_t* qh = bq5->qh + (size_t) 8 * sub;
-        r.vl0 = ld64_a4(ql);
-        r.vl1 = ld64_a4(ql + 16);
-        const Int2 h0 = ld64_a4(qh);
-        const Int2 h1 = ld64_a4(qh + 16);
+        r.vl0 = ld64_a4<Stream>(ql);
+        r.vl1 = ld64_a4<Stream>(ql + 16);
+        const Int2 h0 = ld64_a4<Stream>(qh);
+        const Int2 h1 = ld64_a4<Stream>(qh + 16);
         r.vh0 = {static_cast<int>(static_cast<uint32_t>(h0.x) >> bq8_offset),
                  static_cast<int>(static_cast<uint32_t>(h0.y) >> bq8_offset)};
         r.vh1 = {static_cast<int>(static_cast<uint32_t>(h1.x) >> bq8_offset),
                  static_cast<int>(static_cast<uint32_t>(h1.y) >> bq8_offset)};
         uint16_t aux[2];
-        unpack_k_scales(bq5->scales, bq8_offset, aux);
+        unpack_k_scales<Stream>(bq5->scales, bq8_offset, aux);
         for (int k = 0; k < 4; ++k) r.sc[k] = (uint8_t) (aux[k / 2] >> (8 * (k % 2)));
-        r.dm = bq5->dm;
+        r.dm = xe::load_weight<Stream>(&bq5->dm);
         return r;
     }
     static X load_x(const Q81Block* bq8, int iqs) { return load_q45k_x(bq8, iqs); }
@@ -326,17 +342,18 @@ struct Q4KTraits {
     static constexpr int DIV = QK, T = 8, KBY = QK / Q8K, BPI = WARPS * WARP / 8;
     static int kqs(int tid) { return tid % 8; }
     struct W { Int2 v0, v1; uint8_t sc[4]; half2 dm; };
+    template <bool Stream = false>
     static W load(const Block* bq4, int iqs) {
         W r;
         const int bq8_offset = 2 * (iqs / 2);
         const int sub = iqs & 1;
         const uint8_t* ql = bq4->qs + (size_t) 16 * bq8_offset + (size_t) 8 * sub;
-        r.v0 = ld64_a4(ql);
-        r.v1 = ld64_a4(ql + 16);
+        r.v0 = ld64_a4<Stream>(ql);
+        r.v1 = ld64_a4<Stream>(ql + 16);
         uint16_t aux[2];
-        unpack_k_scales(bq4->scales, bq8_offset, aux);
+        unpack_k_scales<Stream>(bq4->scales, bq8_offset, aux);
         for (int k = 0; k < 4; ++k) r.sc[k] = (uint8_t) (aux[k / 2] >> (8 * (k % 2)));
-        r.dm = bq4->dm;
+        r.dm = xe::load_weight<Stream>(&bq4->dm);
         return r;
     }
     static X load_x(const Q81Block* bq8, int iqs) { return load_q45k_x(bq8, iqs); }
@@ -369,12 +386,13 @@ struct Q20Traits {
     static constexpr int DIV = 64, T = 2, KBY = 2, BPI = WARPS * WARP / 2;
     static int kqs(int tid) { return tid % 2; }
     struct W { int qx[4], qy[4]; float d2; };
+    template <bool Stream = false>
     static W load(const Block* w, int iqs) {
         W r;
-        r.d2 = (float) w->d;
+        r.d2 = (float) xe::load_weight<Stream>(&w->d);
         const uint16_t* qs = reinterpret_cast<const uint16_t*>(w->qs) + (size_t) iqs * 4;
         for (int j = 0; j < 4; ++j) {   // eight codes, the lowest bits first: codes 0..3 to qx, 4..7 to qy
-            const uint32_t q = qs[j];
+            const uint32_t q = xe::load_weight<Stream>(qs + j);
             r.qx[j] = (int) iq_bits::q2_0_bytes(q & 0xFFu);
             r.qy[j] = (int) iq_bits::q2_0_bytes(q >> 8);
         }
@@ -397,12 +415,13 @@ struct PQ20Traits {
     static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4;
     static int kqs(int tid) { return tid % 4; }
     struct W { int qx[4], qy[4]; float d2; };
+    template <bool Stream = false>
     static W load(const Block* w, int iqs) {
         W r;
-        r.d2 = (float) w->d;
+        r.d2 = (float) xe::load_weight<Stream>(&w->d);
         const uint16_t* qs = reinterpret_cast<const uint16_t*>(w->qs) + (size_t) iqs * 4;
         for (int j = 0; j < 4; ++j) {
-            const uint32_t q = qs[j];
+            const uint32_t q = xe::load_weight<Stream>(qs + j);
             r.qx[j] = (int) iq_bits::q2_0_bytes(q & 0xFFu);
             r.qy[j] = (int) iq_bits::q2_0_bytes(q >> 8);
         }
@@ -426,17 +445,18 @@ struct Q3KTraits {
     static constexpr int DIV = 256, T = 16, KBY = 8, BPI = WARPS * WARP / 16;
     static int kqs(int tid) { return tid % 16; }
     struct W { int vi[4], sc[4]; float d; int bq8_offset; };
+    template <bool Stream = false>
     static W load(const Block* w, int iqs) {
         W r;
         r.bq8_offset = 4 * (iqs / 8);
         const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
-        r.d = (float) w->d;
-        const int vl = load_int_b2(w->qs, iqs);
-        const int vh = ~load_int_b2(w->hmask, iqs % 8) >> r.bq8_offset;
+        r.d = (float) xe::load_weight<Stream>(&w->d);
+        const int vl = load_int_b2<Stream>(w->qs, iqs);
+        const int vh = ~load_int_b2<Stream>(w->hmask, iqs % 8) >> r.bq8_offset;
         for (int i = 0; i < 4; ++i) {
             const int isc = scale_offset + 2 * i;
-            const int sc_low = (w->scales[isc % 8] >> (4 * (isc / 8))) & 0xf;
-            const int sc_high = ((w->scales[8 + isc % 4] >> (2 * (isc / 4))) & 3) << 4;
+            const int sc_low = (xe::load_weight<Stream>(w->scales + (isc % 8)) >> (4 * (isc / 8))) & 0xf;
+            const int sc_high = ((xe::load_weight<Stream>(w->scales + 8 + (isc % 4)) >> (2 * (isc / 4))) & 3) << 4;
             r.sc[i] = (sc_low | sc_high) - 32;
             r.vi[i] = vsubss4((vl >> (2 * i)) & 0x03030303, ((vh >> i) << 2) & 0x04040404);
         }
@@ -457,12 +477,13 @@ struct Q2KTraits {
     static constexpr int DIV = 256, T = 16, KBY = 8, BPI = WARPS * WARP / 16;
     static int kqs(int tid) { return tid % 16; }
     struct W { int v; half2 dm; const uint8_t* scales; int bq8_offset; };
+    template <bool Stream = false>
     static W load(const Block* w, int iqs) {
         W r;
         r.bq8_offset = 4 * (iqs / 8);
         r.scales = w->scales + (iqs - iqs % 8 + (iqs % 8) / 4);
-        r.v = load_int(w->qs, iqs);
-        r.dm = w->dm;
+        r.v = load_int<Stream>(w->qs, iqs);
+        r.dm = xe::load_weight<Stream>(&w->dm);
         return r;
     }
     static float apply(const W& r, const Q81Block* x, int iqs) {
@@ -484,18 +505,19 @@ struct Q6KTraits {
     static int kqs(int tid) { return tid % 16; }
     struct W { Int2 vl, vh; float d; int8_t sc[2]; };
     struct X { Int2 u[2]; float d8[2]; };
+    template <bool Stream = false>
     static W load(const Block* w, int iqs) {
         W r;
         const int scale_offset = 8 * (iqs / 8) + (iqs % 8) / 2;
         const int vh_shift = 2 * ((iqs % 8) / 4);
-        r.vl = ld64_a2(w->ql + (size_t) 8 * iqs);
-        const Int2 qh = ld64_a2(w->qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
+        r.vl = ld64_a2<Stream>(w->ql + (size_t) 8 * iqs);
+        const Int2 qh = ld64_a2<Stream>(w->qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
         r.vh = {static_cast<int>(static_cast<uint32_t>(qh.x) >> vh_shift),
                 static_cast<int>(static_cast<uint32_t>(qh.y) >> vh_shift)};
         const int8_t* sp = w->scales + scale_offset;
-        r.sc[0] = sp[0];
-        r.sc[1] = sp[4];
-        r.d = (float) w->d;
+        r.sc[0] = xe::load_weight<Stream>(sp);
+        r.sc[1] = xe::load_weight<Stream>(sp + 4);
+        r.d = (float) xe::load_weight<Stream>(&w->d);
         return r;
     }
     static X load_x(const Q81Block* x, int iqs) {
@@ -529,6 +551,7 @@ struct Q6KTraits {
 // kNativeQ6KRows: Q6KTraits' loads from the row's split arrays, every 64-bit load aligned; the same values reach
 // the same dot, so the results are Q6KTraits' bit for bit.
 struct Q6KRowTraits : Q6KTraits {
+    template <bool Stream = false>
     static W load_row(const uint8_t* weights, int row, int kbx, int bpr, int iqs) {
         const uint8_t* base = weights + std::size_t(row) * bpr * sizeof(Q6KBlock);
         const uint8_t* ql = base + std::size_t(kbx) * 128;
@@ -536,14 +559,14 @@ struct Q6KRowTraits : Q6KTraits {
         W r;
         const int scale_offset = 8 * (iqs / 8) + (iqs % 8) / 2;
         const int vh_shift = 2 * ((iqs % 8) / 4);
-        r.vl = ld64_a4(ql + (size_t) 8 * iqs);
-        const Int2 qhv = ld64_a4(qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
+        r.vl = ld64_a4<Stream>(ql + (size_t) 8 * iqs);
+        const Int2 qhv = ld64_a4<Stream>(qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
         r.vh = {static_cast<int>(static_cast<uint32_t>(qhv.x) >> vh_shift),
                 static_cast<int>(static_cast<uint32_t>(qhv.y) >> vh_shift)};
         const int8_t* sp = reinterpret_cast<const int8_t*>(base + std::size_t(bpr) * 192 + std::size_t(kbx) * 16) + scale_offset;
-        r.sc[0] = sp[0];
-        r.sc[1] = sp[4];
-        r.d = (float) *reinterpret_cast<const half*>(base + std::size_t(bpr) * 208 + std::size_t(kbx) * 2);
+        r.sc[0] = xe::load_weight<Stream>(sp);
+        r.sc[1] = xe::load_weight<Stream>(sp + 4);
+        r.d = (float) xe::load_weight<Stream>(reinterpret_cast<const half*>(base + std::size_t(bpr) * 208 + std::size_t(kbx) * 2));
         return r;
     }
 };
@@ -556,17 +579,20 @@ struct IQ4XSTraits {
     static int kqs(int tid) { return 4 * (tid % 8); }
     struct W { Int2 v[4]; int ls; float dw; };
     struct X { Int2 u0[2], u1[2]; float d8; };
+    template <bool Stream = false>
     static W load(const Block* w, int iqs) {
         W r;
         const uint8_t* qp = w->qs + (size_t) 4 * iqs;
-        const Int2 q0 = ld64_a4(qp);
-        const Int2 q1 = ld64_a4(qp + 8);
+        const Int2 q0 = ld64_a4<Stream>(qp);
+        const Int2 q1 = ld64_a4<Stream>(qp + 8);
         r.v[0] = iq4_table_lookup(q0.x);
         r.v[1] = iq4_table_lookup(q0.y);
         r.v[2] = iq4_table_lookup(q1.x);
         r.v[3] = iq4_table_lookup(q1.y);
-        r.ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
-        r.dw = (float) w->d;
+        const uint8_t sl = xe::load_weight<Stream>(w->scales_l + iqs / 8);
+        const uint16_t sh = xe::load_weight<Stream>(&w->scales_h);
+        r.ls = ((sl >> (iqs & 0x04)) & 0x0f) | (((sh >> (iqs / 2)) & 0x03) << 4);
+        r.dw = (float) xe::load_weight<Stream>(&w->d);
         return r;
     }
     static X load_x(const Q81Block* x, int iqs) {
@@ -602,8 +628,10 @@ struct SmallTraits {
     static constexpr int DIV = 32, T = Qi / 2, KBY = 1, BPI = 2 * WARPS * WARP / Qi;
     static int kqs(int tid) { return 2 * (tid % (Qi / 2)); }
     struct W { const Weight* w; };
+    template <bool Stream = false>
     static W load(const Block* w, int) { return W{w}; }
-    static float apply(const W& r, const Q81Block* x, int k) { return small_q8_dot(r.w, x, k); }
+    template <bool Stream = false>
+    static float apply(const W& r, const Q81Block* x, int k) { return small_q8_dot<Stream>(r.w, x, k); }
 };
 // Preload Q8_0 weights once per block in load() instead of reloading per column in apply():
 // identical dot arithmetic with fewer live pointers across NCOLS.
@@ -614,8 +642,9 @@ struct SmallTraits<Q80Block, 8> {
     static int kqs(int tid) { return 2 * (tid % 4); }
     struct W { Int2 q; float d; };
     struct X { Int2 u; float d1; };
+    template <bool Stream = false>
     static W load(const Block* w, int iqs) {
-        return W{ld64_a2(w->qs + (size_t) 4 * iqs), (float) w->d};
+        return W{ld64_a2<Stream>(w->qs + (size_t) 4 * iqs), (float) xe::load_weight<Stream>(&w->d)};
     }
     static X load_x(const Q81Block* x, int iqs) {
         return X{ld64_a4(x->qs + (size_t) 4 * iqs), low(x->ds)};
@@ -656,6 +685,7 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
             const int blocks_per_row = n_in / F::DIV;
             const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
             if constexpr (!SPLIT_ROWS) {
+                constexpr bool kStreamW = (NCOLS == 1);
                 float tmp[NCOLS][ROWS] = {};
                 for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
                     const int kby = kbx * F::KBY;
@@ -664,13 +694,17 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
                     for (int i = 0; i < ROWS; ++i) {
                         if (row0 + i < n_out) {
                             typename F::W wv;
-                            if constexpr (requires { F::load_row; })
-                                wv = F::load_row(static_cast<const uint8_t*>(weights), row0 + i, kbx, blocks_per_row, kqs);
+                            if constexpr (requires { F::template load_row<kStreamW>; })
+                                wv = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), row0 + i, kbx, blocks_per_row, kqs);
                             else
-                                wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+                                wv = F::template load<kStreamW>(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
                             #pragma unroll
-                            for (int j = 0; j < NCOLS; ++j)
-                                tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                            for (int j = 0; j < NCOLS; ++j) {
+                                if constexpr (requires { F::template apply<kStreamW>; })
+                                    tmp[j][i] += F::template apply<kStreamW>(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                                else
+                                    tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                            }
                         }
                     }
                 }
@@ -708,10 +742,10 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
                     for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
                         const int kby = kbx * F::KBY;
                         typename F::W wv;
-                        if constexpr (requires { F::load_row; })
-                            wv = F::load_row(static_cast<const uint8_t*>(weights), row0 + i, kbx, blocks_per_row, kqs);
+                        if constexpr (requires { F::template load_row<false>; })
+                            wv = F::template load_row<false>(static_cast<const uint8_t*>(weights), row0 + i, kbx, blocks_per_row, kqs);
                         else
-                            wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+                            wv = F::template load<false>(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
                         const Q81Block* xk = x + kby;
                         #pragma unroll
                         for (int j = 0; j < NCOLS; ++j, xk += x_stride)
@@ -769,16 +803,21 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
         const int blocks_per_row = n_in / F::DIV;
         const int x_stride = n_in / Q8K;
         const int kqs = F::kqs(lane);
+        constexpr bool kStreamW = (NCOLS == 1);
         float tmp[NCOLS] = {};
         for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
             typename F::W wv;
-            if constexpr (requires { F::load_row; })
-                wv = F::load_row(static_cast<const uint8_t*>(wsrc), row, kbx, blocks_per_row, kqs);
+            if constexpr (requires { F::template load_row<kStreamW>; })
+                wv = F::template load_row<kStreamW>(static_cast<const uint8_t*>(wsrc), row, kbx, blocks_per_row, kqs);
             else
-                wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+                wv = F::template load<kStreamW>(w + std::size_t(row) * blocks_per_row + kbx, kqs);
             #pragma unroll
-            for (int j = 0; j < NCOLS; ++j)
-                tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
+            for (int j = 0; j < NCOLS; ++j) {
+                if constexpr (requires { F::template apply<kStreamW>; })
+                    tmp[j] += F::template apply<kStreamW>(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
+                else
+                    tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
+            }
         }
         #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
@@ -808,16 +847,17 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
         const int blocks_per_row = n_in / F::DIV;
         const int x_stride = n_in / Q8K;
         const int kqs = F::kqs(lane);
+        constexpr bool kStreamW = (NCOLS == 1);
         float tmp0[NCOLS] = {};
         float tmp1[NCOLS] = {};
         for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
             typename F::W w0{}, w1{};
-            if constexpr (requires { F::load_row; }) {
-                w0 = F::load_row(static_cast<const uint8_t*>(weights), row0, kbx, blocks_per_row, kqs);
-                if (has1) w1 = F::load_row(static_cast<const uint8_t*>(weights), row0 + 1, kbx, blocks_per_row, kqs);
+            if constexpr (requires { F::template load_row<kStreamW>; }) {
+                w0 = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), row0, kbx, blocks_per_row, kqs);
+                if (has1) w1 = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), row0 + 1, kbx, blocks_per_row, kqs);
             } else {
-                w0 = F::load(w + std::size_t(row0) * blocks_per_row + kbx, kqs);
-                if (has1) w1 = F::load(w + std::size_t(row0 + 1) * blocks_per_row + kbx, kqs);
+                w0 = F::template load<kStreamW>(w + std::size_t(row0) * blocks_per_row + kbx, kqs);
+                if (has1) w1 = F::template load<kStreamW>(w + std::size_t(row0 + 1) * blocks_per_row + kbx, kqs);
             }
             #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
@@ -826,6 +866,9 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
                     const typename F::X xv = F::load_x(xj, kqs);
                     tmp0[j] += F::apply_x(w0, xv);
                     if (has1) tmp1[j] += F::apply_x(w1, xv);
+                } else if constexpr (requires { F::template apply<kStreamW>; }) {
+                    tmp0[j] += F::template apply<kStreamW>(w0, xj, kqs);
+                    if (has1) tmp1[j] += F::template apply<kStreamW>(w1, xj, kqs);
                 } else {
                     tmp0[j] += F::apply(w0, xj, kqs);
                     if (has1) tmp1[j] += F::apply(w1, xj, kqs);
@@ -865,17 +908,22 @@ sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_
         const int blocks_per_row = n_in / F::DIV;
         const int x_stride = n_in / Q8K;
         const int kqs = F::kqs(lane);
+        constexpr bool kStreamW = (NCOLS == 1);
         for (int row = row_base; row < row_end; ++row) {
             float tmp[NCOLS] = {};
             for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
                 typename F::W wv;
-                if constexpr (requires { F::load_row; })
-                    wv = F::load_row(static_cast<const uint8_t*>(weights), row, kbx, blocks_per_row, kqs);
+                if constexpr (requires { F::template load_row<kStreamW>; })
+                    wv = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), row, kbx, blocks_per_row, kqs);
                 else
-                    wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+                    wv = F::template load<kStreamW>(w + std::size_t(row) * blocks_per_row + kbx, kqs);
                 #pragma unroll
-                for (int j = 0; j < NCOLS; ++j)
-                    tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
+                for (int j = 0; j < NCOLS; ++j) {
+                    if constexpr (requires { F::template apply<kStreamW>; })
+                        tmp[j] += F::template apply<kStreamW>(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
+                    else
+                        tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
+                }
             }
             #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
@@ -906,11 +954,12 @@ struct Q80RowTraits {
     static int kqs(int tid) { return Q80Traits::kqs(tid); }
     struct W { Int2 q; float d; };
     using X = Q80Traits::X;
+    template <bool Stream = false>
     static W load_row(const uint8_t* weights, int row, int kbx, int bpr, int iqs) {
         const uint8_t* base = weights + std::size_t(row) * bpr * sizeof(Q80Block);
         const uint8_t* qs = base + std::size_t(kbx) * 32;
-        return W{ld64_a4(qs + (size_t) 4 * iqs),
-                 (float) *reinterpret_cast<const half*>(base + std::size_t(bpr) * 32 + std::size_t(kbx) * 2)};
+        return W{ld64_a4<Stream>(qs + (size_t) 4 * iqs),
+                 (float) xe::load_weight<Stream>(reinterpret_cast<const half*>(base + std::size_t(bpr) * 32 + std::size_t(kbx) * 2))};
     }
     static X load_x(const Q81Block* x, int iqs) { return Q80Traits::load_x(x, iqs); }
     static float apply_x(const W& r, const X& xv) {
