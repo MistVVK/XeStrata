@@ -2098,7 +2098,7 @@ int check_model(const std::string& gguf) {
                 if (!strata::core::expert_layout_from_gguf(gguf, blocks, s.n_expert, s.n_embd, s.n_ff_exp, err, q38)) {
                     problems.push_back(err);
                 } else {
-                    for (const std::string& p : strata::core::native_layer_problems(!q38)) problems.push_back(p);
+                    for (const std::string& p : strata::core::native_layer_problems(true)) problems.push_back(p);
                     // the layers grouped by their types, in the order they first appear
                     const auto& lay = strata::kernels::cpu::expert_layout();
                     std::vector<std::pair<std::string, std::string>> groups;
@@ -3797,7 +3797,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
-        const std::vector<std::string> bad = strata::core::native_layer_problems(false);
+        const std::vector<std::string> bad = strata::core::native_layer_problems(true);
         if (!bad.empty()) {
             std::fprintf(stderr, "xestrata generate: %s\n", bad.front().c_str());
             return 1;

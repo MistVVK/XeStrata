@@ -576,6 +576,19 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     return 0
 
 
+# CPU activation-format groups for mixed gate/up expert layers (native_mixed_gu in native_expert.cpp: gate and up
+# may differ in type as long as ggml-cpu reads the same vec_dot activation format for both).
+_ACT_Q8_K = {"Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+             "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS"}
+_ACT_Q8_0 = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "IQ4_NL"}
+
+
+def _same_activation(t0: str, t1: str) -> bool:
+    if t0 == t1:
+        return True
+    return (t0 in _ACT_Q8_K and t1 in _ACT_Q8_K) or (t0 in _ACT_Q8_0 and t1 in _ACT_Q8_0)
+
+
 def expert_layout(model: Model, src: pathlib.Path):
     """The pack's expert table: (layout rows, native_experts.txt text, n_expert, total bytes), or an error string.
     Each role is resolved by name in whichever shard holds it, and its offset is absolute in THAT shard: two
@@ -590,7 +603,7 @@ def expert_layout(model: Model, src: pathlib.Path):
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % li].shape[1]) != n_expert for li in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
-    layout, lines, offset, n_split = [], [], 0, 0
+    layout, lines, offset, n_split, n_mixed_gu = [], [], 0, 0, 0
     for li in range(n_layers):
         names = ["blk.%d.ffn_%s_exps.weight" % (li, r) for r in ROLES]
         if any(n not in T for n in names):
@@ -599,24 +612,34 @@ def expert_layout(model: Model, src: pathlib.Path):
         if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != n_expert for t in ts):
             return "layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (li, n_expert)
         per = [(t.expected_bytes() or 0) // n_expert for t in ts]   # whole blocks: checked above
-        if per[0] != per[1] or ts[0].type_name != ts[1].type_name:
-            return "layer %d: gate and up differ in type" % li
+        mixed_gu = ts[0].type_name != ts[1].type_name
+        if mixed_gu:
+            if not _same_activation(ts[0].type_name, ts[1].type_name):
+                return "layer %d: gate and up differ in type and activation format (%s, %s)" % (
+                    li, ts[0].type_name, ts[1].type_name)
+            n_mixed_gu += 1
+        elif per[0] != per[1]:
+            return "layer %d: gate and up differ in size" % li
         blob = per[0] + per[1] + per[2]
         layout.append((li, ts[0].type_id, ts[2].type_id, offset, blob, ts))
         ws = [model.where[n] for n in names]
         files = ["" if w[3] == src else w[3].name for w in ws]
         column = files[0] if len(set(files)) == 1 else ",".join(files)
         n_split += len(set(files)) != 1
-        line = "%d %d %d %d %d %d %d %d" % (li, ts[0].type_id, ts[2].type_id, offset, blob,
+        gu_col = ("%d,%d" % (ts[0].type_id, ts[1].type_id)) if mixed_gu else str(ts[0].type_id)
+        line = "%d %s %d %d %d %d %d %d" % (li, gu_col, ts[2].type_id, offset, blob,
                                             *[w[0].data_start + w[1].offset for w in ws])
         lines.append(line + ("" if not column else " " + column))
         offset += blob * n_expert
-    head = ("# xestrata native experts xs1: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
+    ver = "xs3" if n_mixed_gu else "xs1"
+    head = ("# xestrata native experts %s: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
             "[shard | gate,up,down] (n_expert %d, total %d; absolute offsets in %s, or in the named shard "
-            "beside it - per role where the column is gate,up,down)\n" % (n_expert, offset, src.name))
+            "beside it - per role where the column is gate,up,down)\n" % (ver, n_expert, offset, src.name))
     if n_split:
         print("%d layer(s) have their gate/up/down in different shards: per-role shard column for %s"
               % (n_split, ", ".join(str(li) for li, *_ in layout if "," in lines[li])))
+    if n_mixed_gu:
+        print("%d layer(s) have different gate/up expert types (native_experts.txt %s)" % (n_mixed_gu, ver))
     return layout, head + "".join(line + "\n" for line in lines), n_expert, offset
 
 

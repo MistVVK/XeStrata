@@ -1690,6 +1690,7 @@ const MmqPlan& mmq_plan() {
             const int64_t ew = lay.fmt[(size_t) l].n_embd;
             const int64_t ff = lay.fmt[(size_t) l].n_ff;
             if (!mmq::supported(gt) || !mmq::supported(dt) || ff <= 0 || (ff % 64) != 0 ||
+                strata::kernels::cpu::native_mixed_gu(lay.fmt[(size_t) l]) ||
                 lay.fmt[(size_t) l].up_off != mmq::matrix_bytes(gt, ff, ew) ||
                 lay.fmt[(size_t) l].had_gu || lay.fmt[(size_t) l].had_d) {
                 p.fallback = true;
@@ -4620,7 +4621,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool fuse_res = fused_on && !use_mmq && ffmt != nullptr && m.host_res && m.cache &&
                                               strata::kernels::has_form(strata::kernels::MatrixForm::f16_from_blocks) &&
                                               (fuse_bih3 ||
-                                               (!lay.mixed() && ffmt->up_off == (size_t) ffmt->n_ff * ffmt->gu_row &&
+                                               (!lay.mixed() && !strata::kernels::cpu::native_mixed_gu(*ffmt) &&
+                                                ffmt->up_off == (size_t) ffmt->n_ff * ffmt->gu_row &&
                                                 strata::kernels::iq_gemm_grouped_ok(ffmt->gu_type, 2 * ffmt->n_ff, ffmt->n_embd) &&
                                                 strata::kernels::iq_gemm_grouped_ok(ffmt->d_type, ffmt->n_embd, ffmt->n_ff)));
                         // (a mixed layer's R1Q2 experts: up to one tile of rows, as before direct_rows_most)
@@ -5455,10 +5457,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (dq_fused) {
                                     strata::kernels::iq_dequant_expert_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
                                                                            f.n_embd, gu16, f.d_type, blob_dev + f.down_off,
-                                                                           d16, m.cs);
+                                                                           d16, m.cs, f.up_type);
                                 } else {
                                     strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
-                                                                       f.n_embd, gu16, m.cs);
+                                                                       f.n_embd, gu16, m.cs, f.up_type);
                                     strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, d16,
                                                                     m.cs);
                                 }
@@ -6924,10 +6926,10 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         if (dq_fused) {
                             strata::kernels::iq_dequant_expert_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
                                                                    f.n_embd, gu16, f.d_type, blob_dev + f.down_off,
-                                                                   d16, cs);
+                                                                   d16, cs, f.up_type);
                         } else {
                             strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
-                                                               f.n_embd, gu16, cs);
+                                                               f.n_embd, gu16, cs, f.up_type);
                             strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, d16, cs);
                         }
                     } else {

@@ -443,11 +443,12 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 if (up || xs) {
                     const char* num = line.c_str() + (up ? sizeof up_tag : sizeof xs_tag) - 1;
                     const int v = (int) std::strtol(num, nullptr, 10);
-                    // xs2: xs1's lines with Hadamard-folded experts (hadamard.txt), what upstream's v5 says
-                    L.version = up ? v : v >= 2 ? 5 : 4;
-                    if (v > (up ? 6 : 2)) {
+                    // xs2: xs1's lines with Hadamard-folded experts (hadamard.txt), what upstream's v5 says;
+                    // xs3: xs1's lines allowing mixed gate,up types in column 2 (no Hadamard)
+                    L.version = up ? v : (v == 2 ? 5 : 4);
+                    if (v > (up ? 6 : 3)) {
                         err = std::string("native_experts.txt is ") + (up ? "v" : "xs") + std::to_string(v) +
-                              "; this engine reads upstream's v2-v6 and XeStrata's xs1-xs2 (repack with this "
+                              "; this engine reads upstream's v2-v6 and XeStrata's xs1-xs3 (repack with this "
                               "checkout's tools/iq_pack.py)";
                         return false;
                     }
@@ -468,11 +469,34 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             continue;
         }
         std::istringstream ss(line);
-        long long l = -1, gt = -1, dt = -1;
+        long long l = -1, gt = -1, ut = -1, dt = -1;
+        std::string gt_tok;
         unsigned long long off = 0, blob = 0, go = 0, uo = 0, dox = 0;
-        if (!(ss >> l >> gt >> dt >> off >> blob) || l < 0 || l >= n_layers) {
+        auto parse_i64 = [](const std::string& tok, long long& out) {
+            if (tok.empty()) return false;
+            char* end = nullptr;
+            errno = 0;
+            const long long val = std::strtoll(tok.c_str(), &end, 10);
+            if (end == tok.c_str() || *end != '\0' || errno != 0) return false;
+            out = val;
+            return true;
+        };
+        if (!(ss >> l >> gt_tok >> dt >> off >> blob) || l < 0 || l >= n_layers) {
             err = "native_experts.txt: a malformed line: " + line;
             return false;
+        }
+        const size_t gt_comma = gt_tok.find(',');
+        if (gt_comma == std::string::npos) {
+            if (!parse_i64(gt_tok, gt)) {
+                err = "native_experts.txt: a malformed line: " + line;
+                return false;
+            }
+            ut = gt;
+        } else {
+            if (sync_v6 || !parse_i64(gt_tok.substr(0, gt_comma), gt) || !parse_i64(gt_tok.substr(gt_comma + 1), ut)) {
+                err = "native_experts.txt: a malformed line: " + line;
+                return false;
+            }
         }
         NativeFmt f;
         if (sync_v6) {
@@ -485,7 +509,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             if (!native_r1q2_fmt((int) gt, (int) dt, expert_embd ? expert_embd : n_embd,
                                  expert_ff ? expert_ff : n_ff, p2, f, err)) return false;
         } else if (!native_fmt((int) gt, (int) dt, expert_embd ? expert_embd : n_embd,
-                               expert_ff ? expert_ff : n_ff, f, err)) return false;
+                               expert_ff ? expert_ff : n_ff, f, err, (int) ut)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);

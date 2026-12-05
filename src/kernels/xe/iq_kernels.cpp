@@ -4124,8 +4124,10 @@ void embed_rows(const EmbedTable& tb, const int32_t* ids, int64_t token, int64_t
     sync_if_needed(stream, e, "embed_rows");
 }
 
-void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream) {
-    require(n_embd % 256 == 0 && is_iq(t), "iq_dequant_gu_f16");
+void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
+                       int up_type) {
+    const int ut = up_type >= 0 ? up_type : t;
+    require(n_embd % 256 == 0 && is_iq(t) && is_iq(ut), "iq_dequant_gu_f16");
     const int64_t per_row = n_embd / 256;
     auto* y = reinterpret_cast<sycl::half*>(dst);
     const int64_t nsb = n_ff * per_row;   // superblocks per matrix, eight a work-group
@@ -4135,15 +4137,17 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
             if (i >= nsb) return;
             const int parity = (int) it.get_group(0);
             const int64_t r = i / per_row, c = i % per_row;
-            dq_dispatch(t, parity ? up : gate, i, ToGlobal<sycl::half>{y + ((2 * r + parity) * per_row + c) * QK_K},
-                                    (int) (it.get_local_id(1) % 32));
+            dq_dispatch(parity ? ut : t, parity ? up : gate, i,
+                        ToGlobal<sycl::half>{y + ((2 * r + parity) * per_row + c) * QK_K},
+                        (int) (it.get_local_id(1) % 32));
         });
     sync_if_needed(stream, e, "iq_dequant_gu_f16");
 }
 
 void iq_dequant_expert_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
-                           int dt, const void* down, uint16_t* d_dst, void* stream) {
-    require(n_embd % 256 == 0 && is_iq(t) && is_iq(dt), "iq_dequant_expert_f16");
+                           int dt, const void* down, uint16_t* d_dst, void* stream, int up_type) {
+    const int ut = up_type >= 0 ? up_type : t;
+    require(n_embd % 256 == 0 && is_iq(t) && is_iq(ut) && is_iq(dt), "iq_dequant_expert_f16");
     const int64_t per_row = n_embd / 256;
     auto* y = reinterpret_cast<sycl::half*>(gu_dst);
     auto* yd = reinterpret_cast<sycl::half*>(d_dst);
@@ -4159,7 +4163,8 @@ void iq_dequant_expert_f16(int t, const void* gate, const void* up, int64_t n_ff
                 return;
             }
             const int64_t r = i / per_row, c = i % per_row;
-            dq_dispatch(t, part ? up : gate, i, ToGlobal<sycl::half>{y + ((2 * r + part) * per_row + c) * QK_K}, lane);
+            dq_dispatch(part ? ut : t, part ? up : gate, i,
+                        ToGlobal<sycl::half>{y + ((2 * r + part) * per_row + c) * QK_K}, lane);
         });
     sync_if_needed(stream, e, "iq_dequant_expert_f16");
 }
