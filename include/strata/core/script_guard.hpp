@@ -10,11 +10,13 @@
 // would complete a banned character there (a mask row as a grammar's, src/core/grammar.cpp).
 //
 // The table, text, one entry a line:
-//   xestrata-script-table 1 <n_vocab>
+//   xestrata-script-table 1|2 <n_vocab>
 //   k <id> <cp>[,<cp>...]          a token that holds banned characters (hex code points)
 //   t <id> <hex bytes>             a token that starts with a UTF-8 continuation byte, or ends in an incomplete
 //                                  character
 //   b <hex prefix> <cp> <id>[,<id>...]   after the begun character's bytes <prefix>, these tokens complete banned <cp>
+//   s <bias> <id>[,<id>...]        (v2) soft logit bias applied outside fenced code blocks (``` ... ```)
+//   q <id> <hex bytes>             (v2) a token whose bytes contain '`' (for fenced code block tracking)
 
 #include <cstdint>
 #include <string>
@@ -29,11 +31,15 @@ public:
     /// One request's guard from the GEN line's values; false (with `err`) when the table cannot be read.  The table is
     /// read once per path and file (its size and time) and kept.
     bool start(const std::string& path, const std::string& allow, const std::string& pending, int n_vocab,
-               std::string& err);
+               std::string& err, bool in_code = false);
     bool active() const { return table_ != nullptr; }
-    void stop() { table_ = nullptr; }
-    /// The request's bias (empty, or n_vocab entries) with the table's banned tokens at -inf, but those whose banned
-    /// characters the conversation holds (script_allow).
+    bool has_soft_bias() const;
+    bool in_code() const { return in_code_; }
+    /// True once after commit() crosses a fenced code block (```) boundary while soft biases are present.
+    bool consume_code_toggle();
+    void stop() { table_ = nullptr; in_code_ = false; code_toggled_ = false; tick_run_ = 0; }
+    /// The request's bias (empty, or n_vocab entries) with the table's soft biases (outside fenced code blocks) and
+    /// banned tokens at -inf, but those whose banned characters the conversation holds (script_allow).
     void apply_bans(std::vector<float>& bias, int n_vocab) const;
     /// The words of one mask row.
     int words() const { return words_; }
@@ -51,6 +57,9 @@ private:
     std::vector<uint32_t> allow_;   // sorted code points the conversation holds
     std::string pending_;           // the bytes of the character the reply has begun
     int words_ = 0;
+    bool in_code_ = false;          // inside a Markdown fenced code block (``` ... ```)
+    bool code_toggled_ = false;     // commit() crossed a fence while soft biases are present
+    int tick_run_ = 0;              // consecutive '`' bytes seen across committed tokens
 };
 
 }  // namespace strata::core

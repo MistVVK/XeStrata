@@ -3,6 +3,7 @@
 #include "strata/core/script_guard.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,8 @@ struct ScriptTable {
     // b: after a begun character's bytes, the code points tokens complete and those tokens
     std::unordered_map<std::string, std::vector<std::pair<uint32_t, std::vector<int32_t>>>> after;
     std::vector<float> bans;                                         // n_vocab: -inf at every k token
+    std::vector<std::pair<int32_t, float>> soft;                     // s (v2): soft logit biases outside code blocks
+    std::unordered_map<int32_t, std::string> ticks;                  // q (v2): tokens whose bytes contain '`'
 };
 
 namespace {
@@ -60,13 +63,14 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
     auto t = std::make_unique<ScriptTable>();
     std::string line, kind;
     if (!std::getline(f, line)) { err = "script guard: " + path + " is empty"; return nullptr; }
+    int version = 0;
     {
         std::istringstream head(line);
         std::string magic;
-        int version = 0, vocab = 0;
+        int vocab = 0;
         head >> magic >> version >> vocab;
-        if (magic != "xestrata-script-table" || version != 1 || vocab != n_vocab) {
-            err = "script guard: " + path + " is not a table (version 1) of this vocabulary";
+        if (magic != "xestrata-script-table" || (version != 1 && version != 2) || vocab != n_vocab) {
+            err = "script guard: " + path + " is not a table (version 1 or 2) of this vocabulary";
             return nullptr;
         }
     }
@@ -99,6 +103,20 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
             ok = !*end && hex_bytes(a, prefix) && !prefix.empty() && prefix.size() <= 3 && list_of(c, 10, ids);
             for (int32_t id : ids) ok = ok && id >= 0 && id < n_vocab;
             if (ok) t->after[prefix].emplace_back((uint32_t) cp, std::move(ids));
+        } else if (version >= 2 && kind == "s") {
+            const float val = std::strtof(a.c_str(), &end);
+            std::vector<int32_t> ids;
+            ok = !*end && std::isfinite(val) && list_of(b, 10, ids) && !ids.empty();
+            for (int32_t id : ids) ok = ok && id >= 0 && id < n_vocab;
+            if (ok) {
+                t->soft.reserve(t->soft.size() + ids.size());
+                for (int32_t id : ids) t->soft.emplace_back(id, val);
+            }
+        } else if (version >= 2 && kind == "q") {
+            const long id = std::strtol(a.c_str(), &end, 10);
+            std::string bytes;
+            ok = !*end && id >= 0 && id < n_vocab && hex_bytes(b, bytes) && !bytes.empty();
+            if (ok) t->ticks[(int32_t) id] = std::move(bytes);
         } else {
             ok = false;
         }
@@ -138,8 +156,11 @@ const ScriptTable* table_at(const std::string& path, int n_vocab, std::string& e
 }  // namespace
 
 bool ScriptGuard::start(const std::string& path, const std::string& allow, const std::string& pending, int n_vocab,
-                        std::string& err) {
+                        std::string& err, bool in_code) {
     table_ = nullptr;
+    in_code_ = in_code;
+    code_toggled_ = false;
+    tick_run_ = 0;
     words_ = (n_vocab + 31) / 32;
     std::string file;
     if (!hex_bytes(path, file) || file.empty() || (!allow.empty() && !list_of(allow, 16, allow_)) ||
@@ -153,13 +174,29 @@ bool ScriptGuard::start(const std::string& path, const std::string& allow, const
     return table_ != nullptr;
 }
 
+bool ScriptGuard::has_soft_bias() const {
+    return table_ != nullptr && !table_->soft.empty();
+}
+
+bool ScriptGuard::consume_code_toggle() {
+    const bool t = code_toggled_;
+    code_toggled_ = false;
+    return t;
+}
+
 void ScriptGuard::apply_bans(std::vector<float>& bias, int n_vocab) const {
     if (!table_) return;
-    if (bias.empty() && allow_.empty()) {
+    const bool want_soft = !in_code_ && !table_->soft.empty();
+    if (bias.empty() && allow_.empty() && !want_soft) {
         bias = table_->bans;
         return;
     }
     if (bias.empty()) bias.assign((size_t) n_vocab, 0.0f);
+    if (want_soft) {
+        for (const auto& [id, val] : table_->soft) {
+            if (std::isfinite(bias[(size_t) id])) bias[(size_t) id] += val;
+        }
+    }
     const float ban = -std::numeric_limits<float>::infinity();
     for (const auto& [id, cps] : table_->banned) {
         const bool held = std::all_of(cps.begin(), cps.end(), [&](uint32_t cp) {
@@ -213,7 +250,26 @@ bool ScriptGuard::fill(const int32_t* window, int T, uint32_t* rows, bool and_in
 
 void ScriptGuard::commit(const int32_t* kept, int n) {
     if (!table_) return;
-    for (int i = 0; i < n; ++i) pending_ = step(pending_, kept[i]);
+    const bool before = in_code_;
+    const bool track_code = !table_->soft.empty() && !table_->ticks.empty();
+    for (int i = 0; i < n; ++i) {
+        pending_ = step(pending_, kept[i]);
+        if (!track_code) continue;
+        const auto it = table_->ticks.find(kept[i]);
+        if (it == table_->ticks.end()) {
+            tick_run_ = 0;
+            continue;
+        }
+        for (const char c : it->second) {
+            if (c == '`') {
+                ++tick_run_;
+                if (tick_run_ == 3) in_code_ = !in_code_;
+            } else {
+                tick_run_ = 0;
+            }
+        }
+    }
+    if (track_code && in_code_ != before) code_toggled_ = true;
 }
 
 }  // namespace strata::core

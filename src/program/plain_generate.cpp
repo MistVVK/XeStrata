@@ -1307,7 +1307,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 .add("igc_workaround", igc.empty() ? "none" : igc.c_str())
                 .add("svm_workaround", svm.empty() ? "none" : svm)
                 .add("grammar", strata::core::grammar_built() ? 1 : 0)
-                .add("script_table", 1)
+                .add("script_table", 2)
                 .add("cvec", cvecs.summary);
             if (model.has_qsa()) info.add("qsa", 1);
             if (model.is_loop()) {
@@ -1782,10 +1782,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // log-probability and the K likeliest, from the logits before the sampler), allowed= (those ids instead of
         // the K), grammar=<base64 JSON> (the reply follows it, src/core/grammar.cpp), logit_bias=, the penalties,
         // spec_min_p= (the drafts' floor).  route_prior=0 asks for exact routing, which these models always do.
-        // script_table=, script_allow=, script_pending=: the script guard's (src/core/script_guard.cpp)
+        // script_table=, script_allow=, script_pending=, script_code=: the script guard's (src/core/script_guard.cpp)
         int req_logprobs = -1;
         std::vector<int32_t> req_allowed;
         std::string req_grammar, req_bias_text, req_script, req_script_allow, req_script_pending;
+        bool req_script_code = false;
         bool req_bias = false;
         double req_spec_min_p = -1.0, req_pcie_frac = -1.0;
         std::string req_draft;   // draft=mtp|dflash2|off: this request's drafter (both kept: else the learned choice)
@@ -1827,6 +1828,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             kf.logprobs = &req_logprobs; kf.grammar = &req_grammar;
             kf.logit_bias = &req_bias_text; kf.logit_bias_present = &req_bias;
             kf.script_table = &req_script; kf.script_allow = &req_script_allow; kf.script_pending = &req_script_pending;
+            kf.script_code = &req_script_code;
             kf.cvec_bool = &req_cvec; kf.aux_cpus_immediate = true;
             kf.pcie_frac = &req_pcie_frac; kf.spec_min_p = &req_spec_min_p;
             kf.draft = &req_draft;
@@ -1970,15 +1972,23 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         static strata::core::ScriptGuard script;   // one request at a time, as the grammar
         script.stop();
+        std::vector<float> user_bias;
         if (!req_script.empty()) {
-            if (!script.start(req_script, req_script_allow, req_script_pending, (int) V, cerr)) {
+            if (!script.start(req_script, req_script_allow, req_script_pending, (int) V, cerr, req_script_code)) {
                 std::printf("ERR %s\n", cerr.c_str());
                 std::fflush(stdout);
                 continue;
             }
+            user_bias = bias;
             script.apply_bans(bias, (int) V);
             grammar_row.resize(std::max(grammar_row.size(), (size_t) script.words()));
         }
+        auto refresh_script_bias = [&](std::string& e) -> bool {
+            if (!script.consume_code_toggle()) return true;
+            bias = user_bias;
+            script.apply_bans(bias, (int) V);
+            return model.set_logit_bias(bias, e);
+        };
         if (!model.set_logit_bias(bias, cerr) || !model.set_allowed(nullptr, cerr) || !model.set_history(nullptr, 0, cerr)) {
             std::printf("ERR %s\n", cerr.c_str());
             std::fflush(stdout);
@@ -2023,6 +2033,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         auto picked = [&](int32_t y) -> bool {
             seen.push_back(y);
             script.commit(&y, 1);
+            if (!refresh_script_bias(cerr)) return false;
             if (grammar.active() && !grammar.commit(&y, 1)) {
                 std::fprintf(stderr, "xestrata (%s): the grammar refused a token its mask allowed: the rest of this reply "
                                      "is not constrained\n", arch.c_str());
@@ -3132,6 +3143,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                         d2_have ? last_d2_ms : 0.0);
                 }
                 script.commit(out.data(), n_emit);
+                if (!refresh_script_bias(err)) { ok = false; break; }
                 live.push_back(next);
                 pend.assign(out.begin(), out.begin() + n_emit);
                 at = 0;
@@ -3335,6 +3347,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     dr.note_rows(rows, n_emit, p0);
                 }
                 script.commit(out.data(), n_emit);
+                if (!refresh_script_bias(err)) { ok = false; break; }
                 live.push_back(next);
                 pend.assign(out.begin(), out.begin() + n_emit);
                 at = 0;

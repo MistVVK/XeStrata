@@ -11157,7 +11157,7 @@ int main(int argc, char** argv) {
                     .add("igc_workaround", igc_workaround)
                     .add("svm_workaround", svm.empty() ? "none" : svm)
                     .add("grammar", strata::core::grammar_built() && (o.batch == 0 || o.batch_groups <= 1) ? 1 : 0)
-                    .add("script_table", o.batch == 0 ? 1 : 0)
+                    .add("script_table", o.batch == 0 ? 2 : 0)
                     .add("helper_pci", drive.d.remote_count > 0
                                            ? strata::core::device_info(drive.d.remote[0]->device()).pci.c_str() : "none")
                     .add("helper_mib", drive.d.remote_count > 0 ? (long long) (drive.d.remote[0]->gib() * 1024.0) : 0LL)
@@ -13108,8 +13108,9 @@ int main(int argc, char** argv) {
             std::vector<int32_t> req_allowed;
             // route_prior=0|1: STRATA_ROUTE_PRIOR for this request (serve turns it off after a loop; absent: on as started)
             bool req_route_prior = true;
-            // script_table=, script_allow=, script_pending=: the script guard's (src/core/script_guard.cpp)
+            // script_table=, script_allow=, script_pending=, script_code=: the script guard's (src/core/script_guard.cpp)
             std::string req_script, req_script_allow, req_script_pending;
+            bool req_script_code = false;
             const auto& la_req = strata::kernels::flash_loop::adapter();
             int req_loop_passes = la_req.loaded() ? la_req.num_passes : 0;
             float req_loop_cd_omega = la_req.loaded() ? la_req.cd_omega : o.loop_cd_omega;
@@ -13141,6 +13142,7 @@ int main(int argc, char** argv) {
                 kf.logprobs = &req_logprobs; kf.grammar = &req_grammar;
                 kf.logit_bias = &req_bias_text; kf.logit_bias_present = &req_bias_present;
                 kf.script_table = &req_script; kf.script_allow = &req_script_allow; kf.script_pending = &req_script_pending;
+                kf.script_code = &req_script_code;
                 kf.cvec_int = &req_cvec; kf.aux_cpus_deferred = &req_aux_cpus;
                 kf.pcie_frac = &req_pcie_frac; kf.pcie_set = &req_pcie_set; kf.pcie_float = true;
                 kf.spec_min_p = &req_spec_min_p; kf.minp_rule = &req_minp_rule; kf.spec_float = true;
@@ -13178,15 +13180,23 @@ int main(int argc, char** argv) {
             }
             static strata::core::ScriptGuard script;   // one request at a time (not with --batch), as the grammar
             script.stop();
+            std::vector<float> req_user_bias;
             if (!req_script.empty()) {
                 if (o.batch > 0) { std::printf("ERR script_table: continuous batching is not supported\n"); continue; }
-                if (!script.start(req_script, req_script_allow, req_script_pending, (int) n_vocab, err)) {
+                if (!script.start(req_script, req_script_allow, req_script_pending, (int) n_vocab, err, req_script_code)) {
                     std::printf("ERR %s\n", err.c_str());
                     continue;
                 }
+                req_user_bias = req_bias;
                 script.apply_bans(req_bias, (int) n_vocab);
                 grammar_rows.resize((size_t) win_rows * (size_t) script.words());
             }
+            auto refresh_script_bias = [&]() -> bool {
+                if (!script.consume_code_toggle()) return true;
+                req_bias = req_user_bias;
+                script.apply_bans(req_bias, (int) n_vocab);
+                return ver.set_logit_bias(req_bias, err) && (!pipe || ver_b.set_logit_bias(req_bias, err));
+            };
             std::vector<int64_t> ids;
             std::string pe;
             if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) ||
@@ -15355,6 +15365,7 @@ int main(int argc, char** argv) {
                         script.commit(outp.data() + i, 1);   // (these windows run with no mask; serve's rewind is left)
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
+                    if (!refresh_script_bias()) return die(err);
                     std::fflush(stdout);
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
@@ -15950,6 +15961,7 @@ int main(int argc, char** argv) {
                     if (!ver.set_allowed(nullptr, 0, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
                 script.commit(outv.data(), a + 1);
+                if (!refresh_script_bias()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 // Early Prefill Token #1 emit: flush the first token immediately once grammar/script/finite checks
                 // pass, before KV/GDN commit and adapt threads add TTFT tail latency.
                 auto emit_logprobs = [&](int row_i) {
