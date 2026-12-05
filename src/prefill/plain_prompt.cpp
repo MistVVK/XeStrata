@@ -2313,37 +2313,46 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     k::glm5_hc_pre(P.g_hs, P.g_mixes, nullptr, bias, 1e-6f, 0, (int) s.mhc_iterations,
                                    P.g_y, P.g_post, P.g_comb, N, T, cs, 2, (float) s.mhc_pre_scale);
                 };
-                if (mhc) {
-                    if (s.physical_layer(l) == s.mhc_start) k::glm5_hc_init(P.x, P.g_hs, N, T, cs, 2);
-                    route(b.hc_attn_fn, b.hc_attn_bias);
-                }
                 const bool iqr_attn = !nemotron_ &&
                                       (b.recurrent ? (b.qkv_all.iq != nullptr || b.qkv.iq != nullptr) : (b.q.iq != nullptr));
                 const bool iqr_attn_f16 = rad_attn_f16(b);
                 const bool attn_norm_ready = norm_ready == l;
                 norm_ready = -1;
-                if (iqr_attn) {
-                    const bool need_hn = b.recurrent || lr != nullptr ||
-                                         (sparse_qsa_ && (size_t) b.attn < qsa_weights_.size() &&
-                                          qsa_weights_[(size_t) b.attn].q.data != nullptr);
-                    if (iqr_attn_f16) {
-                        if (!attn_norm_ready) {
-                            rad_view(N);
-                            k::rad_ops::rmsnorm_fwht_f16(mhc ? P.g_y : P.x, b.attn_norm, (int) T, (int) N, eps,
-                                                        x16.as_f16(), need_hn ? P.hn : nullptr, cs);
-                        }
-                    } else if (fp32_ref) {
-                        k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
-                        k::iqr::had_quant_act_i8(P.hn, N, (int) T, (int) N, P.iqr_xq, P.iqr_xs, iqr_mode, cs);
-                        if (b.recurrent && b.alpha.type != 0) f16(P.hn, T, N);
-                    } else {
-                        k::iqr::rmsnorm_had_quant_i8(mhc ? P.g_y : P.x, nullptr, b.attn_norm, (int) T, (int) N, eps,
-                                                     0.0f, P.iqr_xq, P.iqr_xs, need_hn ? P.hn : nullptr, iqr_mode, cs);
-                        if (b.recurrent && b.alpha.type != 0) f16(P.hn, T, N);
-                    }
+                if (mhc && !iqr_attn && !fp32_ref && T > 8) {
+                    if (s.physical_layer(l) == s.mhc_start) k::glm5_hc_init(P.x, P.g_hs, N, T, cs, 2);
+                    k::glm5_hc2_route_pre_norm(P.g_hs, static_cast<const float*>(b.hc_attn_fn.data), b.hc_attn_bias,
+                                               1e-6f, (int) s.mhc_iterations, (float) s.mhc_pre_scale, b.attn_norm, eps,
+                                               P.g_post, P.g_comb, P.hn, P.x16, nullptr, N, T, cs);
+                    x16 = {P.x16, T, N, N, ActDtype::FP16};
+                    yskn_in_x = nullptr;
                 } else {
-                    k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
-                    f16(P.hn, T, N);
+                    if (mhc) {
+                        if (s.physical_layer(l) == s.mhc_start) k::glm5_hc_init(P.x, P.g_hs, N, T, cs, 2);
+                        route(b.hc_attn_fn, b.hc_attn_bias);
+                    }
+                    if (iqr_attn) {
+                        const bool need_hn = b.recurrent || lr != nullptr ||
+                                             (sparse_qsa_ && (size_t) b.attn < qsa_weights_.size() &&
+                                              qsa_weights_[(size_t) b.attn].q.data != nullptr);
+                        if (iqr_attn_f16) {
+                            if (!attn_norm_ready) {
+                                rad_view(N);
+                                k::rad_ops::rmsnorm_fwht_f16(mhc ? P.g_y : P.x, b.attn_norm, (int) T, (int) N, eps,
+                                                            x16.as_f16(), need_hn ? P.hn : nullptr, cs);
+                            }
+                        } else if (fp32_ref) {
+                            k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
+                            k::iqr::had_quant_act_i8(P.hn, N, (int) T, (int) N, P.iqr_xq, P.iqr_xs, iqr_mode, cs);
+                            if (b.recurrent && b.alpha.type != 0) f16(P.hn, T, N);
+                        } else {
+                            k::iqr::rmsnorm_had_quant_i8(mhc ? P.g_y : P.x, nullptr, b.attn_norm, (int) T, (int) N, eps,
+                                                         0.0f, P.iqr_xq, P.iqr_xs, need_hn ? P.hn : nullptr, iqr_mode, cs);
+                            if (b.recurrent && b.alpha.type != 0) f16(P.hn, T, N);
+                        }
+                    } else {
+                        k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
+                        f16(P.hn, T, N);
+                    }
                 }
                 if (nemotron_) {
                     if (b.kind == BlockKind::Mamba2) {
@@ -2955,12 +2964,30 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     }
                     k::add_inplace(P.x, P.moe_out, T * N, cs);
                 };
+                bool mhc_ffn_normed = false;
                 if (!mix_is_16 && !mix_fused_add) steer_block_out(b, T, P.mix, cs);
                 if (mix_fused_add) {
                     // Residual add already fused into `iqr::gemm(..., P.x, N, cs, true)`.
                 } else if (mhc) {
-                    k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
-                    route(b.hc_ffn_fn, b.hc_ffn_bias);
+                    const bool iqr_ffn_here =
+                        (b.gu_all.iq != nullptr || (b.sh_gate.iq != nullptr && b.sh_up.iq != nullptr)) &&
+                        b.sh_down.iq != nullptr;
+                    if (!fp32_ref && T > 8 && (dense_ || b.dense_ffn) && !iqr_ffn_here) {
+                        const bool need_ffn_hn = lr != nullptr || (!hooked && T < dense_native_rows_) ||
+                                                 b.sh_gate.hdmd_block > 0 || b.sh_up.hdmd_block > 0 ||
+                                                 b.prompt_gu.hdmd_block > 0;
+                        k::glm5_hc2_post_route_pre_norm(P.mix, P.g_hs, P.g_post, P.g_comb,
+                                                        static_cast<const float*>(b.hc_ffn_fn.data), b.hc_ffn_bias,
+                                                        1e-6f, (int) s.mhc_iterations, (float) s.mhc_pre_scale,
+                                                        b.post_norm, eps, need_ffn_hn ? P.hn : nullptr, P.x16, nullptr,
+                                                        N, T, cs);
+                        x16 = {P.x16, T, N, N, ActDtype::FP16};
+                        yskn_in_x = nullptr;
+                        mhc_ffn_normed = true;
+                    } else {
+                        k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
+                        route(b.hc_ffn_fn, b.hc_ffn_bias);
+                    }
                 } else if (mix_is_16) {
                     prefill::add_16(prefill::ActSlot{P.x, 0}.bind(prefill::ActDtype::FP32, T, N),
                                     prefill::ActSlot{P.mix, 0}.bind(mix_dt, T, N), cs);
@@ -3112,8 +3139,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         unbind_block(l);
                         continue;
                     }
-                    k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
-                    f16(P.hn, T, N);
+                    if (!mhc_ffn_normed) {
+                        k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
+                        f16(P.hn, T, N);
+                    }
                     const W& gu = plamo_ ? b.gu_all : b.prompt_gu;
                     const bool packed_gu = can_combine(gu) && gu.n_out == 2 * df && df <= FS;
                     if (blk_16) {

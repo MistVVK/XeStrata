@@ -243,10 +243,16 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
             auto read_norm = [&](const W& fn, const float* scale, const float* base, const GatedNormW& g,
                                  const float* norm) {
                 if (HC > 1) {
-                    dense(fn, P.g_hs, P.g_mixes, T);
-                    k::glm5_hc_pre(P.g_hs, P.g_mixes, scale, base, eps, hc_eps, iters, P.g_y, P.g_post, P.g_comb, N, T,
-                                   cs);
-                    k::native_qsa_rms_norm_weighted(P.g_y, norm, P.hn, (int) N, (int) T, eps, cs);
+                    if (fn.type == 0 && T > 8) {
+                        k::glm5_hc4_route_pre_norm(P.g_hs, static_cast<const float*>(fn.data), scale, base, eps, hc_eps,
+                                                   iters, norm, eps, P.g_post, P.g_comb, nullptr, P.hn, nullptr, N, T,
+                                                   cs);
+                    } else {
+                        dense(fn, P.g_hs, P.g_mixes, T);
+                        k::glm5_hc_pre(P.g_hs, P.g_mixes, scale, base, eps, hc_eps, iters, P.g_y, P.g_post, P.g_comb, N,
+                                       T, cs);
+                        k::native_qsa_rms_norm_weighted(P.g_y, norm, P.hn, (int) N, (int) T, eps, cs);
+                    }
                 } else {
                     gnorm_p(g, norm, P.x, P.hn, N, 0, T, gscale, false);
                 }

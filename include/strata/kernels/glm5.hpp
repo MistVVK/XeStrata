@@ -35,6 +35,28 @@ void glm5_hc_pre(const float* x, const float* mixes, const float* scale, const f
                  int iters, float* y, float* post, float* comb, int64_t n_embd, int64_t n_tokens, void* stream,
                  int streams = 4, float pre_scale = 1.0f, HcRms rms = HcRms::eps_inside_sqrt);
 
+/// Fused 2-stream mHC route (hs @ fn^T) + pre (2x2 log-domain Sinkhorn) + RMSNorm(y, norm_eps) * norm_w:
+///   writes post [T][2], comb [T][4], and any non-null combination of hn [T][N] (FP32), x16 [T][N] (FP16),
+///   xq [T][N/32] (q8_1, Decode rule, requires 32 | N).
+void glm5_hc2_route_pre_norm(const float* hs, const float* fn, const float* bias, float rms_eps, int iters,
+                             float pre_scale, const float* norm_w, float norm_eps, float* post, float* comb,
+                             float* hn, uint16_t* x16, void* xq, int64_t n_embd, int64_t n_tokens, void* stream);
+
+/// Fused 2-stream mHC post (updating hs in place from f, post, comb) followed by route(fn, bias) + pre + RMSNorm,
+/// overwriting post and comb with the new route's weights and writing any non-null hn / x16 / xq.
+void glm5_hc2_post_route_pre_norm(const float* f, float* hs, float* post, float* comb, const float* fn,
+                                  const float* bias, float rms_eps, int iters, float pre_scale, const float* norm_w,
+                                  float norm_eps, float* hn, uint16_t* x16, void* xq, int64_t n_embd, int64_t n_tokens,
+                                  void* stream);
+
+/// Fused 4-stream mHC route (hs @ fn^T, F32 fn [24][4*N]) + pre (4x4 Sinkhorn) + RMSNorm(y, norm_eps) * norm_w:
+///   shared across GLM-5.3-Flash, GigaChat 4 and ERNIE 5.5; writes post [T][4], comb [T][16], optional y_out [T][N],
+///   hn [T][N], and optional xq [T][N/32] (q8_1, Decode rule, requires 32 | N).
+void glm5_hc4_route_pre_norm(const float* hs, const float* fn, const float* scale, const float* base, float rms_eps,
+                             float hc_eps, int iters, const float* norm_w, float norm_eps, float* post, float* comb,
+                             float* y_out, float* hn, void* xq, int64_t n_embd, int64_t n_tokens, void* stream,
+                             HcRms rms = HcRms::eps_inside_sqrt);
+
 /// The streams before the first block: every stream the token's embedding, hs[t][s] = x[t] (llama.cpp's hc_init).
 void glm5_hc_init(const float* x, float* hs, int64_t n_embd, int64_t n_tokens, void* stream, int streams = 4);
 

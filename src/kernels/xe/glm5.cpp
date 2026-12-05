@@ -8,6 +8,8 @@
 // third_party/main/ggml/LICENSE.  The KDA step keeps the layout and the sub-group shape of native_gdn.cpp.
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/f16_gpu.hpp"
+#include "strata/kernels/q8_act.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
@@ -162,10 +164,35 @@ void glm5_hc_init(const float* x, float* hs, int64_t n_embd, int64_t n_tokens, v
     if (streams != 2 && streams != 4) throw core::DeviceError("glm5_hc_init: unsupported stream count");
     if (n_tokens <= 0 || n_embd <= 0) return;
     const int64_t N = n_embd;
-    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_tokens * streams * N)), [=](sycl::id<1> id) {
-        const int64_t i = (int64_t) id[0], t = i / (streams * N), n = i % N;
-        hs[i] = x[t * N + n];
-    });
+    sycl::event event;
+    if ((N & 3) == 0) {
+        const int64_t N4 = N >> 2;
+        constexpr size_t WG = 256;
+        const size_t gx = ((size_t) N4 + WG - 1) / WG * WG;
+        event = queue_for(stream).parallel_for(
+            sycl::nd_range<2>({(size_t) n_tokens, gx}, {1, WG}), [=](sycl::nd_item<2> it) {
+                const int64_t t = (int64_t) it.get_group(0);
+                const int64_t c = (int64_t) it.get_global_id(1);
+                if (c >= N4) return;
+                const sycl::float4 v = reinterpret_cast<const sycl::float4*>(x + t * N)[c];
+                auto* dst = reinterpret_cast<sycl::float4*>(hs + t * streams * N);
+                dst[c] = v;
+                dst += N4;
+                dst[c] = v;
+                if (streams == 4) {
+                    dst += N4;
+                    dst[c] = v;
+                    dst += N4;
+                    dst[c] = v;
+                }
+            });
+    } else {
+        event = queue_for(stream).parallel_for(
+            sycl::range<1>((size_t) (n_tokens * streams * N)), [=](sycl::id<1> id) {
+                const int64_t i = (int64_t) id[0], t = i / (streams * N), n = i % N;
+                hs[i] = x[t * N + n];
+            });
+    }
     sync_if_needed(stream, event, "glm5_hc_init");
 }
 
@@ -183,23 +210,78 @@ void glm5_hc_post(const float* f, const float* residual, const float* post, cons
     if (streams != 2 && streams != 4) throw core::DeviceError("glm5_hc_post: unsupported stream count");
     if (n_tokens <= 0 || n_embd <= 0) return;
     const int64_t N = n_embd;
-    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_tokens * N)), [=](sycl::id<1> id) {
-        const int64_t i = (int64_t) id[0], t = i / N, n = i % N;
+    sycl::event event;
+    if ((N & 3) == 0) {
+        const int64_t N4 = N >> 2;
+        constexpr size_t WG = 256;
+        const size_t gx = ((size_t) N4 + WG - 1) / WG * WG;
         if (streams == 2) {
-            const float a = residual[t * 2 * N + n], b = residual[(t * 2 + 1) * N + n];
-            out[t * 2 * N + n] = a * comb[t * 4] + b * comb[t * 4 + 1] + f[i] * post[t * 2];
-            out[(t * 2 + 1) * N + n] = a * comb[t * 4 + 2] + b * comb[t * 4 + 3] + f[i] * post[t * 2 + 1];
-            return;
+            event = queue_for(stream).parallel_for(
+                sycl::nd_range<2>({(size_t) n_tokens, gx}, {1, WG}), [=](sycl::nd_item<2> it) {
+                    const int64_t t = (int64_t) it.get_group(0);
+                    const int64_t c = (int64_t) it.get_global_id(1);
+                    if (c >= N4) return;
+                    const auto* r0 = reinterpret_cast<const sycl::float4*>(residual + t * 2 * N);
+                    const auto* r1 = r0 + N4;
+                    const sycl::float4 a = r0[c], b = r1[c];
+                    const sycl::float4 fv = reinterpret_cast<const sycl::float4*>(f + t * N)[c];
+                    const float c00 = comb[t * 4], c01 = comb[t * 4 + 1];
+                    const float c10 = comb[t * 4 + 2], c11 = comb[t * 4 + 3];
+                    const float p0 = post[t * 2], p1 = post[t * 2 + 1];
+                    auto* o0 = reinterpret_cast<sycl::float4*>(out + t * 2 * N);
+                    auto* o1 = o0 + N4;
+                    o0[c] = a * c00 + b * c01 + fv * p0;
+                    o1[c] = a * c10 + b * c11 + fv * p1;
+                });
+        } else {
+            event = queue_for(stream).parallel_for(
+                sycl::nd_range<2>({(size_t) n_tokens, gx}, {1, WG}), [=](sycl::nd_item<2> it) {
+                    const int64_t t = (int64_t) it.get_group(0);
+                    const int64_t c = (int64_t) it.get_global_id(1);
+                    if (c >= N4) return;
+                    const auto* r0 = reinterpret_cast<const sycl::float4*>(residual + t * HC * N);
+                    const auto* r1 = r0 + N4;
+                    const auto* r2 = r1 + N4;
+                    const auto* r3 = r2 + N4;
+                    const sycl::float4 s0 = r0[c], s1 = r1[c], s2 = r2[c], s3 = r3[c];
+                    const sycl::float4 fv = reinterpret_cast<const sycl::float4*>(f + t * N)[c];
+                    const float* pt = post + t * HC;
+                    const float* ct = comb + t * HC * HC;
+                    auto* o0 = reinterpret_cast<sycl::float4*>(out + t * HC * N);
+                    auto* o1 = o0 + N4;
+                    auto* o2 = o1 + N4;
+                    auto* o3 = o2 + N4;
+                    o0[c] = fv * pt[0] + s0 * ct[0] + s1 * ct[4] + s2 * ct[8] + s3 * ct[12];
+                    o1[c] = fv * pt[1] + s0 * ct[1] + s1 * ct[5] + s2 * ct[9] + s3 * ct[13];
+                    o2[c] = fv * pt[2] + s0 * ct[2] + s1 * ct[6] + s2 * ct[10] + s3 * ct[14];
+                    o3[c] = fv * pt[3] + s0 * ct[3] + s1 * ct[7] + s2 * ct[11] + s3 * ct[15];
+                });
         }
-        const float fv = f[i];
-        float r[HC];
-        for (int s = 0; s < HC; ++s) r[s] = residual[(t * HC + s) * N + n];
-        for (int d = 0; d < HC; ++d) {
-            float v = fv * post[t * HC + d];
-            for (int s = 0; s < HC; ++s) v += r[s] * comb[(t * HC + s) * HC + d];
-            out[(t * HC + d) * N + n] = v;
-        }
-    });
+    } else {
+        event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_tokens * N)), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], t = i / N, n = i % N;
+            if (streams == 2) {
+                const float* r0 = residual + t * 2 * N + n;
+                const float* r1 = r0 + N;
+                float* o0 = out + t * 2 * N + n;
+                float* o1 = o0 + N;
+                const float a = *r0, b = *r1;
+                *o0 = a * comb[t * 4] + b * comb[t * 4 + 1] + f[i] * post[t * 2];
+                *o1 = a * comb[t * 4 + 2] + b * comb[t * 4 + 3] + f[i] * post[t * 2 + 1];
+                return;
+            }
+            const float fv = f[i];
+            float r[HC];
+            const float* rp = residual + t * HC * N + n;
+            for (int s = 0; s < HC; ++s, rp += N) r[s] = *rp;
+            float* op = out + t * HC * N + n;
+            for (int d = 0; d < HC; ++d, op += N) {
+                float v = fv * post[t * HC + d];
+                for (int s = 0; s < HC; ++s) v += r[s] * comb[(t * HC + s) * HC + d];
+                *op = v;
+            }
+        });
+    }
     sync_if_needed(stream, event, "glm5_hc_post");
 }
 
@@ -207,19 +289,822 @@ void glm5_hc_mean(const float* x, float* y, int64_t n_embd, int64_t n_tokens, vo
     if (streams != 2 && streams != 4) throw core::DeviceError("glm5_hc_mean: unsupported stream count");
     if (n_tokens <= 0 || n_embd <= 0) return;
     const int64_t N = n_embd;
-    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_tokens * N)), [=](sycl::id<1> id) {
-        const int64_t i = (int64_t) id[0], t = i / N, n = i % N;
-        // each stream's pointer one step of N from the last: written as xt[N], xt[2 * N], xt[3 * N], IGC 2.27 to 2.30
-        // read xt[N], xt[8 * N], xt[9 * N] on Xe2 GPUs, a fault past the buffer (AGENTS.md, "Intel Graphics Compiler";
-        // the runtime turns the pass off, this form compiles right either way)
-        const float* x0 = x + t * streams * N + n;
-        const float* x1 = x0 + N;
-        if (streams == 2) { y[i] = (*x0 + *x1) * 0.5f; return; }
-        const float* x2 = x1 + N;
-        const float* x3 = x2 + N;
-        y[i] = (((*x0 + *x1) + *x2) + *x3) * (1.0f / HC);
-    });
+    sycl::event event;
+    if ((N & 3) == 0) {
+        const int64_t N4 = N >> 2;
+        constexpr size_t WG = 256;
+        const size_t gx = ((size_t) N4 + WG - 1) / WG * WG;
+        event = queue_for(stream).parallel_for(
+            sycl::nd_range<2>({(size_t) n_tokens, gx}, {1, WG}), [=](sycl::nd_item<2> it) {
+                const int64_t t = (int64_t) it.get_group(0);
+                const int64_t c = (int64_t) it.get_global_id(1);
+                if (c >= N4) return;
+                const auto* x0 = reinterpret_cast<const sycl::float4*>(x + t * streams * N);
+                const auto* x1 = x0 + N4;
+                auto* dst = reinterpret_cast<sycl::float4*>(y + t * N);
+                if (streams == 2) { dst[c] = (x0[c] + x1[c]) * 0.5f; return; }
+                const auto* x2 = x1 + N4;
+                const auto* x3 = x2 + N4;
+                dst[c] = (((x0[c] + x1[c]) + x2[c]) + x3[c]) * (1.0f / HC);
+            });
+    } else {
+        event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_tokens * N)), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], t = i / N, n = i % N;
+            // each stream's pointer one step of N from the last: written as xt[N], xt[2 * N], xt[3 * N], IGC 2.27 to 2.30
+            // read xt[N], xt[8 * N], xt[9 * N] on Xe2 GPUs, a fault past the buffer (AGENTS.md, "Intel Graphics Compiler";
+            // the runtime turns the pass off, this form compiles right either way)
+            const float* x0 = x + t * streams * N + n;
+            const float* x1 = x0 + N;
+            if (streams == 2) { y[i] = (*x0 + *x1) * 0.5f; return; }
+            const float* x2 = x1 + N;
+            const float* x3 = x2 + N;
+            y[i] = (((*x0 + *x1) + *x2) + *x3) * (1.0f / HC);
+        });
+    }
     sync_if_needed(stream, event, "glm5_hc_mean");
+}
+
+namespace {
+
+template <bool Post, bool HasQ8>
+sycl::event launch_hc2_fused(sycl::queue& q, const float* f, float* hs, const float* fn, const float* bias,
+                             float rms_eps, int iters, float pre_scale, const float* norm_w, float norm_eps,
+                             float* post, float* comb, float* hn, uint16_t* x16, void* xq, int64_t N,
+                             int64_t n_tokens) {
+    constexpr int WG = 256;
+    constexpr int MAX_K = 16;   // up to N = 4096 cached in registers (32 floats/thread)
+    constexpr int MAX_SG = 32;  // WG / min_sg_size(8)
+    const bool cached = N <= (int64_t) WG * MAX_K;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_red(sycl::range<1>(static_cast<size_t>(MAX_SG) * 9u), h);
+        sycl::local_accessor<float, 1> s_pre(sycl::range<1>(2), h);
+        auto body = [=](sycl::nd_item<1> it) {
+            const auto grp = it.get_group();
+            const auto sg = it.get_sub_group();
+            const int64_t t = (int64_t) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const int sgid = (int) sg.get_group_linear_id();
+            const int sglane = (int) sg.get_local_linear_id();
+            const int n_sg = (int) sg.get_group_range()[0];
+            float* hs0 = hs + t * 2 * N;
+            float* hs1 = hs0 + N;
+            const float* ft = Post ? (f + t * N) : nullptr;
+            const float p0 = Post ? post[t * 2] : 0.0f;
+            const float p1 = Post ? post[t * 2 + 1] : 0.0f;
+            const float c00 = Post ? comb[t * 4] : 0.0f;
+            const float c01 = Post ? comb[t * 4 + 1] : 0.0f;
+            const float c10 = Post ? comb[t * 4 + 2] : 0.0f;
+            const float c11 = Post ? comb[t * 4 + 3] : 0.0f;
+
+            float r0[MAX_K], r1[MAX_K];
+            float ss = 0.0f;
+            float dot[8] = {};
+            if (cached) {
+                int k = 0;
+                for (int64_t col = lid; col < N; col += WG, ++k) {
+                    float v0 = hs0[col];
+                    float v1 = hs1[col];
+                    if constexpr (Post) {
+                        const float fv = ft[col];
+                        const float n0 = v0 * c00 + v1 * c01 + fv * p0;
+                        const float n1 = v0 * c10 + v1 * c11 + fv * p1;
+                        hs0[col] = n0;
+                        hs1[col] = n1;
+                        v0 = n0;
+                        v1 = n1;
+                    }
+                    r0[k] = v0;
+                    r1[k] = v1;
+                    ss = sycl::fma(v0, v0, sycl::fma(v1, v1, ss));
+                    const float* f0 = fn + col;
+                    const float* f1 = f0 + N;
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        dot[m] = sycl::fma(v0, *f0, sycl::fma(v1, *f1, dot[m]));
+                        f0 += 2 * N;
+                        f1 += 2 * N;
+                    }
+                }
+            } else {
+                for (int64_t col = lid; col < N; col += WG) {
+                    float v0 = hs0[col];
+                    float v1 = hs1[col];
+                    if constexpr (Post) {
+                        const float fv = ft[col];
+                        const float n0 = v0 * c00 + v1 * c01 + fv * p0;
+                        const float n1 = v0 * c10 + v1 * c11 + fv * p1;
+                        hs0[col] = n0;
+                        hs1[col] = n1;
+                        v0 = n0;
+                        v1 = n1;
+                    }
+                    ss = sycl::fma(v0, v0, sycl::fma(v1, v1, ss));
+                    const float* f0 = fn + col;
+                    const float* f1 = f0 + N;
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        dot[m] = sycl::fma(v0, *f0, sycl::fma(v1, *f1, dot[m]));
+                        f0 += 2 * N;
+                        f1 += 2 * N;
+                    }
+                }
+            }
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+#pragma unroll
+            for (int m = 0; m < 8; ++m) dot[m] = sycl::reduce_over_group(sg, dot[m], sycl::plus<float>());
+            if (sglane == 0) {
+                s_red[sgid * 9 + 0] = ss;
+#pragma unroll
+                for (int m = 0; m < 8; ++m) s_red[sgid * 9 + 1 + m] = dot[m];
+            }
+            sycl::group_barrier(grp);
+            if (lid == 0) {
+                float ss_tot = 0.0f;
+                float m_tot[8] = {};
+                for (int g = 0; g < n_sg; ++g) {
+                    ss_tot += s_red[g * 9 + 0];
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) m_tot[m] += s_red[g * 9 + 1 + m];
+                }
+                const float inv = sycl::rsqrt(ss_tot / (float) (2 * N) + rms_eps);
+                float mv[8];
+#pragma unroll
+                for (int m = 0; m < 8; ++m) mv[m] = m_tot[m] * inv + bias[m];
+                s_pre[0] = pre_scale * sigmoid(mv[0]);
+                s_pre[1] = pre_scale * sigmoid(mv[1]);
+                post[t * 2 + 0] = 2.0f * sigmoid(mv[2]);
+                post[t * 2 + 1] = 2.0f * sigmoid(mv[3]);
+                auto normalize = [](float& a, float& b) {
+                    const float delta = a - b;
+                    const float z = sycl::log1p(sycl::exp(-sycl::fabs(delta)));
+                    a = sycl::fmin(delta, 0.0f) - z;
+                    b = sycl::fmin(-delta, 0.0f) - z;
+                };
+                for (int i = 0; i < iters; ++i) {
+                    normalize(mv[4], mv[5]);
+                    normalize(mv[6], mv[7]);
+                    normalize(mv[4], mv[6]);
+                    normalize(mv[5], mv[7]);
+                }
+#pragma unroll
+                for (int m = 0; m < 4; ++m) comb[t * 4 + m] = sycl::exp(mv[4 + m]);
+            }
+            sycl::group_barrier(grp);
+            const float pr0 = s_pre[0], pr1 = s_pre[1];
+            float ysq = 0.0f;
+            if (cached) {
+                int k = 0;
+                for (int64_t col = lid; col < N; col += WG, ++k) {
+                    const float yv = r0[k] * pr0 + r1[k] * pr1;
+                    r0[k] = yv;
+                    ysq = sycl::fma(yv, yv, ysq);
+                }
+            } else {
+                for (int64_t col = lid; col < N; col += WG) {
+                    const float yv = hs0[col] * pr0 + hs1[col] * pr1;
+                    ysq = sycl::fma(yv, yv, ysq);
+                }
+            }
+            ysq = sycl::reduce_over_group(grp, ysq, sycl::plus<float>());
+            const float ynorm = sycl::rsqrt(ysq / (float) N + norm_eps);
+            float* hn_t = hn ? (hn + t * N) : nullptr;
+            uint16_t* x16_t = x16 ? (x16 + t * N) : nullptr;
+            auto* q8_t = HasQ8 ? (static_cast<uint8_t*>(xq) + (size_t) t * (size_t) (N / 32) * 36u) : nullptr;
+            if (cached) {
+                int k = 0;
+                for (int64_t col = lid; col < N; col += WG, ++k) {
+                    const float v = r0[k] * ynorm * norm_w[col];
+                    if (hn_t != nullptr) hn_t[col] = v;
+                    if (x16_t != nullptr) x16_t[col] = f16_gpu::f16_from_f32(v);
+                    if constexpr (HasQ8) q8act::q8_1_block(sg, v, q8_t + (size_t) (col / 32) * 36u, (int) (col & 31));
+                }
+            } else {
+                for (int64_t col = lid; col < N; col += WG) {
+                    const float v = (hs0[col] * pr0 + hs1[col] * pr1) * ynorm * norm_w[col];
+                    if (hn_t != nullptr) hn_t[col] = v;
+                    if (x16_t != nullptr) x16_t[col] = f16_gpu::f16_from_f32(v);
+                    if constexpr (HasQ8) q8act::q8_1_block(sg, v, q8_t + (size_t) (col / 32) * 36u, (int) (col & 31));
+                }
+            }
+        };
+        if constexpr (HasQ8) {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * WG, WG),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(32)]] {
+                               body(it);
+                           });
+        } else {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * WG, WG),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG)]] { body(it); });
+        }
+    });
+}
+
+template <bool HasQ8>
+sycl::event launch_hc4_fused(sycl::queue& q, const float* hs, const float* fn, const float* scale, const float* base,
+                             float rms_eps, float hc_eps, int iters, const float* norm_w, float norm_eps, float* post,
+                             float* comb, float* y_out, float* hn, void* xq, int64_t N, int64_t n_tokens, HcRms rms) {
+    constexpr int WG = 256;
+    constexpr int MAX_K = 16;
+    constexpr int MAX_SG = 32;
+    const bool cached = N <= (int64_t) WG * MAX_K;
+    const bool outside = rms == HcRms::eps_outside_sqrt;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_red(sycl::range<1>(static_cast<size_t>(MAX_SG) * (MIX + 1)), h);
+        sycl::local_accessor<float, 1> s_pre(sycl::range<1>(HC), h);
+        auto body = [=](sycl::nd_item<1> it) {
+            const auto grp = it.get_group();
+            const auto sg = it.get_sub_group();
+            const int64_t t = (int64_t) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const int sgid = (int) sg.get_group_linear_id();
+            const int sglane = (int) sg.get_local_linear_id();
+            const int n_sg = (int) sg.get_group_range()[0];
+            const float* hs0 = hs + t * HC * N;
+            const float* hs1 = hs0 + N;
+            const float* hs2 = hs1 + N;
+            const float* hs3 = hs2 + N;
+            float ss = 0.0f;
+            float dot[MIX] = {};
+            for (int64_t col = lid; col < N; col += WG) {
+                const float v0 = hs0[col], v1 = hs1[col], v2 = hs2[col], v3 = hs3[col];
+                ss = sycl::fma(v0, v0, sycl::fma(v1, v1, sycl::fma(v2, v2, sycl::fma(v3, v3, ss))));
+                const float* f0 = fn + col;
+                const float* f1 = f0 + N;
+                const float* f2 = f1 + N;
+                const float* f3 = f2 + N;
+                for (int m = 0; m < MIX; ++m) {
+                    dot[m] = sycl::fma(v0, *f0, sycl::fma(v1, *f1, sycl::fma(v2, *f2, sycl::fma(v3, *f3, dot[m]))));
+                    f0 += HC * N;
+                    f1 += HC * N;
+                    f2 += HC * N;
+                    f3 += HC * N;
+                }
+            }
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            for (int m = 0; m < MIX; ++m) dot[m] = sycl::reduce_over_group(sg, dot[m], sycl::plus<float>());
+            if (sglane == 0) {
+                s_red[sgid * (MIX + 1) + 0] = ss;
+                for (int m = 0; m < MIX; ++m) s_red[sgid * (MIX + 1) + 1 + m] = dot[m];
+            }
+            sycl::group_barrier(grp);
+            if (lid == 0) {
+                float ss_tot = 0.0f;
+                float mv[MIX] = {};
+                for (int g = 0; g < n_sg; ++g) {
+                    ss_tot += s_red[g * (MIX + 1) + 0];
+                    for (int m = 0; m < MIX; ++m) mv[m] += s_red[g * (MIX + 1) + 1 + m];
+                }
+                const float inv = outside ? 1.0f / (sycl::sqrt(ss_tot / (float) (HC * N)) + rms_eps)
+                                          : 1.0f / sycl::sqrt(ss_tot / (float) (HC * N) + rms_eps);
+                for (int m = 0; m < MIX; ++m) mv[m] *= inv;
+                for (int s = 0; s < HC; ++s) {
+                    s_pre[s] = sigmoid(mv[s] * scale[0] + base[s]) + hc_eps;
+                    post[t * HC + s] = 2.0f * sigmoid(mv[HC + s] * scale[1] + base[HC + s]);
+                }
+                float c[HC * HC];
+                for (int src = 0; src < HC; ++src) {
+                    float mx = -INFINITY;
+                    for (int dst = 0; dst < HC; ++dst) {
+                        const int idx = dst + HC * src;
+                        c[idx] = mv[2 * HC + idx] * scale[2] + base[2 * HC + idx];
+                        mx = sycl::fmax(mx, c[idx]);
+                    }
+                    float sum = 0.0f;
+                    for (int dst = 0; dst < HC; ++dst) {
+                        const int idx = dst + HC * src;
+                        c[idx] = sycl::exp(c[idx] - mx);
+                        sum += c[idx];
+                    }
+                    const float inv_sum = 1.0f / sum;
+                    for (int dst = 0; dst < HC; ++dst) c[dst + HC * src] = c[dst + HC * src] * inv_sum + hc_eps;
+                }
+                auto norm_cols = [&]() {
+                    for (int dst = 0; dst < HC; ++dst) {
+                        float sum = hc_eps;
+                        for (int src = 0; src < HC; ++src) sum += c[dst + HC * src];
+                        const float inv_sum = 1.0f / sum;
+                        for (int src = 0; src < HC; ++src) c[dst + HC * src] *= inv_sum;
+                    }
+                };
+                auto norm_rows = [&]() {
+                    for (int src = 0; src < HC; ++src) {
+                        float sum = hc_eps;
+                        for (int dst = 0; dst < HC; ++dst) sum += c[dst + HC * src];
+                        const float inv_sum = 1.0f / sum;
+                        for (int dst = 0; dst < HC; ++dst) c[dst + HC * src] *= inv_sum;
+                    }
+                };
+                norm_cols();
+                for (int i = 1; i < iters; ++i) {
+                    norm_rows();
+                    norm_cols();
+                }
+                for (int i = 0; i < HC * HC; ++i) comb[t * HC * HC + i] = c[i];
+            }
+            sycl::group_barrier(grp);
+            const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+            float ybuf[MAX_K];
+            float ysq = 0.0f;
+            float* yt = y_out ? (y_out + t * N) : nullptr;
+            if (cached) {
+                int k = 0;
+                for (int64_t col = lid; col < N; col += WG, ++k) {
+                    const float yv = ((hs0[col] * p0 + hs1[col] * p1) + hs2[col] * p2) + hs3[col] * p3;
+                    ybuf[k] = yv;
+                    if (yt != nullptr) yt[col] = yv;
+                    ysq = sycl::fma(yv, yv, ysq);
+                }
+            } else {
+                for (int64_t col = lid; col < N; col += WG) {
+                    const float yv = ((hs0[col] * p0 + hs1[col] * p1) + hs2[col] * p2) + hs3[col] * p3;
+                    if (yt != nullptr) yt[col] = yv;
+                    ysq = sycl::fma(yv, yv, ysq);
+                }
+            }
+            ysq = sycl::reduce_over_group(grp, ysq, sycl::plus<float>());
+            const float ynorm = sycl::rsqrt(ysq / (float) N + norm_eps);
+            float* hn_t = hn ? (hn + t * N) : nullptr;
+            auto* q8_t = HasQ8 ? (static_cast<uint8_t*>(xq) + (size_t) t * (size_t) (N / 32) * 36u) : nullptr;
+            if (cached) {
+                int k = 0;
+                for (int64_t col = lid; col < N; col += WG, ++k) {
+                    const float v = ybuf[k] * ynorm * norm_w[col];
+                    if (hn_t != nullptr) hn_t[col] = v;
+                    if constexpr (HasQ8) q8act::q8_1_block(sg, v, q8_t + (size_t) (col / 32) * 36u, (int) (col & 31));
+                }
+            } else {
+                for (int64_t col = lid; col < N; col += WG) {
+                    const float yv = ((hs0[col] * p0 + hs1[col] * p1) + hs2[col] * p2) + hs3[col] * p3;
+                    const float v = yv * ynorm * norm_w[col];
+                    if (hn_t != nullptr) hn_t[col] = v;
+                    if constexpr (HasQ8) q8act::q8_1_block(sg, v, q8_t + (size_t) (col / 32) * 36u, (int) (col & 31));
+                }
+            }
+        };
+        if constexpr (HasQ8) {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * WG, WG),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(32)]] {
+                               body(it);
+                           });
+        } else {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * WG, WG),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG)]] { body(it); });
+        }
+    });
+}
+
+inline float dot4(const sycl::float4& a, const sycl::float4& b) {
+    return sycl::fma(a.x(), b.x(), sycl::fma(a.y(), b.y(), sycl::fma(a.z(), b.z(), a.w() * b.w())));
+}
+
+// Multi-token float4-vectorized 2-stream mHC fusion for prefill: BT=4 tokens share each `fn` load (4x less L2
+// traffic on the 256 KiB routing weights) and run their Sinkhorn solves in parallel across 4 work-items.
+template <bool Post>
+sycl::event launch_hc2_fused_vec(sycl::queue& q, const float* f, float* hs, const float* fn, const float* bias,
+                                 float rms_eps, int iters, float pre_scale, const float* norm_w, float norm_eps,
+                                 float* post, float* comb, float* hn, uint16_t* x16, int64_t N, int64_t n_tokens) {
+    constexpr int WG = 256;
+    constexpr int BT = 4;
+    constexpr int MAX_SG = 32;
+    const int64_t N4 = N >> 2;
+    const size_t groups = (size_t) ((n_tokens + BT - 1) / BT);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_red(sycl::range<1>(static_cast<size_t>(MAX_SG) * BT * 9u), h);
+        sycl::local_accessor<float, 1> s_pre(sycl::range<1>(static_cast<size_t>(BT) * 2u), h);
+        sycl::local_accessor<float, 1> s_ynorm(sycl::range<1>(BT), h);
+        h.parallel_for(sycl::nd_range<1>(groups * WG, WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG)]] {
+            const auto grp = it.get_group();
+            const auto sg = it.get_sub_group();
+            const int64_t t0 = (int64_t) it.get_group(0) * BT;
+            const int bt = (int) (n_tokens - t0 < BT ? n_tokens - t0 : BT);
+            const int lid = (int) it.get_local_id(0);
+            const int sgid = (int) sg.get_group_linear_id();
+            const int sglane = (int) sg.get_local_linear_id();
+            const int n_sg = (int) sg.get_group_range()[0];
+
+            float p0[BT], p1[BT], c00[BT], c01[BT], c10[BT], c11[BT];
+            if constexpr (Post) {
+#pragma unroll
+                for (int b = 0; b < BT; ++b) {
+                    const int64_t t = t0 + (b < bt ? b : 0);
+                    p0[b] = post[t * 2];
+                    p1[b] = post[t * 2 + 1];
+                    c00[b] = comb[t * 4];
+                    c01[b] = comb[t * 4 + 1];
+                    c10[b] = comb[t * 4 + 2];
+                    c11[b] = comb[t * 4 + 3];
+                }
+            }
+
+            float ss[BT] = {};
+            float dot[BT][8] = {};
+            const auto* fn4 = reinterpret_cast<const sycl::float4*>(fn);
+            for (int64_t c = lid; c < N4; c += WG) {
+                sycl::float4 v0[BT], v1[BT];
+#pragma unroll
+                for (int b = 0; b < BT; ++b) {
+                    if (b < bt) {
+                        const int64_t t = t0 + b;
+                        auto* hs0 = reinterpret_cast<sycl::float4*>(hs + t * 2 * N);
+                        auto* hs1 = hs0 + N4;
+                        sycl::float4 a = hs0[c];
+                        sycl::float4 d = hs1[c];
+                        if constexpr (Post) {
+                            const sycl::float4 fv = reinterpret_cast<const sycl::float4*>(f + t * N)[c];
+                            const sycl::float4 n0 = a * c00[b] + d * c01[b] + fv * p0[b];
+                            const sycl::float4 n1 = a * c10[b] + d * c11[b] + fv * p1[b];
+                            hs0[c] = n0;
+                            hs1[c] = n1;
+                            a = n0;
+                            d = n1;
+                        }
+                        v0[b] = a;
+                        v1[b] = d;
+                        ss[b] += dot4(a, a) + dot4(d, d);
+                    } else {
+                        v0[b] = sycl::float4(0.0f);
+                        v1[b] = sycl::float4(0.0f);
+                    }
+                }
+                const sycl::float4* f0 = fn4 + c;
+                const sycl::float4* f1 = f0 + N4;
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const sycl::float4 w0 = *f0;
+                    const sycl::float4 w1 = *f1;
+                    f0 += 2 * N4;
+                    f1 += 2 * N4;
+#pragma unroll
+                    for (int b = 0; b < BT; ++b) {
+                        if (b < bt) dot[b][m] += dot4(v0[b], w0) + dot4(v1[b], w1);
+                    }
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < BT; ++b) {
+                ss[b] = sycl::reduce_over_group(sg, ss[b], sycl::plus<float>());
+#pragma unroll
+                for (int m = 0; m < 8; ++m) dot[b][m] = sycl::reduce_over_group(sg, dot[b][m], sycl::plus<float>());
+            }
+            if (sglane == 0) {
+#pragma unroll
+                for (int b = 0; b < BT; ++b) {
+                    const int base = (sgid * BT + b) * 9;
+                    s_red[base + 0] = ss[b];
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) s_red[base + 1 + m] = dot[b][m];
+                }
+            }
+            sycl::group_barrier(grp);
+            if (lid < bt) {
+                const int b = lid;
+                const int64_t t = t0 + b;
+                float ss_tot = 0.0f;
+                float m_tot[8] = {};
+                for (int g = 0; g < n_sg; ++g) {
+                    const int base = (g * BT + b) * 9;
+                    ss_tot += s_red[base + 0];
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) m_tot[m] += s_red[base + 1 + m];
+                }
+                const float inv = sycl::rsqrt(ss_tot / (float) (2 * N) + rms_eps);
+                float mv[8];
+#pragma unroll
+                for (int m = 0; m < 8; ++m) mv[m] = m_tot[m] * inv + bias[m];
+                s_pre[b * 2 + 0] = pre_scale * sigmoid(mv[0]);
+                s_pre[b * 2 + 1] = pre_scale * sigmoid(mv[1]);
+                post[t * 2 + 0] = 2.0f * sigmoid(mv[2]);
+                post[t * 2 + 1] = 2.0f * sigmoid(mv[3]);
+                auto normalize = [](float& a, float& d) {
+                    const float delta = a - d;
+                    const float z = sycl::log1p(sycl::exp(-sycl::fabs(delta)));
+                    a = sycl::fmin(delta, 0.0f) - z;
+                    d = sycl::fmin(-delta, 0.0f) - z;
+                };
+                for (int i = 0; i < iters; ++i) {
+                    normalize(mv[4], mv[5]);
+                    normalize(mv[6], mv[7]);
+                    normalize(mv[4], mv[6]);
+                    normalize(mv[5], mv[7]);
+                }
+#pragma unroll
+                for (int m = 0; m < 4; ++m) comb[t * 4 + m] = sycl::exp(mv[4 + m]);
+            }
+            sycl::group_barrier(grp);
+            float pr0[BT], pr1[BT];
+#pragma unroll
+            for (int b = 0; b < BT; ++b) {
+                pr0[b] = s_pre[b * 2 + 0];
+                pr1[b] = s_pre[b * 2 + 1];
+            }
+            float ysq[BT] = {};
+            for (int64_t c = lid; c < N4; c += WG) {
+#pragma unroll
+                for (int b = 0; b < BT; ++b) {
+                    if (b < bt) {
+                        const int64_t t = t0 + b;
+                        const auto* hs0 = reinterpret_cast<const sycl::float4*>(hs + t * 2 * N);
+                        const auto* hs1 = hs0 + N4;
+                        const sycl::float4 yv = hs0[c] * pr0[b] + hs1[c] * pr1[b];
+                        ysq[b] += dot4(yv, yv);
+                    }
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < BT; ++b) ysq[b] = sycl::reduce_over_group(sg, ysq[b], sycl::plus<float>());
+            if (sglane == 0) {
+#pragma unroll
+                for (int b = 0; b < BT; ++b) s_red[sgid * BT + b] = ysq[b];
+            }
+            sycl::group_barrier(grp);
+            if (lid < bt) {
+                float y_tot = 0.0f;
+                for (int g = 0; g < n_sg; ++g) y_tot += s_red[g * BT + lid];
+                s_ynorm[lid] = sycl::rsqrt(y_tot / (float) N + norm_eps);
+            }
+            sycl::group_barrier(grp);
+            float yn[BT];
+#pragma unroll
+            for (int b = 0; b < BT; ++b) yn[b] = s_ynorm[b];
+            const auto* nw4 = reinterpret_cast<const sycl::float4*>(norm_w);
+            for (int64_t c = lid; c < N4; c += WG) {
+                const sycl::float4 wv = nw4[c];
+#pragma unroll
+                for (int b = 0; b < BT; ++b) {
+                    if (b < bt) {
+                        const int64_t t = t0 + b;
+                        const auto* hs0 = reinterpret_cast<const sycl::float4*>(hs + t * 2 * N);
+                        const auto* hs1 = hs0 + N4;
+                        const sycl::float4 v = (hs0[c] * pr0[b] + hs1[c] * pr1[b]) * yn[b] * wv;
+                        if (hn != nullptr) reinterpret_cast<sycl::float4*>(hn + t * N)[c] = v;
+                        if (x16 != nullptr) {
+                            reinterpret_cast<sycl::ushort4*>(x16 + t * N)[c] = sycl::ushort4{
+                                f16_gpu::f16_from_f32(v.x()), f16_gpu::f16_from_f32(v.y()),
+                                f16_gpu::f16_from_f32(v.z()), f16_gpu::f16_from_f32(v.w())};
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+// Multi-token float4-vectorized 4-stream mHC fusion for prefill (GLM-5.3-Flash, GigaChat 4, ERNIE 5.5):
+// BT=2 tokens share each 1.5 MiB `fn` load (2x less L2 traffic) with float4 vectorized loads.
+sycl::event launch_hc4_fused_vec(sycl::queue& q, const float* hs, const float* fn, const float* scale,
+                                 const float* base, float rms_eps, float hc_eps, int iters, const float* norm_w,
+                                 float norm_eps, float* post, float* comb, float* y_out, float* hn, int64_t N,
+                                 int64_t n_tokens, HcRms rms) {
+    constexpr int WG = 256;
+    constexpr int BT = 2;
+    constexpr int MAX_SG = 32;
+    const int64_t N4 = N >> 2;
+    const bool outside = rms == HcRms::eps_outside_sqrt;
+    const size_t groups = (size_t) ((n_tokens + BT - 1) / BT);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_red(sycl::range<1>(static_cast<size_t>(MAX_SG) * BT * (MIX + 1)), h);
+        sycl::local_accessor<float, 1> s_pre(sycl::range<1>(static_cast<size_t>(BT) * HC), h);
+        sycl::local_accessor<float, 1> s_ynorm(sycl::range<1>(BT), h);
+        h.parallel_for(sycl::nd_range<1>(groups * WG, WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG)]] {
+            const auto grp = it.get_group();
+            const auto sg = it.get_sub_group();
+            const int64_t t0 = (int64_t) it.get_group(0) * BT;
+            const int bt = (int) (n_tokens - t0 < BT ? n_tokens - t0 : BT);
+            const int lid = (int) it.get_local_id(0);
+            const int sgid = (int) sg.get_group_linear_id();
+            const int sglane = (int) sg.get_local_linear_id();
+            const int n_sg = (int) sg.get_group_range()[0];
+            float ss[BT] = {};
+            float dot[BT][MIX] = {};
+            const auto* fn4 = reinterpret_cast<const sycl::float4*>(fn);
+            for (int64_t c = lid; c < N4; c += WG) {
+                sycl::float4 v0[BT], v1[BT], v2[BT], v3[BT];
+#pragma unroll
+                for (int b = 0; b < BT; ++b) {
+                    if (b < bt) {
+                        const int64_t t = t0 + b;
+                        const auto* hs0 = reinterpret_cast<const sycl::float4*>(hs + t * HC * N);
+                        const auto* hs1 = hs0 + N4;
+                        const auto* hs2 = hs1 + N4;
+                        const auto* hs3 = hs2 + N4;
+                        v0[b] = hs0[c];
+                        v1[b] = hs1[c];
+                        v2[b] = hs2[c];
+                        v3[b] = hs3[c];
+                        ss[b] += dot4(v0[b], v0[b]) + dot4(v1[b], v1[b]) + dot4(v2[b], v2[b]) + dot4(v3[b], v3[b]);
+                    } else {
+                        v0[b] = v1[b] = v2[b] = v3[b] = sycl::float4(0.0f);
+                    }
+                }
+                const sycl::float4* f0 = fn4 + c;
+                const sycl::float4* f1 = f0 + N4;
+                const sycl::float4* f2 = f1 + N4;
+                const sycl::float4* f3 = f2 + N4;
+                for (int m = 0; m < MIX; ++m) {
+                    const sycl::float4 w0 = *f0, w1 = *f1, w2 = *f2, w3 = *f3;
+                    f0 += HC * N4;
+                    f1 += HC * N4;
+                    f2 += HC * N4;
+                    f3 += HC * N4;
+#pragma unroll
+                    for (int b = 0; b < BT; ++b) {
+                        if (b < bt)
+                            dot[b][m] += dot4(v0[b], w0) + dot4(v1[b], w1) + dot4(v2[b], w2) + dot4(v3[b], w3);
+                    }
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < BT; ++b) {
+                ss[b] = sycl::reduce_over_group(sg, ss[b], sycl::plus<float>());
+                for (int m = 0; m < MIX; ++m) dot[b][m] = sycl::reduce_over_group(sg, dot[b][m], sycl::plus<float>());
+            }
+            if (sglane == 0) {
+#pragma unroll
+                for (int b = 0; b < BT; ++b) {
+                    const int off = (sgid * BT + b) * (MIX + 1);
+                    s_red[off + 0] = ss[b];
+                    for (int m = 0; m < MIX; ++m) s_red[off + 1 + m] = dot[b][m];
+                }
+            }
+            sycl::group_barrier(grp);
+            if (lid < bt) {
+                const int b = lid;
+                const int64_t t = t0 + b;
+                float ss_tot = 0.0f;
+                float mv[MIX] = {};
+                for (int g = 0; g < n_sg; ++g) {
+                    const int off = (g * BT + b) * (MIX + 1);
+                    ss_tot += s_red[off + 0];
+                    for (int m = 0; m < MIX; ++m) mv[m] += s_red[off + 1 + m];
+                }
+                const float inv = outside ? 1.0f / (sycl::sqrt(ss_tot / (float) (HC * N)) + rms_eps)
+                                          : 1.0f / sycl::sqrt(ss_tot / (float) (HC * N) + rms_eps);
+                for (int m = 0; m < MIX; ++m) mv[m] *= inv;
+                for (int s = 0; s < HC; ++s) {
+                    s_pre[b * HC + s] = sigmoid(mv[s] * scale[0] + base[s]) + hc_eps;
+                    post[t * HC + s] = 2.0f * sigmoid(mv[HC + s] * scale[1] + base[HC + s]);
+                }
+                float cmat[HC * HC];
+                for (int src = 0; src < HC; ++src) {
+                    float mx = -INFINITY;
+                    for (int dst = 0; dst < HC; ++dst) {
+                        const int idx = dst + HC * src;
+                        cmat[idx] = mv[2 * HC + idx] * scale[2] + base[2 * HC + idx];
+                        mx = sycl::fmax(mx, cmat[idx]);
+                    }
+                    float sum = 0.0f;
+                    for (int dst = 0; dst < HC; ++dst) {
+                        const int idx = dst + HC * src;
+                        cmat[idx] = sycl::exp(cmat[idx] - mx);
+                        sum += cmat[idx];
+                    }
+                    const float inv_sum = 1.0f / sum;
+                    for (int dst = 0; dst < HC; ++dst) cmat[dst + HC * src] = cmat[dst + HC * src] * inv_sum + hc_eps;
+                }
+                auto norm_cols = [&]() {
+                    for (int dst = 0; dst < HC; ++dst) {
+                        float sum = hc_eps;
+                        for (int src = 0; src < HC; ++src) sum += cmat[dst + HC * src];
+                        const float inv_sum = 1.0f / sum;
+                        for (int src = 0; src < HC; ++src) cmat[dst + HC * src] *= inv_sum;
+                    }
+                };
+                auto norm_rows = [&]() {
+                    for (int src = 0; src < HC; ++src) {
+                        float sum = hc_eps;
+                        for (int dst = 0; dst < HC; ++dst) sum += cmat[dst + HC * src];
+                        const float inv_sum = 1.0f / sum;
+                        for (int dst = 0; dst < HC; ++dst) cmat[dst + HC * src] *= inv_sum;
+                    }
+                };
+                norm_cols();
+                for (int i = 1; i < iters; ++i) {
+                    norm_rows();
+                    norm_cols();
+                }
+                for (int i = 0; i < HC * HC; ++i) comb[t * HC * HC + i] = cmat[i];
+            }
+            sycl::group_barrier(grp);
+            float p[BT][HC];
+#pragma unroll
+            for (int b = 0; b < BT; ++b)
+                for (int s = 0; s < HC; ++s) p[b][s] = s_pre[b * HC + s];
+            float ysq[BT] = {};
+            for (int64_t c = lid; c < N4; c += WG) {
+#pragma unroll
+                for (int b = 0; b < BT; ++b) {
+                    if (b < bt) {
+                        const int64_t t = t0 + b;
+                        const auto* hs0 = reinterpret_cast<const sycl::float4*>(hs + t * HC * N);
+                        const auto* hs1 = hs0 + N4;
+                        const auto* hs2 = hs1 + N4;
+                        const auto* hs3 = hs2 + N4;
+                        const sycl::float4 yv =
+                            ((hs0[c] * p[b][0] + hs1[c] * p[b][1]) + hs2[c] * p[b][2]) + hs3[c] * p[b][3];
+                        if (y_out != nullptr) reinterpret_cast<sycl::float4*>(y_out + t * N)[c] = yv;
+                        ysq[b] += dot4(yv, yv);
+                    }
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < BT; ++b) ysq[b] = sycl::reduce_over_group(sg, ysq[b], sycl::plus<float>());
+            if (sglane == 0) {
+#pragma unroll
+                for (int b = 0; b < BT; ++b) s_red[sgid * BT + b] = ysq[b];
+            }
+            sycl::group_barrier(grp);
+            if (lid < bt) {
+                float y_tot = 0.0f;
+                for (int g = 0; g < n_sg; ++g) y_tot += s_red[g * BT + lid];
+                s_ynorm[lid] = sycl::rsqrt(y_tot / (float) N + norm_eps);
+            }
+            sycl::group_barrier(grp);
+            float yn[BT];
+#pragma unroll
+            for (int b = 0; b < BT; ++b) yn[b] = s_ynorm[b];
+            const auto* nw4 = reinterpret_cast<const sycl::float4*>(norm_w);
+            for (int64_t c = lid; c < N4; c += WG) {
+                const sycl::float4 wv = nw4[c];
+#pragma unroll
+                for (int b = 0; b < BT; ++b) {
+                    if (b < bt && hn != nullptr) {
+                        const int64_t t = t0 + b;
+                        const auto* hs0 = reinterpret_cast<const sycl::float4*>(hs + t * HC * N);
+                        const auto* hs1 = hs0 + N4;
+                        const auto* hs2 = hs1 + N4;
+                        const auto* hs3 = hs2 + N4;
+                        const sycl::float4 yv =
+                            ((hs0[c] * p[b][0] + hs1[c] * p[b][1]) + hs2[c] * p[b][2]) + hs3[c] * p[b][3];
+                        reinterpret_cast<sycl::float4*>(hn + t * N)[c] = yv * yn[b] * wv;
+                    }
+                }
+            }
+        });
+    });
+}
+
+}  // namespace
+
+void glm5_hc2_route_pre_norm(const float* hs, const float* fn, const float* bias, float rms_eps, int iters,
+                             float pre_scale, const float* norm_w, float norm_eps, float* post, float* comb,
+                             float* hn, uint16_t* x16, void* xq, int64_t n_embd, int64_t n_tokens, void* stream) {
+    if (n_tokens <= 0) return;
+    if (n_embd <= 0 || iters < 1 || (xq != nullptr && (n_embd & 31) != 0))
+        throw core::DeviceError("glm5_hc2_route_pre_norm: invalid geometry");
+    auto& q = queue_for(stream);
+    const auto e =
+        xq != nullptr
+            ? launch_hc2_fused<false, true>(q, nullptr, const_cast<float*>(hs), fn, bias, rms_eps, iters, pre_scale,
+                                            norm_w, norm_eps, post, comb, hn, x16, xq, n_embd, n_tokens)
+            : ((n_embd & 3) == 0 && n_tokens >= 4)
+                  ? launch_hc2_fused_vec<false>(q, nullptr, const_cast<float*>(hs), fn, bias, rms_eps, iters, pre_scale,
+                                                norm_w, norm_eps, post, comb, hn, x16, n_embd, n_tokens)
+                  : launch_hc2_fused<false, false>(q, nullptr, const_cast<float*>(hs), fn, bias, rms_eps, iters,
+                                                   pre_scale, norm_w, norm_eps, post, comb, hn, x16, nullptr, n_embd,
+                                                   n_tokens);
+    sync_if_needed(stream, e, "glm5_hc2_route_pre_norm");
+}
+
+void glm5_hc2_post_route_pre_norm(const float* f, float* hs, float* post, float* comb, const float* fn,
+                                  const float* bias, float rms_eps, int iters, float pre_scale, const float* norm_w,
+                                  float norm_eps, float* hn, uint16_t* x16, void* xq, int64_t n_embd, int64_t n_tokens,
+                                  void* stream) {
+    if (n_tokens <= 0) return;
+    if (n_embd <= 0 || iters < 1 || (xq != nullptr && (n_embd & 31) != 0))
+        throw core::DeviceError("glm5_hc2_post_route_pre_norm: invalid geometry");
+    auto& q = queue_for(stream);
+    const auto e =
+        xq != nullptr
+            ? launch_hc2_fused<true, true>(q, f, hs, fn, bias, rms_eps, iters, pre_scale, norm_w, norm_eps, post, comb,
+                                           hn, x16, xq, n_embd, n_tokens)
+            : ((n_embd & 3) == 0 && n_tokens >= 4)
+                  ? launch_hc2_fused_vec<true>(q, f, hs, fn, bias, rms_eps, iters, pre_scale, norm_w, norm_eps, post,
+                                               comb, hn, x16, n_embd, n_tokens)
+                  : launch_hc2_fused<true, false>(q, f, hs, fn, bias, rms_eps, iters, pre_scale, norm_w, norm_eps, post,
+                                                  comb, hn, x16, nullptr, n_embd, n_tokens);
+    sync_if_needed(stream, e, "glm5_hc2_post_route_pre_norm");
+}
+
+void glm5_hc4_route_pre_norm(const float* hs, const float* fn, const float* scale, const float* base, float rms_eps,
+                             float hc_eps, int iters, const float* norm_w, float norm_eps, float* post, float* comb,
+                             float* y_out, float* hn, void* xq, int64_t n_embd, int64_t n_tokens, void* stream,
+                             HcRms rms) {
+    if (n_tokens <= 0) return;
+    if (n_embd <= 0 || iters < 1 || (xq != nullptr && (n_embd & 31) != 0))
+        throw core::DeviceError("glm5_hc4_route_pre_norm: invalid geometry");
+    auto& q = queue_for(stream);
+    const auto e =
+        xq != nullptr
+            ? launch_hc4_fused<true>(q, hs, fn, scale, base, rms_eps, hc_eps, iters, norm_w, norm_eps, post, comb,
+                                     y_out, hn, xq, n_embd, n_tokens, rms)
+            : ((n_embd & 3) == 0 && n_tokens >= 2)
+                  ? launch_hc4_fused_vec(q, hs, fn, scale, base, rms_eps, hc_eps, iters, norm_w, norm_eps, post, comb,
+                                         y_out, hn, n_embd, n_tokens, rms)
+                  : launch_hc4_fused<false>(q, hs, fn, scale, base, rms_eps, hc_eps, iters, norm_w, norm_eps, post,
+                                            comb, y_out, hn, nullptr, n_embd, n_tokens, rms);
+    sync_if_needed(stream, e, "glm5_hc4_route_pre_norm");
 }
 
 void glm5_router_sigmoid(const float* logits, const float* bias, int n_tokens, int n_expert, int k, bool norm,

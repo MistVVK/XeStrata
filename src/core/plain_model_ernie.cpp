@@ -1361,10 +1361,13 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
         if (T == 1 && (N % 128 == 0) && d_hc_parts != nullptr) {
             k::ernie5_5_hc_pre_rms_t1(hs, L.hc_fn[0], L.hc_scale[0], L.hc_base[0], L.attn_norm, eps, eps, 20,
                                       d_hc_parts, y, x, post, comb, N, cs);
+        } else if (T > 8) {
+            k::glm5_hc4_route_pre_norm(hs, L.hc_fn[0], L.hc_scale[0], L.hc_base[0], eps, eps, 20, L.attn_norm, eps,
+                                       post, comb, dump ? y : nullptr, x, nullptr, N, T, cs,
+                                       k::HcRms::eps_outside_sqrt);
         } else {
             if (T == 1) k::f32_gemv_fp32_mmvf(hs, L.hc_fn[0], mixes, HC * N, MIX, cs);
-            else if (T <= 8) k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[0], mixes, MIX, HC * N, MIX, T, cs);
-            else k::f32_gemm_rows(hs, HC * N, L.hc_fn[0], mixes, MIX, HC * N, MIX, T, cs);
+            else k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[0], mixes, MIX, HC * N, MIX, T, cs);
             k::glm5_hc_pre(hs, mixes, L.hc_scale[0], L.hc_base[0], eps, eps, 20, y, post, comb, N, T, cs, HC, 1.0f,
                            k::HcRms::eps_outside_sqrt);
             rms(y, L.attn_norm, x, N, T);
@@ -3085,11 +3088,13 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
                     if (T == 1 && (N % 128 == 0) && d_hc_parts != nullptr) {
                         k::ernie5_5_hc_pre_rms_t1(hs, L.hc_fn[1], L.hc_scale[1], L.hc_base[1], L.ffn_norm, eps, eps, 20,
                                                   d_hc_parts, y, x, post, comb, N, cs);
+                    } else if (T > 8) {
+                        k::glm5_hc4_route_pre_norm(hs, L.hc_fn[1], L.hc_scale[1], L.hc_base[1], eps, eps, 20,
+                                                   L.ffn_norm, eps, post, comb, dump ? y : nullptr, x, nullptr, N, T,
+                                                   cs, k::HcRms::eps_outside_sqrt);
                     } else {
                         if (T == 1) k::f32_gemv_fp32_mmvf(hs, L.hc_fn[1], mixes, HC * N, MIX, cs);
-                        else if (T <= 8)
-                            k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
-                        else k::f32_gemm_rows(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
+                        else k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
                         k::glm5_hc_pre(hs, mixes, L.hc_scale[1], L.hc_base[1], eps, eps, 20, y, post, comb, N, T, cs,
                                        HC, 1.0f, k::HcRms::eps_outside_sqrt);
                         rms(y, L.ffn_norm, x, N, T);
