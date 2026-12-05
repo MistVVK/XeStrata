@@ -46,8 +46,8 @@ SOFT_MODES = option_values.GUARD_SOFT_MODES
 DEFAULT_SOFT = {lang: option_values.GUARD_SOFT_DEFAULT for lang in SOFT_LANGS}
 SOFT_MILD_BOOST = 1.0
 SOFT_STRONG_BOOST = 0.5
-SOFT_STRONG_EN = -1.0
-_EN_WORD_RE = re.compile(r" [A-Za-z]{2,}")
+SOFT_STRONG_EN = -1.3
+_EN_WORD_RE = re.compile(r" ?[A-Za-z]{2,}")
 REWIND_MAX = 8
 BAN = -100.0
 USAGE = ('script_guard: "off", "ja", "en", "ko", "zh-cn", "zh-tw", or {"lang": one of them, "allow_context": true | '
@@ -265,7 +265,7 @@ class Vocab:
                                 boosted = all(c in han_set for c in s)
                             if boosted:
                                 self.soft[i] = boost_val
-                            elif self.soft_bias == "strong" and _EN_WORD_RE.fullmatch(s):
+                            elif self.soft_bias == "strong" and _EN_WORD_RE.fullmatch(s) and not s.strip().isupper():
                                 self.soft[i] = SOFT_STRONG_EN
         self.bias = {**self.soft, **{i: BAN for i in self.token_chars}}
         self._tables: dict[int, str] = {}
