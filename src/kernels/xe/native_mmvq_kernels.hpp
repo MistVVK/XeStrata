@@ -781,10 +781,11 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
 // are its rows, written to y2: two products of the same activations in one launch, each row's arithmetic unchanged.
 template<typename F, int NCOLS, int RPG>
 sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
-                       const void* weights2 = nullptr, float* y2 = nullptr) {
+                       const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
     static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const int rows_all = weights2 ? 2 * n_out : n_out;
+    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
+    const int rows_all = n_out + m2;
     const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
     return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
@@ -794,10 +795,12 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
         if (row >= rows_all) return;                        // whole sub-groups only, and no barrier follows
         const void* wsrc = weights;
         float* ydst = y;
+        int y_stride = n_out;
         if (row >= n_out) {   // the second matrix
             row -= n_out;
             wsrc = weights2;
             ydst = y2;
+            y_stride = m2;
         }
         const auto* w = static_cast<const typename F::Block*>(wsrc);
         const int blocks_per_row = n_in / F::DIV;
@@ -822,7 +825,7 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
         #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
             const float s = warp_sum(sg, tmp[j]);
-            if (lane == 0) ydst[std::size_t(j) * n_out + row] = s;
+            if (lane == 0) ydst[std::size_t(j) * y_stride + row] = s;
         }
     });
 }
@@ -831,19 +834,32 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
 // pass, loading the activation x (and Q4_K/Q5_K min-term sum s2) once per block and sharing it across both rows.
 // Each row accumulates the exact same block sequence and xor reduction as launch_row (bit-exact with 1-row/SG).
 template<typename F, int NCOLS, int RPG>
-sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {
+sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                        const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
     static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
-    const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const int sg_total = (n_out + 1) / 2;
+    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
+    const int sg1 = (n_out + 1) / 2;
+    const int sg_total = sg1 + (weights2 ? (m2 + 1) / 2 : 0);
     const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
     return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
-        const int row0 = ((int) it.get_group(0) * RPG + (int) sg.get_group_linear_id()) * 2;
-        if (row0 >= n_out) return;
-        const bool has1 = (row0 + 1) < n_out;
+        int sg_idx = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
+        if (sg_idx >= sg_total) return;
+        const void* wsrc = weights;
+        float* ydst = y;
+        int m_lim = n_out;
+        if (sg_idx >= sg1) {
+            sg_idx -= sg1;
+            wsrc = weights2;
+            ydst = y2;
+            m_lim = m2;
+        }
+        const auto* w = static_cast<const typename F::Block*>(wsrc);
+        const int row0 = sg_idx * 2;
+        const bool has1 = (row0 + 1) < m_lim;
         const int blocks_per_row = n_in / F::DIV;
         const int x_stride = n_in / Q8K;
         const int kqs = F::kqs(lane);
@@ -853,8 +869,8 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
         for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
             typename F::W w0{}, w1{};
             if constexpr (requires { F::template load_row<kStreamW>; }) {
-                w0 = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), row0, kbx, blocks_per_row, kqs);
-                if (has1) w1 = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), row0 + 1, kbx, blocks_per_row, kqs);
+                w0 = F::template load_row<kStreamW>(static_cast<const uint8_t*>(wsrc), row0, kbx, blocks_per_row, kqs);
+                if (has1) w1 = F::template load_row<kStreamW>(static_cast<const uint8_t*>(wsrc), row0 + 1, kbx, blocks_per_row, kqs);
             } else {
                 w0 = F::template load<kStreamW>(w + std::size_t(row0) * blocks_per_row + kbx, kqs);
                 if (has1) w1 = F::template load<kStreamW>(w + std::size_t(row0 + 1) * blocks_per_row + kbx, kqs);
@@ -880,8 +896,8 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
             const float s0 = warp_sum(sg, tmp0[j]);
             const float s1 = warp_sum(sg, tmp1[j]);
             if (lane == 0) {
-                y[std::size_t(j) * n_out + row0] = s0;
-                if (has1) y[std::size_t(j) * n_out + row0 + 1] = s1;
+                ydst[std::size_t(j) * m_lim + row0] = s0;
+                if (has1) ydst[std::size_t(j) * m_lim + row0 + 1] = s1;
             }
         }
     });

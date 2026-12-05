@@ -66,10 +66,11 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
-/// native_mmvq of two matrices of one type and shape over the same activations in one launch (upstream b08cf3e1's
-/// pair), every output the two calls' bits.  Returns false, launching nothing, where that layout does not apply.
+/// native_mmvq of two matrices of one type and input width over the same activations in one launch (upstream b08cf3e1's
+/// pair), every output the two calls' bits.  `n_out2 == 0` reuses `n_out`.  Returns false, launching nothing, where
+/// that layout does not apply.
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
-                      int n_in, int n_out, int ncols, void* stream);
+                      int n_in, int n_out, int ncols, void* stream, int n_out2 = 0);
 /// Times the two layouts of native_mmvq's rows (a sub-group a row, a work-group a row) for this matrix on the stream's
 /// GPU and keeps the faster for every product of its format and shape there (native_mmvq_pair's too).  A shape not
 /// tuned is timed on its first product outside a graph's capture, or, first met in a capture, takes the fixed rule;

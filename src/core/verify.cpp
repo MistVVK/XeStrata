@@ -1184,7 +1184,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
                 }
-                native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
+                bool qkv_z_paired = false;
+                if (!br && wqkv->native_type == wg->native_type) {
+                    qkv_z_paired = native_mmvq_pair(wqkv->native_type, wqkv->native_data, wg->native_data, xq_,
+                                                    qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, (int) N, (int) C, n,
+                                                    cs, (int) ZV);
+                }
+                if (!qkv_z_paired)
+                    native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 if (has_gdn_l)
                     strata::kernels::flash_loop::lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l,
                                                           strata::kernels::flash_loop::Target::GdnQkv, n, cs);
@@ -1227,7 +1234,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                      (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                      (int) HV, n, cs);
                     stamp(l, 4, grp);
-                    native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
+                    if (!qkv_z_paired)
+                        native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
                     if (has_gdn_l)
                         strata::kernels::flash_loop::lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l,
                                                               strata::kernels::flash_loop::Target::GdnZ, n, cs);

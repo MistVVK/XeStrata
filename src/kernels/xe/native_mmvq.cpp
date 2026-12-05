@@ -400,9 +400,9 @@ void mmvq_tune(const void* weights, int n_in, int n_out, void* stream, const Reg
 // otherwise
 template<typename F>
 bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out, int ncols,
-               void* stream) {
+               void* stream, int n_out2 = 0) {
     validate_shape(n_in, ncols, F::DIV);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_out <= 0 || n_out2 < 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(w1);
     validate_pointer(w2);
     validate_pointer(x_q8_1);
@@ -411,15 +411,21 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     auto& q = validate_stream(stream);
     const int lay = row_layout<F>(q, stream, w1, x_q8_1, y1, n_in, n_out);
     if ((ncols > 1 && !g_multi_exact) || lay == 0) return false;
+    const bool two = (lay == 2);
+    auto fire = [&](auto nc_tag) {
+        constexpr int NC = decltype(nc_tag)::value;
+        if (two) launch_row2<F, NC, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+        else launch_row<F, NC, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+    };
     switch (ncols) {
-        case 1: launch_row<F, 1, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 2: launch_row<F, 2, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 3: launch_row<F, 3, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 4: launch_row<F, 4, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 5: launch_row<F, 5, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 6: launch_row<F, 6, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 7: launch_row<F, 7, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
-        case 8: launch_row<F, 8, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
+        case 1: fire(std::integral_constant<int, 1>{}); break;
+        case 2: fire(std::integral_constant<int, 2>{}); break;
+        case 3: fire(std::integral_constant<int, 3>{}); break;
+        case 4: fire(std::integral_constant<int, 4>{}); break;
+        case 5: fire(std::integral_constant<int, 5>{}); break;
+        case 6: fire(std::integral_constant<int, 6>{}); break;
+        case 7: fire(std::integral_constant<int, 7>{}); break;
+        case 8: fire(std::integral_constant<int, 8>{}); break;
         default: return false;   // (a wider window: the two products' own launches)
     }
     return true;
@@ -656,19 +662,19 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 }
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
-                      int n_in, int n_out, int ncols, void* stream) {
+                      int n_in, int n_out, int ncols, void* stream, int n_out2) {
     switch (ggml_type) {
-    case 2: return mmvq_pair<Q40Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
-    case 6: return mmvq_pair<Q50Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
-    case 8: return mmvq_pair<Q80Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
-    case 20: return mmvq_pair<IQ4NLTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
-    case 14: return mmvq_pair<Q6KTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
+    case 2: return mmvq_pair<Q40Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case 6: return mmvq_pair<Q50Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case 8: return mmvq_pair<Q80Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case 20: return mmvq_pair<IQ4NLTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case 14: return mmvq_pair<Q6KTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     case kNativeQ6KRows:
-        return native_q6_k_rows_ok(n_in) && mmvq_pair<Q6KRowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
+        return native_q6_k_rows_ok(n_in) && mmvq_pair<Q6KRowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     case kNativeQ8Rows:
-        return native_q8_0_rows_ok(n_in) && mmvq_pair<Q80RowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
-    case 23: return mmvq_pair<IQ4XSTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
-    case 142: return mmvq_pair<PQ20Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
+        return native_q8_0_rows_ok(n_in) && mmvq_pair<Q80RowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case 23: return mmvq_pair<IQ4XSTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case 142: return mmvq_pair<PQ20Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     default: return false;   // the K-quants' and i-quants' own kernels: two launches
     }
 }

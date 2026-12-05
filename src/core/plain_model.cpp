@@ -7393,9 +7393,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
             }
         } else {
-            proj(b.qkv, hn_, qkv_buf, T, false);
+            const bool paired = !attn_no_q8 && !iqr_attn && b.qkv.iq == nullptr && b.z.iq == nullptr &&
+                                b.qkv.yk == nullptr && b.z.yk == nullptr && b.qkv.hdmd_block == 0 &&
+                                b.z.hdmd_block == 0 && b.qkv.type == b.z.type && q8_in(b.qkv) &&
+                                k::native_mmvq_pair(b.qkv.type, b.qkv.data, b.z.data, xq_, qkv_buf, z_buf, (int) N,
+                                                    (int) C, T, cs, (int) ZV);
+            if (!paired) proj(b.qkv, hn_, qkv_buf, T, false);
             if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
-            proj(b.z, hn_, z_buf, T, false);
+            if (!paired) proj(b.z, hn_, z_buf, T, false);
         }
         // Qwen3.8's verify-window kernels (verify_kernels.hpp), at most kVerifyMaxT rows a launch: alpha/beta with their
         // gates in one; the conv, SiLU and q/k norms of every row in one; the recurrence and the output norm in one,
