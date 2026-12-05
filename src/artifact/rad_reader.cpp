@@ -375,11 +375,21 @@ bool RadReader::probe(const std::string& path) noexcept {
            head[1] == kRadFormatVer;
 }
 
+bool RadReader::probe_mix(const std::string& path) noexcept {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    uint32_t head[2] = {};
+    f.read(reinterpret_cast<char*>(head), sizeof(head));
+    return f.gcount() == static_cast<std::streamsize>(sizeof(head)) && head[0] == kMixMagic &&
+           head[1] == kMixFormatVer;
+}
+
 void RadReader::close() noexcept {
     mapped_.reset();
     base_ = nullptr;
     size_ = 0;
     hdr_ = {};
+    is_mix_ = false;
     str_bytes_ = 0;
     meta_.clear();
     dir_.clear();
@@ -443,21 +453,33 @@ bool RadReader::validate(std::string& err) {
     }
     std::memcpy(&hdr_, base_, sizeof(hdr_));
 
-    if (hdr_.magic != kRadMagic) {
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "not a .rad container (magic 0x%08x, expected 0x%08x)", hdr_.magic, kRadMagic);
+    if (hdr_.magic == kRadMagic && hdr_.version == kRadFormatVer) {
+        is_mix_ = false;
+    } else if (hdr_.magic == kMixMagic && hdr_.version == kMixFormatVer) {
+        is_mix_ = true;
+    } else if (hdr_.magic != kRadMagic && hdr_.magic != kMixMagic) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "not a .rad/.mix container (magic 0x%08x, expected 0x%08x or 0x%08x)",
+                      hdr_.magic, kRadMagic, kMixMagic);
         err = path_ + ": " + buf;
         return false;
-    }
-    if (hdr_.version != kRadFormatVer) {
-        err = path_ + ": unsupported .rad version " + std::to_string(hdr_.version) + " (expected " +
-              std::to_string(kRadFormatVer) + ")";
+    } else {
+        err = path_ + ": unsupported container version " + std::to_string(hdr_.version) + " (expected " +
+              std::to_string(hdr_.magic == kMixMagic ? kMixFormatVer : kRadFormatVer) + ")";
         return false;
     }
-    if (hdr_.file_bytes > size_) {
-        err = path_ + ": truncated .rad file (header claims " + std::to_string(hdr_.file_bytes) +
+    if (hdr_.file_bytes > size_ || (is_mix_ && hdr_.file_bytes != size_)) {
+        err = path_ + ": invalid file length (header claims " + std::to_string(hdr_.file_bytes) +
               " bytes, file has " + std::to_string(size_) + ")";
         return false;
+    }
+    if (is_mix_) {
+        for (int r = 0; r < 8; ++r) {
+            if (hdr_.reserved[r] != 0) {
+                err = path_ + ": MIX1 header reserved[" + std::to_string(r) + "] must be zero";
+                return false;
+            }
+        }
     }
 
     auto span_ok = [&](uint64_t off, uint64_t bytes) -> bool {
@@ -581,9 +603,13 @@ bool RadReader::validate(std::string& err) {
             err = path_ + ": '" + nm + "' spans outside file";
             return false;
         }
-        if (e.bytes != 0 && (e.offset % kRadAlignUnit) != 0) {
-            err = path_ + ": '" + nm + "' offset is not 4 KiB-aligned";
-            return false;
+        if (e.bytes != 0) {
+            const uint32_t need_align =
+                (!is_mix_ || i == 0 || e.layer != dir_[i - 1].layer) ? kRadAlignUnit : kRadAlignSub;
+            if ((e.offset % need_align) != 0) {
+                err = path_ + ": '" + nm + "' offset is not " + std::to_string(need_align) + "-byte aligned";
+                return false;
+            }
         }
         if (e.enc >= encs_.size()) {
             err = path_ + ": '" + nm + "' references encoding " + std::to_string(e.enc) + " out of range";
@@ -768,6 +794,40 @@ bool RadReader::index_experts(std::string& err) {
         }
         g.n_slot = static_cast<int32_t>(n_slot_u);
         g.base = dir_[i].offset;
+        g.fixed_stride = !is_mix_;
+
+        if (is_mix_) {
+            uint64_t prev_end = g.base;
+            int32_t e_id = 0;
+            size_t cur = i;
+            while (cur < n && dir_[cur].layer == layer && dir_[cur].expert >= 0) {
+                if (dir_[cur].expert != e_id) {
+                    err = path_ + ": layer " + std::to_string(layer) + " experts out of order";
+                    return false;
+                }
+                for (int32_t s = 0; s < g.n_slot; ++s) {
+                    if (cur + static_cast<size_t>(s) >= n) {
+                        err = path_ + ": layer " + std::to_string(layer) + " truncated expert slots";
+                        return false;
+                    }
+                    const RadFileEntry& e = dir_[cur + static_cast<size_t>(s)];
+                    if (e.layer != layer || e.expert != e_id || e.slot != s || e.offset < prev_end) {
+                        err = path_ + ": layer " + std::to_string(layer) + " expert " + std::to_string(e_id) +
+                              " slot layout invalid";
+                        return false;
+                    }
+                    prev_end = e.offset + e.bytes;
+                }
+                cur += static_cast<size_t>(g.n_slot);
+                ++e_id;
+            }
+            g.n_expert = e_id;
+            g.stride = 0;
+            g.unit_bytes = 0;
+            groups_.push_back(g);
+            i = cur;
+            continue;
+        }
 
         uint64_t unit_end = g.base;
         for (int32_t s = 0; s < g.n_slot; ++s) {

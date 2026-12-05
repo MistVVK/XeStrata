@@ -24,6 +24,8 @@ namespace strata::rad {
 
 constexpr uint32_t kRadMagic = 0x31444152u;   ///< "RAD1" little-endian
 constexpr uint32_t kRadFormatVer = 2u;
+constexpr uint32_t kMixMagic = 0x3158494Du;   ///< "MIX1" little-endian
+constexpr uint32_t kMixFormatVer = 1u;
 constexpr uint32_t kRadAlignPool = 2u * 1024u * 1024u;
 constexpr uint32_t kRadAlignUnit = 4096u;
 constexpr uint32_t kRadAlignSub = 256u;
@@ -295,6 +297,7 @@ struct RadExpertGroup {
     uint64_t unit_bytes = 0;
     uint64_t slot_off[kRadMaxExpertSlots] = {};
     uint64_t slot_bytes[kRadMaxExpertSlots] = {};
+    bool fixed_stride = true;
 };
 
 /// Model-agnostic .rad v2 memory-mapped container reader.
@@ -309,11 +312,14 @@ public:
 
     /// Quick header check (magic == "RAD1" && version == 2) without throwing.
     static bool probe(const std::string& path) noexcept;
+    /// Quick header check (magic == "MIX1" && version == 1) without throwing.
+    static bool probe_mix(const std::string& path) noexcept;
 
-    /// Map, validate, and index the .rad v2 container. Returns false with a diagnostic in `err` on failure.
+    /// Map, validate, and index a .rad v2 or MIX1 v1 container. Returns false with a diagnostic in `err` on failure.
     bool open(const std::string& path, std::string& err);
     void close() noexcept;
     bool is_open() const noexcept { return mapped_ != nullptr; }
+    bool is_mix() const noexcept { return is_mix_; }
 
     const std::string& path() const noexcept { return path_; }
     const uint8_t* base() const noexcept { return base_; }
@@ -375,6 +381,7 @@ public:
     const RadExpertGroup& group(size_t i) const noexcept { return groups_[i]; }
     const RadExpertGroup* group_for_layer(int32_t layer) const noexcept;
     const uint8_t* expert_ptr(const RadExpertGroup& g, int32_t expert, int32_t slot) const noexcept {
+        if (!g.fixed_stride) return base_ + expert_entry(g, expert, slot).offset;
         return base_ + g.base + static_cast<uint64_t>(expert) * g.stride + g.slot_off[slot];
     }
     const RadFileEntry& expert_entry(const RadExpertGroup& g, int32_t expert, int32_t slot) const noexcept {
@@ -405,6 +412,7 @@ private:
     uint64_t size_ = 0;
 
     RadFileHeader hdr_{};
+    bool is_mix_ = false;
     uint64_t str_bytes_ = 0;
 
     std::vector<RadFileKV> meta_;

@@ -410,6 +410,51 @@ bool classify_encoding(const rad::RadEncoding& enc, Form& out_form, std::string*
         return true;
     }
 
+    if (rad::rad_enc_is(enc, "mix.mad1")) {
+        const rad::RadEncPlane* mp = rad::rad_enc_plane(enc, "trellis.madg");
+        const int b = unsigned_bits(cp.dtype);
+        if (!out_form.rotated) {
+            set_err(err, "iqr: mix.mad1 requires fwht128 transform");
+            return false;
+        }
+        if (!mp || b < 2 || b > 6) {
+            set_err(err, "iqr: mix.mad1 requires u2..u6 codes and trellis.madg plane");
+            return false;
+        }
+        if (mp->kind != rad::kRadPlaneTable || mp->dtype != rad::kRadU32 || mp->extent[0] != 1 || mp->extent[1] != 2) {
+            set_err(err, "iqr: invalid trellis.madg plane for mix.mad1");
+            return false;
+        }
+        const int run_rows = static_cast<int>(mp->block[0]);
+        const int L = static_cast<int>(mp->block[1]);
+        const int lrun = log2_exact(run_rows);
+        if (lrun < 4 || run_rows > 256 || L <= b || L > 16 || b * run_rows < L) {
+            set_err(err, "iqr: unsupported mix.mad1 trellis parameters");
+            return false;
+        }
+        out_form.kind = Kind::TrellisMad;
+        out_form.bits = b;
+        out_form.state_bits = L;
+        out_form.run_rows = run_rows;
+        if (trellis_span(L, b) > kTileRows) {
+            set_err(err, "iqr: mix.mad1 trellis span exceeds 16-row tile");
+            return false;
+        }
+        return true;
+    }
+
+    if (rad::rad_enc_is(enc, "i8")) {
+        if (cp.dtype != rad::kRadI8 || sc != ScaleKind::Bf16Group128) {
+            set_err(err, "iqr: mix i8 weights require i8 codes and bf16[1x128] scales");
+            return false;
+        }
+        out_form.kind = Kind::SignedI8;
+        out_form.bits = 8;
+        out_form.state_bits = 0;
+        out_form.run_rows = 0;
+        return true;
+    }
+
     if (!rad::rad_enc_is(enc, "affine")) {
         set_err(err, "iqr: unsupported encoding scheme");
         return false;
@@ -512,6 +557,16 @@ bool extract_canonical_planes(const rad::RadReader& reader, const rad::RadFileEn
         out_planes.mad = reinterpret_cast<const uint32_t*>(mp);
         uint32_t ab[2] = {};
         std::memcpy(ab, mp, sizeof(ab));
+        out_form.mad_a = ab[0];
+        out_form.mad_b = ab[1];
+    } else if (const uint8_t* mg = reader.find_plane(entry, "trellis.madg", &p, &ep)) {
+        if (!p || p->bytes < 2 * sizeof(uint32_t)) {
+            set_err(err, "iqr: trellis.madg plane too short");
+            return false;
+        }
+        out_planes.mad = reinterpret_cast<const uint32_t*>(mg);
+        uint32_t ab[2] = {};
+        std::memcpy(ab, mg, sizeof(ab));
         out_form.mad_a = ab[0];
         out_form.mad_b = ab[1];
     }

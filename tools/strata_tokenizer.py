@@ -31,13 +31,14 @@ import regex
 
 # ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
 _RAD_MAGIC = 0x31444152  # "RAD1" little-endian
+_MIX_MAGIC = 0x3158494D  # "MIX1" little-endian
 _RAD_HEADER_FMT = "<IIQ5Q16Q8Q"
 _RAD_VOCAB_FMT = "<IIIIQQQQQiiiiiiIIQQ3Q"
 _RAD_STEP_FMT = "<IIQQq"
 
 
 def is_rad_file(path) -> bool:
-    """Return True if `path` is a readable .rad v2 container file."""
+    """Return True if `path` is a readable .rad v2 or MIX1 v1 container file."""
     p = pathlib.Path(path)
     if not p.is_file():
         return False
@@ -47,7 +48,7 @@ def is_rad_file(path) -> bool:
         if len(head) < 8:
             return False
         magic, ver = struct.unpack("<II", head)
-        return magic == _RAD_MAGIC and ver == 2
+        return (magic == _RAD_MAGIC and ver == 2) or (magic == _MIX_MAGIC and ver == 1)
     except OSError:
         return False
 
@@ -57,10 +58,10 @@ def _read_rad_vocab(path, want_merges: bool = True):
     with p.open("rb") as f:
         hdr_raw = f.read(248)
         if len(hdr_raw) < 248:
-            raise ValueError(f"{p}: truncated .rad header")
+            raise ValueError(f"{p}: truncated .rad/.mix header")
         hdr = struct.unpack(_RAD_HEADER_FMT, hdr_raw)
-        if hdr[0] != _RAD_MAGIC or hdr[1] != 2:
-            raise ValueError(f"{p}: not a .rad v2 container")
+        if not ((hdr[0] == _RAD_MAGIC and hdr[1] == 2) or (hdr[0] == _MIX_MAGIC and hdr[1] == 1)):
+            raise ValueError(f"{p}: not a .rad v2 or MIX1 v1 container")
         str_off, str_bytes = hdr[8], hdr[9]
         vocab_off, vocab_bytes = hdr[18], hdr[19]
         if vocab_off == 0 or vocab_bytes < 128:
