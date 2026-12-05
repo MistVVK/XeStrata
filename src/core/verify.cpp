@@ -978,10 +978,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
     // The window's PLE rows: read from the table by the host after the launch, while the GPU runs layer 0, and
-    // copied in at layer 1 after the GPU's wait for layer 0's flag (upstream a36be1db reads them at layer 0's ring):
-    // the reads no longer hold the window's launch back (0.35 ms a window on the RTX 4070).  Not where the host
-    // raises no flag for layer 0 before layer 1: the resident graph, a batch window, a stage that starts after layer 0.
-    const bool ple_late = ple_on && !recording_res_ && !batch_rec_ && !eager_kv && lb_ == 0;
+    // copied in at layer 1 after the GPU's wait for served_flag() >= 1 (upstream a36be1db reads them at layer 0's
+    // ring): the reads no longer hold the window's launch back (0.35 ms a window on the RTX 4070; ~0.25 ms hidden
+    // on resident B70 windows too, where the host raises served_flag() right after gather_batch).  Not where a
+    // branched graph cannot wait for the host (HIP), a batch window, or a stage that starts after layer 0.
+    const bool ple_late = ple_on && !batch_rec_ && !eager_kv && tree_cur_ == nullptr && lb_ == 0 &&
+                          (!recording_res_ || strata::gpu::graph_branches_may_wait_for_host());
     if (ple_on && !ple_late) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
@@ -2583,7 +2585,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     stage_loop_cd_omega(T, tokens);
     const bool do_ple = ss.ple.ready() && ple_stage();
-    const bool ple_late = do_ple && !res && !kv_cpu_split && lb_ == 0;   // read after the launch below (record_window's ple_late)
+    const bool ple_late = do_ple && !kv_cpu_split && lb_ == 0 &&
+                          (!res || strata::gpu::graph_branches_may_wait_for_host());   // read after launch (record_window's ple_late)
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -2620,7 +2623,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!res && !win_.mark_done(cs_, err)) return false;   // wait_ring reads DEVICE_LOST from this event (#78)
     (void) strata::gpu::stream_idle(cs_);
     VDBG("launched\n");
-    if (ple_late) {   // while the GPU runs layer 0 up to its experts; layer 1 waits for layer 0's flag
+    if (ple_late) {   // while the GPU runs layer 0; layer 1 waits for win_.served_flag() >= 1
         const Clock::time_point tp = Clock::now();
         if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
             // the window is running: an empty plan and every flag raised let it finish before the error returns
@@ -2628,6 +2631,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (res) win_.signal_served(1);
         ms_host += ms_since(tp);
     }
     const int G = groups_[T] > 0 ? groups_[T] : 1;

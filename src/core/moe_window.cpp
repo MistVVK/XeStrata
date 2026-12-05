@@ -967,6 +967,10 @@ void MoeWindow::reset() {
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
+void MoeWindow::signal_served(uint32_t value) {
+    if (h_flag_ != nullptr) raise_flag(h_flag_, value);
+}
+
 bool MoeWindow::ensure_batch_scratch(int batch_t, std::string& err, bool* reallocated) {
     if (reallocated != nullptr) *reallocated = false;
     if (!dyn_scratch_) return true;

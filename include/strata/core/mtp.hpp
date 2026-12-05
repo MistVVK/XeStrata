@@ -234,6 +234,7 @@ private:
     void* cscratch_ = nullptr;
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
+    const uint8_t* hc_q8(const char* name) const;
     const void* q8(const char* name) const;
     int q8_type(const char* name) const;   // the GGML type to read a q8 tensor with: Q8_0, or kNativeQ8Rows once rewritten
 
@@ -279,10 +280,12 @@ private:
         std::string name, kind;
         int64_t rows = 0, cols = 0;
         uint64_t off = 0, bytes = 0;
+        uint64_t hc_q8_off = ~uint64_t{0};
         bool q8_rows = false;   // a Q8_0 matrix rewritten into kNativeQ8Rows' layout at load (the aligned read)
     };
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
+    uint8_t* hc_q8_ = nullptr;   ///< Q8_0 (kNativeQ8Rows) copies of the 6 hyper-connection down/up matrices
     // a slot drafter borrows the immutable weights and the draft head; each still owns its state and scratch
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;
