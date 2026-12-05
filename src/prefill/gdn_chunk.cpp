@@ -40,6 +40,7 @@
 // recurrence, over GDN_CONTRACT.md's 1e-4 floor (CTest on the B70 and the RX 9060 XT); the pairs leave k's own
 // rounding in X, of order 1e-5.  Not the bits of kernels.cpp's recurrence kernels.
 #include "gdn_chunk.hpp"
+#include "gdn_chunk_esimd.hpp"
 
 #include "strata/core/device.hpp"
 #include "strata/core/gpu.hpp"
@@ -1441,6 +1442,7 @@ struct GdnChunkScanNv {
 enum class FastKind : uint8_t {
     None = 0,
     Rdna4 = 1,
+    IntelEsimd = 2,
     NvidiaPtx = 3,
 };
 
@@ -1610,11 +1612,17 @@ const ChunkDev& chunk_dev(sycl::queue& q) {
         const bool nv_mma = tc_on && path == 2 && kernels::has_form(d, kernels::MatrixForm::mma_s8);
         std::string why = "no FP16 matrix engines this scan is written for, or XESTRATA_NO_XMX=1";
 
-        // 1. Try specialized fast paths first (NVIDIA sm_80+ PTX CK=32, Intel XMX CK=32, RDNA4 WMMA REG_B)
+        // 1. Try specialized fast paths first (NVIDIA sm_80+ PTX CK=32, Intel ESIMD XMX CK=32, RDNA4 WMMA REG_B)
         if (nv_mma) {
             fit_forms_nv<HK, HV>(q, r);
             if (!r.forms.empty()) {
                 r.fast = FastKind::NvidiaPtx;
+                r.ck = CK_TC;
+            }
+        } else if (gdn_chunk_esimd_available(d)) {
+            gdn_chunk_esimd_fit(q, HK, HV, r.forms, r.norm);
+            if (!r.forms.empty()) {
+                r.fast = FastKind::IntelEsimd;
                 r.ck = CK_TC;
             }
         }
@@ -1666,9 +1674,10 @@ const ChunkDev& chunk_dev(sycl::queue& q) {
         }
         if (!r.forms.empty()) {
             r.path = path;
-            const char* mode_tag = r.fast == FastKind::NvidiaPtx ? "PTX TC, CK=32"
-                                   : r.fast == FastKind::Rdna4    ? "WMMA REG_B, CK=16"
-                                                                  : "generic, CK=16";
+            const char* mode_tag = r.fast == FastKind::NvidiaPtx   ? "PTX TC, CK=32"
+                                   : r.fast == FastKind::IntelEsimd ? "ESIMD XMX, CK=32"
+                                   : r.fast == FastKind::Rdna4      ? "WMMA REG_B, CK=16"
+                                                                    : "generic, CK=16";
             std::fprintf(stderr, "xestrata: the chunked DeltaNet scan can run here (%s, %d forms, >=%d-token blocks)\n",
                          mode_tag, (int) r.forms.size(), probe_nb * r.ck);
         } else {
@@ -1762,6 +1771,8 @@ bool run_shape(sycl::queue& q, int form, float* state, const float* h, const flo
     if (!acquire_chunk_scratch(q, HV, dv.ck, T, tp, sc, nb))
         throw core::DeviceError("gdn_chunk_run: PrefillVramBudget (AuxGdnChunk) allocation failed");
     if (dv.fast == FastKind::NvidiaPtx) return run_nv<HK, HV>(q, dv, tp, sc, nb, form, state, h, gate, beta, y, nm, T);
+    if (dv.fast == FastKind::IntelEsimd)
+        return gdn_chunk_esimd_run(q, form, dv.norm, HK, HV, tp, sc, nb, state, h, gate, beta, y, nm, T);
     switch (dv.path) {
     case 0: return run_generic<HK, HV, 0, false>(q, dv, tp, sc, nb, form, state, h, gate, beta, y, nm, T);
     case 1: return run_generic<HK, HV, 1, false>(q, dv, tp, sc, nb, form, state, h, gate, beta, y, nm, T);
@@ -1786,9 +1797,7 @@ bool gdn_chunk_tc_enabled() {
 bool gdn_chunk_fast_available(const sycl::device& d) {
     if (kernels::has_form(d, kernels::MatrixForm::wmma)) return true;
     if (!gdn_chunk_tc_enabled()) return false;
-    // Only devices with a fast matrix-core chunk scan (AMD WMMA REG_B or NVIDIA CK=32 PTX MMA) justify first-call
-    // timing; Intel GPUs keep the generic CK=16 scan which is ~2x slower than GdnRecLane<16> on B70 (2,517 vs 1,253 us
-    // at 1024 tokens), so skipping mode-2 timing avoids ~350 ms cold TTFT overhead.
+    if (gdn_chunk_esimd_available(d)) return true;
     return attn::path(d) == 2 && kernels::has_form(d, kernels::MatrixForm::mma_s8);
 }
 
