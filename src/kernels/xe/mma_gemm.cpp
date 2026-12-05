@@ -294,18 +294,20 @@ struct Kernel {
 #if STRATA_AMD_WMMA
             // RDNA3 and RDNA4: double-buffered XOR-swizzled LDS (1 barrier per K step, overlapping global fetches
             // for k0 + KC with WMMA compute on buf), accumulators straight to Y.
-            int64_t ex = 0, wm0 = 0, wn0 = 0;
+            const int64_t g = (int64_t) it.get_group(0);
+            int64_t ex = 0, wm0 = 0, wn0 = 0, r = 0;
             if (tile_map != nullptr) {
-                const int64_t g = (int64_t) it.get_group(0), ti = g / tiles_n;
+                const int64_t ti = g / tiles_n;
                 if (ti >= (int64_t) (*tile_cnt)) return;
                 const uint32_t ent = tile_map[ti];
                 ex = (int64_t) (ent >> 20);
                 wm0 = (int64_t) (ent & 0xfffffu) * WM;
                 wn0 = (g % tiles_n) * WN;
+                r = g;
             } else {
-                const int64_t g = (int64_t) it.get_group(0);
                 ex = g / (tiles_m * tiles_n);
-                tile_coords(g % (tiles_m * tiles_n), wm0, wn0);
+                r = g % (tiles_m * tiles_n);
+                tile_coords(r, wm0, wn0);
             }
             const int64_t row0 = bounds ? bounds[ex] : 0, rows = bounds ? bounds[ex + 1] - row0 : T;
             if (wm0 >= rows) return;
