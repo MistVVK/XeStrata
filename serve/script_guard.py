@@ -41,11 +41,12 @@ from serve import logit_bias as bias_api
 from serve import envvars, option_values
 
 LANGS = option_values.GUARD_LANGS
+SOFT_LANGS = option_values.GUARD_SOFT_LANGS
 SOFT_MODES = option_values.GUARD_SOFT_MODES
-DEFAULT_SOFT = {"ja": option_values.GUARD_SOFT_DEFAULT}
-JA_MILD_BOOST = 1.0
-JA_STRONG_BOOST = 0.5
-JA_STRONG_EN = -1.0
+DEFAULT_SOFT = {lang: option_values.GUARD_SOFT_DEFAULT for lang in SOFT_LANGS}
+SOFT_MILD_BOOST = 1.0
+SOFT_STRONG_BOOST = 0.5
+SOFT_STRONG_EN = -1.0
 _EN_WORD_RE = re.compile(r" [A-Za-z]{2,}")
 REWIND_MAX = 8
 BAN = -100.0
@@ -118,29 +119,42 @@ def _is_kana(ch: str) -> bool:
     return (0x3041 <= o <= 0x3096) or (0x30A1 <= o <= 0x30FA) or o == 0x30FC
 
 
-def _jis_level1_han() -> frozenset[str]:
-    """JIS X 0208 Level 1 Kanji (2,965 characters: Shift_JIS 0x889F..0x9872)."""
+def _is_hangul(ch: str) -> bool:
+    o = ord(ch)
+    return (0xAC00 <= o <= 0xD7A3) or (0x1100 <= o <= 0x11FF) or (0x3130 <= o <= 0x318F)
+
+
+def _han_in_codec_range(codec: str, lo_code: int, hi_code: int) -> frozenset[str]:
     out: set[str] = set()
     for lo, hi in HAN:
         for cp in range(lo, hi + 1):
             ch = chr(cp)
             try:
-                b = ch.encode("shift_jis")
+                b = ch.encode(codec)
             except UnicodeEncodeError:
                 continue
-            if len(b) == 2 and (0x889F <= ((b[0] << 8) | b[1]) <= 0x9872):
+            if len(b) == 2 and (lo_code <= ((b[0] << 8) | b[1]) <= hi_code):
                 out.add(ch)
     return frozenset(out)
 
 
-_JIS_L1_CACHE: frozenset[str] | None = None
+_SOFT_HAN_CACHE: dict[str, frozenset[str]] = {}
 
 
-def _jis_l1() -> frozenset[str]:
-    global _JIS_L1_CACHE
-    if _JIS_L1_CACHE is None:
-        _JIS_L1_CACHE = _jis_level1_han()
-    return _JIS_L1_CACHE
+def _soft_han(lang: str) -> frozenset[str]:
+    """Common Han set boosted by soft_bias: JIS X 0208 L1 (ja), Big5 common (zh-tw), GB2312 L1 (zh-cn)."""
+    hit = _SOFT_HAN_CACHE.get(lang)
+    if hit is None:
+        if lang == "ja":
+            hit = _han_in_codec_range("shift_jis", 0x889F, 0x9872)
+        elif lang == "zh-tw":
+            hit = _han_in_codec_range("cp950", 0xA440, 0xC67E)
+        elif lang == "zh-cn":
+            hit = _han_in_codec_range("gb2312", 0xB0A1, 0xD7F9)
+        else:
+            hit = frozenset()
+        _SOFT_HAN_CACHE[lang] = hit
+    return hit
 
 
 def default_soft_bias(lang: str) -> str:
@@ -175,8 +189,8 @@ def parse(value, where="script_guard"):
                 soft_val = soft.strip().lower()
             else:
                 raise ValueError(USAGE.replace("script_guard", where, 1))
-            if lang != "ja" and soft_val != "off":
-                raise ValueError(f'{where}: "soft_bias" is only supported for "ja"')
+            if lang not in SOFT_LANGS and soft_val != "off":
+                raise ValueError(f'{where}: "soft_bias" is only supported for {", ".join(SOFT_LANGS)}')
             return {"lang": lang, "allow_context": ctx, "soft_bias": soft_val}
     raise ValueError(USAGE.replace("script_guard", where, 1))
 
@@ -189,7 +203,7 @@ def setting(cfg: dict | None, env) -> dict | str | None:
         out = parse(v, "XESTRATA_SCRIPT_GUARD")
     else:
         out = parse((cfg or {}).get("script_guard"), "config \"script_guard\"")
-    if isinstance(out, dict) and out["lang"] == "ja":
+    if isinstance(out, dict) and out["lang"] in SOFT_LANGS:
         sv = envvars.get("SCRIPT_GUARD_SOFT", env=env)
         where = "XESTRATA_SCRIPT_GUARD_SOFT"
         if sv is None or not str(sv).strip():
@@ -213,11 +227,11 @@ class Vocab:
         self.chars = _banned(lang)
         self.token_chars: dict[int, frozenset] = {}
         self.partial: dict[int, bytes] = {}             # the tokens that split a character: their bytes
-        self.soft: dict[int, float] = {}                # soft biases outside fenced code blocks (ja only)
+        self.soft: dict[int, float] = {}                # soft biases outside fenced code blocks (CJK)
         self.ticks: dict[int, bytes] = {}               # tokens containing '`' (for ``` fence tracking)
-        want_soft = lang == "ja" and self.soft_bias in ("strong", "mild")
-        jis_l1 = _jis_l1() if want_soft else frozenset()
-        ja_val = JA_MILD_BOOST if self.soft_bias == "mild" else JA_STRONG_BOOST
+        want_soft = lang in SOFT_LANGS and self.soft_bias in ("strong", "mild")
+        han_set = _soft_han(lang) if want_soft else frozenset()
+        boost_val = SOFT_MILD_BOOST if self.soft_bias == "mild" else SOFT_STRONG_BOOST
         token_bytes = getattr(tok, "token_bytes", None)
         if token_bytes is not None:
             for i in range(self.n_vocab):
@@ -240,12 +254,19 @@ class Vocab:
                         except UnicodeDecodeError:
                             s = ""
                         if s:
-                            if any(_is_kana(c) for c in s) or (
-                                any(c in jis_l1 for c in s) and all((c in jis_l1 or _is_kana(c)) for c in s)
-                            ):
-                                self.soft[i] = ja_val
+                            boosted = False
+                            if lang == "ja":
+                                boosted = any(_is_kana(c) for c in s) or (
+                                    any(c in han_set for c in s) and all((c in han_set or _is_kana(c)) for c in s)
+                                )
+                            elif lang == "ko":
+                                boosted = any(_is_hangul(c) for c in s)
+                            elif lang in ("zh-tw", "zh-cn"):
+                                boosted = all(c in han_set for c in s)
+                            if boosted:
+                                self.soft[i] = boost_val
                             elif self.soft_bias == "strong" and _EN_WORD_RE.fullmatch(s):
-                                self.soft[i] = JA_STRONG_EN
+                                self.soft[i] = SOFT_STRONG_EN
         self.bias = {**self.soft, **{i: BAN for i in self.token_chars}}
         self._tables: dict[int, str] = {}
         self._table_lock = threading.Lock()

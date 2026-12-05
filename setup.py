@@ -12273,14 +12273,15 @@ OPTIONS = [
                      [OV.GUARD_LANGS[4], "Chinese (Traditional): no kana, Hangul or Japanese-only characters"],
                      [OV.GUARD_OFF, "Off: answers as the model writes them"]],
             default=OV.GUARD_OFF, keep=True, question="Keep other languages' characters out?"),
-    _option("script-guard-soft", "Japanese English-mixing suppression strength (when script-guard is ja)",
-            "strength of the soft logit bias that reduces English mixing in Japanese answers outside fenced code "
-            "blocks (serve/script_guard.py): strong = Japanese boost + light English penalty (default), mild = "
-            "Japanese boost only, off = script bans only (no soft bias). Saved for every model",
+    _option("script-guard-soft", "English-mixing suppression strength for ja/ko/zh-cn/zh-tw",
+            "strength of the soft logit bias that reduces English mixing in Japanese, Korean and Chinese answers "
+            "outside fenced code blocks (serve/script_guard.py): strong = target-language boost + light English "
+            "penalty (default), mild = target-language boost only, off = script bans only (no soft bias). Saved for "
+            "every model",
             place="advanced",
             choices=[[OV.GUARD_SOFT_MODES[0],
-                      "Strong (default): Japanese boost + light English penalty outside code blocks"],
-                     [OV.GUARD_SOFT_MODES[1], "Mild: Japanese boost only (no English penalty)"],
+                      "Strong (default): target-language boost + light English penalty outside code blocks"],
+                     [OV.GUARD_SOFT_MODES[1], "Mild: target-language boost only (no English penalty)"],
                      [OV.GUARD_SOFT_MODES[2], "Off: script bans only (no soft bias)"]],
             default=OV.GUARD_SOFT_DEFAULT, keep=True),
     _option("context-compress", "Compress large tool outputs in API requests (BETA), for every model",

@@ -4,6 +4,7 @@
 
 GUARD_LANGS = ("ja", "en", "ko", "zh-cn", "zh-tw")
 GUARD_OFF = "off"
+GUARD_SOFT_LANGS = ("ja", "ko", "zh-cn", "zh-tw")
 GUARD_SOFT_MODES = ("strong", "mild", "off")
 GUARD_SOFT_DEFAULT = "strong"
 COMPRESS_OFF = "off"

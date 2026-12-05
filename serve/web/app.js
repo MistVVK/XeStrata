@@ -1449,7 +1449,7 @@ const CFG_HELP = {
   anthropic_thinking: () => tr("about.cfgAnthropic", "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)"),
   effort_position: () => tr("about.cfgEffort", "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
   script_guard: () => tr("about.cfgScript", "Keep other languages' characters out of the answers of requests that name none: ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
-  script_guard_soft: () => tr("about.cfgScriptSoft", "Japanese English-mixing suppression strength outside code blocks: strong (default), mild, or off"),
+  script_guard_soft: () => tr("about.cfgScriptSoft", "CJK (ja/ko/zh-cn/zh-tw) English-mixing suppression strength outside code blocks: strong (default), mild, or off"),
   context_compress: () => tr("about.cfgContextCompress", "Compress large tool outputs in API requests (BETA) for requests that name none: lossless, tool or off"),
   aliases: () => tr("about.cfgAliases", "Other model names the server lists and answers to (comma-separated)"),
   idle_unload_s: () => tr("about.cfgIdle", "Unload the model after this many seconds without requests (0 or empty: never)"),
@@ -1666,11 +1666,12 @@ const OLD_DEFAULT_TEMPERATURE = 0.6;
 // the script guard (serve/script_guard.py): "" follows the page's language until the user picks one - its own mode for
 // Japanese, Korean and Chinese (the page's Chinese is Simplified), off for Vietnamese, en for every other
 const scriptChoice = (s) => s.script || ({ja: "ja", ko: "ko", zh: "zh-cn", vi: "off"})[StrataI18n.lang] || "en";
+const scriptHasSoft = (lang) => ["ja", "ko", "zh-cn", "zh-tw"].includes(lang);
 function scriptGuard(s) {
   const lang = scriptChoice(s);
   if (lang === "off") return "off";
   const allowCtx = s.scriptContext !== false;
-  const soft = lang === "ja" && s.scriptSoft && s.scriptSoft !== "strong" ? s.scriptSoft : "";
+  const soft = scriptHasSoft(lang) && s.scriptSoft && s.scriptSoft !== "strong" ? s.scriptSoft : "";
   if (allowCtx && !soft) return lang;
   const out = {lang};
   if (!allowCtx) out.allow_context = false;
@@ -3128,7 +3129,7 @@ function loadDrawer(s = settings) {
   $("script-ctx-row").hidden = script === "off";
   const scriptSoft = s.scriptSoft || "strong";
   for (const b of $("s-scriptsoft").children) b.setAttribute("aria-checked", String(b.dataset.v === scriptSoft));
-  $("script-soft-row").hidden = script !== "ja";
+  $("script-soft-row").hidden = !scriptHasSoft(script);
   const compress = s.compress || "off";
   for (const b of $("s-compress").children) b.setAttribute("aria-checked", String(b.dataset.v === compress));
   $("s-show").setAttribute("aria-checked", String(!!s.show));
@@ -3241,7 +3242,7 @@ for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-b
 for (const b of $("s-script").children) b.onclick = () => {
   for (const x of $("s-script").children) x.setAttribute("aria-checked", String(x === b));
   $("script-ctx-row").hidden = b.dataset.v === "off";        // the switch under it is kept as it was while hidden
-  $("script-soft-row").hidden = b.dataset.v !== "ja";
+  $("script-soft-row").hidden = !scriptHasSoft(b.dataset.v);
 };
 for (const b of $("s-scriptsoft").children) b.onclick = () => {
   for (const x of $("s-scriptsoft").children) x.setAttribute("aria-checked", String(x === b));

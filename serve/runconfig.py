@@ -45,8 +45,8 @@ EDITABLE = [
      "Keep other languages' characters out of the answers of requests that name none: ja, en "
      "(English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
     ("script_guard_soft", ("enum", list(option_values.GUARD_SOFT_MODES)),
-     "Japanese script guard English-mixing suppression strength outside code blocks: "
-     "strong (default: Japanese boost + light English penalty), mild (Japanese boost only), or off (script bans only)"),
+     "CJK (ja/ko/zh-cn/zh-tw) script guard English-mixing suppression strength outside code blocks: "
+     "strong (default: target-language boost + light English penalty), mild (boost only), or off (script bans only)"),
     ("context_compress", ("enum", [option_values.COMPRESS_OFF, *option_values.COMPRESS_MODES]),
      "Compress large tool outputs in API requests (BETA) for requests that name none: "
      "lossless (ANSI/duplicates/JSON), tool (lossless plus smart trimming of large logs/diffs/HTML); "
