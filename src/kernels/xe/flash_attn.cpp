@@ -4132,6 +4132,58 @@ bool esimd_union(sycl::queue& queue, const float* q, const QsaAttnPools& pools, 
     return true;
 }
 
+template<int GH, int QG>
+bool esimd_gqa_union(sycl::queue& queue, const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                     const int32_t* steps, int64_t cap, int64_t nkv, int64_t ps, float* attn, int64_t n_q,
+                     void* scratch, size_t scratch_bytes, sycl::event& e) {
+    static const bool on = strata::env_auto("QSA_UNION") != 0;
+    static const bool esimd_on = [] {
+        const char* v = strata::env_get("PROMPT_ATTN_ESIMD");
+        return v == nullptr || v[0] != '0';
+    }();
+    static core::PerDevice<bool> dpas16;
+    const bool d16 = dpas16.get(queue.get_device(), [&queue] { return xe::int8_dpas16(queue.get_device()); });
+    if (!on || !esimd_on || !d16 || n_q < MIN_Q_I8 || scratch == nullptr) return false;
+    if (pools.k_i4r == nullptr && (pools.k_q == nullptr || pools.v_q4 != nullptr)) return false;
+    const int64_t ucap = QG * cap;
+    const int64_t gmax = (int64_t) (scratch_bytes / ((size_t) ucap * 5 + 4));
+    if (gmax < 1 ||
+        queue.get_device().get_info<sycl::info::device::local_mem_size>() < xe::prompt_attn_esimd_gqa_union_slm())
+        return false;
+    for (int64_t q0 = 0; q0 < n_q; q0 += gmax * QG) {
+        const int64_t nq = std::min(gmax * QG, n_q - q0), groups = (nq + QG - 1) / QG;
+        auto* uids = static_cast<int32_t*>(scratch);
+        auto* ucount = uids + groups * ucap;
+        auto* umasks = reinterpret_cast<uint8_t*>(ucount + groups);
+        union_lists<QG>(queue, ids + q0 * cap, steps + q0 * kStepCount, cap, nq, uids, umasks, ucount, ucap);
+        if (!xe::prompt_attn_esimd_gqa_union(queue, q + q0 * nkv * GH * HD, pools, uids, umasks, ucount, ucap, nkv, GH,
+                                             ps, attn + q0 * nkv * GH * HD, nq, e))
+            return false;
+    }
+    return true;
+}
+
+template<int GH, int QG>
+bool batch_gqa_xmx(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                   const QsaShapes& s, float* attn, int64_t n_q, void* scratch, size_t scratch_bytes, void* stream) {
+    if (n_q <= 0) return true;
+    auto& queue = core::Runtime::get().stream(stream);
+    if (!has_form(queue.get_device(), MatrixForm::xmx_f16)) return false;
+    if (s.head_dim != HD || s.n_head != (int64_t) GH * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+        pools.k_tc != nullptr)
+        return false;
+    sycl::event e;
+    if (esimd_gqa_union<GH, QG>(queue, q, pools, ids, steps, cap, s.n_head_kv, s.page_size, attn, n_q, scratch,
+                                scratch_bytes, e)) {
+        if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+        return true;
+    }
+    // Single-query 8-row XMX regressed i6r on B70 (13.97 s vs 10.34 s scalar at 32K); keep i4r/i6r on the scalar
+    // fallback when ESIMD union is unavailable, while keeping XMX single-query for FP16/Q4_0/INT8 (FP16: 8.20 s).
+    if (pools.k_i4r != nullptr) return false;
+    return batch_xmx_single<GH>(q, pools, ids, steps, cap, s, attn, n_q, stream);
+}
+
 bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream,
                            void* scratch = nullptr, size_t scratch_bytes = 0) {
@@ -4361,9 +4413,10 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
     }();
     if (!select_on) return false;
     if (s.n_head == 4 * s.n_head_kv)
-        return sel::batch_gqa<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
+        return sel::batch_gqa_xmx<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream) ||
+               sel::batch_gqa<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     if (s.n_head == 6 * s.n_head_kv)
-        return sel::batch_xmx_single<6>(q, pools, ids, steps, cap, s, attn, n_q, stream) ||
+        return sel::batch_gqa_xmx<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream) ||
                sel::batch_gqa<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     return sel::batch(q, pools, ids, steps, cap, s, attn, n_q, stream, scratch, scratch_bytes);
 }

@@ -37,6 +37,13 @@ bool prompt_attn_esimd_union(sycl::queue& q, const float* qv, const QsaAttnPools
                              int64_t page_size, float* attn, int64_t n_q, sycl::event& e);
 size_t prompt_attn_esimd_union_slm();
 
+/// GQA-4 (g_heads=4, 4 queries x 4 heads = 16 rows) and GQA-6 (g_heads=6, 2 queries x 6 heads = 12 rows) int8 DPAS
+/// over the union of neighbouring queries' selections (i4r / i6r / INT8 pools, 256 dims).
+bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* uids,
+                                 const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
+                                 int g_heads, int64_t page_size, float* attn, int64_t n_q, sycl::event& e);
+size_t prompt_attn_esimd_gqa_union_slm();
+
 /// Clean-room Xe2 native s4 DPAS grouped GEMM on raw Q4_0 weights and q8_1 activations (iq_mmq_grouped's arguments).
 /// Returns false (nothing launched) when s4_dpas16(q) is false or shapes are unsupported, so iq_mmq falls back cleanly.
 bool iq_mmq_q4_0_esimd(sycl::queue& q, const uint8_t* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,

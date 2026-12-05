@@ -126,6 +126,43 @@ struct Args {
     int nq;
 };
 
+// Unpack 64 elements from pre-loaded low-nibble bytes `lb` (32 B) and (for BITS==6) high-2-bit bytes `hb` (16 B)
+// into signed odd int8 codes q = 2 * c + 1 (exact in [-15..15] / [-63..63]; pair with row scale 0.5 * f16_scale).
+template <int BITS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<int8_t, 64> unpack_i4r_64_buf(const simd<uint8_t, 32>& lb_in,
+                                                                               const simd<uint8_t, 16>& hb) {
+    static_assert(BITS == 4 || BITS == 6);
+    if constexpr (BITS == 4) {
+        simd<uint8_t, 32> u0 = lb_in & (uint8_t) 15u;
+        simd<uint8_t, 32> u1 = lb_in >> (uint8_t) 4u;
+        simd<int8_t, 64> out;
+        out.template select<32, 2>(0) = simd<int8_t, 32>((u0 ^ (uint8_t) 8u) << (uint8_t) 1u) - (int8_t) 15;
+        out.template select<32, 2>(1) = simd<int8_t, 32>((u1 ^ (uint8_t) 8u) << (uint8_t) 1u) - (int8_t) 15;
+        return out;
+    } else {
+        simd<uint8_t, 32> lb = lb_in;
+        auto lb32 = lb.template bit_cast_view<uint32_t>();
+        simd<uint32_t, 4> lo32 = lb32.template select<4, 2>(0);
+        simd<uint32_t, 4> hi32 = lb32.template select<4, 2>(1);
+        simd<uint8_t, 16> lb_lo = lo32.template bit_cast_view<uint8_t>();
+        simd<uint8_t, 16> lb_hi = hi32.template bit_cast_view<uint8_t>();
+        simd<uint8_t, 16> u0e = (lb_lo & (uint8_t) 15u) | ((hb & (uint8_t) 3u) << (uint8_t) 4u);
+        simd<uint8_t, 16> u0o = (lb_lo >> (uint8_t) 4u) | (((hb >> (uint8_t) 2u) & (uint8_t) 3u) << (uint8_t) 4u);
+        simd<uint8_t, 16> u1e = (lb_hi & (uint8_t) 15u) | (((hb >> (uint8_t) 4u) & (uint8_t) 3u) << (uint8_t) 4u);
+        simd<uint8_t, 16> u1o = (lb_hi >> (uint8_t) 4u) | (((hb >> (uint8_t) 6u) & (uint8_t) 3u) << (uint8_t) 4u);
+        simd<int8_t, 32> out_lo, out_hi;
+        out_lo.template select<16, 2>(0) = simd<int8_t, 16>((u0e ^ (uint8_t) 32u) << (uint8_t) 1u) - (int8_t) 63;
+        out_lo.template select<16, 2>(1) = simd<int8_t, 16>((u0o ^ (uint8_t) 32u) << (uint8_t) 1u) - (int8_t) 63;
+        out_hi.template select<16, 2>(0) = simd<int8_t, 16>((u1e ^ (uint8_t) 32u) << (uint8_t) 1u) - (int8_t) 63;
+        out_hi.template select<16, 2>(1) = simd<int8_t, 16>((u1o ^ (uint8_t) 32u) << (uint8_t) 1u) - (int8_t) 63;
+        simd<int8_t, 64> out;
+        auto out64 = out.template bit_cast_view<uint64_t>();
+        out64.template select<4, 2>(0) = out_lo.template bit_cast_view<uint64_t>();
+        out64.template select<4, 2>(1) = out_hi.template bit_cast_view<uint64_t>();
+        return out;
+    }
+}
+
 // Unpack 64 consecutive elements [d0, d0 + 64) (d0 = chunk4_start * 16) of an i4r/i6r row (HD=256) into signed odd
 // int8 codes q = 2 * c + 1 (exact in [-15..15] / [-63..63]; pair with row scale 0.5 * f16_scale).
 template <int BITS>
@@ -133,39 +170,28 @@ template <int BITS>
     static_assert(BITS == 4 || BITS == 6);
     const int d0 = chunk4_start * 16;
     simd<uint8_t, 32> lb = block_load<uint8_t, 32>(rp + d0 / 2);
-    if constexpr (BITS == 4) {
-        simd<int16_t, 32> u0 = simd<int16_t, 32>(lb & (uint8_t) 15u);
-        simd<int16_t, 32> u1 = simd<int16_t, 32>(lb >> (uint8_t) 4u);
-        simd<int8_t, 64> out;
-        out.template select<32, 2>(0) = simd<int8_t, 32>((u0 ^ (int16_t) 8) * (int16_t) 2 - (int16_t) 15);
-        out.template select<32, 2>(1) = simd<int8_t, 32>((u1 ^ (int16_t) 8) * (int16_t) 2 - (int16_t) 15);
-        return out;
-    } else {
-        simd<uint8_t, 16> hb = block_load<uint8_t, 16>(rp + 128 + d0 / 4);
-        simd<uint8_t, 16> lb_lo, lb_hi;
+    simd<uint8_t, 16> hb = 0;
+    if constexpr (BITS == 6) hb = block_load<uint8_t, 16>(rp + 128 + d0 / 4);
+    return unpack_i4r_64_buf<BITS>(lb, hb);
+}
+
+// Load and unpack an entire 256-dim i4r/i6r row with wide block loads (128 B + optional 64 B) into 64 packed int32s.
+template <int BITS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<int, 64> unpack_i4r_256(const uint8_t* rp) {
+    static_assert(BITS == 4 || BITS == 6);
+    simd<uint8_t, 128> lb_all = block_load<uint8_t, 128>(rp);
+    simd<uint8_t, 64> hb_all = 0;
+    if constexpr (BITS == 6) hb_all = block_load<uint8_t, 64>(rp + 128);
+    simd<int, 64> out;
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            lb_lo.template select<4, 1>(4 * c) = lb.template select<4, 1>(8 * c);
-            lb_hi.template select<4, 1>(4 * c) = lb.template select<4, 1>(8 * c + 4);
-        }
-        simd<int16_t, 16> u0e = simd<int16_t, 16>((lb_lo & (uint8_t) 15u) | ((hb & (uint8_t) 3u) << (uint8_t) 4u));
-        simd<int16_t, 16> u0o = simd<int16_t, 16>((lb_lo >> (uint8_t) 4u) | (((hb >> (uint8_t) 2u) & (uint8_t) 3u) << (uint8_t) 4u));
-        simd<int16_t, 16> u1e = simd<int16_t, 16>((lb_hi & (uint8_t) 15u) | (((hb >> (uint8_t) 4u) & (uint8_t) 3u) << (uint8_t) 4u));
-        simd<int16_t, 16> u1o = simd<int16_t, 16>((lb_hi >> (uint8_t) 4u) | (((hb >> (uint8_t) 6u) & (uint8_t) 3u) << (uint8_t) 4u));
-        simd<int8_t, 16> q0e = simd<int8_t, 16>((u0e ^ (int16_t) 32) * (int16_t) 2 - (int16_t) 63);
-        simd<int8_t, 16> q0o = simd<int8_t, 16>((u0o ^ (int16_t) 32) * (int16_t) 2 - (int16_t) 63);
-        simd<int8_t, 16> q1e = simd<int8_t, 16>((u1e ^ (int16_t) 32) * (int16_t) 2 - (int16_t) 63);
-        simd<int8_t, 16> q1o = simd<int8_t, 16>((u1o ^ (int16_t) 32) * (int16_t) 2 - (int16_t) 63);
-        simd<int8_t, 64> out;
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            out.template select<4, 2>(16 * c + 0) = q0e.template select<4, 1>(4 * c);
-            out.template select<4, 2>(16 * c + 1) = q0o.template select<4, 1>(4 * c);
-            out.template select<4, 2>(16 * c + 8) = q1e.template select<4, 1>(4 * c);
-            out.template select<4, 2>(16 * c + 9) = q1o.template select<4, 1>(4 * c);
-        }
-        return out;
+    for (int g = 0; g < 4; ++g) {
+        simd<uint8_t, 32> lb = lb_all.template select<32, 1>(32 * g);
+        simd<uint8_t, 16> hb = 0;
+        if constexpr (BITS == 6) hb = hb_all.template select<16, 1>(16 * g);
+        simd<int8_t, 64> q64 = unpack_i4r_64_buf<BITS>(lb, hb);
+        out.template select<16, 1>(16 * g) = q64.template bit_cast_view<int>();
     }
+    return out;
 }
 
 // Q.K for one tile of 8 cells from i4r/i6r pools: single row scale across all 256 dims lets all 8 K steps accumulate
@@ -182,11 +208,7 @@ template <int I4R_BITS, int QL>
         const uint8_t* rp = a.ki4 + (size_t) rows[j] * (size_t) RB;
         const uint16_t sb = *reinterpret_cast<const uint16_t*>(rp + SC_OFF);
         ksf[j] = 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            simd<int8_t, 64> q64 = unpack_i4r_64<I4R_BITS>(rp, 4 * g);
-            kall.template select<16, 1>(64 * j + 16 * g) = q64.template bit_cast_view<int>();
-        }
+        kall.template select<64, 1>(64 * j) = unpack_i4r_256<I4R_BITS>(rp);
     }
     simd<int, 128> acc[QL];
 #pragma unroll
@@ -733,11 +755,7 @@ struct EsimdUnionAttn {
                     const uint8_t* rp = a.ki4 + (size_t) r8[jj] * (size_t) RB;
                     const uint16_t sb = *reinterpret_cast<const uint16_t*>(rp + SC_OFF);
                     ksf[jj] = 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
-#pragma unroll
-                    for (int g = 0; g < 4; ++g) {
-                        simd<int8_t, 64> q64 = unpack_i4r_64<I4R_BITS>(rp, 4 * g);
-                        kall.template select<16, 1>(64 * jj + 16 * g) = q64.template bit_cast_view<int>();
-                    }
+                    kall.template select<64, 1>(64 * jj) = unpack_i4r_256<I4R_BITS>(rp);
                 }
 #pragma unroll
                 for (int s = 0; s < 8; ++s) {
@@ -783,7 +801,8 @@ struct EsimdUnionAttn {
                     const simd<int, 8> mk = slm_block_load<int, 8>(M_OFF + (uint32_t) (8 * (tile0 + u)) * 4u);
 #pragma unroll
                     for (int jj = 0; jj < 8; ++jj) {
-                        simd<float, 16> row = tf.template select<16, 1>(16 * jj) * (cscale * ksf[jj]);
+                        const float ksc = ksf[jj];
+                        simd<float, 16> row = tf.template select<16, 1>(16 * jj) * (cscale * ksc);
                         // a mask of all 16 lanes: a scalar `if` around the store set only some lanes (B70, IGC 2.41)
                         row.merge(simd<float, 16>(-INFINITY), simd<int, 16>((mk[jj] >> j) & 1) == 0);
                         tf.template select<16, 1>(16 * jj) = row;
@@ -872,6 +891,292 @@ sycl::event launch_union(sycl::queue& q, const Args& a, int64_t groups) {
     return q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) groups, (size_t) a.nkv, (size_t) K::NT),
                                          sycl::range<3>(1, 1, K::NT)),
+                       K{a});
+    });
+}
+
+// ---- GQA-4 / GQA-6 union form (GH query heads a KV head, QG neighbouring queries per group, GH * QG <= 16 rows in
+//      one 16-lane DPAS tile: <4, 4> = 16 rows for SenseNova-Loop-9B QSA, <6, 2> = 12 rows for Qwen3.8-27B QSA):
+//      4 hardware threads per (group, KV head), same 20 KiB SLM footprint as EsimdAttn, reading and unpacking each
+//      union K/V cell once for all QG queries (i4r / i6r / INT8 pools).
+template <int QL, int PL, int I4R_BITS, int GH, int QG>
+struct EsimdGqaUnionAttn {
+    static_assert(GH * QG <= 16, "packed query*head rows fit one 16-lane DPAS tile");
+    static constexpr int ACTIVE = GH * QG;
+    static constexpr uint32_t S_OFF = 8u * (uint32_t) QL * 512u;
+    static constexpr uint32_t SLM_BYTES = S_OFF + (uint32_t) SS * 64u;
+    static constexpr float COEF0Q = QL == 2 ? 254.0f : 64516.0f;
+    static constexpr float M_FLOOR = -1.0e30f;
+    Args a;
+
+    void operator()(sycl::nd_item<3> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi; (void) a;
+#else
+        slm_init<SLM_BYTES>();
+        const int gq = (int) ndi.get_group(0), kvh = (int) ndi.get_group(1), t = (int) ndi.get_local_id(2);
+        const int n_head = a.nkv * GH;
+        const int U = a.ucnt[gq];
+        const int32_t* idsb = a.ids + (size_t) gq * a.cap;
+        const uint8_t* mb = a.masks + (size_t) gq * a.cap;
+
+        // ---- Q of all QG queries x GH heads packed into lanes 0..ACTIVE-1 (lane hh = q_off * GH + h_off)
+        const simd<uint32_t, 16> lane16(0, 1);
+        simd<uint32_t, 16> qshift;
+#pragma unroll
+        for (int hh = 0; hh < 16; ++hh) qshift[hh] = hh < ACTIVE ? (uint32_t) (hh / GH) : 31u;
+        simd<float, 16> sqv = 0.0f;
+        {
+            simd<int, 128> bq[QL][2];
+#pragma unroll
+            for (int l = 0; l < QL; ++l) { bq[l][0] = 0; bq[l][1] = 0; }
+#pragma unroll
+            for (int hh = 0; hh < ACTIVE; ++hh) {
+                const int q_off = hh / GH, h_off = hh % GH;
+                const int qi = gq * QG + q_off;
+                const int q_src = qi < a.nq ? qi : a.nq - 1;
+                const float* row = a.q + ((size_t) q_src * n_head + (size_t) kvh * GH + (size_t) h_off) * HD;
+                simd<float, 64> r0 = block_load<float, 64>(row), r1 = block_load<float, 64>(row + 64);
+                simd<float, 64> r2 = block_load<float, 64>(row + 128), r3 = block_load<float, 64>(row + 192);
+                simd<float, 64> mx = max(max(abs(r0), abs(r1)), max(abs(r2), abs(r3)));
+                const float amax = hmax<float>(mx);
+                const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                sqv.merge(simd<float, 16>(amax * (1.0f / 127.0f)), lane16 == (uint32_t) hh);
+                simd<float, 64> mine = block_load<float, 64>(row + (ptrdiff_t) t * 64);
+                simd<int8_t, 64> qb[QL];
+                split_lv<64, QL>(mine * inv, qb);
+#pragma unroll
+                for (int l = 0; l < QL; ++l) {
+                    simd<int, 16> qd = qb[l].template bit_cast_view<int>();
+                    bq[l][0].template select<8, 16>(hh) = qd.template select<8, 1>(0);
+                    bq[l][1].template select<8, 16>(hh) = qd.template select<8, 1>(8);
+                }
+            }
+            const uint32_t s0 = QT_OFF + (uint32_t) (2 * t) * (uint32_t) QL * 512u;
+#pragma unroll
+            for (int l = 0; l < QL; ++l) {
+                slm_block_store<int, 128>(s0 + (uint32_t) l * 512u, bq[l][0]);
+                slm_block_store<int, 128>(s0 + (uint32_t) (QL + l) * 512u, bq[l][1]);
+            }
+        }
+        barrier();
+        const simd<float, 16> cscale = sqv * (a.scale_log2 / COEF0Q);
+
+        int fallback = 0;
+        if (U > 0) {
+            const int c = idsb[0];
+            const int page = a.pt[c >> a.pshift];
+            if (page >= 0) fallback = ((page * a.nkv + kvh) << a.pshift) + (c & a.pmask);
+        }
+
+        simd<float, 1024> O = 0.0f;
+        simd<float, 16> m = M_FLOOR, l = 0.0f;
+
+        for (int c0 = 0; c0 < U; c0 += SS) {
+            // ---- Q.K for this thread's 32 union cells
+            simd_mask<32> okK;
+            simd<int, 32> rowsK =
+                union_rows<32>(idsb, a.pt, c0 + 32 * t, U, kvh, a.nkv, a.pshift, a.pmask, fallback, okK);
+#pragma unroll
+            for (int tl = 0; tl < 4; ++tl) {
+                const simd<int, 8> r8 = rowsK.template select<8, 1>(8 * tl);
+                const uint32_t dst = S_OFF + (uint32_t) (32 * t + 8 * tl) * 64u;
+                simd<float, 128> sacc = 0.0f;
+                if constexpr (I4R_BITS > 0) {
+                    constexpr int RB = HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
+                    simd<int, 512> kall;
+                    simd<float, 8> ksf;
+#pragma unroll
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const uint8_t* rp = a.ki4 + (size_t) r8[jj] * (size_t) RB;
+                        const uint16_t sb = *reinterpret_cast<const uint16_t*>(rp + SC_OFF);
+                        ksf[jj] = 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
+                        kall.template select<64, 1>(64 * jj) = unpack_i4r_256<I4R_BITS>(rp);
+                    }
+                    simd<int, 128> acc[QL];
+#pragma unroll
+                    for (int lv = 0; lv < QL; ++lv) acc[lv] = 0;
+#pragma unroll
+                    for (int s = 0; s < 8; ++s) {
+                        simd<int, 64> A;
+#pragma unroll
+                        for (int jj = 0; jj < 8; ++jj)
+                            A.template select<8, 1>(8 * jj) = kall.template select<8, 1>(64 * jj + 8 * s);
+#pragma unroll
+                        for (int lv = 0; lv < QL; ++lv) {
+                            simd<int, 128> bq = slm_block_load<int, 128>(QT_OFF + (uint32_t) (s * QL + lv) * 512u);
+                            acc[lv] = dpas8(acc[lv], bq, A);
+                        }
+                    }
+                    simd<float, 128> tf;
+                    if constexpr (QL == 2) {
+                        simd<int, 128> ti = acc[0] * 254 + acc[1];
+                        tf = ti;
+                    } else {
+                        tf = 0.0f;
+#pragma unroll
+                        for (int lv = 0; lv < QL; ++lv) {
+                            simd<float, 128> fl = acc[lv];
+                            tf += fl * level_coef<QL>(lv);
+                        }
+                    }
+#pragma unroll
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const float ksc = ksf[jj];
+                        simd<float, 16> row = tf.template select<16, 1>(16 * jj) * (cscale * ksc);
+                        const uint32_t mk = okK[8 * tl + jj] ? (uint32_t) mb[c0 + 32 * t + 8 * tl + jj] : 0u;
+                        const simd_mask<16> keep = ((simd<uint32_t, 16>(mk) >> qshift) & 1u) != 0u;
+                        row.merge(simd<float, 16>(-INFINITY), !keep);
+                        sacc.template select<16, 1>(16 * jj) = row;
+                    }
+                } else {
+                    simd<int, 512> kall;
+#pragma unroll
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const size_t r = (size_t) r8[jj];
+                        kall.template select<64, 1>(64 * jj) =
+                            block_load<int, 64>(reinterpret_cast<const int*>(a.kq) + r * 64);
+                    }
+                    simd<uint32_t, 16> so;
+#pragma unroll
+                    for (int jj = 0; jj < 8; ++jj) {
+                        so[2 * jj] = (uint32_t) r8[jj] * 8u;
+                        so[2 * jj + 1] = (uint32_t) r8[jj] * 8u + 4u;
+                    }
+                    simd<uint32_t, 16> sd = gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(a.ks), so);
+                    simd<sycl::half, 32> ksh = sd.template bit_cast_view<sycl::half>();
+                    simd<float, 32> ksf = ksh;
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        simd<int, 128> acc[QL];
+#pragma unroll
+                        for (int lv = 0; lv < QL; ++lv) acc[lv] = 0;
+#pragma unroll
+                        for (int ss = 0; ss < 2; ++ss) {
+                            const int s = 2 * g + ss;
+                            simd<int, 64> A;
+#pragma unroll
+                            for (int jj = 0; jj < 8; ++jj)
+                                A.template select<8, 1>(8 * jj) = kall.template select<8, 1>(64 * jj + 8 * s);
+#pragma unroll
+                            for (int lv = 0; lv < QL; ++lv) {
+                                simd<int, 128> bq = slm_block_load<int, 128>(QT_OFF + (uint32_t) (s * QL + lv) * 512u);
+                                acc[lv] = dpas8(acc[lv], bq, A);
+                            }
+                        }
+                        simd<float, 128> tf = 0.0f;
+#pragma unroll
+                        for (int lv = 0; lv < QL; ++lv) {
+                            simd<float, 128> fl = acc[lv];
+                            tf += fl * level_coef<QL>(lv);
+                        }
+#pragma unroll
+                        for (int jj = 0; jj < 8; ++jj) {
+                            const float ksc = ksf[4 * jj + g];
+                            sacc.template select<16, 1>(16 * jj) += tf.template select<16, 1>(16 * jj) * ksc;
+                        }
+                    }
+#pragma unroll
+                    for (int jj = 0; jj < 8; ++jj) {
+                        simd<float, 16> row = sacc.template select<16, 1>(16 * jj) * cscale;
+                        const uint32_t mk = okK[8 * tl + jj] ? (uint32_t) mb[c0 + 32 * t + 8 * tl + jj] : 0u;
+                        const simd_mask<16> keep = ((simd<uint32_t, 16>(mk) >> qshift) & 1u) != 0u;
+                        row.merge(simd<float, 16>(-INFINITY), !keep);
+                        sacc.template select<16, 1>(16 * jj) = row;
+                    }
+                }
+                slm_block_store<float, 128>(dst, sacc);
+            }
+            barrier();
+            // ---- softmax over the 128 union cells
+            simd<float, 16> mx = -INFINITY;
+#pragma unroll 1
+            for (int b = 0; b < 16; ++b) {
+                simd<float, 128> blk = slm_block_load<float, 128>(S_OFF + (uint32_t) b * 512u);
+#pragma unroll
+                for (int r = 0; r < 8; ++r) mx = max(mx, simd<float, 16>(blk.template select<16, 1>(16 * r)));
+            }
+            const simd<float, 16> m_new = max(m, mx);
+            const simd<float, 16> alpha = exp2(m - m_new);
+#pragma unroll
+            for (int hh = 0; hh < 16; ++hh) {
+                const float av = alpha[hh];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    auto tile = O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16);
+                    tile *= av;
+                }
+            }
+            l *= alpha;
+            simd<float, 16> lsum = 0.0f;
+#pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                simd_mask<32> okV;
+                const simd<int, 32> rowsV =
+                    union_rows<32>(idsb, a.pt, c0 + 32 * st, U, kvh, a.nkv, a.pshift, a.pmask, fallback, okV);
+                simd<float, 32> vf;
+                if constexpr (I4R_BITS > 0) {
+                    constexpr uint32_t RB = (uint32_t) (HD * I4R_BITS / 8 + 4);
+                    constexpr uint32_t SC_OFF = (uint32_t) (HD * I4R_BITS / 8);
+                    simd<uint32_t, 32> vo = simd<uint32_t, 32>(rowsV) * RB + SC_OFF;
+                    simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vi4), vo);
+                    simd<uint16_t, 32> v16 = (vd & 0xffffu);
+                    simd<sycl::half, 32> vh = v16.template bit_cast_view<sycl::half>();
+                    vf = simd<float, 32>(vh) * 0.5f;
+                } else {
+                    simd<uint32_t, 32> vo = simd<uint32_t, 32>(rowsV) * 8u + (uint32_t) ((t >> 1) * 4);
+                    simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vs), vo);
+                    simd<uint32_t, 32> shv = (uint32_t) ((t & 1) * 16);
+                    simd<uint16_t, 32> v16 = ((vd >> shv) & 0xffffu);
+                    simd<sycl::half, 32> vh = v16.template bit_cast_view<sycl::half>();
+                    vf = vh;
+                }
+                vf.merge(simd<float, 32>(0.0f), !okV);
+                if constexpr (I4R_BITS > 0) {
+                    pv_step<false, PL, I4R_BITS>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                } else {
+                    bool fastv = true;
+#pragma unroll
+                    for (int g4 = 0; g4 < 8; ++g4) fastv = fastv && contig4(rowsV, 4 * g4);
+                    if (fastv) pv_step<true, PL, 0>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                    else pv_step<false, PL, 0>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                }
+            }
+            l += lsum;
+            m = m_new;
+            barrier();
+        }
+        // ---- store outputs for live queries in this QG-query group
+#pragma unroll
+        for (int q_off = 0; q_off < QG; ++q_off) {
+            const int qi = gq * QG + q_off;
+            if (qi >= a.nq) break;
+            float* outp = a.attn + ((size_t) qi * n_head + (size_t) kvh * GH) * HD + (ptrdiff_t) t * 64;
+#pragma unroll
+            for (int h_off = 0; h_off < GH; ++h_off) {
+                const int hh = q_off * GH + h_off;
+                const float lv = l[hh];
+                const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    simd<float, 16> v = O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
+                    block_store<float, 16>(outp + (size_t) h_off * HD + (ptrdiff_t) nt * 16, v);
+                }
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+template <int QL, int PL, int I4R_BITS, int GH, int QG>
+sycl::event launch_gqa_union(sycl::queue& q, const Args& a, int64_t groups) {
+    using K = EsimdGqaUnionAttn<QL, PL, I4R_BITS, GH, QG>;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) groups, (size_t) a.nkv, (size_t) NTH),
+                                         sycl::range<3>(1, 1, NTH)),
                        K{a});
     });
 }
@@ -2043,6 +2348,44 @@ bool prompt_attn_esimd_union(sycl::queue& q, const float* qv, const QsaAttnPools
                      ucount + g0, (int) (n_q - g0 * T)};
         e = pools.i4r_bits == 6 ? launch_union<3, 3, 6, T>(q, a, ng) : launch_union<3, 3, 4, T>(q, a, ng);
     }
+    return true;
+}
+
+size_t prompt_attn_esimd_gqa_union_slm() { return EsimdGqaUnionAttn<3, 3, 6, 4, 4>::SLM_BYTES; }
+
+bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* uids,
+                                 const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
+                                 int g_heads, int64_t page_size, float* attn, int64_t n_q, sycl::event& e) {
+    if ((g_heads != 4 && g_heads != 6) || n_q <= 0 || page_size <= 0 || (page_size & (page_size - 1)) != 0 ||
+        q.get_device().get_info<sycl::info::device::local_mem_size>() < prompt_attn_esimd_gqa_union_slm())
+        return false;
+    const int i4r_bits = pools.k_i4r != nullptr ? pools.i4r_bits : 0;
+    if (i4r_bits != 0) {
+        if (pools.v_i4r == nullptr || (i4r_bits != 4 && i4r_bits != 6)) return false;
+    } else if (pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
+               pools.v_q4 != nullptr) {
+        return false;
+    }
+    int sh = 0;
+    while ((1 << sh) < page_size) ++sh;
+    auto dispatch = [&](auto gh_tag, auto qg_tag) {
+        constexpr int GH = decltype(gh_tag)::value;
+        constexpr int QG = decltype(qg_tag)::value;
+        const int64_t groups = (n_q + QG - 1) / QG;
+        for (int64_t g0 = 0; g0 < groups; g0 += 65535) {
+            const int64_t ng = groups - g0 < 65535 ? groups - g0 : 65535;
+            const Args a{qv + g0 * QG * n_kv * GH * HD, pools.k_q, pools.k_scale, pools.v_q, pools.v_scale,
+                         pools.k_i4r, pools.v_i4r, pools.page_table, uids + g0 * ucap, nullptr,
+                         attn + g0 * QG * n_kv * GH * HD, (int) n_kv, (int) ucap, sh, (int) (page_size - 1),
+                         1.4426950408889634f / std::sqrt((float) HD), 0, umasks + g0 * ucap, ucount + g0,
+                         (int) (n_q - g0 * QG)};
+            e = i4r_bits == 6 ? launch_gqa_union<3, 3, 6, GH, QG>(q, a, ng)
+              : i4r_bits == 4 ? launch_gqa_union<3, 3, 4, GH, QG>(q, a, ng)
+                              : launch_gqa_union<3, 3, 0, GH, QG>(q, a, ng);
+        }
+    };
+    if (g_heads == 4) dispatch(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+    else dispatch(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
     return true;
 }
 
