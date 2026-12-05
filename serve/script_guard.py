@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import threading
 from collections import defaultdict
 from pathlib import Path
@@ -40,10 +41,16 @@ from serve import logit_bias as bias_api
 from serve import envvars, option_values
 
 LANGS = option_values.GUARD_LANGS
+SOFT_MODES = ("off", "boost", "mix")
+DEFAULT_SOFT = {"ja": "mix"}
+JA_BOOST = 1.0
+JA_MIX_BOOST = 0.5
+JA_MIX_EN = -1.0
+_EN_WORD_RE = re.compile(r" [A-Za-z]{2,}")
 REWIND_MAX = 8
 BAN = -100.0
 USAGE = ('script_guard: "off", "ja", "en", "ko", "zh-cn", "zh-tw", or {"lang": one of them, "allow_context": true | '
-         'false}')
+         'false, "soft_bias": "off" | "boost" | "mix"}')
 
 # Hangul: the jamo, the compatibility jamo, the jamo extensions A and B, the syllables and the halfwidth forms
 HANGUL = ((0x1100, 0x11FF), (0x3130, 0x318F), (0xA960, 0xA97F), (0xAC00, 0xD7A3), (0xD7B0, 0xD7FF), (0xFFA0, 0xFFDC))
@@ -106,9 +113,43 @@ def begun(raw: bytes) -> bytes:
     return b""
 
 
+def _is_kana(ch: str) -> bool:
+    o = ord(ch)
+    return (0x3041 <= o <= 0x3096) or (0x30A1 <= o <= 0x30FA) or o == 0x30FC
+
+
+def _jis_level1_han() -> frozenset[str]:
+    """JIS X 0208 Level 1 Kanji (2,965 characters: Shift_JIS 0x889F..0x9872)."""
+    out: set[str] = set()
+    for lo, hi in HAN:
+        for cp in range(lo, hi + 1):
+            ch = chr(cp)
+            try:
+                b = ch.encode("shift_jis")
+            except UnicodeEncodeError:
+                continue
+            if len(b) == 2 and (0x889F <= ((b[0] << 8) | b[1]) <= 0x9872):
+                out.add(ch)
+    return frozenset(out)
+
+
+_JIS_L1_CACHE: frozenset[str] | None = None
+
+
+def _jis_l1() -> frozenset[str]:
+    global _JIS_L1_CACHE
+    if _JIS_L1_CACHE is None:
+        _JIS_L1_CACHE = _jis_level1_han()
+    return _JIS_L1_CACHE
+
+
+def default_soft_bias(lang: str) -> str:
+    return DEFAULT_SOFT.get(lang, "off")
+
+
 def parse(value, where="script_guard"):
-    """A request's, the header's, a shared setting's or the config's value -> "off" or {"lang", "allow_context"};
-    None for no value.  ValueError for anything else."""
+    """A request's, the header's, a shared setting's or the config's value -> "off" or
+    {"lang", "allow_context", "soft_bias"}; None for no value.  ValueError for anything else."""
     if value is None or value == "":
         return None
     if isinstance(value, str):
@@ -116,14 +157,27 @@ def parse(value, where="script_guard"):
         if v == option_values.GUARD_OFF:
             return "off"
         if v in LANGS:
-            return {"lang": v, "allow_context": True}
-    elif isinstance(value, dict) and set(value) <= {"lang", "allow_context"}:
+            return {"lang": v, "allow_context": True, "soft_bias": default_soft_bias(v)}
+    elif isinstance(value, dict) and set(value) <= {"lang", "allow_context", "soft_bias"}:
         lang = value.get("lang")
         ctx = value.get("allow_context", True)
+        soft = value.get("soft_bias")
         if isinstance(ctx, bool) and isinstance(lang, str) and \
                 lang.strip().lower() in (option_values.GUARD_OFF,) + LANGS:
             lang = lang.strip().lower()
-            return "off" if lang == "off" else {"lang": lang, "allow_context": ctx}
+            if lang == "off":
+                if soft is not None and (not isinstance(soft, str) or soft.strip().lower() != "off"):
+                    raise ValueError(USAGE.replace("script_guard", where, 1))
+                return "off"
+            if soft is None:
+                soft_val = default_soft_bias(lang)
+            elif isinstance(soft, str) and soft.strip().lower() in SOFT_MODES:
+                soft_val = soft.strip().lower()
+            else:
+                raise ValueError(USAGE.replace("script_guard", where, 1))
+            if lang != "ja" and soft_val != "off":
+                raise ValueError(f'{where}: "soft_bias" is only supported for "ja"')
+            return {"lang": lang, "allow_context": ctx, "soft_bias": soft_val}
     raise ValueError(USAGE.replace("script_guard", where, 1))
 
 
@@ -136,14 +190,20 @@ def setting(cfg: dict | None, env) -> dict | str | None:
 
 
 class Vocab:
-    """One tokenizer's banned tokens for one language: each with the banned characters it holds."""
+    """One tokenizer's banned tokens (and optional soft biases) for one language."""
 
-    def __init__(self, tok, lang: str):
+    def __init__(self, tok, lang: str, soft_bias: str | None = None):
         self.lang = lang
+        self.soft_bias = default_soft_bias(lang) if soft_bias is None else soft_bias
         self.n_vocab = len(getattr(tok, "tokens", ()))
         self.chars = _banned(lang)
         self.token_chars: dict[int, frozenset] = {}
         self.partial: dict[int, bytes] = {}             # the tokens that split a character: their bytes
+        self.soft: dict[int, float] = {}                # soft biases outside fenced code blocks (ja only)
+        self.ticks: dict[int, bytes] = {}               # tokens containing '`' (for ``` fence tracking)
+        want_soft = lang == "ja" and self.soft_bias in ("boost", "mix")
+        jis_l1 = _jis_l1() if want_soft else frozenset()
+        ja_val = JA_BOOST if self.soft_bias == "boost" else JA_MIX_BOOST
         token_bytes = getattr(tok, "token_bytes", None)
         if token_bytes is not None:
             for i in range(self.n_vocab):
@@ -157,16 +217,33 @@ class Vocab:
                     self.token_chars[i] = hit
                 if raw and (raw[0] & 0xC0 == 0x80 or begun(raw)):
                     self.partial[i] = raw
-        self.bias = {i: BAN for i in self.token_chars}
-        self._table: str | None = None
+                if want_soft and raw:
+                    if b"`" in raw:
+                        self.ticks[i] = raw
+                    if not hit:
+                        try:
+                            s = raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            s = ""
+                        if s:
+                            if any(_is_kana(c) for c in s) or (
+                                any(c in jis_l1 for c in s) and all((c in jis_l1 or _is_kana(c)) for c in s)
+                            ):
+                                self.soft[i] = ja_val
+                            elif self.soft_bias == "mix" and _EN_WORD_RE.fullmatch(s):
+                                self.soft[i] = JA_MIX_EN
+        self.bias = {**self.soft, **{i: BAN for i in self.token_chars}}
+        self._tables: dict[int, str] = {}
         self._table_lock = threading.Lock()
 
-    def table(self, folder: Path) -> str:
-        """The engine's table (src/core/script_guard.hpp has the format) in `folder`, written once: its path."""
+    def table(self, folder: Path, version: int = 2) -> str:
+        """The engine's table (include/strata/core/script_guard.hpp has the format) in `folder`, written once: path."""
+        ver = 2 if (version >= 2 and self.soft) else 1
         with self._table_lock:
-            if self._table is not None:
-                return self._table
-            lines = [f"xestrata-script-table 1 {self.n_vocab}"]
+            cached = self._tables.get(ver)
+            if cached is not None:
+                return cached
+            lines = [f"xestrata-script-table {ver} {self.n_vocab}"]
             lines += [f"k {i} " + ",".join(f"{ord(c):x}" for c in sorted(cs))
                       for i, cs in sorted(self.token_chars.items())]
             lines += [f"t {i} {raw.hex()}" for i, raw in sorted(self.partial.items())]
@@ -183,36 +260,47 @@ class Vocab:
                     ids = starts.get(code[split:])
                     if ids:
                         lines.append(f"b {code[:split].hex()} {ord(ch):x} " + ",".join(map(str, ids)))
+            if ver >= 2:
+                by_val: dict[float, list[int]] = defaultdict(list)
+                for i, val in sorted(self.soft.items()):
+                    by_val[val].append(i)
+                for val, ids in sorted(by_val.items()):
+                    lines.append(f"s {val:g} " + ",".join(map(str, ids)))
+                lines += [f"q {i} {raw.hex()}" for i, raw in sorted(self.ticks.items())]
             text = "\n".join(lines) + "\n"
-            name = f"{self.lang}-{hashlib.sha256(text.encode()).hexdigest()[:16]}.txt"
+            tag = self.lang if ver == 1 else f"{self.lang}-{self.soft_bias}"
+            name = f"{tag}-{hashlib.sha256(text.encode()).hexdigest()[:16]}.txt"
             path = folder / name
             if not path.exists():                       # written whole under another name, then moved in place
                 folder.mkdir(parents=True, exist_ok=True)
                 tmp = folder / f".{name}.{os.getpid()}.tmp"
                 tmp.write_text(text, encoding="ascii")
                 os.replace(tmp, path)
-            self._table = str(path)
-            return self._table
+            self._tables[ver] = str(path)
+            return self._tables[ver]
 
 
-_vocabs: dict = {}                                       # (id(tok), lang) -> (tok, Vocab): built once, on first use
+_vocabs: dict = {}                                       # (id(tok), lang, soft_bias) -> (tok, Vocab): built once
 _lock = threading.Lock()
 
 
-def vocab(tok, lang: str) -> Vocab:
+def vocab(tok, lang: str, soft_bias: str | None = None) -> Vocab:
+    sb = default_soft_bias(lang) if soft_bias is None else soft_bias
     with _lock:
-        hit = _vocabs.get((id(tok), lang))
+        hit = _vocabs.get((id(tok), lang, sb))
         if hit is None or hit[0] is not tok:
-            hit = _vocabs[(id(tok), lang)] = (tok, Vocab(tok, lang))
+            hit = _vocabs[(id(tok), lang, sb)] = (tok, Vocab(tok, lang, sb))
         return hit[1]
 
 
 class Guard:
     """One request's guard.  `active`: the answer is being written (the bias applies); the server sets it."""
 
-    def __init__(self, voc: Vocab, prompt_ids, allow_context: bool, table: str | None = None):
+    def __init__(self, voc: Vocab, prompt_ids, allow_context: bool, table: str | None = None,
+                 table_version: int = 0):
         self.voc = voc
         self.table = table                              # the engine's table (it bans and masks itself), or None
+        self.table_version = table_version
         self.seen: frozenset = frozenset()
         if allow_context:
             seen: set[str] = set()
@@ -221,8 +309,13 @@ class Guard:
             self.seen = frozenset(seen)
         self.bias: dict[int, float] = {}
         if table is None:
-            self.bias = voc.bias if not self.seen else {
-                i: b for i, b in voc.bias.items() if not voc.token_chars[i] <= self.seen}
+            if not self.seen:
+                self.bias = voc.bias
+            else:
+                hard = {i: BAN for i in voc.token_chars if not voc.token_chars[i] <= self.seen}
+                self.bias = {**voc.soft, **hard} if voc.soft else hard
+        elif table_version < 2 and voc.soft:            # older v1 engine: apply soft biases via logit_bias
+            self.bias = dict(voc.soft)
         self.active = False
         self.restart = False                            # the pass ended to go on with the bias, or after a rewind
         self.ban_next: int | None = None                # the token the next pass, of one token, must not write
@@ -232,6 +325,25 @@ class Guard:
 
     def banned(self, text: str) -> bool:
         return any(c in self.voc.chars and c not in self.seen for c in text)
+
+    def _in_code(self, reply_ids) -> bool:
+        if not self.voc.ticks:
+            return False
+        in_code = False
+        run = 0
+        for t in reply_ids:
+            raw = self.voc.ticks.get(t)
+            if raw is None:
+                run = 0
+                continue
+            for b in raw:
+                if b == 0x60:                           # '`'
+                    run += 1
+                    if run == 3:
+                        in_code = not in_code
+                else:
+                    run = 0
+        return in_code
 
     def sampling(self, smp: dict | None, n_call: int, reply_ids=()):
         """The pass's sampling and token count in the answer: the engine's table and what it needs (the code points the
@@ -247,9 +359,12 @@ class Guard:
             for t in list(reply_ids)[-8:]:              # (a character is 4 bytes at most)
                 raw = self.voc.partial.get(t)
                 state = begun(state + raw) if raw is not None else b""
-            out["strata_script"] = {"table": self.table, "pending": state.hex(),
-                                    "allow": ",".join(f"{ord(c):x}" for c in sorted(self.seen))}
-        bans = self.bias if self.table is None else {}  # (with the table, the engine adds them)
+            sgt: dict = {"table": self.table, "pending": state.hex(),
+                         "allow": ",".join(f"{ord(c):x}" for c in sorted(self.seen))}
+            if self.table_version >= 2 and self.voc.soft and self._in_code(reply_ids):
+                sgt["code"] = True
+            out["strata_script"] = sgt
+        bans = self.bias
         if self.ban_next is not None:
             bias = {**bias_api.normalize(own), **bans, self.ban_next: BAN}
             self.ban_next, self.one_token, n_call = None, True, min(n_call, 1)

@@ -2061,6 +2061,7 @@ class StrataEngine:
             keys += " script_table=" + str(sgt["table"]).encode().hex()
             keys += f" script_allow={sgt['allow']}" if sgt.get("allow") else ""
             keys += f" script_pending={sgt['pending']}" if sgt.get("pending") else ""
+            keys += " script_code=1" if sgt.get("code") else ""
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -7382,14 +7383,19 @@ class Service:
             return None
         with self.status_lock:
             self.script_guard_counts["requests"] += 1
-        voc = script_guard.vocab(self.tok, want["lang"])
+        soft = want.get("soft_bias", script_guard.default_soft_bias(want["lang"]))
+        voc = script_guard.vocab(self.tok, want["lang"], soft)
         table = None
-        if info.get("script_table") == 1 and voc.n_vocab and voc.token_chars:   # the engine bans and masks itself
+        st_ver = int(info.get("script_table") or 0)
+        tver = 0
+        if st_ver >= 1 and voc.n_vocab and (voc.token_chars or voc.soft):   # the engine bans and masks itself
+            tver = min(st_ver, 2)
             try:
-                table = voc.table(places.user_dir("state") / "script-tables")
+                table = voc.table(places.user_dir("state") / "script-tables", version=tver)
             except OSError as e:
                 print(f"[xestrata] script guard: cannot write its table ({e}); the server applies it", flush=True)
-        return script_guard.Guard(voc, ids, want["allow_context"], table)
+                tver = 0
+        return script_guard.Guard(voc, ids, want["allow_context"], table, table_version=tver)
 
     def _guard_pieces(self):
         """A fresh token-text reader for the loop guard's markers (a character split across tokens whole)."""
@@ -13955,10 +13961,16 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
 
 
 def script_guard_name(value) -> str:
-    """A script guard setting as /props and /metrics show it: "off", "ja", or "ja" with ", allow_context: false"."""
+    """A script guard setting as /props and /metrics show it: "off", "ja", or "ja" with extra non-default flags."""
     if not isinstance(value, dict):
         return "off"
-    return value["lang"] + ("" if value["allow_context"] else ", allow_context: false")
+    parts = [value["lang"]]
+    if not value["allow_context"]:
+        parts.append("allow_context: false")
+    soft = value.get("soft_bias")
+    if soft is not None and soft != script_guard.default_soft_bias(value["lang"]):
+        parts.append(f"soft_bias: {soft}")
+    return ", ".join(parts)
 
 
 def clean_shared_defaults(d) -> dict:
