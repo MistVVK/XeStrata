@@ -958,6 +958,13 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
     <div class="toggle-row" id="script-ctx-row"><span><span data-i18n="drawer.scriptContext">Allow the characters in the conversation</span><br><span class="muted small"
       data-i18n="drawer.scriptContextNote">Text in another language pasted into the question can be quoted or translated in the answer</span></span>
       <button class="st-toggle" id="s-scriptctx" role="switch" aria-checked="true" aria-label="Allow the characters in the conversation" data-i18n-label="drawer.scriptContext"></button></div>
+    <div class="st-field" id="script-soft-row">
+      <label class="st-label" for="s-scriptsoft"><span data-i18n="drawer.scriptSoft">Japanese English-mixing suppression</span></label>
+      <div class="seg seg--3" id="s-scriptsoft" role="radiogroup" aria-label="Japanese English-mixing suppression" data-i18n-label="drawer.scriptSoft">
+        <button type="button" role="radio" data-v="strong" data-i18n="drawer.scriptSoftStrong">Strong (default)</button><button type="button" role="radio" data-v="mild" data-i18n="drawer.scriptSoftMild">Mild</button><button type="button" role="radio" data-v="off" data-i18n="drawer.scriptSoftOff">Off</button>
+      </div>
+      <span class="muted small" data-i18n="drawer.scriptSoftNote">Reduces English words mixed into Japanese prose (automatically paused inside fenced code blocks): strong = Japanese boost + light English penalty, mild = Japanese boost only, off = script bans only.</span>
+    </div>
     <div class="st-field">
       <label class="st-label" for="s-compress"><span data-i18n="drawer.compress">Compress large tool outputs (BETA)</span></label>
       <div class="seg seg--3" id="s-compress" role="radiogroup" aria-label="Compress large tool outputs (BETA)" data-i18n-label="drawer.compress">

@@ -59,6 +59,7 @@
   "about.cfgAnthropic": "생각을 요청하지 않는 Anthropic 요청: 모델대로 생각(model)하거나 생각하지 않음(on_request)",
   "about.cfgEffort": "기본이 아닌 추론 강도를 넣는 곳: 시작(기본) 또는 끝(바뀌어도 캐시를 유지)",
   "about.cfgScript": "지정하지 않은 요청의 답변에 다른 언어의 글자를 섞지 않음: ja, en(영어 등, CJKV 이외), ko, zh-cn, zh-tw. off: 모델이 쓰는 대로",
+  "about.cfgScriptSoft": "일본어 답변의 코드 블록 밖 영어 혼용 억제 강도: strong(기본값), mild 또는 off",
   "about.cfgContextCompress": "지정하지 않은 API 요청의 큰 도구 출력을 압축(BETA): lossless, tool 또는 off",
   "about.cfgAliases": "서버가 목록에 올리고 응답하는 다른 모델 이름(쉼표로 구분)",
   "about.cfgIdle": "요청이 이 초 동안 없으면 모델을 내림(0이나 비우면 내리지 않음)",
@@ -224,7 +225,9 @@
   "chat.stopped": "중지됨",
   "chat.stoppedLower": "중지됨",
   "chat.tokens": "토큰 {n}개",
-  "chat.toolCalls": {"other": "도구 호출 {n}회"},
+  "chat.toolCalls": {
+    "other": "도구 호출 {n}회"
+  },
   "chat.toolLimit": "도구 라운드 한도 {n}회에 도달 (mcp.max_rounds)",
   "chat.untitled": "새 채팅",
   "chat.you": "나",
@@ -294,6 +297,11 @@
   "drawer.scriptNote": "답변의 언어를 고르면 다른 CJKV 언어의 글자를 막습니다(일본어: 간체자·한글, 영어 등: 모든 한자·가나·한글, 한국어: 가나와 한국에서 쓰지 않는 한자, 중국어: 가나·한글·일본에서만 쓰는 자형과 다른 쪽 자체). 베트남어 글자도 막습니다. 다른 언어로 쓰게 하려면 끄세요. 생각에는 영향을 주지 않습니다.",
   "drawer.scriptContext": "대화에 나온 글자는 허용",
   "drawer.scriptContextNote": "질문에 붙여 넣은 다른 언어의 글은 답변에서 인용하거나 번역할 수 있습니다",
+  "drawer.scriptSoft": "일본어 영어 혼용 억제",
+  "drawer.scriptSoftStrong": "강함(기본값)",
+  "drawer.scriptSoftMild": "약함",
+  "drawer.scriptSoftOff": "끄기",
+  "drawer.scriptSoftNote": "일본어 본문에 영어 단어가 섞이는 현상을 줄입니다(코드 블록 안에서는 자동 해제): 강함 = 일본어 부스트 + 가벼운 영어 감점, 약함 = 일본어 부스트만 적용, 끄기 = 문자 집합 차단만 사용.",
   "drawer.compress": "큰 도구 출력 압축(BETA)",
   "drawer.compressOff": "끄기",
   "drawer.compressLossless": "무손실(BETA)",
@@ -381,15 +389,21 @@
   "hist.editAnswerTitle": "답변의 텍스트를 고칩니다. 요청은 전송되지 않습니다.",
   "hist.editLabel": "답변 편집",
   "hist.editNote": "답변의 이전 추론과 도구 호출이 제거됩니다. 요청은 전송되지 않습니다.",
-  "hist.editRemoves": {"other": "저장하면 이후 메시지 {n}개가 숨겨집니다. "},
+  "hist.editRemoves": {
+    "other": "저장하면 이후 메시지 {n}개가 숨겨집니다. "
+  },
   "hist.edited": "편집됨",
-  "hist.editedHidden": {"other": "답변을 편집했습니다. 메시지 {n}개 숨김"},
+  "hist.editedHidden": {
+    "other": "답변을 편집했습니다. 메시지 {n}개 숨김"
+  },
   "hist.editedOnly": "답변을 편집했습니다",
   "hist.empty": "답변이 비어 있습니다",
   "hist.emptyText": "저장하기 전에 내용을 입력하세요.",
   "hist.finishFirst": "먼저 열려 있는 것을 마무리하세요",
   "hist.finishFirstText": "저장하거나 취소를 누르세요.",
-  "hist.hidden": {"other": "메시지 {n}개 숨김"},
+  "hist.hidden": {
+    "other": "메시지 {n}개 숨김"
+  },
   "hist.lostText": "이 브라우저에는 이름만 남아 있고 내용은 없습니다. 새 채팅을 시작해 다시 첨부하세요.",
   "hist.lostText2": "이 브라우저에는 이름만 남아 있고 내용은 없습니다. 다시 첨부하세요.",
   "hist.lostTitle": "첨부 파일을 다시 추가해야 합니다",
@@ -640,8 +654,12 @@
   "img.promptLabel": "프롬프트",
   "img.quality": "품질",
   "img.qualityLabel": "품질, 0~100",
-  "img.refs": {"other": "참조 {n}장"},
-  "img.rowCount": {"other": "{n}장"},
+  "img.refs": {
+    "other": "참조 {n}장"
+  },
+  "img.rowCount": {
+    "other": "{n}장"
+  },
   "img.rowEdit": "편집 {size}",
   "img.rowImage": "이미지 {size}",
   "img.sampler": "샘플러",
@@ -676,7 +694,9 @@
   "img.enhanceOff": "끔",
   "img.enhanceTitle": "이미지를 만들기 전에 채팅 모델이 짧은 프롬프트를 자세히 씁니다",
   "img.enhancedCaption": "채팅 모델이 쓴 프롬프트: {prompt}",
-  "img.enhancedLayout": {"other": "채팅 모델이 상자 {n}개로 이미지를 배치했습니다."},
+  "img.enhancedLayout": {
+    "other": "채팅 모델이 상자 {n}개로 이미지를 배치했습니다."
+  },
   "img.layoutClear": "상자 모두 지우기",
   "img.layoutEdit": "이 배치 고치기",
   "img.layoutHint": "캔버스 위를 끌어 상자를 그립니다. 상자를 끌면 옮겨지고, 모서리를 끌면 크기가 바뀝니다. 상자를 골라 무엇이 들어갈지 적습니다.",
@@ -885,7 +905,9 @@
   "sidebar.delete": "이 채팅 삭제",
   "sidebar.deleteShort": "삭제",
   "sidebar.expand": "채팅 목록 열기",
-  "sidebar.foot": {"other": "채팅 {n}개 · 이 브라우저에 저장됨"},
+  "sidebar.foot": {
+    "other": "채팅 {n}개 · 이 브라우저에 저장됨"
+  },
   "sidebar.nameFor": "이 채팅의 이름",
   "sidebar.noMatch": "일치하는 채팅이 없습니다",
   "sidebar.none": "아직 채팅이 없습니다",
@@ -1123,121 +1145,351 @@
   "disk.danger": "디스크가 위험 수준으로 찼습니다",
   "disk.detail": "{volume}에 {total} GiB 중 {free} GiB 남았습니다.",
   "disk.recovered": "디스크 공간이 회복되었습니다",
-  "monitor.activeCount": {"pending": "{n} 件が実行中 / 待機中"},
-  "monitor.authLabel": {"pending": "API キー"},
-  "monitor.authPlaceholder": {"pending": "サーバーにキーがある場合だけ必要"},
-  "monitor.autoLoad": {"pending": "次の要求で自動的に読み込む"},
-  "monitor.back": {"pending": "チャット"},
-  "monitor.backLabel": {"pending": "チャットに戻る"},
-  "monitor.brandSub": {"pending": "ローカル推論"},
-  "monitor.clipboardError": {"pending": "クリップボードを使えません。テキストを選択してコピーしてください。"},
-  "monitor.connect": {"pending": "接続"},
-  "monitor.connecting": {"pending": "接続中…"},
-  "monitor.contentLabel": {"pending": "要求の内容"},
-  "monitor.copied": {"pending": "コピーしました"},
-  "monitor.copy": {"pending": "コピー"},
-  "monitor.default": {"pending": "既定"},
-  "monitor.disconnected": {"pending": "切断 · 再試行中"},
-  "monitor.emptyText": {"pending": "要求を選ぶと、入力・出力・時間が見られます。"},
-  "monitor.emptyTitle": {"pending": "要求を選択"},
-  "monitor.engineFailure": {"pending": "{at} にエンジンが停止: {message}"},
-  "monitor.factFirst": {"pending": "最初のトークン"},
-  "monitor.factFormat": {"pending": "応答形式"},
-  "monitor.factImages": {"pending": "枚数"},
-  "monitor.factLoad": {"pending": "モデル読み込み"},
-  "monitor.factPrompt": {"pending": "プロンプトトークン"},
-  "monitor.factQueue": {"pending": "キュー待ち"},
-  "monitor.factRefs": {"pending": "参照画像"},
-  "monitor.factSampling": {"pending": "サンプリング"},
-  "monitor.factSize": {"pending": "サイズ"},
-  "monitor.factSpeed": {"pending": "デコード速度"},
-  "monitor.factSteps": {"pending": "ステップ"},
-  "monitor.factTextEncode": {"pending": "テキストエンコード"},
-  "monitor.factTokens": {"pending": "出力トークン"},
-  "monitor.factVae": {"pending": "VAE デコード"},
-  "monitor.factWall": {"pending": "所要時間"},
-  "monitor.filterActive": {"pending": "実行中"},
-  "monitor.filterAll": {"pending": "すべての状態"},
-  "monitor.filterAllModels": {"pending": "すべてのモデル"},
-  "monitor.filterCancelled": {"pending": "中止"},
-  "monitor.filterCompleted": {"pending": "完了"},
-  "monitor.filterError": {"pending": "エラー"},
-  "monitor.filterLabel": {"pending": "要求の状態"},
-  "monitor.footer": {"pending": "直近 100 件をメモリに保持（再起動まで）。入力と出力はこのマシンから出ません。"},
-  "monitor.imageLive": {"pending": "経過 {elapsed} · {step_s} 秒/ステップ"},
-  "monitor.imageMeta": {"pending": "{n} 枚 · {size} · {steps} ステップ"},
-  "monitor.imageProgress": {"pending": "画像 {image}/{images} · ステップ {step}/{steps} · {size}"},
-  "monitor.imageStats": {"pending": "直近 {wall} · 平均 {step} 秒/ステップ"},
-  "monitor.imageTotals": {"pending": "{jobs} 件 · {images} 枚生成 · {failed} 失敗"},
-  "monitor.json": {"pending": "JSON 応答"},
-  "monitor.key": {"pending": "API キー"},
-  "monitor.kindImage": {"pending": "画像"},
-  "monitor.kindText": {"pending": "テキスト"},
-  "monitor.langAuto": {"pending": "自動（ブラウザの言語）"},
-  "monitor.langLabel": {"pending": "表示言語"},
-  "monitor.lastStall": {"pending": "直近の停止: {error}"},
-  "monitor.load": {"pending": "テキストモデルを読み込む"},
-  "monitor.modelFilterLabel": {"pending": "モデルで絞り込む"},
-  "monitor.models": {"pending": "モデル"},
-  "monitor.modelsLabel": {"pending": "モデル一覧"},
-  "monitor.noActive": {"pending": "実行中の要求なし"},
-  "monitor.noContent": {"pending": "内容なし。"},
-  "monitor.noMatch": {"pending": "一致する要求がありません。"},
-  "monitor.noRequests": {"pending": "まだ要求がありません。API 呼び出しがここに自動で表示されます。"},
-  "monitor.noteImageInput": {"pending": "記録されたプロンプト。画像のバイトは保持しない。"},
-  "monitor.noteImageRecord": {"pending": "記録された行（モデル・状態・各段階の時間）。"},
-  "monitor.noteInput": {"pending": "元の要求本文。"},
-  "monitor.noteOutput": {"pending": "モデルの答え。JSON は読みやすく整形。"},
-  "monitor.noteOutputError": {"pending": "診断のため生のモデル出力を保持。API はエラーを返した。"},
-  "monitor.noteReasoning": {"pending": "有効な場合の、独立した思考内容。"},
-  "monitor.noteResponse": {"pending": "API 応答本文。"},
-  "monitor.onGpu": {"pending": "GPU 常駐"},
-  "monitor.requestAria": {"pending": "要求 {id}"},
-  "monitor.requests": {"pending": "要求"},
-  "monitor.requestsLabel": {"pending": "要求一覧"},
-  "monitor.retained": {"pending": "{n} 件を保持"},
-  "monitor.searchLabel": {"pending": "要求を絞り込む"},
-  "monitor.searchPlaceholder": {"pending": "ID・エンドポイント・モデルを検索"},
-  "monitor.slots": {"pending": "{n} スロット並行"},
-  "monitor.stage.decode": {"pending": "デコード"},
-  "monitor.stage.detect": {"pending": "パーツ検出"},
-  "monitor.stage.gpuTurn": {"pending": "GPU の順番待ち"},
-  "monitor.stage.load": {"pending": "重みの読み込み"},
-  "monitor.stage.refs": {"pending": "参照画像"},
-  "monitor.stage.sampling": {"pending": "サンプリング"},
-  "monitor.stage.segment": {"pending": "セグメント"},
-  "monitor.stage.size": {"pending": "サイズ決め"},
-  "monitor.stage.text": {"pending": "テキストエンコード"},
-  "monitor.stage.upscale": {"pending": "アップスケール"},
-  "monitor.stage.waiting": {"pending": "待機"},
-  "monitor.state.busy": {"pending": "使用中"},
-  "monitor.state.cancelled": {"pending": "中止"},
-  "monitor.state.cold": {"pending": "未起動"},
-  "monitor.state.completed": {"pending": "完了"},
-  "monitor.state.disconnected": {"pending": "切断"},
-  "monitor.state.error": {"pending": "エラー"},
-  "monitor.state.generating": {"pending": "生成中"},
-  "monitor.state.idle": {"pending": "アイドル"},
-  "monitor.state.loaded": {"pending": "読み込み済み"},
-  "monitor.state.loading": {"pending": "読み込み中"},
-  "monitor.state.queued": {"pending": "待機"},
-  "monitor.state.unloaded": {"pending": "未読み込み"},
-  "monitor.stream": {"pending": "ストリーム"},
-  "monitor.streamNote": {"pending": "ストリーミング応答: 出力と、あれば要求エラーを参照。"},
-  "monitor.sub": {"pending": "モデルごとの状態とすべての要求を、1 つの画面で。"},
-  "monitor.tabInput": {"pending": "入力"},
-  "monitor.tabOutput": {"pending": "出力"},
-  "monitor.tabReasoning": {"pending": "思考"},
-  "monitor.tabRecord": {"pending": "記録"},
-  "monitor.tabResponse": {"pending": "API 応答"},
-  "monitor.tabsLabel": {"pending": "要求の内容"},
-  "monitor.textStats": {"pending": "直近 {wall} · 平均 {speed} tok/s"},
-  "monitor.theme": {"pending": "ライト / ダーク"},
-  "monitor.themeLabel": {"pending": "配色を切り替える"},
-  "monitor.title": {"pending": "API モニター"},
-  "monitor.truncated": {"pending": " モニタの捕捉は 256K 文字で打ち切り。API 応答は短縮されていない。"},
-  "monitor.unload": {"pending": "テキストモデルを解放"},
-  "monitor.updated": {"pending": "ライブ · {time} 更新"},
+  "monitor.activeCount": {
+    "pending": "{n} 件が実行中 / 待機中"
+  },
+  "monitor.authLabel": {
+    "pending": "API キー"
+  },
+  "monitor.authPlaceholder": {
+    "pending": "サーバーにキーがある場合だけ必要"
+  },
+  "monitor.autoLoad": {
+    "pending": "次の要求で自動的に読み込む"
+  },
+  "monitor.back": {
+    "pending": "チャット"
+  },
+  "monitor.backLabel": {
+    "pending": "チャットに戻る"
+  },
+  "monitor.brandSub": {
+    "pending": "ローカル推論"
+  },
+  "monitor.clipboardError": {
+    "pending": "クリップボードを使えません。テキストを選択してコピーしてください。"
+  },
+  "monitor.connect": {
+    "pending": "接続"
+  },
+  "monitor.connecting": {
+    "pending": "接続中…"
+  },
+  "monitor.contentLabel": {
+    "pending": "要求の内容"
+  },
+  "monitor.copied": {
+    "pending": "コピーしました"
+  },
+  "monitor.copy": {
+    "pending": "コピー"
+  },
+  "monitor.default": {
+    "pending": "既定"
+  },
+  "monitor.disconnected": {
+    "pending": "切断 · 再試行中"
+  },
+  "monitor.emptyText": {
+    "pending": "要求を選ぶと、入力・出力・時間が見られます。"
+  },
+  "monitor.emptyTitle": {
+    "pending": "要求を選択"
+  },
+  "monitor.engineFailure": {
+    "pending": "{at} にエンジンが停止: {message}"
+  },
+  "monitor.factFirst": {
+    "pending": "最初のトークン"
+  },
+  "monitor.factFormat": {
+    "pending": "応答形式"
+  },
+  "monitor.factImages": {
+    "pending": "枚数"
+  },
+  "monitor.factLoad": {
+    "pending": "モデル読み込み"
+  },
+  "monitor.factPrompt": {
+    "pending": "プロンプトトークン"
+  },
+  "monitor.factQueue": {
+    "pending": "キュー待ち"
+  },
+  "monitor.factRefs": {
+    "pending": "参照画像"
+  },
+  "monitor.factSampling": {
+    "pending": "サンプリング"
+  },
+  "monitor.factSize": {
+    "pending": "サイズ"
+  },
+  "monitor.factSpeed": {
+    "pending": "デコード速度"
+  },
+  "monitor.factSteps": {
+    "pending": "ステップ"
+  },
+  "monitor.factTextEncode": {
+    "pending": "テキストエンコード"
+  },
+  "monitor.factTokens": {
+    "pending": "出力トークン"
+  },
+  "monitor.factVae": {
+    "pending": "VAE デコード"
+  },
+  "monitor.factWall": {
+    "pending": "所要時間"
+  },
+  "monitor.filterActive": {
+    "pending": "実行中"
+  },
+  "monitor.filterAll": {
+    "pending": "すべての状態"
+  },
+  "monitor.filterAllModels": {
+    "pending": "すべてのモデル"
+  },
+  "monitor.filterCancelled": {
+    "pending": "中止"
+  },
+  "monitor.filterCompleted": {
+    "pending": "完了"
+  },
+  "monitor.filterError": {
+    "pending": "エラー"
+  },
+  "monitor.filterLabel": {
+    "pending": "要求の状態"
+  },
+  "monitor.footer": {
+    "pending": "直近 100 件をメモリに保持（再起動まで）。入力と出力はこのマシンから出ません。"
+  },
+  "monitor.imageLive": {
+    "pending": "経過 {elapsed} · {step_s} 秒/ステップ"
+  },
+  "monitor.imageMeta": {
+    "pending": "{n} 枚 · {size} · {steps} ステップ"
+  },
+  "monitor.imageProgress": {
+    "pending": "画像 {image}/{images} · ステップ {step}/{steps} · {size}"
+  },
+  "monitor.imageStats": {
+    "pending": "直近 {wall} · 平均 {step} 秒/ステップ"
+  },
+  "monitor.imageTotals": {
+    "pending": "{jobs} 件 · {images} 枚生成 · {failed} 失敗"
+  },
+  "monitor.json": {
+    "pending": "JSON 応答"
+  },
+  "monitor.key": {
+    "pending": "API キー"
+  },
+  "monitor.kindImage": {
+    "pending": "画像"
+  },
+  "monitor.kindText": {
+    "pending": "テキスト"
+  },
+  "monitor.langAuto": {
+    "pending": "自動（ブラウザの言語）"
+  },
+  "monitor.langLabel": {
+    "pending": "表示言語"
+  },
+  "monitor.lastStall": {
+    "pending": "直近の停止: {error}"
+  },
+  "monitor.load": {
+    "pending": "テキストモデルを読み込む"
+  },
+  "monitor.modelFilterLabel": {
+    "pending": "モデルで絞り込む"
+  },
+  "monitor.models": {
+    "pending": "モデル"
+  },
+  "monitor.modelsLabel": {
+    "pending": "モデル一覧"
+  },
+  "monitor.noActive": {
+    "pending": "実行中の要求なし"
+  },
+  "monitor.noContent": {
+    "pending": "内容なし。"
+  },
+  "monitor.noMatch": {
+    "pending": "一致する要求がありません。"
+  },
+  "monitor.noRequests": {
+    "pending": "まだ要求がありません。API 呼び出しがここに自動で表示されます。"
+  },
+  "monitor.noteImageInput": {
+    "pending": "記録されたプロンプト。画像のバイトは保持しない。"
+  },
+  "monitor.noteImageRecord": {
+    "pending": "記録された行（モデル・状態・各段階の時間）。"
+  },
+  "monitor.noteInput": {
+    "pending": "元の要求本文。"
+  },
+  "monitor.noteOutput": {
+    "pending": "モデルの答え。JSON は読みやすく整形。"
+  },
+  "monitor.noteOutputError": {
+    "pending": "診断のため生のモデル出力を保持。API はエラーを返した。"
+  },
+  "monitor.noteReasoning": {
+    "pending": "有効な場合の、独立した思考内容。"
+  },
+  "monitor.noteResponse": {
+    "pending": "API 応答本文。"
+  },
+  "monitor.onGpu": {
+    "pending": "GPU 常駐"
+  },
+  "monitor.requestAria": {
+    "pending": "要求 {id}"
+  },
+  "monitor.requests": {
+    "pending": "要求"
+  },
+  "monitor.requestsLabel": {
+    "pending": "要求一覧"
+  },
+  "monitor.retained": {
+    "pending": "{n} 件を保持"
+  },
+  "monitor.searchLabel": {
+    "pending": "要求を絞り込む"
+  },
+  "monitor.searchPlaceholder": {
+    "pending": "ID・エンドポイント・モデルを検索"
+  },
+  "monitor.slots": {
+    "pending": "{n} スロット並行"
+  },
+  "monitor.stage.decode": {
+    "pending": "デコード"
+  },
+  "monitor.stage.detect": {
+    "pending": "パーツ検出"
+  },
+  "monitor.stage.gpuTurn": {
+    "pending": "GPU の順番待ち"
+  },
+  "monitor.stage.load": {
+    "pending": "重みの読み込み"
+  },
+  "monitor.stage.refs": {
+    "pending": "参照画像"
+  },
+  "monitor.stage.sampling": {
+    "pending": "サンプリング"
+  },
+  "monitor.stage.segment": {
+    "pending": "セグメント"
+  },
+  "monitor.stage.size": {
+    "pending": "サイズ決め"
+  },
+  "monitor.stage.text": {
+    "pending": "テキストエンコード"
+  },
+  "monitor.stage.upscale": {
+    "pending": "アップスケール"
+  },
+  "monitor.stage.waiting": {
+    "pending": "待機"
+  },
+  "monitor.state.busy": {
+    "pending": "使用中"
+  },
+  "monitor.state.cancelled": {
+    "pending": "中止"
+  },
+  "monitor.state.cold": {
+    "pending": "未起動"
+  },
+  "monitor.state.completed": {
+    "pending": "完了"
+  },
+  "monitor.state.disconnected": {
+    "pending": "切断"
+  },
+  "monitor.state.error": {
+    "pending": "エラー"
+  },
+  "monitor.state.generating": {
+    "pending": "生成中"
+  },
+  "monitor.state.idle": {
+    "pending": "アイドル"
+  },
+  "monitor.state.loaded": {
+    "pending": "読み込み済み"
+  },
+  "monitor.state.loading": {
+    "pending": "読み込み中"
+  },
+  "monitor.state.queued": {
+    "pending": "待機"
+  },
+  "monitor.state.unloaded": {
+    "pending": "未読み込み"
+  },
+  "monitor.stream": {
+    "pending": "ストリーム"
+  },
+  "monitor.streamNote": {
+    "pending": "ストリーミング応答: 出力と、あれば要求エラーを参照。"
+  },
+  "monitor.sub": {
+    "pending": "モデルごとの状態とすべての要求を、1 つの画面で。"
+  },
+  "monitor.tabInput": {
+    "pending": "入力"
+  },
+  "monitor.tabOutput": {
+    "pending": "出力"
+  },
+  "monitor.tabReasoning": {
+    "pending": "思考"
+  },
+  "monitor.tabRecord": {
+    "pending": "記録"
+  },
+  "monitor.tabResponse": {
+    "pending": "API 応答"
+  },
+  "monitor.tabsLabel": {
+    "pending": "要求の内容"
+  },
+  "monitor.textStats": {
+    "pending": "直近 {wall} · 平均 {speed} tok/s"
+  },
+  "monitor.theme": {
+    "pending": "ライト / ダーク"
+  },
+  "monitor.themeLabel": {
+    "pending": "配色を切り替える"
+  },
+  "monitor.title": {
+    "pending": "API モニター"
+  },
+  "monitor.truncated": {
+    "pending": " モニタの捕捉は 256K 文字で打ち切り。API 応答は短縮されていない。"
+  },
+  "monitor.unload": {
+    "pending": "テキストモデルを解放"
+  },
+  "monitor.updated": {
+    "pending": "ライブ · {time} 更新"
+  },
   "tool.vectorize": "벡터화 (SVG)",
   "tool.aboutVectorize": "래스터 이미지를 편집 가능한 SVG 벡터로 변환합니다 (Unlimited-SVG). 투명 이미지는 흰색 배경에 합성됩니다.",
   "tool.vecPreset": "프리셋",

@@ -59,6 +59,7 @@
   "about.cfgAnthropic": "不要求思考的 Anthropic 请求：按模型方式思考（model）或不思考（on_request）",
   "about.cfgEffort": "非默认推理强度放在哪里：开头（默认）或结尾（改变时保留缓存）",
   "about.cfgScript": "在未指定的请求的回答中不混入其他语言的文字：ja、en（英语等，非 CJKV）、ko、zh-cn、zh-tw；off：按模型所写",
+  "about.cfgScriptSoft": "日语回答代码块外英语混用抑制强度：strong（默认）、mild 或 off",
   "about.cfgContextCompress": "在未指定的 API 请求中压缩大型工具输出（BETA）：lossless、tool 或 off",
   "about.cfgAliases": "服务器列出并响应的其他模型名（逗号分隔）",
   "about.cfgIdle": "这么多秒没有请求就卸载模型（0 或留空：永不）",
@@ -224,7 +225,9 @@
   "chat.stopped": "已停止",
   "chat.stoppedLower": "已停止",
   "chat.tokens": "{n} 个 token",
-  "chat.toolCalls": {"other": "{n} 次工具调用"},
+  "chat.toolCalls": {
+    "other": "{n} 次工具调用"
+  },
   "chat.toolLimit": "已达到 {n} 轮工具调用的上限 (mcp.max_rounds)",
   "chat.untitled": "新聊天",
   "chat.you": "你",
@@ -294,6 +297,11 @@
   "drawer.scriptNote": "选择回答的语言后，会防止混入其他 CJKV 语言的文字（日语：简体字、韩文；英语等：所有汉字、假名、韩文；韩语：假名和韩语不用的汉字；中文：假名、韩文、日本独有字形和另一种字体），也会防止越南语字母。要让模型用其他语言书写时，请关闭。不影响思考。",
   "drawer.scriptContext": "允许对话中出现的字",
   "drawer.scriptContextNote": "粘贴到问题中的其他语言文本可以在回答中引用或翻译",
+  "drawer.scriptSoft": "日语中英语混用抑制",
+  "drawer.scriptSoftStrong": "强（默认）",
+  "drawer.scriptSoftMild": "弱",
+  "drawer.scriptSoftOff": "关闭",
+  "drawer.scriptSoftNote": "减少日语正文中混入英文单词（代码块内自动暂停）：强 = 日语加权 + 轻度英语惩罚，弱 = 仅日语加权，关闭 = 仅字符集拦截。",
   "drawer.compress": "压缩大型工具输出（BETA）",
   "drawer.compressOff": "关闭",
   "drawer.compressLossless": "无损（BETA）",
@@ -381,15 +389,21 @@
   "hist.editAnswerTitle": "修改回答的文字。不会发送请求。",
   "hist.editLabel": "编辑回答",
   "hist.editNote": "该回答之前的思考过程和工具调用会被移除。不会发送请求。",
-  "hist.editRemoves": {"other": "保存会隐藏其后的 {n} 条消息。"},
+  "hist.editRemoves": {
+    "other": "保存会隐藏其后的 {n} 条消息。"
+  },
   "hist.edited": "已编辑",
-  "hist.editedHidden": {"other": "回答已编辑，隐藏了 {n} 条消息"},
+  "hist.editedHidden": {
+    "other": "回答已编辑，隐藏了 {n} 条消息"
+  },
   "hist.editedOnly": "回答已编辑",
   "hist.empty": "回答是空的",
   "hist.emptyText": "保存前请先写点内容。",
   "hist.finishFirst": "请先完成打开着的内容",
   "hist.finishFirstText": "保存它，或点击取消。",
-  "hist.hidden": {"other": "已隐藏 {n} 条消息"},
+  "hist.hidden": {
+    "other": "已隐藏 {n} 条消息"
+  },
   "hist.lostText": "此浏览器只保留了名称，没有保留内容。请开始新聊天并重新附加。",
   "hist.lostText2": "此浏览器只保留了名称，没有保留内容。请重新附加。",
   "hist.lostTitle": "需要重新添加附件",
@@ -640,8 +654,12 @@
   "img.promptLabel": "提示词",
   "img.quality": "质量",
   "img.qualityLabel": "质量，0 到 100",
-  "img.refs": {"other": "{n} 张参考图"},
-  "img.rowCount": {"other": "{n} 张"},
+  "img.refs": {
+    "other": "{n} 张参考图"
+  },
+  "img.rowCount": {
+    "other": "{n} 张"
+  },
   "img.rowEdit": "编辑 {size}",
   "img.rowImage": "图片 {size}",
   "img.sampler": "采样器",
@@ -676,7 +694,9 @@
   "img.enhanceOff": "关闭",
   "img.enhanceTitle": "生成图片前，由聊天模型扩写简短的提示词",
   "img.enhancedCaption": "聊天模型写的提示词：{prompt}",
-  "img.enhancedLayout": {"other": "聊天模型用 {n} 个框排布了图片。"},
+  "img.enhancedLayout": {
+    "other": "聊天模型用 {n} 个框排布了图片。"
+  },
   "img.layoutClear": "删除所有框",
   "img.layoutEdit": "编辑此布局",
   "img.layoutHint": "在画布上拖动即可画框；拖动框可移动它，拖动它的角可改变大小。选中一个框，填写框里要放的内容。",
@@ -885,7 +905,9 @@
   "sidebar.delete": "删除此聊天",
   "sidebar.deleteShort": "删除",
   "sidebar.expand": "展开聊天列表",
-  "sidebar.foot": {"other": "{n} 个聊天 · 保存在此浏览器中"},
+  "sidebar.foot": {
+    "other": "{n} 个聊天 · 保存在此浏览器中"
+  },
   "sidebar.nameFor": "此聊天的名称",
   "sidebar.noMatch": "没有匹配的聊天",
   "sidebar.none": "还没有聊天",

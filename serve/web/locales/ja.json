@@ -59,6 +59,7 @@
   "about.cfgAnthropic": "思考を頼まない Anthropic の要求: モデルどおりに考える（model）か、考えない（on_request）か",
   "about.cfgEffort": "既定でない思考の強さを置く場所: 先頭（既定）か末尾（変えてもキャッシュが残ります）",
   "about.cfgScript": "指定のない要求の答えに他の言語の文字を混ぜない: ja、en（英語など、CJKV 以外）、ko、zh-cn、zh-tw。off: モデルの書くとおり",
+  "about.cfgScriptSoft": "日本語回答の英語混在（ルー語）抑制の強度（コードブロック内は自動免除）: strong（既定）、mild、off",
   "about.cfgContextCompress": "指定のない API 要求の大きなツール出力を圧縮する（BETA）: lossless、tool、off",
   "about.cfgAliases": "server が一覧に出して答える、ほかのモデル名（カンマ区切り）",
   "about.cfgIdle": "要求がこの秒数ないとモデルを外す（0 か空なら外さない）",
@@ -224,7 +225,9 @@
   "chat.stopped": "停止しました",
   "chat.stoppedLower": "停止",
   "chat.tokens": "{n} トークン",
-  "chat.toolCalls": {"other": "ツール呼び出し {n} 回"},
+  "chat.toolCalls": {
+    "other": "ツール呼び出し {n} 回"
+  },
   "chat.toolLimit": "ツールのラウンド上限 {n} 回に到達 (mcp.max_rounds)",
   "chat.untitled": "新しいチャット",
   "chat.you": "あなた",
@@ -294,6 +297,11 @@
   "drawer.scriptNote": "答えの言語を選ぶと、ほかの CJKV の言語の文字を防ぎます（日本語: 簡体字・ハングル、英語など: 漢字・かな・ハングルすべて、韓国語: かなと韓国で使わない漢字、中国語: かな・ハングル・日本だけの字形ともう一方の字体）。ベトナム語の文字も防ぎます。ほかの言語で書かせるときはオフにしてください。思考には効きません",
   "drawer.scriptContext": "会話に出ている字は止めない",
   "drawer.scriptContextNote": "質問に貼った他の言語の文は、引用や翻訳のために答えでも使えます",
+  "drawer.scriptSoft": "日本語の英語混在（ルー語）抑制",
+  "drawer.scriptSoftStrong": "強（既定）",
+  "drawer.scriptSoftMild": "弱",
+  "drawer.scriptSoftOff": "オフ",
+  "drawer.scriptSoftNote": "日本語の地の文に英単語が混ざるのを抑えます（コードブロック内では自動オフ）：強 = 日本語ブースト＋軽い英語ペナルティ、弱 = 日本語ブーストのみ、オフ = 文字種ガードのみ。",
   "drawer.compress": "大きなツール出力を圧縮する（BETA）",
   "drawer.compressOff": "オフ",
   "drawer.compressLossless": "可逆圧縮（BETA）",
@@ -381,15 +389,21 @@
   "hist.editAnswerTitle": "回答の文章を直します。リクエストは送られません。",
   "hist.editLabel": "回答を編集",
   "hist.editNote": "回答のこれまでの思考とツール呼び出しは削除されます。リクエストは送られません。",
-  "hist.editRemoves": {"other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"},
+  "hist.editRemoves": {
+    "other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"
+  },
   "hist.edited": "編集済み",
-  "hist.editedHidden": {"other": "回答を編集しました。{n} 件のメッセージを非表示"},
+  "hist.editedHidden": {
+    "other": "回答を編集しました。{n} 件のメッセージを非表示"
+  },
   "hist.editedOnly": "回答を編集しました",
   "hist.empty": "回答が空です",
   "hist.emptyText": "保存する前に何か入力してください。",
   "hist.finishFirst": "先に開いているものを終えてください",
   "hist.finishFirstText": "保存するか、キャンセルを押してください。",
-  "hist.hidden": {"other": "{n} 件のメッセージを非表示"},
+  "hist.hidden": {
+    "other": "{n} 件のメッセージを非表示"
+  },
   "hist.lostText": "このブラウザーには名前だけが残り、内容は残っていません。新しいチャットを始めて、もう一度添付してください。",
   "hist.lostText2": "このブラウザーには名前だけが残り、内容は残っていません。もう一度添付してください。",
   "hist.lostTitle": "添付をもう一度追加してください",
@@ -640,8 +654,12 @@
   "img.promptLabel": "プロンプト",
   "img.quality": "品質",
   "img.qualityLabel": "品質、0〜100",
-  "img.refs": {"other": "参照 {n} 枚"},
-  "img.rowCount": {"other": "{n} 枚"},
+  "img.refs": {
+    "other": "参照 {n} 枚"
+  },
+  "img.rowCount": {
+    "other": "{n} 枚"
+  },
   "img.rowEdit": "編集 {size}",
   "img.rowImage": "画像 {size}",
   "img.sampler": "サンプラー",
@@ -676,7 +694,9 @@
   "img.enhanceOff": "オフ",
   "img.enhanceTitle": "画像を作る前に、チャットのモデルが短いプロンプトを書き広げます",
   "img.enhancedCaption": "チャットのモデルが書いたプロンプト: {prompt}",
-  "img.enhancedLayout": {"other": "チャットのモデルが {n} 個の枠で配置しました。"},
+  "img.enhancedLayout": {
+    "other": "チャットのモデルが {n} 個の枠で配置しました。"
+  },
   "img.layoutClear": "枠をすべて消す",
   "img.layoutEdit": "この配置を直す",
   "img.layoutHint": "キャンバスの上でドラッグすると枠を描けます。枠をドラッグすると動き、角をドラッグすると大きさが変わります。枠を選んで、そこに入れるものを書きます。",
@@ -885,7 +905,9 @@
   "sidebar.delete": "このチャットを削除",
   "sidebar.deleteShort": "削除",
   "sidebar.expand": "チャット一覧を開く",
-  "sidebar.foot": {"other": "{n} 件のチャット · このブラウザーに保存"},
+  "sidebar.foot": {
+    "other": "{n} 件のチャット · このブラウザーに保存"
+  },
   "sidebar.nameFor": "このチャットの名前",
   "sidebar.noMatch": "一致するチャットはありません",
   "sidebar.none": "チャットはまだありません",

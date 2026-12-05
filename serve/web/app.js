@@ -1449,6 +1449,7 @@ const CFG_HELP = {
   anthropic_thinking: () => tr("about.cfgAnthropic", "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)"),
   effort_position: () => tr("about.cfgEffort", "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
   script_guard: () => tr("about.cfgScript", "Keep other languages' characters out of the answers of requests that name none: ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
+  script_guard_soft: () => tr("about.cfgScriptSoft", "Japanese English-mixing suppression strength outside code blocks: strong (default), mild, or off"),
   context_compress: () => tr("about.cfgContextCompress", "Compress large tool outputs in API requests (BETA) for requests that name none: lossless, tool or off"),
   aliases: () => tr("about.cfgAliases", "Other model names the server lists and answers to (comma-separated)"),
   idle_unload_s: () => tr("about.cfgIdle", "Unload the model after this many seconds without requests (0 or empty: never)"),
@@ -1660,14 +1661,21 @@ function markdown(text) {
 // values untouched counts as "not set" too.
 const DEFAULTS = {thinking: "", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: "", max: "", seed: "", show: true, esp: true,
                   mcp: true, math: true, chatList: true, chatEdit: true, whileBusy: "queue", segments: true, segmentLimit: "",
-                  script: "", scriptContext: true, compress: ""};
+                  script: "", scriptContext: true, scriptSoft: "", compress: ""};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 // the script guard (serve/script_guard.py): "" follows the page's language until the user picks one - its own mode for
 // Japanese, Korean and Chinese (the page's Chinese is Simplified), off for Vietnamese, en for every other
 const scriptChoice = (s) => s.script || ({ja: "ja", ko: "ko", zh: "zh-cn", vi: "off"})[StrataI18n.lang] || "en";
 function scriptGuard(s) {
   const lang = scriptChoice(s);
-  return lang === "off" || s.scriptContext !== false ? lang : {lang, allow_context: false};
+  if (lang === "off") return "off";
+  const allowCtx = s.scriptContext !== false;
+  const soft = lang === "ja" && s.scriptSoft && s.scriptSoft !== "strong" ? s.scriptSoft : "";
+  if (allowCtx && !soft) return lang;
+  const out = {lang};
+  if (!allowCtx) out.allow_context = false;
+  if (soft) out.soft_bias = soft;
+  return out;
 }
 function samplingUntouched(s) {
   const t = +s.temperature;
@@ -3118,6 +3126,9 @@ function loadDrawer(s = settings) {
   for (const b of $("s-script").children) b.setAttribute("aria-checked", String(b.dataset.v === script));
   $("s-scriptctx").setAttribute("aria-checked", String(s.scriptContext !== false));
   $("script-ctx-row").hidden = script === "off";
+  const scriptSoft = s.scriptSoft || "strong";
+  for (const b of $("s-scriptsoft").children) b.setAttribute("aria-checked", String(b.dataset.v === scriptSoft));
+  $("script-soft-row").hidden = script !== "ja";
   const compress = s.compress || "off";
   for (const b of $("s-compress").children) b.setAttribute("aria-checked", String(b.dataset.v === compress));
   $("s-show").setAttribute("aria-checked", String(!!s.show));
@@ -3158,7 +3169,7 @@ function sharedDefaults(s) {
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
   if (projectionLoaded()) d.refusal_removal = s.esp !== false;
-  if (s.script) d.script_guard = scriptGuard(s);      // only a choice of the user's, as the values above
+  if (s.script || s.scriptSoft) d.script_guard = scriptGuard(s);      // only a choice of the user's, as the values above
   if (s.compress) d.context_compress = s.compress;
   return d;
 }
@@ -3230,6 +3241,10 @@ for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-b
 for (const b of $("s-script").children) b.onclick = () => {
   for (const x of $("s-script").children) x.setAttribute("aria-checked", String(x === b));
   $("script-ctx-row").hidden = b.dataset.v === "off";        // the switch under it is kept as it was while hidden
+  $("script-soft-row").hidden = b.dataset.v !== "ja";
+};
+for (const b of $("s-scriptsoft").children) b.onclick = () => {
+  for (const x of $("s-scriptsoft").children) x.setAttribute("aria-checked", String(x === b));
 };
 for (const b of $("s-compress").children) b.onclick = () => {
   for (const x of $("s-compress").children) x.setAttribute("aria-checked", String(x === b));
@@ -3266,6 +3281,7 @@ $("s-apply").onclick = async () => {
               whileBusy: segValue("s-busy") || "queue", segments: checked("s-seg"), segmentLimit: $("s-seglimit").value.trim(),
               // the language's own choice stays "": it follows a later change of the page's language
               script: segValue("s-script") === scriptChoice({}) ? "" : segValue("s-script"), scriptContext: checked("s-scriptctx"),
+              scriptSoft: segValue("s-scriptsoft") === "strong" ? "" : (segValue("s-scriptsoft") || ""),
               compress: compSel === "off" && !prev.compress ? "" : compSel};
   store.set("sampling", settings);
   // the chat's memory, edited here: kept on the last message, so a rewind past it takes the edit back too (segments.js)
