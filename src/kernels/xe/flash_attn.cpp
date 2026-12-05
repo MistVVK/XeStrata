@@ -3010,7 +3010,7 @@ sycl::event launch_mma(sycl::queue& q, const float* qv, QsaAttnPools p, const in
 namespace pw {
 constexpr int SG = 32, NSG = NG, WG = NSG * SG, CH = 32, PR = CH + 1, VR = 72 / 4;   // VR: words a staged V row
 }
-template<int I4R_BITS = 0>
+template<int I4R_BITS = 0, int GH = G>
 struct PromptAttnWmma {
     const float* qv;
     QsaAttnPools p;
@@ -3019,8 +3019,8 @@ struct PromptAttnWmma {
     int64_t cap, n_kv, page_size;
     float scale_log2;
     float* attn;
-    sycl::local_accessor<float, 1> part;    // [NG][G][PR]: q.k per 64-dim group
-    sycl::local_accessor<float, 1> pr;      // [G][PR]: p
+    sycl::local_accessor<float, 1> part;    // [NG][GH][PR]: q.k per 64-dim group
+    sycl::local_accessor<float, 1> pr;      // [GH][PR]: p
     sycl::local_accessor<float, 1> vs;      // [NG][CH]: V's scales
     sycl::local_accessor<int, 1> valid;     // [CH]: the cell has a pool row
     sycl::local_accessor<uint32_t, 1> vq;   // [NG][CH][VR]: a sub-group's V codes of its group, a row a cell
@@ -3044,7 +3044,7 @@ struct PromptAttnWmma {
         const int t = (int) it.get_local_id(1), g = (int) sg.get_group_linear_id();
         const int lane = (int) sg.get_local_linear_id(), col = lane & 15, hf = lane >> 4;
         const int dim0 = g * 64;
-        const int64_t n_head = n_kv * G;
+        const int64_t n_head = n_kv * GH;
         // FP16 hi + lo and the FP16 scales through the conversion instructions: PromptAttn::split's integer round
         // trip (for Intel's compiler, which took x - half(x) for zero) and f32_from_f16 were branches and loops here
         // (qsa_prompt_attn_parity sees a lo that came out zero: the products would keep FP16's 11 bits)
@@ -3054,24 +3054,24 @@ struct PromptAttnWmma {
             lo.v[e] = (_Float16) (x - (float) h);
         };
         const auto h2f = [](uint16_t b) { return (float) sycl::bit_cast<_Float16>(b); };
-        const float* qp = qv + qi * n_head * HD + kvh * G * HD;
-        float* out = attn + qi * n_head * HD + kvh * G * HD;
+        const float* qp = qv + qi * n_head * HD + kvh * GH * HD;
+        float* out = attn + qi * n_head * HD + kvh * GH * HD;
         const int32_t* sel = ids + qi * cap;
         const int n = steps[qi * kStepCount + kStepWidth];
 
         float qm = 0.0f;
-        for (int i = t; i < G * HD; i += pw::WG) qm = sycl::fmax(qm, sycl::fabs(qp[i]));
+        for (int i = t; i < GH * HD; i += pw::WG) qm = sycl::fmax(qm, sycl::fabs(qp[i]));
         qm = sycl::reduce_over_group(grp, qm, sycl::maximum<float>());
         const int qe = qm > 0.0f ? (int) ((sycl::bit_cast<uint32_t>(qm) >> 23) & 0xFF) - 126 : 0;
         const float qup = sycl::ldexp(1.0f, 14 - qe), qdown = sycl::ldexp(scale_log2, qe - 14);
-        // q's A fragments of this sub-group's 64 dims: row col (heads 12-15 zero), its KN dims of each 16
+        // q's A fragments of this sub-group's 64 dims: row col (heads GH-15 zero), its KN dims of each 16
         MA qa[4], qb[4];
         for (int kk = 0; kk < 4; ++kk)
             for (int e = 0; e < KN; ++e) {
-                const float x = col < G ? qp[(size_t) col * HD + dim0 + kk * 16 + hf * KOFF + e] * qup : 0.0f;
+                const float x = col < GH ? qp[(size_t) col * HD + dim0 + kk * 16 + hf * KOFF + e] * qup : 0.0f;
                 split(x, qa[kk], qb[kk], e);
             }
-        if (t < G) { mrow[t] = NEG_INF; lsum[t] = 0.0f; }
+        if (t < GH) { mrow[t] = NEG_INF; lsum[t] = 0.0f; }
         W::C acc[4];
         for (int j = 0; j < 4; ++j) W::fill(sg, acc[j], 0.0f);
 
@@ -3160,19 +3160,19 @@ struct PromptAttnWmma {
                 }
                 for (int e = 0; e < 8; ++e) {
                     const int r = W::row_of(hf, e);
-                    if (r < G) part[((size_t) g * G + r) * PR + nt * 16 + col] = s.v[e] * d.ksc[nt];
+                    if (r < GH) part[((size_t) g * GH + r) * PR + nt * 16 + col] = s.v[e] * d.ksc[nt];
                 }
             }
             sycl::group_barrier(grp);
             // online softmax as PromptAttnMma's: row t / 8, 4 cells each, 8 neighbouring lanes a row; the padding rows'
-            // sub-group (t >= 96) skips whole
-            if (t < G * 8) {
+            // sub-group skips whole
+            if (t < GH * 8) {
                 constexpr int PER = CH / 8;
                 const int r = t / 8, sub = t % 8;
                 float x[PER], mxv = NEG_INF;
                 for (int j = 0; j < PER; ++j) {
                     const int c = sub * PER + j;
-                    const auto pt = [&](int gg) { return part[((size_t) gg * G + r) * PR + c]; };
+                    const auto pt = [&](int gg) { return part[((size_t) gg * GH + r) * PR + c]; };
                     const float sc = ((pt(0) + pt(1)) + pt(2)) + pt(3);
                     x[j] = valid[c] ? sc * qdown : NEG_INF;
                     mxv = sycl::fmax(mxv, x[j]);
@@ -3206,7 +3206,7 @@ struct PromptAttnWmma {
                 const int cb = ks * 16 + hf * KOFF;   // this lane's KN cells
                 MA ph, pl;
                 for (int e = 0; e < KN; ++e) {
-                    const float w = col < G ? pr[(size_t) col * PR + cb + e] * (vs[g * CH + cb + e] * vup) : 0.0f;
+                    const float w = col < GH ? pr[(size_t) col * PR + cb + e] * (vs[g * CH + cb + e] * vup) : 0.0f;
                     split(w, ph, pl, e);
                 }
                 for (int j = 0; j < 4; ++j) {
@@ -3219,7 +3219,7 @@ struct PromptAttnWmma {
             float a[8];
             for (int e = 0; e < 8; ++e) {
                 const int r = W::row_of(hf, e);
-                a[e] = r < G ? alpha[r] : 0.0f;
+                a[e] = r < GH ? alpha[r] : 0.0f;
             }
             for (int j = 0; j < 4; ++j)
                 for (int e = 0; e < 8; ++e) acc[j].v[e] = sycl::fma(acc[j].v[e], a[e], tmp[j].v[e] * unit);
@@ -3237,7 +3237,7 @@ struct PromptAttnWmma {
         sycl::group_barrier(grp);   // lsum's start where the selection is empty (else the last chunk's barrier did)
         for (int e = 0; e < 8; ++e) {
             const int r = W::row_of(hf, e);
-            if (r >= G) continue;
+            if (r >= GH) continue;
             const float l = lsum[r], inv = l > 0.0f ? 1.0f / l : 0.0f;
             for (int j = 0; j < 4; ++j) out[(size_t) r * HD + dim0 + j * 16 + col] = acc[j].v[e] * inv;
         }
@@ -3246,19 +3246,20 @@ struct PromptAttnWmma {
 };
 
 // the work-group's local memory, as launch_wmma allocates it
+template<int GH = G>
 constexpr size_t wmma_local_bytes() {
-    return ((size_t) NG * G * pw::PR + (size_t) G * pw::PR + (size_t) NG * pw::CH + (size_t) 3 * 16) * 4 + (size_t) pw::CH * 4 +
+    return ((size_t) NG * GH * pw::PR + (size_t) GH * pw::PR + (size_t) NG * pw::CH + (size_t) 3 * 16) * 4 + (size_t) pw::CH * 4 +
            (size_t) NG * pw::CH * pw::VR * 4;
 }
 
-template<int I4R_BITS = 0>
+template<int I4R_BITS = 0, int GH = G>
 sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
                         int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q) {
     const float scale_log2 = 1.4426950408889634f / std::sqrt((float) HD);
     return q.submit([&](sycl::handler& h) {
-        PromptAttnWmma<I4R_BITS> k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
-                         sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * G * pw::PR), h),
-                         sycl::local_accessor<float, 1>(sycl::range<1>((size_t) G * pw::PR), h),
+        PromptAttnWmma<I4R_BITS, GH> k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
+                         sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * GH * pw::PR), h),
+                         sycl::local_accessor<float, 1>(sycl::range<1>((size_t) GH * pw::PR), h),
                          sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * pw::CH), h),
                          sycl::local_accessor<int, 1>(sycl::range<1>(pw::CH), h),
                          sycl::local_accessor<uint32_t, 1>(sycl::range<1>((size_t) NG * pw::CH * pw::VR), h),
@@ -3664,7 +3665,7 @@ struct Smem {
 }
 }  // namespace pv3
 
-template<int I4R_BITS = 0>
+template<int I4R_BITS = 0, int GH = G>
 struct PromptAttnPtx3 {
     [[maybe_unused]] static constexpr int CH = pv3::CH, THREADS = pm::WG;
     const float* q;
@@ -3693,9 +3694,9 @@ struct PromptAttnPtx3 {
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
         const int qi = (int) it.get_group(0), kvh = (int) it.get_group(1);
-        const int n_head = (int) n_kv * G;
-        const float* qp = q + (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-        float* out = attn + (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+        const int n_head = (int) n_kv * GH;
+        const float* qp = q + (size_t) qi * n_head * HD + (size_t) kvh * GH * HD;
+        float* out = attn + (size_t) qi * n_head * HD + (size_t) kvh * GH * HD;
         const int32_t* sel = ids + (size_t) qi * cap;
         const int n = steps[(size_t) qi * kStepCount + kStepWidth];
         const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
@@ -3718,7 +3719,7 @@ struct PromptAttnPtx3 {
                     #pragma unroll
                     for (int kh = 0; kh < 2; ++kh) {
                         sycl::float4 v(0.0f);
-                        if (row < G) v = *reinterpret_cast<const sycl::float4*>(qp + (size_t) row * HD + dim0 + (size_t) ks * 32 + (size_t) kh * 16 + (size_t) tig * 4);
+                        if (row < GH) v = *reinterpret_cast<const sycl::float4*>(qp + (size_t) row * HD + dim0 + (size_t) ks * 32 + (size_t) kh * 16 + (size_t) tig * 4);
                         #pragma unroll
                         for (int e = 0; e < 4; ++e) {
                             x[rh][ks][kh][e] = v[e];
@@ -3828,7 +3829,7 @@ struct PromptAttnPtx3 {
                 const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
                 S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
                 S.part[warp][gid][c + 1] = join3(ch[1], cl[1], cm[1]) * qinv[0] * s1;
-                if (gid + 8 < G) {
+                if (gid + 8 < GH) {
                     S.part[warp][gid + 8][c] = join3(ch[2], cl[2], cm[2]) * qinv[1] * s0;
                     S.part[warp][gid + 8][c + 1] = join3(ch[3], cl[3], cm[3]) * qinv[1] * s1;
                 }
@@ -3837,8 +3838,8 @@ struct PromptAttnPtx3 {
             if (more) issue(r_nxt, 0);
             if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
             sycl::group_barrier(grp);
-            // online softmax over the four groups' sum (fixed order): rows 0-11, 8 work-items a row (warp 3 idles)
-            if (t < G * 8) {
+            // online softmax over the four groups' sum (fixed order): rows 0..(GH-1), 8 work-items a row
+            if (t < GH * 8) {
                 const int r = t >> 3, sub = t & 7;
                 float x[4], mxv = NEG_INF;
                 #pragma unroll
@@ -3883,7 +3884,7 @@ struct PromptAttnPtx3 {
                         const int row = gid + (r & 1) * 8, cb = (r >> 1) * 16 + tig * 4;
                         #pragma unroll
                         for (int e = 0; e < 4; ++e) {
-                            a[r][e] = row < G ? S.p[row][cb + e] * S.sc[warp][1][cb + e] : 0.0f;
+                            a[r][e] = row < GH ? S.p[row][cb + e] * S.sc[warp][1][cb + e] : 0.0f;
                             mx[r & 1] = sycl::fmax(mx[r & 1], a[r][e]);
                         }
                     }
@@ -3939,14 +3940,14 @@ struct PromptAttnPtx3 {
             cell_nn = cell_of((ci + 3) * CH + lane);
         }
         sycl::group_barrier(grp);
-        const float l0 = S.lsum[gid], l1 = gid + 8 < G ? S.lsum[gid + 8] : 0.0f;
+        const float l0 = S.lsum[gid], l1 = gid + 8 < GH ? S.lsum[gid + 8] : 0.0f;
         const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {   // column 2 tig is dim 16 tig + j, column 2 tig + 1 dim 16 tig + 8 + j
             const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
             out[(size_t) gid * HD + d0] = acc[j][0] * i0;
             out[(size_t) gid * HD + d1] = acc[j][1] * i0;
-            if (gid + 8 < G) {
+            if (gid + 8 < GH) {
                 out[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
                 out[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
             }
@@ -4160,6 +4161,59 @@ bool esimd_gqa_union(sycl::queue& queue, const float* q, const QsaAttnPools& poo
                                              ps, attn + q0 * nkv * GH * HD, nq, e))
             return false;
     }
+    return true;
+}
+
+// Single-query int8-TC (NVIDIA PTX sm_80+) / WMMA (AMD RDNA3/4) QSA prompt attention for non-G=12 GQA shapes
+// (e.g. GH=8 for Qwen4-35B-A3B): avoids the 2-query union + FP16 MMA overhead that regressed RTX 4070 (378 vs 184 ms).
+template<int GH>
+bool batch_gqa_fast(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                    const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+    static_assert(GH >= 8 && GH <= 16, "PromptAttnPtx3 / PromptAttnWmma require 8 <= GH <= 16");
+    if (n_q < MIN_Q_I8) return false;
+    auto& queue = core::Runtime::get().stream(stream);
+    if (has_form(queue.get_device(), MatrixForm::xmx_f16)) return false;
+    if (s.head_dim != HD || s.n_head != (int64_t) GH * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+        pools.k_tc != nullptr)
+        return false;
+    const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
+    static const bool ptx_on = [] {
+        const char* v = strata::env_get("PROMPT_ATTN_PTX");
+        return v == nullptr || v[0] != '0';
+    }();
+    static const bool imma_on = [] {
+        const char* v = strata::env_get("PROMPT_ATTN_IMMA");
+        return v == nullptr || v[0] != '0';
+    }();
+    static const bool wmma_on = [] {
+        const char* v = strata::env_get("PROMPT_ATTN_WMMA");
+        return v == nullptr || v[0] != '0';
+    }();
+    const int64_t nkv = s.n_head_kv, ps = s.page_size;
+    sycl::event e;
+    if (pools.k_i4r != nullptr) {
+        if (!pools.v_i4r || !kv_i4r_bits_ok(pools.i4r_bits)) return false;
+        if (ptx_on && imma_on && slm >= sizeof(pv3::Smem) && ptx_attn_built(queue))
+            e = pools.i4r_bits == 6
+                    ? launch_ptx<PromptAttnPtx3<6, GH>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
+                    : launch_ptx<PromptAttnPtx3<4, GH>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+        else if (wmma_on && has_form(queue.get_device(), MatrixForm::wmma) && slm >= wmma_local_bytes<GH>())
+            e = pools.i4r_bits == 6 ? launch_wmma<6, GH>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
+                                    : launch_wmma<4, GH>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+        else
+            return false;
+    } else if (pools.k_q != nullptr && pools.v_q4 == nullptr && pools.v_q != nullptr && pools.k_scale != nullptr &&
+               pools.v_scale != nullptr) {
+        if (ptx_on && imma_on && slm >= sizeof(pv3::Smem) && ptx_attn_built(queue))
+            e = launch_ptx<PromptAttnPtx3<0, GH>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+        else if (wmma_on && has_form(queue.get_device(), MatrixForm::wmma) && slm >= wmma_local_bytes<GH>())
+            e = launch_wmma<0, GH>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+        else
+            return false;
+    } else {
+        return false;
+    }
+    if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
     return true;
 }
 
@@ -4418,6 +4472,10 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
     if (s.n_head == 6 * s.n_head_kv)
         return sel::batch_gqa_xmx<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream) ||
                sel::batch_gqa<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
+    if (s.n_head == 8 * s.n_head_kv)
+        return sel::batch_gqa_xmx<8, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream) ||
+               sel::batch_gqa_fast<8>(q, pools, ids, steps, cap, s, attn, n_q, stream) ||
+               sel::batch_gqa<8, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     return sel::batch(q, pools, ids, steps, cap, s, attn, n_q, stream, scratch, scratch_bytes);
 }
 

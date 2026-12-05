@@ -2356,7 +2356,8 @@ size_t prompt_attn_esimd_gqa_union_slm() { return EsimdGqaUnionAttn<3, 3, 6, 4, 
 bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* uids,
                                  const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
                                  int g_heads, int64_t page_size, float* attn, int64_t n_q, sycl::event& e) {
-    if ((g_heads != 4 && g_heads != 6) || n_q <= 0 || page_size <= 0 || (page_size & (page_size - 1)) != 0 ||
+    if ((g_heads != 4 && g_heads != 6 && g_heads != 8) || n_q <= 0 || page_size <= 0 ||
+        (page_size & (page_size - 1)) != 0 ||
         q.get_device().get_info<sycl::info::device::local_mem_size>() < prompt_attn_esimd_gqa_union_slm())
         return false;
     const int i4r_bits = pools.k_i4r != nullptr ? pools.i4r_bits : 0;
@@ -2385,7 +2386,8 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
         }
     };
     if (g_heads == 4) dispatch(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
-    else dispatch(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
+    else if (g_heads == 6) dispatch(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
+    else dispatch(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
     return true;
 }
 

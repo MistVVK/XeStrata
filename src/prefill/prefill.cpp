@@ -1176,9 +1176,12 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
     if (!strata::kernels::flash_attn_select(q, pools, ids, steps, cap, shapes, out, n, stream, scratch, scratch_bytes))
         for (int64_t t = 0; t < n; t += batch) {
             const int64_t nb = std::min(batch, n - t);
-            strata::kernels::qsa_decode_attn_batch(q + t * q_width, pools, ids + t * cap,
-                                                   steps + t * strata::kernels::kStepCount, cap,
-                                                   shapes, scratch, out + t * q_width, nb, stream);
+            if (!strata::kernels::flash_attn_select(q + t * q_width, pools, ids + t * cap,
+                                                    steps + t * strata::kernels::kStepCount, cap, shapes,
+                                                    out + t * q_width, nb, stream, scratch, scratch_bytes))
+                strata::kernels::qsa_decode_attn_batch(q + t * q_width, pools, ids + t * cap,
+                                                       steps + t * strata::kernels::kStepCount, cap,
+                                                       shapes, scratch, out + t * q_width, nb, stream);
         }
     if (pools.k_i4r != nullptr) strata::kernels::fwht_i4r(out, n * shapes.n_head, (int) shapes.head_dim, true, stream);
     else if (rotate) strata::kernels::fwht256_inplace_cuda(out, n * shapes.n_head, stream);
