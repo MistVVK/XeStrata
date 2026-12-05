@@ -13,6 +13,8 @@
 // 32K prefill 2,137 tok/s with it and without, IGC 2.41.9, 2026-10-22), and since intel/llvm v7.2.0 IGC 2.28 does
 // not build a kernel with it ("Failed to resolve matrix prefetch pointer type").
 #include "strata/kernels/xmx_gemm.hpp"
+#include "strata/core/gpu.hpp"
+#include "strata/core/graph.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/per_device.hpp"
 #include "dp4a_gemm.hpp"
@@ -31,6 +33,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <string>
 
 namespace strata::kernels {
@@ -195,6 +199,36 @@ struct GroupedKernel {
         if (tm * WM >= rows) return;   // the expert has fewer rows than the launch allows for
         tile_any<sycl::half, WM, WN>(sg, (int) sg.get_group_linear_id(), X + row0 * K, W + ex * w_stride,
                                      Y + row0 * N, rows, N, K, N, tm * WM, tn * WN, 0, K);
+#endif
+    }
+    STRATA_XMX_PROPERTIES
+};
+
+template<int WM, int WN>
+struct GroupedIndirectKernel {
+    const sycl::half* X;
+    const sycl::half* W;
+    float* Y;
+    const int32_t* bounds;
+    const uint32_t* tile_map;
+    const uint32_t* tile_cnt;
+    int64_t w_stride, nN, N, K, num_wgs;
+    void operator()(sycl::nd_item<1> it) const {
+#if STRATA_DEVICE_NOT_INTEL
+        (void) it;
+#else
+        const auto sg = it.get_sub_group();
+        const int sg_id = (int) sg.get_group_linear_id();
+        const int64_t total_work = (int64_t) (*tile_cnt) * nN;
+        for (int64_t wi = (int64_t) it.get_group(0); wi < total_work; wi += num_wgs) {
+            const uint32_t ent = tile_map[wi / nN];
+            const int64_t ex = (int64_t) (ent >> 20);
+            const int64_t tm = (int64_t) (ent & 0xfffffu);
+            const int64_t tn = wi % nN;
+            const int64_t row0 = bounds[ex], rows = bounds[ex + 1] - row0;
+            tile_any<sycl::half, WM, WN>(sg, sg_id, X + row0 * K, W + ex * w_stride, Y + row0 * N, rows, N, K, N,
+                                         tm * WM, tn * WN, 0, K);
+        }
 #endif
     }
     STRATA_XMX_PROPERTIES
@@ -439,6 +473,93 @@ sycl::event launch_grouped(sycl::queue& q, const uint16_t* X, const uint16_t* W,
 }
 
 template<int WM, int WN>
+sycl::event launch_grouped_indirect(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
+                                    const int32_t* bounds, const uint32_t* tile_map, const uint32_t* tile_cnt,
+                                    int64_t max_tiles, int64_t N, int64_t K) {
+    constexpr int NSG = (WM / MS) * (WN / NS);
+    const int64_t nN = (N + WN - 1) / WN;
+    const int64_t cu = std::max<int64_t>(1, (int64_t) q.get_device().get_info<sycl::info::device::max_compute_units>());
+    const int64_t num_wgs = std::min<int64_t>(max_tiles * nN, std::max<int64_t>(cu * 8, 256));
+    return q.parallel_for(
+        sycl::nd_range<1>((size_t) (num_wgs * NSG * 16), (size_t) NSG * 16),
+        GroupedIndirectKernel<WM, WN>{reinterpret_cast<const sycl::half*>(X), reinterpret_cast<const sycl::half*>(W), Y,
+                                      bounds, tile_map, tile_cnt, w_stride, nN, N, K, num_wgs});
+}
+
+struct GroupedTileMapBuf {
+    ~GroupedTileMapBuf() {
+        if (entries != nullptr) {
+            gpu::free(entries);
+            core::graph_epoch_bump();
+        }
+        if (count != nullptr) {
+            gpu::free(count);
+            core::graph_epoch_bump();
+        }
+    }
+    std::mutex mu;
+    uint32_t* entries = nullptr;
+    uint32_t* count = nullptr;
+    int64_t cap = 0;
+    const int32_t* last_bounds = nullptr;
+    int last_G = 0;
+    int last_wm = 0;
+};
+
+struct BuildGroupedTiles {
+    const int32_t* bounds;
+    int G, wm;
+    uint32_t* entries;
+    uint32_t* count;
+    uint32_t cap;
+    void operator()(sycl::nd_item<1> it) const {
+        if (it.get_local_id(0) != 0) return;
+        uint32_t total = 0;
+        for (int e = 0; e < G; ++e) {
+            const int rows = bounds[e + 1] - bounds[e];
+            const int nt = rows > 0 ? (rows + wm - 1) / wm : 0;
+            for (int tm = 0; tm < nt && total < cap; ++tm)
+                entries[total++] = (static_cast<uint32_t>(e) << 20) | static_cast<uint32_t>(tm);
+        }
+        *count = total;
+    }
+};
+
+bool ensure_grouped_tile_map(sycl::queue& q, int64_t need, const int32_t* bounds, int G, int wm, bool reuse_tiles,
+                             uint32_t*& entries_out, uint32_t*& count_out, bool& need_build) {
+    static core::PerDevice<std::shared_ptr<GroupedTileMapBuf>> per_dev;
+    GroupedTileMapBuf& b = *per_dev.get(q.get_device(), [] { return std::make_shared<GroupedTileMapBuf>(); });
+    std::lock_guard<std::mutex> lock(b.mu);
+    if (b.count == nullptr) {
+        if (!gpu::alloc_device(&b.count, sizeof(uint32_t))) return false;
+    }
+    if (b.entries == nullptr || b.cap < need) {
+        const int64_t alloc_n = std::max<int64_t>(need, std::max<int64_t>(b.cap * 2, 1024));
+        uint32_t* p = nullptr;
+        if (!gpu::alloc_device(&p, (size_t) alloc_n * sizeof(uint32_t))) return false;
+        if (b.entries != nullptr) {
+            q.wait();
+            gpu::free(b.entries);
+            core::graph_epoch_bump();
+        }
+        b.entries = p;
+        b.cap = alloc_n;
+        b.last_bounds = nullptr;
+        b.last_G = 0;
+        b.last_wm = 0;
+    }
+    need_build = !(reuse_tiles && b.last_bounds == bounds && b.last_G == G && b.last_wm == wm);
+    if (need_build) {
+        b.last_bounds = bounds;
+        b.last_G = G;
+        b.last_wm = wm;
+    }
+    entries_out = b.entries;
+    count_out = b.count;
+    return true;
+}
+
+template<int WM, int WN>
 bool grouped_wg_fits(sycl::queue& q) {
     static core::PerDevice<bool> per_device;
     return per_device.get(q.get_device(), [&q] {
@@ -503,6 +624,86 @@ void xmx_gemm_grouped(const uint16_t* X, const uint16_t* W, int64_t w_stride, fl
         e = launch_grouped<128, 256>(q, X, W, w_stride, Y, bounds, G, max_rows, N, K);
     }
     finish(stream, e, "xmx_gemm_grouped");
+}
+
+void xmx_gemm_grouped_indirect(const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
+                               const int32_t* bounds, int G, int64_t total_rows_cap, int64_t avg_rows, int64_t N,
+                               int64_t K, void* stream, bool reuse_tiles) {
+    if (G <= 0 || total_rows_cap <= 0) return;
+    if (!xmx_gemm_ok(X, W, Y, N, K, N) || (w_stride * 2) % 64 != 0)
+        throw core::DeviceError("xmx_gemm_grouped_indirect: shape " + std::to_string(N) + " x " + std::to_string(K));
+    auto& q = core::Runtime::get().stream(stream);
+    const int64_t eff_avg = std::max<int64_t>(avg_rows, 1);
+    if (xe::mma_usable(q, false) && (xe::mma_forced() || !use_xmx(XmxType::f16))) {
+        const int wm = xe::mma_gemm_grouped_wm(q, eff_avg);
+        const int64_t max_tiles = (int64_t) G + total_rows_cap / wm;
+        uint32_t* tile_map = nullptr;
+        uint32_t* tile_cnt = nullptr;
+        bool need_build = true;
+        if (!ensure_grouped_tile_map(q, max_tiles, bounds, G, wm, reuse_tiles, tile_map, tile_cnt, need_build))
+            throw core::DeviceError("xmx_gemm_grouped_indirect: tile map allocation failed");
+        if (need_build) {
+            q.parallel_for(sycl::nd_range<1>(1, 1),
+                           BuildGroupedTiles{bounds, G, wm, tile_map, tile_cnt, (uint32_t) max_tiles});
+        }
+        sycl::event e;
+        bool launched = false;
+        try {
+            e = xe::mma_gemm_grouped_indirect(q, X, W, w_stride, Y, bounds, G, eff_avg, N, K, tile_map, tile_cnt,
+                                              max_tiles);
+            launched = true;
+        } catch (const sycl::exception& ex) {
+            if (use_xmx(XmxType::f16) || !xe::mma_on_launch_error(q.get_device(), false, ex.what())) throw;
+        }
+        if (launched) {
+            finish(stream, e, "xmx_gemm_grouped_indirect");
+            return;
+        }
+    }
+    if (!use_xmx(XmxType::f16)) {
+        finish(stream, xe::dp4a_gemm_grouped(q, X, W, w_stride, Y, bounds, G, total_rows_cap, N, K),
+               "xmx_gemm_grouped_indirect");
+        return;
+    }
+    static const bool large_m_on = strata::env_auto("MOE_LARGE_M") != 0;
+    int wm = 128;
+    int wn = 256;
+    if (large_m_on) {
+        if (eff_avg <= 32) {
+            wm = 32;
+            wn = N >= 128 ? 128 : 64;
+        } else if (eff_avg <= 64) {
+            wm = 64;
+            wn = N >= 128 ? 128 : 64;
+        } else if (eff_avg >= 256 && N >= 512 && grouped_wg_fits<256, 256>(q)) {
+            wm = 256;
+            wn = 256;
+        }
+    }
+    const int64_t max_tiles = (int64_t) G + total_rows_cap / wm;
+    uint32_t* tile_map = nullptr;
+    uint32_t* tile_cnt = nullptr;
+    bool need_build = true;
+    if (!ensure_grouped_tile_map(q, max_tiles, bounds, G, wm, reuse_tiles, tile_map, tile_cnt, need_build))
+        throw core::DeviceError("xmx_gemm_grouped_indirect: tile map allocation failed");
+    if (need_build) {
+        q.parallel_for(sycl::nd_range<1>(1, 1),
+                       BuildGroupedTiles{bounds, G, wm, tile_map, tile_cnt, (uint32_t) max_tiles});
+    }
+    sycl::event e;
+    if (wm == 32 && wn == 128)
+        e = launch_grouped_indirect<32, 128>(q, X, W, w_stride, Y, bounds, tile_map, tile_cnt, max_tiles, N, K);
+    else if (wm == 32)
+        e = launch_grouped_indirect<32, 64>(q, X, W, w_stride, Y, bounds, tile_map, tile_cnt, max_tiles, N, K);
+    else if (wm == 64 && wn == 128)
+        e = launch_grouped_indirect<64, 128>(q, X, W, w_stride, Y, bounds, tile_map, tile_cnt, max_tiles, N, K);
+    else if (wm == 64)
+        e = launch_grouped_indirect<64, 64>(q, X, W, w_stride, Y, bounds, tile_map, tile_cnt, max_tiles, N, K);
+    else if (wm == 256)
+        e = launch_grouped_indirect<256, 256>(q, X, W, w_stride, Y, bounds, tile_map, tile_cnt, max_tiles, N, K);
+    else
+        e = launch_grouped_indirect<128, 256>(q, X, W, w_stride, Y, bounds, tile_map, tile_cnt, max_tiles, N, K);
+    finish(stream, e, "xmx_gemm_grouped_indirect");
 }
 
 namespace {

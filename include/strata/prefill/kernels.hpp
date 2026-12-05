@@ -100,6 +100,9 @@ void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* s
                   int n_embd = 2560, int n_ff = 640);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream, int64_t width = 640);
+/// Device-bounded swiglu_interleaved over rows [bounds[0], bounds[G]) (zero host sync, bit-exact with swiglu_interleaved).
+void swiglu_interleaved_range(const float* gu, uint16_t* h16, const int32_t* bounds, int G, void* stream,
+                              int64_t width = 640);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, n rows of `width`: Qwen3.8's
 /// 640, qwen35moe's 512; the image engine's blocks), FP16's range saturated; g's and u's rows `ld` apart (0: width),
 /// h16's width apart

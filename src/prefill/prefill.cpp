@@ -4282,7 +4282,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const strata::kernels::cpu::ExpertLayout& lay_c = strata::kernels::cpu::expert_layout();
                     const int64_t n_exp = m.g->n_expert;
                     const bool gpu_group_on = strata::kernels::moe_route_gpu_enabled();
-                    bool layer_all_res = !stream_all && !m.latent_ && !helper_ && m.host_res != nullptr && m.cache != nullptr;
+                    bool layer_all_res = (!stream_all || seq_start[sidx] == seq_start[sidx + 1]) &&
+                                         !m.latent_ && !helper_ && m.host_res != nullptr && m.cache != nullptr;
                     if (layer_all_res) {
                         for (int64_t e = 0; e < n_exp; ++e) {
                             if (m.host_res[(size_t) l * (size_t) n_exp + (size_t) e] < 0) {
@@ -4300,6 +4301,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         strata::env_get("DBG_NAN") == nullptr &&
                         (mmq_plan().int8_below == INT64_MAX ||
                          T * K < mmq_plan().int8_below * std::min<int64_t>(n_exp, std::max<int64_t>(T * K, 1)));
+                    const bool all_res_f16_ok =
+                        !all_res_mmq_ok && gpu_group_on && layer_all_res && lay_c.native && !lay_c.mixed() &&
+                        !lay_c.fmt.empty() && !m.cpu_pend && !m.pend_wall &&
+                        strata::kernels::has_form(strata::kernels::MatrixForm::f16_grouped) &&
+                        !prefill_fp32_ref_enabled() && !Gemm::llm_fp8(m.cs, false) &&
+                        m.Xs != nullptr && m.Hh != nullptr && m.dq_gu != nullptr && m.dq_d != nullptr &&
+                        lay_c.fmt[(size_t) l].tail_off == 0 && !lay_c.fmt[(size_t) l].had_gu &&
+                        !lay_c.fmt[(size_t) l].had_d && !strata::kernels::cpu::native_mixed_gu(lay_c.fmt[(size_t) l]) &&
+                        lay_c.fmt[(size_t) l].has_gate && lay_c.fmt[(size_t) l].n_embd % 256 == 0 &&
+                        strata::env_get("DBG_NAN") == nullptr &&
+                        strata::kernels::xmx_gemm_ok(m.Xs, m.dq_gu, m.GU, FF2, N, FF2) &&
+                        strata::kernels::xmx_gemm_ok(m.Hh, m.dq_d, m.Dm, N, FF, N) &&
+                        (GU_ELEMS * 2) % 64 == 0 && (D_ELEMS * 2) % 64 == 0;
+                    auto can_defer_combine = [&]() -> bool {
+                        static const bool dbg_nan_env = strata::env_get("DBG_NAN") != nullptr;
+                        const bool next_exists_e = (sidx + 1 < loop_plan.size());
+                        const int64_t nl_e = next_exists_e ? loop_plan[sidx + 1].layer : LE;
+                        const bool loop_mat_e = loop_on && stp.materialize_after;
+                        const bool has_mlp_lora_e =
+                            loop_on && la.dual_coda && la.has_lora(pass, l, strata::kernels::flash_loop::Target::Mlp);
+                        const bool steered_e = strata::kernels::cvec().covers(l);
+                        return expert_stream_overlap_enabled() && hc_fuse && m.xn16_disjoint && !dbg_nan_env &&
+                               !steered_e && !loop_mat_e && !has_mlp_lora_e && !strata::kernels::cvec().covers_block_out(l) &&
+                               next_exists_e && !(nl_e == 1 && ple_on) && K >= 1 && K <= 15;
+                    };
                     // E1 Fast Path 1: All experts of layer l are resident -> pure GPU grouping + compact run-map MMQ
                     // with ZERO per-layer host sync / D2H / H2D.
                     if (all_res_mmq_ok && m.ensure_gpu_grp_bufs(n_exp) && m.ensure_gpu_res_wtab(m.g->n_layers, n_exp) &&
@@ -4333,8 +4359,51 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         dn.rows = nr; dn.dst = m.Dm; dn.ld_dst = ew; dn.wtab = layer_wtab; dn.woff = f.down_off;
                         m.mmq_ctx->run(dn, m.cs);
                         stats_.experts_resident += n_exp;
-                        pt.mark(kPfCombine, cs);
-                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K, (int) N);
+                        if (can_defer_combine()) {
+                            combine_deferred = true;
+                        } else {
+                            pt.mark(kPfCombine, cs);
+                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K, (int) N);
+                        }
+                    } else if (all_res_f16_ok && m.ensure_gpu_grp_bufs(n_exp) &&
+                               m.ensure_gpu_res_wtab(m.g->n_layers, n_exp)) {
+                        // E1 Fast Path 1b: All experts of layer l are resident on the FP16 path -> pure GPU grouping +
+                        // batched FP16 dequant + compact tile-map grouped GEMM with ZERO per-layer host sync.
+                        const auto& f = lay_c.fmt[(size_t) l];
+                        const int64_t nr = T * K;
+                        const int64_t avg_rows = std::max<int64_t>(1, (nr + n_exp - 1) / n_exp);
+                        const int G = std::min<int>(g_expert_group, strata::kernels::kIqDequantBatchMax);
+                        const uint8_t* const* layer_wtab = m.gpu_res_wtab_dev + l * n_exp;
+                        strata::kernels::moe_route_lists(m.ids, nullptr, T, K, n_exp, m.bounds_dev, m.src_dev, nullptr,
+                                                         m.gpu_grp_cur_dev, m.cs, m.slot_dev, nullptr,
+                                                         m.gpu_routed_acc_dev + l * n_exp);
+                        m.gpu_routed_acc_dirty = true;
+                        pt.mark(kPfGather, cs);
+                        gather_rows16(m.mixed_h, m.src_dev, m.Xs, nr, N, m.cs);
+                        if (pt.coarse) pt.mark(kPfDequant, cs);
+                        for (int64_t e0 = 0; e0 < n_exp; e0 += G) {
+                            const int g = (int) std::min<int64_t>(G, n_exp - e0);
+                            if (!pt.coarse) pt.mark(kPfDequant, cs);
+                            strata::kernels::iq_dequant_experts_f16_batch(
+                                f.gu_type, f.d_type, layer_wtab + e0, g, f.up_off, f.down_off, f.n_ff, f.n_embd,
+                                m.dq_gu, GU_ELEMS, m.dq_d, D_ELEMS, m.bounds_dev + e0, m.cs);
+                            if (!pt.coarse) pt.mark(kPfGemmGU, cs);
+                            strata::kernels::xmx_gemm_grouped_indirect(m.Xs, m.dq_gu, GU_ELEMS, m.GU,
+                                                                       m.bounds_dev + e0, g, nr, avg_rows, FF2, N,
+                                                                       m.cs);
+                            swiglu_interleaved_range(m.GU, m.Hh, m.bounds_dev + e0, g, m.cs, FF);
+                            if (!pt.coarse) pt.mark(kPfGemmD, cs);
+                            strata::kernels::xmx_gemm_grouped_indirect(m.Hh, m.dq_d, D_ELEMS, m.Dm, m.bounds_dev + e0,
+                                                                       g, nr, avg_rows, N, FF, m.cs,
+                                                                       /*reuse_tiles=*/true);
+                        }
+                        stats_.experts_resident += n_exp;
+                        if (can_defer_combine()) {
+                            combine_deferred = true;
+                        } else {
+                            pt.mark(kPfCombine, cs);
+                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K, (int) N);
+                        }
                     } else {
                     // E1 Fast Path 2 (mixed resident/offloaded): GPU histogram transfers only (E+1) ints D2H instead
                     // of T*K, and GPU scatter writes src_dev/slot_dev from E offsets H2D instead of 2*T*K.
@@ -4582,8 +4651,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         int64_t order_rows = 0;
                         for (const int32_t e : order) order_rows += m.cnt[(size_t) e];
                         const bool few_rows = order_rows <= kSortMeanRows * (int64_t) order.size();
-                        if (group_sort && use_mmq && nf == 0 && m.host_res && m.cache && order.size() > (size_t) MMQ_GROUP &&
-                            ((group_sort_mixed() && few_rows && stream_all) ||
+                        if (group_sort && nf == 0 && m.host_res && m.cache &&
+                            order.size() > (size_t) (use_mmq ? MMQ_GROUP : g_expert_group) &&
+                            ((use_mmq && group_sort_mixed() && few_rows && stream_all) ||
                              std::all_of(order.begin(), order.end(), [&](int32_t e) {
                                  return m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                              }))) {
@@ -5367,6 +5437,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // dequantize into the group's slot q; the group's products once it is full (or the last)
                             const int G = g_expert_group, q = (int) ((j - nf) % (size_t) G);   // groups from nf on
                             uint16_t *gu16 = m.dq_gu + q * GU_ELEMS, *d16 = m.dq_d + q * D_ELEMS;
+                            // Batch consecutive resident native experts within a group into one dequant launch.
+                            static const bool dq_fused = [] {
+                                const char* v = strata::env_get("PF_DQ_FUSED");
+                                return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+                            }();
                             if (lay.mixed()) {
                                 const auto& f = lay.format(l, order[j]);
                                 strata::kernels::Bih3R1q2Layer layer;
@@ -5377,11 +5452,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
-                                // STRATA_PF_DQ_FUSED=0: the two launches (upstream 75109596 fused them)
-                                static const bool dq_fused = [] {
-                                    const char* v = strata::env_get("PF_DQ_FUSED");
-                                    return v == nullptr || std::strtol(v, nullptr, 10) != 0;
-                                }();
                                 if (dq_fused) {
                                     strata::kernels::iq_dequant_expert_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
                                                                            f.n_embd, gu16, f.d_type, blob_dev + f.down_off,

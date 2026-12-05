@@ -213,6 +213,8 @@ struct Kernel {
     sycl::local_accessor<float, 1> cs;   // a TM x TN tile of Y a sub-group, on its way out (1 elem when unused)
     int64_t ldw = 0;                     // BKN: W's row stride
     int64_t gm_strip = 1;                // 2D L2/MALL strip height in M-tiles (0/1: M-first)
+    const uint32_t* tile_map = nullptr;  // indirect grouped: compact (ex << 20 | tm) list
+    const uint32_t* tile_cnt = nullptr;  // indirect grouped: active tile count in device memory
 
     // NVIDIA's shape (B column-major): the next step's rows are read into registers before this step's products and
     // stored to local memory after them.  stage() stores what it has just read, so each step waited on its loads
@@ -292,9 +294,19 @@ struct Kernel {
 #if STRATA_AMD_WMMA
             // RDNA3 and RDNA4: double-buffered XOR-swizzled LDS (1 barrier per K step, overlapping global fetches
             // for k0 + KC with WMMA compute on buf), accumulators straight to Y.
-            const int64_t g = (int64_t) it.get_group(0), ex = g / (tiles_m * tiles_n), r = g % (tiles_m * tiles_n);
-            int64_t wm0 = 0, wn0 = 0;
-            tile_coords(r, wm0, wn0);
+            int64_t ex = 0, wm0 = 0, wn0 = 0;
+            if (tile_map != nullptr) {
+                const int64_t g = (int64_t) it.get_group(0), ti = g / tiles_n;
+                if (ti >= (int64_t) (*tile_cnt)) return;
+                const uint32_t ent = tile_map[ti];
+                ex = (int64_t) (ent >> 20);
+                wm0 = (int64_t) (ent & 0xfffffu) * WM;
+                wn0 = (g % tiles_n) * WN;
+            } else {
+                const int64_t g = (int64_t) it.get_group(0);
+                ex = g / (tiles_m * tiles_n);
+                tile_coords(g % (tiles_m * tiles_n), wm0, wn0);
+            }
             const int64_t row0 = bounds ? bounds[ex] : 0, rows = bounds ? bounds[ex + 1] - row0 : T;
             if (wm0 >= rows) return;
             const int64_t kb = bounds ? 0 : ex * kslice, ke = bounds ? K : sycl::min(K, kb + kslice);
@@ -392,9 +404,19 @@ struct Kernel {
                 }
 #endif
         } else {
-            const int64_t g = (int64_t) it.get_group(0), ex = g / (tiles_m * tiles_n), r = g % (tiles_m * tiles_n);
-            int64_t wm0 = 0, wn0 = 0;
-            tile_coords(r, wm0, wn0);
+            int64_t ex = 0, wm0 = 0, wn0 = 0;
+            if (tile_map != nullptr) {
+                const int64_t g = (int64_t) it.get_group(0), ti = g / tiles_n;
+                if (ti >= (int64_t) (*tile_cnt)) return;
+                const uint32_t ent = tile_map[ti];
+                ex = (int64_t) (ent >> 20);
+                wm0 = (int64_t) (ent & 0xfffffu) * WM;
+                wn0 = (g % tiles_n) * WN;
+            } else {
+                const int64_t g = (int64_t) it.get_group(0);
+                ex = g / (tiles_m * tiles_n);
+                tile_coords(g % (tiles_m * tiles_n), wm0, wn0);
+            }
             const int64_t row0 = bounds ? bounds[ex] : 0, rows = bounds ? bounds[ex + 1] - row0 : T;
             if (wm0 >= rows) return;   // the whole work-group: this group of rows is shorter than the launch
             // without bounds, ex is the slice of K (run: a product split along K)
@@ -552,16 +574,20 @@ int64_t strip_height(int64_t tiles_m, int64_t tiles_n, int wm, bool grouped) {
 
 template<int S, typename E, bool ACC, bool GROUPED>
 sycl::event launch(sycl::queue& q, const E* X, const E* W, int64_t w_stride, float* Y, int64_t ldy,
-                   const int32_t* bounds, int G, int64_t T, int64_t N, int64_t K, int64_t kslice) {
+                   const int32_t* bounds, int G, int64_t T, int64_t N, int64_t K, int64_t kslice,
+                   const uint32_t* tile_map = nullptr, const uint32_t* tile_cnt = nullptr, int64_t max_tiles = 0) {
     using KT = Kernel<S, E, ACC, GROUPED>;
-    const int64_t tiles_m = (T + KT::WM - 1) / KT::WM, tiles_n = (N + KT::WN - 1) / KT::WN;
+    const int64_t tiles_m = tile_map != nullptr ? max_tiles : (T + KT::WM - 1) / KT::WM;
+    const int64_t tiles_n = (N + KT::WN - 1) / KT::WN;
     const int64_t gm = strip_height(tiles_m, tiles_n, KT::WM, GROUPED);
+    const size_t n_wgs = tile_map != nullptr ? (size_t) (max_tiles * tiles_n) : (size_t) (G * tiles_m * tiles_n);
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<E, 1> as(sycl::range<1>(KT::NBUF * KT::ASZ), h), bs(sycl::range<1>(KT::NBUF * KT::BSZ), h);
         sycl::local_accessor<float, 1> cs(sycl::range<1>(KT::CS_ELEMS), h);
         const size_t wg = (size_t) KT::NSG * KT::SG;
-        h.parallel_for(sycl::nd_range<1>((size_t) (G * tiles_m * tiles_n) * wg, wg),
-                       KT{X, W, w_stride, Y, ldy, bounds, T, N, K, tiles_m, tiles_n, kslice, as, bs, cs, 0, gm});
+        h.parallel_for(sycl::nd_range<1>(n_wgs * wg, wg),
+                       KT{X, W, w_stride, Y, ldy, bounds, T, N, K, tiles_m, tiles_n, kslice, as, bs, cs, 0, gm,
+                          tile_map, tile_cnt});
     });
 }
 
@@ -805,6 +831,59 @@ sycl::event mma_gemm(sycl::queue& q, bool bf16, const uint16_t* X, const uint16_
 sycl::event mma_gemm_grouped(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
                              const int32_t* bounds, int G, int64_t max_rows, int64_t N, int64_t K) {
     sycl::event e = by_shape<sycl::half>(shape(q, false), q, X, W, w_stride, Y, N, bounds, G, max_rows, N, K, false);
+    mark_launched(q.get_device(), 1);
+    return e;
+}
+
+namespace {
+template<int S>
+bool grouped_use_dense(const sycl::queue& q, int64_t avg_rows) {
+    static const bool large_m_on = strata::env_auto("MOE_LARGE_M") != 0;
+    return large_m_on && Kernel<S, sycl::half, false, false>::WM > Kernel<S, sycl::half, false, true>::WM &&
+           avg_rows >= Kernel<S, sycl::half, false, false>::WM && layout_fits<S, false>(q);
+}
+template<int S>
+int shape_grouped_wm(const sycl::queue& q, int64_t avg_rows) {
+    return grouped_use_dense<S>(q, avg_rows) ? Kernel<S, sycl::half, false, false>::WM
+                                             : Kernel<S, sycl::half, false, true>::WM;
+}
+template<int S>
+sycl::event launch_indirect_shape(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
+                                  const int32_t* bounds, int G, int64_t avg_rows, int64_t N, int64_t K,
+                                  const uint32_t* tile_map, const uint32_t* tile_cnt, int64_t max_tiles) {
+    const auto* x = reinterpret_cast<const sycl::half*>(X);
+    const auto* w = reinterpret_cast<const sycl::half*>(W);
+    if (grouped_use_dense<S>(q, avg_rows))
+        return launch<S, sycl::half, false, false>(q, x, w, w_stride, Y, N, bounds, G, avg_rows, N, K, K, tile_map,
+                                                   tile_cnt, max_tiles);
+    return launch<S, sycl::half, false, true>(q, x, w, w_stride, Y, N, bounds, G, avg_rows, N, K, K, tile_map, tile_cnt,
+                                              max_tiles);
+}
+}  // namespace
+
+int mma_gemm_grouped_wm(const sycl::queue& q, int64_t avg_rows) {
+    const int s = shape(q, false);
+    if (s == 0) return shape_grouped_wm<0>(q, avg_rows);
+    if (s == 1) return shape_grouped_wm<1>(q, avg_rows);
+    if (s == 2) return shape_grouped_wm<2>(q, avg_rows);
+    if (s == 3) return shape_grouped_wm<3>(q, avg_rows);
+    return shape_grouped_wm<4>(q, avg_rows);
+}
+
+sycl::event mma_gemm_grouped_indirect(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
+                                      const int32_t* bounds, int G, int64_t avg_rows, int64_t N, int64_t K,
+                                      const uint32_t* tile_map, const uint32_t* tile_cnt, int64_t max_tiles) {
+    const int s = shape(q, false);
+    sycl::event e = s == 0   ? launch_indirect_shape<0>(q, X, W, w_stride, Y, bounds, G, avg_rows, N, K, tile_map,
+                                                        tile_cnt, max_tiles)
+                    : s == 1 ? launch_indirect_shape<1>(q, X, W, w_stride, Y, bounds, G, avg_rows, N, K, tile_map,
+                                                        tile_cnt, max_tiles)
+                    : s == 2 ? launch_indirect_shape<2>(q, X, W, w_stride, Y, bounds, G, avg_rows, N, K, tile_map,
+                                                        tile_cnt, max_tiles)
+                    : s == 3 ? launch_indirect_shape<3>(q, X, W, w_stride, Y, bounds, G, avg_rows, N, K, tile_map,
+                                                        tile_cnt, max_tiles)
+                             : launch_indirect_shape<4>(q, X, W, w_stride, Y, bounds, G, avg_rows, N, K, tile_map,
+                                                        tile_cnt, max_tiles);
     mark_launched(q.get_device(), 1);
     return e;
 }

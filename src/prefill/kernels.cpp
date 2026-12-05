@@ -1391,6 +1391,29 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream,
         return kernels::rows16::swiglu(gu[r * w2 + 2 * k], gu[r * w2 + 2 * k + 1]);
     });
 }
+void swiglu_interleaved_range(const float* gu, uint16_t* h16, const int32_t* bounds, int G, void* stream,
+                              int64_t width) {
+    if (G <= 0 || bounds == nullptr) return;
+    const int64_t w = width > 0 ? width : 640;
+    const int64_t w2 = 2 * w;
+    auto& q = Q(stream);
+    const int64_t cu = std::max<int64_t>(1, (int64_t) q.get_device().get_info<sycl::info::device::max_compute_units>());
+    constexpr int64_t kWg = 256;
+    const int64_t n_wgs = std::clamp<int64_t>(cu * 4, 64, 1024);
+    const int64_t total_threads = n_wgs * kWg;
+    q.parallel_for(sycl::nd_range<1>((size_t) total_threads, (size_t) kWg), [=](sycl::nd_item<1> it) {
+        const int64_t r0 = bounds[0], r1 = bounds[G];
+        const int64_t n = r1 - r0;
+        if (n <= 0) return;
+        const int64_t total = n * w;
+        for (int64_t idx = (int64_t) it.get_global_linear_id(); idx < total; idx += total_threads) {
+            const int64_t r = r0 + idx / w, k = idx % w;
+            const float v = kernels::rows16::swiglu(gu[r * w2 + 2 * k], gu[r * w2 + 2 * k + 1]);
+            h16[r * w + k] =
+                kernels::rows16::f16_from_f32(sycl::isnan(v) ? v : sycl::fmin(sycl::fmax(v, -65504.f), 65504.f));
+        }
+    });
+}
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t width, int64_t ld) {
     if (n <= 0) return;
     if (ld <= 0 || ld == width) {   // one run of n x width values (a row index per value cost the shared expert 40%)

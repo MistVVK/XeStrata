@@ -55,6 +55,14 @@ sycl::event mma_gemm_kn(sycl::queue& q, const uint16_t* X, const uint16_t* W, in
 sycl::event mma_gemm_grouped(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
                              const int32_t* bounds, int G, int64_t max_rows, int64_t N, int64_t K);
 
+/// M tile height mma_gemm_grouped_indirect uses for `avg_rows` on `q`'s device (for sizing its device tile map).
+int mma_gemm_grouped_wm(const sycl::queue& q, int64_t avg_rows);
+
+/// Compact tile-map variant of mma_gemm_grouped (zero host sync, zero empty-expert padding tiles).
+sycl::event mma_gemm_grouped_indirect(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
+                                      const int32_t* bounds, int G, int64_t avg_rows, int64_t N, int64_t K,
+                                      const uint32_t* tile_map, const uint32_t* tile_cnt, int64_t max_tiles);
+
 /// Shared W0-3 Split-K workspace acquisition (BudgetSlot::SplitKWorkspace) for mma_gemm and xmx_gemm.
 /// Returns `{nullptr, 1}` when T > 256, matrix engines are off (XESTRATA_NO_XMX=1), max_compute_units < 16,
 /// or the budget cannot grant at least 2 slices; shrinks `slices` to fit the granted budget otherwise.

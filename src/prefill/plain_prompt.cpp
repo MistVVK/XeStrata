@@ -1162,6 +1162,42 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         return true;
     }
 
+    // E1 Fast Path 1b: All experts of this layer are VRAM-resident on the FP16 path -> pure GPU grouping + batched
+    // FP16 dequant + compact tile-map grouped GEMM with ZERO per-layer host sync (mirrors prefill.cpp).
+    const bool all_res_f16 =
+        !all_res_mmq && gpu_group && layer_all_res && routes == nullptr && route_dump_ == nullptr &&
+        !opt_.vram_elastic && moe_ced_native_k_eff() == 0 && !situ_fp16 && P.f16 && P.int8 &&
+        k::has_form(k::MatrixForm::f16_grouped) && !prefill::prefill_fp32_ref_enabled() &&
+        !prefill::Gemm::llm_fp8(cs, false) && P.x16 != nullptr && P.xs16 != nullptr && P.h16 != nullptr &&
+        P.dq_gu != nullptr && P.dq_d != nullptr && f.has_gate && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) &&
+        N % 256 == 0 && f.act == 0 && f.situ_beta == 0.0f &&
+        k::xmx_gemm_ok(P.xs16, P.dq_gu, P.gu, 2 * FF, N, 2 * FF) &&
+        k::xmx_gemm_ok(P.h16, P.dq_d, P.dm, N, FF, N) &&
+        (P.gu_elems * 2) % 64 == 0 && (P.d_elems * 2) % 64 == 0;
+    if (all_res_f16 && pg.ensure_grp_bufs(E) && pg.ensure_res_wtab(res_, cache_, n_moe_, E, cs)) {
+        const int64_t nr = T * K;
+        const int64_t avg_rows = std::max<int64_t>(1, (nr + E - 1) / E);
+        const int G_step = std::min<int>(PromptBufs::kGroup, k::kIqDequantBatchMax);
+        const uint8_t* const* layer_wtab = pg.res_wtab_d + ml * E;
+        k::moe_route_lists(P.ids, nullptr, T, K, E, P.bounds, P.src, nullptr, pg.grp_cur_d, cs, P.slot, P.entry);
+        prefill::gather_rows16(P.x16, P.src, P.xs16, nr, N, cs);
+        mark(1);
+        for (int64_t e0 = 0; e0 < E; e0 += G_step) {
+            const int g = (int) std::min<int64_t>(G_step, E - e0);
+            k::iq_dequant_experts_f16_batch(f.gu_type, f.d_type, layer_wtab + e0, g, f.up_off, f.down_off, FF, N,
+                                            P.dq_gu, P.gu_elems, P.dq_d, P.d_elems, P.bounds + e0, cs);
+            k::xmx_gemm_grouped_indirect(P.xs16, P.dq_gu, P.gu_elems, P.gu, P.bounds + e0, g, nr, avg_rows, 2 * FF, N,
+                                         cs);
+            prefill::swiglu_interleaved_range(P.gu, P.h16, P.bounds + e0, g, cs, FF);
+            k::xmx_gemm_grouped_indirect(P.h16, P.dq_d, P.d_elems, P.dm, P.bounds + e0, g, nr, avg_rows, N, FF, cs,
+                                         /*reuse_tiles=*/true);
+        }
+        mark(2);
+        k::gather_rows(reinterpret_cast<const uint8_t*>(P.dm), N * 4, P.slot, nr,
+                       reinterpret_cast<uint8_t*>(P.parts), cs);
+        return true;
+    }
+
     // E1 Fast Path 2 (mixed resident/offloaded or FP16): histogram on GPU (D2H only E+1 ints instead of T*K) and
     // scatter on GPU (H2D only E offsets instead of 2*T*K maps).
     const bool use_gpu_hist = gpu_group && routes == nullptr && route_dump_ == nullptr && pg.ensure_grp_bufs(E);
@@ -1535,6 +1571,8 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         const bool grp_direct = maxr <= direct_most;
         fgu.clear();
         fd.clear();
+        const void* batch_blobs[k::kIqDequantBatchMax];
+        const bool batch_il = !grp_direct && il && G <= k::kIqDequantBatchMax;
         for (int q = 0; q < G; ++q) {   // each expert's weights, then FP16
             const int32_t e = experts[g0 + (size_t) q];
             const int32_t sl = res_[(size_t) (ml * E + e)];
@@ -1555,6 +1593,10 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 fd.push_back(blob + f.down_off);
                 continue;
             }
+            if (batch_il) {
+                batch_blobs[q] = blob;
+                continue;
+            }
             uint16_t* dq = P.dq_gu + (size_t) q * P.gu_elems;
             uint16_t* dqd = P.dq_d + (size_t) q * P.d_elems;
             if (il) {
@@ -1571,6 +1613,10 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 k::dequant_f16(f.gu_type, blob, 0, 2 * FF, N, dq, cs);
             }
             k::dequant_f16(f.d_type, blob + f.down_off, 0, N, FF, dqd, cs);
+        }
+        if (batch_il) {
+            k::iq_dequant_experts_f16_batch_host(f.gu_type, f.d_type, batch_blobs, G, f.up_off, f.down_off, FF, N,
+                                                 P.dq_gu, P.gu_elems, P.dq_d, P.d_elems, cs);
         }
         const int32_t* hbnd = P.h_bounds + g0;
         const int32_t* dbnd = P.bounds + g0;
@@ -4699,28 +4745,36 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         k::iq_gemm_grouped_f16(f.d_type, P.h16, ddn.data(), 0, out_buf, N, d_bounds + gp.b_at, ngx,
                                                gp.maxr, N, FF, cs);
                     } else {
-                        for (int q = 0; q < ngx; ++q) {
-                            const size_t j = gp.j0 + (size_t) q;
-                            const uint8_t* blob = guard.h_wtab[j];
-                            uint16_t* dq = P.dq_gu + (size_t) q * P.gu_elems;
-                            uint16_t* dqd = P.dq_d + (size_t) q * P.d_elems;
-                            if (lay.mixed()) {
-                                const auto& ef = lay.format(ml, ents[j].e);
-                                k::Bih3R1q2Layer bl;
-                                bl.n_embd = (int) ef.n_embd; bl.n_ff = (int) ef.n_ff;
-                                std::memcpy(bl.p2, ef.p2, sizeof bl.p2);
-                                k::bih3_r1q2_dequant_f16(bl, blob, ef.gu_type - 180, ef.d_type - 180, dq, dqd, cs);
-                            } else if (il) {
-                                k::iq_dequant_expert_f16(f.gu_type, blob, blob + f.up_off, FF, N, dq, f.d_type,
-                                                         blob + f.down_off, dqd, cs);
-                            } else {
-                                if (k::cpu::native_mixed_gu(f)) {
-                                    k::dequant_f16(f.gu_type, blob, 0, FF, N, dq, cs);
-                                    k::dequant_f16(f.up_type, blob + f.up_off, 0, FF, N, dq + FF * N, cs);
+                        if (!lay.mixed() && il && ngx <= k::kIqDequantBatchMax) {
+                            const void* batch_blobs[k::kIqDequantBatchMax];
+                            for (int q = 0; q < ngx; ++q) batch_blobs[q] = guard.h_wtab[gp.j0 + (size_t) q];
+                            k::iq_dequant_experts_f16_batch_host(f.gu_type, f.d_type, batch_blobs, ngx, f.up_off,
+                                                                 f.down_off, FF, N, P.dq_gu, P.gu_elems, P.dq_d,
+                                                                 P.d_elems, cs);
+                        } else {
+                            for (int q = 0; q < ngx; ++q) {
+                                const size_t j = gp.j0 + (size_t) q;
+                                const uint8_t* blob = guard.h_wtab[j];
+                                uint16_t* dq = P.dq_gu + (size_t) q * P.gu_elems;
+                                uint16_t* dqd = P.dq_d + (size_t) q * P.d_elems;
+                                if (lay.mixed()) {
+                                    const auto& ef = lay.format(ml, ents[j].e);
+                                    k::Bih3R1q2Layer bl;
+                                    bl.n_embd = (int) ef.n_embd; bl.n_ff = (int) ef.n_ff;
+                                    std::memcpy(bl.p2, ef.p2, sizeof bl.p2);
+                                    k::bih3_r1q2_dequant_f16(bl, blob, ef.gu_type - 180, ef.d_type - 180, dq, dqd, cs);
+                                } else if (il) {
+                                    k::iq_dequant_expert_f16(f.gu_type, blob, blob + f.up_off, FF, N, dq, f.d_type,
+                                                             blob + f.down_off, dqd, cs);
                                 } else {
-                                    k::dequant_f16(f.gu_type, blob, 0, 2 * FF, N, dq, cs);
+                                    if (k::cpu::native_mixed_gu(f)) {
+                                        k::dequant_f16(f.gu_type, blob, 0, FF, N, dq, cs);
+                                        k::dequant_f16(f.up_type, blob + f.up_off, 0, FF, N, dq + FF * N, cs);
+                                    } else {
+                                        k::dequant_f16(f.gu_type, blob, 0, 2 * FF, N, dq, cs);
+                                    }
+                                    k::dequant_f16(f.d_type, blob + f.down_off, 0, N, FF, dqd, cs);
                                 }
-                                k::dequant_f16(f.d_type, blob + f.down_off, 0, N, FF, dqd, cs);
                             }
                         }
                         prefill::gather_rows16(lm_hn16, d_row_tok + gp.r0, P.xs16, gp.nr, N, cs);

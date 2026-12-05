@@ -55,6 +55,14 @@ void xmx_gemm(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_t
 void xmx_gemm_grouped(const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y, const int32_t* bounds, int G,
                       int64_t max_rows, int64_t N, int64_t K, void* stream);
 
+/// Compact GPU-driven variant of xmx_gemm_grouped: builds a device-side tile map from `bounds[0..G]` so zero-row
+/// experts and per-group max_rows padding launch no empty tiles, with no host sync.  `total_rows_cap` upper-bounds
+/// `bounds[G] - bounds[0]` and `avg_rows` selects the tile height.  When `reuse_tiles` is true and the immediately
+/// preceding call on the same device used the same `(bounds, G, wm)`, the tile-map build launch is skipped.
+void xmx_gemm_grouped_indirect(const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
+                               const int32_t* bounds, int G, int64_t total_rows_cap, int64_t avg_rows, int64_t N,
+                               int64_t K, void* stream, bool reuse_tiles = false);
+
 /// Y = X . W^T, one sub-group an output: the small products xmx_gemm does not take.
 void gemm_rows(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                void* stream, bool accumulate = false);
