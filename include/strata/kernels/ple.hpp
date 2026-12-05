@@ -33,6 +33,8 @@
 
 namespace strata::kernels {
 
+enum class PleFormat : uint8_t;
+
 /// Weights of the single PLE layer (`ple.layers = [1]`).  `blk.1.*` in the pack.
 ///
 ///   key_codes / key_scales   `ple_key.weight`   S2, [n_embd, hc_dim], code_bias -1, group 64.
@@ -113,6 +115,11 @@ void ple_history_advance(float* hist, const float* normalized, void* stream, int
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();
+
+/// STRATA_PLE_COMPACT: `rows` raw PLE rows (PleTable::gather_raw) in any PleFormat to `head_dim` floats each,
+/// bit-identical to the host dequantizers in src/kernels/ngram.cpp, on `stream`.
+void ple_dequant(PleFormat fmt, const uint8_t* raw, int64_t rows, float scale, float* out, void* stream,
+                 int head_dim = 0);
 
 /// STRATA_PLE_COMPACT: `rows` raw IQ4_NL PLE rows (PleTable::gather_raw_iq4nl) to `head_dim` floats
 /// each, the floats iq4nl_dequant_row writes (d times the code's value, one multiply), on `stream`.

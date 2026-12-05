@@ -3664,11 +3664,15 @@ int main(int argc, char** argv) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
             o.native_dense_gguf = native_shards;
-            // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple) holds no projections
+            // A PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple, or mix_quant ple_export.py:
+            // single per_layer_token_embd.weight tensor) holds no projections.
             bool ple_only = false;
             try {
                 strata::GgufFile pg(o.ple_gguf);
-                if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
+                if (const strata::MetaValue* v = pg.get("general.architecture"); v && v->s == "strata-ple")
+                    ple_only = true;
+                else if (pg.tensors().size() == 1 && pg.tensors()[0].name == "per_layer_token_embd.weight")
+                    ple_only = true;
             } catch (const std::exception&) {
                 ple_only = false;   // an unreadable table fails with its own message when it loads
             }
@@ -3821,8 +3825,17 @@ int main(int argc, char** argv) {
             std::string ple_err;
             if (strata::kernels::ple_consts_from_gguf(model_gguf, gguf_ple_consts, ple_err)) {
                 has_gguf_ple_consts = true;
-            } else if (!o.ple_gguf.empty() && g.n_embd != strata::core::kCompiledGeometry.n_embd) {
-                std::fprintf(stderr, "xestrata generate: %s: %s\n", o.native_preset.c_str(), ple_err.c_str());
+            } else if (!o.ple_gguf.empty() && o.ple_gguf != o.native_preset) {
+                std::string ext_err;
+                try {
+                    strata::GgufFile ext_ple(o.ple_gguf);
+                    if (strata::kernels::ple_consts_from_gguf(ext_ple, gguf_ple_consts, ext_err))
+                        has_gguf_ple_consts = true;
+                } catch (const std::exception&) {}
+            }
+            if (!has_gguf_ple_consts && !o.ple_gguf.empty() && g.n_embd != strata::core::kCompiledGeometry.n_embd) {
+                std::fprintf(stderr, "xestrata generate: %s: %s\n", o.native_preset.c_str(),
+                             ple_err.empty() ? "missing qwen4exp.ple.* metadata" : ple_err.c_str());
                 return 1;
             }
         } catch (const std::exception& e) {

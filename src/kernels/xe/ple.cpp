@@ -57,28 +57,153 @@ bool ple_block_available() {
 
 namespace {
 constexpr int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-}
 
-void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim) {
+inline float f32_from_fp8_e4m3fn(uint8_t x) {
+    const uint32_t s = (uint32_t) (x >> 7);
+    const uint32_t e = (uint32_t) ((x >> 3) & 15u);
+    const uint32_t m = (uint32_t) (x & 7u);
+    float f = 0.0f;
+    if (e == 15u && m == 7u) {
+        f = 0.0f;
+    } else if (e == 0u) {
+        f = (float) m * (1.0f / 512.0f);  // ldexp(m / 8, -6)
+    } else {
+        const uint32_t bits = ((e + 120u) << 23) | (m << 20);
+        f = sycl::bit_cast<float>(bits);
+    }
+    return s ? -f : f;
+}
+}  // namespace
+
+void ple_dequant(PleFormat fmt, const uint8_t* raw, int64_t rows, float scale, float* out, void* stream, int head_dim) {
     const int hd = head_dim > 0 ? head_dim : PLE_HEAD_DIM;
-    const int rb = (hd / 32) * 18;
     const int64_t n = rows * (int64_t) hd;
     if (n <= 0) return;
     auto& q = core::Runtime::get().stream(stream);
-    // one work-item a value: row r, block b (18 bytes: fp16 d, 16 bytes of codes), element j of 32 (j < 16: the low
-    // nibble of qs[j], else the high nibble of qs[j - 16] - the split halves of iq4nl_dequant_row)
     const int64_t groups = (n + THREADS - 1) / THREADS;
-    const auto e = q.parallel_for(sycl::nd_range<1>((size_t) groups * THREADS, THREADS), [=](sycl::nd_item<1> it) {
-        const int64_t i = (int64_t) it.get_global_id(0);
-        if (i >= n) return;
-        const int64_t r = i / hd;
-        const int el = (int) (i - r * hd), b = el >> 5, j = el & 31;
-        const uint8_t* blk = raw + r * rb + (int64_t) (b * 18);
-        const float d = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
-        const uint8_t c = blk[2 + (j & 15)];
-        out[i] = d * (float) kPleIq4Nl[j < 16 ? (c & 15) : (c >> 4)];
-    });
-    if (!stream) core::Runtime::get().wait(e, "ple_iq4nl_dequant");
+    const auto range = sycl::nd_range<1>((size_t) groups * THREADS, THREADS);
+    sycl::event e;
+    switch (fmt) {
+        case PleFormat::IQ4_NL: {
+            const int rb = (hd / 32) * 18;
+            e = q.parallel_for(range, [=](sycl::nd_item<1> it) {
+                const int64_t i = (int64_t) it.get_global_id(0);
+                if (i >= n) return;
+                const int64_t r = i / hd;
+                const int el = (int) (i - r * hd), b = el >> 5, j = el & 31;
+                const uint8_t* blk = raw + r * rb + (int64_t) (b * 18);
+                const float d = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
+                const uint8_t c = blk[2 + (j & 15)];
+                out[i] = d * (float) kPleIq4Nl[j < 16 ? (c & 15) : (c >> 4)];
+            });
+            break;
+        }
+        case PleFormat::Q4_0: {
+            const int rb = (hd / 32) * 18;
+            e = q.parallel_for(range, [=](sycl::nd_item<1> it) {
+                const int64_t i = (int64_t) it.get_global_id(0);
+                if (i >= n) return;
+                const int64_t r = i / hd;
+                const int el = (int) (i - r * hd), b = el >> 5, j = el & 31;
+                const uint8_t* blk = raw + r * rb + (int64_t) (b * 18);
+                const float d = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
+                const uint8_t c = blk[2 + (j & 15)];
+                const int qv = j < 16 ? (int) (c & 15) : (int) (c >> 4);
+                out[i] = (float) (qv - 8) * d;
+            });
+            break;
+        }
+        case PleFormat::Q5_0: {
+            const int rb = (hd / 32) * 22;
+            e = q.parallel_for(range, [=](sycl::nd_item<1> it) {
+                const int64_t i = (int64_t) it.get_global_id(0);
+                if (i >= n) return;
+                const int64_t r = i / hd;
+                const int el = (int) (i - r * hd), b = el >> 5, j = el & 31;
+                const uint8_t* blk = raw + r * rb + (int64_t) (b * 22);
+                const float d = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
+                const uint32_t qh = (uint32_t) blk[2] | ((uint32_t) blk[3] << 8) |
+                                    ((uint32_t) blk[4] << 16) | ((uint32_t) blk[5] << 24);
+                const uint8_t c = blk[6 + (j & 15)];
+                const int lo = j < 16 ? (int) (c & 15) : (int) (c >> 4);
+                const int qv = lo | (int) (((qh >> j) & 1u) << 4);
+                out[i] = (float) (qv - 16) * d;
+            });
+            break;
+        }
+        case PleFormat::Q5_1: {
+            const int rb = (hd / 32) * 24;
+            e = q.parallel_for(range, [=](sycl::nd_item<1> it) {
+                const int64_t i = (int64_t) it.get_global_id(0);
+                if (i >= n) return;
+                const int64_t r = i / hd;
+                const int el = (int) (i - r * hd), b = el >> 5, j = el & 31;
+                const uint8_t* blk = raw + r * rb + (int64_t) (b * 24);
+                const float d = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
+                const float m = f32_from_f16((uint16_t) (blk[2] | (blk[3] << 8)));
+                const uint32_t qh = (uint32_t) blk[4] | ((uint32_t) blk[5] << 8) |
+                                    ((uint32_t) blk[6] << 16) | ((uint32_t) blk[7] << 24);
+                const uint8_t c = blk[8 + (j & 15)];
+                const int lo = j < 16 ? (int) (c & 15) : (int) (c >> 4);
+                const int qv = lo | (int) (((qh >> j) & 1u) << 4);
+                out[i] = (float) qv * d + m;
+            });
+            break;
+        }
+        case PleFormat::Q8_0: {
+            const int rb = (hd / 32) * 34;
+            e = q.parallel_for(range, [=](sycl::nd_item<1> it) {
+                const int64_t i = (int64_t) it.get_global_id(0);
+                if (i >= n) return;
+                const int64_t r = i / hd;
+                const int el = (int) (i - r * hd), b = el >> 5, j = el & 31;
+                const uint8_t* blk = raw + r * rb + (int64_t) (b * 34);
+                const float d = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
+                const int8_t qv = static_cast<int8_t>(blk[2 + j]);
+                out[i] = (float) qv * d;
+            });
+            break;
+        }
+        case PleFormat::Q2_0: {
+            if ((hd % 64) != 0) throw std::invalid_argument("ple_dequant: Q2_0 requires head_dim % 64 == 0");
+            const int rb = (hd / 64) * 18;
+            e = q.parallel_for(range, [=](sycl::nd_item<1> it) {
+                const int64_t i = (int64_t) it.get_global_id(0);
+                if (i >= n) return;
+                const int64_t r = i / hd;
+                const int el = (int) (i - r * hd), b = el >> 6, j = el & 63;
+                const uint8_t* blk = raw + r * rb + (int64_t) (b * 18);
+                const float d = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
+                const int code = (blk[2 + (j >> 2)] >> ((j & 3) * 2)) & 3;
+                out[i] = (float) (code - 1) * d;
+            });
+            break;
+        }
+        case PleFormat::F8_E4M3: {
+            e = q.parallel_for(range, [=](sycl::nd_item<1> it) {
+                const int64_t i = (int64_t) it.get_global_id(0);
+                if (i >= n) return;
+                out[i] = f32_from_fp8_e4m3fn(raw[i]) * scale;
+            });
+            break;
+        }
+        case PleFormat::BF16: {
+            e = q.parallel_for(range, [=](sycl::nd_item<1> it) {
+                const int64_t i = (int64_t) it.get_global_id(0);
+                if (i >= n) return;
+                const uint32_t bits = ((uint32_t) raw[i * 2] | ((uint32_t) raw[i * 2 + 1] << 8)) << 16;
+                out[i] = sycl::bit_cast<float>(bits);
+            });
+            break;
+        }
+        default:
+            throw std::invalid_argument("ple_dequant: unsupported PleFormat");
+    }
+    if (!stream) core::Runtime::get().wait(e, "ple_dequant");
+}
+
+void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, int head_dim) {
+    ple_dequant(PleFormat::IQ4_NL, raw, rows, 1.0f, out, stream, head_dim);
 }
 
 uint64_t ple_block_scratch_bytes(int n_embd) {

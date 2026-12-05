@@ -540,6 +540,9 @@ bool PleTable::unlock() {
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
+PleFormat PleTable::format_id() const { return impl_->fmt->id; }
+float PleTable::fp8_scale() const { return impl_->scale; }
+bool PleTable::can_gather_raw() const { return is_open() && !impl_->pending && impl_->rb > 0; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 int PleTable::head_dim() const { return impl_->hd; }
@@ -676,6 +679,129 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     return true;
 }
 
+namespace {
+void fill_ple_zero_row(PleFormat fmt, uint8_t* o, int hd, uint32_t rb) {
+    // Write a valid quantized zero row that decodes to exact +0.0f on the device (avoiding -0.0f from d=0 * neg).
+    switch (fmt) {
+        case PleFormat::IQ4_NL:
+        case PleFormat::Q4_0:
+            for (int b = 0; b < hd / 32; ++b) {
+                uint8_t* blk = o + (size_t) b * 18;
+                std::memset(blk, 0, 2);
+                std::memset(blk + 2, 0x88, 16);
+            }
+            return;
+        case PleFormat::Q5_0:
+            for (int b = 0; b < hd / 32; ++b) {
+                uint8_t* blk = o + (size_t) b * 22;
+                std::memset(blk, 0, 2);
+                std::memset(blk + 2, 0xFF, 4);
+                std::memset(blk + 6, 0, 16);
+            }
+            return;
+        case PleFormat::Q2_0:
+            for (int b = 0; b < hd / 64; ++b) {
+                uint8_t* blk = o + (size_t) b * 18;
+                std::memset(blk, 0, 2);
+                std::memset(blk + 2, 0x55, 16);  // code 1 -> (1 - 1) * 0 = +0.0f
+            }
+            return;
+        case PleFormat::Q5_1:
+        case PleFormat::Q8_0:
+        case PleFormat::F8_E4M3:
+        case PleFormat::BF16:
+            std::memset(o, 0, rb);
+            return;
+    }
+}
+}  // namespace
+
+bool PleTable::gather_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err) {
+    if (impl_->pending) { err = "PleTable::gather_raw while a token is in flight"; return false; }
+    if (!is_open() || impl_->rb == 0) { err = "PleTable::gather_raw on closed table"; return false; }
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    const uint32_t rb = impl_->rb;
+    const PleFormat fid = impl_->fmt->id;
+    const int hd = impl_->hd;
+    if (impl_->mode == PleIo::Direct) {
+        if (n_tokens > 0 && n_tokens <= Impl::kMaxPrefetch) {
+            size_t matched[Impl::kMaxPrefetch];
+            bool match = true;
+            for (size_t t = 0; t < n_tokens && match; ++t) {
+                size_t i = 0;
+                while (i < impl_->n_prefetch &&
+                       std::memcmp(impl_->prefetch_keys[i], rows + t * PLE_N_HEADS, sizeof(uint32_t) * PLE_N_HEADS) != 0)
+                    ++i;
+                match = i < impl_->n_prefetch;
+                matched[t] = i;
+            }
+            if (match) {
+                bool ok = true;
+                for (size_t i = 0; i < impl_->n_prefetch; ++i) {
+                    std::string later;
+                    ok = impl_->reader.collect(impl_->prefetch_tickets[i], ok ? err : later) && ok;
+                }
+                impl_->n_prefetch = 0;
+                if (!ok) return false;
+                for (size_t t = 0; t < n_tokens; ++t) {
+                    for (int h = 0; h < PLE_N_HEADS; ++h) {
+                        const size_t idx = t * PLE_N_HEADS + (size_t) h;
+                        uint8_t* dst = out + idx * rb;
+                        if (rows[idx] >= impl_->n_rows) fill_ple_zero_row(fid, dst, hd, rb);
+                        else std::memcpy(dst, impl_->prefetch_raw[matched[t]] + (size_t) h * rb, rb);
+                    }
+                }
+                impl_->bytes_read += (uint64_t) n * rb;
+                return true;
+            }
+        }
+        wait_prefetches();
+        const auto ticket = impl_->reader.issue(rows, n, out);
+        if (!impl_->reader.collect(ticket, err)) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (rows[i] >= impl_->n_rows) fill_ple_zero_row(fid, out + i * rb, hd, rb);
+        }
+        impl_->bytes_read += (uint64_t) n * rb;
+        return true;
+    }
+    wait_prefetches();
+    constexpr size_t kWin = 4096;
+    auto hint = [&](size_t a, size_t b) {
+        if (impl_->data == nullptr) return;
+#if defined(_WIN32)
+        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
+        ULONG_PTR k = 0;
+        for (size_t i = a; i < b; ++i) {
+            if (rows[i] >= impl_->n_rows) continue;
+            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * rb);
+            ranges[k].NumberOfBytes = rb;
+            ++k;
+        }
+        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
+#else
+        for (size_t i = a; i < b; ++i) {
+            if (rows[i] >= impl_->n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * rb);
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+        }
+#endif
+    };
+    hint(0, std::min(n, kWin));
+    for (size_t w = 0; w < n; w += kWin) {
+        if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
+        const size_t e = std::min(n, w + kWin);
+        for (size_t i = w; i < e; ++i) {
+            uint8_t* o = out + i * rb;
+            if (rows[i] >= impl_->n_rows) fill_ple_zero_row(fid, o, hd, rb);
+            else std::memcpy(o, impl_->data + (size_t) rows[i] * rb, rb);
+        }
+        strata::core::progress_beat();
+    }
+    impl_->bytes_read += (uint64_t) n * rb;
+    return true;
+}
+
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     const uint32_t rb = (uint32_t) ((impl_->hd / 32) * 18);
     if (impl_->pending || impl_->mode == PleIo::Direct || impl_->data == nullptr ||
@@ -684,15 +810,8 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * rb;
-        if (rows[i] >= impl_->n_rows) {
-            // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to
-            // +0.0f on the device, where all-zero bytes would decode to -0.0f (scale 0 times code 0's value -127)
-            for (int b = 0; b < impl_->hd / 32; ++b) {
-                uint8_t* blk = o + (size_t) b * 18;
-                std::memset(blk, 0, 2);
-                std::memset(blk + 2, 0x88, 16);
-            }
-        } else std::memcpy(o, impl_->data + (size_t) rows[i] * rb, rb);
+        if (rows[i] >= impl_->n_rows) fill_ple_zero_row(PleFormat::IQ4_NL, o, impl_->hd, rb);
+        else std::memcpy(o, impl_->data + (size_t) rows[i] * rb, rb);
     }
     impl_->bytes_read += (uint64_t) n * rb;
     return true;

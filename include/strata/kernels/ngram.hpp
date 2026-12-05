@@ -204,6 +204,11 @@ public:
     /// the table: scale 0 and code 8 everywhere, which decode to the +0.0f gather_batch writes) for ple_iq4nl_dequant
     /// on the device.  False (nothing written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.
     bool gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
+    /// STRATA_PLE_COMPACT (all formats, Mmap and Direct): whether raw-row gather + device ple_dequant is supported.
+    bool can_gather_raw() const;
+    /// Gather raw quantized bytes (n_tokens x 16 rows of row_bytes()) for ple_dequant on the device. Out-of-range
+    /// row indices receive a format-specific canonical zero block that decodes to +0.0f.
+    bool gather_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err);
     /// Direct mode: one token's 16 rows read ahead while the GPU is busy (the MTP drafts the next window's tokens);
     /// `gather_batch` takes them when its rows are the ones read ahead, in order.  Elsewhere a no-op.
     void prefetch_rows(const uint32_t* rows16);
@@ -234,6 +239,9 @@ public:
     uint64_t table_bytes() const;
     /// "IQ4_NL" or "F8_E4M3" (a GGUF from tools/ple_fp8_pack.py: type I8, strata.ple.format = f8_e4m3).
     const char* format() const;
+    PleFormat format_id() const;
+    /// Table-wide scale for F8_E4M3 (1.0f for all other formats).
+    float fp8_scale() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
     /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain

@@ -1959,10 +1959,12 @@ void ple_landing_probe(void* stream, strata::kernels::PleTable& table, int64_t c
     auto time_of = [&](bool compact) {
         const auto t0 = now();
         if (compact) {
-            if (!table.gather_raw_iq4nl(rows.data(), (size_t) T, raw.data())) return -1.0;
+            if (!table.can_gather_raw()) return -1.0;
+            if (!table.gather_raw(rows.data(), (size_t) T, raw.data(), e)) return -1.0;
             if (!strata::gpu::copy_async(rdev, raw.data(), raw.size(), stream)) return -1.0;
-            strata::kernels::ple_iq4nl_dequant((const uint8_t*) rdev, T * strata::kernels::PLE_N_HEADS, (float*) fdev,
-                                               stream, table.head_dim());
+            strata::kernels::ple_dequant(table.format_id(), (const uint8_t*) rdev,
+                                         T * strata::kernels::PLE_N_HEADS, table.fp8_scale(),
+                                         (float*) fdev, stream, table.head_dim());
         } else {
             if (!table.gather_batch(rows.data(), (size_t) T, floats.data(), e)) return -1.0;
             if (!strata::gpu::copy_async(fdev, floats.data(), floats.size() * 4, stream)) return -1.0;
@@ -3370,10 +3372,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             pv[0] = pv[1];
             pv[1] = tok;
         }
-        // STRATA_PLE_COMPACT: the raw rows (1,440 bytes a token instead of 10,240 floats' bytes) into the same pinned
-        // buffer; ple_land uploads them and dequantizes on the device
+        // STRATA_PLE_COMPACT: gather raw quantized PLE rows into the same pinned buffer and dequantize on device.
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
-            ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+            ss.ple.table->can_gather_raw()) {
+            if (!ss.ple.table->gather_raw(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf], e))
+                return false;
             m.ple_compact[buf] = true;
             return true;
         }
@@ -3546,8 +3549,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             up);
                     strata::gpu::event_record(m.ple_copied[ple_buf], up);
                     if (up != m.cs) strata::gpu::stream_wait_event(m.cs, m.ple_copied[ple_buf]);
-                    strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb,
-                                                       m.cs, ple_hd);
+                    strata::kernels::ple_dequant(ss.ple.table->format_id(), m.ple_raw_dev,
+                                                 T * strata::kernels::PLE_N_HEADS, ss.ple.table->fp8_scale(),
+                                                 m.ple_emb, m.cs, ple_hd);
                     if (up != m.cs) strata::gpu::event_record(m.ple_raw_free, m.cs);
                 } else {
                     const strata::gpu::Stream up =
@@ -3565,8 +3569,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             } else {
                 strata::gpu::stream_wait_event(m.cs, m.ple_copied[ple_buf]);
                 if (m.ple_compact[ple_buf]) {
-                    strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb,
-                                                       m.cs, ple_hd);
+                    strata::kernels::ple_dequant(ss.ple.table->format_id(), m.ple_raw_dev,
+                                                 T * strata::kernels::PLE_N_HEADS, ss.ple.table->fp8_scale(),
+                                                 m.ple_emb, m.cs, ple_hd);
                     if (m.ple_raw_free) strata::gpu::event_record(m.ple_raw_free, m.cs);
                 }
             }
