@@ -185,6 +185,11 @@ FALLBACK_FAMILIES = {
                       "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); reads images, "
                                "ships with MTP and Twindex",
                       "tag": "qwen4-35b-a3b-"},
+    "qwen4-35b-a3b-atomicchat": {"title": "Qwen4-35B-A3B (AtomicChat)",
+                                 "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); "
+                                          "AtomicChat AD quantizations (Quality / v2 / IQ2-Q8_0), vision, MTP and "
+                                          "Twindex",
+                                 "tag": "qwen4-35b-a3b-atomicchat-"},
     "image-only": {"title": "Image generation only (no LLM)",
                    "about": "Run XeStrata's image generation and editing tools without downloading or loading "
                             "a text model",

@@ -113,6 +113,8 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "5348543e0147355ac9cbcb031184a3546350988e",  # 2026-09-29
     # 2026-12-05: Unsloth's Qwen4-35B-A3B GGUFs, mmproj-BF16.gguf and MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
     "unsloth/Qwen4-35B-A3B-GGUF": "85a51187d937d87d799be9a10fa30732ee31432c",                        # 2026-12-05
+    # 2026-12-05: AtomicChat's Atomic Dynamic (AD) Qwen4-35B-A3B GGUFs
+    "AtomicChat/Qwen4-35B-A3B-GGUF": "10a32931bc6fe77cd89b8f1bb2cb930dc9c1dd23",                     # 2026-12-05
     # 2026-11-04: Unsloth's Dynamic v3.1 (UD-Q2_0 to UD-Q4_K_XL); the 5- to 8-bit files are those of 2026-09-30
     "unsloth/Qwen3.8-Flash-Next-GGUF": "d96201194f103c906994f283f504209dc8d2a10c",
     "ornith-ai/Ornith-1.5-35B-A3B-GGUF": "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",                 # 2026-10-11
@@ -166,6 +168,7 @@ HF_REVISIONS = {
     "MistVVK/Qwen3.8-Flash-Next-Refusal-Removal": "7d361569ca0861090cc950921ac7ef9b8fd18260",       # 2026-12-01
     "MistVVK/Qwen3.8-27B-Refusal-Removal": "205ab8304494874a1b29bbd5f9a40a6004ddcbcc",              # 2026-12-01
     "MistVVK/Inkling-2-Mini-Refusal-Removal": "b434fe9f3ca9a5e9d320879b0b7781ed90328e46",           # 2026-12-01
+    "MistVVK/Qwen4-35B-A3B-Refusal-Removal": "aa759cd47ad47bbc7aca9540a781a3cb28508e5d",            # 2026-12-05
     # Twindex dual-index KV compression fits (fetched to <data>/models/twindex/)
     "MistVVK/Qwen3.8-Flash-Next-Twindex": "147c540e0dc6b05706a2e5f48b88d65e35db56bf",               # 2026-11-30
     "MistVVK/Inkling-2-Mini-QSA-Twindex": "c1dc2f7445524b598d449518c62dfbe7bc2d0899",               # 2026-11-30
@@ -649,12 +652,30 @@ MODEL_TERMS: dict[str, dict] = {
              "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
         ],
     },
+    "AtomicChat/Qwen4-35B-A3B-GGUF": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:AtomicChat/Qwen4-35B-A3B-GGUF",
+             "10a32931bc6fe77cd89b8f1bb2cb930dc9c1dd23", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+        ],
+    },
     "MistVVK/Qwen4-35B-A3B-Twindex": {
         "license": "Apache-2.0",
         "card": "apache-2.0",
         "texts": [
             ("hf:MistVVK/Qwen4-35B-A3B-Twindex",
              "26aa7e89ab4a82a965426633b27b74f242f121f4", "LICENSE", 10280,
+             "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
+        ],
+    },
+    "MistVVK/Qwen4-35B-A3B-Refusal-Removal": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:MistVVK/Qwen4-35B-A3B-Refusal-Removal",
+             "aa759cd47ad47bbc7aca9540a781a3cb28508e5d", "LICENSE", 10280,
              "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
         ],
     },
@@ -1850,6 +1871,7 @@ FAMILIES["qwen4-35b-a3b"] = {
     "profile": "expert-profile-qwen4-35b.bin",
     "pack_args": ["--compat-bf16"],
     "sha256": QWEN4_35B_SHARDS,
+    "refusal_cvec": "qwen4-35b-a3b",
     "twindex": "qwen4-35b-a3b",
     "loop_spec": (
         "strata-engine/Qwen4-35B-A3B-Strata",
@@ -1860,6 +1882,103 @@ FAMILIES["qwen4-35b-a3b"] = {
         "Qwen4-35B-A3B Loop adapter",
     ),
     "license": "Apache-2.0: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
+}
+# Qwen4-35B-A3B (AtomicChat AD quantizations, Apache-2.0): single-file GGUFs plus 2-shard AD-Q5-Quality and Q8_0.
+# AD-Q6-Quality is omitted because layers 29/30/32 mix Q8_0 gate with Q6_K up (different CPU activation formats).
+# Vision encoder, MTP draft layer, Twindex and Loop adapter are shared with the base Qwen4-35B-A3B family.
+_QWEN4_35B_AD = "AtomicChat/Qwen4-35B-A3B-GGUF"
+QWEN4_35B_AD_SHARDS: dict[str, tuple[int, str]] = {
+    "Qwen4-35B-A3B-AD-IQ1-Quality-v2.gguf": (
+        21271187744, "005b4831f4eb3cfac988137978aaa7ada67124b1e6198cac2036996d8615e076"),
+    "Qwen4-35B-A3B-AD-IQ2_XXS.gguf": (
+        23139428640, "1c444512a11dd82bcc5d1f896b2c6a3ca1dce2eba80c7c3b4f4cb35dedc68c2a"),
+    "Qwen4-35B-A3B-AD-IQ2-Quality-v2.gguf": (
+        23393335584, "aa44944b7a419025d74c374946d73fc3c386e645e11960d7e6ae07abb01c8183"),
+    "Qwen4-35B-A3B-AD-IQ2_XS.gguf": (
+        24229947680, "25aeccd8ed49780348d9f926efc6c87090d09f29e73f61d256cbf6a2be580f52"),
+    "Qwen4-35B-A3B-AD-IQ3_S.gguf": (
+        31088349472, "662ef4b8404f8c6246d0bc491f6810bfdc85e517ffa1f7da06a454a3cbed93fc"),
+    "Qwen4-35B-A3B-AD-IQ4_XS-v2.gguf": (
+        35428143392, "b6063d1bc0101304ba9167d992ad7f9317da6bf95a3a7ebc7cfb2451ad24ceb1"),
+    "Qwen4-35B-A3B-AD-Q4_K_M-Compact-v2.gguf": (
+        36015345952, "5ed727a35b56102981f9a641149f95eb9b157e88d959fa5e10b2c46711847e4b"),
+    "Qwen4-35B-A3B-AD-Q4-Quality.gguf": (
+        36230934816, "f7b2efffe0e6e33266a730fa6363320f06aed3a1956bf73870849e8883d9430d"),
+    "Qwen4-35B-A3B-AD-Q4_K_M-v2.gguf": (
+        38575968544, "33efeeea5a2053e0c886891d73798ecc06a473af5cb45e434fa131a381d16099"),
+    "Qwen4-35B-A3B-AD-Q5-Quality-00001-of-00002.gguf": (
+        31664685344, "4028501a2d35029393d586c0d9b44c6e756e2b38d7118d8d580e9c9bac9c680d"),
+    "Qwen4-35B-A3B-AD-Q5-Quality-00002-of-00002.gguf": (
+        11520258240, "87f93c3fa7af32de696c7d4442e76a193217ffc8ea75f7839930dc4180dc4a13"),
+    "Qwen4-35B-A3B-AD-Q5_K_M.gguf": (
+        43652587808, "ca02d9d005a664aa796b5cabd14e87d782710d5f9c3f75c2ea21ef09ec770a07"),
+    "Qwen4-35B-A3B-AD-Q6_K.gguf": (
+        54142177568, "19b44b986064b65b1f0a50d46d64d6d686b4ff83f2774e8061be3adaa1234b0c"),
+    "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": (
+        38232744032, "d2723a46a39ce2bedd3f047a9e368bc7607b3be661f12cd1949eb43e5f24536d"),
+    "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": (
+        21760487648, "f1ff5ab69df9530bbb40f7a534550e861a1d7acc10c3358c06c486273bf069c6"),
+}
+QWEN4_35B_AD_MODELS: dict[str, dict[str, Any]] = {
+    "AD-IQ1-Quality-v2": {"about": "1- to 4-bit mixed i-quant with Q2_0 PLE table (Atomic Dynamic)",
+                          "download_gb": 21.3, "ram_gb": 22, "arena_gb": 12.8, "vision": True},
+    "AD-IQ2_XXS": {"about": "2-bit i-quant with Q4_0 PLE table (Atomic Dynamic, smallest RAM footprint)",
+                   "download_gb": 23.1, "ram_gb": 16, "arena_gb": 8.9, "vision": True},
+    "AD-IQ2-Quality-v2": {"about": "2- to 4-bit quality-focused mixed i-quant with Q2_0 PLE table (Atomic Dynamic)",
+                          "download_gb": 23.4, "ram_gb": 24, "arena_gb": 15.1, "vision": True, "tested": True},
+    "AD-IQ2_XS": {"about": "2-bit i-quant with Q4_0 PLE table (Atomic Dynamic)",
+                  "download_gb": 24.2, "ram_gb": 18, "arena_gb": 10.0, "vision": True},
+    "AD-IQ3_S": {"about": "3-bit i-quant with Q4_0 PLE table (Atomic Dynamic)",
+                 "download_gb": 31.1, "ram_gb": 24, "arena_gb": 15.6, "vision": True},
+    "AD-IQ4_XS-v2": {"about": "4-bit mixed i-quant/K-quant with IQ4_NL PLE table (Atomic Dynamic v2)",
+                     "download_gb": 35.4, "ram_gb": 28, "arena_gb": 19.9, "vision": True},
+    "AD-Q4_K_M-Compact-v2": {"about": "4-bit compact K-quant with IQ4_NL PLE table (Atomic Dynamic v2)",
+                             "download_gb": 36.0, "ram_gb": 30, "arena_gb": 20.5, "vision": True},
+    "AD-Q4-Quality": {"about": "4- to 5-bit quality-focused K-quant with IQ4_NL PLE table (Atomic Dynamic)",
+                      "download_gb": 36.2, "ram_gb": 30, "arena_gb": 21.0, "vision": True},
+    "AD-Q4_K_M-v2": {"about": "4- to 6-bit K-quant with IQ4_NL PLE table (Atomic Dynamic v2)",
+                     "download_gb": 38.6, "ram_gb": 32, "arena_gb": 23.0, "vision": True},
+    "AD-Q5-Quality": {"about": "5- to 6-bit quality-focused K-quant with BF16 dense and IQ4_NL PLE (2 shards)",
+                      "download_gb": 43.2, "ram_gb": 36, "arena_gb": 26.3, "vision": True},
+    "AD-Q5_K_M": {"about": "5- to 6-bit K-quant with Q5_1 PLE table (Atomic Dynamic)",
+                  "download_gb": 43.7, "ram_gb": 34, "arena_gb": 24.3, "vision": True},
+    "AD-Q6_K": {"about": "6- to 8-bit K-quant with Q8_0 PLE table (Atomic Dynamic)",
+                "download_gb": 54.1, "ram_gb": 38, "arena_gb": 28.4, "vision": True},
+    "Q8_0": {"about": "8-bit (2 shards)", "download_gb": 60.0, "ram_gb": 44, "arena_gb": 34.9, "vision": True},
+}
+FAMILIES["qwen4-35b-a3b-atomicchat"] = {
+    "title": "Qwen4-35B-A3B (AtomicChat)",
+    "by": "Qwen (Apache-2.0), AD GGUFs by AtomicChat",
+    "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); AtomicChat AD quantizations "
+             "(Quality / v2 / IQ2-Q8_0), vision, MTP and Twindex",
+    "hf": hf(_QWEN4_35B_AD) + "{d}",
+    "dirs": {
+        "AD-Q5-Quality": "split-ple/AD-Q5-Quality/",
+        **{m: "" for m in QWEN4_35B_AD_MODELS if m != "AD-Q5-Quality"},
+    },
+    "file": "Qwen4-35B-A3B-{q}.gguf",
+    "shards": 1,
+    "forms": {
+        "AD-Q5-Quality": {"shards": 2, "file": "Qwen4-35B-A3B-{q}-0000{i}-of-00002.gguf"},
+        "Q8_0": {"shards": 2, "file": "Qwen4-35B-A3B-{q}-0000{i}-of-00002.gguf"},
+    },
+    "tag": "qwen4-35b-a3b-atomicchat-",
+    "name": "qwen4-35b-a3b-atomicchat",
+    "models": QWEN4_35B_AD_MODELS,
+    "vision": True,
+    "mmproj_hf": hf(_QWEN4_35B),
+    "mmproj": "mmproj-BF16.gguf",
+    "mmproj_file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+    "mtp_gguf": FAMILIES["qwen4-35b-a3b"]["mtp_gguf"],
+    "mtp_dir": "mtp/rt-qwen4-35b-a3b",
+    "dflash2": False,
+    "profile": "expert-profile-qwen4-35b.bin",
+    "pack_args": ["--compat-bf16"],
+    "sha256": QWEN4_35B_AD_SHARDS,
+    "refusal_cvec": "qwen4-35b-a3b",
+    "twindex": "qwen4-35b-a3b",
+    "loop_spec": FAMILIES["qwen4-35b-a3b"]["loop_spec"],
+    "license": "Apache-2.0: https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF",
 }
 FAMILIES["image-only"] = {"title": "Image generation only (no LLM)",
                           "by": "XeStrata image engine and image tools",
@@ -3042,6 +3161,7 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "huihui-unsloth": ("qwen3.8-flash-next", "huihui-ai", "unsloth"),
     "huihui-swift": ("qwen3.8-flash-next", "swift-huihui-ai", "gsq-rco"),
     "qwen4-35b-a3b": ("qwen4-35b-a3b", "original", "unsloth"),
+    "qwen4-35b-a3b-atomicchat": ("qwen4-35b-a3b", "original", "ad"),
     # Qwen3.8-27B: Loop + QSA first (default ON for external add-ons), YASAKANI and IQR-V4 first among quantizers.
     "qwen38-yasakani-loop-qsa": ("qwen3.8-27b", "loop-qsa", "yasakani"),
     "qwen38-iqr-v4-loop-qsa": ("qwen3.8-27b", "loop-qsa", "iqr-v4"),
@@ -3099,7 +3219,7 @@ ADDON_QSA_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen3
                    "inkling", "inkling-yasakani", "inkling-unsloth", "inkling-gsq-rco", "inkling-iqr-v4", "usuzumi"}
 ADDON_LOOP_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen38-iqr-v4",
                     "qwen", "unsloth", "gyro", "sync", "atomicchat", "swift", "sc117", "sc117-swift",
-                    "huihui-unsloth", "huihui-swift", "signal2", "qwen4-35b-a3b"}
+                    "huihui-unsloth", "huihui-swift", "signal2", "qwen4-35b-a3b", "qwen4-35b-a3b-atomicchat"}
 for _f, _d in FAMILIES.items():
     if _f in ADDON_QSA_BASES:
         _d["qsa_addon"] = True
@@ -3200,6 +3320,7 @@ REPO_PINS: dict[str, dict[str, tuple[int, str]]] = {
     SC117_SWIFT: SC117_SWIFT_FILES,
     "AtomicChat/Qwen3.8-Flash-Next-GGUF": ATOMICCHAT_FILES,
     _QWEN4_35B: QWEN4_35B_SHARDS,
+    _QWEN4_35B_AD: QWEN4_35B_AD_SHARDS,
 }
 for _fam in PLAIN_FAMILIES.values():                 # the other models' files, from their own tables
     for _d in _fam["models"].values():
@@ -3270,6 +3391,16 @@ REFUSAL_CVECS: dict[str, dict[str, Any]] = {
         "mode": "block-project",
         "dir": "per-layer",
         "scale": "1.0",
+    },
+    "qwen4-35b-a3b": {
+        "repo": "MistVVK/Qwen4-35B-A3B-Refusal-Removal",
+        "file": "qwen4-35b-a3b-refusal-removal-rank1.gguf",
+        "size": 8384,
+        "sha256": "bcc1f4df0edaa17580e384033ff028399ec4f3e4070608335c5b5fa9b9aee1ef",
+        "layers": (0, 39),
+        "mode": "block-project",
+        "dir": "single:0",
+        "scale": "1.4",
     },
 }
 for _cv in REFUSAL_CVECS.values():
