@@ -4383,17 +4383,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const size_t grid_bytes = L.gu_type == 22 ? sizeof(iq2s_grid) : L.gu_type == 17 ? sizeof(iq2xs_grid)
                               : L.gu_type == 16 ? sizeof(iq2xxs_grid)
                               : L.gu_type == 18 ? sizeof(iq3xxs_grid) : L.gu_type == 21 ? sizeof(iq3s_grid) : 0;
-    const bool fused_gu = m8 && L.has_gate && L.act != kActRelu2 && (L.up_type < 0 || L.up_type == L.gu_type) &&
-                          (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 ||
+    const bool fused_gu = m8 && L.has_gate && L.act != kActRelu2 && (L.n_ff % 32) == 0 &&
+                          (L.up_type < 0 || L.up_type == L.gu_type) &&
+                          (L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14 ||
+                           L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 ||
                            L.gu_type == 22 || L.gu_type == 23 || L.gu_type == nvfp4::kType) &&
                           grid_bytes + xbytes + (size_t) kEntriesPass * kM8Rows * sizeof(float) <= local_mem_bytes(q);
     const size_t hbytes = (size_t) kEntriesPass * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-    const bool lds_down = m8 && (L.d_type == 20 || L.d_type == 42 || L.d_type == nvfp4::kType) &&
+    const bool lds_down = m8 &&
+                          (L.d_type == 12 || L.d_type == 13 || L.d_type == 14 ||
+                           L.d_type == 20 || L.d_type == 42 || L.d_type == nvfp4::kType) &&
                           hbytes <= local_mem_bytes(q);
     const bool ws_down = lds_down && down_ws_on(q) && hbytes + (size_t) kM8Rows * L.d_row + 32 <= local_mem_bytes(q);
     if (fused_gu) {
         const size_t cgs = (size_t) cap_groups;
         switch (L.gu_type) {
+            case 12: launch_native_gu_fused<12, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 13: launch_native_gu_fused<13, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 14: launch_native_gu_fused<14, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 16: launch_native_gu_fused<16, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 17: launch_native_gu_fused<17, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 18: launch_native_gu_fused<18, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -4466,12 +4473,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (lds_down) {
         const size_t cgs = (size_t) cap_groups;
         if (ws_down) {
-            if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else if (L.d_type == 40) e = launch_native_down_lds<40, down_lpr<40>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else e = launch_native_down_lds<42, down_lpr<42>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        } else if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else if (L.d_type == 40) e = launch_native_down_lds<40, down_lpr<40>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else e = launch_native_down_lds<42, down_lpr<42>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            switch (L.d_type) {
+                case 12: e = launch_native_down_lds<12, down_lpr<12>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 13: e = launch_native_down_lds<13, down_lpr<13>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 14: e = launch_native_down_lds<14, down_lpr<14>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 20: e = launch_native_down_lds<20, down_lpr<20>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 40: e = launch_native_down_lds<40, down_lpr<40>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                default: e = launch_native_down_lds<42, down_lpr<42>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            }
+        } else {
+            switch (L.d_type) {
+                case 12: e = launch_native_down_lds<12, down_lpr<12>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 13: e = launch_native_down_lds<13, down_lpr<13>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 14: e = launch_native_down_lds<14, down_lpr<14>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 20: e = launch_native_down_lds<20, down_lpr<20>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 40: e = launch_native_down_lds<40, down_lpr<40>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                default: e = launch_native_down_lds<42, down_lpr<42>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            }
+        }
     } else
     switch (L.d_type) {
         case 20: e = launch_native_down<20, down_lpr<20>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
