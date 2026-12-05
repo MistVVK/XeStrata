@@ -684,20 +684,27 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
             for (int64_t e0 = 0; r > direct && e0 < n; e0 += G16) {
                 const int g = (int) std::min<int64_t>(G16, n - e0);
                 const int64_t r0 = e0 * r, nr = g * r;
-                for (int q = 0; q < g; ++q) {
-                    const uint8_t* t = tab[(size_t) (e0 + q)];
-                    uint16_t* gd = dq_gu + (size_t) q * gu_rows * NE;
-                    uint16_t* dd = dq_d + (size_t) q * NE * FF;
-                    if (!f.has_gate) {
-                        k::dequant_f16(f.gu_type, t, 0, FF, NE, gd, s);
-                        k::dequant_f16(f.d_type, t + f.down_off, 0, NE, FF, dd, s);
-                    } else if (mixed) {
-                        k::dequant_f16(f.gu_type, t, 0, FF, NE, gd, s);
-                        k::dequant_f16(f.up_type, t + f.up_off, 0, FF, NE, gd + FF * NE, s);
-                        k::dequant_f16(f.d_type, t + f.down_off, 0, NE, FF, dd, s);
-                    } else {
-                        k::iq_dequant_expert_f16(f.gu_type, t, t + f.up_off, FF, NE, gd, f.d_type, t + f.down_off, dd,
-                                                 s);
+                if (f.has_gate && !mixed && g <= k::kIqDequantBatchMax) {
+                    const void* batch_blobs[k::kIqDequantBatchMax];
+                    for (int q = 0; q < g; ++q) batch_blobs[q] = tab[(size_t) (e0 + q)];
+                    k::iq_dequant_experts_f16_batch_host(f.gu_type, f.d_type, batch_blobs, g, f.up_off, f.down_off, FF,
+                                                         NE, dq_gu, gu_rows * NE, dq_d, NE * FF, s);
+                } else {
+                    for (int q = 0; q < g; ++q) {
+                        const uint8_t* t = tab[(size_t) (e0 + q)];
+                        uint16_t* gd = dq_gu + (size_t) q * gu_rows * NE;
+                        uint16_t* dd = dq_d + (size_t) q * NE * FF;
+                        if (!f.has_gate) {
+                            k::dequant_f16(f.gu_type, t, 0, FF, NE, gd, s);
+                            k::dequant_f16(f.d_type, t + f.down_off, 0, NE, FF, dd, s);
+                        } else if (mixed) {
+                            k::dequant_f16(f.gu_type, t, 0, FF, NE, gd, s);
+                            k::dequant_f16(f.up_type, t + f.up_off, 0, FF, NE, gd + FF * NE, s);
+                            k::dequant_f16(f.d_type, t + f.down_off, 0, NE, FF, dd, s);
+                        } else {
+                            k::iq_dequant_expert_f16(f.gu_type, t, t + f.up_off, FF, NE, gd, f.d_type, t + f.down_off,
+                                                     dd, s);
+                        }
                     }
                 }
                 if (!Gemm::f16_groups(x16, dq_gu, gu_rows * NE, gu, hb.data() + e0, g, gu_rows, NE, s))

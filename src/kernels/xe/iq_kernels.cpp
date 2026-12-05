@@ -2274,7 +2274,8 @@ void dq_q4_k(const void* vx, int64_t ibs, const Out& o, int tid) {
     const block_q4_K* x = (const block_q4_K*) vx + ibs;
     const int il = tid / 8, ir = tid % 8, is = 2 * il;
     const float dall = (float) x->dm[0], dmin = (float) x->dm[1];
-    const uint8_t* q = x->qs + (size_t) (32 * il + 4 * ir);
+    uint32_t q4;
+    std::memcpy(&q4, x->qs + (size_t) (32 * il + 4 * ir), sizeof(q4));
     uint8_t sc, m;
     get_scale_min_k4(is + 0, x->scales, sc, m);
     const float d1 = dall * (float) sc, m1 = dmin * (float) m;
@@ -2282,8 +2283,9 @@ void dq_q4_k(const void* vx, int64_t ibs, const Out& o, int tid) {
     const float d2 = dall * (float) sc, m2 = dmin * (float) m;
     float lo[4], hi[4];
     for (int l = 0; l < 4; ++l) {
-        lo[l] = d1 * (float) (q[l] & 0xF) - m1;
-        hi[l] = d2 * (float) (q[l] >> 4) - m2;
+        const uint8_t qb = (uint8_t) (q4 >> (8 * l));
+        lo[l] = d1 * (float) (qb & 0xF) - m1;
+        hi[l] = d2 * (float) (qb >> 4) - m2;
     }
     o.template put<4>(64 * il + 4 * ir, lo);
     o.template put<4>(64 * il + 4 * ir + 32, hi);
@@ -2311,7 +2313,28 @@ void dq_q5_k_role(const block_q5_K* x, const Out& o, int tt) {
 }
 template<typename Out>
 void dq_q5_k(const void* vx, int64_t ibs, const Out& o, int tid) {
-    for (int tt = tid; tt < 64; tt += 32) dq_q5_k_role((const block_q5_K*) vx + ibs, o, tt);
+    const block_q5_K* x = (const block_q5_K*) vx + ibs;
+    const int il = tid / 8, ir = tid % 8, is = 2 * il;
+    const float dall = (float) x->dm[0], dmin = (float) x->dm[1];
+    uint32_t ql4, qh4;
+    std::memcpy(&ql4, x->qs + (size_t) (32 * il + 4 * ir), sizeof(ql4));
+    std::memcpy(&qh4, x->qh + (size_t) (4 * ir), sizeof(qh4));
+    uint8_t sc, m;
+    get_scale_min_k4(is + 0, x->scales, sc, m);
+    const float d1 = dall * (float) sc, m1 = dmin * (float) m;
+    get_scale_min_k4(is + 1, x->scales, sc, m);
+    const float d2 = dall * (float) sc, m2 = dmin * (float) m;
+    const uint8_t hm0 = (uint8_t) (1u << (2 * il));
+    const uint8_t hm1 = (uint8_t) (hm0 << 1);
+    float lo[4], hi[4];
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t qlb = (uint8_t) (ql4 >> (8 * l));
+        const uint8_t qhb = (uint8_t) (qh4 >> (8 * l));
+        lo[l] = d1 * (float) ((qlb & 0xF) + ((qhb & hm0) ? 16 : 0)) - m1;
+        hi[l] = d2 * (float) ((qlb >> 4) + ((qhb & hm1) ? 16 : 0)) - m2;
+    }
+    o.template put<4>(64 * il + 4 * ir, lo);
+    o.template put<4>(64 * il + 4 * ir + 32, hi);
 }
 template<typename Out>
 void dq_q5_1(const void* vx, int64_t ibs, const Out& o, int tid) {
@@ -4139,6 +4162,95 @@ void iq_dequant_expert_f16(int t, const void* gate, const void* up, int64_t n_ff
             dq_dispatch(t, part ? up : gate, i, ToGlobal<sycl::half>{y + ((2 * r + part) * per_row + c) * QK_K}, lane);
         });
     sync_if_needed(stream, e, "iq_dequant_expert_f16");
+}
+
+namespace {
+struct IqDequantPtrs {
+    const uint8_t* p[kIqDequantBatchMax];
+};
+
+// Static switch avoids dynamic indexing into a by-value kernel parameter array, which causes PTX (CUDA)
+// to spill the entire 256-byte parameter struct into per-thread local memory (~5x slowdown on sm_89).
+inline const uint8_t* pick_dq_ptr(const IqDequantPtrs& ptrs, int ex) noexcept {
+    static_assert(kIqDequantBatchMax == 32, "update switch when kIqDequantBatchMax changes");
+    switch (ex) {
+    case 0: return ptrs.p[0]; case 1: return ptrs.p[1]; case 2: return ptrs.p[2]; case 3: return ptrs.p[3];
+    case 4: return ptrs.p[4]; case 5: return ptrs.p[5]; case 6: return ptrs.p[6]; case 7: return ptrs.p[7];
+    case 8: return ptrs.p[8]; case 9: return ptrs.p[9]; case 10: return ptrs.p[10]; case 11: return ptrs.p[11];
+    case 12: return ptrs.p[12]; case 13: return ptrs.p[13]; case 14: return ptrs.p[14]; case 15: return ptrs.p[15];
+    case 16: return ptrs.p[16]; case 17: return ptrs.p[17]; case 18: return ptrs.p[18]; case 19: return ptrs.p[19];
+    case 20: return ptrs.p[20]; case 21: return ptrs.p[21]; case 22: return ptrs.p[22]; case 23: return ptrs.p[23];
+    case 24: return ptrs.p[24]; case 25: return ptrs.p[25]; case 26: return ptrs.p[26]; case 27: return ptrs.p[27];
+    case 28: return ptrs.p[28]; case 29: return ptrs.p[29]; case 30: return ptrs.p[30]; case 31: return ptrs.p[31];
+    default: return nullptr;
+    }
+}
+}  // namespace
+
+void iq_dequant_experts_f16_batch(int gu_type, int d_type, const uint8_t* const* wtab, int G, size_t up_off,
+                                  size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst, int64_t gu_stride,
+                                  uint16_t* d_dst, int64_t d_stride, const int32_t* bounds, void* stream) {
+    if (G <= 0) return;
+    require(n_embd % 256 == 0 && is_iq(gu_type) && is_iq(d_type) && wtab != nullptr, "iq_dequant_experts_f16_batch");
+    const int64_t per_row = n_embd / 256;
+    const int64_t nsb = n_ff * per_row;
+    auto* y0 = reinterpret_cast<sycl::half*>(gu_dst);
+    auto* yd0 = reinterpret_cast<sycl::half*>(d_dst);
+    const auto ev = queue_for(stream).parallel_for(
+        sycl::nd_range<2>({(size_t) G * 3, (size_t) (nsb + 7) / 8 * 256}, {1, 256}), [=](sycl::nd_item<2> it) {
+            const int64_t i = (int64_t) (it.get_global_id(1) / 32);
+            if (i >= nsb) return;
+            const int g0 = (int) it.get_group(0);
+            const int ex = g0 / 3, part = g0 % 3;
+            if (bounds != nullptr && bounds[ex + 1] <= bounds[ex]) return;
+            const uint8_t* blob = wtab[ex];
+            if (blob == nullptr) return;
+            const int lane = (int) (it.get_local_id(1) % 32);
+            if (part == 2) {
+                dq_dispatch(d_type, blob + down_off, i, ToGlobal<sycl::half>{yd0 + (int64_t) ex * d_stride + i * QK_K},
+                            lane);
+                return;
+            }
+            const int64_t r = i / per_row, c = i % per_row;
+            dq_dispatch(gu_type, part ? blob + up_off : blob, i,
+                        ToGlobal<sycl::half>{y0 + (int64_t) ex * gu_stride + ((2 * r + part) * per_row + c) * QK_K},
+                        lane);
+        });
+    sync_if_needed(stream, ev, "iq_dequant_experts_f16_batch");
+}
+
+void iq_dequant_experts_f16_batch_host(int gu_type, int d_type, const void* const* blobs, int G, size_t up_off,
+                                       size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
+                                       int64_t gu_stride, uint16_t* d_dst, int64_t d_stride, void* stream) {
+    if (G <= 0) return;
+    require(n_embd % 256 == 0 && is_iq(gu_type) && is_iq(d_type) && blobs != nullptr && G <= kIqDequantBatchMax,
+            "iq_dequant_experts_f16_batch_host");
+    IqDequantPtrs ptrs{};
+    for (int e = 0; e < G; ++e) ptrs.p[e] = static_cast<const uint8_t*>(blobs[e]);
+    const int64_t per_row = n_embd / 256;
+    const int64_t nsb = n_ff * per_row;
+    auto* y0 = reinterpret_cast<sycl::half*>(gu_dst);
+    auto* yd0 = reinterpret_cast<sycl::half*>(d_dst);
+    const auto ev = queue_for(stream).parallel_for(
+        sycl::nd_range<2>({(size_t) G * 3, (size_t) (nsb + 7) / 8 * 256}, {1, 256}), [=](sycl::nd_item<2> it) {
+            const int64_t i = (int64_t) (it.get_global_id(1) / 32);
+            if (i >= nsb) return;
+            const int g0 = (int) it.get_group(0);
+            const int ex = g0 / 3, part = g0 % 3;
+            const uint8_t* blob = pick_dq_ptr(ptrs, ex);
+            if (blob == nullptr) return;
+            const int lane = (int) (it.get_local_id(1) % 32);
+            if (part == 2) {
+                dq_dispatch(d_type, blob + down_off, i, ToGlobal<sycl::half>{yd0 + (int64_t) ex * d_stride + i * QK_K},
+                            lane);
+                return;
+            }
+            const int64_t r = i / per_row, c = i % per_row;
+            dq_dispatch(gu_type, part ? blob + up_off : blob, i,
+                        ToGlobal<sycl::half>{y0 + (int64_t) ex * gu_stride + ((2 * r + part) * per_row + c) * QK_K},
+                        lane);
+        });
+    sync_if_needed(stream, ev, "iq_dequant_experts_f16_batch_host");
 }
 
 bool iq_gemm_k_quant(int t) noexcept { return in_dq8(t); }

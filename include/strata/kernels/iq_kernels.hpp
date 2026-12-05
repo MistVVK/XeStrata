@@ -124,6 +124,19 @@ void iq_dequant_gu_f16(int ggml_type, const void* gate, const void* up, int64_t 
 /// 75109596, in its sycl/ port: the same values, one launch an expert fewer).
 void iq_dequant_expert_f16(int gu_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
                            int d_type, const void* down, uint16_t* d_dst, void* stream);
+/// The most experts one iq_dequant_experts_f16_batch_host call takes.
+constexpr int kIqDequantBatchMax = 32;
+/// Batched iq_dequant_expert_f16 for G experts in a single kernel launch, reading device blob pointers from `wtab[0..G)`
+/// (device memory).  When `bounds != nullptr` (device memory, G + 1 entries), experts with `bounds[e + 1] <= bounds[e]`
+/// are skipped on the device.  Bitwise identical to calling iq_dequant_expert_f16 per expert.
+void iq_dequant_experts_f16_batch(int gu_type, int d_type, const uint8_t* const* wtab, int G, size_t up_off,
+                                  size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst, int64_t gu_stride,
+                                  uint16_t* d_dst, int64_t d_stride, const int32_t* bounds, void* stream);
+/// Host-pointer-array counterpart to iq_dequant_experts_f16_batch (G <= kIqDequantBatchMax; `blobs` is a host array of
+/// device pointers).
+void iq_dequant_experts_f16_batch_host(int gu_type, int d_type, const void* const* blobs, int G, size_t up_off,
+                                       size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
+                                       int64_t gu_stride, uint16_t* d_dst, int64_t d_stride, void* stream);
 
 /// Whether iq_gemm_grouped_f16 takes weights of `ggml_type` in [N, K] matrices: N and K multiples of 128.  The
 /// i-quants, Q2_0 and the trellis types, and the legacy and K-quant formats dequant_f16 takes (Q4_0, Q5_0, Q5_1, Q8_0,
