@@ -3713,8 +3713,6 @@ int plain_main(int argc, char** argv) {
 
     strata::core::PlainOptions opt;
     opt.kv_prefer_rot = true;   // LLM CLI/server default: i6r (i4r on tight VRAM) where supported; --kv overrides
-    // The official Q4_K_M MTP accepted 52.8% of 123 drafts on the B70; keep it available with --spec.
-    if (arch == "sensenova_loop") opt.spec = 0;
     if (arch == "inkling2_loop") { opt.spec = 0; opt.draft = "off"; }
     if (arch == "nemotron_h_moe" || arch == "nemotron_h") { opt.spec = 0; opt.draft = "off"; opt.max_t = 1; }
     opt.coupled_draft = strata::core::coupled_draft_default();   // ON for temperature sampling; SPEC_COUPLED=0 off

@@ -2359,10 +2359,18 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     const bool gdn_defer_auto = !glm_ && !(mtp && opt_.pipeline_windows >= 2);
     uint64_t rec_snap_b = 0;
     int64_t n_gdn_auto = 0;
+    std::vector<bool> phys_counted((size_t) phys_nl, false);
     for (int64_t l = 0; l < nl; ++l) {
         const int64_t pl = phys_layer_of(l);
-        if (!loop_ad_.active || loop_ad_.visit_pass[(size_t) l] <= 0)
+        if (pl >= 0 && pl < phys_nl && !phys_counted[(size_t) pl]) {
             block[(size_t) l] += phys_block[(size_t) pl];
+            phys_counted[(size_t) pl] = true;
+        }
+        if (s.arch == ModelArch::SenseNovaLoop && l != pl && l < phys_nl && !phys_counted[(size_t) l]) {
+            // SenseNova-Loop stores per-visit QSA indexer tensors under blk.<visit>.indexer.* for looped visits.
+            block[(size_t) l] += phys_block[(size_t) l];
+            phys_counted[(size_t) l] = true;
+        }
         const bool has_qsa_here =
             !s.recurrent[(size_t) l] && (!qsa_pre_loop || pl < qsa_cut) &&
             ((qsa_sn && model_ != nullptr && model_->find("blk." + std::to_string(l) + ".indexer.q_proj.weight") != nullptr) ||
@@ -3147,13 +3155,11 @@ bool PlainModel::load_qwen(std::string& err) {
             if (!opt_.gguf.empty()) tw_hints.push_back(opt_.gguf);
             if (!opt_.qsa_indexer.empty()) tw_hints.push_back(opt_.qsa_indexer);
             TwindexFit base_fit;
-            if (twindex_load_fit(twindex_indexer_hash_, unique_qsa, base_fit, tw_err, tw_hints, &tw_not_found)) {
-                bool identity_map = (total_qsa == unique_qsa);
-                for (int64_t i = 0; identity_map && i < unique_qsa; ++i)
-                    identity_map = (visit_phys_idx[(size_t) i] == i);
-                if (identity_map) {
-                    tw_fit = std::move(base_fit);
-                } else {
+            bool fit_ok = twindex_load_fit(twindex_indexer_hash_, total_qsa, tw_fit, tw_err, tw_hints, &tw_not_found);
+            if (!fit_ok && !tw_not_found && total_qsa != unique_qsa) {
+                std::string phys_err;
+                bool phys_not_found = false;
+                if (twindex_load_fit(twindex_indexer_hash_, unique_qsa, base_fit, phys_err, tw_hints, &phys_not_found)) {
                     tw_fit.path = base_fit.path;
                     tw_fit.indexer_sha256 = base_fit.indexer_sha256;
                     tw_fit.n_layers = total_qsa;
@@ -3170,7 +3176,10 @@ bool PlainModel::load_qwen(std::string& err) {
                         tw_fit.proj_a[(size_t) qi] = base_fit.proj_a[pi];
                         tw_fit.proj_bt[(size_t) qi] = base_fit.proj_bt[pi];
                     }
+                    fit_ok = true;
                 }
+            }
+            if (fit_ok) {
                 int64_t stage_qsa = 0;
                 for (size_t a = 0; a < qsa_weights_.size(); ++a)
                     if (qsa_weights_[a].q.data && a < qsa_ord_of_.size() && qsa_ord_of_[a] >= tw_native_first)
