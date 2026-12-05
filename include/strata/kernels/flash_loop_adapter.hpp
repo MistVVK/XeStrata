@@ -47,12 +47,14 @@ enum class Target : int {
 constexpr int32_t kStickyClose = -2;
 
 struct LoraPair {
-    const float* a = nullptr;      ///< device [rank, in_dim] FP32 row-major
-    const float* b_eff = nullptr;  ///< device [out_dim, rank] FP32 row-major (alpha/rank * pass_gate pre-folded)
+    const uint16_t* a_bf16 = nullptr;     ///< device [rank, in_dim] BF16 row-major (rank padded to 32 for xmx_gemm)
+    const uint16_t* b_bf16 = nullptr;     ///< device [out_dim, rank] BF16 row-major (rank padded to 32 for xmx_gemm)
+    const float* rank_scale = nullptr;    ///< optional device [rank] FP32 scale (gated_workspace per-pass gate*scale)
+    float scalar_scale = 1.0f;            ///< uniform scale when rank_scale == nullptr (0.25 for dual_coda)
     int in_dim = 0;
     int out_dim = 0;
     int rank = 0;
-    bool valid() const { return a != nullptr && b_eff != nullptr && rank > 0; }
+    bool valid() const { return a_bf16 != nullptr && b_bf16 != nullptr && rank > 0; }
 };
 
 struct Step {

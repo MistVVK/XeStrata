@@ -275,19 +275,35 @@ int clamp_slot(int idx, int n_slots, int max_slot) {
     return std::max(0, std::min(idx, cap));
 }
 
+inline uint16_t f32_to_bf16_rn(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0)
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+int pad_rank32(int r) { return (r + 31) & ~31; }
+
 struct EntryDev {
-    float* norm_s_w = nullptr;         // [hc_dim]
-    float* norm_a_w = nullptr;         // [hc_dim]
-    float* entry_a = nullptr;          // [entry_rank, 2 * hc_dim]
-    std::vector<float*> entry_b_eff;   // per extra pass [hc_dim, entry_rank] (gm_eff folded in)
-    std::vector<float*> gs_eff;        // per extra pass [hc_dim] (tanh-folded)
+    float* norm_s_w = nullptr;            // [hc_dim]
+    float* norm_a_w = nullptr;            // [hc_dim]
+    uint16_t* entry_a_bf16 = nullptr;     // [entry_rank_pad, 2 * hc_dim] BF16
+    uint16_t* entry_b_bf16 = nullptr;     // [hc_dim, entry_rank_pad] BF16
+    int rank_pad = 0;
+    std::vector<float*> gm_eff;           // per extra pass [hc_dim]
+    std::vector<float*> gs_eff;           // per extra pass [hc_dim] (tanh-folded)
 };
 
 struct MixerDev {
-    float* norm_w = nullptr;           // [hc_dim]
-    float* mix_a = nullptr;            // [mixer_rank, hc_dim]
-    std::vector<float*> mix_b_eff;     // per extra pass [hc_dim, mixer_rank] (g_eff folded in)
-    std::vector<float*> dk_eff;        // per extra pass [hc_dim]
+    float* norm_w = nullptr;              // [hc_dim]
+    uint16_t* mix_a_bf16 = nullptr;       // [mixer_rank_pad, hc_dim] BF16
+    uint16_t* mix_b_bf16 = nullptr;       // [hc_dim, mixer_rank_pad] BF16
+    int rank_pad = 0;
+    std::vector<float*> g_eff;            // per extra pass [hc_dim] (sigmoid(gate) for dual_coda)
+    std::vector<float*> dk_eff;           // per extra pass [hc_dim]
 };
 
 struct Store {
@@ -300,8 +316,10 @@ struct Store {
     std::vector<LoraPair> coda_loras;  // [coda_lora_layers][Target::Count]
     // Fixed scratch (zero token-path allocs, graph-capture safe).  One stream orders every reader and writer.
     float* rank_tmp = nullptr;         // [kChunkTok, kMaxRank]
+    uint16_t* rank_bf16_tmp = nullptr; // [kChunkTok, kMaxRank] (prefill xmx_gemm input for B)
+    uint16_t* x_bf16_tmp = nullptr;    // [kChunkTok, max_x_bf16] (prefill xmx_gemm input for A)
     float* cat_tmp = nullptr;          // [kChunkTok, 2 * hc_dim]
-    float* u_tmp = nullptr;            // [kChunkTok, hc_dim]
+    float* u_tmp = nullptr;            // [kChunkTok, hc_dim] (also reused as prefill delta_scratch when col_scale != null)
     float* rms_tmp = nullptr;          // [kChunkTok, hc]
     float* f16_tmp = nullptr;          // [kChunkTok, max_f16_in]
     int max_f16_in = 0;
@@ -326,6 +344,37 @@ struct Store {
         return p;
     }
 
+    // Upload [rows, cols] row-major FP32 weights as [rows_pad, cols] BF16 (trailing rows zero-padded).
+    uint16_t* upload_bf16_pad_rows(const std::vector<float>& v, int rows, int rows_pad, int cols, std::string& err) {
+        std::vector<uint16_t> b((size_t) rows_pad * (size_t) cols, 0u);
+        const size_t n = (size_t) rows * (size_t) cols;
+        for (size_t i = 0; i < n; ++i) b[i] = f32_to_bf16_rn(v[i]);
+        uint16_t* p = static_cast<uint16_t*>(alloc_dev(b.size() * sizeof(uint16_t), err));
+        if (!p) return nullptr;
+        if (!strata::gpu::copy(p, b.data(), b.size() * sizeof(uint16_t))) {
+            err = "flash_loop: BF16 weight upload failed";
+            return nullptr;
+        }
+        return p;
+    }
+
+    // Upload [rows, cols] row-major FP32 weights as [rows, cols_pad] BF16 (trailing cols per row zero-padded).
+    uint16_t* upload_bf16_pad_cols(const std::vector<float>& v, int rows, int cols, int cols_pad, std::string& err) {
+        std::vector<uint16_t> b((size_t) rows * (size_t) cols_pad, 0u);
+        for (int o = 0; o < rows; ++o) {
+            const float* src = v.data() + (size_t) o * (size_t) cols;
+            uint16_t* dst = b.data() + (size_t) o * (size_t) cols_pad;
+            for (int r = 0; r < cols; ++r) dst[r] = f32_to_bf16_rn(src[r]);
+        }
+        uint16_t* p = static_cast<uint16_t*>(alloc_dev(b.size() * sizeof(uint16_t), err));
+        if (!p) return nullptr;
+        if (!strata::gpu::copy(p, b.data(), b.size() * sizeof(uint16_t))) {
+            err = "flash_loop: BF16 weight upload failed";
+            return nullptr;
+        }
+        return p;
+    }
+
     void reset() {
         for (void* p : allocs) strata::gpu::free(p);
         allocs.clear();
@@ -334,6 +383,7 @@ struct Store {
         core_loras.clear();
         coda_loras.clear();
         rank_tmp = cat_tmp = u_tmp = rms_tmp = f16_tmp = nullptr;
+        rank_bf16_tmp = x_bf16_tmp = nullptr;
         max_f16_in = 0;
         ready = false;
         device = -1;
@@ -391,7 +441,9 @@ bool upload_folded_lora(Store& st, const std::map<std::string, HostTensor>& tens
         return false;
     }
     const float scale = (lora_alpha > 0.0f) ? (lora_alpha / (float) rank) : 1.0f;
-    std::vector<float> gate((size_t) rank, 1.0f);
+    const int rpad = pad_rank32(rank);
+    std::vector<float> gate((size_t) rpad, 0.0f);
+    for (int r = 0; r < rank; ++r) gate[(size_t) r] = 1.0f;
     if (per_pass && p_idx >= 0 && rem_idx >= 0) {
         auto itp = tensors.find(pfx + ".pass_delta");
         auto itr = tensors.find(pfx + ".rem_delta");
@@ -406,20 +458,17 @@ bool upload_folded_lora(Store& st, const std::map<std::string, HostTensor>& tens
             }
         }
     }
-    std::vector<float> b_eff((size_t) out_dim * (size_t) rank);
-    for (int o = 0; o < out_dim; ++o) {
-        for (int r = 0; r < rank; ++r) {
-            b_eff[(size_t) o * (size_t) rank + (size_t) r] =
-                tb.data[(size_t) o * (size_t) rank + (size_t) r] * (gate[(size_t) r] * scale);
-        }
-    }
-    dst.a = st.upload_f32(ta.data, err);
-    if (!dst.a) return false;
-    dst.b_eff = st.upload_f32(b_eff, err);
-    if (!dst.b_eff) return false;
+    for (int r = 0; r < rank; ++r) gate[(size_t) r] *= scale;
+    dst.a_bf16 = st.upload_bf16_pad_rows(ta.data, rank, rpad, in_dim, err);
+    if (!dst.a_bf16) return false;
+    dst.b_bf16 = st.upload_bf16_pad_cols(tb.data, out_dim, rank, rpad, err);
+    if (!dst.b_bf16) return false;
+    dst.rank_scale = st.upload_f32(gate, err);
+    if (!dst.rank_scale) return false;
+    dst.scalar_scale = 1.0f;
     dst.in_dim = in_dim;
     dst.out_dim = out_dim;
-    dst.rank = rank;
+    dst.rank = rpad;
     return true;
 }
 
@@ -434,7 +483,8 @@ bool upload_dual_parts(Store& st, const std::map<std::string, HostTensor>& tenso
     const int extra_p = cfg.num_passes - 1;
     const int core_len = cfg.core_end - cfg.core_start;
 
-    // 1. Cross-pass mixers [core_len]: precompute w1 = 1 + norm.weight and fold sigmoid(gate) into mix_b_eff.
+    // 1. Cross-pass mixers [core_len]: precompute w1 = 1 + norm.weight and keep mix_a/mix_b in BF16 (mix_b transposed)
+    // with per-column sigmoid(gate) applied at add-back.
     st.mixers.resize((size_t) core_len);
     for (int i = 0; i < core_len; ++i) {
         const std::string pfx = "mixers." + std::to_string(cfg.core_start + i) + ".";
@@ -454,22 +504,19 @@ bool upload_dual_parts(Store& st, const std::map<std::string, HostTensor>& tenso
             err = "flash_loop: dual-coda mixer rank out of range (" + std::to_string(cfg.mixer_rank) + ")";
             return false;
         }
+        const int rpad = pad_rank32(cfg.mixer_rank);
         std::vector<float> w1(nw->data.size());
         for (size_t j = 0; j < w1.size(); ++j) w1[j] = 1.0f + nw->data[j];
-        std::vector<float> mb_eff((size_t) cfg.hc_dim * (size_t) cfg.mixer_rank);
-        for (int64_t j = 0; j < cfg.hc_dim; ++j) {
-            const float g = 1.0f / (1.0f + std::exp(-gt->data[(size_t) j]));
-            for (int r = 0; r < cfg.mixer_rank; ++r) {
-                const size_t idx = (size_t) j * (size_t) cfg.mixer_rank + (size_t) r;
-                mb_eff[idx] = mb->data[idx] * g;
-            }
-        }
+        std::vector<float> g_sig((size_t) cfg.hc_dim);
+        for (int64_t j = 0; j < cfg.hc_dim; ++j) g_sig[(size_t) j] = 1.0f / (1.0f + std::exp(-gt->data[(size_t) j]));
         auto& mx = st.mixers[(size_t) i];
         mx.norm_w = st.upload_f32(w1, err);
-        mx.mix_a = st.upload_f32(ma->data, err);
-        float* mb_dev = st.upload_f32(mb_eff, err);
-        if (!mx.norm_w || !mx.mix_a || !mb_dev) return false;
-        mx.mix_b_eff.assign((size_t) extra_p, mb_dev);
+        mx.mix_a_bf16 = st.upload_bf16_pad_rows(ma->data, cfg.mixer_rank, rpad, (int) cfg.hc_dim, err);
+        mx.mix_b_bf16 = st.upload_bf16_pad_cols(mb->data, (int) cfg.hc_dim, cfg.mixer_rank, rpad, err);
+        mx.rank_pad = rpad;
+        float* g_dev = st.upload_f32(g_sig, err);
+        if (!mx.norm_w || !mx.mix_a_bf16 || !mx.mix_b_bf16 || !g_dev) return false;
+        mx.g_eff.assign((size_t) extra_p, g_dev);
     }
 
     auto upload_pair = [&](const std::string& an, const std::string& bn, LoraPair& dst) -> bool {
@@ -481,14 +528,18 @@ bool upload_dual_parts(Store& st, const std::map<std::string, HostTensor>& tenso
             err = "flash_loop: invalid dual-coda LoRA shapes for " + an;
             return false;
         }
-        std::vector<float> b_eff(tb->data);
-        for (float& v : b_eff) v *= kLoraScale;
-        dst.a = st.upload_f32(ta->data, err);
-        dst.b_eff = st.upload_f32(b_eff, err);
-        if (!dst.a || !dst.b_eff) return false;
-        dst.rank = (int) ta->shape[0];
-        dst.in_dim = (int) ta->shape[1];
-        dst.out_dim = (int) tb->shape[0];
+        const int rank = (int) ta->shape[0];
+        const int rpad = pad_rank32(rank);
+        const int in_dim = (int) ta->shape[1];
+        const int out_dim = (int) tb->shape[0];
+        dst.a_bf16 = st.upload_bf16_pad_rows(ta->data, rank, rpad, in_dim, err);
+        dst.b_bf16 = st.upload_bf16_pad_cols(tb->data, out_dim, rank, rpad, err);
+        if (!dst.a_bf16 || !dst.b_bf16) return false;
+        dst.rank_scale = nullptr;
+        dst.scalar_scale = kLoraScale;
+        dst.rank = rpad;
+        dst.in_dim = in_dim;
+        dst.out_dim = out_dim;
         ++total_hooks;
         max_in_dim = std::max(max_in_dim, dst.in_dim);
         return true;
@@ -545,9 +596,12 @@ bool upload_to_store(Store& st, int dev, const std::map<std::string, HostTensor>
             return false;
         }
         st.max_f16_in = max_in_dim;
+        const size_t max_x_bf16 = (size_t) std::max<int64_t>(cfg.hc_dim, (int64_t) max_in_dim);
         st.rank_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+        st.rank_bf16_tmp = static_cast<uint16_t*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(uint16_t), err));
+        st.x_bf16_tmp = static_cast<uint16_t*>(st.alloc_dev((size_t) kChunkTok * max_x_bf16 * sizeof(uint16_t), err));
         st.u_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
-        if (!st.rank_tmp || !st.u_tmp) {
+        if (!st.rank_tmp || !st.rank_bf16_tmp || !st.x_bf16_tmp || !st.u_tmp) {
             st.reset();
             return false;
         }
@@ -589,11 +643,17 @@ bool upload_to_store(Store& st, int dev, const std::map<std::string, HostTensor>
             st.reset();
             return false;
         }
+        const int erpad = pad_rank32(cfg.entry_rank);
         st.we.norm_s_w = st.upload_f32(ns_w->data, err);
         st.we.norm_a_w = st.upload_f32(na_w->data, err);
-        st.we.entry_a = st.upload_f32(ea->data, err);
-        if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a) { st.reset(); return false; }
-        st.we.entry_b_eff.resize((size_t) extra_p, nullptr);
+        st.we.entry_a_bf16 = st.upload_bf16_pad_rows(ea->data, cfg.entry_rank, erpad, (int) (2 * cfg.hc_dim), err);
+        st.we.entry_b_bf16 = st.upload_bf16_pad_cols(eb->data, (int) cfg.hc_dim, cfg.entry_rank, erpad, err);
+        st.we.rank_pad = erpad;
+        if (!st.we.norm_s_w || !st.we.norm_a_w || !st.we.entry_a_bf16 || !st.we.entry_b_bf16) {
+            st.reset();
+            return false;
+        }
+        st.we.gm_eff.resize((size_t) extra_p, nullptr);
         st.we.gs_eff.resize((size_t) extra_p, nullptr);
         auto it_gsp = tensors.find("workspace_entry.g_state_pass");
         auto it_gsr = tensors.find("workspace_entry.g_state_rem");
@@ -617,15 +677,9 @@ bool upload_to_store(Store& st, int dev, const std::map<std::string, HostTensor>
                 }
             }
             for (float& v : gs) v = std::tanh(v);
-            // gm_eff folds into entry_b: the shared loop_lora_add then adds exactly gm_eff * delta
-            std::vector<float> eb_eff((size_t) cfg.hc_dim * (size_t) cfg.entry_rank);
-            for (int64_t j = 0; j < cfg.hc_dim; ++j)
-                for (int r = 0; r < cfg.entry_rank; ++r)
-                    eb_eff[(size_t) j * (size_t) cfg.entry_rank + (size_t) r] =
-                        eb->data[(size_t) j * (size_t) cfg.entry_rank + (size_t) r] * gm[(size_t) j];
             st.we.gs_eff[(size_t) p_idx] = st.upload_f32(gs, err);
-            st.we.entry_b_eff[(size_t) p_idx] = st.upload_f32(eb_eff, err);
-            if (!st.we.gs_eff[(size_t) p_idx] || !st.we.entry_b_eff[(size_t) p_idx]) { st.reset(); return false; }
+            st.we.gm_eff[(size_t) p_idx] = st.upload_f32(gm, err);
+            if (!st.we.gs_eff[(size_t) p_idx] || !st.we.gm_eff[(size_t) p_idx]) { st.reset(); return false; }
         }
     }
 
@@ -651,11 +705,14 @@ bool upload_to_store(Store& st, int dev, const std::map<std::string, HostTensor>
             st.reset();
             return false;
         }
+        const int mrpad = pad_rank32(cfg.mixer_rank);
         auto& mx = st.mixers[(size_t) i];
         mx.norm_w = st.upload_f32(nw->data, err);
-        mx.mix_a = st.upload_f32(ma->data, err);
-        if (!mx.norm_w || !mx.mix_a) { st.reset(); return false; }
-        mx.mix_b_eff.resize((size_t) extra_p, nullptr);
+        mx.mix_a_bf16 = st.upload_bf16_pad_rows(ma->data, cfg.mixer_rank, mrpad, (int) cfg.hc_dim, err);
+        mx.mix_b_bf16 = st.upload_bf16_pad_cols(mb->data, (int) cfg.hc_dim, cfg.mixer_rank, mrpad, err);
+        mx.rank_pad = mrpad;
+        if (!mx.norm_w || !mx.mix_a_bf16 || !mx.mix_b_bf16) { st.reset(); return false; }
+        mx.g_eff.resize((size_t) extra_p, nullptr);
         mx.dk_eff.resize((size_t) extra_p, nullptr);
         auto it_gp = tensors.find(pfx + "gamma_pass");
         auto it_gr = tensors.find(pfx + "gamma_rem");
@@ -678,15 +735,9 @@ bool upload_to_store(Store& st, int dev, const std::map<std::string, HostTensor>
                                       it_dr->second.data[(size_t) ri * (size_t) cfg.hc_dim + (size_t) j];
                 }
             }
-            // g_eff folds into mix_b: the shared loop_lora_add then adds exactly g_eff * delta
-            std::vector<float> mb_eff((size_t) cfg.hc_dim * (size_t) cfg.mixer_rank);
-            for (int64_t j = 0; j < cfg.hc_dim; ++j)
-                for (int r = 0; r < cfg.mixer_rank; ++r)
-                    mb_eff[(size_t) j * (size_t) cfg.mixer_rank + (size_t) r] =
-                        mb->data[(size_t) j * (size_t) cfg.mixer_rank + (size_t) r] * gv[(size_t) j];
-            mx.mix_b_eff[(size_t) p_idx] = st.upload_f32(mb_eff, err);
+            mx.g_eff[(size_t) p_idx] = st.upload_f32(gv, err);
             mx.dk_eff[(size_t) p_idx] = st.upload_f32(dv, err);
-            if (!mx.mix_b_eff[(size_t) p_idx] || !mx.dk_eff[(size_t) p_idx]) { st.reset(); return false; }
+            if (!mx.g_eff[(size_t) p_idx] || !mx.dk_eff[(size_t) p_idx]) { st.reset(); return false; }
         }
     }
 
@@ -738,12 +789,19 @@ bool upload_to_store(Store& st, int dev, const std::map<std::string, HostTensor>
 
     // 5. Fixed scratch buffers
     st.max_f16_in = max_in_dim;
+    const size_t max_x_bf16 = (size_t) std::max<int64_t>(2 * cfg.hc_dim, (int64_t) max_in_dim);
     st.rank_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+    st.rank_bf16_tmp = static_cast<uint16_t*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(uint16_t), err));
+    st.x_bf16_tmp = static_cast<uint16_t*>(st.alloc_dev((size_t) kChunkTok * max_x_bf16 * sizeof(uint16_t), err));
     st.cat_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * 2 * (size_t) cfg.hc_dim * sizeof(float), err));
     st.u_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
     st.rms_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
     st.f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
-    if (!st.rank_tmp || !st.cat_tmp || !st.u_tmp || !st.rms_tmp || !st.f16_tmp) { st.reset(); return false; }
+    if (!st.rank_tmp || !st.rank_bf16_tmp || !st.x_bf16_tmp || !st.cat_tmp || !st.u_tmp || !st.rms_tmp ||
+        !st.f16_tmp) {
+        st.reset();
+        return false;
+    }
 
     cfg.total_lora_hooks = total_hooks;
     st.ready = true;
@@ -889,10 +947,45 @@ sycl::event cd_hidden_kernel(sycl::queue& q, const float* m_cur, const float* m_
 
 // strata_dual_coda_loop_v1 mixer step 1:
 //   dn[t, j] = (m_prev[t, j] - x[t, j]) * rsqrt(mean_j((m_prev - x)^2) + eps) * w1[j]
-// Single RMS over the entire hc_dim vector, w1 = 1 + norm.weight.  One work-group of 256 per token.
+// Single RMS over the entire hc_dim vector, w1 = 1 + norm.weight.  Vectorized float4 when 16-byte aligned.
 void dual_mix_norm_kernel(sycl::queue& q, const float* x, const float* m_prev, const float* w1, float* dn, int hc_dim,
                           int nt, float eps) {
     constexpr int kWg = 256;
+    const bool vec4 = (hc_dim & 3) == 0 &&
+                      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(m_prev) |
+                        reinterpret_cast<uintptr_t>(w1) | reinterpret_cast<uintptr_t>(dn)) & 15u) == 0;
+    if (vec4) {
+        const int d4 = hc_dim >> 2;
+        const auto* x4 = reinterpret_cast<const sycl::float4*>(x);
+        const auto* m4 = reinterpret_cast<const sycl::float4*>(m_prev);
+        const auto* w4 = reinterpret_cast<const sycl::float4*>(w1);
+        auto* o4 = reinterpret_cast<sycl::float4*>(dn);
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sh(16, h);
+            h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt * kWg), sycl::range<1>(kWg)),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] FLASH_LOOP_REQD_SG {
+                               const int t = (int) it.get_group(0);
+                               const int tid = (int) it.get_local_id(0);
+                               const size_t base = (size_t) t * (size_t) d4;
+                               const auto* xp = x4 + base;
+                               const auto* mp = m4 + base;
+                               auto* op = o4 + base;
+                               float ss = 0.0f;
+                               for (int k = tid; k < d4; k += kWg) {
+                                   const sycl::float4 d = mp[k] - xp[k];
+                                   ss = sycl::fma(d.x(), d.x(), sycl::fma(d.y(), d.y(), sycl::fma(d.z(), d.z(), sycl::fma(d.w(), d.w(), ss))));
+                               }
+                               const float inv = sycl::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) hc_dim + eps);
+                               for (int k = tid; k < d4; k += kWg) {
+                                   const sycl::float4 d = mp[k] - xp[k];
+                                   const sycl::float4 w = w4[k];
+                                   op[k] = sycl::float4(d.x() * inv * w.x(), d.y() * inv * w.y(),
+                                                        d.z() * inv * w.z(), d.w() * inv * w.w());
+                               }
+                           });
+        });
+        return;
+    }
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt * kWg), sycl::range<1>(kWg)),
@@ -911,24 +1004,6 @@ void dual_mix_norm_kernel(sycl::queue& q, const float* x, const float* m_prev, c
                            const float inv = sycl::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) hc_dim + eps);
                            for (int k = tid; k < hc_dim; k += kWg) op[k] = (mp[k] - xp[k]) * inv * w1[k];
                        });
-    });
-}
-
-void silu_inplace_kernel(sycl::queue& q, float* v, int n) {
-    q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> idx) {
-        const size_t i = idx[0];
-        const float a = v[i];
-        v[i] = a / (1.0f + sycl::exp(-a));
-    });
-}
-
-// tmp[t, :] *= cd where flag[t] > 0.5f (dual-coda after-</think> coda LoRA attenuation).
-void scale_rows_flag_kernel(sycl::queue& q, float* tmp, int rank, int nt, const float* flag, float cd) {
-    const size_t total = (size_t) nt * (size_t) rank;
-    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
-        const size_t i = idx[0];
-        const size_t t = i / (size_t) rank;
-        if (flag[t] > 0.5f) tmp[i] *= cd;
     });
 }
 
@@ -1437,7 +1512,7 @@ void workspace_entry(const float* anchor, const float* m_prev, float* R_out, int
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
-    const int rank = la.entry_rank;
+    const int rank = st.we.rank_pad;
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
         const float* a_ptr = anchor + (size_t) t0 * (size_t) hc_dim;
@@ -1445,9 +1520,11 @@ void workspace_entry(const float* anchor, const float* m_prev, float* R_out, int
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
         entry_norm_kernel(q, a_ptr, s_ptr, st.we.norm_s_w, st.we.norm_a_w, st.we.gs_eff[(size_t) pass_idx],
                           st.cat_tmp, st.rms_tmp, o_ptr, n_embd, hc, nt, kRmsEps);
-        // delta = (cat([ns, na]) @ entry_a^T) @ entry_b_eff^T, added into R_out (gm_eff already folded)
-        loop_lora_add(st.cat_tmp, 2 * (int64_t) hc_dim, st.we.entry_a, st.we.entry_b_eff[(size_t) pass_idx], o_ptr,
-                      hc_dim, st.rank_tmp, nt, 2 * hc_dim, hc_dim, rank, &q);
+        // delta = gm_eff * ((cat([ns, na]) @ entry_a^T) @ entry_b^T), added into R_out
+        loop_lora_proj_a_bf16(st.cat_tmp, 2 * (int64_t) hc_dim, st.we.entry_a_bf16, st.rank_tmp, nt, 2 * hc_dim, rank,
+                              &q, st.x_bf16_tmp, false, nullptr, 1.0f, nullptr, 1.0f, st.rank_bf16_tmp);
+        loop_lora_proj_b_add_bf16(st.rank_tmp, st.we.entry_b_bf16, o_ptr, hc_dim, nt, hc_dim, rank, &q,
+                                  st.we.gm_eff[(size_t) pass_idx], st.rank_bf16_tmp, st.u_tmp);
     }
     if (!stream) core::Runtime::get().finish(q);   // in-order queue: the last submission covers the chain
 }
@@ -1459,14 +1536,14 @@ void cross_pass_mixer(const float* x, const float* m_prev, float* R_out, int pas
     Store& st = current_store();
     if (!st.ready || pass_idx < 0 || core_step < 0 || core_step >= (int) st.mixers.size()) return;
     const MixerDev& mx = st.mixers[(size_t) core_step];
-    if (pass_idx >= (int) mx.mix_b_eff.size()) return;
+    if (pass_idx >= (int) mx.g_eff.size()) return;
     auto& q = queue_for(stream);
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
-    const int rank = la.mixer_rank;
+    const int rank = mx.rank_pad;
     if (la.dual_coda) {
-        // R_out = x + sigmoid(gate) * mix_b(silu(mix_a(rms(m_prev - x) * (1 + norm))))  (sigmoid(gate) folded in mix_b_eff)
+        // R_out = x + sigmoid(gate) * mix_b(silu(mix_a(rms(m_prev - x) * (1 + norm))))
         for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
             const int nt = std::min(kChunkTok, n_tok - t0);
             const float* x_ptr = x + (size_t) t0 * (size_t) hc_dim;
@@ -1474,9 +1551,10 @@ void cross_pass_mixer(const float* x, const float* m_prev, float* R_out, int pas
             float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
             if (o_ptr != x_ptr) q.memcpy(o_ptr, x_ptr, (size_t) nt * (size_t) hc_dim * sizeof(float));
             dual_mix_norm_kernel(q, x_ptr, mp_ptr, mx.norm_w, st.u_tmp, hc_dim, nt, kRmsEps);
-            loop_lora_proj_a(st.u_tmp, hc_dim, mx.mix_a, st.rank_tmp, nt, hc_dim, rank, &q);
-            silu_inplace_kernel(q, st.rank_tmp, nt * rank);
-            loop_lora_proj_b_add(st.rank_tmp, mx.mix_b_eff[(size_t) pass_idx], o_ptr, hc_dim, nt, hc_dim, rank, &q);
+            loop_lora_proj_a_bf16(st.u_tmp, hc_dim, mx.mix_a_bf16, st.rank_tmp, nt, hc_dim, rank, &q, st.x_bf16_tmp,
+                                  /*apply_silu=*/true, nullptr, 1.0f, nullptr, 1.0f, st.rank_bf16_tmp);
+            loop_lora_proj_b_add_bf16(st.rank_tmp, mx.mix_b_bf16, o_ptr, hc_dim, nt, hc_dim, rank, &q,
+                                      mx.g_eff[(size_t) pass_idx], st.rank_bf16_tmp, st.u_tmp);
         }
         if (!stream) core::Runtime::get().finish(q);
         return;
@@ -1488,9 +1566,11 @@ void cross_pass_mixer(const float* x, const float* m_prev, float* R_out, int pas
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
         mixer_norm_kernel(q, x_ptr, mp_ptr, mx.norm_w, mx.dk_eff[(size_t) pass_idx], st.u_tmp, o_ptr, n_embd, hc, nt,
                           kRmsEps);
-        // delta = (u @ mix_a^T) @ mix_b_eff^T, added into R_out (g_eff already folded)
-        loop_lora_add(st.u_tmp, hc_dim, mx.mix_a, mx.mix_b_eff[(size_t) pass_idx], o_ptr, hc_dim, st.rank_tmp, nt,
-                      hc_dim, hc_dim, rank, &q);
+        // delta = g_eff * ((u @ mix_a^T) @ mix_b^T), added into R_out
+        loop_lora_proj_a_bf16(st.u_tmp, hc_dim, mx.mix_a_bf16, st.rank_tmp, nt, hc_dim, rank, &q, st.x_bf16_tmp,
+                              false, nullptr, 1.0f, nullptr, 1.0f, st.rank_bf16_tmp);
+        loop_lora_proj_b_add_bf16(st.rank_tmp, mx.mix_b_bf16, o_ptr, hc_dim, nt, hc_dim, rank, &q,
+                                  mx.g_eff[(size_t) pass_idx], st.rank_bf16_tmp, st.u_tmp);
     }
     if (!stream) core::Runtime::get().finish(q);
 }
@@ -1503,8 +1583,11 @@ void lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t la
     auto& q = queue_for(stream);
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
-        loop_lora_add(x + (size_t) t0 * (size_t) x_ld, x_ld, lp->a, lp->b_eff, y + (size_t) t0 * (size_t) y_ld, y_ld,
-                      st.rank_tmp, nt, lp->in_dim, lp->out_dim, lp->rank, &q);
+        loop_lora_proj_a_bf16(x + (size_t) t0 * (size_t) x_ld, x_ld, lp->a_bf16, st.rank_tmp, nt, lp->in_dim, lp->rank,
+                              &q, st.x_bf16_tmp, false, nullptr, 1.0f, lp->rank_scale, lp->scalar_scale,
+                              st.rank_bf16_tmp);
+        loop_lora_proj_b_add_bf16(st.rank_tmp, lp->b_bf16, y + (size_t) t0 * (size_t) y_ld, y_ld, nt, lp->out_dim,
+                                  lp->rank, &q, nullptr, st.rank_bf16_tmp, nullptr);
     }
     if (!stream) core::Runtime::get().finish(q);
 }
@@ -1524,10 +1607,11 @@ void lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass, int6
     auto& q = queue_for(stream);
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
-        loop_lora_proj_a(x + (size_t) t0 * (size_t) x_ld, x_ld, lp->a, st.rank_tmp, nt, lp->in_dim, lp->rank, &q);
-        if (gate) scale_rows_flag_kernel(q, st.rank_tmp, lp->rank, nt, flag + t0, cd);
-        loop_lora_proj_b_add(st.rank_tmp, lp->b_eff, y + (size_t) t0 * (size_t) y_ld, y_ld, nt, lp->out_dim, lp->rank,
-                             &q);
+        loop_lora_proj_a_bf16(x + (size_t) t0 * (size_t) x_ld, x_ld, lp->a_bf16, st.rank_tmp, nt, lp->in_dim, lp->rank,
+                              &q, st.x_bf16_tmp, false, gate ? (flag + t0) : nullptr, cd, lp->rank_scale,
+                              lp->scalar_scale, st.rank_bf16_tmp);
+        loop_lora_proj_b_add_bf16(st.rank_tmp, lp->b_bf16, y + (size_t) t0 * (size_t) y_ld, y_ld, nt, lp->out_dim,
+                                  lp->rank, &q, nullptr, st.rank_bf16_tmp, nullptr);
     }
     if (!stream) core::Runtime::get().finish(q);
 }
@@ -1542,8 +1626,10 @@ void lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass,
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
         f16_to_f32_rows_kernel(q, x_f16 + (size_t) t0 * (size_t) x_ld, x_ld, st.f16_tmp, lp->in_dim, nt);
-        loop_lora_add(st.f16_tmp, lp->in_dim, lp->a, lp->b_eff, y + (size_t) t0 * (size_t) y_ld, y_ld, st.rank_tmp,
-                      nt, lp->in_dim, lp->out_dim, lp->rank, &q);
+        loop_lora_proj_a_bf16(st.f16_tmp, lp->in_dim, lp->a_bf16, st.rank_tmp, nt, lp->in_dim, lp->rank, &q,
+                              st.x_bf16_tmp, false, nullptr, 1.0f, lp->rank_scale, lp->scalar_scale, st.rank_bf16_tmp);
+        loop_lora_proj_b_add_bf16(st.rank_tmp, lp->b_bf16, y + (size_t) t0 * (size_t) y_ld, y_ld, nt, lp->out_dim,
+                                  lp->rank, &q, nullptr, st.rank_bf16_tmp, nullptr);
     }
     if (!stream) core::Runtime::get().finish(q);
 }

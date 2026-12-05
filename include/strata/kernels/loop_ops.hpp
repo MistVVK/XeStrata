@@ -144,6 +144,26 @@ void loop_lora_proj_b_add(const float* rank_scratch, const float* lora_b_eff, fl
 void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float* lora_b_eff, float* y, int64_t ldy,
                    float* rank_scratch, int M, int n_in, int n_out, int rank, void* stream);
 
+/// BF16 low-rank projection pair used by LoRA hooks and cross-pass mixers (`flash_loop_adapter` and plain engine).
+/// `lora_a_bf16` is [rank, n_in] BF16 row-major; `lora_b_bf16` is [n_out, rank] BF16 row-major.
+/// `loop_lora_proj_a_bf16` computes `rank_scratch = x @ lora_a^T` and fuses the optional rank-axis epilogue:
+///     if apply_silu: v = silu(v);
+///     if row_flag:   v *= (1 - row_flag[m]) + row_flag[m] * row_flag_cd;
+///     if rank_scale: v *= rank_scale[r]; else v *= scalar_scale;
+/// When `M > 16` and `x_bf16_scratch` + `rank_bf16_out` are provided with `xmx_gemm_ok` shapes, prefill runs on the
+/// device's matrix engines (`xmx_gemm`, BF16 -> FP32).  `loop_lora_proj_b_add_bf16` computes
+///     y[m, j] += (sum_r v[m, r] * lora_b_bf16[j, r]) * (col_scale ? col_scale[j] : 1)
+/// using `xmx_gemm(..., accumulate=true)` for prefill when `col_scale == nullptr`, or `delta_scratch` + vectorized
+/// gated add when `col_scale != nullptr`.
+void loop_lora_proj_a_bf16(const float* x, int64_t ldx, const uint16_t* lora_a_bf16, float* rank_scratch, int M,
+                           int n_in, int rank, void* stream, uint16_t* x_bf16_scratch = nullptr,
+                           bool apply_silu = false, const float* row_flag = nullptr, float row_flag_cd = 1.0f,
+                           const float* rank_scale = nullptr, float scalar_scale = 1.0f,
+                           uint16_t* rank_bf16_out = nullptr);
+void loop_lora_proj_b_add_bf16(const float* rank_scratch, const uint16_t* lora_b_bf16, float* y, int64_t ldy, int M,
+                               int n_out, int rank, void* stream, const float* col_scale = nullptr,
+                               const uint16_t* rank_bf16 = nullptr, float* delta_scratch = nullptr);
+
 /// Looped Qwen3.8-27B LoopCD-Hidden extrapolation in FP32 (`outlier_guarded_loopcd_hidden`):
 ///   h_cd = active ? m_prev + omega * (m_prev - m_ref) : m_prev
 ///   optionally RMS-matched back to `m_prev` with `eps`, masking outliers above `outlier_rms_thresh * rms(m_prev)`.

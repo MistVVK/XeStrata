@@ -7,6 +7,7 @@
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/expert_act.hpp"
+#include "strata/kernels/xmx_gemm.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_loop_ops
 #include "strata/kernels/device_arch_tag.hpp"
 
@@ -2083,57 +2084,386 @@ void loop_lora_proj_a(const float* x, int64_t ldx, const float* lora_a, float* r
     if (!stream) core::Runtime::get().finish(q);
 }
 
+namespace {
+
+inline float bf16_vec8_fma_lo(const sycl::uint4& wv, const sycl::float4& x0, const sycl::float4& x1, float acc) {
+    const uint32_t u0 = wv.x(), u1 = wv.y(), u2 = wv.z(), u3 = wv.w();
+    acc = sycl::fma(sycl::bit_cast<float>(u0 << 16), x0.x(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u0 & 0xffff0000u), x0.y(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u1 << 16), x0.z(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u1 & 0xffff0000u), x0.w(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u2 << 16), x1.x(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u2 & 0xffff0000u), x1.y(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u3 << 16), x1.z(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u3 & 0xffff0000u), x1.w(), acc);
+    return acc;
+}
+
+inline float bf16_vec4_fma_lo(const sycl::uint2& wv, const sycl::float4& x0, float acc) {
+    const uint32_t u0 = wv.x(), u1 = wv.y();
+    acc = sycl::fma(sycl::bit_cast<float>(u0 << 16), x0.x(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u0 & 0xffff0000u), x0.y(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u1 << 16), x0.z(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u1 & 0xffff0000u), x0.w(), acc);
+    return acc;
+}
+
+inline uint16_t f32_to_bf16_dev(float x) {
+    uint32_t u = sycl::bit_cast<uint32_t>(x);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u)
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float apply_rank_epilogue(float v, int m, int r, bool apply_silu, const float* row_flag, float row_flag_cd,
+                                 const float* rank_scale, float scalar_scale) {
+    if (apply_silu) v = v / (1.0f + sycl::exp(-v));
+    if (row_flag != nullptr && row_flag[m] > 0.5f) v *= row_flag_cd;
+    v *= (rank_scale != nullptr) ? rank_scale[r] : scalar_scale;
+    return v;
+}
+
+template <int NT>
+sycl::event launch_lora_b_add_f32_decode(sycl::queue& q, const float* rank_scratch, const float* lora_b_eff, float* y,
+                                         int64_t ldy, int n_tok, int n_out, int rank) {
+    constexpr int kWg = 128;
+    constexpr int kRowsPerWg = kWg / 16;
+    const size_t n_wg = (size_t) ((n_out + kRowsPerWg - 1) / kRowsPerWg);
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_wg * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
+            const int tid = (int) it.get_local_id(0);
+            const int sg_id = tid >> 4;
+            const int lane = tid & 15;
+            const int j = (int) it.get_group(0) * kRowsPerWg + sg_id;
+            const bool active = j < n_out;
+            float acc[NT];
+#pragma unroll
+            for (int m = 0; m < NT; ++m) acc[m] = 0.0f;
+            if (active) {
+                const float* bw = lora_b_eff + (size_t) j * (size_t) rank;
+                for (int r = lane; r < rank; r += 16) {
+                    const float bv = bw[r];
+#pragma unroll
+                    for (int m = 0; m < NT; ++m) {
+                        if (m < n_tok) acc[m] = sycl::fma(rank_scratch[(size_t) m * (size_t) rank + r], bv, acc[m]);
+                    }
+                }
+            }
+            const auto sg = it.get_sub_group();
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                const float s = lane16_sum(sg, acc[m]);
+                if (active && lane == 0 && m < n_tok) y[(size_t) m * (size_t) ldy + j] += s;
+            }
+        });
+    });
+}
+
+template <int kWg, int NT, bool kVec8>
+sycl::event launch_lora_a_bf16_decode(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* lora_a_bf16,
+                                      float* rank_scratch, int n_tok, int n_in, int rank, bool apply_silu,
+                                      const float* row_flag, float row_flag_cd, const float* rank_scale,
+                                      float scalar_scale) {
+    constexpr int kNsg = kWg / 16;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh((size_t) NT * (size_t) kNsg, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) rank * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
+            const int r = (int) it.get_group(0);
+            const int tid = (int) it.get_local_id(0);
+            const int w = tid >> 4;
+            const int l = tid & 15;
+            float acc[NT];
+#pragma unroll
+            for (int m = 0; m < NT; ++m) acc[m] = 0.0f;
+            if constexpr (kVec8) {
+                const int n_vec = n_in >> 3;
+                const int64_t ldx4 = ldx >> 2;
+                const auto* wr = reinterpret_cast<const sycl::uint4*>(lora_a_bf16 + (size_t) r * (size_t) n_in);
+                const auto* xv = reinterpret_cast<const sycl::float4*>(x);
+                for (int v = tid; v < n_vec; v += kWg) {
+                    const sycl::uint4 wv = wr[v];
+#pragma unroll
+                    for (int m = 0; m < NT; ++m) {
+                        if (m < n_tok) {
+                            const size_t xb = (size_t) m * (size_t) ldx4 + (size_t) (2 * v);
+                            acc[m] = bf16_vec8_fma_lo(wv, xv[xb], xv[xb + 1], acc[m]);
+                        }
+                    }
+                }
+            } else {
+                const uint16_t* wr = lora_a_bf16 + (size_t) r * (size_t) n_in;
+                for (int c = tid; c < n_in; c += kWg) {
+                    const float wv = sycl::bit_cast<float>(static_cast<uint32_t>(wr[c]) << 16);
+#pragma unroll
+                    for (int m = 0; m < NT; ++m) {
+                        if (m < n_tok) acc[m] = sycl::fma(wv, x[(size_t) m * (size_t) ldx + c], acc[m]);
+                    }
+                }
+            }
+            const auto sg = it.get_sub_group();
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                const float s = lane16_sum(sg, acc[m]);
+                if (l == 0) sh[(size_t) m * (size_t) kNsg + (size_t) w] = s;
+            }
+            sycl::group_barrier(it.get_group());
+            if (w == 0) {
+#pragma unroll
+                for (int m = 0; m < NT; ++m) {
+                    const float p = (l < kNsg) ? sh[(size_t) m * (size_t) kNsg + (size_t) l] : 0.0f;
+                    const float tot = lane16_sum(sg, p);
+                    if (l == 0 && m < n_tok) {
+                        rank_scratch[(size_t) m * (size_t) rank + (size_t) r] = apply_rank_epilogue(
+                            tot, m, r, apply_silu, row_flag, row_flag_cd, rank_scale, scalar_scale);
+                    }
+                }
+            }
+        });
+    });
+}
+
+template <int NT, int kVec>
+sycl::event launch_lora_b_add_bf16_decode(sycl::queue& q, const float* rank_scratch, const uint16_t* lora_b_bf16,
+                                          float* y, int64_t ldy, int n_tok, int n_out, int rank,
+                                          const float* col_scale) {
+    constexpr int kWg = 128;
+    constexpr int kRowsPerWg = kWg / 16;
+    const size_t n_wg = (size_t) ((n_out + kRowsPerWg - 1) / kRowsPerWg);
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_wg * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] LOOP_OPS_REQD_SG {
+            const int tid = (int) it.get_local_id(0);
+            const int sg_id = tid >> 4;
+            const int lane = tid & 15;
+            const int j = (int) it.get_group(0) * kRowsPerWg + sg_id;
+            const bool active = j < n_out;
+            float acc[NT];
+#pragma unroll
+            for (int m = 0; m < NT; ++m) acc[m] = 0.0f;
+            if (active) {
+                if constexpr (kVec == 8) {
+                    const int n_vec = rank >> 3;
+                    const int r4 = rank >> 2;
+                    const auto* bw = reinterpret_cast<const sycl::uint4*>(lora_b_bf16 + (size_t) j * (size_t) rank);
+                    const auto* xv = reinterpret_cast<const sycl::float4*>(rank_scratch);
+                    for (int b = lane; b < n_vec; b += 16) {
+                        const sycl::uint4 wv = bw[b];
+#pragma unroll
+                        for (int m = 0; m < NT; ++m) {
+                            if (m < n_tok) {
+                                const size_t xb = (size_t) m * (size_t) r4 + (size_t) (2 * b);
+                                acc[m] = bf16_vec8_fma_lo(wv, xv[xb], xv[xb + 1], acc[m]);
+                            }
+                        }
+                    }
+                } else if constexpr (kVec == 4) {
+                    const int n_vec = rank >> 2;
+                    const auto* bw = reinterpret_cast<const sycl::uint2*>(lora_b_bf16 + (size_t) j * (size_t) rank);
+                    const auto* xv = reinterpret_cast<const sycl::float4*>(rank_scratch);
+                    for (int b = lane; b < n_vec; b += 16) {
+                        const sycl::uint2 wv = bw[b];
+#pragma unroll
+                        for (int m = 0; m < NT; ++m) {
+                            if (m < n_tok) {
+                                acc[m] = bf16_vec4_fma_lo(wv, xv[(size_t) m * (size_t) n_vec + (size_t) b], acc[m]);
+                            }
+                        }
+                    }
+                } else {
+                    const uint16_t* bw = lora_b_bf16 + (size_t) j * (size_t) rank;
+                    for (int r = lane; r < rank; r += 16) {
+                        const float bv = sycl::bit_cast<float>(static_cast<uint32_t>(bw[r]) << 16);
+#pragma unroll
+                        for (int m = 0; m < NT; ++m) {
+                            if (m < n_tok) acc[m] = sycl::fma(rank_scratch[(size_t) m * (size_t) rank + r], bv, acc[m]);
+                        }
+                    }
+                }
+            }
+            const float cs = (active && col_scale != nullptr) ? col_scale[j] : 1.0f;
+            const auto sg = it.get_sub_group();
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                const float s = lane16_sum(sg, acc[m]);
+                if (active && lane == 0 && m < n_tok) y[(size_t) m * (size_t) ldy + j] += s * cs;
+            }
+        });
+    });
+}
+
+void cast_f32_to_bf16_rows(sycl::queue& q, const float* x, int64_t ldx, uint16_t* dst, int M, int n_in) {
+    const bool vec4 = (n_in & 3) == 0 && (ldx & 3) == 0 &&
+                      ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0;
+    constexpr int kWg = 256;
+    if (vec4) {
+        const int n4 = n_in >> 2;
+        const int64_t ldx4 = ldx >> 2;
+        const size_t total = (size_t) M * (size_t) n4;
+        const size_t g = ((total + kWg - 1) / kWg) * kWg;
+        const auto* src4 = reinterpret_cast<const sycl::float4*>(x);
+        auto* dst2 = reinterpret_cast<sycl::uint2*>(dst);
+        q.parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] {
+            const size_t idx = it.get_global_id(0);
+            if (idx >= total) return;
+            const int m = (int) (idx / (size_t) n4);
+            const int c = (int) (idx - (size_t) m * (size_t) n4);
+            const sycl::float4 v = src4[(size_t) m * (size_t) ldx4 + (size_t) c];
+            const uint32_t p0 = (uint32_t) f32_to_bf16_dev(v.x()) | ((uint32_t) f32_to_bf16_dev(v.y()) << 16);
+            const uint32_t p1 = (uint32_t) f32_to_bf16_dev(v.z()) | ((uint32_t) f32_to_bf16_dev(v.w()) << 16);
+            dst2[idx] = sycl::uint2(p0, p1);
+        });
+        return;
+    }
+    const size_t total = (size_t) M * (size_t) n_in;
+    const size_t g = ((total + kWg - 1) / kWg) * kWg;
+    q.parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(kWg)),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const int m = (int) (idx / (size_t) n_in);
+        const int c = (int) (idx - (size_t) m * (size_t) n_in);
+        dst[idx] = f32_to_bf16_dev(x[(size_t) m * (size_t) ldx + (size_t) c]);
+    });
+}
+
+void rank_epilogue_and_cast(sycl::queue& q, float* rank_scratch, uint16_t* rank_bf16_out, int M, int rank,
+                            bool apply_silu, const float* row_flag, float row_flag_cd, const float* rank_scale,
+                            float scalar_scale) {
+    constexpr int kWg = 256;
+    const size_t total = (size_t) M * (size_t) rank;
+    const size_t g = ((total + kWg - 1) / kWg) * kWg;
+    q.parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(kWg)),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const int m = (int) (idx / (size_t) rank);
+        const int r = (int) (idx - (size_t) m * (size_t) rank);
+        const float v = apply_rank_epilogue(rank_scratch[idx], m, r, apply_silu, row_flag, row_flag_cd, rank_scale,
+                                            scalar_scale);
+        if (rank_bf16_out != nullptr) rank_bf16_out[idx] = f32_to_bf16_dev(v);
+        else rank_scratch[idx] = v;
+    });
+}
+
+sycl::event add_col_scaled_rows(sycl::queue& q, float* y, int64_t ldy, const float* delta, const float* col_scale,
+                                int M, int n_out) {
+    constexpr int kWg = 256;
+    const bool vec4 = (n_out & 3) == 0 && (ldy & 3) == 0 &&
+                      ((reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(delta) |
+                        reinterpret_cast<uintptr_t>(col_scale)) & 15u) == 0;
+    if (vec4) {
+        const int n4 = n_out >> 2;
+        const int64_t ldy4 = ldy >> 2;
+        const size_t total = (size_t) M * (size_t) n4;
+        const size_t g = ((total + kWg - 1) / kWg) * kWg;
+        auto* y4 = reinterpret_cast<sycl::float4*>(y);
+        const auto* d4 = reinterpret_cast<const sycl::float4*>(delta);
+        const auto* c4 = reinterpret_cast<const sycl::float4*>(col_scale);
+        return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(kWg)),
+                              [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] {
+            const size_t idx = it.get_global_id(0);
+            if (idx >= total) return;
+            const int m = (int) (idx / (size_t) n4);
+            const int c = (int) (idx - (size_t) m * (size_t) n4);
+            const size_t yo = (size_t) m * (size_t) ldy4 + (size_t) c;
+            const sycl::float4 yv = y4[yo];
+            const sycl::float4 dv = d4[idx];
+            const sycl::float4 cv = c4[c];
+            y4[yo] = sycl::float4(sycl::fma(dv.x(), cv.x(), yv.x()), sycl::fma(dv.y(), cv.y(), yv.y()),
+                                  sycl::fma(dv.z(), cv.z(), yv.z()), sycl::fma(dv.w(), cv.w(), yv.w()));
+        });
+    }
+    const size_t total = (size_t) M * (size_t) n_out;
+    const size_t g = ((total + kWg - 1) / kWg) * kWg;
+    return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(g), sycl::range<1>(kWg)),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const int m = (int) (idx / (size_t) n_out);
+        const int j = (int) (idx - (size_t) m * (size_t) n_out);
+        y[(size_t) m * (size_t) ldy + (size_t) j] =
+            sycl::fma(delta[idx], col_scale[j], y[(size_t) m * (size_t) ldy + (size_t) j]);
+    });
+}
+
+}  // namespace
+
 void loop_lora_proj_b_add(const float* rank_scratch, const float* lora_b_eff, float* y, int64_t ldy, int M, int n_out,
                           int rank, void* stream) {
     if (M <= 0 || n_out <= 0 || rank <= 0) return;
     if (!rank_scratch || !lora_b_eff || !y) throw core::DeviceError("loop_lora_proj_b_add: null pointer");
     auto& q = queue_for(stream);
     sycl::event ev;
-    if (M <= 16 && M * rank <= 1024) {
-        constexpr int kWg = 256;
-        const size_t go = (size_t) ((n_out + kWg - 1) / kWg) * kWg;
-        ev = q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sr((size_t) M * (size_t) rank, h);
-            h.parallel_for(sycl::nd_range<1>(sycl::range<1>(go), sycl::range<1>(kWg)),
-                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWg)]] {
-                const int tid = (int) it.get_local_id(0);
-                const int j = (int) it.get_global_id(0);
-                const int mr = M * rank;
-                for (int idx = tid; idx < mr; idx += kWg) sr[idx] = rank_scratch[idx];
-                sycl::group_barrier(it.get_group());
-                if (j >= n_out) return;
-                float acc[16] = {};
-                const float* bw = lora_b_eff + (size_t) j * (size_t) rank;
-                for (int r = 0; r < rank; ++r) {
-                    const float bv = bw[r];
-                    for (int m = 0; m < M; ++m) acc[m] = sycl::fma(sr[(size_t) m * (size_t) rank + r], bv, acc[m]);
-                }
-                for (int m = 0; m < M; ++m) y[(size_t) m * (size_t) ldy + j] += acc[m];
-            });
-        });
+    if (M <= 16) {
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            const int nm = std::min(8, M - m0);
+            const float* rs = rank_scratch + (size_t) m0 * (size_t) rank;
+            float* ys = y + (size_t) m0 * (size_t) ldy;
+            switch (nm) {
+                case 1: ev = launch_lora_b_add_f32_decode<1>(q, rs, lora_b_eff, ys, ldy, nm, n_out, rank); break;
+                case 2: ev = launch_lora_b_add_f32_decode<2>(q, rs, lora_b_eff, ys, ldy, nm, n_out, rank); break;
+                case 3: ev = launch_lora_b_add_f32_decode<3>(q, rs, lora_b_eff, ys, ldy, nm, n_out, rank); break;
+                case 4: ev = launch_lora_b_add_f32_decode<4>(q, rs, lora_b_eff, ys, ldy, nm, n_out, rank); break;
+                case 5: ev = launch_lora_b_add_f32_decode<5>(q, rs, lora_b_eff, ys, ldy, nm, n_out, rank); break;
+                case 6: ev = launch_lora_b_add_f32_decode<6>(q, rs, lora_b_eff, ys, ldy, nm, n_out, rank); break;
+                default: ev = launch_lora_b_add_f32_decode<8>(q, rs, lora_b_eff, ys, ldy, nm, n_out, rank); break;
+            }
+        }
     } else {
-        constexpr int TS = 16;
-        const size_t gt = (size_t) ((M + TS - 1) / TS) * TS;
-        const size_t go = (size_t) ((n_out + TS - 1) / TS) * TS;
+        // 64x64 output tile with 4x4 register blocking per thread (16x16 threads/WG) and coalesced output writes.
+        constexpr int BM = 64, BN = 64, BK = 16, TY = 16, TX = 16;
+        const size_t gm = (size_t) ((M + BM - 1) / BM) * TY;
+        const size_t gn = (size_t) ((n_out + BN - 1) / BN) * TX;
         ev = q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 2> xs(sycl::range<2>(TS, TS + 1), h);
-            sycl::local_accessor<float, 2> ws(sycl::range<2>(TS, TS + 1), h);
-            h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gt, go), sycl::range<2>(TS, TS)),
-                           [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(TS, TS)]] {
+            sycl::local_accessor<float, 2> xs(sycl::range<2>(BM, BK + 1), h);
+            sycl::local_accessor<float, 2> ws(sycl::range<2>(BN, BK + 1), h);
+            h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(TY, TX)),
+                           [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(TY, TX)]] {
                 const int li = (int) it.get_local_id(0), lj = (int) it.get_local_id(1);
-                const int t = (int) it.get_group(0) * TS + li;
-                const int o = (int) it.get_group(1) * TS + lj;
-                const int ro = (int) it.get_group(1) * TS + li;
-                float acc = 0.0f;
-                for (int k0 = 0; k0 < rank; k0 += TS) {
+                const int m0 = (int) it.get_group(0) * BM;
+                const int n0 = (int) it.get_group(1) * BN;
+                float acc[4][4] = {};
+                for (int k0 = 0; k0 < rank; k0 += BK) {
                     const int k = k0 + lj;
-                    xs[li][lj] = t < M && k < rank ? rank_scratch[(size_t) t * (size_t) rank + k] : 0.0f;
-                    ws[li][lj] = ro < n_out && k < rank ? lora_b_eff[(size_t) ro * (size_t) rank + k] : 0.0f;
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const int rm = u * TY + li;
+                        const int t = m0 + rm;
+                        xs[rm][lj] = (t < M && k < rank) ? rank_scratch[(size_t) t * (size_t) rank + k] : 0.0f;
+                        const int rn = u * TY + li;
+                        const int ro = n0 + rn;
+                        ws[rn][lj] = (ro < n_out && k < rank) ? lora_b_eff[(size_t) ro * (size_t) rank + k] : 0.0f;
+                    }
                     sycl::group_barrier(it.get_group());
-                    for (int kk = 0; kk < TS; ++kk) acc = sycl::fma(xs[li][kk], ws[lj][kk], acc);
+                    for (int kk = 0; kk < BK; ++kk) {
+                        float xv[4], wv[4];
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            xv[u] = xs[u * TY + li][kk];
+                            wv[u] = ws[u * TX + lj][kk];
+                        }
+#pragma unroll
+                        for (int um = 0; um < 4; ++um)
+#pragma unroll
+                            for (int un = 0; un < 4; ++un) acc[um][un] = sycl::fma(xv[um], wv[un], acc[um][un]);
+                    }
                     sycl::group_barrier(it.get_group());
                 }
-                if (t < M && o < n_out) y[(size_t) t * (size_t) ldy + o] += acc;
+#pragma unroll
+                for (int um = 0; um < 4; ++um) {
+                    const int t = m0 + um * TY + li;
+                    if (t >= M) continue;
+#pragma unroll
+                    for (int un = 0; un < 4; ++un) {
+                        const int o = n0 + un * TX + lj;
+                        if (o < n_out) y[(size_t) t * (size_t) ldy + o] += acc[um][un];
+                    }
+                }
             });
         });
     }
@@ -2149,6 +2479,183 @@ void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float
     loop_lora_proj_a(x, ldx, lora_a, rank_scratch, M, n_in, rank, &q);
     loop_lora_proj_b_add(rank_scratch, lora_b_eff, y, ldy, M, n_out, rank, &q);
     if (!stream) core::Runtime::get().finish(q);
+}
+
+void loop_lora_proj_a_bf16(const float* x, int64_t ldx, const uint16_t* lora_a_bf16, float* rank_scratch, int M,
+                           int n_in, int rank, void* stream, uint16_t* x_bf16_scratch, bool apply_silu,
+                           const float* row_flag, float row_flag_cd, const float* rank_scale, float scalar_scale,
+                           uint16_t* rank_bf16_out) {
+    if (M <= 0 || n_in <= 0 || rank <= 0) return;
+    if (!x || !lora_a_bf16 || !rank_scratch) throw core::DeviceError("loop_lora_proj_a_bf16: null pointer");
+    auto& q = queue_for(stream);
+    if (M <= 16) {
+        const bool vec8 = (n_in & 7) == 0 && (ldx & 3) == 0 &&
+                          ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(lora_a_bf16)) & 15u) == 0;
+        const bool wide_in = n_in >= 4096;
+        sycl::event ev;
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            const int nm = std::min(8, M - m0);
+            const float* xm = x + (size_t) m0 * (size_t) ldx;
+            float* rm = rank_scratch + (size_t) m0 * (size_t) rank;
+            const float* fm = row_flag != nullptr ? (row_flag + m0) : nullptr;
+            auto go = [&]<int NT>() {
+                if (vec8 && wide_in) {
+                    ev = launch_lora_a_bf16_decode<256, NT, true>(q, xm, ldx, lora_a_bf16, rm, nm, n_in, rank,
+                                                                  apply_silu, fm, row_flag_cd, rank_scale,
+                                                                  scalar_scale);
+                } else if (vec8) {
+                    ev = launch_lora_a_bf16_decode<128, NT, true>(q, xm, ldx, lora_a_bf16, rm, nm, n_in, rank,
+                                                                  apply_silu, fm, row_flag_cd, rank_scale,
+                                                                  scalar_scale);
+                } else {
+                    ev = launch_lora_a_bf16_decode<128, NT, false>(q, xm, ldx, lora_a_bf16, rm, nm, n_in, rank,
+                                                                   apply_silu, fm, row_flag_cd, rank_scale,
+                                                                   scalar_scale);
+                }
+            };
+            switch (nm) {
+                case 1: go.template operator()<1>(); break;
+                case 2: go.template operator()<2>(); break;
+                case 3: go.template operator()<3>(); break;
+                case 4: go.template operator()<4>(); break;
+                case 5: go.template operator()<5>(); break;
+                case 6: go.template operator()<6>(); break;
+                default: go.template operator()<8>(); break;
+            }
+        }
+        finish(stream, ev, "loop_lora_proj_a_bf16");
+        return;
+    }
+    // Prefill path: use shared matrix-engine GEMM (XMX / Tensor Cores / WMMA) when shapes and alignment allow.
+    const bool need_epilogue =
+        apply_silu || row_flag != nullptr || rank_scale != nullptr || scalar_scale != 1.0f || rank_bf16_out != nullptr;
+    if (x_bf16_scratch != nullptr && xmx_gemm_ok(x_bf16_scratch, lora_a_bf16, rank_scratch, rank, n_in, rank)) {
+        cast_f32_to_bf16_rows(q, x, ldx, x_bf16_scratch, M, n_in);
+        xmx_gemm(XmxType::bf16, x_bf16_scratch, lora_a_bf16, rank_scratch, M, rank, n_in, rank, &q, false);
+        if (need_epilogue) {
+            rank_epilogue_and_cast(q, rank_scratch, rank_bf16_out, M, rank, apply_silu, row_flag, row_flag_cd,
+                                   rank_scale, scalar_scale);
+        }
+        if (!stream) core::Runtime::get().finish(q);
+        return;
+    }
+    // Fallback tiled BF16 GEMM (16x16 tiles keep high WG count on small-rank prefill chunks).
+    constexpr int TS = 16;
+    const size_t gm = (size_t) ((M + TS - 1) / TS) * TS;
+    const size_t gn = (size_t) ((rank + TS - 1) / TS) * TS;
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 2> xs(sycl::range<2>(TS, TS + 1), h);
+        sycl::local_accessor<float, 2> ws(sycl::range<2>(TS, TS + 1), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(TS, TS)),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(TS, TS)]] {
+            const int li = (int) it.get_local_id(0), lj = (int) it.get_local_id(1);
+            const int t = (int) it.get_group(0) * TS + li;
+            const int ro = (int) it.get_group(1) * TS + li;
+            const int o = (int) it.get_group(1) * TS + lj;
+            float acc = 0.0f;
+            for (int k0 = 0; k0 < n_in; k0 += TS) {
+                const int k = k0 + lj;
+                xs[li][lj] = (t < M && k < n_in) ? x[(size_t) t * (size_t) ldx + k] : 0.0f;
+                ws[li][lj] = (ro < rank && k < n_in)
+                                 ? sycl::bit_cast<float>(static_cast<uint32_t>(lora_a_bf16[(size_t) ro * (size_t) n_in + k]) << 16)
+                                 : 0.0f;
+                sycl::group_barrier(it.get_group());
+                for (int kk = 0; kk < TS; ++kk) acc = sycl::fma(xs[li][kk], ws[lj][kk], acc);
+                sycl::group_barrier(it.get_group());
+            }
+            if (t < M && o < rank) {
+                const float v = apply_rank_epilogue(acc, t, o, apply_silu, row_flag, row_flag_cd, rank_scale,
+                                                    scalar_scale);
+                rank_scratch[(size_t) t * (size_t) rank + o] = v;
+                if (rank_bf16_out != nullptr) rank_bf16_out[(size_t) t * (size_t) rank + o] = f32_to_bf16_dev(v);
+            }
+        });
+    });
+    finish(stream, ev, "loop_lora_proj_a_bf16");
+}
+
+void loop_lora_proj_b_add_bf16(const float* rank_scratch, const uint16_t* lora_b_bf16, float* y, int64_t ldy, int M,
+                               int n_out, int rank, void* stream, const float* col_scale, const uint16_t* rank_bf16,
+                               float* delta_scratch) {
+    if (M <= 0 || n_out <= 0 || rank <= 0) return;
+    if (!rank_scratch || !lora_b_bf16 || !y) throw core::DeviceError("loop_lora_proj_b_add_bf16: null pointer");
+    auto& q = queue_for(stream);
+    if (M <= 16) {
+        const bool vec8 = rank >= 128 && (rank & 7) == 0 &&
+                          ((reinterpret_cast<uintptr_t>(lora_b_bf16) | reinterpret_cast<uintptr_t>(rank_scratch)) & 15u) == 0;
+        const bool vec4 = !vec8 && (rank & 3) == 0 && (reinterpret_cast<uintptr_t>(lora_b_bf16) & 7u) == 0 &&
+                          (reinterpret_cast<uintptr_t>(rank_scratch) & 15u) == 0;
+        sycl::event ev;
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            const int nm = std::min(8, M - m0);
+            const float* rs = rank_scratch + (size_t) m0 * (size_t) rank;
+            float* ys = y + (size_t) m0 * (size_t) ldy;
+            auto go = [&]<int NT>() {
+                if (vec8) {
+                    ev = launch_lora_b_add_bf16_decode<NT, 8>(q, rs, lora_b_bf16, ys, ldy, nm, n_out, rank, col_scale);
+                } else if (vec4) {
+                    ev = launch_lora_b_add_bf16_decode<NT, 4>(q, rs, lora_b_bf16, ys, ldy, nm, n_out, rank, col_scale);
+                } else {
+                    ev = launch_lora_b_add_bf16_decode<NT, 1>(q, rs, lora_b_bf16, ys, ldy, nm, n_out, rank, col_scale);
+                }
+            };
+            switch (nm) {
+                case 1: go.template operator()<1>(); break;
+                case 2: go.template operator()<2>(); break;
+                case 3: go.template operator()<3>(); break;
+                case 4: go.template operator()<4>(); break;
+                case 5: go.template operator()<5>(); break;
+                case 6: go.template operator()<6>(); break;
+                default: go.template operator()<8>(); break;
+            }
+        }
+        finish(stream, ev, "loop_lora_proj_b_add_bf16");
+        return;
+    }
+    // Prefill path: use shared matrix-engine GEMM (XMX / Tensor Cores / WMMA).
+    if (rank_bf16 != nullptr && col_scale == nullptr && xmx_gemm_ok(rank_bf16, lora_b_bf16, y, n_out, rank, ldy)) {
+        xmx_gemm(XmxType::bf16, rank_bf16, lora_b_bf16, y, M, n_out, rank, ldy, &q, /*accumulate=*/true);
+        if (!stream) core::Runtime::get().finish(q);
+        return;
+    }
+    if (rank_bf16 != nullptr && col_scale != nullptr && delta_scratch != nullptr &&
+        xmx_gemm_ok(rank_bf16, lora_b_bf16, delta_scratch, n_out, rank, n_out)) {
+        xmx_gemm(XmxType::bf16, rank_bf16, lora_b_bf16, delta_scratch, M, n_out, rank, n_out, &q, /*accumulate=*/false);
+        const auto ev = add_col_scaled_rows(q, y, ldy, delta_scratch, col_scale, M, n_out);
+        finish(stream, ev, "loop_lora_proj_b_add_bf16");
+        return;
+    }
+    // Fallback tiled BF16 GEMM (16x16 tiles, coalesced output writes).
+    constexpr int TS = 16;
+    const size_t gm = (size_t) ((M + TS - 1) / TS) * TS;
+    const size_t gn = (size_t) ((n_out + TS - 1) / TS) * TS;
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 2> xs(sycl::range<2>(TS, TS + 1), h);
+        sycl::local_accessor<float, 2> ws(sycl::range<2>(TS, TS + 1), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(TS, TS)),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(TS, TS)]] {
+            const int li = (int) it.get_local_id(0), lj = (int) it.get_local_id(1);
+            const int t = (int) it.get_group(0) * TS + li;
+            const int ro = (int) it.get_group(1) * TS + li;
+            const int o = (int) it.get_group(1) * TS + lj;
+            float acc = 0.0f;
+            for (int k0 = 0; k0 < rank; k0 += TS) {
+                const int k = k0 + lj;
+                xs[li][lj] = (t < M && k < rank) ? rank_scratch[(size_t) t * (size_t) rank + k] : 0.0f;
+                ws[li][lj] = (ro < n_out && k < rank)
+                                 ? sycl::bit_cast<float>(static_cast<uint32_t>(lora_b_bf16[(size_t) ro * (size_t) rank + k]) << 16)
+                                 : 0.0f;
+                sycl::group_barrier(it.get_group());
+                for (int kk = 0; kk < TS; ++kk) acc = sycl::fma(xs[li][kk], ws[lj][kk], acc);
+                sycl::group_barrier(it.get_group());
+            }
+            if (t < M && o < n_out) {
+                const float cs = (col_scale != nullptr) ? col_scale[o] : 1.0f;
+                y[(size_t) t * (size_t) ldy + o] += acc * cs;
+            }
+        });
+    });
+    finish(stream, ev, "loop_lora_proj_b_add_bf16");
 }
 
 void loop_cd_hidden(float* m_prev, const float* m_ref, float omega, bool rms_match_enabled, float outlier_rms_thresh,
