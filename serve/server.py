@@ -15340,7 +15340,8 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         user_settings = {}
     try:                                                # the script guard: the model's config over the settings'
         svc.script_guard = script_guard.setting(
-            {"script_guard": runconfig.effective(cfg, user_settings, "script_guard")}, os.environ)
+            {"script_guard": runconfig.effective(cfg, user_settings, "script_guard"),
+             "script_guard_soft": runconfig.effective(cfg, user_settings, "script_guard_soft")}, os.environ)
     except ValueError as e:
         raise SystemExit(f"[xestrata] {e}") from None
     if isinstance(svc.script_guard, dict):

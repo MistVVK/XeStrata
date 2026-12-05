@@ -41,16 +41,16 @@ from serve import logit_bias as bias_api
 from serve import envvars, option_values
 
 LANGS = option_values.GUARD_LANGS
-SOFT_MODES = ("off", "boost", "mix")
-DEFAULT_SOFT = {"ja": "mix"}
-JA_BOOST = 1.0
-JA_MIX_BOOST = 0.5
-JA_MIX_EN = -1.0
+SOFT_MODES = option_values.GUARD_SOFT_MODES
+DEFAULT_SOFT = {"ja": option_values.GUARD_SOFT_DEFAULT}
+JA_MILD_BOOST = 1.0
+JA_STRONG_BOOST = 0.5
+JA_STRONG_EN = -1.0
 _EN_WORD_RE = re.compile(r" [A-Za-z]{2,}")
 REWIND_MAX = 8
 BAN = -100.0
 USAGE = ('script_guard: "off", "ja", "en", "ko", "zh-cn", "zh-tw", or {"lang": one of them, "allow_context": true | '
-         'false, "soft_bias": "off" | "boost" | "mix"}')
+         'false, "soft_bias": "strong" | "mild" | "off"}')
 
 # Hangul: the jamo, the compatibility jamo, the jamo extensions A and B, the syllables and the halfwidth forms
 HANGUL = ((0x1100, 0x11FF), (0x3130, 0x318F), (0xA960, 0xA97F), (0xAC00, 0xD7A3), (0xD7B0, 0xD7FF), (0xFFA0, 0xFFDC))
@@ -182,11 +182,25 @@ def parse(value, where="script_guard"):
 
 
 def setting(cfg: dict | None, env) -> dict | str | None:
-    """The server's default: XESTRATA_SCRIPT_GUARD when set, else the run config's "script_guard"."""
+    """The server's default: XESTRATA_SCRIPT_GUARD when set, else the run config's "script_guard".
+    When "ja" has no explicit soft_bias, XESTRATA_SCRIPT_GUARD_SOFT or config "script_guard_soft" sets it."""
     v = envvars.get("SCRIPT_GUARD", env=env)
     if v is not None and str(v).strip():
-        return parse(v, "XESTRATA_SCRIPT_GUARD")
-    return parse((cfg or {}).get("script_guard"), "config \"script_guard\"")
+        out = parse(v, "XESTRATA_SCRIPT_GUARD")
+    else:
+        out = parse((cfg or {}).get("script_guard"), "config \"script_guard\"")
+    if isinstance(out, dict) and out["lang"] == "ja":
+        sv = envvars.get("SCRIPT_GUARD_SOFT", env=env)
+        where = "XESTRATA_SCRIPT_GUARD_SOFT"
+        if sv is None or not str(sv).strip():
+            sv = (cfg or {}).get("script_guard_soft")
+            where = "config \"script_guard_soft\""
+        if sv is not None and str(sv).strip():
+            sval = str(sv).strip().lower()
+            if sval not in SOFT_MODES:
+                raise ValueError(f'{where}: expected one of {", ".join(SOFT_MODES)}')
+            out = {**out, "soft_bias": sval}
+    return out
 
 
 class Vocab:
@@ -201,9 +215,9 @@ class Vocab:
         self.partial: dict[int, bytes] = {}             # the tokens that split a character: their bytes
         self.soft: dict[int, float] = {}                # soft biases outside fenced code blocks (ja only)
         self.ticks: dict[int, bytes] = {}               # tokens containing '`' (for ``` fence tracking)
-        want_soft = lang == "ja" and self.soft_bias in ("boost", "mix")
+        want_soft = lang == "ja" and self.soft_bias in ("strong", "mild")
         jis_l1 = _jis_l1() if want_soft else frozenset()
-        ja_val = JA_BOOST if self.soft_bias == "boost" else JA_MIX_BOOST
+        ja_val = JA_MILD_BOOST if self.soft_bias == "mild" else JA_STRONG_BOOST
         token_bytes = getattr(tok, "token_bytes", None)
         if token_bytes is not None:
             for i in range(self.n_vocab):
@@ -230,8 +244,8 @@ class Vocab:
                                 any(c in jis_l1 for c in s) and all((c in jis_l1 or _is_kana(c)) for c in s)
                             ):
                                 self.soft[i] = ja_val
-                            elif self.soft_bias == "mix" and _EN_WORD_RE.fullmatch(s):
-                                self.soft[i] = JA_MIX_EN
+                            elif self.soft_bias == "strong" and _EN_WORD_RE.fullmatch(s):
+                                self.soft[i] = JA_STRONG_EN
         self.bias = {**self.soft, **{i: BAN for i in self.token_chars}}
         self._tables: dict[int, str] = {}
         self._table_lock = threading.Lock()

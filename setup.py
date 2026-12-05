@@ -9312,15 +9312,25 @@ def script_guard_setup(a) -> None:
     any other)."""
     settings = load_settings()
     want = a.script_guard
+    want_soft = a.script_guard_soft
     busy = a.update or a.bench or a.bench_verbose or a.bench_original_compat is not None or a.calibrate
     if want is None and not busy and not a.yes and not JSON_OUT and sys.stdin.isatty() and \
             ("script_guard" not in settings or a.setup):
         want = ask_option("script-guard", False)
-    if want is None:
+    if want is None and want_soft is None:
         return
-    save_settings({**load_settings(), "script_guard": want})
-    ok(f"other languages in the answers: {'kept out (' + want + ')' if want != 'off' else 'as the model writes'}"
-       " (every model; the server reads it when it starts)")
+    updated = {**load_settings()}
+    if want is not None:
+        updated["script_guard"] = want
+    if want_soft is not None:
+        updated["script_guard_soft"] = want_soft
+    save_settings(updated)
+    if want is not None:
+        ok(f"other languages in the answers: {'kept out (' + want + ')' if want != 'off' else 'as the model writes'}"
+           " (every model; the server reads it when it starts)")
+    if want_soft is not None:
+        ok(f"Japanese English-mixing suppression: {want_soft}"
+           " (every model; the server reads it when it starts)")
 
 
 def context_compress_setup(a) -> None:
@@ -12255,14 +12265,24 @@ OPTIONS = [
             "Chinese ones; off leaves them as the model writes. The web page and a request's own \"script_guard\" go "
             "over it. Without it setup asks the first time, and with --setup",
             place="start",
-            choices=[[OV.GUARD_LANGS[0], "Japanese: no Simplified Chinese, Hangul or Vietnamese letters "
-                      "in the answers"],
+            choices=[[OV.GUARD_LANGS[0], "Japanese: no Simplified Chinese, Hangul or Vietnamese letters, "
+                      "plus soft English-mixing suppression outside code blocks"],
                      [OV.GUARD_LANGS[1], "English and others: no CJK characters or Vietnamese letters"],
                      [OV.GUARD_LANGS[2], "Korean: no kana, Han characters Korean does not use, or Vietnamese letters"],
                      [OV.GUARD_LANGS[3], "Chinese (Simplified): no kana, Hangul or Japanese-only characters"],
                      [OV.GUARD_LANGS[4], "Chinese (Traditional): no kana, Hangul or Japanese-only characters"],
                      [OV.GUARD_OFF, "Off: answers as the model writes them"]],
             default=OV.GUARD_OFF, keep=True, question="Keep other languages' characters out?"),
+    _option("script-guard-soft", "Japanese English-mixing suppression strength (when script-guard is ja)",
+            "strength of the soft logit bias that reduces English mixing in Japanese answers outside fenced code "
+            "blocks (serve/script_guard.py): strong = Japanese boost + light English penalty (default), mild = "
+            "Japanese boost only, off = script bans only (no soft bias). Saved for every model",
+            place="advanced",
+            choices=[[OV.GUARD_SOFT_MODES[0],
+                      "Strong (default): Japanese boost + light English penalty outside code blocks"],
+                     [OV.GUARD_SOFT_MODES[1], "Mild: Japanese boost only (no English penalty)"],
+                     [OV.GUARD_SOFT_MODES[2], "Off: script bans only (no soft bias)"]],
+            default=OV.GUARD_SOFT_DEFAULT, keep=True),
     _option("context-compress", "Compress large tool outputs in API requests (BETA), for every model",
             "opt-in BETA tool-output compression (serve/context_compress.py): off = requests as the client sends "
             "them (recommended), lossless = strip ANSI codes, collapse repeated lines and compact JSON, "
@@ -12359,6 +12379,11 @@ def option_default(name: str):
         if settings.get("script_guard") in modes:
             return settings["script_guard"]
         return OV.GUARD_OFF          # off until the user chooses a language
+    if name == "script-guard-soft":
+        modes = [v for v, _ in OPTION[name]["choices"]]
+        if settings.get("script_guard_soft") in modes:
+            return settings["script_guard_soft"]
+        return OV.GUARD_SOFT_DEFAULT
     if name == "context-compress":
         modes = [v for v, _ in OPTION[name]["choices"]]
         if settings.get("context_compress") in modes:

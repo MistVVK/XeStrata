@@ -44,6 +44,9 @@ EDITABLE = [
     ("script_guard", ("enum", [option_values.GUARD_OFF, *option_values.GUARD_LANGS]),
      "Keep other languages' characters out of the answers of requests that name none: ja, en "
      "(English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
+    ("script_guard_soft", ("enum", list(option_values.GUARD_SOFT_MODES)),
+     "Japanese script guard English-mixing suppression strength outside code blocks: "
+     "strong (default: Japanese boost + light English penalty), mild (Japanese boost only), or off (script bans only)"),
     ("context_compress", ("enum", [option_values.COMPRESS_OFF, *option_values.COMPRESS_MODES]),
      "Compress large tool outputs in API requests (BETA) for requests that name none: "
      "lossless (ANSI/duplicates/JSON), tool (lossless plus smart trimming of large logs/diffs/HTML); "
@@ -78,8 +81,8 @@ EDITABLE = [
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 # the keys settings.json may hold for every model
-GLOBAL = ("search_engine", "search_url", "deepseek_api_key", "tinyfish_api_key", "script_guard", "context_compress",
-          "debug_chat_log", "debug_chat_log_mib")
+GLOBAL = ("search_engine", "search_url", "deepseek_api_key", "tinyfish_api_key", "script_guard", "script_guard_soft",
+          "context_compress", "debug_chat_log", "debug_chat_log_mib")
 GLOBAL_ONLY = ("deepseek_api_key", "tinyfish_api_key")   # ... and the ones only it holds (secrets: one place)
 
 

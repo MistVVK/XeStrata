@@ -4,6 +4,8 @@
 
 GUARD_LANGS = ("ja", "en", "ko", "zh-cn", "zh-tw")
 GUARD_OFF = "off"
+GUARD_SOFT_MODES = ("strong", "mild", "off")
+GUARD_SOFT_DEFAULT = "strong"
 COMPRESS_OFF = "off"
 COMPRESS_MODES = ("lossless", "tool")
 SEARCH_SEARXNG, SEARCH_DEEPSEEK, SEARCH_TINYFISH = "searxng", "deepseek", "tinyfish"
