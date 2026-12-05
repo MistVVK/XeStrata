@@ -993,8 +993,11 @@ static bool scores_tc(const float* pooled, const float* dead, const float* q_idx
                           q.get_device().get_info<sycl::info::device::local_mem_size>() >=
                               sizeof(uint16_t) * 3 * IDX_HEADS * WQT * WMMA_QS + sizeof(int) * WQT &&
                           (wmma_env == 1 || reach * R >= 16384);
+    // block_scores_simt<true> (bank-swizzled SLM indexing) measured slower than <false> at nq=512..4096,
+    // active_blocks=4096..8000 on both B70 (0.48 vs 0.19 ms at nq=512; 3.69 vs 3.38 ms at nq=4096) and RTX 4070
+    // (0.34 vs 0.26 ms; 6.24 vs 5.13 ms); keep <false> (SM_QS=132, SM_KS=68 already pad against bank conflicts).
+    (void) fast;
     if (use_wmma) block_scores_wmma(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
-    else if (fast) block_scores_simt<true>(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
     else block_scores_simt<false>(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
     finish(stream, block_scores_tail(q, dead, q_idx, steps, nq, max_blocks, scores), "qsa_block_scores (simt)");
     return true;
@@ -1100,19 +1103,9 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     finish(stream, e, "qsa_block_topk");
 }
 
-void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                        int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
-                        float* scores, int32_t* ids, void* stream) {
-    if (nq <= 0) return;
-    static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
-    static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
-    static const bool old = strata::env_get("TOPK_OLD") != nullptr;
-    auto& q = queue_for(stream);
-    const bool fast = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
-                      q.get_device().get_info<sycl::info::device::local_mem_size>() >=
-                          sizeof(float) * (SM_QS + SM_KS) * SM_KC;
-    if (!scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, fast))
-        qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
+static void select_topk_prefill(sycl::queue& q, bool fast, bool old, bool sample_on, const float* scores,
+                                const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t active_blocks,
+                                int64_t cap, const QsaShapes& s, int32_t* ids, void* stream) {
     if (fast && !old && s.idx_block == R && cap >= qsa_selection_width(kTopkMaxCells, s) &&
         active_blocks <= static_cast<int64_t>(TK_CACHED_T) * TK_CACHED_ROUNDS && topk_wide_fits<R, true>(q)) {
         finish(stream, launch_topk_wide<R, true>(q, scores, steps, nq, max_blocks, cap, ids), "qsa_block_topk cached");
@@ -1131,8 +1124,64 @@ void qsa_select_prefill(const float* pooled, const float* dead, const float* q_i
     }
 }
 
+void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                        int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
+                        float* scores, int32_t* ids, void* stream) {
+    if (nq <= 0) return;
+    static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
+    static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
+    static const bool old = strata::env_get("TOPK_OLD") != nullptr;
+    auto& q = queue_for(stream);
+    const bool fast = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
+                      q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+                          sizeof(float) * (SM_QS + SM_KS) * SM_KC;
+    if (!scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, fast))
+        qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
+    select_topk_prefill(q, fast, old, sample_on, scores, steps, nq, max_blocks, active_blocks, cap, s, ids, stream);
+}
+
+void qsa_select_prefill_with_current(const float* pooled, const float* dead, const float* q_idx, int32_t* steps,
+                                     int64_t nq, int64_t max_blocks, int64_t active_blocks, int64_t cap,
+                                     const QsaShapes& s, float* scores, int32_t* ids, void* stream) {
+    if (nq <= 0) return;
+    if (!stream || s.idx_block != R || s.idx_top_k <= 0 || s.idx_top_k > INT32_MAX - R ||
+        s.idx_top_k % R || cap < s.idx_top_k + R || !steps || !ids)
+        throw core::DeviceError("qsa_select_prefill_with_current: unsupported geometry or cap");
+    static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
+    static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
+    static const bool old = strata::env_get("TOPK_OLD") != nullptr;
+    auto& q = queue_for(stream);
+    const bool fast = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
+                      q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+                          sizeof(float) * (SM_QS + SM_KS) * SM_KC;
+    if (!scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, fast))
+        qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
+    const int budget = (int) s.idx_top_k;
+    q.parallel_for(sycl::range<1>((size_t) nq), [=](sycl::id<1> id) {
+        int32_t* st = steps + id[0] * kStepCount;
+        const int n = st[kStepNKv];
+        const int complete = n - n % R;
+        st[kStepNKv] = complete;
+        st[kStepWidth] = complete < budget ? complete : budget;
+    });
+    select_topk_prefill(q, fast, old, sample_on, scores, steps, nq, max_blocks, active_blocks, cap, s, ids, stream);
+    q.parallel_for(sycl::range<1>((size_t) nq), [=](sycl::id<1> id) {
+        int32_t* st = steps + id[0] * kStepCount;
+        const int n = st[kStepPos] + 1, complete = n - n % R;
+        int width = st[kStepWidth];
+        int32_t* out = ids + id[0] * cap;
+        if (n != complete) {
+            for (int cell = complete; cell < n; ++cell) out[width++] = cell;
+        } else if (n > width && out[width - 1] != n - 1) {
+            for (int cell = n - R; cell < n; ++cell) out[width++] = cell;
+        }
+        st[kStepNKv] = n;
+        st[kStepWidth] = width;
+    });
+}
+
 void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                                 const QsaShapes& s, int32_t* ids, void* stream) {
+                                 const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
     if (!stream || s.idx_block != R || s.idx_top_k <= 0 || s.idx_top_k > INT32_MAX - R ||
         s.idx_top_k % R || cap < s.idx_top_k + R || !steps || !ids)
@@ -1148,7 +1197,15 @@ void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq
         st[kStepNKv] = complete;
         st[kStepWidth] = complete < budget ? complete : budget;
     });
-    qsa_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream);
+    if (active_blocks > 0 && nq >= 16) {
+        static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
+        static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
+        static const bool old = strata::env_get("TOPK_OLD") != nullptr;
+        const bool fast = enabled && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T;
+        select_topk_prefill(q, fast, old, sample_on, scores, steps, nq, max_blocks, active_blocks, cap, s, ids, stream);
+    } else {
+        qsa_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream);
+    }
     q.parallel_for(sycl::range<1>((size_t) nq), [=](sycl::id<1> id) {
         int32_t* st = steps + id[0] * kStepCount;
         const int n = st[kStepPos] + 1, complete = n - n % R;

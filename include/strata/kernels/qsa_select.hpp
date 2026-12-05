@@ -94,6 +94,11 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                         int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
                         float* scores, int32_t* ids, void* stream);
+/// Same as `qsa_select_prefill`, ranking complete blocks up to `idx_top_k` and unioning the causal cells of each
+/// query's current block (`qsa_block_topk_with_current` semantics). Updates each step's width.
+void qsa_select_prefill_with_current(const float* pooled, const float* dead, const float* q_idx, int32_t* steps,
+                                     int64_t nq, int64_t max_blocks, int64_t active_blocks, int64_t cap,
+                                     const QsaShapes& s, float* scores, int32_t* ids, void* stream);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -102,7 +107,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 /// The latter includes a just-completed block even when it was not in the ranked set. Updates each step's width;
 /// ids need a capacity of at least idx_top_k + idx_block cells per query.
 void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                                 const QsaShapes& s, int32_t* ids, void* stream);
+                                 const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks = -1);
 
 /// The original kernel (keys read from memory on every radix pass), for tests: the same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

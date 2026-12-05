@@ -1298,7 +1298,8 @@ void loop_qsa_select(PlainModel::LoopState& L, int f, const float* in_q, const i
     k::qsa_weighted_block_scores(kc, q.qraw, q.w_head[(size_t) f], q.steps, q.q_slot, q.use, M, kc_nf, kc_fi,
                                  q.max_blocks, q.h_idx, q.d_idx, q.idx_block, q.sink / q.idx_block, q.local / q.idx_block,
                                  q.scores, cs);
-    k::qsa_block_topk_with_current(q.scores, q.steps, M, q.max_blocks, q.cap, sh, q.ids, cs);
+    const int64_t active_blk = std::min<int64_t>(max_n_kv / q.idx_block + 1, q.max_blocks);
+    k::qsa_block_topk_with_current(q.scores, q.steps, M, q.max_blocks, q.cap, sh, q.ids, cs, M >= 16 ? active_blk : -1);
 }
 
 bool loop_load_llkv(PlainModel::LoopState& L, const std::string& path, int min_tokens, const ModelSpec& spec,

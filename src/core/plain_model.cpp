@@ -3950,9 +3950,9 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     if (!glm_) { take(b.pos_q, U * NH * 4); take(b.pos_k, U * NKV * 4); }
     if (sparse_qsa_) {
         const uint64_t qsa_row_bytes = ((uint64_t) (opt_.max_cells / 4 + 1) + 2052) * 4;
-        const uint64_t qsa_cap_bytes = (tight_vram_ ? 16ull : 32ull) << 20;
-        const uint64_t rows = std::min<uint64_t>(
-            U, std::clamp<uint64_t>(qsa_cap_bytes / std::max<uint64_t>(qsa_row_bytes, 1), 64, 512));
+        const uint64_t qsa_cap_bytes = (tight_vram_ ? 32ull : 64ull) << 20;
+        const uint64_t raw_rows = std::clamp<uint64_t>(qsa_cap_bytes / std::max<uint64_t>(qsa_row_bytes, 1), 64, 1024);
+        const uint64_t rows = std::min<uint64_t>(U, std::max<uint64_t>(4, (raw_rows / 4) * 4));
         b.qsa_rows = (int64_t) rows;
         take(b.qsa_raw, U * 128 * 4); take(b.qsa_query, U * 512 * 4);
         take(b.qsa_scores, rows * (uint64_t) (opt_.max_cells / 4 + 1) * 4);
