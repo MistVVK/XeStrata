@@ -3597,12 +3597,37 @@ void launch_moe_combine_impl(const void* down_out, int64_t ld_down, const int32_
 }
 
 template<bool BF16_IO>
-void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const int8_t* xq,
-                                 const float* xs, const int32_t* expert_ids, const float* router_w, int T, int top_k,
-                                 const MoeActParams& act, void* out, int64_t ld_out, void* scratch, void* stream,
-                                 const void* shared, const float* shared_gate, bool add_out) {
+void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets,
+                                       int n_dn, const int8_t* xq, const float* xs, const int32_t* expert_ids,
+                                       const float* router_w, int T, int top_k, const MoeActParams& act, void* out,
+                                       int64_t ld_out, void* scratch, void* stream, const void* shared,
+                                       const float* shared_gate, bool add_out, const int32_t* live_res_slot,
+                                       const uint64_t* live_fallback) {
+    if (!gu_buckets || !dn_buckets || n_gu <= 0 || n_dn <= 0) {
+        throw core::DeviceError("iqr::moe_ffn_from_i8: missing weight buckets");
+    }
+    const MoeExpertWeights& gu = gu_buckets[0];
+    const MoeExpertWeights& dn = dn_buckets[0];
     validate_weights(gu, "iqr::moe_ffn(gu)");
     validate_weights(dn, "iqr::moe_ffn(dn)");
+    const ActScaleMode x_sm = act_scale_mode_for(gu.mat.form);
+    const ActScaleMode h_sm = act_scale_mode_for(dn.mat.form);
+    for (int b = 1; b < n_gu; ++b) {
+        validate_weights(gu_buckets[b], "iqr::moe_ffn(gu_bucket)");
+        if (gu_buckets[b].n_expert != gu.n_expert || gu_buckets[b].mat.rows != gu.mat.rows ||
+            gu_buckets[b].mat.cols != gu.mat.cols || gu_buckets[b].mat.form.rotated != gu.mat.form.rotated ||
+            act_scale_mode_for(gu_buckets[b].mat.form) != x_sm) {
+            throw core::DeviceError("iqr::moe_ffn_multi: incompatible GU bucket contract");
+        }
+    }
+    for (int b = 1; b < n_dn; ++b) {
+        validate_weights(dn_buckets[b], "iqr::moe_ffn(dn_bucket)");
+        if (dn_buckets[b].n_expert != dn.n_expert || dn_buckets[b].mat.rows != dn.mat.rows ||
+            dn_buckets[b].mat.cols != dn.mat.cols || dn_buckets[b].mat.form.rotated != dn.mat.form.rotated ||
+            act_scale_mode_for(dn_buckets[b].mat.form) != h_sm) {
+            throw core::DeviceError("iqr::moe_ffn_multi: incompatible DN bucket contract");
+        }
+    }
     if (!xq || !xs || !expert_ids || !router_w || !out || !scratch || T <= 0 || top_k <= 0) {
         throw core::DeviceError("iqr::moe_ffn_from_i8: invalid arguments");
     }
@@ -3611,11 +3636,13 @@ void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeig
     const int inter = dn.mat.cols;
     const int gu_rows = gu.mat.rows;
     const int n_slots = T * top_k;
-    const ActScaleMode x_sm = act_scale_mode_for(gu.mat.form);
-    const ActScaleMode h_sm = act_scale_mode_for(dn.mat.form);
     const size_t x_ngrp = static_cast<size_t>(scale_groups_host(hidden, x_sm));
     const size_t h_ngrp = static_cast<size_t>(scale_groups_host(inter, h_sm));
     const size_t elem_b = BF16_IO ? sizeof(uint16_t) : sizeof(float);
+    const int32_t* gu_live = live_res_slot ? live_res_slot : (n_gu == 1 ? gu.res_slot : nullptr);
+    const uint64_t* gu_fb = live_res_slot ? live_fallback : (n_gu == 1 ? gu.fallback_blobs : nullptr);
+    const int32_t* dn_live = live_res_slot ? live_res_slot : (n_dn == 1 ? dn.res_slot : nullptr);
+    const uint64_t* dn_fb = live_res_slot ? live_fallback : (n_dn == 1 ? dn.fallback_blobs : nullptr);
 
     auto* p = static_cast<uint8_t*>(scratch);
     // Reserve x_q / x_s slots at the front so moe_ffn can place quantized input there cleanly.
@@ -3641,52 +3668,56 @@ void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeig
     p += align256(static_cast<size_t>(n_slots) * h_ngrp * sizeof(float));
     void* dn_out = p;
 
-    // Decode (T == 1 or tiny batches where expert sharing is negligible): direct 4-launch pipeline with zero CSR sort.
-    // Larger batches (T >= 2): on-device CSR grouping + two-bucket (0-SLM DP4a + 3-GPU MMA) prefill pipeline.
     const bool use_direct = (T == 1);
     if (use_direct) {
         MoeDirectRoute r_gu{expert_ids, T, top_k, false, false};
         MoeDirectRoute r_dn{expert_ids, T, top_k, true, false};
-        // Folding top_k experts into one work-group reduces grid parallelism from `T * top_k * (N/16)` to `T * (N/16)`.
-        // Only fuse when the reduced grid still saturates the device's compute units (>= 8 WGs/CU), avoiding tail-wave
-        // underutilization on narrow hidden dims (e.g. Inkling-2 hidden=2304 -> 144 WGs across 58 SMs).
         const uint32_t cu = device_compute_units(queue_for(stream).get_device());
         const uint32_t fused_groups = static_cast<uint32_t>(T) * static_cast<uint32_t>(hidden / 16);
-        const bool fuse_w2 = dn.mat.form.kind == Kind::TrellisMad &&
+        const bool fuse_w2 = n_dn == 1 && !live_res_slot && dn.mat.form.kind == Kind::TrellisMad &&
                              dn.mat.form.bits >= 2 && dn.mat.form.bits <= 7 &&
                              (top_k == 1 || fused_groups >= 8u * cu);
         if constexpr (BF16_IO) {
-            launch_moe_direct_impl(gu, xq, xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows, stream);
+            for (int b = 0; b < n_gu; ++b) {
+                launch_moe_direct_impl(gu_buckets[b], xq, xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows,
+                                       stream);
+            }
             launch_moe_act_had_quant_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q,
-                                                h_s, stream, expert_ids, n_expert, gu.res_slot, gu.fallback_blobs);
+                                                h_s, stream, expert_ids, n_expert, gu_live, gu_fb);
             if (fuse_w2) {
                 launch_moe_direct_fused_combine_impl<true>(dn, h_q, h_s, expert_ids, router_w, T, top_k, shared,
                                                            shared_gate, out, ld_out, add_out, stream);
             } else {
-                launch_moe_direct_impl(dn, h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden, stream);
+                for (int b = 0; b < n_dn; ++b) {
+                    launch_moe_direct_impl(dn_buckets[b], h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out),
+                                           hidden, stream);
+                }
                 launch_moe_combine_impl<true>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out,
-                                              stream, nullptr, shared, shared_gate, add_out, n_expert, dn.res_slot,
-                                              dn.fallback_blobs);
+                                              stream, nullptr, shared, shared_gate, add_out, n_expert, dn_live, dn_fb);
             }
         } else {
-            launch_moe_direct_impl(gu, xq, xs, r_gu, static_cast<float*>(gu_out), nullptr, gu_rows, stream);
+            for (int b = 0; b < n_gu; ++b) {
+                launch_moe_direct_impl(gu_buckets[b], xq, xs, r_gu, static_cast<float*>(gu_out), nullptr, gu_rows,
+                                       stream);
+            }
             launch_moe_act_had_quant_impl<false>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q,
-                                                 h_s, stream, expert_ids, n_expert, gu.res_slot, gu.fallback_blobs);
+                                                 h_s, stream, expert_ids, n_expert, gu_live, gu_fb);
             if (fuse_w2) {
                 launch_moe_direct_fused_combine_impl<false>(dn, h_q, h_s, expert_ids, router_w, T, top_k, shared,
                                                             shared_gate, out, ld_out, add_out, stream);
             } else {
-                launch_moe_direct_impl(dn, h_q, h_s, r_dn, static_cast<float*>(dn_out), nullptr, hidden, stream);
+                for (int b = 0; b < n_dn; ++b) {
+                    launch_moe_direct_impl(dn_buckets[b], h_q, h_s, r_dn, static_cast<float*>(dn_out), nullptr, hidden,
+                                           stream);
+                }
                 launch_moe_combine_impl<false>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out,
-                                               stream, nullptr, shared, shared_gate, add_out, n_expert, dn.res_slot,
-                                               dn.fallback_blobs);
+                                               stream, nullptr, shared, shared_gate, add_out, n_expert, dn_live, dn_fb);
             }
         }
         return;
     }
 
     auto& q = queue_for(stream);
-    // On-device CSR routing
     {
         const size_t z_g = (static_cast<size_t>(n_expert + 1) + 255u) / 256u;
         q.parallel_for(sycl::nd_range<1>(z_g * 256u, 256u), MoeCsrZeroKernel{expert_off, cursor, n_expert});
@@ -3711,7 +3742,6 @@ void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeig
     const int8_t* gu_xq = xq;
     const float* gu_xs = xs;
     if (pre_gather_gu) {
-        // Reuse dn_out (unused until the down-projection) to stage sorted activations for contiguous gate/up K-loop reads.
         auto* xq_sorted = static_cast<int8_t*>(dn_out);
         auto* xs_sorted = reinterpret_cast<float*>(static_cast<uint8_t*>(dn_out) + xq_sorted_b);
         q.parallel_for(
@@ -3725,30 +3755,51 @@ void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeig
     MoeSortedRoute r_gu{sorted_slots, expert_off, n_slots, top_k, top_k, pre_gather_gu, false};
     MoeSortedRoute r_dn{sorted_slots, expert_off, n_slots, top_k, top_k, true, false};
     if constexpr (BF16_IO) {
-        launch_moe_sorted_impl(gu, gu_xq, gu_xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows, run_map_scr,
-                               stream);
+        for (int b = 0; b < n_gu; ++b) {
+            launch_moe_sorted_impl(gu_buckets[b], gu_xq, gu_xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows,
+                                   run_map_scr, stream);
+        }
         launch_moe_act_had_quant_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q, h_s,
-                                            stream, row_expert, n_expert, gu.res_slot, gu.fallback_blobs);
-        launch_moe_sorted_impl(dn, h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden, run_map_scr, stream);
+                                            stream, row_expert, n_expert, gu_live, gu_fb);
+        for (int b = 0; b < n_dn; ++b) {
+            launch_moe_sorted_impl(dn_buckets[b], h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden,
+                                   run_map_scr, stream);
+        }
         launch_moe_combine_impl<true>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out, stream,
-                                      slot_map, shared, shared_gate, add_out, n_expert, dn.res_slot, dn.fallback_blobs);
+                                      slot_map, shared, shared_gate, add_out, n_expert, dn_live, dn_fb);
     } else {
-        launch_moe_sorted_impl(gu, gu_xq, gu_xs, r_gu, static_cast<float*>(gu_out), nullptr, gu_rows, run_map_scr,
-                               stream);
+        for (int b = 0; b < n_gu; ++b) {
+            launch_moe_sorted_impl(gu_buckets[b], gu_xq, gu_xs, r_gu, static_cast<float*>(gu_out), nullptr, gu_rows,
+                                   run_map_scr, stream);
+        }
         launch_moe_act_had_quant_impl<false>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q, h_s,
-                                             stream, row_expert, n_expert, gu.res_slot, gu.fallback_blobs);
-        launch_moe_sorted_impl(dn, h_q, h_s, r_dn, static_cast<float*>(dn_out), nullptr, hidden, run_map_scr, stream);
+                                             stream, row_expert, n_expert, gu_live, gu_fb);
+        for (int b = 0; b < n_dn; ++b) {
+            launch_moe_sorted_impl(dn_buckets[b], h_q, h_s, r_dn, static_cast<float*>(dn_out), nullptr, hidden,
+                                   run_map_scr, stream);
+        }
         launch_moe_combine_impl<false>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out, stream,
-                                       slot_map, shared, shared_gate, add_out, n_expert, dn.res_slot,
-                                       dn.fallback_blobs);
+                                       slot_map, shared, shared_gate, add_out, n_expert, dn_live, dn_fb);
     }
 }
 
 template<bool BF16_IO>
-void launch_moe_ffn_impl(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const void* x, int64_t ldx,
-                         const int32_t* expert_ids, const float* router_w, int T, int top_k, const MoeActParams& act,
-                         void* out, int64_t ld_out, void* scratch, void* stream, const void* shared,
-                         const float* shared_gate, bool add_out) {
+void launch_moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const int8_t* xq,
+                                 const float* xs, const int32_t* expert_ids, const float* router_w, int T, int top_k,
+                                 const MoeActParams& act, void* out, int64_t ld_out, void* scratch, void* stream,
+                                 const void* shared, const float* shared_gate, bool add_out) {
+    launch_moe_ffn_from_i8_multi_impl<BF16_IO>(&gu, 1, &dn, 1, xq, xs, expert_ids, router_w, T, top_k, act, out, ld_out,
+                                               scratch, stream, shared, shared_gate, add_out, nullptr, nullptr);
+}
+
+template<bool BF16_IO>
+void launch_moe_ffn_multi_impl(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets,
+                               int n_dn, const void* x, int64_t ldx, const int32_t* expert_ids, const float* router_w,
+                               int T, int top_k, const MoeActParams& act, void* out, int64_t ld_out, void* scratch,
+                               void* stream, const void* shared, const float* shared_gate, bool add_out,
+                               const int32_t* live_res_slot, const uint64_t* live_fallback) {
+    if (!gu_buckets || n_gu <= 0) throw core::DeviceError("iqr::moe_ffn: missing GU buckets");
+    const MoeExpertWeights& gu = gu_buckets[0];
     validate_weights(gu, "iqr::moe_ffn(gu)");
     if (!x || !scratch || T <= 0) throw core::DeviceError("iqr::moe_ffn: invalid arguments");
     const int hidden = gu.mat.cols;
@@ -3783,8 +3834,18 @@ void launch_moe_ffn_impl(const MoeExpertWeights& gu, const MoeExpertWeights& dn,
                          : go(std::integral_constant<int, 32>{}, std::false_type{}));
         }
     }
-    launch_moe_ffn_from_i8_impl<BF16_IO>(gu, dn, x_q, x_s, expert_ids, router_w, T, top_k, act, out, ld_out, scratch,
-                                         stream, shared, shared_gate, add_out);
+    launch_moe_ffn_from_i8_multi_impl<BF16_IO>(gu_buckets, n_gu, dn_buckets, n_dn, x_q, x_s, expert_ids, router_w, T,
+                                               top_k, act, out, ld_out, scratch, stream, shared, shared_gate, add_out,
+                                               live_res_slot, live_fallback);
+}
+
+template<bool BF16_IO>
+void launch_moe_ffn_impl(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const void* x, int64_t ldx,
+                         const int32_t* expert_ids, const float* router_w, int T, int top_k, const MoeActParams& act,
+                         void* out, int64_t ld_out, void* scratch, void* stream, const void* shared,
+                         const float* shared_gate, bool add_out) {
+    launch_moe_ffn_multi_impl<BF16_IO>(&gu, 1, &dn, 1, x, ldx, expert_ids, router_w, T, top_k, act, out, ld_out,
+                                       scratch, stream, shared, shared_gate, add_out, nullptr, nullptr);
 }
 
 }  // namespace
@@ -3872,6 +3933,26 @@ void moe_ffn_bf16(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const 
                   const float* shared_gate, bool add_out) {
     launch_moe_ffn_impl<true>(gu, dn, x, ldx, expert_ids, router_w, T, top_k, act, out, ld_out, scratch, stream, shared,
                               shared_gate, add_out);
+}
+
+void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
+                           const int8_t* xq, const float* xs, const int32_t* expert_ids, const float* router_w, int T,
+                           int top_k, const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
+                           const float* shared, const float* shared_gate, bool add_out, const int32_t* live_res_slot,
+                           const uint64_t* live_fallback) {
+    launch_moe_ffn_from_i8_multi_impl<false>(gu_buckets, n_gu, dn_buckets, n_dn, xq, xs, expert_ids, router_w, T, top_k,
+                                             act, out, ld_out, scratch, stream, shared, shared_gate, add_out,
+                                             live_res_slot, live_fallback);
+}
+
+void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
+                   const float* x, int64_t ldx, const int32_t* expert_ids, const float* router_w, int T, int top_k,
+                   const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
+                   const float* shared, const float* shared_gate, bool add_out, const int32_t* live_res_slot,
+                   const uint64_t* live_fallback) {
+    launch_moe_ffn_multi_impl<false>(gu_buckets, n_gu, dn_buckets, n_dn, x, ldx, expert_ids, router_w, T, top_k, act,
+                                     out, ld_out, scratch, stream, shared, shared_gate, add_out, live_res_slot,
+                                     live_fallback);
 }
 
 }  // namespace strata::kernels::iqr

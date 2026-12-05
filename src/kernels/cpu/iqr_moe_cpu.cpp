@@ -687,6 +687,87 @@ void moe_ffn_bf16(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const 
                          shared_gate, add_out);
 }
 
+void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
+                           const int8_t* xq, const float* xs, const int32_t* expert_ids, const float* router_w, int T,
+                           int top_k, const MoeActParams& act, float* out, int64_t ld_out, const float* shared,
+                           const float* shared_gate, bool add_out, const int32_t* live_res_slot,
+                           const uint64_t* live_fallback) {
+    if (!gu_buckets || !dn_buckets || n_gu <= 0 || n_dn <= 0 || T <= 0 || top_k <= 0 || !xq || !xs || !expert_ids ||
+        !router_w || !out) {
+        return;
+    }
+    const MoeExpertWeights& gu = gu_buckets[0];
+    const MoeExpertWeights& dn = dn_buckets[0];
+    const int n_slots = T * top_k;
+    const int gu_rows = gu.mat.rows;
+    const int inter = dn.mat.cols;
+    const int hidden = dn.mat.rows;
+    const ActScaleMode dn_sm = act_scale_mode_for(dn.mat.form);
+    const int dn_ngrp = scale_groups(inter, dn_sm);
+    const int32_t* gu_live = live_res_slot ? live_res_slot : (n_gu == 1 ? gu.res_slot : nullptr);
+    const uint64_t* gu_fb = live_res_slot ? live_fallback : (n_gu == 1 ? gu.fallback_blobs : nullptr);
+    const int32_t* dn_live = live_res_slot ? live_res_slot : (n_dn == 1 ? dn.res_slot : nullptr);
+    const uint64_t* dn_fb = live_res_slot ? live_fallback : (n_dn == 1 ? dn.fallback_blobs : nullptr);
+
+    std::vector<float> gu_buf(static_cast<size_t>(n_slots) * static_cast<size_t>(gu_rows), 0.0f);
+    std::vector<int8_t> hq(static_cast<size_t>(n_slots) * static_cast<size_t>(inter), 0);
+    std::vector<float> hs(static_cast<size_t>(n_slots) * static_cast<size_t>(dn_ngrp), 1.0f);
+    std::vector<float> dn_buf(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden), 0.0f);
+
+    MoeDirectRoute r_gu{};
+    r_gu.expert_ids = expert_ids;
+    r_gu.T = T;
+    r_gu.top_k = top_k;
+    r_gu.a_sorted = false;
+    r_gu.zero_missing = false;
+    MoeDirectRoute r_dn = r_gu;
+    r_dn.a_sorted = true;
+
+    for (int b = 0; b < n_gu; ++b) {
+        moe_gemm_direct_impl<false>(gu_buckets[b], xq, xs, r_gu, gu_buf.data(), gu_rows);
+    }
+    moe_gated_had_quant_impl<false>(gu_buf.data(), gu_rows, n_slots, inter, act, dn.mat.form.rotated, dn_sm,
+                                    hq.data(), hs.data(), expert_ids, gu.n_expert, gu_live, gu_fb);
+    for (int b = 0; b < n_dn; ++b) {
+        moe_gemm_direct_impl<false>(dn_buckets[b], hq.data(), hs.data(), r_dn, dn_buf.data(), hidden);
+    }
+    moe_combine_impl<false>(dn_buf.data(), hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out, nullptr,
+                            shared, shared_gate, add_out, dn.n_expert, dn_live, dn_fb);
+}
+
+void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
+                   const float* x, int64_t ldx, const int32_t* expert_ids, const float* router_w, int T, int top_k,
+                   const MoeActParams& act, float* out, int64_t ld_out, const float* shared, const float* shared_gate,
+                   bool add_out, const int32_t* live_res_slot, const uint64_t* live_fallback) {
+    if (!gu_buckets || n_gu <= 0 || T <= 0 || top_k <= 0 || !x || !expert_ids || !router_w || !out) return;
+    const MoeExpertWeights& gu = gu_buckets[0];
+    const int hidden = gu.mat.cols;
+    const ActScaleMode sm = act_scale_mode_for(gu.mat.form);
+    const int ngrp = scale_groups(hidden, sm);
+    std::vector<int8_t> xq(static_cast<size_t>(T) * static_cast<size_t>(hidden));
+    std::vector<float> xs(static_cast<size_t>(T) * static_cast<size_t>(ngrp));
+    if (gu.mat.form.rotated) {
+        cpu::had_quant_act_i8(x, ldx, T, hidden, xq.data(), xs.data(), sm);
+    } else {
+        const int grp = (sm == ActScaleMode::Group256) ? 256 : kBlockK;
+        for (int t = 0; t < T; ++t) {
+            const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(ldx);
+            int8_t* qr = xq.data() + static_cast<size_t>(t) * static_cast<size_t>(hidden);
+            float* sr = xs.data() + static_cast<size_t>(t) * static_cast<size_t>(ngrp);
+            for (int g = 0; g < ngrp; ++g) {
+                float amax = 0.0f;
+                for (int i = 0; i < grp; ++i) amax = std::max(amax, std::fabs(xr[g * grp + i]));
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                sr[g] = sc;
+                for (int i = 0; i < grp; ++i) qr[g * grp + i] = quant_i8_rne(xr[g * grp + i] * inv);
+            }
+        }
+    }
+    moe_ffn_from_i8_multi(gu_buckets, n_gu, dn_buckets, n_dn, xq.data(), xs.data(), expert_ids, router_w, T, top_k,
+                          act, out, ld_out, shared, shared_gate, add_out, live_res_slot, live_fallback);
+}
+
 }  // namespace cpu
 
 }  // namespace strata::kernels::iqr
