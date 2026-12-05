@@ -1328,7 +1328,7 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
 /// native_expert_supported has no kernels for, or (`mixed_gu` false: Qwen3.8's experts, which take one gate/up type)
 /// a gate and up of different types.  Both engines check it at startup, before anything is allocated (upstream
 /// efeffd8): an unsupported type would only fail inside the first window.  --check-model reports it.
-std::vector<std::string> native_layer_problems(bool mixed_gu);
+std::vector<std::string> native_layer_problems(bool mixed_gu, bool allow_r1q2 = false);
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst,
                           const strata::kernels::cpu::ExpertLayout& lay, int threads);
 

@@ -5673,14 +5673,14 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
     }
 }
 
-std::vector<std::string> native_layer_problems(bool mixed_gu) {
+std::vector<std::string> native_layer_problems(bool mixed_gu, bool allow_r1q2) {
     using namespace strata::kernels::cpu;
     std::vector<std::string> out;
     const ExpertLayout& lay = expert_layout();
     for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
         const NativeFmt& f = lay.fmt[(size_t) l];
-        // Qwen3.8's window and prompt paths take the mixed R1Q2 format; PlainModel's mixed-gu path does not yet.
-        if (lay.mixed() && !mixed_gu && f.r1q2) continue;
+        // Qwen3.8's window and prompt paths take the mixed R1Q2 format; PlainModel does not yet.
+        if (lay.mixed() && allow_r1q2 && f.r1q2) continue;
         const std::string at = "MoE layer " + std::to_string(l) + " (block " + std::to_string(lay.block_of(l)) + ")";
         const int up = f.up_type >= 0 ? f.up_type : f.gu_type;
         if (!mixed_gu && native_mixed_gu(f)) {
