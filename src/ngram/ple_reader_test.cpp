@@ -108,10 +108,15 @@ void bf16_widening_is_exact() {
 /// and the type lookup all have to be right for every format, not only for IQ4_NL.
 uint32_t gguf_type_id(const char* name) {
     static const struct { const char* name; uint32_t id; } ids[] = {
-        {"IQ4_NL", 20}, {"Q4_0", 2}, {"Q4_1", 3}, {"Q5_0", 6}, {"Q5_1", 7}, {"Q8_0", 8}, {"BF16", 30}, {"F8_E4M3", 24}};
+        {"IQ4_NL", 20}, {"Q4_0", 2}, {"Q4_1", 3}, {"Q5_0", 6}, {"Q5_1", 7}, {"Q8_0", 8}, {"BF16", 30},
+        {"F8_E4M3", 24}, {"Q2_0", 42}};
     for (const auto& e : ids)
         if (std::strcmp(e.name, name) == 0) return e.id;
     return 0xFFFFFFFFu;
+}
+
+int format_head_dim(const k::PleFormatInfo& f) {
+    return f.id == k::PleFormat::Q2_0 ? 128 : k::PLE_HEAD_DIM;
 }
 
 // `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
@@ -136,7 +141,7 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
         head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
     }
     head += str("per_layer_token_embd.weight") + le(2u, 4);
-    head += le((uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
+    head += le((uint64_t) format_head_dim(f), 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
     head += le(gguf_type_id(f.name), 4) + le(0ull, 8);
     while (head.size() % 32) head += '\0';
     out.write(head.data(), (std::streamsize) head.size());
@@ -171,13 +176,15 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
         if (g_fail) break;
         CHECK(std::strcmp(t.format(), f.name) == 0, "%s: format() says \"%s\"", f.name, t.format());
         CHECK(t.rows() == rows, "%s: rows %llu, not %u", f.name, (unsigned long long) t.rows(), rows);
+        const int hd = format_head_dim(f);
+        const size_t hd_bytes = (size_t) hd * sizeof(float);
         std::vector<uint8_t> raw(f.row_bytes);
         float got[k::PLE_HEAD_DIM], ref[k::PLE_HEAD_DIM];
         for (uint32_t r : want) {
             t.read_row(r, got);
             expected_row(r, f.row_bytes, raw.data());
             f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
-            if (std::memcmp(got, ref, sizeof got) != 0) {  // NOLINT(bugprone-suspicious-memory-comparison): bit-exact
+            if (std::memcmp(got, ref, hd_bytes) != 0) {  // NOLINT(bugprone-suspicious-memory-comparison): bit-exact
                 CHECK(false, "%s: %s: row %u differs from the format's own dequantizer", f.name, name, r);
                 break;
             }
@@ -191,7 +198,7 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             expected_row(rows16[h], f.row_bytes, raw.data());
             f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
             // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact
-            CHECK(std::memcmp(tok + (size_t) h * k::PLE_HEAD_DIM, ref, sizeof ref) == 0, "%s: %s: gather head %d differs", f.name, name, h);
+            CHECK(std::memcmp(tok + (size_t) h * (size_t) hd, ref, hd_bytes) == 0, "%s: %s: gather head %d differs", f.name, name, h);
         }
         // a prompt chunk: gather_batch over more rows than one prefetch window (4096), one of them past the table's end
         {
@@ -199,18 +206,18 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             std::vector<uint32_t> br(nr);
             for (size_t i = 0; i < nr; ++i) br[i] = want[i % want.size()];
             if (mode == k::PleIo::Mmap) br[5000] = rows + 7;   // out of range (mapped): zeros, as read_row gives
-            std::vector<float> bo(nr * k::PLE_HEAD_DIM);
+            std::vector<float> bo(nr * (size_t) hd);
             std::string e2;
             CHECK(t.gather_batch(br.data(), nt, bo.data(), e2), "%s: %s: gather_batch: %s", f.name, name, e2.c_str());
             size_t bad = 0;
             for (size_t i = 0; i < nr && !g_fail; ++i) {
                 if (br[i] >= rows) {
-                    for (int d = 0; d < k::PLE_HEAD_DIM; ++d) bad += bo[i * k::PLE_HEAD_DIM + d] != 0.0f;
+                    for (int d = 0; d < hd; ++d) bad += bo[i * (size_t) hd + (size_t) d] != 0.0f;
                     continue;
                 }
                 expected_row(br[i], f.row_bytes, raw.data());
                 f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
-                bad += std::memcmp(bo.data() + i * k::PLE_HEAD_DIM, ref, sizeof ref) != 0;  // NOLINT(bugprone-suspicious-memory-comparison): bit-exact
+                bad += std::memcmp(bo.data() + i * (size_t) hd, ref, hd_bytes) != 0;  // NOLINT(bugprone-suspicious-memory-comparison): bit-exact
             }
             CHECK(bad == 0, "%s: %s: gather_batch differs in %zu rows", f.name, name, bad);
         }

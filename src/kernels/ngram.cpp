@@ -196,6 +196,7 @@ uint32_t ple_row_bytes_for(PleFormat id, int head_dim) {
         case PleFormat::Q8_0: return (uint32_t) ((head_dim / 32) * 34);
         case PleFormat::F8_E4M3: return (uint32_t) head_dim;
         case PleFormat::BF16: return (uint32_t) (head_dim * 2);
+        case PleFormat::Q2_0: return (head_dim % 64) == 0 ? (uint32_t) ((head_dim / 64) * 18) : 0;
     }
     return 0;
 }
@@ -217,6 +218,9 @@ void ple_dequant_row_n(PleFormat id, const uint8_t* row, float scale, float* out
             for (int b = 0; b < head_dim / 32; ++b) strata::dequantize_q4_0(row + (size_t) b * 18, out + (size_t) b * 32);
             return;
         case PleFormat::BF16: bf16_dequant_row_n(row, out, head_dim); return;
+        case PleFormat::Q2_0:
+            for (int b = 0; b < head_dim / 64; ++b) strata::dequantize_q2_0(row + (size_t) b * 18, out + (size_t) b * 64);
+            return;
     }
 }
 
@@ -230,6 +234,9 @@ void dequant_blocks(const uint8_t* row, float /*scale*/, float* out160) {
 void dequant_iq4_nl(const uint8_t* row, float, float* out160) { iq4nl_dequant_row(row, out160); }
 void dequant_fp8(const uint8_t* row, float scale, float* out160) { fp8_e4m3_dequant_row(row, scale, out160); }
 void dequant_bf16(const uint8_t* row, float, float* out160) { bf16_dequant_row(row, out160); }
+void dequant_q2_0_128(const uint8_t* row, float, float* out128) {
+    for (int b = 0; b < 128 / 64; ++b) strata::dequantize_q2_0(row + (size_t) b * 18, out128 + (size_t) b * 64);
+}
 
 const PleFormatInfo kPleFormats[] = {
     {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
@@ -243,6 +250,8 @@ const PleFormatInfo kPleFormats[] = {
     // BF16 (#586): the checkpoint's own table at full precision, 320-byte rows; self-describing, so no scale and no
     // metadata to trust (tools/ple_fp8_pack.py writes the FP8 form of the same table)
     {PleFormat::BF16, "BF16", "BF16", PLE_ROW_BYTES_BF16, false, dequant_bf16},
+    // Q2_0 (64-element 18-byte blocks, 36-byte rows at head_dim = 128: Qwen4-35B-A3B AD-IQ1/IQ2-Quality tables)
+    {PleFormat::Q2_0, "Q2_0", "Q2_0", PLE_ROW_BYTES_Q2_0_128, false, dequant_q2_0_128},
 };
 constexpr int kPleFormatCount = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
 }  // namespace
@@ -343,6 +352,12 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     impl_->fmt = fmt;
     impl_->hd = head_dim;
     impl_->rb = ple_row_bytes_for(fmt->id, head_dim);
+    if (impl_->rb == 0) {
+        err = std::string("per_layer_token_embd.weight: ") + fmt->name + " requires a head_dim divisible by its block size (got " +
+              std::to_string(head_dim) + ")";
+        close();
+        return false;
+    }
     // PleReader's row_bytes has been a runtime parameter since the FP8 table (160 B rows) needed it; Q5_0's
     // 110 B rows go through the exact same generic path (ple_reader_test --selftest covers both 90 and 110 B
     // rows: straddling, caching, in-flight tickets, keep-alive). This refusal was stale.
