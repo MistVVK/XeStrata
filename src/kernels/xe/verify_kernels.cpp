@@ -339,7 +339,7 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), sq(sycl::range<1>(S), hd),
             red(sycl::range<1>((size_t) RG * GS_COLS), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) h_v * (S / GS_COLS) * GS_COLS * RG, (size_t) GS_COLS * RG),
-                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(GS_COLS * RG), sycl::reqd_sub_group_size(WARP)]] {
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(GS_COLS * RG)]] {
             const int grp = (int) it.get_group(0), head = grp / (S / GS_COLS), c0 = (grp % (S / GS_COLS)) * GS_COLS;
             const int tid = (int) it.get_local_id(0), lc = tid % GS_COLS, rg = tid / GS_COLS, col = c0 + lc;
             const int qh = grouped ? head / (h_v / h_k) : head % h_k;
@@ -437,7 +437,7 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), red(sycl::range<1>((size_t) RG * GS_COLS), hd);
         const int per_layer = h_v * (S / GS_COLS);
         hd.parallel_for(sycl::nd_range<1>((size_t) n_layers * per_layer * GS_COLS * RG, (size_t) GS_COLS * RG),
-                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(GS_COLS * RG), sycl::reqd_sub_group_size(WARP)]] {
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(GS_COLS * RG)]] {
             const int n = *n_keep;
             if (n <= 0) return;   // the whole launch
             const int z = (int) it.get_group(0) / per_layer;

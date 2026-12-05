@@ -45,7 +45,7 @@ constexpr int WARPS = THREADS / 32;
 constexpr int WARP = 32;
 constexpr int UP_COLS = 32;                      // columns d per `up` group (x 4 streams = 128 rows)
 constexpr int UPM_COLS = 16;                     // columns per multi `up` group (x 4 streams = 64 rows)
-constexpr int Q8_RPW = 4;                        // down rows per sub-group
+constexpr int Q8_RPW = 4;                        // down rows per sub-group (8 WGs/chunk at LR=256, 10 at LR=320)
 constexpr int Q8_CPS = 4;                        // chunks per stream (640 for N=2560, 512 for N=2048)
 constexpr int Q8_NKC = HC * Q8_CPS;              // 16 chunks total
 
@@ -187,74 +187,116 @@ private:
     sycl::local_accessor<FusedGrArgs, 1> tab_;
 };
 
-// After the high-bit sums, fold one token bit into the corresponding lane bit at each XOR step.
-// Lane k holds token k's scalar at the end, in the same addition tree as warp_sum.
-template <int P>
-float gr_tsum(const sycl::sub_group& sg, int lane, float (&a)[P]) {
-#pragma unroll
-    for (int o = WARP / 2; o >= P; o >>= 1) {
-#pragma unroll
-        for (int k = 0; k < P; ++k) a[k] += sycl::permute_group_by_xor(sg, a[k], o);
+struct GrUpTokPtrs {
+    const float* R;
+    float* R_out;
+    const float* bo_prev;
+    const float* inj_prev;
+    float* mixed;
+    void* q8_mixed;
+};
+
+template <int T>
+struct GrUpArgs {
+    const float* w_norm = nullptr;
+    const uint8_t* q8_up = nullptr;
+    bool apply = false;
+    bool has_inject = false;
+    bool has_q8_mixed = false;
+    float eps = 1e-6f;
+    const float* R[T] = {};
+    float* R_out[T] = {};
+    const float* bo_prev[T] = {};
+    const float* inj_prev[T] = {};
+    float* rs[T] = {};
+    float* inject_out[T] = {};
+    float* mixed[T] = {};
+    void* q8_mixed[T] = {};
+};
+
+template <int T>
+GrUpArgs<T> pack_gr_up_args(const GrMulti& m) {
+    GrUpArgs<T> a;
+    a.w_norm = m.a[0].w_norm;
+    a.q8_up = m.a[0].q8_up;
+    a.apply = m.a[0].apply;
+    a.has_inject = m.a[0].w_inject != nullptr;
+    a.has_q8_mixed = m.a[0].q8_mixed != nullptr;
+    a.eps = m.a[0].eps;
+    for (int k = 0; k < T; ++k) {
+        a.R[k] = m.a[k].R;
+        a.R_out[k] = m.a[k].R_out;
+        a.bo_prev[k] = m.a[k].bo_prev;
+        a.inj_prev[k] = m.a[k].inj_prev;
+        a.rs[k] = m.a[k].rs;
+        a.inject_out[k] = m.a[k].inject_out;
+        a.mixed[k] = m.a[k].mixed;
+        a.q8_mixed[k] = m.a[k].q8_mixed;
     }
-#pragma unroll
-    for (int o = P / 2; o > 0; o >>= 1) {
-#pragma unroll
-        for (int k = 0; k < o; ++k) {
-            const bool hi = (lane & o) != 0;
-            const float own = hi ? a[k + o] : a[k];
-            const float sent = hi ? a[k] : a[k + o];
-            a[k] = own + sycl::permute_group_by_xor(sg, sent, o);
-        }
-    }
-    return a[0];
+    return a;
 }
 
 template <int N, int LR, int T, int COLS, bool DP4A = false>
 sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
     static_assert(COLS == 16 || COLS == 32, "a work-group's columns");
+    static_assert((LR == 256 || LR == 320) && (HC * COLS) % 32 == 0, "gr_up_q8 16-lane geometry");
     constexpr int PR = LR + HC;
     constexpr size_t Q8_ROW_U = (size_t) LR / 32 * 34;
-    constexpr int Q8_ST = (LR + 127) / 128;   // 3 for LR=320, 2 for LR=256
+    constexpr bool kHasTail64 = (LR == 320);
+    constexpr bool kAligned16 = (Q8_ROW_U % 16 == 0);
+    const GrUpArgs<T> args = pack_gr_up_args<T>(m);
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) kFusedGrMaxT * LR / 4), h);
-        sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(DP4A ? (size_t) kFusedGrMaxT * LR / 4 : 1), h);
-        sycl::local_accessor<float, 1> lo_d(sycl::range<1>(DP4A ? (size_t) kFusedGrMaxT * (LR / 32) : 1), h);
-        sycl::local_accessor<float, 1> rs_s(sycl::range<1>((size_t) kFusedGrMaxT * HC), h);
-        sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * COLS), h);
-        sycl::local_accessor<float, 1> mx(sycl::range<1>((size_t) kFusedGrMaxT * COLS), h);
-        const TokArgs tok(h);
+        sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) T * LR / 4), h);
+        sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(DP4A ? (size_t) T * LR / 4 : 1), h);
+        sycl::local_accessor<float, 1> lo_d(sycl::range<1>(DP4A ? (size_t) T * (LR / 32) : 1), h);
+        sycl::local_accessor<float, 1> rs_s(sycl::range<1>((size_t) T * HC), h);
+        sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) T * HC * COLS), h);
+        sycl::local_accessor<float, 1> mx(sycl::range<1>((size_t) T * COLS), h);
+        sycl::local_accessor<GrUpTokPtrs, 1> s_tok(sycl::range<1>(T > 1 ? (size_t) T : 1), h);
         h.parallel_for(sycl::nd_range<1>((size_t) (N / COLS) * THREADS, THREADS),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
-            tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
             const int grp = (int) it.get_group(0);
             const int d0 = grp * COLS;
-            if (t < T * HC) {
-                const int k = t / HC, c = t - k * HC;
-                float ss = 0.0f;
-                for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
-                const auto& a = tok(m, k);
-                const float r = sycl::rsqrt(ss / (float) N + a.eps);
-                rs_s[k * HC + c] = r;
-                if (grp == 0) a.rs[c] = r;
+            if constexpr (T > 1) {
+                if (t == 0) {
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        s_tok[k] = {args.R[k], args.R_out[k], args.bo_prev[k], args.inj_prev[k], args.mixed[k],
+                                    args.q8_mixed[k]};
+                    }
+                }
+            }
+            if (t < HC) {
+                const int c = t;
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    float ss = 0.0f;
+                    for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+                    const float r = sycl::rsqrt(ss / (float) N + args.eps);
+                    rs_s[k * HC + c] = r;
+                    if (grp == 0) args.rs[k][c] = r;
+                }
             }
             sycl::group_barrier(it.get_group());
-            const bool injects = m.a[0].w_inject != nullptr;
-            for (int i = t; i < T * PR; i += THREADS) {
-                const int k = i / PR, r = i - k * PR;
+            const bool injects = args.has_inject;
+            for (int r = t; r < PR; r += THREADS) {
                 if (r >= LR && (grp != 0 || !injects)) continue;
-                float sum = 0.0f;
-                for (int c = 0; c < HC; ++c) {
-                    float pp = 0.0f;
-                    for (int j = 0; j < Q8_CPS; ++j) pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR + r];
-                    sum = sycl::fma(rs_s[k * HC + c], pp, sum);
-                }
-                if (r < LR) {
-                    const float x = sum / (float) HC;
-                    reinterpret_cast<float*>(&lo[0])[k * LR + r] = x / (1.0f + sycl::exp(-x));
-                } else {
-                    tok(m, k).inject_out[r - LR] = sum;
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    float sum = 0.0f;
+                    for (int c = 0; c < HC; ++c) {
+                        float pp = 0.0f;
+                        for (int j = 0; j < Q8_CPS; ++j) pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+                        sum = sycl::fma(rs_s[k * HC + c], pp, sum);
+                    }
+                    if (r < LR) {
+                        const float x = sum / (float) HC;
+                        reinterpret_cast<float*>(&lo[0])[k * LR + r] = x / (1.0f + sycl::exp(-x));
+                    } else {
+                        args.inject_out[k][r - LR] = sum;
+                    }
                 }
             }
             sycl::group_barrier(it.get_group());
@@ -278,179 +320,129 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                 }
                 sycl::group_barrier(it.get_group());
             }
-            if constexpr (DP4A) {
-                for (int r = warp; r < HC * COLS; r += WARPS) {
+            // 16 lanes per row (16 half-warps per WG), 2-row prefetch for DRAM latency hiding:
+            // each lane holds 16 contiguous int8s (half a Q8_0 block, 1 shared fp16 scale) plus 4 tail
+            // int8s when LR == 320. All loads are unit-stride coalesced across the 16 lanes, and every
+            // token's R/w_norm/bo_prev epilogue runs coalesced below with compile-time m.a[k] indexing
+            // (eliminating per-thread private copies and register spills for T >= 2).
+            const int j = t & 15;
+            const int grp16 = t >> 4;
+            for (int base = 0; base < HC * COLS; base += 32) {
+                uint4 q0[2];
+                float s0[2];
+                uint32_t q1[2];
+                float s1[2];
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int r = base + grp16 + 16 * p;
                     const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
-                    const uint8_t* qrow = m.a[0].q8_up + (size_t) i * Q8_ROW_U;
+                    const uint8_t* qrow = args.q8_up + (size_t) i * Q8_ROW_U;
                     const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR);
-                    const auto& my = tok(m, lane < T ? lane : 0);
-                    float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
-                    bool apply = false;
-                    if constexpr (T > 1) {
-                        if (lane < T) {
-                            rv = my.R[i];
-                            wn = my.w_norm[i];
-                            apply = my.apply;
-                            if (apply) { bo = my.bo_prev[d0 + dd]; ip = my.inj_prev[c]; }
-                        }
+                    if constexpr (kAligned16) {
+                        q0[p] = *reinterpret_cast<const uint4*>(qrow + static_cast<size_t>(j) * 16);
+                    } else {
+                        const uint32_t* qp = reinterpret_cast<const uint32_t*>(qrow + static_cast<size_t>(j) * 16);
+                        q0[p] = uint4(qp[0], qp[1], qp[2], qp[3]);
                     }
-                    constexpr int P = (int) std::bit_ceil((unsigned) T);
-                    constexpr int G = 2;   // at most two weight strips live together
-                    float acc[P]{};
-#pragma unroll
-                    for (int base = 0; base < Q8_ST; base += G) {
-                        uint32_t qw[G];
-                        float dw[G];
-#pragma unroll
-                        for (int j = 0; j < G; ++j) {
-                            const int v = 4 * lane + 128 * (base + j);
-                            qw[j] = v < LR ? *reinterpret_cast<const uint32_t*>(qrow + v) : 0u;
-                            dw[j] = v < LR ? (float) sycl::bit_cast<sycl::half>(drow[v / 32]) : 0.0f;
-                        }
-#pragma unroll
-                        for (int k = 0; k < T; ++k) {
-#pragma unroll
-                            for (int j = 0; j < G; ++j) {
-                                const int v = 4 * lane + 128 * (base + j);
-                                if (v < LR) {
-                                    const int dot = xe::dp4a((int) qw[j], (int) lo_q[k * (LR / 4) + v / 4], 0);
-                                    acc[k] = sycl::fma((float) dot, dw[j] * lo_d[k * (LR / 32) + v / 32], acc[k]);
-                                }
-                            }
-                        }
-                    }
-                    const float mine = gr_tsum(sg, lane, acc);
-                    if (lane < T) {
-                        if constexpr (T > 1) {
-                            if (apply) {
-                                rv = sycl::fma(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
-                                my.R_out[i] = rv;
-                            }
-                            const float x = rv * wn * rs_s[lane * HC + c];
-                            g[(lane * HC + c) * COLS + dd] = x * sigmoidf_(mine);
-                        } else {
-                            g[(lane * HC + c) * COLS + dd] = mine;
-                        }
+                    s0[p] = (float) sycl::bit_cast<sycl::half>(drow[j >> 1]);
+                    if constexpr (kHasTail64) {
+                        q1[p] = *reinterpret_cast<const uint32_t*>(qrow + 256 + static_cast<size_t>(j) * 4);
+                        s1[p] = (float) sycl::bit_cast<sycl::half>(drow[8 + (j >> 3)]);
+                    } else {
+                        q1[p] = 0u;
+                        s1[p] = 0.0f;
                     }
                 }
-            } else {
-                // 16 lanes per row (16 half-warps per WG), 2-row prefetch for DRAM latency hiding:
-                // each lane holds 16 contiguous int8s (half a Q8_0 block, 1 shared fp16 scale) plus 4 tail
-                // int8s when LR == 320. All loads are unit-stride coalesced across the 16 lanes.
-                static_assert((LR == 256 || LR == 320) && (HC * COLS) % 32 == 0, "gr_up_q8 16-lane geometry");
-                constexpr bool kHasTail64 = (LR == 320);
-                constexpr bool kAligned16 = (Q8_ROW_U % 16 == 0);
-                const int j = t & 15;
-                const int grp16 = t >> 4;
-                const auto& my = tok(m, j < T ? j : 0);
-                for (int base = 0; base < HC * COLS; base += 32) {
-                    uint4 q0[2];
-                    float s0[2];
-                    uint32_t q1[2];
-                    float s1[2];
-                    float rv[2] = {0.0f, 0.0f}, wn[2] = {0.0f, 0.0f}, bo[2] = {0.0f, 0.0f}, ip[2] = {0.0f, 0.0f};
-                    bool apply[2] = {false, false};
 #pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        const int r = base + grp16 + 16 * p;
-                        const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
-                        const uint8_t* qrow = m.a[0].q8_up + (size_t) i * Q8_ROW_U;
-                        const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR);
-                        if constexpr (kAligned16) {
-                            q0[p] = *reinterpret_cast<const uint4*>(qrow + static_cast<size_t>(j) * 16);
-                        } else {
-                            const uint32_t* qp = reinterpret_cast<const uint32_t*>(qrow + static_cast<size_t>(j) * 16);
-                            q0[p] = uint4(qp[0], qp[1], qp[2], qp[3]);
-                        }
-                        s0[p] = (float) sycl::bit_cast<sycl::half>(drow[j >> 1]);
-                        if constexpr (kHasTail64) {
-                            q1[p] = *reinterpret_cast<const uint32_t*>(qrow + 256 + static_cast<size_t>(j) * 4);
-                            s1[p] = (float) sycl::bit_cast<sycl::half>(drow[8 + (j >> 3)]);
-                        } else {
-                            q1[p] = 0u;
-                            s1[p] = 0.0f;
-                        }
-                        if constexpr (T > 1) {
-                            if (j < T) {
-                                rv[p] = my.R[i];
-                                wn[p] = my.w_norm[i];
-                                apply[p] = my.apply;
-                                if (apply[p]) { bo[p] = my.bo_prev[d0 + dd]; ip[p] = my.inj_prev[c]; }
+                for (int p = 0; p < 2; ++p) {
+                    const int r = base + grp16 + 16 * p;
+                    const int c = r / COLS, dd = r - c * COLS;
+                    float mine = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        float acc;
+                        if constexpr (DP4A) {
+                            const int qb = k * (LR / 4) + j * 4;
+                            int dot = xe::dp4a((int) q0[p].x(), (int) lo_q[qb + 0], 0);
+                            dot = xe::dp4a((int) q0[p].y(), (int) lo_q[qb + 1], dot);
+                            dot = xe::dp4a((int) q0[p].z(), (int) lo_q[qb + 2], dot);
+                            dot = xe::dp4a((int) q0[p].w(), (int) lo_q[qb + 3], dot);
+                            acc = (float) dot * (s0[p] * lo_d[k * (LR / 32) + (j >> 1)]);
+                            if constexpr (kHasTail64) {
+                                const int dt = xe::dp4a((int) q1[p], (int) lo_q[k * (LR / 4) + 64 + j], 0);
+                                acc = sycl::fma((float) dt, s1[p] * lo_d[k * (LR / 32) + 8 + (j >> 3)], acc);
                             }
-                        }
-                    }
-#pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        const int r = base + grp16 + 16 * p;
-                        const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
-                        float mine = 0.0f;
-#pragma unroll
-                        for (int k = 0; k < T; ++k) {
+                        } else {
                             const int lb = k * (LR / 4) + j * 4;
-                            float acc = s0[p] * dot16_q8(q0[p], lo[lb + 0], lo[lb + 1], lo[lb + 2], lo[lb + 3]);
+                            acc = s0[p] * dot16_q8(q0[p], lo[lb + 0], lo[lb + 1], lo[lb + 2], lo[lb + 3]);
                             if constexpr (kHasTail64) {
                                 acc = sycl::fma(s1[p], dot4_q8(q1[p], lo[k * (LR / 4) + 64 + j]), acc);
                             }
-                            acc = half_warp_sum(sg, acc);
-                            if (j == k) mine = acc;
                         }
-                        if (j < T) {
-                            if constexpr (T > 1) {
-                                if (apply[p]) {
-                                    rv[p] = sycl::fma(bo[p], 2.0f * sigmoidf_(ip[p] / (float) HC), rv[p]);
-                                    my.R_out[i] = rv[p];
-                                }
-                                const float x = rv[p] * wn[p] * rs_s[j * HC + c];
-                                g[(j * HC + c) * COLS + dd] = x * sigmoidf_(mine);
-                            } else {
-                                g[(j * HC + c) * COLS + dd] = mine;
-                            }
-                        }
+                        acc = half_warp_sum(sg, acc);
+                        if (j == k) mine = acc;
                     }
+                    if (j < T) g[(j * HC + c) * COLS + dd] = mine;
                 }
             }
             sycl::group_barrier(it.get_group());
+            // Coalesced parallel epilogue across all T tokens: per-token pointers were staged into SLM with
+            // compile-time constant indices above, keeping CUDA .local spills and Intel private copies at zero.
             if constexpr (T == 1) {
-                // Coalesced T == 1 epilogue: adjacent lanes read/write consecutive columns of R, w_norm, bo_prev, R_out.
                 if (t < COLS) {
                     const int col = t;
-                    const auto& my = tok(m, 0);
-                    const bool apply = my.apply;
-                    const float bo = apply ? my.bo_prev[d0 + col] : 0.0f;
+                    const bool apply = args.apply;
+                    const float bo = apply ? args.bo_prev[0][d0 + col] : 0.0f;
                     float sum = 0.0f;
 #pragma unroll
                     for (int c = 0; c < HC; ++c) {
                         const int idx = c * N + d0 + col;
-                        float rv = my.R[idx];
+                        float rv = args.R[0][idx];
                         if (apply) {
-                            rv = sycl::fma(bo, 2.0f * sigmoidf_(my.inj_prev[c] / (float) HC), rv);
-                            my.R_out[idx] = rv;
+                            rv = sycl::fma(bo, 2.0f * sigmoidf_(args.inj_prev[0][c] / (float) HC), rv);
+                            args.R_out[0][idx] = rv;
                         }
-                        const float x = rv * my.w_norm[idx] * rs_s[c];
+                        const float x = rv * args.w_norm[idx] * rs_s[c];
                         sum += x * sigmoidf_(g[c * COLS + col]);
                     }
                     const float mv = sum / (float) HC;
-                    my.mixed[d0 + col] = mv;
+                    args.mixed[0][d0 + col] = mv;
                     if constexpr (COLS == 32) mx[col] = mv;
                 }
             } else {
-                for (int i = t; i < T * COLS; i += THREADS) {
-                    const int k = i / COLS, col = i - k * COLS;
+                if (t < T * COLS) {
+                    const int k = t / COLS;
+                    const int col = t - k * COLS;
+                    const GrUpTokPtrs tk = s_tok[k];
+                    const bool apply = args.apply;
+                    const float bo = apply ? tk.bo_prev[d0 + col] : 0.0f;
                     float sum = 0.0f;
-                    for (int c = 0; c < HC; ++c) sum += g[(k * HC + c) * COLS + col];
+#pragma unroll
+                    for (int c = 0; c < HC; ++c) {
+                        const int idx = c * N + d0 + col;
+                        float rv = tk.R[idx];
+                        if (apply) {
+                            rv = sycl::fma(bo, 2.0f * sigmoidf_(tk.inj_prev[c] / (float) HC), rv);
+                            tk.R_out[idx] = rv;
+                        }
+                        const float x = rv * args.w_norm[idx] * rs_s[k * HC + c];
+                        sum += x * sigmoidf_(g[(k * HC + c) * COLS + col]);
+                    }
                     const float mv = sum / (float) HC;
-                    tok(m, k).mixed[d0 + col] = mv;
+                    tk.mixed[d0 + col] = mv;
                     if constexpr (COLS == 32) mx[k * COLS + col] = mv;
                 }
             }
             if constexpr (COLS == 32) {
                 // upstream 0a379a1f's 32-column up: the work-group owns its columns' q8_1 group, so mixed's q8_1
-                // block is written here, a sub-group a token: quantize_q8_1's (Decode) arithmetic on the same values
-                if (m.a[0].q8_mixed != nullptr) {
+                // block is written here, a sub-group a token: quantize_q8_1's (Decode) arithmetic on the same values.
+                if (args.has_q8_mixed) {
                     sycl::group_barrier(it.get_group());
-                    if (warp < T)
+                    if (warp < T) {
+                        void* dst_q8 = T == 1 ? args.q8_mixed[0] : s_tok[warp].q8_mixed;
                         q8act::q8_1_block(sg, mx[warp * COLS + lane],
-                                          static_cast<uint8_t*>(tok(m, warp).q8_mixed) + (size_t) (d0 / 32) * 36, lane);
+                                          static_cast<uint8_t*>(dst_q8) + (size_t) (d0 / 32) * 36, lane);
+                    }
                 }
             }
         });
@@ -491,7 +483,7 @@ sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part,
     static std::mutex mu;
     std::lock_guard guard(mu);
     auto& state = per_device.get(device, [] { return DeviceTuning{}; }).states[2 * injects + applies];
-    constexpr auto domain = "gr.up_q8_tsum_g2_v2";
+    constexpr auto domain = "gr.up_q8_16l_dp4a_v1";
     const auto key = [&] { return core::tune_fields({N, LR, T, COLS, injects, applies}); };
     if (!capture && !state.loaded) {
         state.loaded = true;
@@ -549,12 +541,10 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
                   "gr_read_q8 geometry");
     float* ssg = part + (size_t) T * Q8_NKC * PR;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) kFusedGrMaxT * Q8_KC / 4), h);
-        sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) WARPS * kFusedGrMaxT), h);
-        const TokArgs tok(h);
+        sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) T * Q8_KC / 4), h);
+        sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) WARPS * T), h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) (Q8_RG + 1) * THREADS, Q8_NKC), sycl::range<2>(THREADS, 1)),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(THREADS, 1), sycl::reqd_sub_group_size(WARP)]] {
-            tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id();
             const int warp = (int) sg.get_group_linear_id();
@@ -585,19 +575,23 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
             }
             float ssp[T];
 #pragma unroll
-            for (int k = 0; k < T; ++k) {
-                ssp[k] = 0.0f;
-                const FusedGrArgs& a = tok(m, k);
-                const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
-                for (int i = t; i < Q8_KC / 4; i += THREADS) {
-                    const int col = kc * Q8_KC + 4 * i;
+            for (int k = 0; k < T; ++k) ssp[k] = 0.0f;
+            float gw[T];
+#pragma unroll
+            for (int k = 0; k < T; ++k)
+                gw[k] = m.a[k].apply ? 2.0f * sigmoidf_(m.a[k].inj_prev[c] / (float) HC) : 0.0f;
+            for (int i = t; i < Q8_KC / 4; i += THREADS) {
+                const int col = kc * Q8_KC + 4 * i;
+                const float4 g = load4(m.a[0].w_norm + col);
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const FusedGrArgs& a = m.a[k];
                     float4 r = load4(a.R + col);
                     if (a.apply) {
                         const float4 b = load4(a.bo_prev + (col - c * N));
-                        r.x() = sycl::fma(b.x(), gw, r.x()); r.y() = sycl::fma(b.y(), gw, r.y());
-                        r.z() = sycl::fma(b.z(), gw, r.z()); r.w() = sycl::fma(b.w(), gw, r.w());
+                        r.x() = sycl::fma(b.x(), gw[k], r.x()); r.y() = sycl::fma(b.y(), gw[k], r.y());
+                        r.z() = sycl::fma(b.z(), gw[k], r.z()); r.w() = sycl::fma(b.w(), gw[k], r.w());
                     }
-                    const float4 g = load4(a.w_norm + col);
                     ssp[k] += r.x() * r.x() + r.y() * r.y() + r.z() * r.z() + r.w() * r.w();
                     xs[k * Q8_KC / 4 + i] = r * g;
                 }
@@ -605,12 +599,12 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
 #pragma unroll
             for (int k = 0; k < T; ++k) {
                 const float v = warp_sum(sg, ssp[k]);
-                if (lane == 0) red[warp * kFusedGrMaxT + k] = v;
+                if (lane == 0) red[warp * T + k] = v;
             }
             sycl::group_barrier(it.get_group());
             if (rg == 0 && t < T) {
                 float sum = 0.0f;
-                for (int w = 0; w < WARPS; ++w) sum += red[w * kFusedGrMaxT + t];
+                for (int w = 0; w < WARPS; ++w) sum += red[w * T + t];
                 ssg[t * Q8_NKC + kc] = sum;
             }
             if (nrows == 0) return;
