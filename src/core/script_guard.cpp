@@ -23,6 +23,7 @@ struct ScriptTable {
     // b: after a begun character's bytes, the code points tokens complete and those tokens
     std::unordered_map<std::string, std::vector<std::pair<uint32_t, std::vector<int32_t>>>> after;
     std::vector<float> bans;                                         // n_vocab: -inf at every k token
+    std::vector<float> bans_soft;                                    // n_vocab: bans + soft biases (when soft non-empty)
     std::vector<std::pair<int32_t, float>> soft;                     // s (v2): soft logit biases outside code blocks
     std::unordered_map<int32_t, std::string> ticks;                  // q (v2): tokens whose bytes contain '`'
 };
@@ -125,6 +126,12 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
             return nullptr;
         }
     }
+    if (!t->soft.empty()) {
+        t->bans_soft = t->bans;
+        for (const auto& [id, val] : t->soft) {
+            if (std::isfinite(t->bans_soft[(size_t) id])) t->bans_soft[(size_t) id] += val;
+        }
+    }
     return t;
 }
 
@@ -187,8 +194,8 @@ bool ScriptGuard::consume_code_toggle() {
 void ScriptGuard::apply_bans(std::vector<float>& bias, int n_vocab) const {
     if (!table_) return;
     const bool want_soft = !in_code_ && !table_->soft.empty();
-    if (bias.empty() && allow_.empty() && !want_soft) {
-        bias = table_->bans;
+    if (bias.empty() && allow_.empty()) {
+        bias = want_soft ? table_->bans_soft : table_->bans;
         return;
     }
     if (bias.empty()) bias.assign((size_t) n_vocab, 0.0f);
