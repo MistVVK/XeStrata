@@ -62,11 +62,74 @@ sycl::event launch(sycl::queue& queue, const float* parts, const float* weights,
     const auto a16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
     if (vec_on && n_tok >= 1 && (n_embd & 3) == 0 && k <= 16 && a16(parts) && a16(output) &&
         (!shared || a16(shared))) {
-        // E5: 1 work-group per token, caching per-token slot/weights/gate in SLM once (instead of n_embd times) and
-        // streaming parts/shared/output with 16-byte float4 loads/stores in bit-exact ggml multiply-then-add order.
+        // E5: cache per-token slot/weights/gate in SLM and stream parts/shared/output with 16-byte float4 loads/stores
+        // in bit-exact ggml multiply-then-add order.  Small decode windows (n_tok < 32) tile across the n_embd axis
+        // (64 threads = 256 elements per WG -> 8 WGs/token at n_embd=2048) so small T fills the GPU; larger prefill
+        // batches keep 1 WG/token to load per-token metadata once.
+        const int64_t n4 = n_embd >> 2;
+        if (n_tok < 32) {
+            constexpr int kWg = 64;
+            const int64_t n_tiles = (n4 + kWg - 1) / kWg;
+            return queue.submit([&](sycl::handler& h) {
+                sycl::local_accessor<int64_t, 1> sh_row(sycl::range<1>(16), h);
+                sycl::local_accessor<float, 1> sh_w(sycl::range<1>(16), h);
+                sycl::local_accessor<float, 1> sh_sg(sycl::range<1>(1), h);
+                h.parallel_for(sycl::nd_range<2>({(size_t) n_tok, (size_t) (n_tiles * kWg)}, {1, kWg}),
+                               [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kWg)]] {
+                                   const int64_t tk = (int64_t) it.get_group(0);
+                                   const int tid = (int) it.get_local_id(1);
+                                   if (tid < k) {
+                                       const float we = weights[tk * k + tid];
+                                       sh_w[tid] = we;
+                                       sh_row[tid] = (we != 0.0f) ? (slot ? (int64_t) slot[tk * k + tid] : (tk * k + tid))
+                                                                  : -1;
+                                   }
+                                   if (tid == 0) {
+                                       sh_sg[0] = shared_gate ? (1.0f / (1.0f + sycl::native::exp(-shared_gate[tk]))) : 1.0f;
+                                   }
+                                   sycl::group_barrier(it.get_group());
+                                   const int64_t c4 = (int64_t) it.get_global_id(1);
+                                   if (c4 >= n4) return;
+                                   const float sg_scale = sh_sg[0];
+                                   const auto* p4 = reinterpret_cast<const sycl::float4*>(parts);
+                                   const auto* s4 = shared ? reinterpret_cast<const sycl::float4*>(shared) : nullptr;
+                                   auto* o4 = reinterpret_cast<sycl::float4*>(output);
+                                   const float w0 = sh_w[0];
+                                   sycl::float4 sum(0.0f);
+                                   if (w0 != 0.0f) {
+                                       const sycl::float4 v0 = p4[sh_row[0] * n4 + c4];
+                                       sum = sycl::float4(v0.x() * w0, v0.y() * w0, v0.z() * w0, v0.w() * w0);
+                                   }
+                                   for (int e = 1; e < k; ++e) {
+                                       const float we = sh_w[e];
+                                       if (we != 0.0f) {
+                                           const sycl::float4 ve = p4[sh_row[e] * n4 + c4];
+                                           sum = sycl::float4(sum.x() + ve.x() * we, sum.y() + ve.y() * we,
+                                                              sum.z() + ve.z() * we, sum.w() + ve.w() * we);
+                                       }
+                                   }
+                                   if (s4 != nullptr) {
+                                       sycl::float4 sv = s4[tk * n4 + c4];
+                                       if (shared_gate != nullptr) {
+                                           sv = sycl::float4(sv.x() * sg_scale, sv.y() * sg_scale, sv.z() * sg_scale,
+                                                             sv.w() * sg_scale);
+                                       }
+                                       sum = sycl::float4(sum.x() + sv.x(), sum.y() + sv.y(), sum.z() + sv.z(),
+                                                          sum.w() + sv.w());
+                                   }
+                                   const int64_t oidx = tk * n4 + c4;
+                                   if (add_out) {
+                                       const sycl::float4 cur = o4[oidx];
+                                       o4[oidx] = sycl::float4(cur.x() + sum.x(), cur.y() + sum.y(), cur.z() + sum.z(),
+                                                               cur.w() + sum.w());
+                                   } else {
+                                       o4[oidx] = sum;
+                                   }
+                               });
+            });
+        }
         // Use grid.x for the token dimension, which can exceed 65,535 (grid.y on CUDA/HIP).
         constexpr int kWg = 128;
-        const int64_t n4 = n_embd >> 2;
         return queue.submit([&](sycl::handler& h) {
             sycl::local_accessor<int64_t, 1> sh_row(sycl::range<1>(16), h);
             sycl::local_accessor<float, 1> sh_w(sycl::range<1>(16), h);

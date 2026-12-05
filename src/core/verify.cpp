@@ -1813,8 +1813,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         const uint32_t ring = (uint32_t) (sidx * G + grp + 1);
+        const bool direct_res = recording_res_ && !win_.latent() && dec_batch;
         MoeExpertsMode mode;
         mode.resident = recording_res_;
+        mode.direct_combine = direct_res;
         mode.device_plan = device_plan_;
         mode.rows_only = dec_batch;
         mode.fetch_side = (fetch_branch_ && !eager_kv) ? fetch_side_ : nullptr;   // the PCIe share's fetch beside the VRAM hits
@@ -1835,7 +1837,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         if (dec_batch) {   // one launch for the window's rows
             try {
                 win_.combine(grp, tb, n, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr,
-                             cs);
+                             cs, direct_res);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else {
             win_.add_hits(grp, tb, n, cs);
