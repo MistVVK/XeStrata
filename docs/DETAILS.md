@@ -73,14 +73,14 @@ Ornith-1.5, Qwen3.6-35B-A3B, Qwen3.5-9B/2B/0.8B, SenseNova-Loop-9B) accept image
 
 ## Refusal-direction removal (`--refusal-removal`)
 
-For supported non-abliterated models (Qwen3.8-Flash-Next, Edge0, Qwen3.8-27B, Inkling-2-Mini), `xestrata --setup`
-enables refusal-direction removal by default and fetches the matching control vector (`.gguf` `cvec`) from Hugging Face
-with pinned revisions and SHA-256 verification into `<data>/models/cvec/`.
+For supported non-abliterated models (Qwen3.8-Flash-Next, Edge0, Qwen3.8-27B, Inkling-2-Mini, Qwen4-35B-A3B),
+`xestrata --setup` enables refusal-direction removal by default and fetches the matching control vector (`.gguf`
+`cvec`) from Hugging Face with pinned revisions and SHA-256 verification into `<data>/models/cvec/`.
 
 - **4-layer guard:** pre-abliterated models (SC117, huihui-ai, Usuzumi, IndrasMirror, etc.) automatically suppress
   `cvec` via name, family flag, metadata, and runtime checks to prevent double application.
-- **Override:** pass `--refusal-removal off` to disable, or append `:<scale>` to adjust strength (Qwen3.8-27B defaults
-  to `1.3`).
+- **Override:** pass `--refusal-removal off` to disable, or append `:<scale>` to adjust strength (defaults are `1.3`
+  for Qwen3.8-27B and `1.4` for Qwen4-35B-A3B).
 
 ## Local GGUFs and low-RAM mode
 

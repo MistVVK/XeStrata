@@ -185,7 +185,7 @@ Ubuntu 26.04 と Fedora 44・45 でホストに直接 `contrib-llvm` 版を入�
 - **画像**: 画像も読ませるかどうか。精細さは `--vision-detail low|high|xhigh` で選べます（既定は文脈 128K 以上で `high`、それ以外は `low`。既定以下なら Web UI や API で画像ごとに下げられます。[詳細](DETAILS.ja.md#画像)）。
 - **画像を作るモデル**: どのモデルを入れるか。既定は 3 つ（ダウンロードは合わせて約 60 GB）で、`none` で入れません（[画像の生成](IMAGE.ja.md)）。
 - **翻訳のモデル**: 既定は `auto`（RAM に合わせて PLaMo 3 Translate の 2B か 0.8B）で、`no` で入れません（[翻訳](TRANSLATE.ja.md)）。
-- **拒否の方向の除去（`--refusal-removal`）**: 適用可能な非検閲未済のモデル（Qwen3.8-Flash-Next・Edge0・Qwen3.8-27B・Inkling-2-Mini）では既定で有効になり、対応する制御ベクトルを Hugging Face からリビジョン固定・SHA-256 検証付きで自動取得します。すでに非検閲済みのモデルでは 4 層ガードで二重適用を自動防止します（[説明](DETAILS.ja.md#拒否の方向の除去--refusal-removal)）。
+- **拒否の方向の除去（`--refusal-removal`）**: 適用可能な非検閲未済のモデル（Qwen3.8-Flash-Next・Edge0・Qwen3.8-27B・Inkling-2-Mini・Qwen4-35B-A3B）では既定で有効になり、対応する制御ベクトルを Hugging Face からリビジョン固定・SHA-256 検証付きで自動取得します。すでに非検閲済みのモデルでは 4 層ガードで二重適用を自動防止します（[説明](DETAILS.ja.md#拒否の方向の除去--refusal-removal)）。
 
 ドライバーが古いときや、速くするために入れられるもの（oneMKL、cuBLAS、cuDNN）があるときは、setup がそのことと入れるコマンドを示します。
 そのあとモデルをダウンロードして起動し、ブラウザで `http://127.0.0.1:8095` が開きます。

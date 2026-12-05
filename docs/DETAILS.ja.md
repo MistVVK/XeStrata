@@ -61,10 +61,10 @@ API・Web 検索・MCP・画像入力・拒否除去・手元 GGUF・省 RAM・�
 
 ## 拒否の方向の除去（`--refusal-removal`）
 
-非検閲未済の対応モデル（Qwen3.8-Flash-Next・Edge0・Qwen3.8-27B・Inkling-2-Mini）では、`xestrata --setup` が既定で拒否の方向の除去を有効にし、対応する制御ベクトル（`.gguf` `cvec`）を Hugging Face からリビジョン固定・SHA-256 検証付きで `<data>/models/cvec/` へ取得します。
+非検閲未済の対応モデル（Qwen3.8-Flash-Next・Edge0・Qwen3.8-27B・Inkling-2-Mini・Qwen4-35B-A3B）では、`xestrata --setup` が既定で拒否の方向の除去を有効にし、対応する制御ベクトル（`.gguf` `cvec`）を Hugging Face からリビジョン固定・SHA-256 検証付きで `<data>/models/cvec/` へ取得します。
 
 - **4 層ガード**: すでに非検閲済みのモデル（SC117・huihui-ai・Usuzumi・IndrasMirror 等）では、モデル名・ファミリ属性・メタデータ・チェックにより二重適用を自動で抑止します。
-- **無効化・調整**: `--refusal-removal off` で無効化、`:スケール` で強度を調整できます（Qwen3.8-27B の既定スケールは `1.3`）。
+- **無効化・調整**: `--refusal-removal off` で無効化、`:スケール` で強度を調整できます（既定スケールは Qwen3.8-27B が `1.3`、Qwen4-35B-A3B が `1.4`）。
 
 ## 手元の GGUF と省 RAM モード
 

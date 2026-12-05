@@ -219,9 +219,9 @@ To install a `contrib-llvm` package directly on Ubuntu 26.04 or Fedora 44 / 45, 
 - **Translation model:** `auto` by default (PLaMo 3 Translate 2B or 0.8B based on RAM), `no` for none
   ([Translation](TRANSLATE.md)).
 - **Refusal-direction removal (`--refusal-removal`):** ON by default for supported non-abliterated models
-  (Qwen3.8-Flash-Next, Edge0, Qwen3.8-27B, and Inkling-2-Mini). Setup automatically fetches the matching control vector
-  from Hugging Face with a pinned revision and SHA-256 verification, and a 4-layer guard prevents double application on
-  already-uncensored models ([details](DETAILS.md#refusal-direction-removal---refusal-removal)).
+  (Qwen3.8-Flash-Next, Edge0, Qwen3.8-27B, Inkling-2-Mini, and Qwen4-35B-A3B). Setup automatically fetches the matching
+  control vector from Hugging Face with a pinned revision and SHA-256 verification, and a 4-layer guard prevents double
+  application on already-uncensored models ([details](DETAILS.md#refusal-direction-removal---refusal-removal)).
 
 When the driver is old or optional math libraries (oneMKL, cuBLAS, cuDNN) can speed things up, setup says so and shows
 the command. It then downloads the model, starts it, and opens `http://127.0.0.1:8095` in your browser.
