@@ -52,7 +52,7 @@ CMake には `-G Ninja` を指定し、`ccache` を有効にします。
 
 - **単一キャッシュ統一**: すべての環境・ビルド（本線、worktree、Windows クロス、パッケージ用 Podman コンテナ、共有コンテナ）で 1 つの `ccache` ディレクトリ（既定 `~/.cache/ccache`）を共有します。Windows クロスやワーカー別にキャッシュを分離しません。
 - `~/.config/ccache/ccache.conf` に `base_dir = $HOME`、`hash_dir = false`、`compiler_check = content`、`max_size = 40G` を設定します。
-- Podman のパッケージビルドではホストの `~/.cache/ccache` を直接マウントし、`-e CCACHE_BASEDIR=/src -e CCACHE_NOHASHDIR=1` を渡します。
+- Podman のパッケージビルドではホストの `~/.cache/ccache` を `XESTRATA_PKG_CCACHE_DIR` 経由で直接マウントし、`-e CCACHE_BASEDIR=/src -e CCACHE_NOHASHDIR=1` を渡します。ディストリ別の再利用キャッシュ（`intel/llvm`・`devlink`・`apt`/`dnf`・`xwin`・`nuget`）も `XESTRATA_PKG_CACHE_DIR`（既定 `build/pkg-cache`）で 1 箇所に共有できます。
 
 ## パッケージのビルド（Podman と OBS）
 

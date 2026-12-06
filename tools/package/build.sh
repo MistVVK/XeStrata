@@ -78,14 +78,20 @@ rm -rf "$out"
 mkdir -p "$out"
 
 # One persistent ccache for every build (host, packages, cross): the caller names its host-side folder in
-# XESTRATA_PKG_CCACHE_DIR.  The container is still disposable; only this content-keyed cache is shared.
+# XESTRATA_PKG_CCACHE_DIR.  XESTRATA_PKG_CACHE_DIR (optional; default: build/pkg-cache) lets multiple hosts share the
+# per-distribution package cache (apt/dnf, intel/llvm, devlink, xwin, nuget) over NFSv4 or a common directory.
 : "${XESTRATA_PKG_CCACHE_DIR:?set XESTRATA_PKG_CCACHE_DIR to the persistent host ccache folder}"
 case $XESTRATA_PKG_CCACHE_DIR in
   /*) cache=$XESTRATA_PKG_CCACHE_DIR ;;
   *) cache=$PWD/$XESTRATA_PKG_CCACHE_DIR ;;
 esac
+pkg_cache_root=${XESTRATA_PKG_CACHE_DIR:-build/pkg-cache}
+case $pkg_cache_root in
+  /*) ;;
+  *) pkg_cache_root=$PWD/$pkg_cache_root ;;
+esac
 script=container.sh
-downloads=build/pkg-cache/$distro
+downloads=$pkg_cache_root/$distro
 if [ "$distro" = windows ]; then
   script=windows.sh
 fi
@@ -94,7 +100,7 @@ mkdir -p "$cache" "$downloads"
 
 echo "building $distro $variant from $rev in $image ..."
 git archive --format=tar "$rev" | podman run --rm -i --pull=missing \
-  -v "$PWD/$out:/out:Z" -v "$cache:/ccache:Z" -v "$PWD/$downloads:/cache:Z" -e CCACHE_DIR=/ccache \
+  -v "$PWD/$out:/out:Z" -v "$cache:/ccache:Z" -v "$downloads:/cache:Z" -e CCACHE_DIR=/ccache \
   -e CCACHE_MAXSIZE="${XESTRATA_CCACHE_MAX:-40G}" \
   -e CCACHE_COMPILERCHECK="${XESTRATA_CCACHE_COMPILERCHECK:-content}" \
   -e CCACHE_BASEDIR="${XESTRATA_CCACHE_BASEDIR:-/src}" \

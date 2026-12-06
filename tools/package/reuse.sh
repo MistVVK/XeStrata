@@ -30,7 +30,7 @@ pkg_cache() {
     ubuntu*)
       rm -f /etc/apt/apt.conf.d/docker-clean        # the image's: it deletes every package once installed
       mkdir -p /cache/apt/archives/partial
-      echo 'Dir::Cache::Archives "/cache/apt/archives";' > /etc/apt/apt.conf.d/90xestrata-cache ;;
+      printf '%s\n' 'Dir::Cache::Archives "/cache/apt/archives";' 'DPkg::Lock::Timeout "300";' > /etc/apt/apt.conf.d/90xestrata-cache ;;
     fedora*)
       mkdir -p /cache/dnf
       # dnf5 run as root keeps its packages in system_cachedir
@@ -67,7 +67,7 @@ llvm_restore() {
 llvm_keep() {
   [ "$reuse" = 1 ] && [ -z "$llvm_reused" ] || return 0
   mkdir -p /cache/intel-llvm
-  tar -cf "/cache/intel-llvm/$1-$3.tar.part" -C "$2" --exclude=./src --exclude=./build --exclude=./rocm-device-libs .
+  tar -cf "/cache/intel-llvm/$1-$3.tar.part.$$" -C "$2" --exclude=./src --exclude=./build --exclude=./rocm-device-libs .
   find /cache/intel-llvm -maxdepth 1 -name "$1-*.tar" ! -name "$1-$3.tar" -delete
-  mv "/cache/intel-llvm/$1-$3.tar.part" "/cache/intel-llvm/$1-$3.tar"
+  mv "/cache/intel-llvm/$1-$3.tar.part.$$" "/cache/intel-llvm/$1-$3.tar"
 }

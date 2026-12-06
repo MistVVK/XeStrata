@@ -65,7 +65,7 @@ Use `-G Ninja` with CMake and enable `ccache`:
   caches for Windows cross builds or individual workers.
 - Set `base_dir = $HOME`, `hash_dir = false`, `compiler_check = content`, and `max_size = 40G` in
   `~/.config/ccache/ccache.conf`.
-- In Podman packaging builds, mount the host's `~/.cache/ccache` directly and pass `-e CCACHE_BASEDIR=/src -e CCACHE_NOHASHDIR=1`.
+- In Podman packaging builds, mount the host's `~/.cache/ccache` via `XESTRATA_PKG_CCACHE_DIR` directly and pass `-e CCACHE_BASEDIR=/src -e CCACHE_NOHASHDIR=1`. The per-distribution reuse cache (`intel/llvm`, `devlink`, `apt`/`dnf`, `xwin`, `nuget`) can also be unified in one shared directory via `XESTRATA_PKG_CACHE_DIR` (default: `build/pkg-cache`).
 
 ## Building the packages (Podman and OBS)
 
