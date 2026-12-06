@@ -1663,9 +1663,8 @@ const DEFAULTS = {thinking: "", temperature: 1.0, top_p: 0.95, top_k: 20, min_p:
                   mcp: true, math: true, chatList: true, chatEdit: true, whileBusy: "queue", segments: true, segmentLimit: "",
                   script: "", scriptContext: true, scriptSoft: "", compress: ""};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
-// the script guard (serve/script_guard.py): "" follows the page's language until the user picks one - its own mode for
-// Japanese, Korean and Chinese (the page's Chinese is Simplified), off for Vietnamese, en for every other
-const scriptChoice = (s) => s.script || ({ja: "ja", ko: "ko", zh: "zh-cn", vi: "off"})[StrataI18n.lang] || "en";
+// the script guard (serve/script_guard.py): "" defaults to "auto" (soft suppression for detected CJK prose, no hard bans)
+const scriptChoice = (s) => s.script || "auto";
 const scriptHasSoft = (lang) => ["auto", "ja", "ko", "zh-cn", "zh-tw"].includes(lang);
 const scriptAllowsJaSoft = (lang) => lang === "ja" || lang === "auto";
 const scriptDefaultSoft = (lang) => scriptAllowsJaSoft(lang) ? "strong-dic" : "strong";
@@ -3296,8 +3295,9 @@ $("s-apply").onclick = async () => {
               skills: checked("s-skills"), textGpu: $("s-textgpu").value, imageGpu: $("s-imagegpu").value,
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               whileBusy: segValue("s-busy") || "queue", segments: checked("s-seg"), segmentLimit: $("s-seglimit").value.trim(),
-              // the language's own choice stays "": it follows a later change of the page's language
-              script: chosenScript === scriptChoice({}) ? "" : chosenScript, scriptContext: checked("s-scriptctx"),
+              // keep "" while untouched at default "auto", unless sharing settings with other apps
+              script: chosenScript === "auto" && !prev.script && !checked("s-share") ? "" : chosenScript,
+              scriptContext: checked("s-scriptctx"),
               scriptSoft: !chosenSoft || chosenSoft === scriptDefaultSoft(chosenScript) ? "" : chosenSoft,
               compress: compSel === "off" && !prev.compress ? "" : compSel};
   store.set("sampling", settings);

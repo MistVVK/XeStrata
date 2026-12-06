@@ -9495,9 +9495,11 @@ def script_guard_setup(a) -> None:
     want = a.script_guard
     want_soft = a.script_guard_soft
     busy = a.update or a.bench or a.bench_verbose or a.bench_original_compat is not None or a.calibrate
-    if want is None and not busy and not a.yes and not JSON_OUT and sys.stdin.isatty() and \
-            ("script_guard" not in settings or a.setup):
-        want = ask_option("script-guard", False)
+    if want is None and not busy and not JSON_OUT and ("script_guard" not in settings or a.setup):
+        if not a.yes and sys.stdin.isatty():
+            want = ask_option("script-guard", False)
+        elif "script_guard" not in settings:
+            want = OV.GUARD_AUTO
     if want is None and want_soft is None:
         return
     updated = {**load_settings()}
@@ -12450,7 +12452,7 @@ OPTIONS = [
             "request's own \"script_guard\" go over it. Without it setup asks the first time, and with --setup",
             place="start",
             choices=[[OV.GUARD_AUTO,
-                      "Auto: soft suppression for detected CJK prose (no hard bans; off for tools/JSON)"],
+                      "Auto (default): soft suppression for detected CJK prose (no hard bans; off for tools/JSON)"],
                      [OV.GUARD_LANGS[0], "Japanese: no Simplified Chinese, Hangul or Vietnamese letters, "
                       "plus soft English-mixing suppression outside code blocks"],
                      [OV.GUARD_LANGS[1], "English and others: no CJK characters or Vietnamese letters"],
@@ -12458,7 +12460,7 @@ OPTIONS = [
                      [OV.GUARD_LANGS[3], "Chinese (Simplified): no kana, Hangul or Japanese-only characters"],
                      [OV.GUARD_LANGS[4], "Chinese (Traditional): no kana, Hangul or Japanese-only characters"],
                      [OV.GUARD_OFF, "Off: answers as the model writes them"]],
-            default=OV.GUARD_OFF, keep=True, question="Keep other languages' characters out?"),
+            default=OV.GUARD_AUTO, keep=True, question="Keep other languages' characters out?"),
     _option("script-guard-soft", "Soft logit-bias strength for ja/ko/zh-cn/zh-tw",
             "strength of the soft logit bias that reduces English and Chinese-compound mixing in Japanese, Korean and "
             "Chinese answers outside fenced code blocks (serve/script_guard.py): strong-dic = Japanese dictionary "
@@ -12572,12 +12574,12 @@ def option_default(name: str):
         modes = [v for v, _ in OPTION[name]["choices"]]
         if settings.get("script_guard") in modes:
             return settings["script_guard"]
-        return OV.GUARD_OFF          # off until the user chooses a language
+        return OV.GUARD_AUTO
     if name == "script-guard-soft":
         modes = [v for v, _ in OPTION[name]["choices"]]
         if settings.get("script_guard_soft") in modes:
             return settings["script_guard_soft"]
-        sg_lang = settings.get("script_guard", "")
+        sg_lang = settings.get("script_guard", OV.GUARD_AUTO)
         if sg_lang == OV.GUARD_AUTO:
             return OV.GUARD_SOFT_DEFAULTS["ja"]
         return OV.GUARD_SOFT_DEFAULTS.get(sg_lang, OV.GUARD_SOFT_DEFAULT)
