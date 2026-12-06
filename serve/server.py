@@ -7367,20 +7367,29 @@ class Service:
         own = (sampling or {}).get("loop_guard")
         return own if isinstance(own, bool) else bool(self.loop_guard)
 
-    def _script_guard(self, sampling, ids):
-        """This request's script guard (serve/script_guard.py), None when off: its own "script_guard" (the body's, the
-        header's or the shared settings') when it has one, else the server's."""
+    def _script_guard(self, sampling, ids, auto_ctx=None, *, tools=None, force=None, harmony=False):
+        """This request's script guard (serve/script_guard.py): (Guard | None, AutoState | None).  Fixed languages
+        return (Guard, None); "auto" returns (None, AutoState) when eligible on a script_table>=2 engine, else
+        (None, None)."""
         want = (sampling or {}).get("script_guard")
         want = self.script_guard if want is None else want
         if not isinstance(want, dict):
-            return None
+            return None, None
         info = getattr(self.engine, "info", {}) or {}
         if info.get("logit_bias") != 1 or getattr(self.engine, "batch", 0):
             if not self.script_guard_unsupported:
                 self.script_guard_unsupported = True
                 print("[xestrata] script guard: not applied - it holds one request at a time (an engine without "
                       "logit_bias, or \"parallel\" batch slots)", flush=True)
-            return None
+            return None, None
+        if want["lang"] == script_guard.AUTO:
+            if int(info.get("script_table") or 0) < 2:
+                return None, None
+            eligible = auto_ctx.eligible if auto_ctx is not None else True
+            if (not eligible or bool(tools) or force is not None or harmony
+                    or isinstance((sampling or {}).get("strata_grammar"), dict)):
+                return None, None
+            return None, script_guard.AutoState(want, user_text=auto_ctx.user_text if auto_ctx is not None else "")
         with self.status_lock:
             self.script_guard_counts["requests"] += 1
         soft = want.get("soft_bias", script_guard.default_soft_bias(want["lang"]))
@@ -7395,7 +7404,29 @@ class Service:
             except OSError as e:
                 print(f"[xestrata] script guard: cannot write its table ({e}); the server applies it", flush=True)
                 tver = 0
-        return script_guard.Guard(voc, ids, want["allow_context"], table, table_version=tver)
+        return script_guard.Guard(voc, ids, want["allow_context"], table, table_version=tver), None
+
+    def _build_auto_guard(self, lang: str, want: dict, ids) -> script_guard.Guard | None:
+        """Build a soft-only v2 Guard once `auto` resolves to a CJK language; None disables auto cleanly."""
+        soft = script_guard.resolve_soft_bias(lang, want.get("soft_bias"))
+        if soft == "off":
+            return None
+        info = getattr(self.engine, "info", {}) or {}
+        if int(info.get("script_table") or 0) < 2:
+            return None
+        voc = script_guard.vocab(self.tok, lang, soft, soft_only=True)
+        if not voc.n_vocab or not voc.soft:
+            return None
+        try:
+            table = voc.table(places.user_dir("state") / "script-tables", version=2)
+        except OSError as e:
+            print(f"[xestrata] script guard (auto): cannot write its table ({e}); skipping", flush=True)
+            return None
+        if not table:
+            return None
+        with self.status_lock:
+            self.script_guard_counts["requests"] += 1
+        return script_guard.Guard(voc, ids, want["allow_context"], table, table_version=2)
 
     def _guard_pieces(self):
         """A fresh token-text reader for the loop guard's markers (a character split across tokens whole)."""
@@ -7474,7 +7505,7 @@ class Service:
                loop_guard.STOP: "stopped"}[act.kind]] += 1
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, auto_ctx=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare().  `deferred` (Anthropic's
         tool search): a call for an undeclared name is a call too - see anthropic_tools."""
@@ -7482,7 +7513,7 @@ class Service:
         if strict:                     # the strict tools' calls, checked before they are sent (check_strict)
             rest = {k: v for k, v in sampling.items() if k != "strata_strict_tools"}
             yield from checked_calls(self.run(ids, thinking, tools, max_new, rest, cancel, force, declared_only,
-                                              deferred),
+                                              deferred, auto_ctx=auto_ctx),
                                      strict)
             return
         gate = self.key_limits
@@ -7492,13 +7523,14 @@ class Service:
                 gate.acquire(getattr(cancel, "_xestrata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                 auto_ctx=auto_ctx)
         finally:
             if counted and gate is not None:
                 gate.release(getattr(cancel, "_xestrata_key", None))
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, auto_ctx=None) -> Iterator[tuple[str, object]]:
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         card = {} if self.mtp_greedy and not request_asks_sampling(sampling, self.shared, self.sampling_defaults) else \
@@ -7574,7 +7606,7 @@ class Service:
         ) if self._loop_guard_on(sampling) else None
         guard_stopped = False                           # the guard ended the answer (a loop that came back)
         # the script guard (serve/script_guard.py): its bias applies from where the thinking ends
-        sg = self._script_guard(sampling, ids)
+        sg, auto_sg = self._script_guard(sampling, ids, auto_ctx, tools=tools, force=force, harmony=harmony)
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
@@ -7740,6 +7772,18 @@ class Service:
                         if left < 1:
                             finish = "length"
                             break
+                        if (sg is None and auto_sg is not None and auto_sg.state == "armed"
+                                and auto_sg.lang is not None and not cancel.is_set()
+                                and _auto_safe_boundary(parser, harmony) and not detok.pending()
+                                and (stops is None or (stops.hit is None and not stops.held))
+                                and script_guard.in_code_state(self.tok, raw_ids)[1] == 0):
+                            built = self._build_auto_guard(auto_sg.lang, auto_sg.want, ids)
+                            if built is not None:
+                                sg = built
+                                sg.active = True
+                                auto_sg.state = "active"
+                            else:
+                                auto_sg.state = "off"
                         smp_call, n_call = guard.sampling(sampling, n, left) if guard is not None \
                             else (sampling, left)
                         if guard is not None and guard.events:
@@ -7846,6 +7890,11 @@ class Service:
                                 if stops is not None and stops.hit is not None or one_done:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
+                                if auto_sg is not None and auto_sg.state == "pending":
+                                    auto_sg.observe(
+                                        _auto_in_content(parser, harmony),
+                                        [ev.text for ev in evs if ev.kind == "content" and ev.text],
+                                    )
                                 in_reasoning = parser.state == "reasoning" or getattr(parser, "reasoning_now", False)
                                 if (self.reasoning_loop_recovery and not harmony and not recovery_count
                                         and in_reasoning
@@ -7880,6 +7929,21 @@ class Service:
                                         and not parser.buf and not detok.pending()):
                                     sg.active = sg.restart = True   # the thinking is over: the answer with the bias
                                     break
+                                if (sg is None and auto_sg is not None and auto_sg.state == "armed"
+                                        and auto_sg.lang is not None and not cancel.is_set()
+                                        and _auto_safe_boundary(parser, harmony) and not detok.pending()
+                                        and (stops is None or (stops.hit is None and not stops.held))
+                                        and (stream is None or not stream.draining)
+                                        and n < max_new
+                                        and (ctx == 0 or ctx - CTX_SLACK - len(prompt) - len(seg) >= 1)
+                                        and script_guard.in_code_state(self.tok, raw_ids)[1] == 0):
+                                    built = self._build_auto_guard(auto_sg.lang, auto_sg.want, ids)
+                                    if built is not None:
+                                        sg = built
+                                        sg.active = sg.restart = True
+                                        auto_sg.state = "active"
+                                        break
+                                    auto_sg.state = "off"
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -9387,11 +9451,12 @@ def legacy_chunks(chunks):
         chunks.close()
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
+                  auto_ctx=None):
     """With `logprobs` asked (upstream's Intel port 4ba35fd), each chunk carries the log-probabilities of the tokens
     the engine wrote since the last one (the model's, before sampling, temperature and penalties; the stop token is
     not listed), under `content` or, while it thinks, `reasoning_content`."""
-    chunks = _openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run, force)
+    chunks = _openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run, force, auto_ctx=auto_ctx)
     if top_logprobs(req) is None:
         yield from chunks
         return
@@ -9412,7 +9477,51 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         chunks.close()                              # a client that went: the run stops now, as without logprobs
 
 
-def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
+def _latest_user_text(messages) -> str:
+    """Concatenate only the text parts of the latest normalized user message (no system, history, tools, images)."""
+    if not isinstance(messages, list):
+        return ""
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [p.get("text", "") for p in content
+                     if isinstance(p, dict) and p.get("type") in ("text", "input_text")
+                     and isinstance(p.get("text"), str)]
+            return "\n".join(p for p in parts if p)
+        return ""
+    return ""
+
+
+def _build_auto_ctx(messages, *, has_tools: bool, has_format: bool, has_grammar: bool,
+                    multi_choice: bool = False) -> script_guard.AutoContext:
+    eligible = not (has_tools or has_format or has_grammar or multi_choice)
+    return script_guard.AutoContext(eligible=eligible, user_text=_latest_user_text(messages) if eligible else "")
+
+
+def _auto_in_content(parser, harmony: bool) -> bool:
+    if harmony:
+        return False
+    own = getattr(parser, "auto_in_content", None)
+    if own is not None:
+        return bool(own)
+    return parser.state == "content"
+
+
+def _auto_safe_boundary(parser, harmony: bool) -> bool:
+    if harmony:
+        return False
+    own = getattr(parser, "auto_safe_boundary", None)
+    if own is not None:
+        return bool(own)
+    return parser.state == "content" and not parser.buf and not getattr(parser, "pending", False)
+
+
+def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
+                   auto_ctx=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
@@ -9442,8 +9551,9 @@ def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cance
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came (#211)
+    run_kw = {"auto_ctx": auto_ctx} if auto_ctx is not None else {}
     for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                                       declared_only=True):
+                                                       declared_only=True, **run_kw):
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
@@ -9782,7 +9892,7 @@ def anthropic_search_blocks(x: dict, calls: dict) -> list[dict]:
 
 
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, run=None,
-                     deferred=False):
+                     deferred=False, auto_ctx=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp with the web search tools): their activity
     becomes Anthropic's server tool blocks (anthropic_search_blocks) and usage.server_tool_use."""
     mid = "msg_" + uuid.uuid4().hex[:24]
@@ -9807,8 +9917,9 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     server_calls: dict = {}                        # the web search calls run here: id -> web_search / web_fetch
+    run_kw = {"auto_ctx": auto_ctx} if auto_ctx is not None else {}
     for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                                       declared_only=True, deferred=deferred):
+                                                       declared_only=True, deferred=deferred, **run_kw):
         if kind == "ping":
             yield None
             continue
@@ -12894,6 +13005,13 @@ def make_handler(svc: Service):
                 self._watch_client(cancel)                   # #430 #431 (#1999: before prepare, which can take long)
             # prepare writes the resolved prefix back into req, or {} when it cannot mark one. Keep the words the
             # request gave: a later choice prepares again and must not read that result as a new request.
+            auto_ctx = _build_auto_ctx(
+                messages,
+                has_tools=bool(req.get("tools")) or bool(tools),
+                has_format=validator is not None,
+                has_grammar=req.get("strata_grammar") is not None,
+                multi_choice=n > 1,
+            )
             prefix_spec = req.get("strata_prefix")
             prepare_tools = prompt_tools if (tool_none and prompt_tools and svc._tool_call_opener_ids()) else tools
             ids, thinking, max_new = svc.prepare(messages, prepare_tools, kw, max_new, force=force, req=req,
@@ -12926,11 +13044,12 @@ def make_handler(svc: Service):
                         sub = {**sub, "strata_prefix": prefix_spec}
                     got = first if k == 0 else svc.prepare(messages, prepare_tools, kw, max_req, force=force, req=sub,
                                                            cancel=cancel)
-                    c = openai_chunks(svc, sub, *got[:2], tools, got[2], cancel, force=force)
+                    c = openai_chunks(svc, sub, *got[:2], tools, got[2], cancel, force=force, auto_ctx=auto_ctx)
                     return structured_chunks(c, validator) if validator is not None else c
                 chunks = openai_choices(n, choice)
             else:
-                chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+                chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force,
+                                       auto_ctx=auto_ctx)
                 if validator is not None:
                     chunks = structured_chunks(chunks, validator)
                 if search_tools is not None:
@@ -13096,9 +13215,12 @@ def make_handler(svc: Service):
                 else:
                     # Compaction may replay undeclared calls, but an explicit none still forbids calls, just as
                     # it does on the other routes.  Do not promote a quoted call to an executable output item.
+                    resp_auto = getattr(self, "auto_ctx", None)
+                    resp_kw = {"auto_ctx": resp_auto} if resp_auto is not None else {}
                     source = svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                      declared_only=not responses_api.codex_compaction(req)
-                                     or tool_choice_of(req.get("tool_choice"))[0] == "none")
+                                     or tool_choice_of(req.get("tool_choice"))[0] == "none",
+                                     **resp_kw)
                 for kind, x in source:
                     if kind == "ping":
                         quiet = time.monotonic()
@@ -13359,6 +13481,12 @@ def make_handler(svc: Service):
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
             req = dict(req)
+            self.auto_ctx = _build_auto_ctx(
+                messages,
+                has_tools=bool(responses_api.given_tools(req)) or bool(tools),
+                has_format=validator is not None,
+                has_grammar=req.get("strata_grammar") is not None,
+            )
             strict, patterns = constrained_tools(responses_api.given_tools(req))   # namespaces' and additional_tools'
             grammar = answer_grammar(responses_api.text_format(req), thinking) if validator is not None and not tools \
                 else tool_grammar(tools, strict, patterns, thinking, getattr(svc.template, "call_form", "qwen"))
@@ -13444,6 +13572,12 @@ def make_handler(svc: Service):
             except ContextOverflow as overflow:
                 # #4838: Anthropic's own wording first, XeStrata's sentence after it
                 raise ValueError(overflow.anthropic_text()) from None
+            auto_ctx = _build_auto_ctx(
+                messages,
+                has_tools=bool(req.get("tools")) or bool(tools) or bool(callable_tools),
+                has_format=validator is not None,
+                has_grammar=req.get("strata_grammar") is not None,
+            )
             strict, patterns = constrained_tools(req.get("tools"))
             # with tools only the calls have a grammar: the answer is checked after it is written (#60)
             svc.attach_grammar(req, answer_grammar(anthropic_format(req), thinking)
@@ -13460,7 +13594,7 @@ def make_handler(svc: Service):
                                    int(req.get("max_tokens") or 0), req, cancel,
                                    {t["name"] for t in tools} & set(search_tools.routes()), force=force)
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force, run=run,
-                                      deferred=deferred)
+                                      deferred=deferred, auto_ctx=auto_ctx)
             if validator is not None:
                 events = anthropic_structured(events, validator)
             events = self._capture(events, "anthropic")
@@ -13961,14 +14095,17 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
 
 
 def script_guard_name(value) -> str:
-    """A script guard setting as /props and /metrics show it: "off", "ja", or "ja" with extra non-default flags."""
+    """A script guard setting as /props and /metrics show it: "off", "auto", "ja", or with extra non-default flags."""
     if not isinstance(value, dict):
         return "off"
     parts = [value["lang"]]
     if not value["allow_context"]:
         parts.append("allow_context: false")
     soft = value.get("soft_bias")
-    if soft is not None and soft != script_guard.default_soft_bias(value["lang"]):
+    if value["lang"] == script_guard.AUTO:
+        if soft is not None:
+            parts.append(f"soft_bias: {soft}")
+    elif soft is not None and soft != script_guard.default_soft_bias(value["lang"]):
         parts.append(f"soft_bias: {soft}")
     return ", ".join(parts)
 

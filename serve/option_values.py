@@ -3,6 +3,7 @@
 """Choices shared by setup, the server and the image installer."""
 
 GUARD_LANGS = ("ja", "en", "ko", "zh-cn", "zh-tw")
+GUARD_AUTO = "auto"
 GUARD_OFF = "off"
 GUARD_SOFT_LANGS = ("ja", "ko", "zh-cn", "zh-tw")
 GUARD_SOFT_JA_MODES = ("strong-strict-dic", "strong-dic", "strong-strict")

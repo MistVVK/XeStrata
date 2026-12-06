@@ -354,6 +354,7 @@ class HeldStream:
         self.held: list[int] = []
         self.act: Action | None = None
         self.finished = False
+        self.draining = False
 
     def __iter__(self):
         for t in self.gen:
@@ -361,6 +362,7 @@ class HeldStream:
                 yield None
                 continue
             if t in self.stop_ids:
+                self.draining = True
                 yield from self._flush()
                 yield t
                 continue
@@ -368,6 +370,7 @@ class HeldStream:
             act = self.guard.push(t, self.written + len(self.held))
             if act is not None:
                 self.act = act
+                self.draining = True
                 keep, self.held = self.held[:max(0, len(self.held) - act.drop)], []
                 self.written += len(keep)
                 yield from keep
@@ -376,6 +379,7 @@ class HeldStream:
             while len(self.held) > self.guard.hold:
                 self.written += 1
                 yield self.held.pop(0)
+        self.draining = True
         yield from self._flush()
         self.finished = True
 

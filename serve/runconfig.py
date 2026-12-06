@@ -41,9 +41,10 @@ EDITABLE = [
      "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)"),
     ("effort_position", ("enum", ["start", "end"]),
      "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
-    ("script_guard", ("enum", [option_values.GUARD_OFF, *option_values.GUARD_LANGS]),
-     "Keep other languages' characters out of the answers of requests that name none: ja, en "
-     "(English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
+    ("script_guard", ("enum", [option_values.GUARD_OFF, option_values.GUARD_AUTO, *option_values.GUARD_LANGS]),
+     "Keep other languages' characters out of the answers of requests that name none: auto (soft suppression for "
+     "detected CJK prose, no hard bans), ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the "
+     "model writes"),
     ("script_guard_soft", ("enum", list(option_values.GUARD_SOFT_MODES)),
      "CJK (ja/ko/zh-cn/zh-tw) script guard soft logit-bias strength outside code blocks: "
      "strong-dic (ja default: Japanese dictionary kanji filter + boost + English/simplified penalty), "

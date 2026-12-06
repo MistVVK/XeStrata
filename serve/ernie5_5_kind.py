@@ -244,6 +244,16 @@ class Reader:
     def reasoning_now(self) -> bool:
         return self._dialect.state == "think"
 
+    @property
+    def auto_in_content(self) -> bool:
+        return self._dialect.state == "content" and self._parser.state == "content"
+
+    @property
+    def auto_safe_boundary(self) -> bool:
+        return (self._dialect.state == "content" and not self._dialect.buf
+                and self._parser.state == "content"
+                and not self._parser.buf and not getattr(self._parser, "pending", False))
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._parser, name)
 
