@@ -178,9 +178,14 @@ Every copyright holder whose work is in this repository, its license and where t
   src/core/startup_staging_pool.cpp, include/strata/core/expert_cache.hpp, src/core/expert_cache.cpp,
   src/core/native_dense.cpp, src/program/generate.cpp, src/core/plain_model.cpp), and same-view batch prefetch and
   pauseable background RAM locking (include/strata/platform/memory.hpp, src/platform/memory.cpp,
-  src/core/expert_source.cpp), written after https://github.com/rakutuki/ArcHitecture (commit d294c8f, own/ and
-  tools/); that code stays under MIT, the files as a whole are under the LGPL (LGPL-3.0-or-later AND MIT) -
-  LICENSES/MIT.txt.
+  src/core/expert_source.cpp), small-N multi-row gemm_rows kernel (src/kernels/xe/xmx_gemm.cpp), bit-select IQ4_NL
+  codebook decode (src/kernels/xe/iq_bits.hpp, src/kernels/xe/iq_kernels.cpp, src/kernels/xe/iq_mmq_kernels.hpp),
+  Intel XMX iq_mmq loop-barrier/active-subgroup and super-block preload refinements
+  (src/kernels/xe/iq_mmq_kernels.hpp), and heterogeneous-format MMVQ pair fusion (include/strata/kernels/native_mmvq.hpp,
+  src/kernels/xe/native_mmvq_kernels.hpp, src/kernels/xe/native_mmvq.cpp, src/core/verify.cpp, src/core/mtp.cpp,
+  src/core/plain_model.cpp), written after
+  https://github.com/rakutuki/ArcHitecture (commit d294c8f, own/ and tools/); that code stays under MIT, the files as
+  a whole are under the LGPL (LGPL-3.0-or-later AND MIT) - LICENSES/MIT.txt.
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after
