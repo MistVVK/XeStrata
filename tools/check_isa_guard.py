@@ -65,6 +65,8 @@ WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq
                 # cpu_avxvnni_ok / cpu_avx2_ok; the file itself stays on the baseline so the dispatcher and the
                 # scalar form run on any x86-64
                 "latent_rows.cpp",
+                # Non-temporal copy into pinned host buffers: baseline TU with internal target("avx2")/("avx512f")
+                "pinned_copy.cpp",
                 # .strata S_K / SF4 / MX8 codecs: sk_codecs.cpp stays on baseline with target("avx2...") and
                 # target("...avxvnni") in anonymous namespace; sk_codecs_avx512.cpp holds the AVX-512 VNNI kernels
                 "sk_codecs.cpp", "sk_codecs_avx512.cpp")

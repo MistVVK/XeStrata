@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -33,6 +34,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_tier.hpp"
+#include "strata/kernels/cpu/pinned_copy.hpp"
 #include "strata/core/auto_pick.hpp"
 #include "strata/program/batch_prefill.hpp"
 #include "strata/program/done_line.hpp"
@@ -1085,6 +1087,10 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
     }
     if (!direct.empty() && !cache.fill_slots_queued_batch(direct, err)) return false;
     if (!staged.empty()) {
+        if (!any_transient && staged.size() > 1) {
+            std::stable_sort(staged.begin(), staged.end(),
+                             [](const StageJob& a, const StageJob& b) { return a.blob < b.blob; });
+        }
         const int ring_n = fill_tmp.init_ring();
         fill_tmp.reset_ring_armed();
         if (ring_n <= 1) {
@@ -1093,7 +1099,7 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
                 if (j.transient) {
                     if (!srcp->copy_blob(j.item.layer, j.item.expert, dst)) { err = "copy_blob failed"; return false; }
                 } else {
-                    std::memcpy(dst, j.blob, (size_t) j.nb);
+                    strata::kernels::cpu::copy_to_pinned(dst, j.blob, (size_t) j.nb, fill_tmp.pageable.empty());
                 }
                 if (!cache.fill_slot_blocking(j.item.slot, dst, err, j.nb)) return false;
             }
@@ -1125,7 +1131,8 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
                                 return;
                             }
                         } else {
-                            std::memcpy(dst, j.blob, (size_t) j.nb);
+                            strata::kernels::cpu::copy_to_pinned(dst, j.blob, (size_t) j.nb,
+                                                                 fill_tmp.ring_base != nullptr);
                         }
                     }
                 };
@@ -1169,7 +1176,8 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
                 if (j.transient) {
                     if (!srcp->copy_blob(j.item.layer, j.item.expert, dst)) { err = "copy_blob failed"; return false; }
                 } else {
-                    std::memcpy(dst, j.blob, (size_t) j.nb);
+                    strata::kernels::cpu::copy_to_pinned(dst, j.blob, (size_t) j.nb,
+                                                         fill_tmp.ring_base != nullptr);
                 }
                 if (!cache.fill_slot_queued(j.item.slot, dst, err, j.nb)) return false;
                 if (!strata::gpu::event_record(fill_tmp.ring_ev[ring_idx], nullptr)) {

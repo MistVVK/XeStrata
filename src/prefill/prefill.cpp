@@ -41,6 +41,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/canon_expert.hpp"
+#include "strata/kernels/cpu/pinned_copy.hpp"
 #include "strata/core/latent.hpp"
 #include "strata/core/latent_share.hpp"
 #include "strata/kernels/latent.hpp"
@@ -462,6 +463,7 @@ struct Stager {
     // blob() pointers do not outlast a chunk's queue
     struct Job { const uint8_t* src; size_t bytes; core::ExpertSource* from = nullptr; int32_t l = 0, e = 0; };
     std::atomic<bool> failed{false};
+    uint8_t* slab_raw = nullptr;                    // single contiguous 64B-aligned pinned slab when granted
     std::vector<uint8_t*> buf;
     std::vector<char> pinned;
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned
@@ -496,24 +498,45 @@ struct Stager {
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
         pageable.resize(kRing);
-        for (int i = 0; i < kRing; ++i) {
-            pinned[i] = (char) (!force_pageable() && strata::gpu::alloc_host((void**) &buf[i], blob_bytes));
-            if (!pinned[i]) {
-                if (adaptive_deep && i >= 16) {
-                    kRing = i;
-                    buf.resize((size_t) kRing);
-                    pinned.resize((size_t) kRing);
-                    dma_done.resize((size_t) kRing);
-                    pageable.resize((size_t) kRing);
-                    break;
+        bool single_slab = false;
+        if (!force_pageable() && blob_bytes > 0 && kRing > 0) {
+            const size_t stride = (blob_bytes + 63u) & ~size_t{63};
+            if (stride <= (std::numeric_limits<size_t>::max() - 64u) / (size_t) kRing) {
+                if (strata::gpu::alloc_host((void**) &slab_raw, (size_t) kRing * stride + 64u)) {
+                    uint8_t* aligned = reinterpret_cast<uint8_t*>(
+                        (reinterpret_cast<uintptr_t>(slab_raw) + 63u) & ~uintptr_t{63});
+                    for (int i = 0; i < kRing; ++i) {
+                        buf[(size_t) i] = aligned + (size_t) i * stride;
+                        pinned[(size_t) i] = 1;
+                    }
+                    single_slab = true;
                 }
-                pageable[(size_t) i].resize(blob_bytes);
-                buf[i] = pageable[(size_t) i].data();
             }
-            if (!strata::gpu::event_create(&dma_done[i])) return false;
         }
-        std::fprintf(stderr, "prefill: stager: pinned %d of %d buffers, %d threads, ring %d\n",
-                     (int) std::count(pinned.begin(), pinned.end(), (char) 1), kRing, nthreads, kRing);
+        if (single_slab) {
+            for (int i = 0; i < kRing; ++i)
+                if (!strata::gpu::event_create(&dma_done[(size_t) i])) return false;
+        } else {
+            for (int i = 0; i < kRing; ++i) {
+                pinned[(size_t) i] = (char) (!force_pageable() && strata::gpu::alloc_host((void**) &buf[(size_t) i], blob_bytes));
+                if (!pinned[(size_t) i]) {
+                    if (adaptive_deep && i >= 16) {
+                        kRing = i;
+                        buf.resize((size_t) kRing);
+                        pinned.resize((size_t) kRing);
+                        dma_done.resize((size_t) kRing);
+                        pageable.resize((size_t) kRing);
+                        break;
+                    }
+                    pageable[(size_t) i].resize(blob_bytes);
+                    buf[(size_t) i] = pageable[(size_t) i].data();
+                }
+                if (!strata::gpu::event_create(&dma_done[(size_t) i])) return false;
+            }
+        }
+        std::fprintf(stderr, "prefill: stager: pinned %d of %d buffers%s, %d threads, ring %d\n",
+                     (int) std::count(pinned.begin(), pinned.end(), (char) 1), kRing,
+                     single_slab ? " (single slab)" : "", nthreads, kRing);
         device = strata::core::current_device();
         for (int t = 0; t < nthreads; ++t)
             threads.emplace_back([this] {
@@ -534,9 +557,13 @@ struct Stager {
         { std::lock_guard<std::mutex> lk(mu); quit = true; }
         cv.notify_all();
         for (auto& t : threads) t.join();
-        for (int i = 0; i < kRing; ++i) {
-            if (dma_done[i]) strata::gpu::event_destroy(dma_done[i]);
-            if (buf[i] && pinned[i]) strata::gpu::free(buf[i]);
+        for (int i = 0; i < kRing; ++i)
+            if (dma_done[(size_t) i]) strata::gpu::event_destroy(dma_done[(size_t) i]);
+        if (slab_raw != nullptr) {
+            strata::gpu::free(slab_raw);
+        } else {
+            for (int i = 0; i < kRing; ++i)
+                if (buf[(size_t) i] && pinned[(size_t) i]) strata::gpu::free(buf[(size_t) i]);
         }
     }
     void work() {
@@ -581,7 +608,7 @@ struct Stager {
                 } else if (jb.from != nullptr) {
                     if (!jb.from->copy_blob(jb.l, jb.e, buf[b])) failed.store(true, std::memory_order_release);
                 } else {
-                    std::memcpy(buf[b], jb.src, jb.bytes);
+                    strata::kernels::cpu::copy_to_pinned(buf[(size_t) b], jb.src, jb.bytes, pinned[(size_t) b] != 0);
                 }
                 ready[(size_t) j].store(1, std::memory_order_release);
                 if (expert_stream_overlap_enabled()) ready[(size_t) j].notify_all();
