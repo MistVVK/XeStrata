@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
@@ -2524,8 +2525,21 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     {
-        // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
+        // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes).
+        // Base region is sized at sel_batch = 256 (matching bytes_needed); expand sel_batch in multiples of 256
+        // inside the existing region slack (+0 VRAM) to reduce qsa_select_prefill launches on large chunks.
+        m.sel_batch = 256;
         const uint64_t region = scratch_region_bytes(T, g, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s);
+        if (m.max_blocks > 0 && T > 256) {
+            const int64_t cap_batches = std::min<int64_t>(65280, ((int64_t) T + 255) / 256 * 256) / 256;
+            int64_t lo = 1, hi = cap_batches;
+            while (lo < hi) {
+                const int64_t mid = lo + (hi - lo + 1) / 2;
+                if (qsa_set_bytes(T, g, m.cap, m.max_blocks, mid * 256, m.attn_batch, s) <= region) lo = mid;
+                else hi = mid - 1;
+            }
+            m.sel_batch = lo * 256;
+        }
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         // no region: the sub-allocators below would each allocate their share (hundreds of MiB) on a card that has
         // just shown it has no room (upstream 2a9a67c17).  The caller reports the failure.
