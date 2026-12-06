@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
@@ -512,10 +513,12 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (!strata::gpu::memset(base_, 0, (size_t) want)) {
-        err = std::string("ExpertCache: zeroing the slot arena failed: ") + strata::gpu::last_error();
-        close();
-        return false;
+    if (!skip_initial_zero_) {
+        if (!strata::gpu::memset(base_, 0, (size_t) want)) {
+            err = std::string("ExpertCache: zeroing the slot arena failed: ") + strata::gpu::last_error();
+            close();
+            return false;
+        }
     }
 
     start_tables(n_slots, n_layers, n_expert, blob_bytes);
@@ -579,7 +582,7 @@ bool ExpertCache::alloc_pieces(const std::vector<uint64_t>& size_off, uint64_t p
             p = nullptr;
             got = false;
         }
-        if (!got || !strata::gpu::memset(p, 0, (size_t) bytes)) {
+        if (!got || (!skip_initial_zero_ && !strata::gpu::memset(p, 0, (size_t) bytes))) {
             if (p != nullptr) strata::gpu::free(p);
             // best effort: the pieces before this one stay, the slots they cover are the cache
             if (best_effort && r > 0) {
@@ -615,9 +618,23 @@ bool ExpertCache::open_pieces(const std::vector<uint64_t>& size_off, std::string
     return alloc_pieces(size_off, piece_max_, false, nullptr, err);
 }
 
+bool ExpertCache::zero_slot(int32_t slot) {
+    uint8_t* dst = device_slot(slot);
+    if (dst == nullptr) return false;
+    const int64_t n = slot_end((int64_t) slot + 1) - slot_end((int64_t) slot);
+    if (n <= 0) return true;
+    return strata::gpu::memset(dst, 0, (size_t) n);
+}
+
 bool ExpertCache::zero_arena() {
     if (base_ == nullptr) return true;
-    if (!pieces_.empty()) return true;   // zeroed piece by piece as alloc_pieces took them
+    if (!pieces_.empty()) {
+        if (skip_initial_zero_) {
+            for (int32_t s = 0; s < (int32_t) live_slots_; ++s)
+                if (!zero_slot(s)) return false;
+        }
+        return true;   // already zeroed piece by piece when skip_initial_zero_ is false
+    }
     return strata::gpu::memset(base_, 0, (size_t) std::max<int64_t>(mapped_bytes(), 0));
 }
 

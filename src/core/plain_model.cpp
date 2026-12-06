@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/plain_model.cpp - an MoE model with one residual stream, run from its GGUF (plain_model.hpp).
 //
 // The block follows llama.cpp's qwen35moe graph (src/models/qwen35moe.cpp at de7fa0a3) step for step:
@@ -29,6 +30,7 @@
 #include "strata/core/mapped_pages.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/startup_staging_pool.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/vram_budget.hpp"
 #include "strata/core/window_evict.hpp"
@@ -4976,9 +4978,7 @@ void PlainModel::pinned_split() {
 // (22.9 GB) took 19.5 s from the drive, 1.2 GB/s (B70, 990 Pro, 2026-10-19).  `filled` gets how many.
 bool PlainModel::fill_tier(const std::vector<std::pair<int64_t, int32_t>>& want, int64_t& filled, std::string& err) {
     const int64_t E = spec_.n_expert;
-    const auto& lay = k::cpu::expert_layout();
-    struct Fill { int64_t l; int32_t e, slot; };
-    std::vector<Fill> todo;
+    std::vector<PipelineFillItem> todo;
     for (const auto& [l, e] : want) {
         if (l < 0 || (size_t) l >= free_.size() || e < 0 || e >= E) continue;
         auto& f = free_[(size_t) l];
@@ -4988,32 +4988,14 @@ bool PlainModel::fill_tier(const std::vector<std::pair<int64_t, int32_t>>& want,
     }
     filled = (int64_t) todo.size();
     if (todo.empty()) return true;
-    std::atomic<size_t> next{0};
-    std::atomic<bool> bad{false};
-    auto work = [&]() {
-        const OnDevice on(dev_);   // a thread's GPU is the first until it says otherwise
-        uint8_t* buf = nullptr;
-        if (!strata::gpu::alloc_host(&buf, (size_t) lay.max_blob)) { bad = true; return; }
-        for (size_t i; !bad && (i = next.fetch_add(1)) < todo.size();) {
-            const Fill& f = todo[i];
-            if (!src_->copy_blob(f.l, f.e, buf) ||
-                !strata::gpu::copy(cache_.device_slot(f.slot), buf, (size_t) lay.blob_bytes(f.l)))
-                bad = true;
-        }
-        strata::gpu::free(buf);
-    };
-    {
-        const int threads = (int) std::clamp<size_t>(todo.size() / 64, 1, 8);
-        std::vector<std::thread> pool;
-        for (int i = 1; i < threads; ++i) pool.emplace_back(work);
-        work();
-        for (auto& t : pool) t.join();
-    }
-    if (bad) {
-        err = "plain model: an expert could not be read for the VRAM tier";
+    const OnDevice on(dev_);
+    StartupStagingScope startup_stage;
+    if (!fill_slots_pipeline(cache_, todo, src_, err)) {
+        if (err.empty()) err = "plain model: an expert could not be read for the VRAM tier";
+        else err.insert(0, "plain model: ");
         return false;
     }
-    for (const Fill& f : todo) res_[(size_t) (f.l * E + f.e)] = f.slot;
+    for (const PipelineFillItem& f : todo) res_[(size_t) (f.layer * E + f.expert)] = f.slot;
     return true;
 }
 

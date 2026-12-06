@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2026 hiruhiru2005
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/native_dense.hpp"
 #include "strata/core/mapped_pages.hpp"
 #include "strata/core/run_manifest.hpp"
+#include "strata/core/startup_staging_pool.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/cpu/pinned_copy.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
@@ -17,6 +20,7 @@
 #include "strata/core/runtime.hpp"
 #include "strata/platform/env.hpp"
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -28,11 +32,263 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <thread>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace strata::core {
 namespace {
 std::map<std::string, DenseNqEntry> g_dense_nq;
 std::string g_dense_nq_file;
+
+struct DenseUploadJob {
+    const uint8_t* src = nullptr;
+    void* dst = nullptr;
+    uint64_t bytes = 0;
+    uint8_t post_op = 0;   // 0 none, 1 Q6_K rows, 2 Q8_0 rows
+    int ne0 = 0;
+    int ne1 = 0;
+    const uint8_t* release_src = nullptr;
+    size_t release_bytes = 0;
+};
+
+inline void dense_cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+}
+
+bool dense_pipeline_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = strata::env_get("DENSE_PIPELINE");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
+void enqueue_dense_post_op(const DenseUploadJob& j, sycl::queue& compute) {
+    if (j.post_op == 1)
+        strata::kernels::native_q6_k_to_rows(j.dst, j.ne0, j.ne1, &compute);
+    else if (j.post_op == 2)
+        strata::kernels::native_q8_0_to_rows(j.dst, j.ne0, j.ne1, &compute);
+}
+
+bool run_dense_upload_serial(const std::vector<DenseUploadJob>& jobs, sycl::queue& compute, std::string& err) {
+    for (const DenseUploadJob& j : jobs) {
+        if (j.bytes > 0 && !strata::gpu::copy(j.dst, j.src, (size_t) j.bytes)) {
+            err = std::string("native dense upload: ") + strata::gpu::last_error();
+            return false;
+        }
+        if (j.release_src != nullptr && j.release_bytes > 0)
+            strata::core::release_mapped_pages(j.release_src, j.release_bytes);
+        enqueue_dense_post_op(j, compute);
+    }
+    return true;
+}
+
+bool run_dense_upload_pipeline(const std::vector<DenseUploadJob>& jobs, sycl::queue& compute, std::string& err) {
+    if (jobs.empty()) return true;
+    if (!dense_pipeline_enabled() || jobs.size() < 2) return run_dense_upload_serial(jobs, compute, err);
+
+    uint64_t max_bytes = 0;
+    for (const DenseUploadJob& j : jobs) max_bytes = std::max(max_bytes, j.bytes);
+    if (max_bytes == 0) return true;
+
+    size_t chunk = 4u << 20;
+    if (max_bytes < chunk) chunk = std::max<size_t>(64u << 10, (size_t) ((max_bytes + 4095u) & ~uint64_t{4095}));
+    const size_t stride = (chunk + 63u) & ~size_t{63};
+
+    // Plan chunks in ascending source address (= file offset) order, never crossing a tensor.
+    std::vector<uint32_t> order;
+    order.reserve(jobs.size());
+    for (uint32_t i = 0; i < (uint32_t) jobs.size(); ++i)
+        if (jobs[i].bytes > 0) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return jobs[a].src < jobs[b].src; });
+
+    struct Chunk {
+        uint32_t pos = 0;
+        uint64_t off = 0;
+        uint64_t len = 0;
+    };
+    std::vector<Chunk> chunks;
+    std::vector<uint64_t> remaining(jobs.size(), 0);
+    for (uint32_t pos : order) {
+        const DenseUploadJob& j = jobs[pos];
+        for (uint64_t at = 0; at < j.bytes; at += chunk) {
+            const uint64_t len = std::min<uint64_t>(chunk, j.bytes - at);
+            chunks.push_back({pos, at, len});
+            ++remaining[pos];
+        }
+    }
+    const int64_t N = (int64_t) chunks.size();
+    if (N < 2) return run_dense_upload_serial(jobs, compute, err);
+
+    struct Guard {
+        void* slab = nullptr;
+        bool owns_s = false;
+        std::vector<strata::gpu::Event*> evs;
+        bool owns_e = false;
+        bool dma_issued = false;
+        ~Guard() {
+            if (dma_issued) (void) strata::gpu::stream_sync(nullptr);
+            if (owns_e)
+                for (strata::gpu::Event* e : evs)
+                    if (e != nullptr) strata::gpu::event_destroy(e);
+            if (owns_s && slab != nullptr) strata::gpu::free(slab);
+        }
+    } guard;
+    size_t S = 0;
+
+    if (StartupStagingPool* pool = StartupStagingPool::active_for_current_device();
+        pool != nullptr && pool->slab_bytes() > 64u) {
+        const size_t fit = (pool->slab_bytes() - 64u) / stride;
+        const size_t ev_fit = pool->events().size();
+        if (fit >= 4 && ev_fit >= 4) {
+            S = std::min<size_t>({fit, ev_fit, (size_t) N, size_t{16}});
+            guard.slab = pool->slab();
+            guard.evs.assign(pool->events().begin(), pool->events().begin() + (std::ptrdiff_t) S);
+        }
+    }
+
+    if (S == 0) {
+        const size_t want_s = std::min<size_t>((size_t) N, size_t{16});
+        for (size_t try_s = want_s; try_s >= 4; try_s /= 2) {
+            if (try_s <= (std::numeric_limits<size_t>::max() - 64u) / stride &&
+                strata::gpu::alloc_host(&guard.slab, try_s * stride + 64u)) {
+                guard.owns_s = true;
+                S = try_s;
+                break;
+            }
+        }
+        if (S >= 4) {
+            guard.evs.reserve(S);
+            guard.owns_e = true;
+            for (size_t i = 0; i < S; ++i) {
+                strata::gpu::Event* ev = nullptr;
+                if (!strata::gpu::event_create(&ev, false)) break;
+                guard.evs.push_back(ev);
+            }
+            if (guard.evs.size() < S) S = 0;
+        }
+    }
+    if (S < 4) return run_dense_upload_serial(jobs, compute, err);
+
+    uint8_t* const stage_base =
+        reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(guard.slab) + 63u) & ~uintptr_t{63});
+    auto& events = guard.evs;
+    const int64_t Si = (int64_t) S;
+    const int64_t F = std::clamp<int64_t>(Si / 2, 2, Si - 2);
+    const int64_t B = std::clamp<int64_t>(2, 1, std::min<int64_t>(F, Si - F + 1));
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t W = std::min<size_t>((size_t) std::clamp(hw / 4u, 2u, 4u), (size_t) N);
+
+    std::vector<std::atomic<int64_t>> ticket(S), filled(S);
+    for (size_t s = 0; s < S; ++s) {
+        ticket[s].store((int64_t) s, std::memory_order_relaxed);
+        filled[s].store(-1, std::memory_order_relaxed);
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<int64_t> next_k{0};
+
+    struct WorkerJoin {
+        std::atomic<bool>& stop_flag;
+        std::vector<std::thread> threads;
+        ~WorkerJoin() {
+            stop_flag.store(true, std::memory_order_release);
+            for (std::thread& t : threads)
+                if (t.joinable()) t.join();
+        }
+    } wjoin{stop, {}};
+
+    auto worker = [&]() {
+        for (;;) {
+            const int64_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+            if (k >= N || stop.load(std::memory_order_acquire)) return;
+            const size_t s = (size_t) (k % Si);
+            for (unsigned spin = 0; ticket[s].load(std::memory_order_acquire) != k; ++spin) {
+                if (stop.load(std::memory_order_acquire)) return;
+                if (spin < 64) dense_cpu_pause();
+                else std::this_thread::yield();
+            }
+            const Chunk& c = chunks[(size_t) k];
+            const DenseUploadJob& j = jobs[c.pos];
+            strata::kernels::cpu::copy_to_pinned(stage_base + s * stride, j.src + c.off, (size_t) c.len, true);
+            filled[s].store(k, std::memory_order_release);
+        }
+    };
+    wjoin.threads.reserve(W);
+    for (size_t i = 0; i < W; ++i) wjoin.threads.emplace_back(worker);
+
+    std::vector<bool> has_ev(S, false);
+    int64_t next_rel = 0;
+    for (int64_t k = 0; k < N; ++k) {
+        const size_t s = (size_t) (k % Si);
+        for (unsigned spin = 0; filled[s].load(std::memory_order_acquire) != k; ++spin) {
+            if (spin < 64) dense_cpu_pause();
+            else std::this_thread::yield();
+        }
+        const Chunk& c = chunks[(size_t) k];
+        const DenseUploadJob& j = jobs[c.pos];
+        guard.dma_issued = true;
+        if (!strata::gpu::copy_async(static_cast<uint8_t*>(j.dst) + c.off, stage_base + s * stride, (size_t) c.len,
+                                     nullptr)) {
+            err = std::string("native dense pipeline upload: ") + strata::gpu::last_error();
+            return false;
+        }
+        const bool is_tail = (B == 1) || (k % B == B - 1) || (k == N - 1);
+        if (is_tail) {
+            if (!strata::gpu::event_record(events[s], nullptr)) {
+                err = std::string("native dense pipeline event: ") + strata::gpu::last_error();
+                return false;
+            }
+            has_ev[s] = true;
+        }
+        if (--remaining[c.pos] == 0) {
+            if (j.release_src != nullptr && j.release_bytes > 0)
+                strata::core::release_mapped_pages(j.release_src, j.release_bytes);
+            enqueue_dense_post_op(j, compute);
+        }
+        if (k + 1 >= F) {
+            const int64_t done_k = k + 1 - F;
+            if (B == 1) {
+                const size_t ds = (size_t) (done_k % Si);
+                if (has_ev[ds]) {
+                    if (!strata::gpu::event_sync(events[ds])) {
+                        err = std::string("native dense pipeline wait: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    has_ev[ds] = false;
+                }
+                ticket[ds].store(done_k + Si, std::memory_order_release);
+                next_rel = done_k + 1;
+            } else {
+                while (next_rel <= done_k) {
+                    const int64_t tail = std::min<int64_t>(next_rel + B - 1, N - 1);
+                    if (tail > done_k) break;
+                    const size_t ts = (size_t) (tail % Si);
+                    if (has_ev[ts]) {
+                        if (!strata::gpu::event_sync(events[ts])) {
+                            err = std::string("native dense pipeline wait: ") + strata::gpu::last_error();
+                            return false;
+                        }
+                        has_ev[ts] = false;
+                    }
+                    for (int64_t kk = next_rel; kk <= tail; ++kk)
+                        ticket[(size_t) (kk % Si)].store(kk + Si, std::memory_order_release);
+                    next_rel = tail + 1;
+                }
+            }
+        }
+    }
+    if (!strata::gpu::stream_sync(nullptr)) {
+        err = std::string("native dense pipeline sync: ") + strata::gpu::last_error();
+        return false;
+    }
+    guard.dma_issued = false;
+    return true;
+}
 }
 
 bool dense_nq_init(const std::string& pack_dir, std::string& err) {
@@ -657,6 +913,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::native_mmvq_supported((int) tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
+            std::vector<DenseUploadJob> shard_uploads;
             for (const auto& tensor : gguf.tensors()) {
                 if (!in_trunk(tensor.name, trunk_layers)) continue;
                 if (!eligible(tensor, include_ple_key)) continue;
@@ -688,19 +945,23 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     const auto bq = strata::kernels::native_mmvq_weight_bytes((int) tensor.type, (int) rq.ne0, (int) rq.ne1);
                     const auto bg = strata::kernels::native_mmvq_weight_bytes((int) tensor.type, (int) rg.ne0, (int) rg.ne1);
                     const auto* src = static_cast<const uint8_t*>(gguf.tensor_data(tensor));
-                    auto upload_slice = [&](const std::string& nm, WeightRef& ref, const uint8_t* ptr, uint64_t bytes) -> bool {
+                    auto queue_slice = [&](const std::string& nm, WeightRef& ref, const uint8_t* ptr, uint64_t bytes,
+                                           const uint8_t* rel_ptr, size_t rel_bytes) -> bool {
                         void* data = take(nm, bytes);
-                        if (!data || !strata::gpu::copy(data, ptr, bytes)) {
+                        if (!data) {
                             err = "native dense upload " + nm + ": " + strata::gpu::last_error(); return false;
                         }
                         int type = (int) tensor.type;
+                        uint8_t post_op = 0;
                         if (type == 14 && strata::kernels::native_q6_k_rows_ok((int) ref.ne0)) {
-                            strata::kernels::native_q6_k_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+                            post_op = 1;
                             type = strata::kernels::kNativeQ6KRows;
                         } else if (type == 8 && strata::kernels::native_q8_0_rows_ok((int) ref.ne0)) {
-                            strata::kernels::native_q8_0_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+                            post_op = 2;
                             type = strata::kernels::kNativeQ8Rows;
                         }
+                        shard_uploads.push_back(
+                            DenseUploadJob{ptr, data, bytes, post_op, (int) ref.ne0, (int) ref.ne1, rel_ptr, rel_bytes});
                         max_in = (std::max)(max_in, (int) ref.ne0);
                         total += bytes;
                         if (strata::core::manifest::enabled())
@@ -708,8 +969,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         pending.push_back(Pending{&ref, type, bytes, data});
                         return true;
                     };
-                    if (!upload_slice(n_qkv, rq, src, bq) || !upload_slice(n_gate, rg, src + bq, bg)) return false;
-                    strata::core::release_mapped_pages(src, (size_t) (bq + bg));
+                    if (!queue_slice(n_qkv, rq, src, bq, src, (size_t) bq) ||
+                        !queue_slice(n_gate, rg, src + bq, bg, src + bq, (size_t) bg))
+                        return false;
                     continue;
                 }
                 if (!seen.insert(tensor.name).second) {
@@ -772,21 +1034,21 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     (int) tensor.type, (int) ref.ne0, (int) ref.ne1);
                 void* data = take(tensor.name, bytes);
-                bool status = data != nullptr;
-                if (status)
-                    status = strata::gpu::copy(data, gguf.tensor_data(tensor), bytes);
-                if (!status) {
+                if (!data) {
                     err = "native dense upload " + tensor.name + ": " + strata::gpu::last_error(); return false;
                 }
-                strata::core::release_mapped_pages(gguf.tensor_data(tensor), (size_t) bytes);
                 int type = (int) tensor.type;
+                uint8_t post_op = 0;
                 if (type == 14 && strata::kernels::native_q6_k_rows_ok((int) ref.ne0)) {   // aligned loads
-                    strata::kernels::native_q6_k_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+                    post_op = 1;
                     type = strata::kernels::kNativeQ6KRows;
                 } else if (type == 8 && strata::kernels::native_q8_0_rows_ok((int) ref.ne0)) {
-                    strata::kernels::native_q8_0_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+                    post_op = 2;
                     type = strata::kernels::kNativeQ8Rows;
                 }
+                const auto* src = static_cast<const uint8_t*>(gguf.tensor_data(tensor));
+                shard_uploads.push_back(
+                    DenseUploadJob{src, data, bytes, post_op, (int) ref.ne0, (int) ref.ne1, src, (size_t) bytes});
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
                 // upstream 89f4fa18 (XESTRATA_MANIFEST): the dense formats as held
@@ -813,18 +1075,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
                 void* data = take_hc(bytes);
-                bool status = data != nullptr;
-                if (status) status = strata::gpu::copy(data, gguf.tensor_data(tensor), bytes);
-                if (!status) {
+                if (!data) {
                     if (hc_q8_mode() == HcQ8::Auto) { hc_q8_short = true; break; }
                     err = "native dense (XESTRATA_HC_Q8) upload " + tensor.name + ": " + strata::gpu::last_error();
                     return false;
                 }
-                strata::core::release_mapped_pages(gguf.tensor_data(tensor), (size_t) bytes);
-                strata::kernels::native_q8_0_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+                const auto* src = static_cast<const uint8_t*>(gguf.tensor_data(tensor));
+                shard_uploads.push_back(
+                    DenseUploadJob{src, data, bytes, 2, (int) ref.ne0, (int) ref.ne1, src, (size_t) bytes});
                 hc_q8_bytes += bytes;
                 hc_q8.emplace_back(&ref, data);
             }
+            if (!run_dense_upload_pipeline(shard_uploads, compute, err)) return false;
         }
         for (const auto& [name, entry] : g_dense_nq) {
             (void) entry;

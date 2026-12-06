@@ -33,6 +33,7 @@
 #include "strata/core/context_fit.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/startup_staging_pool.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/kernels/cpu/pinned_copy.hpp"
 #include "strata/core/auto_pick.hpp"
@@ -4883,6 +4884,9 @@ int main(int argc, char** argv) {
         strata::core::NativeDense::adopt(wt, hc_wt);
     }
 
+    // Shared pinned staging slab and event pool for startup uploads (NativeDense + ExpertCache profile fill),
+    // released explicitly once startup loading finishes before serving begins.
+    strata::core::StartupStagingScope startup_stage;
     strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
         native_dense.set_hc_side(hc_side_on);
@@ -7078,6 +7082,10 @@ int main(int argc, char** argv) {
         // there: the OS is made to give it back first (PlainModel's open_experts)
         if (strata::core::Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
             strata::platform::make_free_ram((uint64_t) cache_bytes() + (2ull << 30));
+        // Avoid double-zeroing in auto_cache (which calls zero_arena() right after open()) and skip full-arena
+        // zeroing when a startup profile will overwrite the slots (any leftover slots are zeroed after fill).
+        const bool will_fill_profile = !profile.empty() && srcp != nullptr;
+        xcache.set_skip_initial_zero(auto_cache || will_fill_profile);
         for (int attempt = 0;; ++attempt) {
             bool ok = false;
             if (fake_fails > 0) {
@@ -7189,19 +7197,30 @@ int main(int argc, char** argv) {
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
+        std::vector<strata::core::PipelineFillItem> stage_items;
+        stage_items.reserve((size_t) want);
+        std::vector<uint8_t> slot_filled((size_t) xcache.slots(), 0);
         for (int64_t i = 0; i < want; ++i) {
-            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile_order.data() + i + fill_ahead, 1);
             const int32_t slot = xcache.admit(profile_order[(size_t) i].first, profile_order[(size_t) i].second);
             if (slot == strata::core::kNotResident) break;
-            const uint8_t* b = blob_to_copy(srcp, profile_order[(size_t) i].first, profile_order[(size_t) i].second, fill_tmp, in_tmp);
-            if (b == nullptr || !xcache.fill_slot_blocking(slot, b, err,
-                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile_order[(size_t) i].first, profile_order[(size_t) i].second))) {
-                std::fprintf(stderr, "xestrata generate: the profile fill failed at pair %lld: %s\n",
-                             (long long) i, err.c_str());
-                return 1;
-            }
-            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile_order[(size_t) i].first, profile_order[(size_t) i].second);
+            stage_items.push_back({profile_order[(size_t) i].first, profile_order[(size_t) i].second, slot});
+            if (slot >= 0 && slot < xcache.slots()) slot_filled[(size_t) slot] = 1;
             ++prefilled;
+        }
+        if (fill_ahead > 0 && want > fill_ahead)
+            (void) src.advise_pairs(profile_order.data() + fill_ahead, want - fill_ahead);
+        if (!stage_items.empty() && !strata::core::fill_slots_pipeline(xcache, stage_items, srcp, err, &fill_bytes)) {
+            std::fprintf(stderr, "xestrata generate: the profile fill failed: %s\n", err.c_str());
+            return 1;
+        }
+        if (!auto_cache && xcache.skip_initial_zero() && prefilled < xcache.slots()) {
+            for (int32_t s = 0; s < (int32_t) xcache.slots(); ++s) {
+                if (!slot_filled[(size_t) s] && !xcache.zero_slot(s)) {
+                    std::fprintf(stderr, "xestrata generate: zeroing unfilled cache slot %d failed: %s\n",
+                                 (int) s, strata::gpu::last_error());
+                    return 1;
+                }
+            }
         }
         const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
@@ -7293,17 +7312,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         int64_t filled = 0;
+        std::vector<strata::core::PipelineFillItem> stage_items;
+        stage_items.reserve(st.profile.size());
         for (const auto& pr : st.profile) {
             if (filled >= st.cache.slots()) break;
             const int32_t slot = st.cache.admit(pr.first, pr.second);
             if (slot == strata::core::kNotResident) break;
-            const uint8_t* b = blob_to_copy(srcp, pr.first, pr.second, fill_tmp, in_tmp);
-            if (b == nullptr || !st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first, pr.second))) {
-                std::fprintf(stderr, "xestrata generate: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
-                             st.dev, (long long) filled, err.c_str());
-                return 1;
-            }
+            stage_items.push_back({pr.first, pr.second, slot});
             ++filled;
+        }
+        if (!stage_items.empty() && !strata::core::fill_slots_pipeline(st.cache, stage_items, srcp, err)) {
+            std::fprintf(stderr, "xestrata generate: layer split, CUDA%d profile fill failed: %s\n",
+                         st.dev, err.c_str());
+            return 1;
         }
         st.held = filled;
         if (filled == 0 || !st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
@@ -7320,6 +7341,7 @@ int main(int argc, char** argv) {
     }
     if (multi_gpu)
         std::fprintf(stderr, "xestrata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
+    startup_stage.release();
 
     std::array<strata::core::RemoteExperts, 3> remote_experts;
     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;

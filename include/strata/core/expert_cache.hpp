@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/core/expert_cache.hpp - R4: the VRAM-resident expert tier.
@@ -118,9 +119,16 @@ public:
     void set_max_piece(uint64_t bytes) { piece_max_ = bytes; }
     /// The first slot of the last piece (0: one allocation): the slots from it to the end lie back to back.
     int64_t last_piece_first() const { return last_piece_first_; }
+    /// Before `open`/`open_sized`: skip the initial full-arena memset(0) when the caller will immediately check
+    /// VRAM with `zero_arena()` or fill the slots from a startup profile (leaving any unfilled slots zeroed via
+    /// `zero_slot`).  Default false, so existing callers keep a zeroed arena on return from `open`.
+    void set_skip_initial_zero(bool skip) { skip_initial_zero_ = skip; }
+    bool skip_initial_zero() const { return skip_initial_zero_; }
+    /// Zeroes a single slot (fail-safe for slots left unfilled when `set_skip_initial_zero(true)` was active).
+    bool zero_slot(int32_t slot);
     /// Zeroes the whole arena as its layout needs: one allocation (and a virtual-memory range) in one memset, the
-    /// pieces each their own - they are not adjacent, and `alloc_pieces` has already zeroed them as it took them.
-    /// `open` leaves the arena zeroed; this is for a caller that re-checks the free VRAM once the slots are written.
+    /// pieces each their own - they are not adjacent, and `alloc_pieces` has already zeroed them as it took them
+    /// unless `set_skip_initial_zero(true)` deferred zeroing.
     bool zero_arena();
     void close();
 
@@ -258,6 +266,7 @@ private:
                       std::string& err);
     void start_tables(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes);
     uint64_t piece_max_ = 0;              ///< set_max_piece
+    bool skip_initial_zero_ = false;      ///< set_skip_initial_zero
     bool alloc_refused_ = false;          ///< the last open()'s failure was the allocation, not the pre-check
     std::vector<void*> pieces_;           ///< the pieces after the first (base_), when allocated in pieces
     std::vector<uint64_t> size_off_;      ///< in pieces: each slot's offset by size (off_ holds the addresses)
