@@ -3592,7 +3592,8 @@ class Vision:
                 pass
         return Path(tempfile.mkdtemp(prefix="xestrata-vision-"))
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False,
+                 async_start: bool = False):
         args = self.reader_args(cfg)
         self.label = vision_label(cfg)
         self.gpu_label = self.label
@@ -3618,6 +3619,10 @@ class Vision:
         self.proc: subprocess.Popen | None = None
         self.dead: str | None = None
         self.stopped = True                             # until _start: a lazy encoder starts with the model
+        self.timeouts = 0
+        self.restarts = 0
+        self._needs_restart = False
+        self._bg_ready: threading.Event | None = None
         self.lock = threading.RLock()
         self.cache_batches = 0
         self.cache: dict[str, tuple[Path, int]] = {}
@@ -3659,11 +3664,31 @@ class Vision:
         idle_s = cfg.get("elastic_idle_s")
         self.elastic_idle_s = 120.0 if (idle_s is None or idle_s in ("", "auto")) else max(0.0, float(idle_s))
         if not lazy and not self.elastic:
-            try:
-                self._start()
-            except (OSError, RuntimeError):
-                shutil.rmtree(self.dir, ignore_errors=True)
-                raise
+            if async_start:
+                self._bg_ready = threading.Event()
+                threading.Thread(target=self._bg_start, daemon=True, name="xestrata-vision-start").start()
+            else:
+                try:
+                    self._start()
+                except (OSError, RuntimeError):
+                    shutil.rmtree(self.dir, ignore_errors=True)
+                    raise
+
+    def _bg_start(self) -> None:
+        try:
+            self._start()
+        except (OSError, RuntimeError) as e:
+            if not self.dead:
+                self.dead = str(e)
+            print(f"[xestrata] images are off: {self.label}: {self.dead}", flush=True)
+        finally:
+            if self._bg_ready is not None:
+                self._bg_ready.set()
+
+    def _wait_async_start(self) -> None:
+        ev = getattr(self, "_bg_ready", None)
+        if ev is not None:
+            ev.wait()
 
     # What a picture may become when the config does not say (setup writes the same numbers, setup.VISION): an old,
     # hand-edited or migrated config without vision.max_tokens left the reader unclamped, and #3690 saw one picture
@@ -3914,6 +3939,9 @@ class Vision:
         """False after `unload` (and before a lazy encoder's first start): the next request starts it again.  An
         encoder that died or stopped answering stays marked dead (images off, with the reason) instead of being
         restarted at every request."""
+        ev = getattr(self, "_bg_ready", None)
+        if ev is not None and not ev.is_set():
+            return True
         return not self.stopped
 
     def unload(self):
@@ -3923,6 +3951,7 @@ class Vision:
     def restart(self):
         """Start the encoder again after an unload; the cache of encoded images is kept.  RuntimeError when it does
         not start (it is then marked dead, so images are off until the server restarts)."""
+        self._wait_async_start()
         if self.proc is not None:
             end_gpu_process(self.proc)
             self._close_stdin()
@@ -4254,6 +4283,7 @@ class Vision:
         return self._encode_normalized(data, keep=keep, detail=detail)
 
     def _encode_normalized(self, data: bytes, keep=(), detail: str | None = None) -> tuple[Path, int]:
+        self._wait_async_start()
         eff_max, eff_min = self.effective_budget(detail)
         kind = self.reader_kind()
         key, stem = self._cache_key(data, eff_max, eff_min, kind)
@@ -4262,6 +4292,15 @@ class Vision:
             if self._splice_hit(key, stem, kind):
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
                 return self.cache[key]
+            if getattr(self, "_needs_restart", False) and getattr(self, "spawn", None) is not None:
+                self._needs_restart = False
+                try:
+                    self._start()
+                    self.restarts = getattr(self, "restarts", 0) + 1
+                except (OSError, RuntimeError) as e:
+                    if not self.dead:
+                        self.dead = f"vision restart failed: {e}"
+                    raise ValueError("images are unavailable: " + self.dead) from None
             if self.dead:
                 raise ValueError("images are unavailable: " + self.dead)
             if self.proc is None or self.proc.stdin is None:   # an elastic encoder not started yet, or one unloaded
@@ -4295,8 +4334,15 @@ class Vision:
             finally:                                # #352: also when the encoder's pipe is gone
                 img.unlink(missing_ok=True)
             if line is None or line == "":
+                timed_out = line == ""
+                if timed_out:
+                    self.timeouts = getattr(self, "timeouts", 0) + 1
+                    with contextlib.suppress(OSError):
+                        out.unlink(missing_ok=True)
                 self._stop("the vision encoder stopped" if line is None else
                            "the vision encoder did not answer within %d s" % (VISION_ENCODE_S or 0))
+                if timed_out and getattr(self, "spawn", None) is not None:
+                    self._needs_restart = True
                 raise ValueError(f"the image could not be read: {self.dead}")
             line = line.strip()
             if not line.startswith("OK"):
@@ -4331,6 +4377,7 @@ class Vision:
                 stdout.close()
 
     def close(self):
+        self._wait_async_start()
         if self.proc is not None:
             self._end()
         self.stopped = True
@@ -6712,6 +6759,8 @@ class Service:
                       "encoder": vision.label,
                       "kind": vision.reader_kind() if hasattr(vision, "reader_kind") else "gpu",
                       "max_tokens": vision.max_tokens,
+                      "timeouts": getattr(vision, "timeouts", 0),
+                      "restarts": getattr(vision, "restarts", 0),
                       "error": getattr(vision, "dead", None) or self.vision_error, "fallback": self.vision_fallback},
                   "image_models": self.images.about() if self.images is not None else [],
                   **dict(getattr(self.engine, "info", {}) or {})}
@@ -7164,16 +7213,18 @@ class Service:
             except BaseException:
                 self._vision_release_if_immediate()
                 raise
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
+            # Encode on the GPU only while the engine is idle: the engine and a GPU image encoder must not contend on
+            # the GPU.  A resident non-elastic CPU encoder uses no GPU, so it can overlap with another request's GPU
+            # work outside self.fifo (serialized on self.vision.lock).
             cap = self._new_image_token_cap()
+            need_fifo = (getattr(self.vision, "elastic", False)
+                         or (self.vision.reader_kind() if hasattr(self.vision, "reader_kind") else "gpu") != "cpu")
+            turn_ctx = self._turn(cancel) if need_fifo else contextlib.nullcontext()
             t_vis = time.monotonic()
-            with self._turn(cancel), (self.vision.batch() if hasattr(self.vision, "batch")
-                                      else contextlib.nullcontext()):
+            with turn_ctx, (self.vision.batch() if hasattr(self.vision, "batch") else contextlib.nullcontext()):
                 try:
-                    if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images, details)):
+                    cached = hasattr(self.vision, "all_cached") and self.vision.all_cached(images, details)
+                    if need_fifo and not cached:
                         self._vision_up()
                     encoded = (self.vision.encode_all(images, cancel, details=details, max_new_tokens=cap)
                                if hasattr(self.vision, "encode_all")
@@ -7183,7 +7234,7 @@ class Service:
                     raise
                 finally:
                     self.last_image_at = time.time()
-                    if self._vision_release_immediately():
+                    if need_fifo and self._vision_release_immediately():
                         self._vision_release_locked("right after encoding")
             self.prep_timings.vision_ms = round((time.monotonic() - t_vis) * 1000.0, 2)
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
@@ -15278,8 +15329,10 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                 v_env = vcfg.get("env")
                 venv = ({**env, **{str(k): str(v) for k, v in v_env.items()}}
                         if isinstance(v_env, dict) else env)
+                async_vision = (not lazy and not vcfg["elastic"] and not vcfg.get("gpu")
+                                and envvars.get("VISION_SYNC_STARTUP", env=venv) != "1")
                 vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                                env=venv, lazy=lazy)
+                                env=venv, lazy=lazy, async_start=async_vision)
                 state["vision"] = vision
             except (OSError, RuntimeError) as e:        # the model still serves text
                 vision_error = f"{vision_label(vcfg)}: {e}"
