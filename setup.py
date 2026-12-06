@@ -174,6 +174,8 @@ HF_REVISIONS = {
     "MistVVK/Inkling-2-Mini-QSA-Twindex": "c1dc2f7445524b598d449518c62dfbe7bc2d0899",               # 2026-11-30
     "MistVVK/Qwen3.8-27B-QSA-Twindex": "9072443a1f261941faff8d25537d945c8ab35dcd",                  # 2026-11-30
     "MistVVK/Qwen4-35B-A3B-Twindex": "26aa7e89ab4a82a965426633b27b74f242f121f4",                    # 2026-12-04
+    # DFly2-KV Zero-KV speculative drafter packs (fetched to <data>/models/dfly2/)
+    "MistVVK/Qwen4-35B-A3B-DFly2": "4930b31a6959316b01f9e51ef1da87a4e3c918a6",                      # 2026-12-06
     # Inkling-2-Mini YASAKANI (.yskn v2) and Usuzumi-Inkling-2-Mini-A2.5B (v2)
     "yasakani-dev/Inkling-2-Mini-YASAKANI-quality": "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8",     # 2026-12-01
     "shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B": "3fa12ca9f75c409d6365290eb8732e6541528920",         # 2026-12-01
@@ -676,6 +678,15 @@ MODEL_TERMS: dict[str, dict] = {
         "texts": [
             ("hf:MistVVK/Qwen4-35B-A3B-Refusal-Removal",
              "aa759cd47ad47bbc7aca9540a781a3cb28508e5d", "LICENSE", 10280,
+             "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
+        ],
+    },
+    "MistVVK/Qwen4-35B-A3B-DFly2": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:MistVVK/Qwen4-35B-A3B-DFly2",
+             "4930b31a6959316b01f9e51ef1da87a4e3c918a6", "LICENSE", 10280,
              "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
         ],
     },
@@ -1868,6 +1879,7 @@ FAMILIES["qwen4-35b-a3b"] = {
                  "sha256": "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"},
     "mtp_dir": "mtp/rt-qwen4-35b-a3b",
     "dflash2": False,
+    "dfly2": "qwen4-35b-a3b",
     "profile": "expert-profile-qwen4-35b.bin",
     "pack_args": ["--compat-bf16"],
     "sha256": QWEN4_35B_SHARDS,
@@ -1972,6 +1984,7 @@ FAMILIES["qwen4-35b-a3b-atomicchat"] = {
     "mtp_gguf": FAMILIES["qwen4-35b-a3b"]["mtp_gguf"],
     "mtp_dir": "mtp/rt-qwen4-35b-a3b",
     "dflash2": False,
+    "dfly2": "qwen4-35b-a3b",
     "profile": "expert-profile-qwen4-35b.bin",
     "pack_args": ["--compat-bf16"],
     "sha256": QWEN4_35B_AD_SHARDS,
@@ -3442,6 +3455,18 @@ TWINDEX_FITS: dict[str, dict[str, Any]] = {
 for _tw in TWINDEX_FITS.values():
     REPO_PINS.setdefault(_tw["repo"], {})[_tw["file"]] = (_tw["size"], _tw["sha256"])
 
+# DFly2-KV Zero-KV speculative drafter runtime packs (DFY2 v1 Q8_0), fetched to <data>/models/dfly2/ for auto/dfly2.
+DFLY2_PACKS: dict[str, dict[str, Any]] = {
+    "qwen4-35b-a3b": {
+        "repo": "MistVVK/Qwen4-35B-A3B-DFly2",
+        "file": "qwen4-35b-a3b-dfly2.q8_0.pack",
+        "size": 338964736,
+        "sha256": "69f61b953ac81e626c6e84c95df310a94010bb54b92c3dd3ffa4ff0efb60a7f0",
+    },
+}
+for _df in DFLY2_PACKS.values():
+    REPO_PINS.setdefault(_df["repo"], {})[_df["file"]] = (_df["size"], _df["sha256"])
+
 LEGACY_ESP_NAME = "Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
 
 
@@ -3504,6 +3529,31 @@ def fetch_twindex(data: Path, key: str | None) -> Path | None:
         return dst
     except (SystemExit, OSError, Exception) as e:  # noqa: BLE001
         warn(f"Twindex fit {spec['file']} could not be fetched ({e}); native QSA will be used")
+        dst.unlink(missing_ok=True)
+        return None
+
+
+def fetch_dfly2(data: Path, key: str | None) -> Path | None:
+    """Download and verify the pinned DFly2-KV Q8_0 pack into <data>/models/dfly2/ (non-fatal on failure)."""
+    if not key or key not in DFLY2_PACKS:
+        return None
+    spec = DFLY2_PACKS[key]
+    dst = data / "models" / "dfly2" / spec["file"]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() and done(dst):
+        try:
+            verify_sha256(dst, spec["size"], spec["sha256"])
+            return dst
+        except SystemExit:
+            dst.unlink(missing_ok=True)
+    try:
+        download(hf(spec["repo"]) + spec["file"], dst, "DFly2-KV drafter pack (Q8_0, ~0.34 GB)")
+        verify_sha256(dst, spec["size"], spec["sha256"])
+        model_terms.fetch([spec["repo"]], say=warn, timeout=30, terms=MODEL_TERMS)
+        ok(f"DFly2-KV drafter ready: {dst.name}")
+        return dst
+    except (SystemExit, OSError, Exception) as e:  # noqa: BLE001
+        warn(f"DFly2-KV drafter {spec['file']} could not be fetched ({e}); the MTP layer continues")
         dst.unlink(missing_ok=True)
         return None
 
@@ -10362,7 +10412,7 @@ def saved_drafting(cfg_path: Path) -> str | None:
         v = json.loads(cfg_path.read_text(encoding="utf-8-sig")).get("drafting")
     except (OSError, ValueError, AttributeError):
         return None
-    return v if v in ("auto", "mtp", "dflash2", "off") else None
+    return v if v in ("auto", "mtp", "dflash2", "dfly2", "off") else None
 
 
 PLE_IO = ("auto", "direct", "ram")   # --ple-io: how the engine reads the n-gram table; auto lets setup choose (#49)
@@ -11848,8 +11898,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
             warn("the DFlash2 drafter is not on this PC (the download did not complete): the MTP layer continues")
             if drafting == "dflash2":
                 drafting = "mtp"
-    elif drafting == "dflash2":
-        drafting = "auto"   # no drafter for this model: the MTP layer, measured against none
+    elif drafting in ("dflash2", "dfly2"):
+        drafting = "auto"   # no block drafter for this model: the MTP layer, measured against none
     if (fam.get("name", "").startswith("inkling-2-mini") and not fam.get("yskn_v2")
             and drafting in ("auto", "dflash2") and not on_cpu):
         inkling_fetch_dflash2(models_dir, own=bool(a.gguf_dir))
@@ -12379,12 +12429,14 @@ OPTIONS = [
                      ["fr", "English, code and French"]],
             default=""),
     _option("drafting", "How the model guesses ahead (speculative decoding)",
-            "the drafter: auto = the model's MTP layer and, where the model has one, the DFlash2 block drafter "
-            "(fetched, ~0.5-0.8 GB packed); the engine measures them and no drafter at its start and keeps the "
-            "fastest (default), mtp = the MTP layer only, dflash2 = DFlash2 only, off = no drafter",
+            "the drafter: auto = the model's MTP layer and, where the model has one, the DFlash2 or DFly2-KV block "
+            "drafter (fetched, ~0.34-0.8 GB packed); the engine measures them and no drafter at its start and keeps "
+            "the fastest (default), mtp = the MTP layer only, dflash2 = DFlash2 only, dfly2 = DFly2-KV only "
+            "(Qwen4-35B-A3B), off = no drafter",
             choices=[["auto", "Auto: measured at each start, the fastest kept (recommended)"],
                      ["mtp", "The model's MTP layer only"],
                      ["dflash2", "DFlash2 only (Qwen3.8-Flash-Next, GLM-5.3-Flash, Qwen3.6-35B-A3B)"],
+                     ["dfly2", "DFly2-KV only (Qwen4-35B-A3B)"],
                      ["off", "Off: no speculative decoding"]],
             default="auto", when=["download"], question="How should the model guess ahead?"),
     _option("script-guard", "Other languages' characters in the answers, for every model (the thinking is left as "
@@ -14140,20 +14192,36 @@ def main() -> int:
     for line in draft_vocab_note(gpu_expert_vram(gpu), draft_vocab):   # #474: a recommendation, nothing changes
         say("  " + line)
 
-    # the DFlash2 block drafter: a pinned download packed on this PC (tools/dflash2_fetch.py), fetched for auto (the
-    # default) and dflash2. With auto the engine measures the MTP, DFlash2 and no drafter at its start and keeps the
-    # fastest, releasing the others (strata/spec/draft_probe.hpp): where the MTP wins (the B70 and the RTX 4070) the
-    # engine is as it is without the pack. A failed download leaves the MTP (auto measures it against no drafter).
+    # the block drafter: DFlash2 (Qwen3.8-Flash-Next, tools/dflash2_fetch.py) or DFly2-KV (Qwen4-35B-A3B, pinned Q8_0
+    # pack fetched into <data>/models/dfly2/), fetched for auto (the default) and the explicit block choice. With auto
+    # the engine measures the MTP, the block drafter and no drafter at its start and keeps the fastest, releasing the
+    # others (strata/spec/draft_probe.hpp). A failed download leaves the MTP (auto measures it against no drafter).
     drafting = getattr(a, "drafting", None) or saved_drafting(CONF / f"xestrata-{tag.lower()}.json") or "auto"
     df2_allowed = fam.get("dflash2", True) is not False
+    dfly2_key = fam.get("dfly2")
     df2_dir = data / "dflash2"
     df2_pack = df2_dir / "qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
-    if not df2_allowed:
+    dfly2_pack: Path | None = None
+    if dfly2_key:
         if drafting == "dflash2":
-            warn(f"{fam['title']} has no DFlash2 drafter; using its MTP draft layer instead")
+            warn(f"{fam['title']} uses DFly2-KV instead of DFlash2; using its MTP draft layer instead")
             drafting = "mtp"
-        have_df2_pack = False
+        if drafting in ("auto", "dfly2"):
+            say("  The DFly2-KV drafter (a second way to guess ahead, ~0.34 GB Q8_0) comes from")
+            say(f"  {DFLY2_PACKS[dfly2_key]['repo']} (Apache-2.0, derived from shisuiki/Qwen4-35B-A3B-DFly2).")
+            dfly2_pack = fetch_dfly2(data, dfly2_key)
+            if dfly2_pack is not None:
+                refresh_draft_vocab(dfly2_pack.parent, draft_vocab or "cjk")
+            elif drafting == "dfly2":
+                drafting = "mtp"
+    elif not df2_allowed:
+        if drafting in ("dflash2", "dfly2"):
+            warn(f"{fam['title']} has no {drafting} drafter; using its MTP draft layer instead")
+            drafting = "mtp"
     else:
+        if drafting == "dfly2":
+            warn(f"{fam['title']} has no DFly2-KV drafter; using its MTP draft layer instead")
+            drafting = "mtp"
         if drafting in ("auto", "dflash2"):
             say("  The DFlash2 drafter (a second way to guess ahead, ~0.5 GB packed) comes from")
             say("  incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0); it is packed on this PC.")
@@ -14183,14 +14251,17 @@ def main() -> int:
             "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5", "--mtp", str(rt),
             "--max-context", str(ctx)]
     df2_use = df2_pack if df2_pack.exists() else df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack"
+    block_use = dfly2_pack if dfly2_key else (df2_use if df2_allowed and df2_use.exists() else None)
     if drafting == "off":
         args += ["--draft", "off"]
+    elif drafting == "dfly2" and dfly2_pack is not None and dfly2_pack.exists():
+        args += ["--draft", "dfly2", "--draft-model", str(dfly2_pack), "--spec", "8"]   # the anchor + up to 7 drafts
     elif drafting == "dflash2" and df2_allowed and df2_use.exists():
         args += ["--draft", "dflash2", "--draft-model", str(df2_use), "--spec", "6"]   # the anchor + up to 7 drafts
     elif drafting == "auto":
         args += ["--draft", "auto"]
-        if df2_allowed and df2_use.exists():   # the engine measures DFlash2 against the MTP at its start
-            args += ["--draft-model", str(df2_use)]
+        if block_use is not None and block_use.exists():   # the engine measures block drafter vs MTP at its start
+            args += ["--draft-model", str(block_use)]
     elif drafting == "mtp":
         args += ["--draft", "mtp"]
     if scaling is not None:     # the resolved configuration: the explicit flags, or yarn and the derived factor

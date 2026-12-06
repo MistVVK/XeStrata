@@ -150,6 +150,7 @@
  "setup.draft-vocab.label": "Os tokens da camada de rascunho",
  "setup.drafting.choice.auto": "Auto: medido a cada início, o mais rápido fica (recomendado)",
  "setup.drafting.choice.dflash2": "Apenas DFlash2 (Qwen3.8-Flash-Next, GLM-5.3-Flash, Qwen3.6-35B-A3B)",
+ "setup.drafting.choice.dfly2": "Apenas DFly2-KV (Qwen4-35B-A3B)",
  "setup.drafting.choice.mtp": "A camada MTP do modelo",
  "setup.drafting.choice.off": "Desligado: sem decodificação especulativa",
  "setup.drafting.label": "Como o modelo antecipa (decodificação especulativa)",

@@ -150,6 +150,7 @@
  "setup.draft-vocab.label": "Die Token der Entwurfsschicht",
  "setup.drafting.choice.auto": "Auto: bei jedem Start gemessen, der schnellste bleibt (empfohlen)",
  "setup.drafting.choice.dflash2": "Nur DFlash2 (Qwen3.8-Flash-Next, GLM-5.3-Flash, Qwen3.6-35B-A3B)",
+ "setup.drafting.choice.dfly2": "Nur DFly2-KV (Qwen4-35B-A3B)",
  "setup.drafting.choice.mtp": "Die MTP-Schicht des Modells",
  "setup.drafting.choice.off": "Aus: kein spekulatives Dekodieren",
  "setup.drafting.label": "Wie das Modell vorausplant (spekulatives Dekodieren)",

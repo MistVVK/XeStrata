@@ -150,6 +150,7 @@
  "setup.draft-vocab.label": "Токены слоя черновика",
  "setup.drafting.choice.auto": "Авто: измеряется при каждом запуске, остаётся самый быстрый (рекомендуется)",
  "setup.drafting.choice.dflash2": "Только DFlash2 (Qwen3.8-Flash-Next, GLM-5.3-Flash, Qwen3.6-35B-A3B)",
+ "setup.drafting.choice.dfly2": "Только DFly2-KV (Qwen4-35B-A3B)",
  "setup.drafting.choice.mtp": "Слой MTP модели",
  "setup.drafting.choice.off": "Выкл.: без спекулятивного декодирования",
  "setup.drafting.label": "Как модель предугадывает (спекулятивное декодирование)",
