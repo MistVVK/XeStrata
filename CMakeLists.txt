@@ -637,6 +637,7 @@ if(STRATA_ENABLE_XE)
                                     src/core/tune_cache.cpp src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
                                     src/kernels/xe/mamba2.cpp
                                     src/kernels/xe/ernie5_5.cpp
+                                    src/kernels/xe/suzume.cpp
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp
                                     src/kernels/xe/dfly2.cpp src/kernels/xe/shead.cpp
                                     src/kernels/xe/rad_ops.cpp)
@@ -1875,6 +1876,9 @@ if(STRATA_ENABLE_XE)
     add_executable(ernie5_5_parity src/kernels/ernie5_5_parity.cpp)
     target_link_libraries(ernie5_5_parity PRIVATE strata_kernels)
     add_test(NAME ernie5_5_parity COMMAND ernie5_5_parity)
+    add_executable(suzume_parity src/kernels/suzume_parity.cpp)
+    target_link_libraries(suzume_parity PRIVATE strata_kernels)
+    add_test(NAME suzume_parity COMMAND suzume_parity)
     # the reads IGC 2.27 to 2.30 miscompile for Xe2 GPUs, through the runtime's workaround (AGENTS.md)
     add_executable(igc_gep_probe src/kernels/igc_gep_probe.cpp)
     target_link_libraries(igc_gep_probe PRIVATE strata_kernels)
