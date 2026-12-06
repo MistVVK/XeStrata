@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -223,15 +224,7 @@ inline uint32_t signed_bytes(uint32_t g, uint32_t m) { return (g ^ m) + (m & 0x0
     return get_int_from_table_16(q4, kvalues_iq4nl);
 #else
     const uint32_t u = (uint32_t) q4;
-    const uint32_t lo = (uint32_t) (uint8_t) kvalues_iq4nl[u & 0xFu] |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 8) & 0xFu] << 8) |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 16) & 0xFu] << 16) |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 24) & 0xFu] << 24);
-    const uint32_t hi = (uint32_t) (uint8_t) kvalues_iq4nl[(u >> 4) & 0xFu] |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 12) & 0xFu] << 8) |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 20) & 0xFu] << 16) |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 28) & 0xFu] << 24);
-    return {(int) lo, (int) hi};
+    return {(int) iq4nl_lut4(u & 0x0F0F0F0Fu), (int) iq4nl_lut4((u >> 4) & 0x0F0F0F0Fu)};
 #endif
 }
 // Scatter 4 high bits (b4 & 0xF) to bit 4 of each byte (0x10101010) using only full-rate shifts/masks (zero 32-bit mul).
