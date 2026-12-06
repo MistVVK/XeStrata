@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -432,6 +433,37 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     return true;
 }
 
+template<typename F1, typename F2>
+bool mmvq_pair2_impl(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out1,
+                     int ncols, void* stream, int n_out2) {
+    validate_shape(n_in, ncols, F1::DIV);
+    validate_shape(n_in, ncols, F2::DIV);
+    const int m2 = n_out2 > 0 ? n_out2 : n_out1;
+    if (n_out1 <= 0 || m2 <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(w1);
+    validate_pointer(w2);
+    validate_pointer(x_q8_1);
+    validate_pointer(y1);
+    validate_pointer(y2);
+    auto& q = validate_stream(stream);
+    if (ncols > 1 && !g_multi_exact) return false;
+    if (row_layout<F1>(q, stream, w1, x_q8_1, y1, n_in, n_out1) == 0 ||
+        row_layout<F2>(q, stream, w2, x_q8_1, y2, n_in, m2) == 0)
+        return false;
+    switch (ncols) {
+        case 1: launch_row_pair2<F1, F2, 1, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
+        case 2: launch_row_pair2<F1, F2, 2, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
+        case 3: launch_row_pair2<F1, F2, 3, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
+        case 4: launch_row_pair2<F1, F2, 4, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
+        case 5: launch_row_pair2<F1, F2, 5, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
+        case 6: launch_row_pair2<F1, F2, 6, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
+        case 7: launch_row_pair2<F1, F2, 7, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
+        case 8: launch_row_pair2<F1, F2, 8, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
+        default: return false;
+    }
+    return true;
+}
+
 // the i-quants', Q4_1's and Q5_1's bodies (iq_kernels.cpp), the arguments checked as the native bodies check theirs
 template<int TY>
 void iq_body(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -678,6 +710,37 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     case 142: return mmvq_pair<PQ20Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     default: return false;   // the K-quants' and i-quants' own kernels: two launches
     }
+}
+
+bool native_mmvq_pair2(int type1, const void* w1, int type2, const void* w2, const void* x_q8_1, float* y1, float* y2,
+                       int n_in, int n_out1, int ncols, void* stream, int n_out2) {
+    if (type1 == type2) return native_mmvq_pair(type1, w1, w2, x_q8_1, y1, y2, n_in, n_out1, ncols, stream, n_out2);
+    int m1 = n_out1, m2 = n_out2 > 0 ? n_out2 : n_out1;
+    // Canonicalize order (type1 < type2) by swapping operands so 6 template instantiations cover all 12 ordered pairs.
+    if (type1 > type2) {
+        std::swap(type1, type2);
+        std::swap(w1, w2);
+        std::swap(y1, y2);
+        std::swap(m1, m2);
+    }
+    if (type1 == 20 && type2 == 23)
+        return mmvq_pair2_impl<IQ4NLTraits, IQ4XSTraits>(w1, w2, x_q8_1, y1, y2, n_in, m1, ncols, stream, m2);
+    if (type1 == 20 && type2 == kNativeQ6KRows)
+        return native_q6_k_rows_ok(n_in) &&
+               mmvq_pair2_impl<IQ4NLTraits, Q6KRowTraits>(w1, w2, x_q8_1, y1, y2, n_in, m1, ncols, stream, m2);
+    if (type1 == 20 && type2 == kNativeQ8Rows)
+        return native_q8_0_rows_ok(n_in) &&
+               mmvq_pair2_impl<IQ4NLTraits, Q80RowTraits>(w1, w2, x_q8_1, y1, y2, n_in, m1, ncols, stream, m2);
+    if (type1 == 23 && type2 == kNativeQ6KRows)
+        return native_q6_k_rows_ok(n_in) &&
+               mmvq_pair2_impl<IQ4XSTraits, Q6KRowTraits>(w1, w2, x_q8_1, y1, y2, n_in, m1, ncols, stream, m2);
+    if (type1 == 23 && type2 == kNativeQ8Rows)
+        return native_q8_0_rows_ok(n_in) &&
+               mmvq_pair2_impl<IQ4XSTraits, Q80RowTraits>(w1, w2, x_q8_1, y1, y2, n_in, m1, ncols, stream, m2);
+    if (type1 == kNativeQ6KRows && type2 == kNativeQ8Rows)
+        return native_q6_k_rows_ok(n_in) && native_q8_0_rows_ok(n_in) &&
+               mmvq_pair2_impl<Q6KRowTraits, Q80RowTraits>(w1, w2, x_q8_1, y1, y2, n_in, m1, ncols, stream, m2);
+    return false;
 }
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

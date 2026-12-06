@@ -7394,9 +7394,9 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         } else {
             const bool paired = !attn_no_q8 && !iqr_attn && b.qkv.iq == nullptr && b.z.iq == nullptr &&
                                 b.qkv.yk == nullptr && b.z.yk == nullptr && b.qkv.hdmd_block == 0 &&
-                                b.z.hdmd_block == 0 && b.qkv.type == b.z.type && q8_in(b.qkv) &&
-                                k::native_mmvq_pair(b.qkv.type, b.qkv.data, b.z.data, xq_, qkv_buf, z_buf, (int) N,
-                                                    (int) C, T, cs, (int) ZV);
+                                b.z.hdmd_block == 0 && q8_in(b.qkv) && q8_in(b.z) &&
+                                k::native_mmvq_pair2(b.qkv.type, b.qkv.data, b.z.type, b.z.data, xq_, qkv_buf, z_buf,
+                                                     (int) N, (int) C, T, cs, (int) ZV);
             if (!paired) proj(b.qkv, hn_, qkv_buf, T, false);
             if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
             if (!paired) proj(b.z, hn_, z_buf, T, false);
@@ -7832,9 +7832,8 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             post_norm(false);
             k::hadamard_rows(hn_, hdmd_buf_, ffn_t, N, b.sh_gate.hdmd_block, b.sh_gate.hdmd_signs, cs);
             k::quantize_q8_1(hdmd_buf_, xq_, (int) N, ffn_t, k::Q81Rule::Decode, cs);
-            if (b.sh_gate.type != b.sh_up.type ||
-                !k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_, (int) N,
-                                     (int) FS, ffn_t, cs)) {
+            if (!k::native_mmvq_pair2(b.sh_gate.type, b.sh_gate.data, b.sh_up.type, b.sh_up.data, xq_, sh_gate_,
+                                      sh_up_, (int) N, (int) FS, ffn_t, cs)) {
                 k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, ffn_t, cs);
                 k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, ffn_t, cs);
             }
@@ -7909,9 +7908,8 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             if (b.gu_all.data != nullptr && ffn_t == 1) {   // plamo3's fused gate and up: one product for one row
                 k::native_mmvq(b.gu_all.type, b.gu_all.data, xq_, sh_gate_, (int) N, (int) (2 * FS), ffn_t, cs);
                 up = sh_gate_ + FS;
-            } else if (b.sh_gate.type != b.sh_up.type ||
-                       !k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_,
-                                            (int) N, (int) FS, ffn_t, cs)) {
+            } else if (!k::native_mmvq_pair2(b.sh_gate.type, b.sh_gate.data, b.sh_up.type, b.sh_up.data, xq_, sh_gate_,
+                                             sh_up_, (int) N, (int) FS, ffn_t, cs)) {
                 k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, ffn_t, cs);
                 k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, ffn_t, cs);
             }

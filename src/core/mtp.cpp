@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
@@ -998,7 +999,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         if (!attn_q8_fused) quantize_q8_1(mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
         const int kt = q8_type("self_attn.k_proj.weight"), vt = q8_type("self_attn.v_proj.weight");
         const void *kw = q8("self_attn.k_proj.weight"), *vw = q8("self_attn.v_proj.weight");
-        if (kt != vt || !native_mmvq_pair(kt, kw, vw, xq_, kcur_, vcur_, (int) N, (int) (NKV * HD), T, cs)) {
+        if (!native_mmvq_pair2(kt, kw, vt, vw, xq_, kcur_, vcur_, (int) N, (int) (NKV * HD), T, cs)) {
             native_mmvq(kt, kw, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
             native_mmvq(vt, vw, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         }

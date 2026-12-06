@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
@@ -1226,10 +1227,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                 df_side_[1]);
                 }
                 bool qkv_z_paired = false;
-                if (!br && wqkv->native_type == wg->native_type) {
-                    qkv_z_paired = native_mmvq_pair(wqkv->native_type, wqkv->native_data, wg->native_data, xq_,
-                                                    qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, (int) N, (int) C, n,
-                                                    cs, (int) ZV);
+                if (!br) {
+                    qkv_z_paired = native_mmvq_pair2(wqkv->native_type, wqkv->native_data, wg->native_type,
+                                                     wg->native_data, xq_, qkv + (size_t) tb * C, z_ + (size_t) tb * ZV,
+                                                     (int) N, (int) C, n, cs, (int) ZV);
                 }
                 if (!qkv_z_paired)
                     native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
@@ -1437,11 +1438,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
-                // K and V in one launch where the pair's layout applies (each row's bits unchanged; the GDN layers' qkv
-                // and gate are of different types in the packs, so they stay two launches)
-                if (wk->native_type != wv->native_type ||
-                    !native_mmvq_pair(wk->native_type, wk->native_data, wv->native_data, xq_, kcur_ + tb * NKV * HD,
-                                      vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs)) {
+                // K and V in one launch where the pair's layout applies (including heterogeneous quant pairs)
+                if (!native_mmvq_pair2(wk->native_type, wk->native_data, wv->native_type, wv->native_data, xq_,
+                                       kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs)) {
                     native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
                     native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
                 }

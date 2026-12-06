@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #pragma once
@@ -71,6 +72,11 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 /// that layout does not apply.
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream, int n_out2 = 0);
+/// native_mmvq of two matrices that may carry different quantization types over the same activations in one launch
+/// (each sub-group runs one matrix's exact row dot, so every output is bit-identical to two separate calls).
+/// Delegates to `native_mmvq_pair` when `type1 == type2`; returns false without launching if the pair is unsupported.
+bool native_mmvq_pair2(int type1, const void* w1, int type2, const void* w2, const void* x_q8_1, float* y1, float* y2,
+                       int n_in, int n_out1, int ncols, void* stream, int n_out2 = 0);
 /// Times the two layouts of native_mmvq's rows (a sub-group a row, a work-group a row) for this matrix on the stream's
 /// GPU and keeps the faster for every product of its format and shape there (native_mmvq_pair's too).  A shape not
 /// tuned is timed on its first product outside a graph's capture, or, first met in a capture, takes the fixed rule;
