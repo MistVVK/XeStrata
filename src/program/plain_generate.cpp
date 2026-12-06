@@ -38,6 +38,7 @@
 #include "strata/core/script_guard.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dfly2.hpp"
 #include "strata/core/bdraft2_runner.hpp"
 #include "strata/core/rad_dflash2_runner.hpp"
 #include "strata/core/window_rows.hpp"
@@ -1508,6 +1509,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::string ids;
             for (size_t i = 0; i < prompt.size(); ++i) ids += (i ? "," : "") + std::to_string(prompt[i]);
             const std::vector<int> plan = strata::spec::DraftProbe::plan((int) probe_arms.size());
+            // Warm up any secondary block drafter before timed runs so kernel auto-tuning and wider verify graph
+            // capture never skew the first counted run.
+            for (size_t ai = 1; ai < probe_arms.size(); ++ai) {
+                const strata::spec::ProbeArm& a = probe_arms[ai];
+                if (a.drafter != strata::spec::Drafter::Df2) continue;
+                probe_lines.push_back("GEN " + std::to_string(strata::spec::kProbeWarmTokens) + " ckpt=0 draft=" +
+                                      strata::spec::drafter_name(a.drafter) + " spec=" + std::to_string(a.spec) +
+                                      " probe=" + std::to_string(-(3 + (int) ai)) + " " + ids);
+                break;
+            }
             for (int k : plan) {
                 const strata::spec::ProbeArm& a = probe_arms[(size_t) std::max(k, 0)];
                 probe_lines.push_back("GEN " + std::to_string(k < 0 ? strata::spec::kProbeWarmTokens
@@ -1884,15 +1895,18 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (intra_hybrid_on) intra_switch.reset(req_df2, model.spec().n_expert > 0);
         bool cur_df2 = req_df2;
         double last_d2_ms = 0.0;
-        if (dr.loaded && dr.is_bdraft && probe_running && req_probe >= -1) {
-            const auto& arm = probe_arms[(size_t) std::max(req_probe, 0)];
+        const int probe_arm_i = req_probe <= -3 ? -(req_probe + 3) : std::max(req_probe, 0);
+        const bool probe_has_arm = probe_running && req_probe != -2 && probe_arm_i >= 0 &&
+                                   (size_t) probe_arm_i < probe_arms.size();
+        if (dr.loaded && dr.is_bdraft && probe_has_arm) {
+            const auto& arm = probe_arms[(size_t) probe_arm_i];
             if (arm.drafter == strata::spec::Drafter::Bdraft2) dr.bdraft.set_probe_shead(arm.shead);
         }
         const int64_t df2_short0 = dr.df2.rounds_short, df2_wide0 = dr.df2.rounds_wide;
-        const bool req_static = req_df2 && !dr.is_block_drafter() && (probe_running && req_probe >= -1
-            ? probe_arms[(size_t) std::max(req_probe, 0)].static_table : static_selected);
-        const int req_block = probe_running && req_probe >= -1
-            ? probe_arms[(size_t) std::max(req_probe, 0)].block : block_selected;
+        const bool req_static = req_df2 && !dr.is_block_drafter() && (probe_has_arm
+            ? probe_arms[(size_t) probe_arm_i].static_table : static_selected);
+        const int req_block = probe_has_arm
+            ? probe_arms[(size_t) probe_arm_i].block : block_selected;
         // The same speed learner that chooses a drafter also compares the two DFlash2 block shapes per round.
         strata::spec::DrafterPolicy block_policy(1.01, 1);
         Clock::time_point d2_started;
@@ -4310,6 +4324,11 @@ int plain_main(int argc, char** argv) {
                 : (strata::core::RadDflash2Runner::has_drafter(opt.gguf) ? opt.gguf : std::string());
         const bool is_ink2_drafter =
             !draft_path.empty() && strata::yskn::probe_kind(draft_path) == strata::yskn::ModelKind::Inkling2Drafter;
+        if (opt.draft == "dfly2" || strata::core::Dfly2Drafter::is_dfly2_pack(draft_path)) {
+            std::fprintf(stderr, "xestrata (%s): DFly2-KV (DFY2) drafters are supported only on qwen4exp models\n",
+                         arch.c_str());
+            return 2;
+        }
         const bool want = !is_ernie_arch(arch) && !is_ink2_drafter && (opt.draft == "dflash2" || opt.draft == "auto") &&
                           !draft_path.empty() && opt.split_at.empty() && !opt.split_auto &&
                           opt.batch_slots == 0 && !opt.cpu;
