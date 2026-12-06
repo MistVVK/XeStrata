@@ -62,6 +62,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <typeindex>
 
 namespace strata::kernels {
@@ -714,6 +715,56 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 29: iq_body<29>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type " + std::to_string(ggml_type));
     }
+}
+
+bool native_mmvq_indexed_supported(int ggml_type) noexcept {
+    switch (ggml_type) {
+    case 2: case 6: case 8: case 20: case 10: case 11: case 12: case 13: case 14:
+    case kNativeQ6KRows: case kNativeQ8Rows: case 23: case 42: case 142:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool native_mmvq_indexed(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                         int n_in, int n_cand, const int32_t* cand, const int32_t* vocab_map, void* stream) {
+    if (!native_mmvq_indexed_supported(ggml_type)) return false;
+    if (n_cand <= 0) return true;
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_pointer(cand);
+    auto& q = validate_stream(stream);
+    auto fire = [&](auto tag) {
+        using F = typename decltype(tag)::type;
+        validate_shape(n_in, 1, F::DIV);
+        launch_row_indexed<F, 8>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+    };
+    switch (ggml_type) {
+    case 2: fire(std::type_identity<Q40Traits>{}); break;
+    case 6: fire(std::type_identity<Q50Traits>{}); break;
+    case 8: fire(std::type_identity<Q80Traits>{}); break;
+    case 20: fire(std::type_identity<IQ4NLTraits>{}); break;
+    case 10: fire(std::type_identity<Q2KTraits>{}); break;
+    case 11: fire(std::type_identity<Q3KTraits>{}); break;
+    case 12: fire(std::type_identity<Q4KTraits>{}); break;
+    case 13: fire(std::type_identity<Q5KTraits>{}); break;
+    case 14: fire(std::type_identity<Q6KTraits>{}); break;
+    case kNativeQ6KRows:
+        if (!native_q6_k_rows_ok(n_in)) throw std::invalid_argument("Q6_K rows need an even number of blocks per row");
+        fire(std::type_identity<Q6KRowTraits>{});
+        break;
+    case kNativeQ8Rows:
+        if (!native_q8_0_rows_ok(n_in)) throw std::invalid_argument("Q8_0 rows need an even number of blocks per row");
+        fire(std::type_identity<Q80RowTraits>{});
+        break;
+    case 23: fire(std::type_identity<IQ4XSTraits>{}); break;
+    case 42: fire(std::type_identity<Q20Traits>{}); break;
+    case 142: fire(std::type_identity<PQ20Traits>{}); break;
+    default: return false;
+    }
+    return true;
 }
 
 void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, void* stream, int regions,

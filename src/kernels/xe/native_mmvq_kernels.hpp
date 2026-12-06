@@ -830,6 +830,47 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
     });
 }
 
+// Single-column indexed row MMVQ: reads candidate rows directly from the full weight table via `cand` (and optional
+// `vocab_map`), eliminating the intermediate `gather_rows` copy for 2-stage exact sketch LM heads.
+template<typename F, int RPG>
+sycl::event launch_row_indexed(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_cand,
+                               const int32_t* cand, const int32_t* vocab_map) {
+    static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const std::size_t groups = (std::size_t(n_cand) + RPG - 1) / RPG;
+    return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) sg.get_local_linear_id();
+        const int out_row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
+        if (out_row >= n_cand) return;
+        const int cid = cand[out_row];
+        if (cid < 0) {
+            if (lane == 0) y[out_row] = 0.0f;
+            return;
+        }
+        const int src_row = vocab_map != nullptr ? vocab_map[cid] : cid;
+        const auto* w = static_cast<const typename F::Block*>(weights);
+        const int blocks_per_row = n_in / F::DIV;
+        const int kqs = F::kqs(lane);
+        constexpr bool kStreamW = true;
+        float tmp = 0.0f;
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+            typename F::W wv;
+            if constexpr (requires { F::template load_row<kStreamW>; })
+                wv = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), src_row, kbx, blocks_per_row, kqs);
+            else
+                wv = F::template load<kStreamW>(w + std::size_t(src_row) * blocks_per_row + kbx, kqs);
+            if constexpr (requires { F::template apply<kStreamW>; })
+                tmp += F::template apply<kStreamW>(wv, x + std::size_t(kbx) * F::KBY, kqs);
+            else
+                tmp += F::apply(wv, x + std::size_t(kbx) * F::KBY, kqs);
+        }
+        const float s = warp_sum(sg, tmp);
+        if (lane == 0) y[out_row] = s;
+    });
+}
+
 // Interleaved 2-row per sub-group layout (G1): each sub-group computes two consecutive output rows in a single K
 // pass, loading the activation x (and Q4_K/Q5_K min-term sum s2) once per block and sharing it across both rows.
 // Each row accumulates the exact same block sequence and xor reduction as launch_row (bit-exact with 1-row/SG).

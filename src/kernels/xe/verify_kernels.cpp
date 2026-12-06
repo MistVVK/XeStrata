@@ -1391,7 +1391,8 @@ void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, 
     done(stream, e, "copy_row_to_first");
 }
 
-void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
+void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream,
+                 const int32_t* id_map) {
     // the widest element the row size divides into (16, 4 or 1 bytes): a Q6_K head row of 2560 values is 2100 bytes
     auto launch = [&](auto elem) {
         using E = decltype(elem);
@@ -1401,7 +1402,8 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
         const long long total = (long long) n * row_e;
         return Q(stream).parallel_for(sycl::range<1>((size_t) total), [=](sycl::id<1> id) {
             const long long i = (long long) id[0], r = i / row_e, o = i - r * row_e;
-            const long long at = ids[r];   // -1: no row (topk's mark for a slot it could not fill), zeros
+            const long long raw = ids[r];   // -1: no row (topk's mark for a slot it could not fill), zeros
+            const long long at = raw >= 0 ? (id_map != nullptr ? (long long) id_map[raw] : raw) : -1;
             d[i] = at >= 0 ? s[at * row_e + o] : E{};
         });
     };

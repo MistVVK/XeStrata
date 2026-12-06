@@ -88,9 +88,12 @@ void sketch_stratified_topk(const float* stratum_scores, const uint16_t* res_nor
 /// Stage 2: exact block argmax + softmax probability over the `n_cand` verified real lm_head logits `cand_logits`.
 /// Ties break by lowest candidate index `cand_ids[i]`. Maps the winning index through `vocab_map` when non-null.
 /// When `part_bounds` and `out_certified` are non-null, sets *out_certified = 1 iff exact max >= max(part_bounds).
+/// When `mapped_id` / `mapped_prob` are non-null (mapped host staging), mirrors the result with a system-scope release
+/// store to `mapped_id` after `mapped_prob` so the host can poll without a per-slot stream_sync.
 void sketch_exact_argmax_prob(const float* cand_logits, const int32_t* cand_ids, const int32_t* vocab_map, int n_cand,
                               const float* part_bounds, int n_strata, int32_t* out_id, float* out_prob,
-                              int32_t* out_certified, void* stream);
+                              int32_t* out_certified, void* stream,
+                              int32_t* mapped_id = nullptr, float* mapped_prob = nullptr);
 
 /// Unstratifes stratum_scores[p * stride + idx] -> out[idx * kSketchStrata + p] for callers inspecting full logits.
 void sketch_scatter_stratum_scores(const float* stratum_scores, int64_t n_out, int64_t stride, float* out,

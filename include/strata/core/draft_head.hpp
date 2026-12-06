@@ -34,6 +34,9 @@ public:
 
     /// The tokens of the file at `path` (0 when there is none), for planning the VRAM before it is loaded.
     static int64_t file_tokens(const std::string& path);
+    /// Reads `path`'s ids below `n_vocab` and uploads only the int32 id table to device (no gathered weight copy).
+    /// Used when a sketch or quantized draft head gathers candidate rows directly from `head_rows` via `id_map`.
+    bool load_ids(const std::string& path, int64_t n_vocab, const char* who, std::string& err);
     /// Reads `path`'s ids below `n_vocab` and gathers their `row_bytes` rows of `head_rows` (device) into VRAM.
     /// False (and `err`) when they do not fit, after a hint of the smaller subsets setup ships; true with size() 0
     /// when the file has no usable id (`who` names the engine in the lines).
@@ -115,6 +118,10 @@ private:
 class DraftHeadSketch {
 public:
     using Exact = DraftHeadInt2::Exact;
+    /// Optional indexed exact verifier: computes `out[r] = dot(head_rows[vocab_map ? vocab_map[cand[r]] : cand[r]], x)`
+    /// directly without materializing a `gather_rows` copy in VRAM. Returns true if handled.
+    using ExactIndexed = std::function<bool(const uint8_t* head_rows, const int32_t* cand, const int32_t* vocab_map,
+                                            int n_cand, float* out, void* stream)>;
 
     static constexpr int64_t kMinVocab = 65536;
 
@@ -133,6 +140,11 @@ public:
     /// Builds the stratum-major 1-bit sign+scale sketch (or rank-64 INT8 fallback) + FP16 residual bounds from host rows.
     bool build(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row,
                size_t exact_row_bytes, std::string& err);
+    /// Builds directly from a device LM head table `head_rows_dev` in bounded chunks through pinned host memory.
+    /// When `subset_ids_dev` is non-null, gathers those `n_rows` subset rows on the fly without allocating a
+    /// full-precision DraftSubset weight copy in VRAM or host RAM.
+    bool build_from_device(int type, const void* head_rows_dev, size_t exact_row_bytes, int64_t n_rows, int n_in,
+                           const int32_t* subset_ids_dev, void* stream, std::string& err);
     bool built() const { return codes_i1_ != nullptr || codes_ != nullptr; }
     bool is_i1() const { return use_i1_; }
     uint64_t bytes() const { return bytes_; }
@@ -142,25 +154,32 @@ public:
 
     /// Fast graph-capturable 2-stage greedy pick: produces exact candidate argmax `out_id` (mapped through `vocab_map`
     /// when non-null) and exact softmax probability `out_prob` over all `num_candidates()` verified rows.
+    /// When `head_is_full_vocab` is true and `vocab_map` is non-null, gathers candidate rows directly from the full
+    /// target LM head `head_rows` via `vocab_map[cand[i]]` without needing a contiguous subset copy in VRAM.
     void greedy_pick(const float* x, const uint8_t* head_rows, const Exact& exact, const int32_t* vocab_map,
-                     int32_t* out_id, float* out_prob, void* stream, bool compute_bounds = false) const;
+                     int32_t* out_id, float* out_prob, void* stream, bool compute_bounds = false,
+                     bool head_is_full_vocab = false, const ExactIndexed& exact_indexed = {},
+                     int32_t* mapped_id = nullptr, float* mapped_prob = nullptr) const;
 
     /// Full-logits form (populates `out[0..n_rows)` with sketch scores and scatters all verified exact logits over
     /// them), for diagnostics (`XESTRATA_MTP_TOP2=1`) or callers requiring a full logit vector.
     void logits(const float* x, const uint8_t* head_rows, const Exact& exact, float* out, void* stream,
-                const int32_t* pos = nullptr) const;
+                const int32_t* pos = nullptr, const int32_t* vocab_map = nullptr,
+                bool head_is_full_vocab = false, const ExactIndexed& exact_indexed = {}) const;
 
     /// Host-callable 100% mathematically certified exact greedy argmax: runs `greedy_pick` with Cauchy-Schwarz bounds
     /// and invokes `full_exact` if the exactness certificate did not clear every partition.
     bool exact_greedy_verified(const float* x, const uint8_t* head_rows, const Exact& exact,
                                const std::function<void(int32_t*, float*, void*)>& full_greedy,
                                const int32_t* vocab_map, int32_t* out_id, float* out_prob, void* stream,
-                               bool* used_fallback = nullptr) const;
+                               bool* used_fallback = nullptr, bool head_is_full_vocab = false,
+                               const ExactIndexed& exact_indexed = {}) const;
 
     /// Benchmarks `greedy_pick` vs `full_greedy` on `stream` after warm-up; respects XESTRATA_DRAFT_SKETCH=0|1.
     bool choose(const float* x, const uint8_t* head_rows, const Exact& exact,
                 const std::function<void(int32_t*, float*, void*)>& full_greedy, const int32_t* vocab_map,
-                int32_t* out_id, float* out_prob, void* stream, const char* who);
+                int32_t* out_id, float* out_prob, void* stream, const char* who,
+                bool head_is_full_vocab = false, const ExactIndexed& exact_indexed = {});
 
 private:
     uint16_t* codes_i1_ = nullptr;      // [64, stride, n_in / 16] 1-bit sign words (stratum-major)

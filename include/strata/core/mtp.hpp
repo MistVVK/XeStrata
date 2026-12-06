@@ -81,6 +81,10 @@ public:
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     uint64_t vram_bytes() const { return vram_; }
+    /// Device bytes reclaimed when releasing this drafter (`keep_kv` keeps only the K/V state for saved sessions).
+    uint64_t releasable_vram_bytes(bool keep_kv) const {
+        return keep_kv && vram_ > kv_vram_bytes_ ? vram_ - kv_vram_bytes_ : vram_;
+    }
     /// The 512 routed experts moved from VRAM to pinned host memory, which the drafter's kernels read in place (the
     /// few a draft routes to): a card the expert cache would otherwise leave short (generate's cache sizing).  Fails,
     /// leaving them where they are, where this GPU's kernels cannot read host memory or none can be pinned.  The slot
@@ -252,6 +256,7 @@ private:
     std::vector<float> lg_host_;
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
+    uint64_t kv_vram_bytes_ = 0;
     strata::gpu::Stream cs_ = nullptr;
     strata::gpu::Stream side_ = nullptr;   ///< the shared expert's branch of the draft graphs
     strata::gpu::Graph* prefill_exec_[9] = {};

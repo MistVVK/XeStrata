@@ -455,6 +455,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     qsa_set_kv_hybrid(kv_hybrid_was);
     qsa_state_zero(st_, g, nullptr);
     strata::gpu::device_sync();
+    kv_vram_bytes_ = sb;
     vram_ += sb;
 
     // ---- buffers
@@ -852,6 +853,10 @@ bool MtpDrafter::setup_sketch(const uint8_t* host_rows) {
     const DraftHeadSketch::Exact exact = [this, type, N](const uint8_t* r, int n, float* y, void* s) {
         native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
     };
+    const DraftHeadSketch::ExactIndexed exact_idx = [this, type, N](const uint8_t* w, const int32_t* cand,
+                                                                    const int32_t* vmap, int n, float* y, void* s) {
+        return native_mmvq_indexed(type, w, xq_, y, (int) N, n, cand, vmap, s);
+    };
     const auto full_greedy = [this, type, N, rows, nv, sub](int32_t* out_id, float* out_p, void* s) {
         native_mmvq(type, rows, xq_, head_logits_, (int) N, (int) nv, 1, s);
         SamplerParams sp;
@@ -865,7 +870,8 @@ bool MtpDrafter::setup_sketch(const uint8_t* host_rows) {
     bool on = false;
     if (s != nullptr && strata::gpu::memset(sample_, 0, (size_t) N * sizeof(float))) {
         quantize_q8_1(sample_, xq_, (int) N, 1, Q81Rule::Decode, s);
-        on = h->choose(sample_, rows, exact, full_greedy, sub ? dvocab_ : nullptr, out_ids_, probs_, s, "xestrata mtp");
+        on = h->choose(sample_, rows, exact, full_greedy, sub ? dvocab_ : nullptr, out_ids_, probs_, s, "xestrata mtp",
+                       false, exact_idx);
     }
     if (s != nullptr) strata::gpu::stream_destroy(s);
     if (!on) return false;
@@ -1180,11 +1186,17 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             const DraftHeadSketch::Exact exact = [this, type, N](const uint8_t* r, int n, float* y, void* s) {
                 native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
             };
+            const DraftHeadSketch::ExactIndexed exact_idx = [this, type, N](const uint8_t* w, const int32_t* cand,
+                                                                            const int32_t* vmap, int n, float* y,
+                                                                            void* s) {
+                return native_mmvq_indexed(type, w, xq_, y, (int) N, n, cand, vmap, s);
+            };
             if (!top2_env()) {
-                sketch_->greedy_pick(sample_, rows, exact, sub ? dvocab_ : nullptr, out_ids_, probs_, cs, false);
+                sketch_->greedy_pick(sample_, rows, exact, sub ? dvocab_ : nullptr, out_ids_, probs_, cs, false, false,
+                                     exact_idx);
                 return true;
             }
-            sketch_->logits(sample_, rows, exact, head_logits_, cs, pos);
+            sketch_->logits(sample_, rows, exact, head_logits_, cs, pos, nullptr, false, exact_idx);
         } else if (int2_ != nullptr && T == 1 && !coupled_rec_) {   // the head at 2 bits, its best rows taken again from the head
             const int type = head_->type();
             int2_->logits(sample_, (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights()),

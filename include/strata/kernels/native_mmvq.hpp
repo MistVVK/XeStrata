@@ -82,6 +82,16 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, void* stream, int regions = 0,
                       const void* const* region_ptrs = nullptr, const uint64_t* region_bytes = nullptr);
 
+/// True when `native_mmvq_indexed` can compute single-column dot products directly on gathered candidate rows of
+/// `ggml_type` without materializing a contiguous `gather_rows` copy in VRAM.
+bool native_mmvq_indexed_supported(int ggml_type) noexcept;
+
+/// Single-column indexed MMVQ: computes `y[r] = dot(W[src_row], x_q8_1)` for `r in [0, n_cand)`, where
+/// `src_row = vocab_map ? vocab_map[cand[r]] : cand[r]` (negative `cand[r]` writes 0). Returns false if `ggml_type`
+/// is not supported by the direct indexed path (caller falls back to `gather_rows` + `native_mmvq`).
+bool native_mmvq_indexed(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                         int n_in, int n_cand, const int32_t* cand, const int32_t* vocab_map, void* stream);
+
 // Q6_K with each row's blocks split into four arrays: the row's ql (128 bytes a block), then its qh (64), its
 // scales (16) and its d (2), each in block order.  A Q6_K block is 210 bytes, so in GGUF order every other block
 // starts on a two-byte boundary and each 32-bit weight load becomes two 16-bit ones; split, every load is aligned
