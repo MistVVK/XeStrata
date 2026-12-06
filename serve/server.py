@@ -126,6 +126,18 @@ from serve.line_process import end_gpu_process, popen  # noqa: E402
 
 KEEP_CKPT_KEY = "_xestrata_keep_ckpt"  # internal: keep the slot's prompt-end checkpoint on a later pass (ckpt=0)
 
+
+def normalize_tools(tools):
+    """Recursively key-sort dicts inside a tool list (preserving list order) for stable prefix-cache keys."""
+    def norm(v):
+        if isinstance(v, dict):
+            return {k: norm(v[k]) for k in sorted(v, key=str)}
+        if isinstance(v, list):
+            return [norm(x) for x in v]
+        return v
+    return norm(tools) if tools else tools
+
+
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 
@@ -5610,6 +5622,7 @@ class Service:
         self.anthropic_think_unasked = False              # #278: "anthropic_thinking": "model" -> True
         # on unless the config's "tool_call_recovery" is false: tool calls in forms next to the template's
         self.tool_call_recovery = True
+        self.normalize_tools = False
         # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
         self.undeclared_tool_calls = "text"
         self.images: Any = None                           # serve/images.py's ImageModels when the config has "images"
@@ -6826,6 +6839,8 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if tools and getattr(self, "normalize_tools", False):
+            tools = normalize_tools(tools)
         if getattr(self.template, "ernie5_5", False):
             segs = getattr(self.template, "segments")(messages, tools=tools, **kwargs)
             e_prompt, e_plain = self.tok.segments_prompt(segs)
@@ -15446,6 +15461,7 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         raise SystemExit(f"[xestrata] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
     svc.anthropic_think_unasked = mode == "model"
     svc.tool_call_recovery = tool_call_recovery_setting(cfg)
+    svc.normalize_tools = cfg.get("normalize_tools") is True
     svc.undeclared_tool_calls = undeclared_tool_calls_setting(cfg)
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):

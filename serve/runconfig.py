@@ -58,6 +58,8 @@ EDITABLE = [
     ("aliases", "names", "Other model names the server lists and answers to (comma-separated)"),
     ("idle_unload_s", "num>=0", "Unload the model after this many seconds without requests (0 or empty: never)"),
     ("prevent_sleep", "bool", "Keep Windows awake while a request runs (Windows only; ignored elsewhere)"),
+    ("normalize_tools", "bool",
+     "Recursively sort tool-definition dictionary keys before prompt rendering for stable prefix-cache hits"),
     ("lazy_load", "bool", "Start without loading the model; the first request loads it (text only)"),
     ("engine_silence_s", "num>=0",
      "End a request when the engine says nothing for this long (default 300 s, 0 = wait)"),
