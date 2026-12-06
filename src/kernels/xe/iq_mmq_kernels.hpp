@@ -1314,6 +1314,8 @@ struct Kernel {
         const int lane = (int) sg.get_local_linear_id();
         constexpr int lanes = NSG * SG;
         const int rs = sgid / NT * TPS * IM, cs = sgid % NT * IN;   // the sub-group's first row and column in the tile
+        // A sub-group whose rows all lie past the expert's still participates in SLM loads and barriers, skipping MADs.
+        const bool active_sg = (m0 + rs < rows);
         const uint8_t* wx = wtab != nullptr ? wtab[e] + woff : w + (size_t) e * expert_bytes;
         const auto base = lm.template get_multi_ptr<sycl::access::decorated::no>();
         const auto ap = local_as<int8_t>(base + A_OFF);
@@ -1330,6 +1332,13 @@ struct Kernel {
             for (int t = 0; t < TPS; ++t)
                 for (int i = 0; i < IM; ++i) acc[t][i] = 0.0f;
         mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, IN> ci;
+        constexpr bool kSuperBlock = [] {
+            if constexpr (requires { Dec<TY>::QK; }) return Dec<TY>::QK >= 256;
+            else return false;
+        }();
+        constexpr bool kPreloadB = (IS == 1 && kSuperBlock && !FX && !MIN && !EP);
+        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, IK, IN, mx::layout::ext_intel_packed>
+            bms[kPreloadB ? NB : 1];
         [[maybe_unused]] int32_t isum[FX ? TPS : 1][IM];
         [[maybe_unused]] int64_t acc64[FX ? TPS : 1][IM];
         [[maybe_unused]] Top* ta = local_as<Top>(base + FX_OFF).get();
@@ -1344,8 +1353,8 @@ struct Kernel {
         }
 
         const int64_t kb = K / 32;   // activation scales a row
-        for (int64_t k0 = ks * kspan; k0 < sycl::min(K, (ks + 1) * kspan); k0 += KC) {
-            sycl::group_barrier(it.get_group());   // the last step's tiles are read
+        const int64_t k_end = sycl::min(K, (ks + 1) * kspan);
+        for (int64_t k0 = ks * kspan; k0 < k_end; k0 += KC) {
             const bool last = TAIL && k0 + KC > K;   // TAIL: a last step past K, zeros past it
             for (int v = lid; v < WM * (KC / 16); v += lanes) {
                 const int rr = v / (KC / 16), c = v % (KC / 16) * 16;
@@ -1373,7 +1382,7 @@ struct Kernel {
                 // blocks of one output (their reads of the weights side by side) on Xe2's 16-lane tiles: B70, 16 rows
                 // an expert, Ornith Q4_K_M 228 -> 190 us; the 64-row tile was 3% slower that way, and the A380's
                 // 8-lane 16-row tile 6-23% slower
-                constexpr bool by_block = IS == 1 && WN * NB >= 4 * lanes;
+                constexpr bool by_block = IS == 1 && (WN * NB >= 4 * lanes || kPreloadB);
                 const int nn = by_block ? v / NB : v % WN, b = by_block ? v % NB : v / WN;
                 const int64_t wr = wrow(n0, nn);
                 const bool in_n = !ntail || wr < n_out;
@@ -1386,51 +1395,59 @@ struct Kernel {
                 if constexpr (MIN || FXH) wml[b * WN + nn] = d.m;
             }
             sycl::group_barrier(it.get_group());
-            for (int b = 0; b < NB; ++b) {
-                mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, IK, IN, mx::layout::ext_intel_packed> bm;
-                mx::joint_matrix_load(sg, bm, bp + static_cast<int>(b * 8 * ldbv + cs * 4), ldbv);
-                for (int h = 0; h < (HALF ? 2 : 1); ++h) {
-                    const float ws = wsl[(2 * b + h) * WN + cs + lane];   // this lane's column's
-                    for (int t = 0; t < TPS; ++t) {
-                        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, IM, IK, mx::layout::row_major> a;
-                        mx::joint_matrix_load(sg, a, ap + static_cast<int>((h * WM + rs + t * IM) * LDA + b * 32), LDA);
-                        mx::joint_matrix_fill(sg, ci, 0);
-                        mx::joint_matrix_mad(sg, ci, a, bm, ci);
-                        const float* xr = xsl + static_cast<ptrdiff_t>(b * WM + rs + t * IM);
-                        int i = 0;
-                        if constexpr (FX) {   // ws: the lane's column's integer scale
-                            const int32_t cw = (int32_t) ws;
-                            mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
-                                isum[t][i] += cw * c;
-                                ++i;
-                            });
-                        } else {
-                            // the int32 sum converted by one instruction (exact_float's two are for NVIDIA's slow
-                            // conversion) and added in one fma: B70, Ornith Q4_K_M at 256 rows an expert 988 -> 898 us
-                            mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
-                                acc[t][i] = sycl::fma(ws * xr[i], static_cast<float>(c), acc[t][i]);
-                                ++i;
-                            });
+            if (active_sg) {
+                if constexpr (kPreloadB) {
+#pragma unroll
+                    for (int b = 0; b < NB; ++b)
+                        mx::joint_matrix_load(sg, bms[b], bp + static_cast<int>(b * 8 * ldbv + cs * 4), ldbv);
+                }
+                for (int b = 0; b < NB; ++b) {
+                    if constexpr (!kPreloadB)
+                        mx::joint_matrix_load(sg, bms[0], bp + static_cast<int>(b * 8 * ldbv + cs * 4), ldbv);
+                    for (int h = 0; h < (HALF ? 2 : 1); ++h) {
+                        const float ws = wsl[(2 * b + h) * WN + cs + lane];   // this lane's column's
+                        for (int t = 0; t < TPS; ++t) {
+                            mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, IM, IK, mx::layout::row_major> a;
+                            mx::joint_matrix_load(sg, a, ap + static_cast<int>((h * WM + rs + t * IM) * LDA + b * 32), LDA);
+                            mx::joint_matrix_fill(sg, ci, 0);
+                            mx::joint_matrix_mad(sg, ci, a, bms[kPreloadB ? b : 0], ci);
+                            const float* xr = xsl + static_cast<ptrdiff_t>(b * WM + rs + t * IM);
+                            int i = 0;
+                            if constexpr (FX) {   // ws: the lane's column's integer scale
+                                const int32_t cw = (int32_t) ws;
+                                mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
+                                    isum[t][i] += cw * c;
+                                    ++i;
+                                });
+                            } else {
+                                // the int32 sum converted by one instruction (exact_float's two are for NVIDIA's slow
+                                // conversion) and added in one fma: B70, Ornith Q4_K_M at 256 rows an expert 988 -> 898 us
+                                mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
+                                    acc[t][i] = sycl::fma(ws * xr[i], static_cast<float>(c), acc[t][i]);
+                                    ++i;
+                                });
+                            }
                         }
                     }
-                }
-                if constexpr (FX)
-                    if ((k0 / 32 + b) % FXG == FXG - 1) {   // into int64 (lane: column, element i: row)
-                        [[maybe_unused]] const float wd = fx_wd(wsl, wml, b, cs + lane);
-                        [[maybe_unused]] const Top twl = tw[cs + lane];
+                    if constexpr (FX)
+                        if ((k0 / 32 + b) % FXG == FXG - 1) {   // into int64 (lane: column, element i: row)
+                            [[maybe_unused]] const float wd = fx_wd(wsl, wml, b, cs + lane);
+                            [[maybe_unused]] const Top twl = tw[cs + lane];
+                            for (int t = 0; t < TPS; ++t)
+                                for (int i = 0; i < IM; ++i) {
+                                    const int rr = rs + t * IM + i;
+                                    acc64[t][i] += (int64_t) fx_a(xsl[b * WM + rr], wd, ta[rr] + twl) * isum[t][i];
+                                    isum[t][i] = 0;
+                                }
+                        }
+                    if constexpr (MIN) {   // less the weights' min of the lane's column times each row's sum
+                        const float wmn = wml[b * WN + cs + lane];
                         for (int t = 0; t < TPS; ++t)
-                            for (int i = 0; i < IM; ++i) {
-                                const int rr = rs + t * IM + i;
-                                acc64[t][i] += (int64_t) fx_a(xsl[b * WM + rr], wd, ta[rr] + twl) * isum[t][i];
-                                isum[t][i] = 0;
-                            }
+                            for (int i = 0; i < IM; ++i) acc[t][i] -= wmn * xul[b * WM + rs + t * IM + i];
                     }
-                if constexpr (MIN) {   // less the weights' min of the lane's column times each row's sum
-                    const float wmn = wml[b * WN + cs + lane];
-                    for (int t = 0; t < TPS; ++t)
-                        for (int i = 0; i < IM; ++i) acc[t][i] -= wmn * xul[b * WM + rs + t * IM + i];
                 }
             }
+            if (k0 + KC < k_end) sycl::group_barrier(it.get_group());
         }
         ep_barrier(it);
         for (int t = 0; t < TPS; ++t)
