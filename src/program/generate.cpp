@@ -3594,14 +3594,23 @@ int main(int argc, char** argv) {
             o.spec = strata::core::window_rows_cap();
         }
     }
+    // Measured across Intel Arc Pro B70, AMD RX 9060 XT, and NVIDIA RTX 4070: DFly2-KV's sequential per-slot
+    // correction + >4-row verify step peaks at 4 on B70 (157.7 vs 142.8 tok/s at 8) and RX 9060 XT (96.3 vs 92.6
+    // at 8), and at 6 on RTX 4070 (104.5 vs 101.1 at 4, 103.7 at 8). Under --serve --spec auto with probe enabled,
+    // reserve 6 so DraftProbe measures 4 vs 6; otherwise default to 4 (explicit --spec N always stays N).
     if ((o.draft == "auto" || o.draft == "dfly2") && !o.draft_model.empty() &&
         strata::core::Dfly2Drafter::is_dfly2_pack(o.draft_model) && o.spec_auto &&
         o.batch == 0 && o.pipeline_windows < 2) {
         strata::core::Dfly2Drafter::PackShape shape;
         std::string why;
-        if (strata::core::Dfly2Drafter::read_shape(o.draft_model, shape, why) && shape.block_size > o.spec) {
-            if (o.mtp_max_t == 0 && o.spec > 0) o.mtp_max_t = o.spec;
-            o.spec = std::min(shape.block_size, spec_row_cap);
+        if (strata::core::Dfly2Drafter::read_shape(o.draft_model, shape, why)) {
+            const int target = (o.serve && strata::spec::probe_enabled())
+                                   ? std::min({shape.block_size, 6, spec_row_cap})
+                                   : std::min({shape.block_size, 4, spec_row_cap});
+            if (target > o.spec) {
+                if (o.mtp_max_t == 0 && o.spec > 0) o.mtp_max_t = o.spec;
+                o.spec = target;
+            }
         }
     }
     // the MTP's own windows stay at 8 rows (its draft layer's kernels are the narrow window's); a lookup or DFlash2
@@ -11474,6 +11483,7 @@ int main(int argc, char** argv) {
                 }
                 drafting_off = keep == strata::spec::Drafter::None && !loop_bypass_keeps_mtp;
                 if (keep == strata::spec::Drafter::Mtp && v.spec > 0 && v.spec != S_mtp) spec_cap = v.spec;
+                else if (keep == strata::spec::Drafter::Df2 && dfly2_mode && v.spec > 0 && v.spec != S) spec_cap = v.spec;
                 if (df2_loaded && !dfly2_mode) {   // it stays: the prompt path's taps for the whole window
                     std::string e;
                     if (!sp.set_tap_rows(2048, e)) {
@@ -11667,7 +11677,9 @@ int main(int argc, char** argv) {
                                                              (dfly2_mode || S < strata::kernels::kWindowMaxT) ? 0
                                                                  : strata::core::wide_window() == strata::core::WideWindow::On ? 1
                                                                  : strata::core::wide_window() == strata::core::WideWindow::Auto ? 2 : 0,
-                                                             static_mode == 1);
+                                                             static_mode == 1, /*dspark=*/false, /*dspark_spec=*/8,
+                                                             /*bdraft2=*/false, /*bdraft2_spec=*/8, /*bdraft_shead=*/false,
+                                                             /*df2_narrow_auto=*/dfly2_mode && o.spec_auto);
             }
             std::vector<int32_t> prompt;
             if (probe_arms.size() >= 2) {
@@ -13449,7 +13461,7 @@ int main(int argc, char** argv) {
             double last_neural_draft_ms = 0.0;
             std::vector<int32_t> copy64_buf((size_t) strata::spec::SuffixDrafter::kMaxCopyDrafts + 1, 0);
             // the windows this request checks: the measurement's arm, else the window the measurement kept
-            const int req_cap = req_spec_cap > 0 ? req_spec_cap : req_df2 ? 0 : spec_cap;
+            const int req_cap = req_spec_cap > 0 ? req_spec_cap : (req_df2 && !dfly2_mode) ? 0 : spec_cap;
             const int S_r = req_cap > 0 ? std::min(S, req_cap) : S, S_mtp_r = std::min(S_mtp, S_r);
             if (use_mtp && req_mtp)
                 mtp.set_max_drafts(req_cap > 0 ? S_mtp_r - 1 : mtp_drafts0);
@@ -15779,8 +15791,9 @@ int main(int argc, char** argv) {
                 strata::spec::HybridDraftController::Decision hdec;
                 hdec.window_rows = T;
                 bool used_hybrid_copy = false;
+                const int S_req = (dfly2_mode && req_cap > 0) ? S_r : S;
                 if (copy_edit_on && !first_window) {
-                    ce = copy_edit.propose(S - 1, strata::spec::kWideCopyMaxTokens - 1);
+                    ce = copy_edit.propose(S_req - 1, strata::spec::kWideCopyMaxTokens - 1);
                 }
                 if (o.suffix_draft > 0 && !first_window) {
                     copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
@@ -15835,7 +15848,7 @@ int main(int argc, char** argv) {
                         int cand_k = k;
                         int cand_m = sfx_match;
                         if (!ce.tokens.empty() && (ce.is_edit || ce.match_len > sfx_match || k == 0)) {
-                            cand_k = std::min((int) ce.tokens.size(), S - 1);
+                            cand_k = std::min((int) ce.tokens.size(), S_req - 1);
                             std::copy_n(ce.tokens.begin(), cand_k, sbuf.begin());
                             cand_m = ce.match_len;
                             used_ce = true;
@@ -15843,7 +15856,7 @@ int main(int argc, char** argv) {
                         if (cand_k > 0 && (ce.is_edit || (!cur_mtp && !cur_df2) || !neural_ran_this_round ||
                                            sbuf[0] == drafts[0])) {
                             if (ce.is_edit) {
-                                T = std::min(S, cand_k + 1);
+                                T = std::min(S_req, cand_k + 1);
                                 from_sfx = true;
                                 sfx_match = cand_m;
                             } else {
@@ -15855,11 +15868,11 @@ int main(int argc, char** argv) {
                 } else if (copy_edit_on && !first_window && !ce.tokens.empty() &&
                            (ce.is_edit || (!cur_mtp && !cur_df2) || !neural_ran_this_round ||
                             ce.tokens[0] == drafts[0])) {
-                    const int cand_k = std::min((int) ce.tokens.size(), S - 1);
+                    const int cand_k = std::min((int) ce.tokens.size(), S_req - 1);
                     std::copy_n(ce.tokens.begin(), cand_k, sbuf.begin());
                     used_ce = true;
                     if (ce.is_edit) {
-                        T = std::min(S, cand_k + 1);
+                        T = std::min(S_req, cand_k + 1);
                         from_sfx = true;
                         sfx_match = ce.match_len;
                     } else {
@@ -15869,11 +15882,11 @@ int main(int argc, char** argv) {
                 }
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S_req) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
-                                                                 std::min(o.lookup_chain, S - T), o.lookup_chain_min,
+                                                                 std::min(o.lookup_chain, S_req - T), o.lookup_chain_min,
                                                                  cbuf.data(), &cm, &csrc);
                     // the policy keeps the chained tokens that pay at this machine's measured window costs
                     if (chain_n > 0 && !chain_fixed) {
@@ -15882,8 +15895,8 @@ int main(int argc, char** argv) {
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
                     }
                 }
-                if (ngram_on && chain_n == 0 && !first_window && !from_sfx && T < S) {
-                    chain_n = ngram_chain.propose_after(drafts.data(), T - 1, std::min(o.ngram_chain, S - T),
+                if (ngram_on && chain_n == 0 && !first_window && !from_sfx && T < S_req) {
+                    chain_n = ngram_chain.propose_after(drafts.data(), T - 1, std::min(o.ngram_chain, S_req - T),
                                                         cbuf.data(), &cm);
                 }
                 if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_now)) {   // the window ends at the adaptive tier's next position
@@ -15995,10 +16008,10 @@ int main(int argc, char** argv) {
                     strata::spec::OmegaTreeBuilder::enabled() && ver.tree_verify_supported() &&
                     p + 2 <= o.max_context && max_new - produced_n > 1) {
                     const int room_d = (int) std::min<int64_t>(o.max_context - p - 1, max_new - produced_n - 1);
-                    const int tree_cap = std::min(S, (int) (o.max_context - p));
+                    const int tree_cap = std::min(S_req, (int) (o.max_context - p));
                     if (req_sp.greedy) {
                         const int32_t* alt = (!ce.tokens.empty()) ? ce.tokens.data() : nullptr;
-                        const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), S - 1) : 0;
+                        const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), S_req - 1) : 0;
                         omega.build(omega_tree, x, window.data() + 1, T - 1, dprob.data(), alt, n_alt,
                                     tree_cap, room_d);
                         ver.set_draft_dists(nullptr, 0);

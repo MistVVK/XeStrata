@@ -252,7 +252,9 @@ private:
     double mtp_tokens(int t) const;
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
     double draft_q(float p) const;         // a draft's acceptance, from its probability and the calibration
+    double draft_q_at(float p, int depth) const;   // per-depth calibrated acceptance (empirical-Bayes to global)
     double draft_q_mean() const;           // the mean acceptance of a tested draft
+    double draft_q_mean_at(int depth) const;       // per-depth mean conditional acceptance (for mtp_extend)
     bool mtp_step_pays(int t, double held, double q, double expected) const;
     bool explore_probe() const;            // 0.4% exploration probe to avoid censored-bandit narrow-width lock-in
     void observe_spec_rate(int t, int accepted, double round_ms);
@@ -287,6 +289,7 @@ private:
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};   // the round each size was last measured
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
     double dq_ok_ = 0, dq_p_ = 0, dq_n_ = 0;               // MTP drafts tested: accepted, their probabilities, count
+    std::array<double, kMaxT> dq_ok_d_{}, dq_p_d_{}, dq_n_d_{};   // per-slot-depth calibration (decayed when tested)
     bool fixed_ = false;                                   // set_fixed_costs / use_table: no round time changes a cost
     bool calib_on_ = false, calib_dirty_ = false;
     bool passive_ = false;                                 // start_passive: no learned table before the take-over

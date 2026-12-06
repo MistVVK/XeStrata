@@ -41,6 +41,7 @@ constexpr double kSoloGuardFloor = 0.99;    // retreat to Solo (T=1) when specul
 constexpr double kSoloGuardMinRounds = 8.0; // speculative rounds required before the Solo guard can engage
 constexpr int kExplorePeriod = 250;         // 0.4% (1/250) periodic +1 probe against censored-bandit narrow lock-in
 constexpr double kMonoBlendPriorN = 6.0;    // prior sample weight for parametric model vs per-width EWMA
+constexpr double kDepthPriorN = 3.0;        // empirical-Bayes prior weight toward global calibration per draft depth
 constexpr double kMonoHuberFloorMs = 0.25;  // minimum Huber residual clip (ms)
 constexpr double kMonoHuberRel = 0.35;      // relative Huber residual clip (fraction of predicted ms)
 
@@ -649,7 +650,27 @@ double DraftPolicy::draft_q(float p) const {
     return std::clamp((double) p * calib, 0.0, 1.0);
 }
 
+double DraftPolicy::draft_q_at(float p, int depth) const {
+    const double global_calib = (dq_ok_ + kPriorN * kDraftPrior) / (dq_p_ + kPriorN * kDraftPrior);
+    double calib = global_calib;
+    if (depth >= 0 && depth < kMaxT && dq_n_d_[(size_t) depth] > 0.0) {
+        const double prior_p = kDepthPriorN * kDraftPrior;
+        calib = (dq_ok_d_[(size_t) depth] + prior_p * global_calib) /
+                (dq_p_d_[(size_t) depth] + prior_p);
+    }
+    return std::clamp((double) p * calib, 0.0, 1.0);
+}
+
 double DraftPolicy::draft_q_mean() const { return (dq_ok_ + kPriorN * kDraftPrior) / (dq_n_ + kPriorN); }
+
+double DraftPolicy::draft_q_mean_at(int depth) const {
+    const double global_mean = draft_q_mean();
+    if (depth >= 0 && depth < kMaxT && dq_n_d_[(size_t) depth] > 0.0) {
+        return (dq_ok_d_[(size_t) depth] + kDepthPriorN * global_mean) /
+               (dq_n_d_[(size_t) depth] + kDepthPriorN);
+    }
+    return global_mean;
+}
 
 // A window of t tokens, expecting `expected` committed tokens, whose drafts hold with probability `held`: does one
 // more draft of acceptance q raise its tokens per ms?  Yes when the marginal tokens over the marginal ms beat the
@@ -682,18 +703,18 @@ bool DraftPolicy::mtp_step_pays(int t, double held, double q, double expected) c
 int DraftPolicy::mtp_window(const float* probs, int max_t) const {
     max_t = std::clamp(max_t, 1, max_t_);
     if (solo_guarded()) {
-        return (explore_probe() && max_t >= 2 && draft_q(probs[0]) > 0.0) ? 2 : 1;
+        return (explore_probe() && max_t >= 2 && draft_q_at(probs[0], 0) > 0.0) ? 2 : 1;
     }
     int t = 1;
     double held = 1.0, expected = 1.0;
     while (t < max_t) {
-        const double q = draft_q(probs[t - 1]);
+        const double q = draft_q_at(probs[t - 1], t - 1);
         if (q <= 0.0 || !mtp_step_pays(t, held, q, expected)) break;
         expected += held * q;
         held *= q;
         ++t;
     }
-    if (t < max_t && explore_probe() && draft_q(probs[t - 1]) > 0.0) ++t;
+    if (t < max_t && explore_probe() && draft_q_at(probs[t - 1], t - 1) > 0.0) ++t;
     return t;
 }
 
@@ -705,13 +726,14 @@ bool DraftPolicy::mtp_extend(const float* probs, int n, int max_t) const {
     }
     double held = 1.0, expected = 1.0;
     for (int t = 1; t <= n; ++t) {   // the drafts made must pay first, each at its own probability
-        const double q = draft_q(probs[t - 1]);
+        const double q = draft_q_at(probs[t - 1], t - 1);
         if (q <= 0.0 || !mtp_step_pays(t, held, q, expected)) return false;
         expected += held * q;
         held *= q;
     }
-    if (mtp_step_pays(n + 1, held, draft_q_mean(), expected)) return true;
-    return explore_probe() && draft_q_mean() > 0.0;
+    const double next_q = draft_q_mean_at(n);
+    if (mtp_step_pays(n + 1, held, next_q, expected)) return true;
+    return explore_probe() && next_q > 0.0;
 }
 
 void DraftPolicy::observe_mtp_drafts(const float* probs, int t, int accepted) {
@@ -719,9 +741,18 @@ void DraftPolicy::observe_mtp_drafts(const float* probs, int t, int accepted) {
     dq_p_ *= kDecay;
     dq_n_ *= kDecay;
     for (int d = 0; d < t - 1 && d <= accepted; ++d) {   // tested: reached while the drafts before it held
+        const double pd = std::clamp((double) probs[d], 0.0, 1.0);
+        const double ok = d < accepted ? 1.0 : 0.0;
         dq_n_ += 1.0;
-        dq_p_ += std::clamp((double) probs[d], 0.0, 1.0);
-        dq_ok_ += d < accepted ? 1.0 : 0.0;
+        dq_p_ += pd;
+        dq_ok_ += ok;
+        if (d < kMaxT) {
+            // Decay per-depth counts only when that depth is reached, so deeper block-drafter slots (d >= 3)
+            // retain their learned conditional calibration instead of decaying back to the shallow-slot prior.
+            dq_ok_d_[(size_t) d] = dq_ok_d_[(size_t) d] * kDecay + ok;
+            dq_p_d_[(size_t) d] = dq_p_d_[(size_t) d] * kDecay + pd;
+            dq_n_d_[(size_t) d] = dq_n_d_[(size_t) d] * kDecay + 1.0;
+        }
     }
 }
 

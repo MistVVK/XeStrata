@@ -69,7 +69,8 @@ public:
     static std::vector<ProbeArm> arms(bool mtp, bool df2, bool none_ok, int spec, bool spec_auto, int df2_spec,
                                       bool static_available = false, int wide_mode = 0, bool static_forced = false,
                                       bool dspark = false, int dspark_spec = 8,
-                                      bool bdraft2 = false, int bdraft2_spec = 8, bool bdraft_shead = false);
+                                      bool bdraft2 = false, int bdraft2_spec = 8, bool bdraft_shead = false,
+                                      bool df2_narrow_auto = false);
 
     /// The runs in the order they are made: each arm `rounds` times, interleaved (a b c a b c), after one warm-up
     /// run of the first arm (index -1 in the plan: not counted).

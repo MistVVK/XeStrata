@@ -30,7 +30,8 @@ const char* drafter_name(Drafter d) {
 
 std::vector<ProbeArm> DraftProbe::arms(bool mtp, bool df2, bool none_ok, int spec, bool spec_auto, int df2_spec,
                                        bool static_available, int wide_mode, bool static_forced, bool dspark,
-                                       int dspark_spec, bool bdraft2, int bdraft2_spec, bool bdraft_shead) {
+                                       int dspark_spec, bool bdraft2, int bdraft2_spec, bool bdraft_shead,
+                                       bool df2_narrow_auto) {
     std::vector<ProbeArm> a;
     if (mtp) {
         a.push_back({Drafter::Mtp, spec});
@@ -43,8 +44,21 @@ std::vector<ProbeArm> DraftProbe::arms(bool mtp, bool df2, bool none_ok, int spe
         const int last = wide_mode == 2 && df2_spec >= kernels::kWindowMaxT ? 2 : first;
         for (int block = first; block <= last; ++block) {
             const int cap = block == 0 ? std::min(df2_spec, kernels::kVerifyNarrowT) : df2_spec;
-            if (!static_forced) a.push_back({Drafter::Df2, cap, false, block});
-            if (static_available || static_forced) a.push_back({Drafter::Df2, cap, true, block});
+            if (df2_narrow_auto && block == 0 && cap > 4) {
+                // Sequential block drafters (DFly2-KV) pay per-slot correction and steeper >4-row verify costs on some
+                // GPUs: probe the 4-token cap first alongside the wider cap (as MTP probes 4 and 2).
+                if (!static_forced) {
+                    a.push_back({Drafter::Df2, 4, false, block});
+                    a.push_back({Drafter::Df2, cap, false, block});
+                }
+                if (static_available || static_forced) {
+                    a.push_back({Drafter::Df2, 4, true, block});
+                    a.push_back({Drafter::Df2, cap, true, block});
+                }
+            } else {
+                if (!static_forced) a.push_back({Drafter::Df2, cap, false, block});
+                if (static_available || static_forced) a.push_back({Drafter::Df2, cap, true, block});
+            }
         }
     }
     if (bdraft2) {
