@@ -215,7 +215,7 @@ void dfly2_dual_rms_quant(const float* a, const float* gamma_a, const float* b, 
     const int n_blks = n / 32;
     auto e = q.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> red(8, hd);
-        hd.parallel_for(sycl::nd_range<1>(2 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        hd.parallel_for(sycl::nd_range<1>((size_t) 2 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int half_id = (int) it.get_group(0);   // 0 = a -> cat[0..n), 1 = b -> cat[n..2n)
             const int tid = (int) it.get_local_id(0);

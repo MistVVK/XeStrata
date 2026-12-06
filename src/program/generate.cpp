@@ -11482,8 +11482,10 @@ int main(int argc, char** argv) {
                     }
                 }
                 drafting_off = keep == strata::spec::Drafter::None && !loop_bypass_keeps_mtp;
-                if (keep == strata::spec::Drafter::Mtp && v.spec > 0 && v.spec != S_mtp) spec_cap = v.spec;
-                else if (keep == strata::spec::Drafter::Df2 && dfly2_mode && v.spec > 0 && v.spec != S) spec_cap = v.spec;
+                if (((keep == strata::spec::Drafter::Mtp && v.spec != S_mtp) ||
+                     (keep == strata::spec::Drafter::Df2 && dfly2_mode && v.spec != S)) &&
+                    v.spec > 0)
+                    spec_cap = v.spec;
                 if (df2_loaded && !dfly2_mode) {   // it stays: the prompt path's taps for the whole window
                     std::string e;
                     if (!sp.set_tap_rows(2048, e)) {

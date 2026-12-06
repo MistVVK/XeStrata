@@ -109,26 +109,31 @@ bool parse_header(std::FILE* f, const std::string& path, Dfly2Drafter::PackShape
             ls >> key;
             std::getline(ls, val);
             while (!val.empty() && val.front() == ' ') val.erase(val.begin());
-            if (key == "hidden_size") shape.hidden = std::atoi(val.c_str());
-            else if (key == "intermediate_size") shape.intermediate = std::atoi(val.c_str());
-            else if (key == "num_hidden_layers") shape.layers = std::atoi(val.c_str());
-            else if (key == "num_attention_heads") shape.n_head = std::atoi(val.c_str());
-            else if (key == "num_key_value_heads") shape.n_kv = std::atoi(val.c_str());
-            else if (key == "head_dim") shape.head_dim = std::atoi(val.c_str());
-            else if (key == "rotary_dim") shape.rotary_dim = std::atoi(val.c_str());
+            auto parse_i32 = [](const std::string& s) -> int {
+                char* end = nullptr;
+                const long v = std::strtol(s.c_str(), &end, 10);
+                return (end != s.c_str()) ? (int) v : 0;
+            };
+            if (key == "hidden_size") shape.hidden = parse_i32(val);
+            else if (key == "intermediate_size") shape.intermediate = parse_i32(val);
+            else if (key == "num_hidden_layers") shape.layers = parse_i32(val);
+            else if (key == "num_attention_heads") shape.n_head = parse_i32(val);
+            else if (key == "num_key_value_heads") shape.n_kv = parse_i32(val);
+            else if (key == "head_dim") shape.head_dim = parse_i32(val);
+            else if (key == "rotary_dim") shape.rotary_dim = parse_i32(val);
             else if (key == "rope_theta") shape.rope_theta = std::strtod(val.c_str(), nullptr);
             else if (key == "rms_norm_eps") shape.rms_norm_eps = std::strtof(val.c_str(), nullptr);
             else if (key == "vocab_size") shape.vocab = std::strtoll(val.c_str(), nullptr, 10);
             else if (key == "mask_token_id") shape.mask_token_id = (int32_t) std::strtol(val.c_str(), nullptr, 10);
-            else if (key == "block_size") shape.block_size = std::atoi(val.c_str());
-            else if (key == "hidden_correction_intermediate_size") shape.hc_intermediate = std::atoi(val.c_str());
+            else if (key == "block_size") shape.block_size = parse_i32(val);
+            else if (key == "hidden_correction_intermediate_size") shape.hc_intermediate = parse_i32(val);
             else if (key == "target_kv_layers") {
                 if (!parse_csv_ints(val, shape.target_kv_layers)) {
                     err = "dfly2: bad target_kv_layers in " + path;
                     return false;
                 }
             } else if (key == "norm_unit_offset") {
-                norm_folded = (std::atoi(val.c_str()) == 1);
+                norm_folded = (parse_i32(val) == 1);
             } else if (key == "weight_dtype") {
                 shape.weight_dtype = val;
             }
@@ -137,13 +142,19 @@ bool parse_header(std::FILE* f, const std::string& path, Dfly2Drafter::PackShape
             int64_t rows = 0, cols = 0;
             uint64_t off = 0, bytes = 0;
             if (!(ls >> name >> dtype >> rows >> cols >> off >> bytes)) {
-                err = "dfly2: malformed tensor line in " + path + ": " + line;
+                err.assign("dfly2: malformed tensor line in ");
+                err += path;
+                err += ": ";
+                err += line;
                 return false;
             }
             total_bytes = std::max(total_bytes, off + bytes);
             if (tensors != nullptr) tensors->emplace_back(name, dtype, rows, cols, off, bytes);
         } else {
-            err = "dfly2: unknown index line in " + path + ": " + line;
+            err.assign("dfly2: unknown index line in ");
+            err += path;
+            err += ": ";
+            err += line;
             return false;
         }
     }
@@ -353,7 +364,7 @@ bool Dfly2Drafter::load(const std::string& path, int device, std::string& err) {
             release();
             return false;
         }
-        if (t.dtype == "q8_0" && can_split_hc && is_hc_split_tensor(t.name) && t.cols == 2 * shape_.hidden) {
+        if (t.dtype == "q8_0" && can_split_hc && is_hc_split_tensor(t.name) && t.cols == 2 * (int64_t) shape_.hidden) {
             // Split each [rows, 2*N] Q8_0 matrix at column N (exact multiple of 32-elem Q8_0 blocks) into
             // tiled W_h [rows, N] + tiled W_e [rows, N] in-place inside `blob_ + t.off` (0 extra VRAM).
             const int64_t half_cols = shape_.hidden;
@@ -507,7 +518,7 @@ bool Dfly2Drafter::resolve_weights(std::string& err) {
         !get_mat("hidden_correction.attention.k_blk_proj.weight", NKV * HD, 2 * N, hc_k_blk_proj_) ||
         !get_mat("hidden_correction.attention.v_blk_proj.weight", NKV * HD, 2 * N, hc_v_blk_proj_) ||
         !get_f32("hidden_correction.attention.k_blk_norm.weight", HD, 1, hc_k_blk_norm_) ||
-        !get_bf16("hidden_correction.attention.block_gate.weight", NH, 2 * N, hc_blk_gate_w_))
+        !get_bf16("hidden_correction.attention.block_gate.weight", NH, 2 * (int64_t) N, hc_blk_gate_w_))
         return false;
 
     if (hc_split_q8_) {
@@ -653,7 +664,7 @@ uint64_t Dfly2Drafter::bind_bytes(size_t head_row_bytes, int64_t n_vocab, const 
         // avoiding the full-precision DraftSubset weight copy (~170 MiB at 106K Q5_K) in VRAM.
         if (!try_sketch) bytes += (uint64_t) sub * head_row_bytes;
     }
-    if (try_sketch) bytes += DraftHeadSketch::estimate_bytes(rows, h, head_row_bytes);
+    if (try_sketch) bytes += DraftHeadSketch::estimate_bytes(rows, (int) h, head_row_bytes);
     return bytes;
 }
 
@@ -1008,7 +1019,7 @@ bool Dfly2Drafter::record_backbone(const QsaState* const* states, const ModelGeo
 
         // Fused residual add + next layer's in_norm (or final_norm_ after the last layer)
         if (li + 1 < shape_.layers) {
-            const LayerWeights& lwn = layers_[(size_t) (li + 1)];
+            const LayerWeights& lwn = layers_[(size_t) li + 1];
             const bool q8_next = lwn.q_proj.is_q8;
             dfly2_add_rms_quant(h_, o_proj_out_, lwn.in_norm, q8_next ? nullptr : xn_,
                                 q8_next ? xqp_ : nullptr, q8_next ? xdp_ : nullptr, B, N, eps, cs_);
@@ -1163,6 +1174,10 @@ bool Dfly2Drafter::record_slot(int slot, const QsaState& st_last, const ModelGeo
 }
 
 bool Dfly2Drafter::ensure_graphs(const QsaState* const* states, const ModelGeometry& g, std::string& err) {
+    if (shape_.layers <= 0 || shape_.layers > 8) {
+        err = "dfly2: invalid layer count for graph capture";
+        return false;
+    }
     GraphKey key;
     key.layers = shape_.layers;
     for (int li = 0; li < shape_.layers; ++li) {
