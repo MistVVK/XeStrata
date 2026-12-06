@@ -240,6 +240,26 @@ class Ernie5(unittest.TestCase):
         for text, want in ERNIE5_PIECES.items():
             self.assertEqual(seq.findall(text), want, text)
 
+    def test_bytelevel_sidecar_eos_token_id(self):
+        doc = {
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 0, "content": "<pad>", "special": True},
+                {"id": 2, "content": "<bos>", "special": True},
+                {"id": 3, "content": "<eos>", "special": True},
+            ],
+            "normalizer": None,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": True},
+            "model": {"type": "BPE", "vocab": {"<pad>": 0, "<unk>": 1, "<bos>": 2, "<eos>": 3, "a": 4}, "merges": []},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "tokenizer.json").write_text(json.dumps(doc), encoding="utf-8")
+            (Path(d) / "config.json").write_text(json.dumps({"bos_token_id": 2, "eos_token_id": 3}), encoding="utf-8")
+            tok = ST.Tokenizer.from_hf(d)
+        self.assertEqual(tok.pre, "gpt2")
+        self.assertEqual(tok.special_ids.get("tokenizer.ggml.eos_token_id"), 3)
+        self.assertEqual(tok.special_ids.get("tokenizer.ggml.bos_token_id"), 2)
+
 
 ERNIE = os.environ.get("XESTRATA_ERNIE_DIR")
 

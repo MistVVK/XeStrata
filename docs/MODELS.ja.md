@@ -18,7 +18,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
    1. **Qwen3.8-27B YASAKANI Loop QSA**（`qwen38-yasakani-loop-qsa`）
    1. **SenseNova-Loop-9B (QSA)**
    1. **Qwen3.5-2B**（GPU なし・CPU のみでも動作）
-1. **手動選択専用（初回自動推薦には含めない）**: Signal-2-Flash-Next、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Usuzumi-Inkling-2-Mini-A2.5B (v2)。
+1. **手動選択専用（初回自動推薦には含めない）**: Signal-2-Flash-Next、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Usuzumi-Inkling-2-Mini-A2.5B (v2)、Suzume-1Bv0。
 
 - **3 種バッジ**: モデル一覧は **`[画像入力対応]`** / **`[テキスト専用]`** / **`[画像生成専用・LLMなし]`** で機能を表示します。テキストモデルを入れずに画像・動画・道具だけを使う **`image-only`** も選べます。
 - **既定 ON の拡張**: 適用可能なモデルでは、QSA・Loop・LLKV・拒否の方向の除去（`--refusal-removal`）・Twindex（`.twx`）自動チューニングがいずれも既定で有効になります。すでに非検閲済みのモデルでは 4 層ガードが `cvec` の二重適用を防ぎます。
@@ -92,6 +92,7 @@ Thinking Machines の 1.8B 稼働モデル（128 エキスパート、3 周ル�
 | **Qwen3.6-35B-A3B** | 35B（稼働 3B） | RAM 31〜46 GB | **`[画像入力対応]`**。小 RAM PC 向け思考モデル |
 | **Qwen3.5-9B** | 9B（密） | RAM 8 GB + VRAM 8〜20 GB | **`[画像入力対応]`**。全重みを GPU 常駐 |
 | **Qwen3.5-2B / 0.8B** | 2B / 0.8B（密） | RAM 4〜8 GB / VRAM 2〜6 GB | **`[画像入力対応]`**（CPU 専用時はテキスト限定）。通常推薦 4 位 |
+| **Suzume-1Bv0** | 1.2B（密・18 層） | VRAM 約 3 GB | 手動選択専用・**`[テキスト専用]`**・MIT。[公式 BF16 safetensors](https://huggingface.co/summerAIO/Suzume-1Bv0) を直接読込。Reservoir 12 層 + SWA-512 6 層 + CausalSDAMemory + TokenBinding、日英バイリンガル、推奨サンプリング（`no_repeat_ngram_size=3` 含む）既定適用 |
 | **GLM-5.3-Flash** | 320B（稼働 18B） | RAM + VRAM 101〜165 GB | 大容量 RAM PC 向け思考モデル |
 
 ## 画像・動画・翻訳モデル

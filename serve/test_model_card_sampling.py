@@ -68,8 +68,22 @@ class ModelCardSampling(unittest.TestCase):
         self.assertEqual(model_card_sampling("qwen4exp", False),
                          {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
         self.assertEqual(model_card_sampling("qwen35moe", True)["presence_penalty"], 1.5)
+        self.assertEqual(model_card_sampling("suzume", False),
+                         {"temperature": 0.55, "top_p": 0.9, "repetition_penalty": 1.18, "no_repeat_ngram_size": 3})
+        self.assertEqual(model_card_sampling("suzume", False, greedy=True), {"temperature": 0.55, "top_p": 0.9})
         self.assertEqual(model_card_sampling(None, True), {})
         self.assertEqual(model_card_sampling("unknown", False), {})
+
+    def test_suzume_no_repeat_ngram_keys(self):
+        self.svc.model_arch = "suzume"
+        k = self.keys()
+        self.assertIn("temperature=0.55", k)
+        self.assertIn("top_p=0.9", k)
+        self.assertIn("penalty_repeat=1.18", k)
+        self.assertIn("no_repeat_ngram_size=3", k)
+        k_greedy = self.keys(temperature=0)
+        self.assertNotIn("no_repeat_ngram_size", k_greedy)
+        self.assertNotIn("penalty_repeat", k_greedy)
 
     def test_mtp_greedy_opt_in(self):
         # "mtp_greedy": true (upstream d353539037, opt-in here): a request naming no sampling stays greedy; one that
@@ -146,6 +160,14 @@ class GreedyCard(ModelCardSampling):
         self.assertFalse(asks_greedy())
         self.assertEqual(model_card_sampling("qwen35moe", True, greedy=True),
                          {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+
+    def test_non_thinking_template_prepares_without_thinking(self):
+        tpl = ChatTemplate(source="{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant:")
+        self.assertEqual(tpl.thinking, {"levels": [], "default": None})
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, ["plain answer"]), tok, tpl)
+        _, thinking, _ = svc.prepare([{"role": "user", "content": "hi"}], None, {}, max_new=16)
+        self.assertFalse(thinking)
 
 
 if __name__ == "__main__":

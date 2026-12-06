@@ -203,6 +203,8 @@ HF_REVISIONS = {
     "StillDeadcode/qwen3.8-27b-iqr-v4": "e5f1b3ef70741d705a64a28b852acf3fcefcead7",                # 2026-12-01
     # Looped-Qwen3.8-Flash-Next adapter (alesha-pro, MIT) and Inkling-2-Mini IQR-V4 (.rad v2 by StillDeadcode)
     "alesha-pro/Looped-Qwen3.8-Flash-Next": "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec",            # 2026-12-02
+    # Suzume-1Bv0 (summerAIO, MIT, BF16 safetensors)
+    "summerAIO/Suzume-1Bv0": "7c57e6ba9e2d3dd16ef9a9f989b9c84752bbf11a",                            # 2026-12-06
     "strata-engine/Qwen4-35B-A3B-Strata": "e41f3637798568c4e0f7844bf14c217bbbe0f69e",              # 2026-12-05
     "StillDeadcode/inkling-2-mini-iq4r-v4": "e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e",            # 2026-12-02
 }
@@ -590,6 +592,11 @@ MODEL_TERMS: dict[str, dict] = {
              ernie5_5_models.MXFP4_REV, "LICENSE", 11418,
              "b9f4eb32dc463a1b46d6d4b344a2947ad17981934be5d615a184b9afc5e77ff0"),
         ],
+    },
+    "summerAIO/Suzume-1Bv0": {
+        "license": "MIT",
+        "card": "mit",
+        "texts": [],
     },
     "MistVVK/Qwen3.8-Flash-Next-Refusal-Removal": {
         "license": "Qwen Community License 1.0",
@@ -2764,6 +2771,37 @@ PLAIN_FAMILIES["ernie55-mxfp4"] = {
         },
     },
 }
+_SUZUME_1B_V0_PARTS = [
+    {"path": "config.json", "size": 918,
+     "sha256": "de021d722300322566b660e4f7686d486abee9546bdb0877308ca4d64be402f5"},
+    {"path": "generation_config.json", "size": 154,
+     "sha256": "0e4d867adf1d1ecbb03cbf52af1dc32291624fa045a66f5f36d7a59379dc865f"},
+    {"path": "chat_template.jinja", "size": 791,
+     "sha256": "39fd7c76aaa0b1f3ba51b54978951c2d3e7bce651c86041ef0b23fc4d3cc1f8f"},
+    {"path": "tokenizer_config.json", "size": 246,
+     "sha256": "a7abbc33d602c6073d0afe5a237d9c576313a61c95c60d01e0a46918081021cd"},
+    {"path": "tokenizer.json", "size": 5097223,
+     "sha256": "c133481ca4c7e8209b4be1053c9fe8f04d3f16e4db0946f09b5bdd6c3e33ba6a"},
+    {"path": "model.safetensors", "size": 2471010476,
+     "sha256": "3937fc6e0657d9a2130ff3819e13dc22a6f94905b43ac469a66f7003bca0da70"},
+]
+PLAIN_FAMILIES["suzume-1b-v0"] = {
+    "title": "Suzume-1Bv0",
+    "by": "summerAIO (MIT), official BF16 safetensors",
+    "about": "1B Japanese/English from-scratch hybrid Reservoir + SWA + SDA + TokenBinding (~2.5 GB VRAM); text only",
+    "tag": "suzume-1b-v0-", "name": "suzume-1b-v0", "max_context": 262144,
+    "plain": True, "dense": True, "kv_bytes": 0, "arch": "suzume", "safetensors_dir": True,
+    "license": "MIT: https://huggingface.co/summerAIO/Suzume-1Bv0",
+    "models": {
+        "BF16": {
+            "repo": "summerAIO/Suzume-1Bv0",
+            "file": "config.json",
+            "parts": _SUZUME_1B_V0_PARTS,
+            "size": sum(x["size"] for x in _SUZUME_1B_V0_PARTS),
+            "about": "Official BF16 safetensors (~2.47 GB)",
+        },
+    },
+}
 # Qwen3.8-27B (qwen35): dense 27B, 64 layers (48 GDN + 16 full attention, 24 Q / 4 KV heads of 256: 16 x 2 x 4 x 256 x
 # 2 = 65536 B/tok FP16 KV; with Looped T=3 core 24..39 looped twice, 24 full-attn visits = 98304 B/tok FP16 KV).
 # All 4 branches (original, qsa, loop, loop-qsa) share one base GGUF folder per quantizer (files_tag) and Unsloth's
@@ -3127,6 +3165,7 @@ BASES = {"qwen3.8-flash-next": "Qwen3.8-Flash-Next",
          "edge0": "Edge0 (latent MoE)",
          "ernie-5.5": "ERNIE-5.5-Flash-Preview",
          "gigachat4-37b-a4b": "GigaChat 4 37B-A4B",
+         "suzume-1b-v0": "Suzume-1Bv0",
          "ornith-1.5": "Ornith-1.5-35B-A3B",
          "qwen3.6": "Qwen3.6-35B-A3B", "qwen3.5-9b": "Qwen3.5-9B", "qwen3.5-2b": "Qwen3.5-2B",
          "llm-jp-4.1": "llm-jp-4.1-32b-a3b-thinking", "glm-5.3-flash": "GLM-5.3-Flash",
@@ -3156,6 +3195,7 @@ QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
               "maya": "Maya GGUFs by peasantsmith",
               "xq-uncensored": "XQ-Uncensored GGUF by IndrasMirror",
               "mxfp4": "Official MXFP4 safetensors by Baidu",
+              "summeraio": "Official BF16 safetensors by summerAIO",
               "qsa": "SenseNova QSA indexers", "ai-sage": "GGUFs by SaluteDevices (ai-sage)",
               "images-only": "Image generation and tools only",
               "own": "your own files"}
@@ -3212,6 +3252,7 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "ernie55-uncensored": ("ernie-5.5", "indrasmirror", "xq-uncensored"),
     "ernie55-mxfp4": ("ernie-5.5", "original", "mxfp4"),
     "gigachat4": ("gigachat4-37b-a4b", "original", "ai-sage"),
+    "suzume-1b-v0": ("suzume-1b-v0", "original", "summeraio"),
     "ornith": ("ornith-1.5", "original", "ornith-ai"),
     "ornith-uncensored": ("ornith-1.5", "dealignai", "dealignai"),
     "qwen36": ("qwen3.6", "original", "unsloth"),
@@ -11789,10 +11830,12 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
             src_f = models_dir / fn
             if src_f.is_file():
                 shutil.copy2(src_f, tok_dir / "tokenizer" / fn)
-    # HF tokenizer.json (official MXFP4 safetensors checkpoint)
+    # HF tokenizer.json (official safetensors checkpoints such as ERNIE-5.5 MXFP4 and Suzume-1Bv0)
     if fam.get("safetensors_dir") and not (tok_dir / "tokenizer" / "vocab.json").exists():
         cmd_tok = [sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--tokenizer-json",
                    str(models_dir / "tokenizer.json"), "--out", str(tok_dir)]
+        if (models_dir / "chat_template.jinja").is_file():
+            cmd_tok += ["--chat-template", str(models_dir / "chat_template.jinja")]
         run(cmd_tok)
         tc_path = models_dir / "tokenizer_config.json"
         if tc_path.is_file() and not (tok_dir / "tokenizer" / "chat_template.jinja").exists():

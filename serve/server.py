@@ -1994,6 +1994,9 @@ class StrataEngine:
                 keys += f" penalty_last_n={pln}"
             else:
                 keys += " penalty_last_n=64"
+        nrn = sampling.get("no_repeat_ngram_size")
+        if isinstance(nrn, int) and not isinstance(nrn, bool) and nrn >= 2:
+            keys += f" no_repeat_ngram_size={nrn}"
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
@@ -7224,6 +7227,9 @@ class Service:
             if isinstance(req, dict):
                 req["xestrata_effort"] = word
             return ids, level > 0.0 and not force, max_new
+        tmpl_thinking = getattr(self.template, "thinking", None)
+        if isinstance(tmpl_thinking, dict) and not tmpl_thinking.get("levels"):
+            return ids, False, max_new
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"   # where a message's shared part ends in the rendered prompt
@@ -9190,7 +9196,7 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
                         k: req[k] for k in (
                             "temperature", "top_p", "top_k", "min_p", "seed",
                             "repetition_penalty", "frequency_penalty", "presence_penalty",
-                            "penalty_last_n", "logit_bias",
+                            "penalty_last_n", "no_repeat_ngram_size", "logit_bias",
                         ) if k in req and req[k] is not None
                     }
                     gen_smp.setdefault("temperature", 0.0)
@@ -12346,13 +12352,16 @@ def make_handler(svc: Service):
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
+            tmpl_thinking = getattr(svc.template, "thinking", None)
+            has_thinking = not (isinstance(tmpl_thinking, dict) and not tmpl_thinking.get("levels"))
             card = {} if svc.mtp_greedy and not request_asks_sampling(svc.shared, svc.sampling_defaults) else \
-                model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
+                model_card_sampling(svc.model_arch, has_thinking,
+                                    greedy=asks_greedy(svc.shared, svc.sampling_defaults))
             defaults = {**card, **svc.sampling_defaults, **svc.shared}
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
             params = {names.get(k, k): v for k, v in defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
-                               "presence_penalty", "frequency_penalty", "penalty_last_n")}
+                               "presence_penalty", "frequency_penalty", "penalty_last_n", "no_repeat_ngram_size")}
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
@@ -14285,6 +14294,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[xestrata] config sampling.penalty_last_n={value!r}: expected a non-negative "
                                  "integer")
             out[key] = int(value)
+        elif key == "no_repeat_ngram_size":
+            if not sampling.number(value, whole=True, lo=0):
+                raise SystemExit(f"[xestrata] config sampling.no_repeat_ngram_size={value!r}: expected a non-negative "
+                                 "integer (0 = off, >= 2 = on)")
+            out[key] = int(value)
         elif key == "seed":
             if not sampling.number(value, whole=True, lo=0, lo_open=True):
                 raise SystemExit(f"[xestrata] config sampling.seed={value!r}: expected a positive integer")
@@ -14326,7 +14340,7 @@ def check_request_sampling(req) -> None:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
-                         ("penalty_last_n", True), ("seed", True)):
+                         ("penalty_last_n", True), ("no_repeat_ngram_size", True), ("seed", True)):
         value = (req or {}).get(key)
         if value is None:
             continue
@@ -14630,6 +14644,10 @@ MODEL_CARD_SAMPLING = {
     # ERNIE 5.5 Flash Preview: generation_config.json (do_sample=true, temperature=1.0, top_p=0.95)
     "ernie5_5_moe": {"thinking": {"temperature": 1.0, "top_p": 0.95},
                      "instruct": {"temperature": 1.0, "top_p": 0.95}},
+    # Suzume-1Bv0: model card recommended sampling
+    # (temperature=0.55, top_p=0.9, repetition_penalty=1.18, no_repeat_ngram_size=3)
+    "suzume": {"thinking": {"temperature": 0.55, "top_p": 0.9, "repetition_penalty": 1.18, "no_repeat_ngram_size": 3},
+               "instruct": {"temperature": 0.55, "top_p": 0.9, "repetition_penalty": 1.18, "no_repeat_ngram_size": 3}},
 }
 
 
@@ -14667,11 +14685,13 @@ def card_family(cfg: dict) -> str | None:
         return "glm5"
     if name.startswith("gigachat"):
         return "gigachat4"
+    if name.startswith("suzume"):
+        return "suzume"
     return None
 
 
 # 台帳 0791（upstream d7ce708baf、issue #69）: greedy の要求にカードのペナルティを送らない
-CARD_PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty")
+CARD_PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty", "no_repeat_ngram_size")
 
 
 def model_card_sampling(arch, thinking, greedy: bool = False) -> dict:
@@ -14686,7 +14706,7 @@ def model_card_sampling(arch, thinking, greedy: bool = False) -> dict:
 
 
 SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
-                 "repetition_penalty")
+                 "repetition_penalty", "no_repeat_ngram_size")
 
 
 def request_asks_sampling(*layers) -> bool:
