@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/platform/memory.cpp - see include/strata/platform/memory.hpp.
@@ -12,17 +13,22 @@
 #include <winternl.h>
 #include <d3dkmthk.h>
 #include <dxgi1_4.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <system_error>
 #else
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <system_error>
 #include <thread>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -30,6 +36,40 @@
 #endif
 
 namespace strata::platform {
+
+namespace {
+struct MemSpan {
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+};
+
+std::vector<MemSpan> merge_page_spans(const std::pair<const void*, uint64_t>* ranges, size_t count, uintptr_t page) {
+    std::vector<MemSpan> iv;
+    iv.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (ranges[i].first == nullptr || ranges[i].second == 0) continue;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ranges[i].first);
+        const uintptr_t b = addr & ~(page - 1);
+        const uintptr_t len = (uintptr_t) ranges[i].second;
+        if (len > std::numeric_limits<uintptr_t>::max() - addr) continue;
+        const uintptr_t raw_e = addr + len;
+        const uintptr_t e = (raw_e > std::numeric_limits<uintptr_t>::max() - (page - 1))
+                                ? (raw_e & ~(page - 1))
+                                : ((raw_e + page - 1) & ~(page - 1));
+        if (e > b) iv.push_back({b, e});
+    }
+    std::sort(iv.begin(), iv.end(), [](const MemSpan& a, const MemSpan& b) {
+        return a.begin != b.begin ? a.begin < b.begin : a.end < b.end;
+    });
+    std::vector<MemSpan> out;
+    out.reserve(iv.size());
+    for (const MemSpan& s : iv) {
+        if (!out.empty() && s.begin <= out.back().end) out.back().end = std::max(out.back().end, s.end);
+        else out.push_back(s);
+    }
+    return out;
+}
+}  // namespace
 
 #if defined(_WIN32)
 LockResult lock_resident(void* p, uint64_t bytes) {
@@ -211,8 +251,52 @@ uint64_t total_physical_memory() {
     return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullTotalPhys : 0;
 }
 
-bool read_ahead_enabled() { return false; }
-void advise_willneed(const void*, uint64_t) {}
+namespace {
+using PrefetchVirtualMemoryFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+PrefetchVirtualMemoryFn resolve_prefetch_vm() {
+    static const PrefetchVirtualMemoryFn fn = [] {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? reinterpret_cast<PrefetchVirtualMemoryFn>(
+                         reinterpret_cast<void*>(GetProcAddress(k32, "PrefetchVirtualMemory")))
+                   : nullptr;
+    }();
+    return fn;
+}
+}  // namespace
+
+bool read_ahead_enabled() {
+    static const bool on = [] {
+        const char* v = strata::env_get("READ_AHEAD");
+        if (v != nullptr && std::strtol(v, nullptr, 10) == 0) return false;
+        return resolve_prefetch_vm() != nullptr;
+    }();
+    return on;
+}
+void advise_willneed_ranges(const std::pair<const void*, uint64_t>* ranges, size_t count) {
+    if (ranges == nullptr || count == 0 || !read_ahead_enabled()) return;
+    const PrefetchVirtualMemoryFn fn = resolve_prefetch_vm();
+    if (fn == nullptr) return;
+    const std::vector<MemSpan> merged = merge_page_spans(ranges, count, 4096);
+    if (merged.empty()) return;
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+    entries.reserve(merged.size());
+    for (const MemSpan& s : merged) {
+        WIN32_MEMORY_RANGE_ENTRY e{};
+        e.VirtualAddress = reinterpret_cast<PVOID>(s.begin);
+        e.NumberOfBytes = static_cast<SIZE_T>(s.end - s.begin);
+        entries.push_back(e);
+    }
+    HANDLE self = GetCurrentProcess();
+    for (size_t i = 0; i < entries.size(); i += 4096) {
+        const ULONG_PTR n = static_cast<ULONG_PTR>(std::min<size_t>(4096, entries.size() - i));
+        (void) fn(self, n, entries.data() + i, 0);
+    }
+}
+void advise_willneed(const void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return;
+    const std::pair<const void*, uint64_t> one{p, bytes};
+    advise_willneed_ranges(&one, 1);
+}
 void advise_willneed(int, uint64_t, uint64_t) {}
 void drop_file_cache(const std::string&) {}
 bool free_and_cached(uint64_t&, uint64_t&) { return false; }
@@ -282,6 +366,18 @@ void advise_willneed(const void* p, uint64_t bytes) {
     const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096, end = (uintptr_t) p + bytes;
     for (uintptr_t a = (uintptr_t) p & ~(pg - 1); a < end; a += kAdviseStep)
         (void) madvise((void*) a, (size_t) std::min<uintptr_t>(kAdviseStep, end - a), MADV_WILLNEED);
+}
+
+void advise_willneed_ranges(const std::pair<const void*, uint64_t>* ranges, size_t count) {
+    if (ranges == nullptr || count == 0 || !read_ahead_enabled()) return;
+    const long ps = sysconf(_SC_PAGE_SIZE);
+    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096;
+    const std::vector<MemSpan> merged = merge_page_spans(ranges, count, pg);
+    for (const MemSpan& s : merged) {
+        for (uintptr_t a = s.begin; a < s.end; a += kAdviseStep)
+            (void) madvise(reinterpret_cast<void*>(a), (size_t) std::min<uintptr_t>(kAdviseStep, s.end - a),
+                           MADV_WILLNEED);
+    }
 }
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
@@ -439,6 +535,191 @@ void settle_before_ready() {
     if (waited > 0.0)
         std::fprintf(stderr, "xestrata: host page migration settled in %.1f s (peak %.0f pages/s; XESTRATA_SETTLE_S=0: no wait)\n",
                      waited, peak);
+}
+
+namespace {
+#if defined(_WIN32)
+struct LockerBackgroundMode {
+    bool background = false;
+    bool below = false;
+    int prior = 0;
+    LockerBackgroundMode() {
+        if (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)) {
+            background = true;
+        } else {
+            prior = GetThreadPriority(GetCurrentThread());
+            below = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0;
+        }
+    }
+    ~LockerBackgroundMode() {
+        if (background) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        else if (below) SetThreadPriority(GetCurrentThread(), prior);
+    }
+};
+
+void raise_ws_for_async_lock(uint64_t extra) {
+    SIZE_T mn = 0, mx = 0;
+    DWORD fl = 0;
+    if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mn, &mx, &fl)) return;
+    const SIZE_T req = static_cast<SIZE_T>(extra);
+    if (req == 0 || req > static_cast<SIZE_T>(-1) - mn) return;
+    const SIZE_T want_min = std::max<SIZE_T>(mn, mn + req);
+    if (want_min <= mn) return;
+    const SIZE_T want_max = std::max<SIZE_T>(mx, want_min + (static_cast<SIZE_T>(64) << 20));
+    SetProcessWorkingSetSizeEx(GetCurrentProcess(), want_min, want_max,
+                               QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+}
+
+bool lock_one_span(const void* p, uint64_t n) {
+    return VirtualLock(const_cast<void*>(p), static_cast<SIZE_T>(n)) != 0;
+}
+#else
+struct LockerBackgroundMode {};
+void raise_ws_for_async_lock(uint64_t) {}
+bool lock_one_span(const void* p, uint64_t n) { return mlock(p, static_cast<size_t>(n)) == 0; }
+#endif
+}  // namespace
+
+AsyncMemoryLocker::~AsyncMemoryLocker() { unlock_all(); }
+
+bool AsyncMemoryLocker::wait_runnable() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [this] { return !paused_.load(std::memory_order_relaxed) || stop_.load(std::memory_order_relaxed); });
+    return !stop_.load(std::memory_order_relaxed);
+}
+
+void AsyncMemoryLocker::set_paused(bool paused) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        paused_.store(paused, std::memory_order_release);
+    }
+    if (!paused) cv_.notify_all();
+}
+
+void AsyncMemoryLocker::stop() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_.store(true, std::memory_order_release);
+        paused_.store(false, std::memory_order_release);
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+}
+
+void AsyncMemoryLocker::unlock_all() {
+    stop();
+    for (const auto& l : locks_) unlock_resident(const_cast<void*>(l.first), l.second);
+    locks_.clear();
+    locked_bytes_.store(0, std::memory_order_release);
+    ranges_locked_.store(0, std::memory_order_release);
+}
+
+bool AsyncMemoryLocker::start(const std::vector<std::pair<const void*, uint64_t>>& ranges, uint64_t budget_bytes) {
+    bool was_paused = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        was_paused = paused_.load(std::memory_order_relaxed);
+    }
+    unlock_all();
+    if (budget_bytes == 0 || ranges.empty()) {
+        done_.store(true, std::memory_order_release);
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        paused_.store(was_paused, std::memory_order_release);
+        stop_.store(false, std::memory_order_release);
+    }
+    done_.store(false, std::memory_order_release);
+    std::vector<std::pair<const void*, uint64_t>> copy = ranges;
+    try {
+        thread_ = std::thread([this, r = std::move(copy), budget_bytes]() {
+            worker_entry(r, budget_bytes);
+        });
+    } catch (const std::system_error&) {
+        worker_entry(copy, budget_bytes);
+    }
+    return true;
+}
+
+void AsyncMemoryLocker::worker_entry(const std::vector<std::pair<const void*, uint64_t>>& ranges,
+                                     uint64_t budget_bytes) {
+    try {
+        [[maybe_unused]] LockerBackgroundMode bg;
+        if (!wait_runnable()) {
+            done_.store(true, std::memory_order_release);
+            return;
+        }
+        std::vector<std::pair<const void*, uint64_t>> picked;
+        uint64_t sum = 0;
+        for (const auto& r : ranges) {
+            if (sum >= budget_bytes) break;
+            if (r.first == nullptr || r.second == 0) continue;
+            const uint64_t take = std::min(r.second, budget_bytes - sum);
+            picked.emplace_back(r.first, take);
+            sum += take;
+        }
+        if (picked.empty()) {
+            done_.store(true, std::memory_order_release);
+            return;
+        }
+#if defined(_WIN32)
+        constexpr uintptr_t kPage = 4096;
+#else
+        const long ps = sysconf(_SC_PAGE_SIZE);
+        const uintptr_t kPage = ps > 0 ? static_cast<uintptr_t>(ps) : 4096;
+#endif
+        const std::vector<MemSpan> merged = merge_page_spans(picked.data(), picked.size(), kPage);
+        uint64_t total_req = 0;
+        for (const MemSpan& s : merged) total_req += static_cast<uint64_t>(s.end - s.begin);
+        if (!wait_runnable()) {
+            done_.store(true, std::memory_order_release);
+            return;
+        }
+        raise_ws_for_async_lock(total_req + (256ull << 20));
+
+        constexpr uint64_t kSubChunk = 4ull << 20;
+        std::vector<std::pair<const void*, uint64_t>> subs;
+        for (const MemSpan& s : merged) {
+            const uint64_t span_len = static_cast<uint64_t>(s.end - s.begin);
+            for (uint64_t o = 0; o < span_len; o += kSubChunk) {
+                const uint64_t n = std::min(kSubChunk, span_len - o);
+                subs.emplace_back(reinterpret_cast<const void*>(s.begin + o), n);
+            }
+        }
+        constexpr size_t kBatchMax = 8;
+        constexpr uint64_t kBatchBytes = 8ull << 20;
+        size_t i = 0;
+        bool refused = false;
+        while (i < subs.size() && !refused) {
+            if (!wait_runnable()) break;
+            size_t j = i;
+            uint64_t bsum = 0;
+            while (j < subs.size() && (j - i) < kBatchMax && (j == i || bsum + subs[j].second <= kBatchBytes)) {
+                bsum += subs[j].second;
+                ++j;
+            }
+            advise_willneed_ranges(subs.data() + i, j - i);
+            if (!wait_runnable()) break;
+            bool stopped = false;
+            for (size_t k = i; k < j; ++k) {
+                if (!wait_runnable()) { stopped = true; break; }
+                if (!lock_one_span(subs[k].first, subs[k].second)) { refused = true; break; }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    locks_.push_back(subs[k]);
+                }
+                locked_bytes_.fetch_add(subs[k].second, std::memory_order_acq_rel);
+                ranges_locked_.fetch_add(1, std::memory_order_acq_rel);
+            }
+            if (stopped) break;
+            i = j;
+        }
+    } catch (...) {
+        // An allocation failure stops background pinning; already-locked spans stay tracked in locks_.
+        stop_.store(true, std::memory_order_release);
+    }
+    done_.store(true, std::memory_order_release);
 }
 
 }  // namespace strata::platform

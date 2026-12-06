@@ -170,10 +170,17 @@ Every copyright holder whose work is in this repository, its license and where t
   MIT - Windows Job Object and sleep-inhibition helpers (serve/winjob.py, serve/line_process.py), tool-definition
   normalization, idle keepwarm probes, /metrics latency summaries, and vision startup/timeout recovery
   (serve/server.py, serve/runconfig.py), vision GGUF embedding-dimension validation and synthetic mini-mmproj selftest
-  (tools/vision/strata_vision.cpp), and standalone PE-import/PII audit and API/vision smoke tools
-  (tools/audit_pe_pii.py, tools/smoke_api_vision.py), written after https://github.com/rakutuki/ArcHitecture
-  (commit d294c8f, own/ and tools/); that code stays under MIT, the files as a whole are under the LGPL
-  (LGPL-3.0-or-later AND MIT) - LICENSES/MIT.txt.
+  (tools/vision/strata_vision.cpp), standalone PE-import/PII audit and API/vision smoke tools
+  (tools/audit_pe_pii.py, tools/smoke_api_vision.py), zero-VRAM QSA sel_batch expansion and single-slab stager with
+  non-temporal pinned copies (src/prefill/prefill.cpp, include/strata/kernels/cpu/pinned_copy.hpp,
+  src/kernels/cpu/pinned_copy.cpp), non-target iGPU probe skip (src/core/device.cpp), shared startup staging pool and
+  pipelined weight/cache loaders with deferred slot zeroing (include/strata/core/startup_staging_pool.hpp,
+  src/core/startup_staging_pool.cpp, include/strata/core/expert_cache.hpp, src/core/expert_cache.cpp,
+  src/core/native_dense.cpp, src/program/generate.cpp, src/core/plain_model.cpp), and same-view batch prefetch and
+  pauseable background RAM locking (include/strata/platform/memory.hpp, src/platform/memory.cpp,
+  src/core/expert_source.cpp), written after https://github.com/rakutuki/ArcHitecture (commit d294c8f, own/ and
+  tools/); that code stays under MIT, the files as a whole are under the LGPL (LGPL-3.0-or-later AND MIT) -
+  LICENSES/MIT.txt.
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after

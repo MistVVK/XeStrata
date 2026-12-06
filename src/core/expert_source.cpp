@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
@@ -1859,20 +1860,24 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
     if (base_ == nullptr || !direct_.empty() || !strata::platform::read_ahead_enabled()) return false;
-    for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
+    if (pairs == nullptr || n <= 0) return true;
+    std::vector<std::pair<const void*, uint64_t>> ranges;
+    ranges.reserve((size_t) n * (role_ptr_.empty() ? 1u : 3u));
+    for (int64_t i = 0; i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
             if (const uint8_t* b = mapped_blob(l, e))
-                strata::platform::advise_willneed(b, strata::kernels::cpu::expert_layout().blob_bytes(l, e));
+                ranges.emplace_back(b, strata::kernels::cpu::expert_layout().blob_bytes(l, e));
             continue;
         }
         for (int r = 0; r < 3; ++r) {
             const size_t k = (size_t) (3 * l + r);
             if (role_ptr_[k] != nullptr && role_bytes_[k] > 0)
-                strata::platform::advise_willneed(role_ptr_[k] + (size_t) ((uint64_t) e * role_stride_[k]), role_bytes_[k]);
+                ranges.emplace_back(role_ptr_[k] + (size_t) ((uint64_t) e * role_stride_[k]), role_bytes_[k]);
         }
     }
+    if (!ranges.empty()) strata::platform::advise_willneed_ranges(ranges.data(), ranges.size());
     return true;
 }
 

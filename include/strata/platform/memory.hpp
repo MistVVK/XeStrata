@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/platform/memory.hpp - plan v0.3 P0.1/P1: keep a large host region resident.
@@ -6,8 +7,15 @@
 // If CUDA cannot register the expert arena, mlock can keep it resident while the CPU pool reads it.
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace strata::platform {
 
@@ -54,13 +62,56 @@ uint64_t cma_free_bytes();
 /// Windows' own, behind /dev/dxg.  Always false elsewhere.
 bool under_wsl();
 
-/// Whether `advise_willneed` asks the OS for anything: not on Windows, nor with STRATA_READ_AHEAD=0.
+/// Whether `advise_willneed` asks the OS for anything: Linux (madvise) and Windows (PrefetchVirtualMemory on the
+/// existing file view without double-mapping), unless XESTRATA_READ_AHEAD=0.
 bool read_ahead_enabled();
-/// Asks the OS to start reading [p, p + bytes) of a file mapping, without waiting.  Linux reads at most one
-/// readahead window per request, so the range is asked for in 128 KiB steps.
+/// Asks the OS to start reading [p, p + bytes) of a file mapping, without waiting.  On Linux, uses madvise
+/// (MADV_WILLNEED); on Windows, uses PrefetchVirtualMemory on the existing view.
 void advise_willneed(const void* p, uint64_t bytes);
-/// The same for [offset, offset + bytes) of an open file.
+/// Same-view batch prefetch: page-aligns, sorts, coalesces touching/overlapping ranges, and issues batched
+/// PrefetchVirtualMemory (Windows) or coalesced madvise(MADV_WILLNEED) (Linux) without creating a second mapping.
+void advise_willneed_ranges(const std::pair<const void*, uint64_t>* ranges, size_t count);
+/// The same for [offset, offset + bytes) of an open file (no-op on Windows).
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
+
+/// Background pauseable RAM locker: prefetches and locks (mlock / VirtualLock) ranked byte ranges in 4 MiB sub-chunks
+/// at background priority so startup is not blocked by synchronous page-locking and active inference can immediately
+/// pause background pinning via `set_paused(true)`.
+class AsyncMemoryLocker {
+public:
+    AsyncMemoryLocker() = default;
+    ~AsyncMemoryLocker();
+    AsyncMemoryLocker(const AsyncMemoryLocker&) = delete;
+    AsyncMemoryLocker& operator=(const AsyncMemoryLocker&) = delete;
+
+    /// Starts background locking of `ranges` (each `{ptr, bytes}`) up to `budget_bytes` (0 stops immediately).
+    /// Returns immediately once the worker thread starts (falls back inline if thread creation fails).
+    bool start(const std::vector<std::pair<const void*, uint64_t>>& ranges, uint64_t budget_bytes);
+    /// Pauses (`true`) or resumes (`false`) background prefetch/lock steps without deadlock.
+    void set_paused(bool paused);
+    /// Stops the background worker and joins it (locked pages remain locked until `unlock_all()`).
+    void stop();
+    /// Stops the worker and unlocks every range locked so far.
+    void unlock_all();
+
+    bool done() const { return done_.load(std::memory_order_acquire); }
+    uint64_t locked_bytes() const { return locked_bytes_.load(std::memory_order_acquire); }
+    uint64_t ranges_locked() const { return ranges_locked_.load(std::memory_order_acquire); }
+
+private:
+    bool wait_runnable();
+    void worker_entry(const std::vector<std::pair<const void*, uint64_t>>& ranges, uint64_t budget_bytes);
+
+    std::atomic<bool> paused_{false};
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> done_{true};
+    std::atomic<uint64_t> locked_bytes_{0};
+    std::atomic<uint64_t> ranges_locked_{0};
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    std::vector<std::pair<const void*, uint64_t>> locks_;
+};
 /// Asks the OS to drop the file at `path` from its file cache (the pages no process maps).  Nothing on Windows.
 void drop_file_cache(const std::string& path);
 /// The RAM the OS has free and the file cache holds, in bytes (Linux's MemFree and Cached); false elsewhere.
