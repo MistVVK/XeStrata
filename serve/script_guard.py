@@ -207,8 +207,9 @@ def _ja_kanji_dic() -> frozenset[str]:
     global _JA_KANJI_DIC_CACHE
     if _JA_KANJI_DIC_CACHE is None:
         try:
-            with gzip.open(_JA_KANJI_DIC_PATH, "rt", encoding="utf-8") as f:
-                _JA_KANJI_DIC_CACHE = frozenset(line.rstrip("\n") for line in f if line.strip())
+            _JA_KANJI_DIC_CACHE = frozenset(
+                gzip.decompress(_JA_KANJI_DIC_PATH.read_bytes()).decode("utf-8").splitlines()
+            )
         except OSError:
             _JA_KANJI_DIC_CACHE = frozenset()
     return _JA_KANJI_DIC_CACHE
