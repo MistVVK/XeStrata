@@ -272,6 +272,7 @@
  "setup.script-guard-soft.choice.strong-strict": "강함 엄격(ja 전용): 2자 이상 한자 부스트 제외 + 가벼운 감점(사전 없음)",
  "setup.script-guard-soft.choice.strong-strict-dic": "강함 엄격 + 사전(ja 전용): 사전 필터 + 2자 이상 한자 부스트 제외 + 가벼운 감점",
  "setup.script-guard-soft.label": "소프트 로짓 바이어스 강도(ja / ko / zh-cn / zh-tw)",
+ "setup.script-guard.choice.auto": "자동: 감지된 CJK 본문에 소프트 억제만 적용(하드 차단 없음, 도구/JSON 시 끄기)",
  "setup.script-guard.choice.en": "영어 등: CJK 문자와 베트남어 글자 없음",
  "setup.script-guard.choice.ja": "일본어: 답변에 간체자, 한글, 베트남어 글자 없음",
  "setup.script-guard.choice.ko": "한국어: 가나, 한국어에서 쓰지 않는 한자, 베트남어 글자 없음",

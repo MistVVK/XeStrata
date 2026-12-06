@@ -272,6 +272,7 @@
  "setup.script-guard-soft.choice.strong-strict": "强·严格（仅 ja）：不对2字以上纯汉字加权 + 轻度惩罚（无词典）",
  "setup.script-guard-soft.choice.strong-strict-dic": "强·严格+词典（仅 ja）：词典过滤 + 不对2字以上纯汉字加权 + 轻度惩罚",
  "setup.script-guard-soft.label": "软偏置强度（ja / ko / zh-cn / zh-tw）",
+ "setup.script-guard.choice.auto": "自动：对检测到的 CJK 正文仅应用软抑制（无硬拦截；工具/JSON 时关闭）",
  "setup.script-guard.choice.en": "英语及其他：不含 CJK 字符和越南语字母",
  "setup.script-guard.choice.ja": "日语：回答中不含简体中文、韩文和越南语字母",
  "setup.script-guard.choice.ko": "韩语：不含假名、韩语不用的汉字和越南语字母",

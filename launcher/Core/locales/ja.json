@@ -272,6 +272,7 @@
  "setup.script-guard-soft.choice.strong-strict": "強・厳格（ja 専用）: 2字以上純漢字ブーストなし＋軽いペナルティ（辞書なし）",
  "setup.script-guard-soft.choice.strong-strict-dic": "最厳格+辞書（ja 専用）: 日本語辞書判定＋2字以上純漢字ブーストなし＋軽いペナルティ",
  "setup.script-guard-soft.label": "ソフトバイアス抑制の強度（ja / ko / zh-cn / zh-tw）",
+ "setup.script-guard.choice.auto": "自動: 回答冒頭から CJK 本文を検出してソフト抑制のみ（ハード禁止なし、ツール/JSON 時はオフ）",
  "setup.script-guard.choice.en": "英語ほか: CJK の文字とベトナム語の文字を入れない",
  "setup.script-guard.choice.ja": "日本語: 簡体字、ハングル、ベトナム語の文字を答えに入れない",
  "setup.script-guard.choice.ko": "韓国語: かな、韓国語で使わない漢字、ベトナム語の文字を入れない",

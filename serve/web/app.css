@@ -743,6 +743,7 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
 .pending-list { display: flex; flex-direction: column; gap: 4px; max-width: min(100%, 1100px); margin: 0 auto var(--st-s-2); }
 .pending-list .pending { margin: 0; }
 .seg--3 button { padding: 0 4px; }
+.seg--3 button.seg__full { grid-column: 1 / -1; }
 #lang { width: 100%; }
 .st-msg__meta .st-btn--icon .st-icon { width: 16px; height: 16px; }
 #drawer-close .st-icon { transform: rotate(-90deg); }

@@ -272,6 +272,7 @@
  "setup.script-guard-soft.choice.strong-strict": "Stark strikt (nur ja): ohne 2+-Kanji-Boost + leichter Abzug (ohne Wörterbuch)",
  "setup.script-guard-soft.choice.strong-strict-dic": "Stark strikt + Wörterbuch (nur ja): Wörterbuchfilter ohne 2+-Kanji-Boost + leichter Abzug",
  "setup.script-guard-soft.label": "Stärke des Soft-Logit-Bias (ja / ko / zh-cn / zh-tw)",
+ "setup.script-guard.choice.auto": "Auto: sanfte Unterdrückung für erkannten CJK-Text (keine harten Sperren; aus bei Tools/JSON)",
  "setup.script-guard.choice.en": "Englisch und andere: keine CJK-Zeichen oder vietnamesischen Buchstaben",
  "setup.script-guard.choice.ja": "Japanisch: kein vereinfachtes Chinesisch, kein Hangul und keine vietnamesischen Buchstaben in den Antworten",
  "setup.script-guard.choice.ko": "Koreanisch: keine Kana, keine im Koreanischen ungebräuchlichen Han-Zeichen und keine vietnamesischen Buchstaben",

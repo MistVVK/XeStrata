@@ -272,6 +272,7 @@
  "setup.script-guard-soft.choice.strong-strict": "Fuerte estricto (solo ja): sin impulso a 2+ kanji + penalización ligera (sin diccionario)",
  "setup.script-guard-soft.choice.strong-strict-dic": "Fuerte estricto + diccionario (solo ja): filtro de diccionario sin impulso a 2+ kanji + penalización ligera",
  "setup.script-guard-soft.label": "Intensidad del sesgo suave (ja / ko / zh-cn / zh-tw)",
+ "setup.script-guard.choice.auto": "Automático: supresión suave para texto CJK detectado (sin bloqueos estrictos; desactivado en herramientas/JSON)",
  "setup.script-guard.choice.en": "Inglés y otros: sin caracteres CJK ni letras vietnamitas",
  "setup.script-guard.choice.ja": "Japonés: sin chino simplificado, hangul ni letras vietnamitas en las respuestas",
  "setup.script-guard.choice.ko": "Coreano: sin kana, caracteres han que el coreano no usa ni letras vietnamitas",

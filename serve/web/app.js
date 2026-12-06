@@ -1448,7 +1448,7 @@ const CFG_HELP = {
   fit_max_tokens: () => tr("about.cfgFit", "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
   anthropic_thinking: () => tr("about.cfgAnthropic", "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)"),
   effort_position: () => tr("about.cfgEffort", "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
-  script_guard: () => tr("about.cfgScript", "Keep other languages' characters out of the answers of requests that name none: ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
+  script_guard: () => tr("about.cfgScript", "Keep other languages' characters out of the answers of requests that name none: auto (soft suppression for detected CJK prose, no hard bans), ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
   script_guard_soft: () => tr("about.cfgScriptSoft", "CJK (ja/ko/zh-cn/zh-tw) soft logit-bias strength outside code blocks: strong-dic (ja default), strong-strict-dic / strong-strict (ja only), strong (ko/zh default), mild, or off"),
   context_compress: () => tr("about.cfgContextCompress", "Compress large tool outputs in API requests (BETA) for requests that name none: lossless, tool or off"),
   aliases: () => tr("about.cfgAliases", "Other model names the server lists and answers to (comma-separated)"),
@@ -1666,15 +1666,16 @@ const OLD_DEFAULT_TEMPERATURE = 0.6;
 // the script guard (serve/script_guard.py): "" follows the page's language until the user picks one - its own mode for
 // Japanese, Korean and Chinese (the page's Chinese is Simplified), off for Vietnamese, en for every other
 const scriptChoice = (s) => s.script || ({ja: "ja", ko: "ko", zh: "zh-cn", vi: "off"})[StrataI18n.lang] || "en";
-const scriptHasSoft = (lang) => ["ja", "ko", "zh-cn", "zh-tw"].includes(lang);
-const scriptDefaultSoft = (lang) => lang === "ja" ? "strong-dic" : "strong";
+const scriptHasSoft = (lang) => ["auto", "ja", "ko", "zh-cn", "zh-tw"].includes(lang);
+const scriptAllowsJaSoft = (lang) => lang === "ja" || lang === "auto";
+const scriptDefaultSoft = (lang) => scriptAllowsJaSoft(lang) ? "strong-dic" : "strong";
 const scriptSoftJaOnly = (v) => ["strong-strict-dic", "strong-dic", "strong-strict"].includes(v);
 function scriptGuard(s) {
   const lang = scriptChoice(s);
   if (lang === "off") return "off";
   const allowCtx = s.scriptContext !== false;
   let soft = scriptHasSoft(lang) && s.scriptSoft ? s.scriptSoft : "";
-  if (soft && lang !== "ja" && scriptSoftJaOnly(soft)) soft = "";
+  if (soft && !scriptAllowsJaSoft(lang) && scriptSoftJaOnly(soft)) soft = "";
   if (soft === scriptDefaultSoft(lang)) soft = "";
   if (allowCtx && !soft) return lang;
   const out = {lang};
@@ -3122,11 +3123,11 @@ let memoryShown = "";   // the memory field's value when the drawer was filled, 
 const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
 function syncScriptSoft(lang, desired) {
-  const isJa = lang === "ja", def = scriptDefaultSoft(lang);
+  const allowJa = scriptAllowsJaSoft(lang), def = scriptDefaultSoft(lang);
   let val = desired || def;
-  if (!isJa && scriptSoftJaOnly(val)) val = def;
+  if (!allowJa && scriptSoftJaOnly(val)) val = def;
   for (const b of $("s-scriptsoft").children) {
-    b.hidden = !isJa && b.dataset.jaOnly === "1";
+    b.hidden = !allowJa && b.dataset.jaOnly === "1";
     b.setAttribute("aria-checked", String(b.dataset.v === val));
   }
   $("script-soft-row").hidden = !scriptHasSoft(lang);

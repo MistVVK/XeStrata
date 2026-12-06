@@ -12389,14 +12389,17 @@ OPTIONS = [
             default="auto", when=["download"], question="How should the model guess ahead?"),
     _option("script-guard", "Other languages' characters in the answers, for every model (the thinking is left as "
             "it is)",
-            "keep other languages' characters out of the answers of every model (serve/script_guard.py): ja keeps "
-            "Simplified Chinese, Hangul and Vietnamese letters out of Japanese answers, en every CJK character and "
-            "Vietnamese letters out of English (and other non-CJKV) ones, ko kana and non-Korean Han characters out "
-            "of Korean ones, zh-cn and zh-tw kana, Hangul, Japanese-only forms and the other Chinese script out of "
-            "Chinese ones; off leaves them as the model writes. The web page and a request's own \"script_guard\" go "
-            "over it. Without it setup asks the first time, and with --setup",
+            "keep other languages' characters out of the answers of every model (serve/script_guard.py): auto detects "
+            "CJK prose from the opening of the answer and applies soft suppression only (no hard bans; skipped for "
+            "tools and structured output), ja keeps Simplified Chinese, Hangul and Vietnamese letters out of Japanese "
+            "answers, en every CJK character and Vietnamese letters out of English (and other non-CJKV) ones, ko kana "
+            "and non-Korean Han characters out of Korean ones, zh-cn and zh-tw kana, Hangul, Japanese-only forms and "
+            "the other Chinese script out of Chinese ones; off leaves them as the model writes. The web page and a "
+            "request's own \"script_guard\" go over it. Without it setup asks the first time, and with --setup",
             place="start",
-            choices=[[OV.GUARD_LANGS[0], "Japanese: no Simplified Chinese, Hangul or Vietnamese letters, "
+            choices=[[OV.GUARD_AUTO,
+                      "Auto: soft suppression for detected CJK prose (no hard bans; off for tools/JSON)"],
+                     [OV.GUARD_LANGS[0], "Japanese: no Simplified Chinese, Hangul or Vietnamese letters, "
                       "plus soft English-mixing suppression outside code blocks"],
                      [OV.GUARD_LANGS[1], "English and others: no CJK characters or Vietnamese letters"],
                      [OV.GUARD_LANGS[2], "Korean: no kana, Han characters Korean does not use, or Vietnamese letters"],
@@ -12522,7 +12525,10 @@ def option_default(name: str):
         modes = [v for v, _ in OPTION[name]["choices"]]
         if settings.get("script_guard_soft") in modes:
             return settings["script_guard_soft"]
-        return OV.GUARD_SOFT_DEFAULTS.get(settings.get("script_guard", ""), OV.GUARD_SOFT_DEFAULT)
+        sg_lang = settings.get("script_guard", "")
+        if sg_lang == OV.GUARD_AUTO:
+            return OV.GUARD_SOFT_DEFAULTS["ja"]
+        return OV.GUARD_SOFT_DEFAULTS.get(sg_lang, OV.GUARD_SOFT_DEFAULT)
     if name == "context-compress":
         modes = [v for v, _ in OPTION[name]["choices"]]
         if settings.get("context_compress") in modes:
