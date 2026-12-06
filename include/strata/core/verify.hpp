@@ -291,6 +291,26 @@ public:
     const float* tap_dev() const { return tap_dev_; }
     int n_taps() const { return (int) tap_layers_.size(); }
 
+    /// The DFly2-KV drafter's QSA selection taps: selected KV cell indices (`sel_`) of these QSA layers,
+    /// captured for every window row into `[n_layers][max_t][cap]`. Set before `init`.
+    void set_qsa_sel_taps(const std::vector<int>& layers) { qsa_sel_req_ = layers; }
+    void qsa_sel_taps_off();
+    int n_qsa_sel_taps() const { return (int) qsa_sel_layers_.size(); }
+    int64_t qsa_sel_cap() const { return cap_; }
+    const int32_t* qsa_sel_tap_row_dev(int slot, int row) const {
+        if (qsa_sel_tap_ == nullptr || slot < 0 || slot >= (int) qsa_sel_layers_.size() || row < 0 || row >= max_t_)
+            return nullptr;
+        return qsa_sel_tap_ + ((size_t) slot * (size_t) max_t_ + (size_t) row) * (size_t) cap_;
+    }
+    const int32_t* step_row_dev(int row) const {
+        if (step_ == nullptr || row < 0 || row >= max_t_) return nullptr;
+        return step_ + (size_t) row * (size_t) strata::kernels::kStepCount;
+    }
+    const float* head_mixed_row_dev(int row) const {
+        if (head_mixed_ == nullptr || g_ == nullptr || row < 0 || row >= max_t_) return nullptr;
+        return head_mixed_ + (size_t) row * (size_t) g_->n_embd;
+    }
+
     /// The rows the hand-off buffers of `set_stage` hold (0: kVerifyNarrowT, the default).  STRATA_PIPED_MTP's groups write
     /// their slots' token and proposal rows at hbase = group * rows-per-group, past kVerifyNarrowT with enough slots.
     void set_handoff_rows(int rows) { handoff_rows_ = rows; }
@@ -612,6 +632,9 @@ private:
     std::vector<int> tap_req_, tap_layers_;   ///< set_taps: the DFlash2 drafter's tap layers (this stage's share)
     std::vector<int> tap_slot_;          ///< layer -> its tap index (-1: not tapped)
     float* tap_dev_ = nullptr;           ///< [max_t][ntap][n_embd], the window's taps (null: none)
+    std::vector<int> qsa_sel_req_, qsa_sel_layers_;  ///< set_qsa_sel_taps: DFly2-KV target QSA layers
+    std::vector<int> qsa_sel_slot_;      ///< layer -> its qsa_sel_tap slot (-1: not tapped)
+    int32_t* qsa_sel_tap_ = nullptr;     ///< [n_qsa_sel][max_t][cap], selected KV indices per window row
     int handoff_rows_ = 0;               ///< set_handoff_rows (0: kVerifyNarrowT)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;

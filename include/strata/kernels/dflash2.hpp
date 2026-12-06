@@ -63,7 +63,7 @@ void df2_attention_f32(const float* q, const float* kring, const float* vring, c
 /// form (the tests run both; the engine leaves 0).
 void df2_attention_variant(int v);
 
-/// The drafter's GEMM: up to 3 tiled weight matrices that share the input, times the planar activations.  A matrix
+/// The drafter's GEMM: up to 5 tiled weight matrices that share the input, times the planar activations.  A matrix
 /// is TILED (df2_q4_tile / df2_q8_tile make it from ggml blocks): the int8 / nibble plane then the fp16 scale plane.
 /// Activations: xq int8 [col][n_in], xd float [col][n_in / 32].  y (matrix i) is [ncols][n_out].  n_in a multiple of
 /// 512, n_out of 16, ncols 1..256. Full 8-column tiles share a launch; a short tail uses a separate launch.

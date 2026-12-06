@@ -445,6 +445,37 @@ void Verifier::taps_off() {
     exec_bm_.clear();
 }
 
+void Verifier::qsa_sel_taps_off() {
+    if (qsa_sel_layers_.empty() && qsa_sel_req_.empty()) return;
+    if (cs_) strata::gpu::stream_sync(cs_);
+    qsa_sel_req_.clear();
+    qsa_sel_layers_.clear();
+    std::fill(qsa_sel_slot_.begin(), qsa_sel_slot_.end(), -1);
+    for (auto& e : exec_)
+        if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
+    for (auto& e : exec_res_)
+        if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
+    std::fill_n(exec_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    std::fill_n(exec_res_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    for (auto& v : segs_) {
+        for (auto* e : v) strata::gpu::graph_destroy(e);
+        v.clear();
+    }
+    for (auto& e : bypass_bank_.exec)
+        if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
+    for (auto& e : bypass_bank_.exec_res)
+        if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
+    std::fill_n(bypass_bank_.exec_tw, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    std::fill_n(bypass_bank_.exec_res_tw, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    for (auto& v : bypass_bank_.segs) {
+        for (auto* e : v) strata::gpu::graph_destroy(e);
+        v.clear();
+    }
+    for (auto& kv : exec_bm_)
+        if (kv.second) strata::gpu::graph_destroy(kv.second);
+    exec_bm_.clear();
+}
+
 Verifier::~Verifier() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
@@ -694,6 +725,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tap_slot_[(size_t) l] = (int) tap_layers_.size();
             tap_layers_.push_back(l);
         }
+    qsa_sel_layers_.clear();
+    qsa_sel_slot_.assign((size_t) g.n_layers, -1);
+    for (int l : qsa_sel_req_)
+        if (l >= lb_ && l < le_ && is_qsa_layer(g, l)) {
+            qsa_sel_slot_[(size_t) l] = (int) qsa_sel_layers_.size();
+            qsa_sel_layers_.push_back(l);
+        }
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
@@ -807,6 +845,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         redo_hist_ = b.take<float>(HS);
         ple_key_ = b.take<float>(T * (uint64_t) g.hc_dim()); ple_val_ = b.take<float>(T * N);
         tap_dev_ = tap_layers_.empty() ? nullptr : b.take<float>(T * tap_layers_.size() * N);
+        qsa_sel_tap_ = qsa_sel_layers_.empty() ? nullptr : b.take<int32_t>(qsa_sel_layers_.size() * T * (uint64_t) cap_);
     };
     Bump count;
     carve(count);
@@ -1625,6 +1664,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     }
                 }
                 stamp(l, 11, grp);
+                if (!qsa_sel_layers_.empty() && l < (int64_t) qsa_sel_slot_.size() && qsa_sel_slot_[(size_t) l] >= 0 &&
+                    strata::kernels::flash_loop::tap_pass(stp, la, bypass_loaded_)) {
+                    const int slot = qsa_sel_slot_[(size_t) l];
+                    int32_t* dst = qsa_sel_tap_ + ((size_t) slot * (size_t) max_t_ + (size_t) tb) * (size_t) cap_;
+                    if (!strata::gpu::copy_async(dst, sel_ + (size_t) tb * (size_t) cap_,
+                                                 (size_t) n * (size_t) cap_ * sizeof(int32_t), cs)) {
+                        err = "verify: qsa_sel_tap copy failed";
+                        return false;
+                    }
+                }
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + (size_t) tb * kStepCount, n, cap_, cs);
                 stamp(l, 12, grp);

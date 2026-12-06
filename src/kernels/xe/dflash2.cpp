@@ -882,7 +882,7 @@ struct Df2Seg {
 };
 
 struct Df2Segs {
-    Df2Seg s[3];
+    Df2Seg s[5];
     int n;
 };
 
@@ -892,6 +892,8 @@ inline Df2Seg df2_pick(const Df2Segs& segs, int row_g) {
     Df2Seg sg = segs.s[0];
     if (segs.n > 1 && row_g >= segs.s[1].row0) sg = segs.s[1];
     if (segs.n > 2 && row_g >= segs.s[2].row0) sg = segs.s[2];
+    if (segs.n > 3 && row_g >= segs.s[3].row0) sg = segs.s[3];
+    if (segs.n > 4 && row_g >= segs.s[4].row0) sg = segs.s[4];
     return sg;
 }
 
@@ -1198,7 +1200,7 @@ void gemm_run_group(sycl::queue& qu, const Df2Segs& segs, int total_rows, bool q
 }  // namespace
 
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
-    if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1 || ncols > kDf2ContextRows)
+    if (n < 1 || n > 5 || n_in % 512 != 0 || ncols < 1 || ncols > kDf2ContextRows)
         throw std::invalid_argument("df2_gemm: unsupported shape");
     // A work-group still computes at most 8 columns. Pack the full tiles into one launch per weight format;
     // the remainder uses the existing narrow kernel, with the same reductions and no extra scratch.
@@ -1224,7 +1226,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     }
     const int done = width * tiles;
     if (done < ncols) {
-        Df2Mat tail[3];
+        Df2Mat tail[5];
         for (int i = 0; i < n; ++i)
             tail[i] = {mats[i].w, mats[i].y + (size_t) done * mats[i].n_out, mats[i].n_out, mats[i].q4};
         df2_gemm(tail, n, xqp + (size_t) done * n_in, xd + (size_t) done * (n_in / 32), n_in, ncols - done, stream);

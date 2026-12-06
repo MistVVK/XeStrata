@@ -637,7 +637,8 @@ if(STRATA_ENABLE_XE)
                                     src/core/tune_cache.cpp src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
                                     src/kernels/xe/mamba2.cpp
                                     src/kernels/xe/ernie5_5.cpp
-                                    src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp src/kernels/xe/shead.cpp
+                                    src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp
+                                    src/kernels/xe/dfly2.cpp src/kernels/xe/shead.cpp
                                     src/kernels/xe/rad_ops.cpp)
   # Host-only CUDA runtime/library wrappers (cublasLt, cuDNN, CUTLASS images): kept out of strata_kernels so their
   # CUDA-version-specific headers and cubins never invalidate strata_kernels' SPIR-V / AMD ccache or device links.
@@ -773,7 +774,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/plain_model_ernie.cpp
                                    src/core/pcie_split.cpp src/core/pcie_auto.cpp
                                    src/artifact/yskn.cpp
-                                   src/core/mtp.cpp src/core/dflash2.cpp src/core/dspark.cpp
+                                   src/core/mtp.cpp src/core/dflash2.cpp src/core/dfly2.cpp src/core/dspark.cpp
                                    src/core/shead.cpp src/core/bdraft2.cpp src/core/bdraft2_runner.cpp
                                    src/core/rad_dflash2_runner.cpp
                                    src/core/conversation_snapshot.cpp
