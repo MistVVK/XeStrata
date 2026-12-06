@@ -197,6 +197,11 @@ Every copyright holder whose work is in this repository, its license and where t
 - Copyright (c) 2026 @Root0ne
   MIT - third_party/main/gguf-radar/ (gguf-radar 0.1.3, its package, unmodified), which tools/strata_inspect.py and
   setup.py check GGUF files and chat templates with - third_party/main/gguf-radar/LICENSE, LICENSES/MIT.txt
+- Copyright Works Applications Co., Ltd.; UniDic parts Copyright (c) 2011-2013 The UniDic Consortium
+  Apache-2.0 and BSD-3-Clause - third_party/main/sudachidict/ (SudachiDict core v20261015, extracted Japanese 2+
+  character pure-Han headwords), which serve/script_guard.py uses in Japanese dictionary modes -
+  third_party/main/sudachidict/LICENSE-2.0.txt, third_party/main/sudachidict/LEGAL, LICENSES/Apache-2.0.txt,
+  LICENSES/BSD-3-Clause.txt
 - Copyright 2021 The Outfit Project Authors (https://github.com/Outfitio/Outfit-Fonts)
   SIL Open Font License 1.1 - third_party/main/outfit/, the web app's font - third_party/main/outfit/OFL.txt
 - Copyright (c) 2013-2020 Khan Academy and other contributors

@@ -97,6 +97,9 @@ ROWS: list[dict[str, Any]] = [
     {"name": "ERNIE 5.5 Flash Preview chat protocol (encoding_ernie.py and decoding_ernie.py)", "version": "ace1100d",
      "license": "Apache-2.0", "source": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview",
      "texts": ["src:third_party/main/ernie-5.5/LICENSE"]},
+    {"name": "SudachiDict core (Japanese kanji wordlist for script guard)", "version": "20261015",
+     "license": "Apache-2.0 AND BSD-3-Clause", "source": "https://github.com/WorksApplications/SudachiDict",
+     "texts": ["src:third_party/main/sudachidict/LICENSE-2.0.txt", "src:third_party/main/sudachidict/LEGAL"]},
     # what the contrib mode's engine opens where the user installed it: never carried, not free software
     {"name": "Intel oneMKL (Intel GPUs' dense products)", "version": "the one installed",
      "license": "Intel Simplified Software License", "source": "https://www.intel.com/content/www/us/en/developer/"

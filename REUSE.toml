@@ -215,3 +215,9 @@ path = ["third_party/main/ernie-5.5/encoding_ernie.py", "third_party/main/ernie-
         "third_party/main/ernie-5.5/LICENSE"]
 SPDX-FileCopyrightText = "2026 Baidu (https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)"
 SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = ["third_party/main/sudachidict/ja_kanji_words.txt.gz", "third_party/main/sudachidict/LICENSE-2.0.txt",
+        "third_party/main/sudachidict/LEGAL"]
+SPDX-FileCopyrightText = ["Works Applications Co., Ltd.", "2011-2013 The UniDic Consortium"]
+SPDX-License-Identifier = "Apache-2.0 AND BSD-3-Clause"

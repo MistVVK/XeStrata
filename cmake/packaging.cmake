@@ -234,6 +234,8 @@ install(DIRECTORY third_party/main/py3langid DESTINATION ${_pkg_share}/third_par
 install(DIRECTORY third_party/main/gguf-radar DESTINATION ${_pkg_share}/third_party/main PATTERN "__pycache__" EXCLUDE)
 # ERNIE 5.5 Flash Preview chat protocol (serve/ernie5_5_dialect.py)
 install(DIRECTORY third_party/main/ernie-5.5 DESTINATION ${_pkg_share}/third_party/main PATTERN "__pycache__" EXCLUDE)
+# SudachiDict core pure-Han Japanese wordlist (serve/script_guard.py)
+install(DIRECTORY third_party/main/sudachidict DESTINATION ${_pkg_share}/third_party/main)
 install(DIRECTORY ${STRATA_GGML_DIR}/gguf-py DESTINATION ${_pkg_share}/third_party/main/llama.cpp
         PATTERN "__pycache__" EXCLUDE PATTERN "tests" EXCLUDE)
 install(FILES ${STRATA_GGML_DIR}/LICENSE DESTINATION ${_pkg_share}/third_party/main/llama.cpp)
