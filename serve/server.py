@@ -125,6 +125,7 @@ from serve import winjob  # noqa: E402
 from serve.line_process import end_gpu_process, popen  # noqa: E402
 
 KEEP_CKPT_KEY = "_xestrata_keep_ckpt"  # internal: keep the slot's prompt-end checkpoint on a later pass (ckpt=0)
+DEFAULT_KEEPWARM_S = 25.0
 
 
 def normalize_tools(tools):
@@ -136,6 +137,28 @@ def normalize_tools(tools):
             return [norm(x) for x in v]
         return v
     return norm(tools) if tools else tools
+
+
+def _percentile(vals: list[float], q: float) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    return round(s[min(len(s) - 1, int(round(q * (len(s) - 1))))], 1)
+
+
+def keepwarm_setting(cfg: dict, cli_value: float | None = None) -> float:
+    """Resolve keepwarm interval in seconds (0 = off; bool true -> DEFAULT_KEEPWARM_S)."""
+    raw = cli_value if cli_value is not None else cfg.get("keepwarm")
+    if raw is None or raw is False or raw == "":
+        return 0.0
+    if raw is True:
+        return DEFAULT_KEEPWARM_S
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        v = float(raw)
+        if not math.isfinite(v) or v < 0:
+            raise ValueError(f'"keepwarm" must be false, true, or a number >= 0, not {raw!r}')
+        return v
+    raise ValueError(f'"keepwarm" must be false, true, or a number >= 0, not {raw!r}')
 
 
 IM_END = "<|im_end|>"
@@ -5580,7 +5603,10 @@ class Service:
         # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
         # server's model); the next request after an unload starts the engine again
         self.idle_unload_s: float = 0
+        self.keepwarm_s: float = 0.0
+        self.keepwarm_stats: dict[str, Any] = {"count": 0, "last_ok_ts": None, "last_ms": None, "failures": 0}
         self.keep_awake: Any = None
+        self.prep_timings = threading.local()
         self.min_free_vram_mib = 0
         self.before_load = None
         self.before_load_timeout_s = 120.0               # #1997: how long the before_load command may run
@@ -6320,6 +6346,55 @@ class Service:
                 print(f"[xestrata] idle unload: {e}", flush=True)
         idle_watch.watch.add(max(1.0, min(30.0, self.idle_unload_s / 4)), check, repeat=True)
 
+    def _keepwarm_token_ids(self) -> list[int]:
+        try:
+            ids = list(self.tok.encode("hi"))
+            if ids:
+                return ids[:1]
+        except Exception:
+            pass
+        return [1]
+
+    def _keepwarm_once(self) -> None:
+        if (not self.keepwarm_s or self.draining or self.image_only or not self.loaded()
+                or self.idle_unload_s or getattr(self.deep_sleep, "idle_sleep_s", 0)
+                or getattr(self.deep_sleep, "asleep", False)):
+            return
+        with self.status_lock:
+            if self.status.get("busy") or self.status.get("queued") or self.live_reqs:
+                return
+            last_act = max(self.last_request_at or self.started_at, self.keepwarm_stats.get("last_ok_ts") or 0.0)
+        if time.time() - last_act < self.keepwarm_s:
+            return
+        if not self.fifo.acquire(blocking=False):
+            return
+        t0 = time.monotonic()
+        try:
+            if not self.loaded() or self.draining:
+                return
+            ids = self._keepwarm_token_ids()
+            cancel = threading.Event()
+            for _ in self.engine.generate(ids, 1, {"temperature": 0.0, KEEP_CKPT_KEY: True}, cancel):
+                pass
+            with self.status_lock:
+                self.keepwarm_stats["count"] += 1
+                self.keepwarm_stats["last_ok_ts"] = time.time()
+                self.keepwarm_stats["last_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+        except Exception:
+            with self.status_lock:
+                self.keepwarm_stats["failures"] += 1
+        finally:
+            self.fifo.release()
+
+    def start_keepwarm(self) -> None:
+        if not self.keepwarm_s or self.image_only:
+            return
+        if self.idle_unload_s or getattr(self.deep_sleep, "idle_sleep_s", 0):
+            print("[xestrata] keepwarm skipped: idle_unload_s / idle_sleep_s is active", flush=True)
+            return
+        print(f"[xestrata] keepwarm: 1-token idle probe every {self.keepwarm_s:g} s", flush=True)
+        idle_watch.watch.add(max(1.0, min(15.0, self.keepwarm_s / 4)), self._keepwarm_once, repeat=True)
+
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
         self.shared = clean_shared_defaults(defaults)
@@ -6668,9 +6743,13 @@ class Service:
         if idx is not None:
             cc_view["checkpoints"] = idx.stats()
         ds = getattr(self, "deep_sleep", None)
+        with self.status_lock:
+            kw_stats = dict(self.keepwarm_stats, interval_s=self.keepwarm_s)
         return {"engine": engine, "live": live, "requests": rows[::-1][:None if all_requests else 12],
                 "conversation_cache": cc_view,
                 "deep_sleep": ds.status() if ds is not None else None,
+                "latency_summary": self._latency_summary(hist),
+                "keepwarm": kw_stats,
                 "requests_kept": len(rows), "totals": totals, "hardware": tel["now"],
                 "loop_guard": dict(self.loop_guard_counts, on=bool(self.loop_guard)),
                 "script_guard": dict(self.script_guard_counts, default=script_guard_name(self.script_guard)),
@@ -6832,6 +6911,23 @@ class Service:
         else:
             tail = EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
+
+    @staticmethod
+    def _latency_summary(hist: list[dict]) -> dict:
+        """Aggregate TTFT percentiles, preparation averages, and prefix reuse over recorded chat requests."""
+        ttft = [float(r["ttft_ms"]) for r in hist if r.get("ttft_ms") is not None]
+        tok_ms = [float(r["tokenize_ms"]) for r in hist if r.get("tokenize_ms") is not None]
+        vis_ms = [float(r["vision_ms"]) for r in hist if r.get("vision_ms")]
+        ptoks = sum(int(r.get("prompt_tokens") or 0) for r in hist)
+        reused = sum(int(r.get("reused") or 0) for r in hist)
+        return {
+            "samples": len(hist),
+            "ttft_ms_p50": _percentile(ttft, 0.5),
+            "ttft_ms_p95": _percentile(ttft, 0.95),
+            "tokenize_ms_mean": round(sum(tok_ms) / len(tok_ms), 2) if tok_ms else 0.0,
+            "vision_ms_mean": round(sum(vis_ms) / len(vis_ms), 2) if vis_ms else 0.0,
+            "prefix_reuse_rate": round(reused / ptoks, 4) if ptoks else 0.0,
+        }
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True, *, forced: bool = False) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
@@ -7034,8 +7130,11 @@ class Service:
         except BaseException:
             self._vision_release_if_immediate()
             raise
+        t_tok = time.monotonic()
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, store=store, forced=bool(force))
         ids = ids + self.forced_ids(force, kwargs)
+        self.prep_timings.tokenize_ms = round((time.monotonic() - t_tok) * 1000.0, 2)
+        self.prep_timings.vision_ms = 0.0
         encoded: list = []
         images = images_of(messages)
         if not images:
@@ -7070,6 +7169,7 @@ class Service:
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
             cap = self._new_image_token_cap()
+            t_vis = time.monotonic()
             with self._turn(cancel), (self.vision.batch() if hasattr(self.vision, "batch")
                                       else contextlib.nullcontext()):
                 try:
@@ -7085,6 +7185,7 @@ class Service:
                     self.last_image_at = time.time()
                     if self._vision_release_immediately():
                         self._vision_release_locked("right after encoding")
+            self.prep_timings.vision_ms = round((time.monotonic() - t_vis) * 1000.0, 2)
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -7696,6 +7797,10 @@ class Service:
         segments: list = []
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
+        tokenize_ms = getattr(self.prep_timings, "tokenize_ms", None)
+        vision_ms = getattr(self.prep_timings, "vision_ms", 0.0)
+        self.prep_timings.tokenize_ms = None
+        self.prep_timings.vision_ms = 0.0
         ka = getattr(self, "keep_awake", None)
         ka_held = False
         # #465: with "parallel" (the engine's batch slots) requests run at once: each keeps its own status and rate
@@ -8323,6 +8428,10 @@ class Service:
                                 "loop_guard": guard.summary() if guard is not None and guard.events else None,
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
+                                "ttft_ms": round((st["first_token"] - started) * 1000.0, 1)
+                                if st.get("first_token") else None,
+                                "tokenize_ms": tokenize_ms,
+                                "vision_ms": vision_ms,
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                                 if n and (last.get("generated") or 0) >= 2 and last.get("decode_ms") else None,
                                 "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_blobs": last.get("ram_blobs"),
@@ -14982,6 +15091,9 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                     help="unload the model after this many seconds without requests, so other programs (games, other "
                          "model servers) can use the VRAM; the next request loads it again (also \"idle_unload_s\" "
                          "in the config; default: never)")
+    ap.add_argument("--keepwarm", type=float, default=None, metavar="SECONDS",
+                    help="send a 1-token internal probe after this many idle seconds so the GPU keeps VRAM resident "
+                         "(also \"keepwarm\" in the config: true = 25 s, or a number of seconds; default: off)")
     ap.add_argument("--prevent-sleep", action="store_true",
                     help="keep Windows awake while a request runs (also \"prevent_sleep\": true in the config; "
                          "Windows only)")
@@ -15423,6 +15535,10 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
               + ("" if svc.api_key or "*" not in svc.cors_origins else
                  " - WARNING: any web page may use the model (no API key)"), flush=True)
     svc.idle_unload_s = a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0)
+    try:
+        svc.keepwarm_s = keepwarm_setting(cfg, a.keepwarm)
+    except ValueError as e:
+        raise SystemExit(f"[xestrata] config {e}")
     svc.keep_awake = winjob.KeepAwake.create(bool(a.prevent_sleep or cfg.get("prevent_sleep") is True), say=print)
     svc.deep_sleep.auto_wake_default = svc.deep_sleep.auto_wake = deep_sleep.auto_wake_setting(cfg)
     svc.deep_sleep.idle_sleep_s = deep_sleep.idle_sleep_setting(cfg, a.idle_sleep)
@@ -15614,6 +15730,7 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     state["httpd"] = httpd
     svc.start_idle_unload()
     svc.deep_sleep.start_idle_sleep()
+    svc.start_keepwarm()
     svc.start_vision_idle()
     # an IPv6 address goes in brackets in a URL (upstream eba3106c0, #3212)
     here = ("[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "")

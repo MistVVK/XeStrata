@@ -57,6 +57,8 @@ EDITABLE = [
      "off: as the client sends them"),
     ("aliases", "names", "Other model names the server lists and answers to (comma-separated)"),
     ("idle_unload_s", "num>=0", "Unload the model after this many seconds without requests (0 or empty: never)"),
+    ("keepwarm", "num>=0",
+     "Send a 1-token keepwarm probe after this many idle seconds to keep VRAM resident (0 or empty: off; 25 typical)"),
     ("prevent_sleep", "bool", "Keep Windows awake while a request runs (Windows only; ignored elsewhere)"),
     ("normalize_tools", "bool",
      "Recursively sort tool-definition dictionary keys before prompt rendering for stable prefix-cache hits"),
