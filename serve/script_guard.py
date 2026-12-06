@@ -45,6 +45,8 @@ from serve import envvars, option_values
 
 LANGS = option_values.GUARD_LANGS
 AUTO = option_values.GUARD_AUTO
+AUTO_NON_CJK = "non-cjk"
+AUTO_NON_CJK_MIN_LETTERS = 12
 SOFT_LANGS = option_values.GUARD_SOFT_LANGS
 JA_SOFT_MODES = option_values.GUARD_SOFT_JA_MODES
 SOFT_MODES = option_values.GUARD_SOFT_MODES
@@ -105,6 +107,9 @@ def _han(keep) -> set[str]:
 def _banned(lang: str) -> frozenset:
     """The characters `lang` bans.  The codecs are Python's: gb2312 (GB2312), cp950 (Big5), euc_jis_2004 (JIS X 0213),
     shift_jis (JIS X 0208), euc_kr (KS X 1001)."""
+    if lang == AUTO_NON_CJK:
+        # Soft-only non-CJK auto mode suppresses CJK leakage without penalizing Vietnamese letters.
+        return frozenset(chr(c) for lo, hi in CJK + HANGUL for c in range(lo, hi + 1))
     ranges = {"en": CJK + HANGUL, "ja": HANGUL, "ko": KANA, "zh-cn": KANA + HANGUL, "zh-tw": KANA + HANGUL}[lang]
     out = {chr(c) for lo, hi in ranges + VIETNAMESE for c in range(lo, hi + 1)}
     gb, big5 = (lambda ch: _encodes(ch, "gb2312")), (lambda ch: _encodes(ch, "cp950"))
@@ -230,6 +235,10 @@ def default_soft_bias(lang: str) -> str:
 
 def resolve_soft_bias(lang: str, requested: str | None) -> str:
     """Resolve an optional `soft_bias` preference for a concrete target language `lang`."""
+    if lang == AUTO_NON_CJK:
+        if requested is None or requested in STRONG_SOFT_MODES:
+            return option_values.GUARD_SOFT_DEFAULT
+        return "off"
     if lang not in SOFT_LANGS:
         return "off"
     if requested is None:
@@ -343,7 +352,8 @@ class Vocab:
         self.partial: dict[int, bytes] = {}             # the tokens that split a character: their bytes
         self.soft: dict[int, float] = {}                # soft biases outside fenced code blocks (CJK)
         self.ticks: dict[int, bytes] = {}               # tokens containing '`' (for ``` fence tracking)
-        want_soft = lang in SOFT_LANGS and self.soft_bias != "off" and self.soft_bias in SOFT_MODES
+        want_soft = ((lang in SOFT_LANGS or (self.soft_only and lang == AUTO_NON_CJK))
+                     and self.soft_bias != "off" and self.soft_bias in SOFT_MODES)
         is_strong = self.soft_bias in STRONG_SOFT_MODES
         is_strict = lang == "ja" and self.soft_bias in STRICT_SOFT_MODES
         use_dic = lang == "ja" and self.soft_bias in DIC_SOFT_MODES
@@ -371,7 +381,7 @@ class Vocab:
                     if hit:
                         if self.soft_only and is_strong:
                             self.soft[i] = SOFT_AUTO_FOREIGN
-                    else:
+                    elif lang != AUTO_NON_CJK:
                         try:
                             s = raw.decode("utf-8")
                         except UnicodeDecodeError:
@@ -652,6 +662,17 @@ def _count_scripts(prose: str) -> tuple[int, int, int, int, int, int, int]:
     return kana, hangul, han, han_sc_strict, han_sc, han_tc, vi
 
 
+def _count_non_cjk_letters(prose: str) -> int:
+    return sum(1 for ch in prose if ch.isalpha() and not (_is_kana(ch) or _is_hangul(ch) or _is_han(ch)))
+
+
+def _user_has_cjk(user_text: str) -> bool:
+    if not user_text:
+        return False
+    prose = _strip_auto_noise(user_text)
+    return any(_is_kana(ch) or _is_hangul(ch) or _is_han(ch) for ch in prose)
+
+
 def _prompt_tiebreak(user_text: str) -> str | None:
     """Unambiguous CJK tie-breaker from the latest user prose (only used when answer window has shared Han only)."""
     if not user_text:
@@ -701,24 +722,25 @@ class AutoState:
             self._window.extend(content_chunks)
         prose = _strip_auto_noise("".join(self._window))
         kana, hangul, han, han_sc_strict, han_sc, han_tc, vi = _count_scripts(prose)
-        if vi >= 1 or (kana > 0 and hangul > 0):
+        if (kana > 0 and hangul > 0) or (vi >= 1 and (kana > 0 or hangul > 0 or han > 0)):
             self.state = "off"
             return
-        if kana >= 2:
-            self.lang, self.state = "ja", "armed"
-            return
-        if hangul >= 2:
-            self.lang, self.state = "ko", "armed"
-            return
-        if han >= 4 and kana == 0 and hangul == 0 and han_sc_strict >= 1 and han_tc == 0:
-            self.lang, self.state = "zh-cn", "armed"
-            return
-        if self.seen_ids >= self.max_ids:
-            if kana >= 1:
+        if vi == 0:
+            if kana >= 2:
                 self.lang, self.state = "ja", "armed"
-            elif hangul >= 1:
+                return
+            if hangul >= 2:
                 self.lang, self.state = "ko", "armed"
-            elif han >= 4:
+                return
+            if han >= 4 and kana == 0 and hangul == 0 and han_sc_strict >= 1 and han_tc == 0:
+                self.lang, self.state = "zh-cn", "armed"
+                return
+        if self.seen_ids >= self.max_ids:
+            if vi == 0 and kana >= 1:
+                self.lang, self.state = "ja", "armed"
+            elif vi == 0 and hangul >= 1:
+                self.lang, self.state = "ko", "armed"
+            elif vi == 0 and han >= 4:
                 if han_sc > 0 and han_tc > 0:
                     self.state = "off"
                 elif han_sc > 0:
@@ -731,5 +753,10 @@ class AutoState:
                         self.lang, self.state = tb, "armed"
                     else:
                         self.state = "off"
+            elif kana == 0 and hangul == 0 and han == 0:
+                if not _user_has_cjk(self.user_text) and _count_non_cjk_letters(prose) >= AUTO_NON_CJK_MIN_LETTERS:
+                    self.lang, self.state = AUTO_NON_CJK, "armed"
+                else:
+                    self.state = "off"
             else:
                 self.state = "off"
