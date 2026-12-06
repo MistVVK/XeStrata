@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+# SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 """serve/server.py - plan v0.3 P8: OpenAI and Anthropic endpoints over any engine that maps token ids to tokens.
@@ -120,6 +121,7 @@ from serve import line_process  # noqa: E402
 from serve import conversation_cache  # noqa: E402
 from serve import deep_sleep  # noqa: E402
 from serve import reader_room  # noqa: E402
+from serve import winjob  # noqa: E402
 from serve.line_process import end_gpu_process, popen  # noqa: E402
 
 KEEP_CKPT_KEY = "_xestrata_keep_ckpt"  # internal: keep the slot's prompt-end checkpoint on a later pass (ckpt=0)
@@ -5566,6 +5568,7 @@ class Service:
         # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
         # server's model); the next request after an unload starts the engine again
         self.idle_unload_s: float = 0
+        self.keep_awake: Any = None
         self.min_free_vram_mib = 0
         self.before_load = None
         self.before_load_timeout_s = 120.0               # #1997: how long the before_load command may run
@@ -7678,6 +7681,8 @@ class Service:
         segments: list = []
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
+        ka = getattr(self, "keep_awake", None)
+        ka_held = False
         # #465: with "parallel" (the engine's batch slots) requests run at once: each keeps its own status and rate
         # window (self.status says busy while any runs); one at a time they are self.status / self.rate, as before
         par = bool(getattr(self.engine, "batch", 0))
@@ -7686,6 +7691,9 @@ class Service:
         with self.status_lock:
             self.status["queued"] += 1
         try:
+            if ka is not None:
+                ka.acquire()
+                ka_held = True
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
             if not par:
@@ -8354,6 +8362,8 @@ class Service:
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
         finally:
+            if ka_held and ka is not None:
+                ka.release()
             if emb:
                 Path(emb).unlink(missing_ok=True)
         for ev in cut(parser.finish(finish)):
@@ -14957,6 +14967,9 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                     help="unload the model after this many seconds without requests, so other programs (games, other "
                          "model servers) can use the VRAM; the next request loads it again (also \"idle_unload_s\" "
                          "in the config; default: never)")
+    ap.add_argument("--prevent-sleep", action="store_true",
+                    help="keep Windows awake while a request runs (also \"prevent_sleep\": true in the config; "
+                         "Windows only)")
     ap.add_argument("--idle-sleep", type=float, default=None, metavar="SECONDS",
                     help="put the model into level-1 deep sleep after this many seconds without requests so VRAM is "
                          "freed without reloading weights (also \"idle_sleep_s\" in the config; default: off)")
@@ -15395,6 +15408,7 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
               + ("" if svc.api_key or "*" not in svc.cors_origins else
                  " - WARNING: any web page may use the model (no API key)"), flush=True)
     svc.idle_unload_s = a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0)
+    svc.keep_awake = winjob.KeepAwake.create(bool(a.prevent_sleep or cfg.get("prevent_sleep") is True), say=print)
     svc.deep_sleep.auto_wake_default = svc.deep_sleep.auto_wake = deep_sleep.auto_wake_setting(cfg)
     svc.deep_sleep.idle_sleep_s = deep_sleep.idle_sleep_setting(cfg, a.idle_sleep)
     svc.min_free_vram_mib = a.min_free_vram_mib if a.min_free_vram_mib is not None else \
