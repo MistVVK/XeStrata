@@ -196,6 +196,14 @@ private:
     const float* hc_q_norm_ = nullptr;
     const float* hc_k_blk_norm_ = nullptr;
     Mat hc_q_in_{}, hc_o_proj_{}, hc_k_blk_proj_{}, hc_v_blk_proj_{};
+    // Split Q8_0 hidden-half [M, N] and embed-half [M, N] views for the 5 HC projections (0 extra VRAM):
+    // W_h * rms(h[0..B-1]) runs once per round (batched B=8), halving per-slot HC weight bandwidth.
+    bool hc_split_q8_ = false;
+    Mat hc_gate_h_{}, hc_gate_e_{};
+    Mat hc_up_h_{}, hc_up_e_{};
+    Mat hc_q_h_{}, hc_q_e_{};
+    Mat hc_k_blk_h_{}, hc_k_blk_e_{};
+    Mat hc_v_blk_h_{}, hc_v_blk_e_{};
     const uint16_t* hc_blk_gate_w_ = nullptr;
 
     // Work buffers carved from `slab_`
@@ -221,6 +229,13 @@ private:
     float* glu_buf_ = nullptr;      ///< [B, I]
     float* hc_delta_ = nullptr;     ///< [N]
     float* hc_attn_delta_ = nullptr;///< [N]
+    float* hc_hn_buf_ = nullptr;    ///< [B, N] rms(h[0..B-1], hc_hnorm_) for split HC + block gate
+    float* hc_en_buf_ = nullptr;    ///< [N] rms(e_prev, hc_enorm_) for split HC + block gate
+    float* hc_gate_h_out_ = nullptr;///< [B, HCI] precomputed W_h * rms(h[0..B-1])
+    float* hc_up_h_out_ = nullptr;  ///< [B, HCI]
+    float* hc_q_h_out_ = nullptr;   ///< [B, NH * HD]
+    float* hc_k_h_out_ = nullptr;   ///< [B, NKV * HD]
+    float* hc_v_h_out_ = nullptr;   ///< [B, NKV * HD]
     float* hc_blk_k_ = nullptr;     ///< [kMaxBlockSlots, NKV * HD]
     float* hc_blk_v_ = nullptr;     ///< [kMaxBlockSlots, NKV * HD]
     float* rope_dev_ = nullptr;     ///< [B, rotary_dim]

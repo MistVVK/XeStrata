@@ -506,15 +506,17 @@ void dfly2_attentive_block_gated_quant(const float* q_in, const float* blk_k, co
                                        const float* block_gate_bias, const float* ctx_out,
                                        float* out_f32, void* xq, float* xd,
                                        int slot_idx, int n_head, int n_head_kv, int head_dim,
-                                       int max_block_slots, float scale, void* stream) {
+                                       int max_block_slots, float scale, void* stream,
+                                       const float* cat_hi) {
     if (!q_in || !blk_k || !blk_v || !block_rel_bias || !block_sink || !cat_in || !block_gate_w || gate_dim <= 0 ||
         !block_gate_bias || !ctx_out || slot_idx < 0 || slot_idx >= max_block_slots || max_block_slots > 16 ||
         n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0 || head_dim <= 0 || (head_dim % 32) != 0 ||
-        head_dim > 256)
+        head_dim > 256 || (cat_hi != nullptr && (gate_dim & 1) != 0))
         throw std::invalid_argument("dfly2_attentive_block_gated_quant: invalid arguments");
     auto& q = Q(stream);
     int8_t* xqi = static_cast<int8_t*>(xq);
     const int kv_group = n_head / n_head_kv;
+    const int half_g = gate_dim / 2;
     const size_t nh = (size_t) n_head;
     const size_t hd = (size_t) head_dim;
     const size_t hd_blks = hd / 32;
@@ -527,12 +529,13 @@ void dfly2_attentive_block_gated_quant(const float* q_in, const float* blk_k, co
             const size_t q_base = (size_t) h * hd;
             const float qv = q_in[q_base + (size_t) d];
 
-            // Fused BF16 dot product for block_gate_raw[h] = dot(cat_in, block_gate_w[h])
+            // Fused BF16 dot product for block_gate_raw[h] = dot(cat, block_gate_w[h])
             float g_acc = 0.0f;
             const uint16_t* gw = block_gate_w + (size_t) h * (size_t) gate_dim;
             for (int k = d; k < gate_dim; k += head_dim) {
                 const float wf = sycl::bit_cast<float>((uint32_t) gw[k] << 16);
-                g_acc = sycl::fma(cat_in[k], wf, g_acc);
+                const float cv = (cat_hi != nullptr && k >= half_g) ? cat_hi[k - half_g] : cat_in[k];
+                g_acc = sycl::fma(cv, wf, g_acc);
             }
             const float gate_raw = sycl::reduce_over_group(it.get_group(), g_acc, sycl::plus<float>());
 
@@ -579,6 +582,61 @@ void dfly2_attentive_block_gated_quant(const float* q_in, const float* blk_k, co
             }
         });
     if (!stream) core::Runtime::get().wait(e, "dfly2_attentive_block_gated_quant");
+}
+
+void dfly2_hc_combine_slot(const float* gate_h, const float* up_h, const float* q_h, const float* k_h,
+                           const float* v_h, float* gate_e, float* up_e, float* q_e, float* k_e, float* v_e,
+                           const float* k0_h, const float* v0_h, float* k0_out, float* v0_out,
+                           float* glu_out, void* xq, float* xd,
+                           int hc_inter, int q_dim, int kv_dim, void* stream) {
+    if (!gate_h || !up_h || !q_h || !k_h || !v_h || !gate_e || !up_e || !q_e || !k_e || !v_e ||
+        hc_inter <= 0 || (hc_inter % 32) != 0 || q_dim <= 0 || (q_dim % 32) != 0 || kv_dim <= 0 || (kv_dim % 32) != 0)
+        throw std::invalid_argument("dfly2_hc_combine_slot: invalid arguments");
+    auto& q = Q(stream);
+    int8_t* xqi = static_cast<int8_t*>(xq);
+    const int n_glu_blks = hc_inter / 32;
+    const int n_q_blks = q_dim / 32;
+    const int n_kv_blks = kv_dim / 32;
+    const int tot_blks = n_glu_blks + n_q_blks + n_kv_blks;
+    const size_t groups = (size_t) ((tot_blks + 7) / 8);
+    auto e = q.parallel_for(
+        sycl::nd_range<1>(groups * 256, 256),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int blk = (int) it.get_group(0) * 8 + (int) (it.get_local_id(0) >> 5);
+            const int lane = (int) sg.get_local_linear_id();
+            if (blk >= tot_blks) return;
+            if (blk < n_glu_blks) {
+                const int i = blk * 32 + lane;
+                const float g = gate_e[i] + gate_h[i];
+                const float u = up_e[i] + up_h[i];
+                const float val = (g / (1.0f + sycl::exp(-g))) * u;
+                if (glu_out != nullptr) glu_out[i] = val;
+                if (xqi != nullptr && xd != nullptr) {
+                    float amax = sycl::fabs(val);
+                    for (int o = 16; o > 0; o >>= 1)
+                        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, (unsigned) o));
+                    const float sc = amax / 127.0f;
+                    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                    xqi[i] = (int8_t) (int) sycl::rint(val * inv);
+                    if (lane == 0) xd[blk] = sc;
+                }
+            } else if (blk < n_glu_blks + n_q_blks) {
+                const int i = (blk - n_glu_blks) * 32 + lane;
+                q_e[i] += q_h[i];
+            } else {
+                const int i = (blk - n_glu_blks - n_q_blks) * 32 + lane;
+                const float ke = k_e[i];
+                const float ve = v_e[i];
+                if (k0_out != nullptr && v0_out != nullptr && k0_h != nullptr && v0_h != nullptr) {
+                    k0_out[i] = ke + k0_h[i];
+                    v0_out[i] = ve + v0_h[i];
+                }
+                k_e[i] = ke + k_h[i];
+                v_e[i] = ve + v_h[i];
+            }
+        });
+    if (!stream) core::Runtime::get().wait(e, "dfly2_hc_combine_slot");
 }
 
 void dfly2_swiglu(const float* gate, const float* up, float* out, int64_t n, void* stream) {

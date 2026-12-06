@@ -1538,10 +1538,12 @@ bool adapt_device_table_lags() { return adapt_nowait() || adapt_lag() > 1; }
 /// Q8_K), and cut every 4 tokens its windows never passed 4 though the draft policy chose 6 for its lookups (39 of 54
 /// on a 1K text), and the RTX 4070 lost decode to edge0-strata, which does not cut (32K: 40.3 against 53.5 tok/s,
 /// 2026-11-15).
-bool adapt_cuts_windows(int fetch_admit = 0) {
+bool adapt_cuts_windows(int fetch_admit = 0, bool all_resident = false) {
     static const auto env = strata::core::pick_from_env("ADAPT_CUT");
     if (env == strata::core::Pick::Off) return false;
     if (env == strata::core::Pick::On) return true;
+    // When every routed expert is resident in VRAM, no CPU/GPU rounding split or adaptive swap can occur.
+    if (all_resident) return false;
     // XESTRATA_ADAPT_FETCH=2 admits hot misses live during each verify window and disables periodic tier copies on
     // covered layers, so cutting speculative windows at p % adapt_period adds no residency invariance while capping
     // block and MTP windows to adapt_period (4 tokens).
@@ -5807,8 +5809,12 @@ int main(int argc, char** argv) {
     bool dfly2_mode = !o.draft_model.empty() &&
                       (o.draft == "dfly2" || strata::core::Dfly2Drafter::is_dfly2_pack(o.draft_model));
     // the draft vocabulary subset beside the pack (setup writes it there), else the MTP's, else the whole head
-    const std::string df2_vocab = o.draft_model.empty() ? std::string()
+    std::string df2_vocab = o.draft_model.empty() ? std::string()
         : o.draft_model.substr(0, o.draft_model.find_last_of("/\\")) + "/draft_vocab.bin";
+    if (!df2_vocab.empty() && !std::ifstream(df2_vocab).good() && !o.mtp.empty()) {
+        const std::string mtp_vocab = o.mtp + "/draft_vocab.bin";
+        if (std::ifstream(mtp_vocab).good()) df2_vocab = mtp_vocab;
+    }
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;   // --batch-mtp: one a slot
     // KVA (opt-in, STRATA_KVA=1; unset is the exact prompt read): what only the engine knows.  A layer split across GPUs
     // and the batch slots read their prompts in stages and in pieces, which the one-GPU, one-cold-read rule of the
@@ -15719,6 +15725,7 @@ int main(int argc, char** argv) {
                 return req_minp_rule ? pr[n - 1] >= (float) req_spec_min_p : policy.mtp_extend(pr, n, S_mtp);
             };
             policy.set_scale_all(req_minp_rule);
+            const bool all_resident_now = count_gpu_held() == g.n_layers * g.n_expert;
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 policy.set_context(p);         // STRATA_SPEC_COST: the round costs of this context length
                 const bool neural_ran_this_round = !next_skip_neural;
@@ -15879,7 +15886,7 @@ int main(int argc, char** argv) {
                     chain_n = ngram_chain.propose_after(drafts.data(), T - 1, std::min(o.ngram_chain, S - T),
                                                         cbuf.data(), &cm);
                 }
-                if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit)) {   // the window ends at the adaptive tier's next position
+                if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_now)) {   // the window ends at the adaptive tier's next position
                     const int lim = (int) std::min<int64_t>(S, (p / adapt_period + 1) * adapt_period - p);
                     T = std::min(T, lim);
                     chain_n = std::max(0, std::min(chain_n, lim - T));
@@ -16472,7 +16479,7 @@ int main(int argc, char** argv) {
                         df2_started = Clock::now();
                         int next_cap = std::min(S_r, df2_width);
                         const int64_t next_pos = p + a + 1;
-                        if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit)) {
+                        if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_now)) {
                             const int lim = (int) std::min<int64_t>(S_r, (next_pos / adapt_period + 1) * adapt_period - next_pos);
                             next_cap = std::min(next_cap, lim);
                         }
@@ -17927,6 +17934,7 @@ int main(int argc, char** argv) {
         // The cut windows cost decode 1.3% there (16 prompts on one text: 57.2 -> 56.5 tok/s); every 32 or 64 tokens
         // with the swaps and the decay scaled to the same rate was slower still (56.0, 55.7)
         int64_t adapt_period = drive.d.usage.empty() ? 0 : 4 * (int64_t) o.adapt_every;
+        const bool all_resident_cli = count_gpu_held() == g.n_layers * g.n_expert;
         bool adapt_auto = adapt_period > 0 && !o.adapt_every_given;   // auto_adapt_period, once
         drive.d.usage_by_window = adapt_period > 0;
         ver.set_route_record(adapt_period > 0);
@@ -18311,7 +18319,7 @@ int main(int argc, char** argv) {
             // its end the window takes only the rows that fit (the admission checked the prompt and max_new, which a
             // full window can overrun)
             int room = (int) std::min<int64_t>(o.spec, o.max_context - p);
-            if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit))
+            if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_cli))
                 room = (int) std::min<int64_t>(room, (p / adapt_period + 1) * adapt_period - p);
             T = std::min(T, room);
             // A window size whose graph is not captured yet takes VRAM to capture.  Where too little is free (the
@@ -18747,7 +18755,7 @@ int main(int argc, char** argv) {
                     df2_width = dfly2.block_size();
                     int next_cap = std::min(o.spec, df2_width);
                     const int64_t next_pos = p + a + 1;
-                    if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit)) {
+                    if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_cli)) {
                         const int lim = (int) std::min<int64_t>(o.spec, (next_pos / adapt_period + 1) * adapt_period - next_pos);
                         next_cap = std::min(next_cap, lim);
                     }

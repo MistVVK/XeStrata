@@ -258,6 +258,7 @@ void Dfly2Drafter::release() {
     graph_warmed_ = false;
     head_is_full_vocab_ = false;
     mapped_out_ = false;
+    hc_split_q8_ = false;
     rope_inv_freq_.clear();
     prof_bb_ms_ = 0.0;
     prof_slot_ms_ = 0.0;
@@ -330,6 +331,17 @@ bool Dfly2Drafter::load(const std::string& path, int device, std::string& err) {
         ~TmpGuard() { if (p != nullptr) strata::gpu::free(p); }
     } tmp_guard{tmp};
 
+    auto is_hc_split_tensor = [](const std::string& name) -> bool {
+        return name == "hidden_correction.gate_proj.weight" ||
+               name == "hidden_correction.up_proj.weight" ||
+               name == "hidden_correction.attention.q_in.weight" ||
+               name == "hidden_correction.attention.k_blk_proj.weight" ||
+               name == "hidden_correction.attention.v_blk_proj.weight";
+    };
+    const bool can_split_hc = (shape_.hidden > 0) && ((shape_.hidden % 512) == 0);
+    int split_hc_count = 0;
+    std::vector<uint8_t> split_stage;
+
     for (const Tensor& t : tensors_) {
 #if defined(_WIN32)
         _fseeki64(f.get(), data_off + (long long) t.off, SEEK_SET);
@@ -341,7 +353,38 @@ bool Dfly2Drafter::load(const std::string& path, int device, std::string& err) {
             release();
             return false;
         }
-        if (t.dtype == "q8_0") {
+        if (t.dtype == "q8_0" && can_split_hc && is_hc_split_tensor(t.name) && t.cols == 2 * shape_.hidden) {
+            // Split each [rows, 2*N] Q8_0 matrix at column N (exact multiple of 32-elem Q8_0 blocks) into
+            // tiled W_h [rows, N] + tiled W_e [rows, N] in-place inside `blob_ + t.off` (0 extra VRAM).
+            const int64_t half_cols = shape_.hidden;
+            const size_t row_bytes = (size_t) (t.cols / 32) * 34;
+            const size_t half_row_bytes = row_bytes / 2;
+            const uint64_t half_bytes = t.bytes / 2;
+            if (split_stage.size() < t.bytes) split_stage.resize(t.bytes);
+            uint8_t* dst_h = split_stage.data();
+            uint8_t* dst_e = split_stage.data() + half_bytes;
+            for (int64_t r = 0; r < t.rows; ++r) {
+                const uint8_t* src_r = stage.data() + (size_t) r * row_bytes;
+                std::memcpy(dst_h + (size_t) r * half_row_bytes, src_r, half_row_bytes);
+                std::memcpy(dst_e + (size_t) r * half_row_bytes, src_r + half_row_bytes, half_row_bytes);
+            }
+            if (!strata::gpu::copy(tmp, split_stage.data(), t.bytes)) {
+                err = "dfly2: upload failed for " + t.name;
+                release();
+                return false;
+            }
+            const uint64_t qs_half = (uint64_t) t.rows * (uint64_t) half_cols;
+            const int64_t half_blks = (t.rows * half_cols) / 32;
+            strata::kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + qs_half, (int) half_cols, half_blks, cs_);
+            strata::kernels::df2_q8_tile(tmp + half_bytes, blob_ + t.off + half_bytes,
+                                         blob_ + t.off + half_bytes + qs_half, (int) half_cols, half_blks, cs_);
+            if (!strata::gpu::stream_sync(cs_)) {
+                err = "dfly2: split q8_0 tiling failed for " + t.name;
+                release();
+                return false;
+            }
+            ++split_hc_count;
+        } else if (t.dtype == "q8_0") {
             if (!strata::gpu::copy(tmp, stage.data(), t.bytes)) {
                 err = "dfly2: upload failed for " + t.name;
                 release();
@@ -362,6 +405,7 @@ bool Dfly2Drafter::load(const std::string& path, int device, std::string& err) {
             }
         }
     }
+    hc_split_q8_ = (split_hc_count == 5);
 
     if (!resolve_weights(err) || !alloc_work(err)) {
         release();
@@ -466,6 +510,23 @@ bool Dfly2Drafter::resolve_weights(std::string& err) {
         !get_bf16("hidden_correction.attention.block_gate.weight", NH, 2 * N, hc_blk_gate_w_))
         return false;
 
+    if (hc_split_q8_) {
+        auto bind_split = [&](const std::string& name, int rows, Mat& mh, Mat& me) -> bool {
+            const Tensor* t = nullptr;
+            if (!find_t(name, t)) return false;
+            const uint64_t half_bytes = t->bytes / 2;
+            mh = Mat{blob_ + t->off, rows, N, true};
+            me = Mat{blob_ + t->off + half_bytes, rows, N, true};
+            return true;
+        };
+        if (!bind_split("hidden_correction.gate_proj.weight", HCI, hc_gate_h_, hc_gate_e_) ||
+            !bind_split("hidden_correction.up_proj.weight", HCI, hc_up_h_, hc_up_e_) ||
+            !bind_split("hidden_correction.attention.q_in.weight", NH * HD, hc_q_h_, hc_q_e_) ||
+            !bind_split("hidden_correction.attention.k_blk_proj.weight", NKV * HD, hc_k_blk_h_, hc_k_blk_e_) ||
+            !bind_split("hidden_correction.attention.v_blk_proj.weight", NKV * HD, hc_v_blk_h_, hc_v_blk_e_))
+            return false;
+    }
+
     return true;
 }
 
@@ -516,6 +577,13 @@ bool Dfly2Drafter::alloc_work(std::string& err) {
         take(&glu_buf_, B * I);
         take(&hc_delta_, N);
         take(&hc_attn_delta_, N);
+        take(&hc_hn_buf_, B * N);
+        take(&hc_en_buf_, N);
+        take(&hc_gate_h_out_, B * (size_t) shape_.hc_intermediate);
+        take(&hc_up_h_out_, B * (size_t) shape_.hc_intermediate);
+        take(&hc_q_h_out_, B * NH * HD);
+        take(&hc_k_h_out_, B * NKV * HD);
+        take(&hc_v_h_out_, B * NKV * HD);
         take(&hc_blk_k_, (size_t) kMaxBlockSlots * NKV * HD);
         take(&hc_blk_v_, (size_t) kMaxBlockSlots * NKV * HD);
         take(&rope_dev_, B * (size_t) shape_.rotary_dim);
@@ -949,14 +1017,23 @@ bool Dfly2Drafter::record_backbone(const QsaState* const* states, const ModelGeo
         }
     }
 
-    // 3. Slot 0 blk_k[0] / blk_v[0] (final_norm_ already fused into the last layer's residual add)
-    const bool q8_kv0 = hc_k_blk_proj_.is_q8;
-    dfly2_dual_rms_quant(h_, hc_hnorm_, anchor_emb_, hc_enorm_, cat_,
-                         q8_kv0 ? xqp_ : nullptr, q8_kv0 ? xdp_ : nullptr, N, eps, cs_);
-    const Mat kv0_m[2] = {hc_k_blk_proj_, hc_v_blk_proj_};
-    float* kv0_y[2] = {hc_blk_k_, hc_blk_v_};
-    project_multi(kv0_m, kv0_y, 2, cat_, 1, q8_kv0);
-    dfly2_head_norm_rope(hc_blk_k_, hc_k_blk_norm_, rope_dev_, hc_blk_k_, 1, NKV, HD, RD, eps, cs_);
+    // 3. Precompute hidden-half HC projections for all B slots once per round (when Q8_0 weights are split),
+    //    eliminating half the per-slot HC weight reads and skipping slot 0's separate kv0 GEMM (slot 0 and slot 1
+    //    share `anchor_emb_` as their embed-half input).
+    if (hc_split_q8_) {
+        df2_rms_quant(h_, hc_hnorm_, hc_hn_buf_, B, N, eps, xqp_, xdp_, cs_);
+        const Mat hc_h_m[5] = {hc_gate_h_, hc_up_h_, hc_q_h_, hc_k_blk_h_, hc_v_blk_h_};
+        float* hc_h_y[5] = {hc_gate_h_out_, hc_up_h_out_, hc_q_h_out_, hc_k_h_out_, hc_v_h_out_};
+        project_multi(hc_h_m, hc_h_y, 5, hc_hn_buf_, B, true);
+    } else {
+        const bool q8_kv0 = hc_k_blk_proj_.is_q8;
+        dfly2_dual_rms_quant(h_, hc_hnorm_, anchor_emb_, hc_enorm_, cat_,
+                             q8_kv0 ? xqp_ : nullptr, q8_kv0 ? xdp_ : nullptr, N, eps, cs_);
+        const Mat kv0_m[2] = {hc_k_blk_proj_, hc_v_blk_proj_};
+        float* kv0_y[2] = {hc_blk_k_, hc_blk_v_};
+        project_multi(kv0_m, kv0_y, 2, cat_, 1, q8_kv0);
+        dfly2_head_norm_rope(hc_blk_k_, hc_k_blk_norm_, rope_dev_, hc_blk_k_, 1, NKV, HD, RD, eps, cs_);
+    }
     return true;
 }
 
@@ -980,23 +1057,62 @@ bool Dfly2Drafter::record_slot(int slot, const QsaState& st_last, const ModelGeo
         e_prev = prev_emb_;
     }
 
-    const bool q8_hc = hc_gate_proj_.is_q8;
-    dfly2_dual_rms_quant(h_k, hc_hnorm_, e_prev, hc_enorm_, cat_,
-                         q8_hc ? xqp_ : nullptr, q8_hc ? xdp_ : nullptr, N, eps, cs_);
-
     float* kb_slot = hc_blk_k_ + (size_t) slot * (size_t) (NKV * HD);
     float* vb_slot = hc_blk_v_ + (size_t) slot * (size_t) (NKV * HD);
-    const Mat hc_all_m[5] = {hc_gate_proj_, hc_up_proj_, hc_q_in_, hc_k_blk_proj_, hc_v_blk_proj_};
-    float* hc_all_y[5] = {gate_buf_, up_buf_, qcur_, kb_slot, vb_slot};
-    project_multi(hc_all_m, hc_all_y, 5, cat_, 1, q8_hc);
+    const float* gate_cat_lo = cat_;
+    const float* gate_cat_hi = nullptr;
 
-    if (hc_down_proj_.is_q8) {
-        df2_swiglu_quant(gate_buf_, up_buf_, 1, shape_.hc_intermediate, xqp_, xdp_, cs_);
-        const Df2Mat dm{hc_down_proj_.ptr, hc_delta_, hc_down_proj_.rows, false};
-        df2_gemm(&dm, 1, xqp_, xdp_, hc_down_proj_.cols, 1, cs_);
+    if (hc_split_q8_) {
+        const int HCI = shape_.hc_intermediate;
+        const int q_dim = NH * HD;
+        const int kv_dim = NKV * HD;
+        df2_rms_quant(e_prev, hc_enorm_, hc_en_buf_, 1, N, eps, xqp_, xdp_, cs_);
+        const Mat hc_e_m[5] = {hc_gate_e_, hc_up_e_, hc_q_e_, hc_k_blk_e_, hc_v_blk_e_};
+        float* hc_e_y[5] = {gate_buf_, up_buf_, qcur_, kb_slot, vb_slot};
+        project_multi(hc_e_m, hc_e_y, 5, hc_en_buf_, 1, true);
+
+        const bool q8_down = hc_down_proj_.is_q8;
+        dfly2_hc_combine_slot(hc_gate_h_out_ + (size_t) slot * (size_t) HCI,
+                              hc_up_h_out_ + (size_t) slot * (size_t) HCI,
+                              hc_q_h_out_ + (size_t) slot * (size_t) q_dim,
+                              hc_k_h_out_ + (size_t) slot * (size_t) kv_dim,
+                              hc_v_h_out_ + (size_t) slot * (size_t) kv_dim,
+                              gate_buf_, up_buf_, qcur_, kb_slot, vb_slot,
+                              slot == 1 ? hc_k_h_out_ : nullptr,
+                              slot == 1 ? hc_v_h_out_ : nullptr,
+                              slot == 1 ? hc_blk_k_ : nullptr,
+                              slot == 1 ? hc_blk_v_ : nullptr,
+                              q8_down ? nullptr : glu_buf_,
+                              q8_down ? xqp_ : nullptr,
+                              q8_down ? xdp_ : nullptr,
+                              HCI, q_dim, kv_dim, cs_);
+        if (slot == 1) {
+            dfly2_head_norm_rope(hc_blk_k_, hc_k_blk_norm_, rope_dev_, hc_blk_k_, 1, NKV, HD, RD, eps, cs_);
+        }
+        if (q8_down) {
+            const Df2Mat dm{hc_down_proj_.ptr, hc_delta_, hc_down_proj_.rows, false};
+            df2_gemm(&dm, 1, xqp_, xdp_, hc_down_proj_.cols, 1, cs_);
+        } else {
+            project_single(hc_down_proj_, glu_buf_, hc_delta_, 1);
+        }
+        gate_cat_lo = hc_hn_buf_ + (size_t) slot * (size_t) N;
+        gate_cat_hi = hc_en_buf_;
     } else {
-        dfly2_swiglu(gate_buf_, up_buf_, glu_buf_, shape_.hc_intermediate, cs_);
-        project_single(hc_down_proj_, glu_buf_, hc_delta_, 1);
+        const bool q8_hc = hc_gate_proj_.is_q8;
+        dfly2_dual_rms_quant(h_k, hc_hnorm_, e_prev, hc_enorm_, cat_,
+                             q8_hc ? xqp_ : nullptr, q8_hc ? xdp_ : nullptr, N, eps, cs_);
+        const Mat hc_all_m[5] = {hc_gate_proj_, hc_up_proj_, hc_q_in_, hc_k_blk_proj_, hc_v_blk_proj_};
+        float* hc_all_y[5] = {gate_buf_, up_buf_, qcur_, kb_slot, vb_slot};
+        project_multi(hc_all_m, hc_all_y, 5, cat_, 1, q8_hc);
+
+        if (hc_down_proj_.is_q8) {
+            df2_swiglu_quant(gate_buf_, up_buf_, 1, shape_.hc_intermediate, xqp_, xdp_, cs_);
+            const Df2Mat dm{hc_down_proj_.ptr, hc_delta_, hc_down_proj_.rows, false};
+            df2_gemm(&dm, 1, xqp_, xdp_, hc_down_proj_.cols, 1, cs_);
+        } else {
+            dfly2_swiglu(gate_buf_, up_buf_, glu_buf_, shape_.hc_intermediate, cs_);
+            project_single(hc_down_proj_, glu_buf_, hc_delta_, 1);
+        }
     }
 
     const float* rope_slot = rope_dev_ + (size_t) slot * (size_t) RD;
@@ -1019,9 +1135,9 @@ bool Dfly2Drafter::record_slot(int slot, const QsaState& st_last, const ModelGeo
 
     const bool q8_hc_o = hc_o_proj_.is_q8;
     dfly2_attentive_block_gated_quant(qcur_, hc_blk_k_, hc_blk_v_, hc_blk_rel_bias_, hc_blk_sink_,
-                                      cat_, hc_blk_gate_w_, 2 * N, hc_blk_gate_bias_, attn_,
+                                      gate_cat_lo, hc_blk_gate_w_, 2 * N, hc_blk_gate_bias_, attn_,
                                       q8_hc_o ? nullptr : attn_, q8_hc_o ? xqp_ : nullptr, q8_hc_o ? xdp_ : nullptr,
-                                      slot, NH, NKV, HD, kMaxBlockSlots, scale, cs_);
+                                      slot, NH, NKV, HD, kMaxBlockSlots, scale, cs_, gate_cat_hi);
     if (q8_hc_o) {
         const Df2Mat dm{hc_o_proj_.ptr, hc_attn_delta_, hc_o_proj_.rows, false};
         df2_gemm(&dm, 1, xqp_, xdp_, hc_o_proj_.cols, 1, cs_);

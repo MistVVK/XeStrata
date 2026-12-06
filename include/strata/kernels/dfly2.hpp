@@ -90,17 +90,29 @@ void dfly2_broadcast_qsa_sel(const int32_t* src_ids, const int32_t* src_step, in
 
 /// Fused BF16 block-gate projection + block-gated causal intra-block attention + optional planar Q8_0 quantization
 /// for Q4AttentiveCorrection at slot `slot_idx` (0 .. max_block_slots - 1):
-/// computes `gate_raw[h] = dot(cat_in[0..gate_dim), block_gate_w[h])`, attends `q [n_head, head_dim]` over
-/// `blk_k / blk_v [0..slot_idx, n_head_kv, head_dim]` with relative bias `block_rel_bias[h, slot_idx - j]` and sink
-/// `block_sink[h]`, computes `val = ctx_out + read * tanh(gate_raw[h] + block_gate_bias[h, slot_idx])`, and writes
-/// FP32 `out_f32` (when non-null, may alias `ctx_out`) and/or planar Q8_0 `(xq, xd)` (when non-null) for `df2_gemm`.
+/// computes `gate_raw[h] = dot(cat_in[0..gate_dim), block_gate_w[h])` (or `[cat_in[0..gate_dim/2), cat_hi[0..gate_dim/2)]`
+/// when `cat_hi` is non-null), attends `q [n_head, head_dim]` over `blk_k / blk_v [0..slot_idx, n_head_kv, head_dim]`
+/// with relative bias `block_rel_bias[h, slot_idx - j]` and sink `block_sink[h]`, computes
+/// `val = ctx_out + read * tanh(gate_raw[h] + block_gate_bias[h, slot_idx])`, and writes FP32 `out_f32` (when
+/// non-null, may alias `ctx_out`) and/or planar Q8_0 `(xq, xd)` (when non-null) for `df2_gemm`.
 void dfly2_attentive_block_gated_quant(const float* q, const float* blk_k, const float* blk_v,
                                        const float* block_rel_bias, const float* block_sink,
                                        const float* cat_in, const uint16_t* block_gate_w, int gate_dim,
                                        const float* block_gate_bias, const float* ctx_out,
                                        float* out_f32, void* xq, float* xd,
                                        int slot_idx, int n_head, int n_head_kv, int head_dim,
-                                       int max_block_slots, float scale, void* stream);
+                                       int max_block_slots, float scale, void* stream,
+                                       const float* cat_hi = nullptr);
+
+/// Fused HC split-projection combine for slot `slot >= 1`: adds precomputed hidden-half outputs (`*_h`) into the
+/// slot's embed-half outputs (`*_e`), optionally writes slot 0's K/V (`k0_h + k_e`, `v0_h + v_e` when `k0_out` and
+/// `v0_out` are non-null, sharing `anchor_emb`'s embed-half product), and computes `silu(gate) * up` with optional
+/// planar Q8_0 quantization into `(xq, xd)` (or FP32 `glu_out`).
+void dfly2_hc_combine_slot(const float* gate_h, const float* up_h, const float* q_h, const float* k_h,
+                           const float* v_h, float* gate_e, float* up_e, float* q_e, float* k_e, float* v_e,
+                           const float* k0_h, const float* v0_h, float* k0_out, float* v0_out,
+                           float* glu_out, void* xq, float* xd,
+                           int hc_inter, int q_dim, int kv_dim, void* stream);
 
 /// Elementwise FP32 SwiGLU: out[i] = silu(gate[i]) * up[i] for n elements (used by BF16 matrix path).
 void dfly2_swiglu(const float* gate, const float* up, float* out, int64_t n, void* stream);
