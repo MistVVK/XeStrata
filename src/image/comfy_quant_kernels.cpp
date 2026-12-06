@@ -875,15 +875,18 @@ void comfy_w4a8_gemm_striped(const ComfyW4A8GemmArgs& a, void* stream) {
         const size_t s32_bytes = (size_t) a.T * (size_t) stripe * sizeof(int32_t);
         const size_t need = aligned_w + (a.bf16_out ? 0 : s32_bytes);
         uint8_t* base = nullptr;
+        bool s32_in_base = false;
         if (a.scratch != nullptr && a.scratch_bytes >= need) {
             base = static_cast<uint8_t*>(a.scratch);
+            s32_in_base = a.scratch_bytes >= aligned_w + s32_bytes;
         } else {
             // Also include s32 scratch when bf16_out=true in case w8a8 falls back to int32 sums.
             base = comfy_quant_detail::queue_scratch(q, aligned_w + s32_bytes);
+            s32_in_base = true;
         }
         if (base == nullptr) throw std::runtime_error("comfy_w4a8_gemm_striped: no GPU scratch memory");
         auto* w8 = reinterpret_cast<int8_t*>(base);
-        auto* s32 = reinterpret_cast<int32_t*>(base + aligned_w);
+        int32_t* s32 = s32_in_base ? reinterpret_cast<int32_t*>(base + aligned_w) : nullptr;
         const int64_t k_half = a.K / 2, k_grp = a.K / a.group;
         for (int64_t n0 = 0; n0 < a.N; n0 += stripe) {
             const int64_t sn = std::min<int64_t>(stripe, a.N - n0);
@@ -894,6 +897,10 @@ void comfy_w4a8_gemm_striped(const ComfyW4A8GemmArgs& a, void* stream) {
                 if (kernels::i8_gemm_bf16(a.x8, a.sx, w8, a.s_channel + n0, a.bias != nullptr ? a.bias + n0 : nullptr,
                                           dst16, a.T, sn, a.K, ldy, stream))
                     continue;
+                if (s32 == nullptr) {
+                    s32 = reinterpret_cast<int32_t*>(comfy_quant_detail::queue_scratch(q, s32_bytes));
+                    if (s32 == nullptr) throw std::runtime_error("comfy_w4a8_gemm_striped: no GPU s32 scratch");
+                }
                 prefill::Gemm::i8(a.x8, w8, s32, a.T, sn, a.K, sn, stream);
                 comfy_quant_detail::scale_i32_stripe(q, s32, a.sx, a.s_channel, a.bias, a.out, a.T, sn, n0, ldy, true,
                                                      stream);
