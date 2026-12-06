@@ -691,6 +691,7 @@ public:
     /// A token's embedding row on the host (n_embd floats; DFlash2's anchor and mask rows)
     bool embed_token(int32_t tok, float* dst) const {
         if (ernie_) return ernie_embed_token(tok, dst);
+        if (suzume_) return suzume_embed_token(tok, dst);
         return loop_ ? loop_embed_token(tok, dst) : embed(tok, -1, dst);
     }
     /// --pipeline-windows 2: a guessed window the first stage computed for a next window that will not come (the
@@ -836,6 +837,11 @@ public:
     bool is_ernie() const noexcept { return ernie_ != nullptr; }
     void ernie_print_profile() const;
 
+    /// Suzume-1Bv0 (`SuzumeBindingForCausalLM`, BF16 safetensors directory) inside PlainModel.
+    struct SuzumeState;
+    bool is_suzume() const noexcept { return suzume_ != nullptr; }
+    std::vector<int32_t> suzume_eos_tokens() const;
+
     /// Secondary remote expert tiers (core/remote_experts.hpp), opened on helper GPUs by --remote-device /
     /// --expert-cache-device1..3.
     const std::array<std::unique_ptr<RemoteExperts>, 3>& remote_helpers() const { return helpers_; }
@@ -843,6 +849,22 @@ public:
 private:
     static void ernie_free(ErnieState*);
     std::unique_ptr<ErnieState, void (*)(ErnieState*)> ernie_{nullptr, &ernie_free};
+    static void suzume_free(SuzumeState*);
+    std::unique_ptr<SuzumeState, void (*)(SuzumeState*)> suzume_{nullptr, &suzume_free};
+    bool load_suzume(std::string& err);
+    bool suzume_reset(std::string& err);
+    bool suzume_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool suzume_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool suzume_prompt_warm(std::string& err);
+    bool suzume_save_state(int64_t tokens, Snapshot& snap, std::string& err);
+    bool suzume_restore_state(const Snapshot& snap, std::string& err);
+    size_t suzume_state_bytes(int64_t tokens) const;
+    bool suzume_embed_token(int32_t tok, float* dst) const;
+    void suzume_set_sampler(const strata::kernels::SamplerParams& sp);
+    bool suzume_set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool suzume_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
+    bool suzume_set_history(const int32_t* tokens, int n, std::string& err);
+    bool suzume_nonfinite() const noexcept;
     bool load_ernie(std::string& err);
     bool ernie_reset(std::string& err);
     bool ernie_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err);

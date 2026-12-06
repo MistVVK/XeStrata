@@ -401,6 +401,7 @@ bool PlainModel::prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& expe
 
 bool PlainModel::prompt_warm(std::string& err) {
     if (ernie_) return ernie_prompt_warm(err);
+    if (suzume_) return suzume_prompt_warm(err);
     if (loop_) return loop_prompt_warm(err);
     if (cpu_ != nullptr) return true;   // the CPU's products need no warming
     for (auto& st : next_) {   // every GPU's products
@@ -1697,6 +1698,7 @@ bool PlainModel::prompt_routed_tuned(int64_t ml, int64_t T, bool cpu_share, int3
 
 bool PlainModel::prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err) {
     if (ernie_) return ernie_prompt(tokens, n, pos, out, logits, err);
+    if (suzume_) return suzume_prompt(tokens, n, pos, out, logits, err);
     if (loop_) return loop_prompt(tokens, n, pos, out, logits, err);
     if (cpu_ != nullptr) return cpu_run(tokens, n, pos, 1, out, logits, err);
     // upstream 711a7e937: the stall report asks this stream (the one the prompt's waits block on) whether its work is done

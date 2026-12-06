@@ -35,6 +35,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/grammar.hpp"
+#include "strata/core/no_repeat_ngram.hpp"
 #include "strata/core/script_guard.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/dflash2.hpp"
@@ -122,6 +123,7 @@ bool parse_ids(std::string_view text, std::vector<int32_t>& out) {
 // bytes after its data).
 std::string architecture(const std::string& path) {
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return "ernie5_5_moe";
+    if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) return "suzume";
     if (strata::artifact::is_strata_file(path)) {
         strata::artifact::StrataFileReader rd;
         strata::artifact::StrataManifest man;
@@ -156,7 +158,7 @@ bool is_ernie_arch(const std::string& arch) {
 // load, so the dense products' W8A8 choice (Gemm::llm_w8a8) and the int8 library it may load land before the
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
-    if (arch.empty() || is_ernie_arch(arch) || strata::artifact::is_strata_file(path) ||
+    if (arch.empty() || is_ernie_arch(arch) || arch == "suzume" || strata::artifact::is_strata_file(path) ||
         strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path))
         return false;
     try {
@@ -173,6 +175,14 @@ bool dense_gguf(const std::string& path, const std::string& arch) {
 std::vector<int32_t> eos_tokens(const std::string& path) {
     std::vector<int32_t> ids;
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return {2, 8};
+    if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) {
+        std::ifstream f(std::filesystem::path(path) / "config.json", std::ios::binary);
+        const std::string cfg((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        strata::ModelSpec spec;
+        std::string err;
+        if (strata::read_suzume_config_json(cfg, spec, err)) return {spec.suzume_eos_token_id};
+        return {3};
+    }
     if (strata::artifact::is_strata_file(path)) {
         strata::artifact::StrataFileReader rd;
         strata::artifact::StrataManifest man;
@@ -1811,6 +1821,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         sp.greedy = true;
         sp.temperature = 0.0f;
         sp.top_p = 1.0f;
+        int req_no_repeat_ngram = 0;
         int64_t req_pen_from = -1;   // pen_from=N: the request continues one whose reply began at token N
         std::string emb_path;   // GENI: the embeddings file, the first word after the keys (the shared reader)
         {   // the sampling keys between max_new and the ids (strata/program/gen_keys.hpp, the two engines' one)
@@ -1834,6 +1845,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             kf.penalty_repeat = &sp.penalty_repeat; kf.penalty_freq = &sp.penalty_freq;
             kf.penalty_present = &sp.penalty_present;
             kf.penalty_last_n = &sp.penalty_last_n; kf.penalty_last_n_clamp0 = true;
+            kf.no_repeat_ngram_size = &req_no_repeat_ngram;
             kf.pen_from = &req_pen_from;
             kf.ckpt_bool = &req_ckpt; kf.prefill = &req_prefill; kf.pin = &req_pin;
             kf.logprobs = &req_logprobs; kf.grammar = &req_grammar;
@@ -1997,6 +2009,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             script.apply_bans(bias, (int) V);
             grammar_row.resize(std::max(grammar_row.size(), (size_t) script.words()));
         }
+        strata::core::NoRepeatNgram no_repeat;
+        no_repeat.reset(req_no_repeat_ngram, (int) V);
+        if (no_repeat.active()) {
+            no_repeat.ingest(ids.data(), ids.size());
+            grammar_row.resize(std::max(grammar_row.size(), (size_t) no_repeat.words()));
+        }
         auto refresh_script_bias = [&](std::string& e) -> bool {
             if (!script.consume_code_toggle()) return true;
             bias = user_bias;
@@ -2014,7 +2032,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
         // a request with any of them decodes a token a window (each pick its own mask, history and logits)
         // (a bias is the same for every row of a spec window, and the script guard sets each window's masks)
-        const bool constrained = grammar.active() || penalties || req_logprobs >= 0;
+        const bool constrained = grammar.active() || no_repeat.active() || penalties || req_logprobs >= 0;
         std::vector<int32_t> seen(ids.begin(), ids.end());   // the session's tokens: the prompt, then the reply
         // #4590: the penalties count the reply's tokens (the last prompt token, which the first pick follows, stays
         // in); XESTRATA_PENALTY_PROMPT=1 counts the prompt's last tokens too, unset is this build's default (see
@@ -2041,11 +2059,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
             }
             if (script.active()) masked = script.fill(&fed, 1, grammar_row.data(), masked) || masked;
+            if (no_repeat.active()) masked = no_repeat.fill_after_history(grammar_row.data(), masked) || masked;
             return model.set_allowed(masked ? grammar_row.data() : nullptr, cerr);
         };
         // after it: the grammar takes the token
         auto picked = [&](int32_t y) -> bool {
             seen.push_back(y);
+            no_repeat.append(y);
             script.commit(&y, 1);
             if (!refresh_script_bias(cerr)) return false;
             if (grammar.active() && !grammar.commit(&y, 1)) {
@@ -3741,6 +3761,7 @@ int plain_main(int argc, char** argv) {
     std::vector<int32_t> prompt;
     int64_t n_new = 16;
     strata::kernels::SamplerParams sp;   // greedy unless --seed
+    int cli_no_repeat_ngram = 0;
     sp.greedy = true;
     bool stop_eos = false, serve = false, device_given = false, max_t_given = false;
     bool print_info = false, verify_hash = false, selfcheck = false;
@@ -3997,6 +4018,7 @@ int plain_main(int argc, char** argv) {
         else if (a == "--penalty-freq") sp.penalty_freq = std::strtof(next("--penalty-freq"), nullptr);
         else if (a == "--penalty-present") sp.penalty_present = std::strtof(next("--penalty-present"), nullptr);
         else if (a == "--penalty-last-n") sp.penalty_last_n = std::max(0, (int) std::strtol(next("--penalty-last-n"), nullptr, 10));
+        else if (a == "--no-repeat-ngram-size") cli_no_repeat_ngram = std::max(0, (int) std::strtol(next("--no-repeat-ngram-size"), nullptr, 10));
         else if (a == "--vram-experts-gb") opt.vram_experts_gb = std::strtod(next("--vram-experts-gb"), nullptr);
         else if (a == "--ram-experts-gb") opt.ram_experts_gb = std::strtod(next("--ram-experts-gb"), nullptr);
         else if (a == "--threads") opt.pool_workers = std::max(0, (int) std::strtol(next("--threads"), nullptr, 10));
@@ -4192,6 +4214,7 @@ int plain_main(int argc, char** argv) {
     if (stop_eos && eos.empty()) {
         eos = eos_tokens(gguf);
         if (eos.empty() && is_ernie_arch(arch)) eos = {2, 8};
+    if (eos.empty() && arch == "suzume") eos = eos_tokens(gguf);
     }
     if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" && arch != "inkling2_loop") {
         std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop and inkling2_loop\n", arch.c_str());
@@ -4544,6 +4567,7 @@ int plain_main(int argc, char** argv) {
     if (serve) {
         std::vector<int32_t> serve_eos = eos.empty() ? eos_tokens(gguf) : eos;
         if (serve_eos.empty() && is_ernie_arch(arch)) serve_eos = {2, 8};
+        if (serve_eos.empty() && model.is_suzume()) serve_eos = model.suzume_eos_tokens();
         return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr, wide_calib);
     }
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -4618,6 +4642,28 @@ int plain_main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata (%s): prefix cache unavailable: %s\n", arch.c_str(), pc_err.c_str());
         }
     }
+    const bool cli_penalties = sp.penalty_last_n > 0 &&
+                               (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+    strata::core::NoRepeatNgram cli_no_repeat;
+    cli_no_repeat.reset(cli_no_repeat_ngram, (int) V);
+    std::vector<uint32_t> cli_mask(cli_no_repeat.active() ? (size_t) cli_no_repeat.words() : 0);
+    std::vector<int32_t> cli_seen(prompt.begin(), prompt.end());
+    if (cli_no_repeat.active()) cli_no_repeat.ingest(prompt.data(), prompt.size());
+    auto cli_apply_constraints = [&]() -> bool {
+        if (cli_penalties) {
+            const size_t k = std::min(cli_seen.size(), (size_t) sp.penalty_last_n);
+            if (!model.set_history(cli_seen.data() + cli_seen.size() - k, (int) k, err)) return false;
+        }
+        if (cli_no_repeat.active()) {
+            const bool m = cli_no_repeat.fill_after_history(cli_mask.data(), false);
+            if (!model.set_allowed(m ? cli_mask.data() : nullptr, err)) return false;
+        }
+        return true;
+    };
+    if ((cli_penalties || cli_no_repeat.active()) && !cli_apply_constraints()) {
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+        return 1;
+    }
     const int64_t prefill_end = pc_on ? (int64_t) prompt.size() - 1 : (int64_t) prompt.size();
     // the prompt through the batched products (all but nothing left for the windows), else in windows
     if (opt.prompt_chunk > 0 && pos < prefill_end) {
@@ -4682,7 +4728,7 @@ int plain_main(int argc, char** argv) {
                                 strata::spec::HybridDraftController::enabled();
     const bool omega_on = !spec_disabled && dump == nullptr && follow.empty() &&
                           strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported();
-    const bool spec = sp.greedy &&
+    const bool spec = sp.greedy && !cli_penalties && !cli_no_repeat.active() &&
                       (model.drafts() > 0 || ngram_on || (copy_edit_on && opt.max_t >= 2) ||
                        (copy_hybrid_on && opt.max_t >= 2) || omega_on);
     strata::spec::SuffixDrafter sfx(opt.suffix_draft > 0 ? opt.suffix_draft : 3, 64,
@@ -4864,6 +4910,14 @@ int plain_main(int argc, char** argv) {
             continue;
         }
         const int32_t x = produced.back();
+        if (cli_penalties || cli_no_repeat.active()) {
+            cli_seen.push_back(x);
+            cli_no_repeat.append(x);
+            if (!cli_apply_constraints()) {
+                std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+                return 1;
+            }
+        }
         if (!model.forward(&x, 1, pos, out.data(), lg, err)) {
             std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
             return 1;

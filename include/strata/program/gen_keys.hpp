@@ -31,6 +31,7 @@ struct GenKeyFields {
     float* penalty_present = nullptr;
     int* penalty_last_n = nullptr;
     bool penalty_last_n_clamp0 = false;   ///< plain: max(0, v); generate takes v as it is
+    int* no_repeat_ngram_size = nullptr;  ///< no_repeat_ngram_size=N (N >= 2 bans repeating N-grams; 0 = off)
     int64_t* pen_from = nullptr;          ///< the request continues one whose reply began at token N (its penalty
                                           ///< window starts there; a solo -> batch slot or slot -> solo leg)
     // the request
@@ -95,6 +96,8 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
             else if (key == "penalty_last_n" && f.penalty_last_n)
                 *f.penalty_last_n = f.penalty_last_n_clamp0 ? std::max(0, (int) std::strtol(v, nullptr, 10))
                                                             : (int) std::strtol(v, nullptr, 10);
+            else if (key == "no_repeat_ngram_size" && f.no_repeat_ngram_size)
+                *f.no_repeat_ngram_size = std::max(0, (int) std::strtol(v, nullptr, 10));
             else if (key == "ckpt") {
                 const bool on = std::strtol(v, nullptr, 10) != 0;
                 if (f.ckpt_int) *f.ckpt_int = on ? 1 : 0;

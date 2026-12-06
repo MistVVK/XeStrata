@@ -772,7 +772,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp
                                    src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_loop.cpp
-                                   src/core/plain_model_ernie.cpp
+                                   src/core/plain_model_ernie.cpp src/core/plain_model_suzume.cpp
                                    src/core/pcie_split.cpp src/core/pcie_auto.cpp
                                    src/artifact/yskn.cpp
                                    src/core/mtp.cpp src/core/dflash2.cpp src/core/dfly2.cpp src/core/dspark.cpp

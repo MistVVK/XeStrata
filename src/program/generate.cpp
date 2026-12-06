@@ -53,6 +53,7 @@
 #include "strata/core/wide_probe_cache.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/grammar.hpp"
+#include "strata/core/no_repeat_ngram.hpp"
 #include "strata/core/script_guard.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -2038,6 +2039,10 @@ int check_model(const std::string& gguf) {
     if (std::filesystem::is_directory(gguf) && strata::core::ernie5_5::is_ernie5_5_dir(gguf)) {
         std::printf("{\"ok\":true,\"arch\":\"ernie5_5_moe\",\"experts\":[{\"types\":\"MXFP4/MXFP4/MXFP4\","
                     "\"blocks\":[1]}],\"ple\":\"\",\"problems\":[]}\n");
+        return 0;
+    }
+    if (std::filesystem::is_directory(gguf) && strata::is_suzume_safetensors_dir(gguf)) {
+        std::printf("{\"ok\":true,\"arch\":\"suzume\",\"experts\":[],\"ple\":\"\",\"problems\":[]}\n");
         return 0;
     }
     if (strata::rad::RadReader::probe(gguf)) {
@@ -13259,6 +13264,7 @@ int main(int argc, char** argv) {
             uint64_t req_seed = 0;
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
             int req_penalty_last_n = 0;
+            int req_no_repeat_ngram = 0;
             int64_t req_pen_from = -1;   // pen_from=N: the request continues one whose reply began at token N
             std::string req_bias_text;
             bool req_bias_present = false;
@@ -13338,6 +13344,7 @@ int main(int argc, char** argv) {
                 kf.seed = &req_seed;
                 kf.penalty_repeat = &req_penalty_repeat; kf.penalty_freq = &req_penalty_freq;
                 kf.penalty_present = &req_penalty_present; kf.penalty_last_n = &req_penalty_last_n;
+                kf.no_repeat_ngram_size = &req_no_repeat_ngram;
                 kf.pen_from = &req_pen_from;
                 kf.ckpt_int = &req_ckpt; kf.prefill = &req_prefill_only; kf.pin = &req_pin; kf.pin_clamp0 = true;
                 kf.logprobs = &req_logprobs; kf.grammar = &req_grammar;
@@ -13391,6 +13398,11 @@ int main(int argc, char** argv) {
                 req_user_bias = req_bias;
                 script.apply_bans(req_bias, (int) n_vocab);
                 grammar_rows.resize((size_t) win_rows * (size_t) script.words());
+            }
+            strata::core::NoRepeatNgram no_repeat;
+            no_repeat.reset(req_no_repeat_ngram, (int) n_vocab);
+            if (no_repeat.active()) {
+                grammar_rows.resize(std::max(grammar_rows.size(), (size_t) win_rows * (size_t) no_repeat.words()));
             }
             auto refresh_script_bias = [&]() -> bool {
                 if (!script.consume_code_toggle()) return true;
@@ -14954,6 +14966,9 @@ int main(int argc, char** argv) {
                 extra_sources_reset();
                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
             }
+            if (no_repeat.active()) {
+                for (int64_t i = 0; i < n - 1; ++i) no_repeat.append((int32_t) ids[(size_t) i]);
+            }
             bool first_window = true;
             int df2_width = strata::kernels::kVerifyNarrowT;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
@@ -15058,6 +15073,7 @@ int main(int argc, char** argv) {
                                   : mtp.coupled() ? "coupled draft sampling"
                                   : req_logprobs >= 0 ? "log-probabilities"
                                   : grammar.active() ? "a grammar"
+                                  : no_repeat.active() ? "no_repeat_ngram_size"
                                   : o.lookup_chain > 0 ? "--lookup-chain" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
@@ -15987,7 +16003,8 @@ int main(int argc, char** argv) {
                 // out what would complete a banned character the rows are in the middle of (most windows: none)
                 bool masked = grammar.active();
                 if (script.active()) masked = script.fill(window.data(), T, grammar_rows.data(), masked) || masked;
-                if (masked || script.active()) {
+                if (no_repeat.active()) masked = no_repeat.fill(window.data(), T, grammar_rows.data(), masked) || masked;
+                if (masked || script.active() || no_repeat.active()) {
                     if (!ver.set_allowed(masked ? grammar_rows.data() : nullptr, T, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
@@ -16005,7 +16022,8 @@ int main(int argc, char** argv) {
                 const bool sampled_tree = !req_sp.greedy && req_sp.temperature > 0.0f && cur_mtp && mtp.coupled() &&
                                           mtp.n_draft_dists() > 0 &&
                                           strata::core::draft_verify_traversal_active();
-                if (T == full_T && !first_window && !from_sfx && !masked && !script.active() && req_bias.empty() &&
+                if (T == full_T && !first_window && !from_sfx && !masked && !script.active() && !no_repeat.active() &&
+                    req_bias.empty() &&
                     req_logprobs < 0 && fol == nullptr && hist_n == 0 && (req_sp.greedy || sampled_tree) &&
                     strata::spec::OmegaTreeBuilder::enabled() && ver.tree_verify_supported() &&
                     p + 2 <= o.max_context && max_new - produced_n > 1) {
@@ -16270,7 +16288,10 @@ int main(int argc, char** argv) {
                     break;
                 }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
-                for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
+                for (int i = 0; i <= a; ++i) {
+                    consumed.push_back(window[(size_t) i]);
+                    if (no_repeat.active()) no_repeat.append(window[(size_t) i]);
+                }
                 if (req_block == 2 && cur_df2 && neural_ran_this_round && !first_window && !static_window && !from_sfx && chain_n == 0 &&
                     produced_n + a + 1 < max_new) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - df2_started).count();
@@ -16313,7 +16334,8 @@ int main(int argc, char** argv) {
                 const int32_t* wide_src = nullptr;
                 int wide_src_len = 0;
                 int wide_target_W = 0;
-                if (from_sfx && !eos && !masked && !script.active() && req_logprobs < 0 && fol == nullptr &&
+                if (from_sfx && !eos && !masked && !script.active() && !no_repeat.active() && req_logprobs < 0 &&
+                    fol == nullptr &&
                     hist_n == 0 && a == T - 1) {
                     const int rem_room = (int) std::min<int64_t>(max_new - produced_n,
                                                                  o.max_context - strata::core::coupled_window_next_pos(p, a));
