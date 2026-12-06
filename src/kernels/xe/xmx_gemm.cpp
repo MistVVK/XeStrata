@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/xmx_gemm.cpp - see include/strata/kernels/xmx_gemm.hpp.
 //
 // The scheme of intel/llvm's joint_matrix performance tests (joint_matrix_bf16_fill_k_cache): a sub-group computes a
@@ -752,6 +753,72 @@ sycl::event rows_kernel(sycl::queue& q, bool half, const uint16_t* X, const uint
             }
         });
 }
+// Small-N multi-row kernel (N <= 16, K % 8 == 0, 16B-aligned X and W): each sub-group computes RM rows x NN outputs
+// so W is loaded once per RM rows (e.g. 4x fewer W loads for HC inject N=4, K=10240), packed with SGW sub-groups per
+// work-group for latency hiding.  Each (row, output) keeps rows_kernel's exact K order, sycl::fma and sub-group sum.
+template<int SG, int RM, int NN, int SGW>
+sycl::event rows_small_kernel(sycl::queue& q, bool half, const uint16_t* X, const uint16_t* W, float* Y, int64_t T,
+                              int64_t N, int64_t K, int64_t ldy, bool accumulate) {
+    const int64_t groups = (T + (int64_t) RM * SGW - 1) / ((int64_t) RM * SGW);
+    return q.parallel_for(
+        sycl::nd_range<1>((size_t) groups * (size_t) SGW * SG, (size_t) SGW * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+            const auto sg = it.get_sub_group();
+            const int64_t r0 = ((int64_t) it.get_group(0) * SGW + (int64_t) sg.get_group_linear_id()) * RM;
+            if constexpr (SGW > 1)
+                if (r0 >= T) return;
+            const int lane = (int) sg.get_local_linear_id();
+            const int nv = (int) N;
+            const auto val = [half](uint16_t b) {
+                return half ? (float) sycl::bit_cast<sycl::half>(b) : sycl::bit_cast<float>((uint32_t) b << 16);
+            };
+            using V = sycl::vec<uint16_t, 8>;
+            const uint16_t* xk[RM];
+            for (int m = 0; m < RM; ++m) xk[m] = X + (r0 + m < T ? r0 + m : T - 1) * K + (int64_t) lane * 8;
+            const uint16_t* wk[NN];
+            for (int n = 0; n < NN; ++n) wk[n] = W + (int64_t) (n < nv ? n : 0) * K + (int64_t) lane * 8;
+            float acc[RM][NN];
+            for (int m = 0; m < RM; ++m)
+                for (int n = 0; n < NN; ++n) acc[m][n] = 0.0f;
+            for (int64_t k = (int64_t) lane * 8; k < K; k += SG * 8ll) {
+                V xv[RM];
+                for (int m = 0; m < RM; ++m) {
+                    xv[m] = *reinterpret_cast<const V*>(xk[m]);
+                    xk[m] += SG * 8;
+                }
+                for (int n = 0; n < NN; ++n) {
+                    if (n >= nv) break;
+                    const V wv = *reinterpret_cast<const V*>(wk[n]);
+                    wk[n] += SG * 8;
+                    for (int m = 0; m < RM; ++m)
+                        for (int j = 0; j < 8; ++j) acc[m][n] = sycl::fma(val(xv[m][j]), val(wv[j]), acc[m][n]);
+                }
+            }
+            for (int m = 0; m < RM; ++m)
+                for (int n = 0; n < NN; ++n) {
+                    if (n >= nv) break;
+                    const float s = sycl::reduce_over_group(sg, acc[m][n], sycl::plus<float>());
+                    if (lane == 0 && r0 + m < T) {
+                        float* y = Y + (r0 + m) * ldy + n;
+                        *y = accumulate ? *y + s : s;
+                    }
+                }
+        });
+}
+
+template<int SG>
+sycl::event launch_rows_small(sycl::queue& q, bool half, const uint16_t* X, const uint16_t* W, float* Y, int64_t T,
+                              int64_t N, int64_t K, int64_t ldy, bool accumulate) {
+    const bool wide_wg = xe::max_work_group(q) >= (size_t) (8 * SG);
+    if (N <= 4)
+        return wide_wg ? rows_small_kernel<SG, 4, 4, 8>(q, half, X, W, Y, T, N, K, ldy, accumulate)
+                       : rows_small_kernel<SG, 4, 4, 1>(q, half, X, W, Y, T, N, K, ldy, accumulate);
+    if (N <= 8)
+        return wide_wg ? rows_small_kernel<SG, 4, 8, 8>(q, half, X, W, Y, T, N, K, ldy, accumulate)
+                       : rows_small_kernel<SG, 4, 8, 1>(q, half, X, W, Y, T, N, K, ldy, accumulate);
+    return wide_wg ? rows_small_kernel<SG, 2, 16, 8>(q, half, X, W, Y, T, N, K, ldy, accumulate)
+                   : rows_small_kernel<SG, 2, 16, 1>(q, half, X, W, Y, T, N, K, ldy, accumulate);
+}
 }  // namespace
 
 void gemm_rows(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -759,8 +826,13 @@ void gemm_rows(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_
     if (T <= 0 || N <= 0) return;
     auto& q = core::Runtime::get().stream(stream);
     const bool half = t == XmxType::f16;
-    const sycl::event e = xe::narrow_sub_group(q) == 16 ? rows_kernel<16>(q, half, X, W, Y, T, N, K, ldy, accumulate)
-                                                        : rows_kernel<32>(q, half, X, W, Y, T, N, K, ldy, accumulate);
+    const bool small_vec = N <= 16 && K % 8 == 0 && (((uintptr_t) X | (uintptr_t) W) & 15) == 0;
+    const sycl::event e =
+        small_vec
+            ? (xe::narrow_sub_group(q) == 16 ? launch_rows_small<16>(q, half, X, W, Y, T, N, K, ldy, accumulate)
+                                             : launch_rows_small<32>(q, half, X, W, Y, T, N, K, ldy, accumulate))
+            : (xe::narrow_sub_group(q) == 16 ? rows_kernel<16>(q, half, X, W, Y, T, N, K, ldy, accumulate)
+                                             : rows_kernel<32>(q, half, X, W, Y, T, N, K, ldy, accumulate));
     finish(stream, e, "gemm_rows");
 }
 
