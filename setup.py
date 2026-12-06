@@ -9460,7 +9460,7 @@ def script_guard_setup(a) -> None:
         ok(f"other languages in the answers: {'kept out (' + want + ')' if want != 'off' else 'as the model writes'}"
            " (every model; the server reads it when it starts)")
     if want_soft is not None:
-        ok(f"Japanese English-mixing suppression: {want_soft}"
+        ok(f"CJK soft logit-bias suppression: {want_soft}"
            " (every model; the server reads it when it starts)")
 
 
@@ -12404,16 +12404,23 @@ OPTIONS = [
                      [OV.GUARD_LANGS[4], "Chinese (Traditional): no kana, Hangul or Japanese-only characters"],
                      [OV.GUARD_OFF, "Off: answers as the model writes them"]],
             default=OV.GUARD_OFF, keep=True, question="Keep other languages' characters out?"),
-    _option("script-guard-soft", "English-mixing suppression strength for ja/ko/zh-cn/zh-tw",
-            "strength of the soft logit bias that reduces English mixing in Japanese, Korean and Chinese answers "
-            "outside fenced code blocks (serve/script_guard.py): strong = target-language boost + light English "
-            "penalty (default), mild = target-language boost only, off = script bans only (no soft bias). Saved for "
-            "every model",
+    _option("script-guard-soft", "Soft logit-bias strength for ja/ko/zh-cn/zh-tw",
+            "strength of the soft logit bias that reduces English and Chinese-compound mixing in Japanese, Korean and "
+            "Chinese answers outside fenced code blocks (serve/script_guard.py): strong-dic = Japanese dictionary "
+            "kanji filter + boost + light penalty (ja default), strong-strict-dic = ja dictionary filter without 2+ "
+            "kanji boost, strong-strict = ja without 2+ kanji boost, strong = target-language boost + light penalty "
+            "(ko/zh default), mild = target-language boost only, off = script bans only. Saved for every model",
             place="advanced",
             choices=[[OV.GUARD_SOFT_MODES[0],
-                      "Strong (default): target-language boost + light English penalty outside code blocks"],
-                     [OV.GUARD_SOFT_MODES[1], "Mild: target-language boost only (no English penalty)"],
-                     [OV.GUARD_SOFT_MODES[2], "Off: script bans only (no soft bias)"]],
+                      "Strong strict + dict (ja only): dictionary filter without 2+ kanji boost + light penalty"],
+                     [OV.GUARD_SOFT_MODES[1],
+                      "Strong + dict (ja default): Japanese dictionary kanji filter + boost + light penalty"],
+                     [OV.GUARD_SOFT_MODES[2],
+                      "Strong strict (ja only): no 2+ kanji boost + light penalty (no dictionary)"],
+                     [OV.GUARD_SOFT_MODES[3],
+                      "Strong (ko/zh default): target-language boost + light penalty outside code blocks"],
+                     [OV.GUARD_SOFT_MODES[4], "Mild: target-language boost only (no penalty)"],
+                     [OV.GUARD_SOFT_MODES[5], "Off: script bans only (no soft bias)"]],
             default=OV.GUARD_SOFT_DEFAULT, keep=True),
     _option("context-compress", "Compress large tool outputs in API requests (BETA), for every model",
             "opt-in BETA tool-output compression (serve/context_compress.py): off = requests as the client sends "
@@ -12515,7 +12522,7 @@ def option_default(name: str):
         modes = [v for v, _ in OPTION[name]["choices"]]
         if settings.get("script_guard_soft") in modes:
             return settings["script_guard_soft"]
-        return OV.GUARD_SOFT_DEFAULT
+        return OV.GUARD_SOFT_DEFAULTS.get(settings.get("script_guard", ""), OV.GUARD_SOFT_DEFAULT)
     if name == "context-compress":
         modes = [v for v, _ in OPTION[name]["choices"]]
         if settings.get("context_compress") in modes:

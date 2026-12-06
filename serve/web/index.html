@@ -961,9 +961,10 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
     <div class="st-field" id="script-soft-row">
       <label class="st-label" for="s-scriptsoft"><span data-i18n="drawer.scriptSoft">English-mixing suppression (CJK)</span></label>
       <div class="seg seg--3" id="s-scriptsoft" role="radiogroup" aria-label="English-mixing suppression (CJK)" data-i18n-label="drawer.scriptSoft">
-        <button type="button" role="radio" data-v="strong" data-i18n="drawer.scriptSoftStrong">Strong (default)</button><button type="button" role="radio" data-v="mild" data-i18n="drawer.scriptSoftMild">Mild</button><button type="button" role="radio" data-v="off" data-i18n="drawer.scriptSoftOff">Off</button>
+        <button type="button" role="radio" data-v="strong-strict-dic" data-ja-only="1" data-i18n="drawer.scriptSoftStrongStrictDic">Strict + dict (ja)</button><button type="button" role="radio" data-v="strong-dic" data-ja-only="1" data-i18n="drawer.scriptSoftStrongDic">Strong + dict (ja)</button><button type="button" role="radio" data-v="strong-strict" data-ja-only="1" data-i18n="drawer.scriptSoftStrongStrict">Strong strict (ja)</button>
+        <button type="button" role="radio" data-v="strong" data-i18n="drawer.scriptSoftStrong">Strong</button><button type="button" role="radio" data-v="mild" data-i18n="drawer.scriptSoftMild">Mild</button><button type="button" role="radio" data-v="off" data-i18n="drawer.scriptSoftOff">Off</button>
       </div>
-      <span class="muted small" data-i18n="drawer.scriptSoftNote">Reduces English words mixed into Japanese, Korean or Chinese prose (automatically paused inside fenced code blocks): strong = target-language boost + light English penalty, mild = boost only, off = script bans only.</span>
+      <span class="muted small" data-i18n="drawer.scriptSoftNote">Reduces English and Chinese-compound mixing in CJK prose (paused inside fenced code blocks): strong-dic (ja default) uses a Japanese kanji dictionary + boost + light penalty, strong-strict-dic/strong-strict drop 2+ kanji boost (ja only), strong (ko/zh default) = boost + light penalty, mild = boost only, off = script bans only.</span>
     </div>
     <div class="st-field">
       <label class="st-label" for="s-compress"><span data-i18n="drawer.compress">Compress large tool outputs (BETA)</span></label>

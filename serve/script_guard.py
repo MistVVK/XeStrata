@@ -30,6 +30,7 @@ REWIND_MAX times an answer; after that, or when part of it has gone out already,
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import os
 import re
@@ -42,16 +43,24 @@ from serve import envvars, option_values
 
 LANGS = option_values.GUARD_LANGS
 SOFT_LANGS = option_values.GUARD_SOFT_LANGS
+JA_SOFT_MODES = option_values.GUARD_SOFT_JA_MODES
 SOFT_MODES = option_values.GUARD_SOFT_MODES
-DEFAULT_SOFT = {lang: option_values.GUARD_SOFT_DEFAULT for lang in SOFT_LANGS}
+STRONG_SOFT_MODES = ("strong-strict-dic", "strong-dic", "strong-strict", "strong")
+STRICT_SOFT_MODES = ("strong-strict-dic", "strong-strict")
+DIC_SOFT_MODES = ("strong-strict-dic", "strong-dic")
+DEFAULT_SOFT = {lang: option_values.GUARD_SOFT_DEFAULTS.get(lang, option_values.GUARD_SOFT_DEFAULT)
+                for lang in SOFT_LANGS}
 SOFT_MILD_BOOST = 1.0
 SOFT_STRONG_BOOST = 0.5
 SOFT_STRONG_EN = -1.3
+SOFT_STRONG_HAN = -1.3
 _EN_WORD_RE = re.compile(r" ?[A-Za-z]{2,}")
+_JA_KANJI_DIC_PATH = (Path(__file__).resolve().parents[1]
+                      / "third_party" / "main" / "sudachidict" / "ja_kanji_words.txt.gz")
 REWIND_MAX = 8
 BAN = -100.0
 USAGE = ('script_guard: "off", "ja", "en", "ko", "zh-cn", "zh-tw", or {"lang": one of them, "allow_context": true | '
-         'false, "soft_bias": "strong" | "mild" | "off"}')
+         'false, "soft_bias": "strong-strict-dic" | "strong-dic" | "strong-strict" | "strong" | "mild" | "off"}')
 
 # Hangul: the jamo, the compatibility jamo, the jamo extensions A and B, the syllables and the halfwidth forms
 HANGUL = ((0x1100, 0x11FF), (0x3130, 0x318F), (0xA960, 0xA97F), (0xAC00, 0xD7A3), (0xD7B0, 0xD7FF), (0xFFA0, 0xFFDC))
@@ -124,6 +133,11 @@ def _is_hangul(ch: str) -> bool:
     return (0xAC00 <= o <= 0xD7A3) or (0x1100 <= o <= 0x11FF) or (0x3130 <= o <= 0x318F)
 
 
+def _is_han(ch: str) -> bool:
+    o = ord(ch)
+    return (0x4E00 <= o <= 0x9FFF) or (0x3400 <= o <= 0x4DBF) or (0xF900 <= o <= 0xFAFF)
+
+
 def _han_in_codec_range(codec: str, lo_code: int, hi_code: int) -> frozenset[str]:
     out: set[str] = set()
     for lo, hi in HAN:
@@ -139,6 +153,8 @@ def _han_in_codec_range(codec: str, lo_code: int, hi_code: int) -> frozenset[str
 
 
 _SOFT_HAN_CACHE: dict[str, frozenset[str]] = {}
+_SOFT_PEN_HAN_CACHE: dict[str, frozenset[str]] = {}
+_JA_KANJI_DIC_CACHE: frozenset[str] | None = None
 
 
 def _soft_han(lang: str) -> frozenset[str]:
@@ -155,6 +171,47 @@ def _soft_han(lang: str) -> frozenset[str]:
             hit = frozenset()
         _SOFT_HAN_CACHE[lang] = hit
     return hit
+
+
+def _soft_pen_han(lang: str) -> frozenset[str]:
+    """Han characters kept out of hard bans (they exist in rarer national-charset levels) but predominantly
+    Simplified Chinese in practice; given a mild negative bias in strong modes instead of a hard ban."""
+    hit = _SOFT_PEN_HAN_CACHE.get(lang)
+    if hit is None:
+        if lang == "ja":
+            # GB2312 chars that survive _banned("ja") only via JIS X 0213 L3/L4 (not in shift_jis: 么, 你, 两,
+            # 关, 养, 减, 步, 每, 黑...) or JIS X 0208 L2 outside Big5 (Simplified forms differing from both
+            # Traditional and Japanese Shinjitai: 个, 从, 决, 无, 梦, 泪, 烟, 盖, 迹...).
+            out: set[str] = set()
+            for lo, hi in HAN:
+                for cp in range(lo, hi + 1):
+                    ch = chr(cp)
+                    if not (_encodes(ch, "gb2312") and _encodes(ch, "euc_jis_2004")):
+                        continue
+                    try:
+                        sj = ch.encode("shift_jis")
+                    except UnicodeEncodeError:
+                        out.add(ch)
+                        continue
+                    if len(sj) == 2 and ((sj[0] << 8) | sj[1]) > 0x9872 and not _encodes(ch, "cp950"):
+                        out.add(ch)
+            hit = frozenset(out)
+        else:
+            hit = frozenset()
+        _SOFT_PEN_HAN_CACHE[lang] = hit
+    return hit
+
+
+def _ja_kanji_dic() -> frozenset[str]:
+    """2+ character pure-Han Japanese headwords extracted from SudachiDict core (loaded once)."""
+    global _JA_KANJI_DIC_CACHE
+    if _JA_KANJI_DIC_CACHE is None:
+        try:
+            with gzip.open(_JA_KANJI_DIC_PATH, "rt", encoding="utf-8") as f:
+                _JA_KANJI_DIC_CACHE = frozenset(line.rstrip("\n") for line in f if line.strip())
+        except OSError:
+            _JA_KANJI_DIC_CACHE = frozenset()
+    return _JA_KANJI_DIC_CACHE
 
 
 def default_soft_bias(lang: str) -> str:
@@ -191,13 +248,15 @@ def parse(value, where="script_guard"):
                 raise ValueError(USAGE.replace("script_guard", where, 1))
             if lang not in SOFT_LANGS and soft_val != "off":
                 raise ValueError(f'{where}: "soft_bias" is only supported for {", ".join(SOFT_LANGS)}')
+            if lang != "ja" and soft_val in JA_SOFT_MODES:
+                raise ValueError(f'{where}: "soft_bias" "{soft_val}" is only supported for ja')
             return {"lang": lang, "allow_context": ctx, "soft_bias": soft_val}
     raise ValueError(USAGE.replace("script_guard", where, 1))
 
 
 def setting(cfg: dict | None, env) -> dict | str | None:
     """The server's default: XESTRATA_SCRIPT_GUARD when set, else the run config's "script_guard".
-    When "ja" has no explicit soft_bias, XESTRATA_SCRIPT_GUARD_SOFT or config "script_guard_soft" sets it."""
+    When a CJK guard has no explicit soft_bias, XESTRATA_SCRIPT_GUARD_SOFT or config "script_guard_soft" sets it."""
     v = envvars.get("SCRIPT_GUARD", env=env)
     if v is not None and str(v).strip():
         out = parse(v, "XESTRATA_SCRIPT_GUARD")
@@ -206,13 +265,18 @@ def setting(cfg: dict | None, env) -> dict | str | None:
     if isinstance(out, dict) and out["lang"] in SOFT_LANGS:
         sv = envvars.get("SCRIPT_GUARD_SOFT", env=env)
         where = "XESTRATA_SCRIPT_GUARD_SOFT"
-        if sv is None or not str(sv).strip():
+        from_env = bool(sv is not None and str(sv).strip())
+        if not from_env:
             sv = (cfg or {}).get("script_guard_soft")
             where = "config \"script_guard_soft\""
         if sv is not None and str(sv).strip():
             sval = str(sv).strip().lower()
             if sval not in SOFT_MODES:
                 raise ValueError(f'{where}: expected one of {", ".join(SOFT_MODES)}')
+            if sval in JA_SOFT_MODES and out["lang"] != "ja":
+                if from_env:
+                    raise ValueError(f'{where}: "{sval}" is only supported for ja')
+                sval = default_soft_bias(out["lang"])
             out = {**out, "soft_bias": sval}
     return out
 
@@ -229,8 +293,13 @@ class Vocab:
         self.partial: dict[int, bytes] = {}             # the tokens that split a character: their bytes
         self.soft: dict[int, float] = {}                # soft biases outside fenced code blocks (CJK)
         self.ticks: dict[int, bytes] = {}               # tokens containing '`' (for ``` fence tracking)
-        want_soft = lang in SOFT_LANGS and self.soft_bias in ("strong", "mild")
+        want_soft = lang in SOFT_LANGS and self.soft_bias != "off" and self.soft_bias in SOFT_MODES
+        is_strong = self.soft_bias in STRONG_SOFT_MODES
+        is_strict = lang == "ja" and self.soft_bias in STRICT_SOFT_MODES
+        use_dic = lang == "ja" and self.soft_bias in DIC_SOFT_MODES
         han_set = _soft_han(lang) if want_soft else frozenset()
+        pen_han = _soft_pen_han(lang) if (want_soft and is_strong) else frozenset()
+        ja_dic = _ja_kanji_dic() if (want_soft and use_dic) else frozenset()
         boost_val = SOFT_MILD_BOOST if self.soft_bias == "mild" else SOFT_STRONG_BOOST
         token_bytes = getattr(tok, "token_bytes", None)
         if token_bytes is not None:
@@ -254,19 +323,28 @@ class Vocab:
                         except UnicodeDecodeError:
                             s = ""
                         if s:
-                            boosted = False
-                            if lang == "ja":
-                                boosted = any(_is_kana(c) for c in s) or (
-                                    any(c in han_set for c in s) and all((c in han_set or _is_kana(c)) for c in s)
-                                )
-                            elif lang == "ko":
-                                boosted = any(_is_hangul(c) for c in s)
-                            elif lang in ("zh-tw", "zh-cn"):
-                                boosted = all(c in han_set for c in s)
-                            if boosted:
-                                self.soft[i] = boost_val
-                            elif self.soft_bias == "strong" and _EN_WORD_RE.fullmatch(s) and not s.strip().isupper():
-                                self.soft[i] = SOFT_STRONG_EN
+                            if pen_han and any(c in pen_han for c in s):
+                                self.soft[i] = SOFT_STRONG_HAN
+                            elif lang == "ja" and len(s) >= 2 and all(_is_han(c) for c in s):
+                                if use_dic and ja_dic:
+                                    if s not in ja_dic:
+                                        self.soft[i] = SOFT_STRONG_HAN
+                                    elif not is_strict:
+                                        self.soft[i] = boost_val
+                                elif not is_strict and all(c in han_set for c in s):
+                                    self.soft[i] = boost_val
+                            else:
+                                boosted = False
+                                if lang == "ja":
+                                    boosted = any(_is_kana(c) for c in s) or (len(s) == 1 and s in han_set)
+                                elif lang == "ko":
+                                    boosted = any(_is_hangul(c) for c in s)
+                                elif lang in ("zh-tw", "zh-cn"):
+                                    boosted = all(c in han_set for c in s)
+                                if boosted:
+                                    self.soft[i] = boost_val
+                                elif is_strong and _EN_WORD_RE.fullmatch(s) and not s.strip().isupper():
+                                    self.soft[i] = SOFT_STRONG_EN
         self.bias = {**self.soft, **{i: BAN for i in self.token_chars}}
         self._tables: dict[int, str] = {}
         self._table_lock = threading.Lock()

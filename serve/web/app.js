@@ -1449,7 +1449,7 @@ const CFG_HELP = {
   anthropic_thinking: () => tr("about.cfgAnthropic", "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)"),
   effort_position: () => tr("about.cfgEffort", "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
   script_guard: () => tr("about.cfgScript", "Keep other languages' characters out of the answers of requests that name none: ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
-  script_guard_soft: () => tr("about.cfgScriptSoft", "CJK (ja/ko/zh-cn/zh-tw) English-mixing suppression strength outside code blocks: strong (default), mild, or off"),
+  script_guard_soft: () => tr("about.cfgScriptSoft", "CJK (ja/ko/zh-cn/zh-tw) soft logit-bias strength outside code blocks: strong-dic (ja default), strong-strict-dic / strong-strict (ja only), strong (ko/zh default), mild, or off"),
   context_compress: () => tr("about.cfgContextCompress", "Compress large tool outputs in API requests (BETA) for requests that name none: lossless, tool or off"),
   aliases: () => tr("about.cfgAliases", "Other model names the server lists and answers to (comma-separated)"),
   idle_unload_s: () => tr("about.cfgIdle", "Unload the model after this many seconds without requests (0 or empty: never)"),
@@ -1667,11 +1667,15 @@ const OLD_DEFAULT_TEMPERATURE = 0.6;
 // Japanese, Korean and Chinese (the page's Chinese is Simplified), off for Vietnamese, en for every other
 const scriptChoice = (s) => s.script || ({ja: "ja", ko: "ko", zh: "zh-cn", vi: "off"})[StrataI18n.lang] || "en";
 const scriptHasSoft = (lang) => ["ja", "ko", "zh-cn", "zh-tw"].includes(lang);
+const scriptDefaultSoft = (lang) => lang === "ja" ? "strong-dic" : "strong";
+const scriptSoftJaOnly = (v) => ["strong-strict-dic", "strong-dic", "strong-strict"].includes(v);
 function scriptGuard(s) {
   const lang = scriptChoice(s);
   if (lang === "off") return "off";
   const allowCtx = s.scriptContext !== false;
-  const soft = scriptHasSoft(lang) && s.scriptSoft && s.scriptSoft !== "strong" ? s.scriptSoft : "";
+  let soft = scriptHasSoft(lang) && s.scriptSoft ? s.scriptSoft : "";
+  if (soft && lang !== "ja" && scriptSoftJaOnly(soft)) soft = "";
+  if (soft === scriptDefaultSoft(lang)) soft = "";
   if (allowCtx && !soft) return lang;
   const out = {lang};
   if (!allowCtx) out.allow_context = false;
@@ -3117,6 +3121,16 @@ function openDrawer(open) {
 let memoryShown = "";   // the memory field's value when the drawer was filled, so a tool's write is not read as an edit
 const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
+function syncScriptSoft(lang, desired) {
+  const isJa = lang === "ja", def = scriptDefaultSoft(lang);
+  let val = desired || def;
+  if (!isJa && scriptSoftJaOnly(val)) val = def;
+  for (const b of $("s-scriptsoft").children) {
+    b.hidden = !isJa && b.dataset.jaOnly === "1";
+    b.setAttribute("aria-checked", String(b.dataset.v === val));
+  }
+  $("script-soft-row").hidden = !scriptHasSoft(lang);
+}
 function loadDrawer(s = settings) {
   const level = thinkingChosen(s);
   for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === level));
@@ -3127,9 +3141,7 @@ function loadDrawer(s = settings) {
   for (const b of $("s-script").children) b.setAttribute("aria-checked", String(b.dataset.v === script));
   $("s-scriptctx").setAttribute("aria-checked", String(s.scriptContext !== false));
   $("script-ctx-row").hidden = script === "off";
-  const scriptSoft = s.scriptSoft || "strong";
-  for (const b of $("s-scriptsoft").children) b.setAttribute("aria-checked", String(b.dataset.v === scriptSoft));
-  $("script-soft-row").hidden = !scriptHasSoft(script);
+  syncScriptSoft(script, s.scriptSoft);
   const compress = s.compress || "off";
   for (const b of $("s-compress").children) b.setAttribute("aria-checked", String(b.dataset.v === compress));
   $("s-show").setAttribute("aria-checked", String(!!s.show));
@@ -3240,9 +3252,11 @@ function outputs() {
 }
 for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const b of $("s-script").children) b.onclick = () => {
+  const prevLang = segValue("s-script"), prevSoft = segValue("s-scriptsoft");
   for (const x of $("s-script").children) x.setAttribute("aria-checked", String(x === b));
   $("script-ctx-row").hidden = b.dataset.v === "off";        // the switch under it is kept as it was while hidden
-  $("script-soft-row").hidden = !scriptHasSoft(b.dataset.v);
+  const nextSoft = prevSoft === scriptDefaultSoft(prevLang) ? scriptDefaultSoft(b.dataset.v) : prevSoft;
+  syncScriptSoft(b.dataset.v, nextSoft);
 };
 for (const b of $("s-scriptsoft").children) b.onclick = () => {
   for (const x of $("s-scriptsoft").children) x.setAttribute("aria-checked", String(x === b));
@@ -3273,6 +3287,7 @@ $("s-apply").onclick = async () => {
   const locked = !!busy || !!panel;
   const sel = segValue("s-thinking");
   const compSel = segValue("s-compress") || "off";
+  const chosenScript = segValue("s-script"), chosenSoft = segValue("s-scriptsoft") || "";
   settings = {thinking: sel && sel !== thinkingInfo().default ? sel : "", thinking_v: 2, defaults_v: 2, temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, min_p: $("s-minp").value.trim(), max: $("s-max").value.trim(),
               seed: $("s-seed").value.trim(),
@@ -3281,8 +3296,8 @@ $("s-apply").onclick = async () => {
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               whileBusy: segValue("s-busy") || "queue", segments: checked("s-seg"), segmentLimit: $("s-seglimit").value.trim(),
               // the language's own choice stays "": it follows a later change of the page's language
-              script: segValue("s-script") === scriptChoice({}) ? "" : segValue("s-script"), scriptContext: checked("s-scriptctx"),
-              scriptSoft: segValue("s-scriptsoft") === "strong" ? "" : (segValue("s-scriptsoft") || ""),
+              script: chosenScript === scriptChoice({}) ? "" : chosenScript, scriptContext: checked("s-scriptctx"),
+              scriptSoft: !chosenSoft || chosenSoft === scriptDefaultSoft(chosenScript) ? "" : chosenSoft,
               compress: compSel === "off" && !prev.compress ? "" : compSel};
   store.set("sampling", settings);
   // the chat's memory, edited here: kept on the last message, so a rewind past it takes the edit back too (segments.js)
