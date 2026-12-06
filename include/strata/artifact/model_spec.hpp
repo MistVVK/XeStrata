@@ -44,7 +44,7 @@ namespace strata {
 
 enum class ModelArch {
     Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4, Ernie55,
-    NemotronH, DeepseekV2
+    NemotronH, DeepseekV2, Suzume
 };
 
 /// Per-layer block role for single-mixer hybrid architectures (e.g. nemotron_h / nemotron_h_moe).
@@ -86,7 +86,7 @@ struct ModelSpec {
     /// A dense model: a SwiGLU FFN in every block and no experts.
     bool dense() const {
         return arch == ModelArch::Qwen35 || arch == ModelArch::Plamo3 || arch == ModelArch::Qwen3 ||
-               arch == ModelArch::SenseNovaLoop;
+               arch == ModelArch::SenseNovaLoop || arch == ModelArch::Suzume;
     }
 
     // inkling2_loop (Inkling-2-Mini).  No RoPE: the relative-position bias carries the positions.  The GGUF's keys
@@ -199,6 +199,24 @@ struct ModelSpec {
     int moe_act = 0;                      ///< expert_act.hpp: 0 SwiGLU, 1 SiTU, 2 ReLU^2
     std::vector<int64_t> moe_map;         ///< n_layer entries: 0-based MoE index or -1 (empty: contiguous from n_dense_lead)
     int64_t n_moe_count = 0;              ///< count of MoE layers when moe_map is populated
+
+    // Suzume-1Bv0 (`suzume` / `SuzumeBindingForCausalLM`): hybrid complex-diagonal Reservoir + SWA Attention +
+    // post-norm CausalSDAMemory + post-head TokenBinding.
+    int64_t suzume_banks = 0;
+    int64_t suzume_reservoir_dim = 0;
+    std::vector<bool> suzume_attn_layers;  ///< n_layer entries: true for SWA Attention, false for Reservoir
+    bool suzume_has_sda = false;
+    int64_t suzume_sda_key_dim = 64;
+    int64_t suzume_sda_value_dim = 128;
+    int64_t suzume_sda_capacity = 256;
+    int64_t suzume_sda_block_size = 32;
+    int64_t suzume_sda_seed = 713;
+    double suzume_sda_beta = 0.25;
+    bool suzume_has_binding = false;
+    bool suzume_tie_word_embeddings = false;
+    int32_t suzume_bos_token_id = 2;
+    int32_t suzume_eos_token_id = 3;
+    int32_t suzume_pad_token_id = 0;
 
     /// True when trunk layer `l` routes experts (the MTP layers are not counted here).
     bool layer_routes(int64_t l) const {
@@ -681,6 +699,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
         break;
     case ModelArch::NemotronH:
     case ModelArch::DeepseekV2:
+    case ModelArch::Suzume:
     case ModelArch::Qwen3Moe:
     case ModelArch::Plamo3:
     case ModelArch::Qwen3:
@@ -1042,6 +1061,161 @@ inline bool is_deepseek_v2_safetensors_dir(const std::string& path) {
     std::string mla;
     if (core::ernie5_5::json_top_value(cfg, "use_mla", mla) && mla == "true") return false;
     return true;
+}
+
+/// Populates `ModelSpec` from a Suzume Hugging Face `config.json` string (`summerAIO/Suzume-1Bv0`).
+inline bool read_suzume_config_json(const std::string& cfg, ModelSpec& s, std::string& err) {
+    s = ModelSpec{};
+    s.arch = ModelArch::Suzume;
+    s.arch_name = "suzume";
+    auto req_num = [&](const std::string& src, const char* key, double& out) -> bool {
+        std::string v;
+        if (!core::ernie5_5::json_top_value(src, key, v)) {
+            err = std::string("suzume config.json: missing ") + key;
+            return false;
+        }
+        try {
+            out = std::stod(v);
+        } catch (...) {
+            err = std::string("suzume config.json: invalid ") + key + "=" + v;
+            return false;
+        }
+        return true;
+    };
+    auto opt_num = [&](const std::string& src, const char* key, double dflt) -> double {
+        std::string v;
+        if (!core::ernie5_5::json_top_value(src, key, v)) return dflt;
+        try { return std::stod(v); } catch (...) { return dflt; }
+    };
+    auto opt_bool = [&](const std::string& src, const char* key, bool dflt) -> bool {
+        std::string v;
+        if (!core::ernie5_5::json_top_value(src, key, v)) return dflt;
+        if (v == "true") return true;
+        if (v == "false") return false;
+        return dflt;
+    };
+
+    double n_layer = 0, hidden = 0, vocab = 0, heads = 0, kv_heads = 0, dff = 0;
+    if (!req_num(cfg, "num_hidden_layers", n_layer) || !req_num(cfg, "hidden_size", hidden) ||
+        !req_num(cfg, "vocab_size", vocab) || !req_num(cfg, "num_attention_heads", heads) ||
+        !req_num(cfg, "intermediate_size", dff))
+        return false;
+    kv_heads = opt_num(cfg, "num_key_value_heads", heads);
+    const int64_t nl = static_cast<int64_t>(n_layer);
+    const int64_t nh = static_cast<int64_t>(heads);
+    const int64_t nkv = static_cast<int64_t>(kv_heads);
+    const int64_t hd = nh > 0 ? static_cast<int64_t>(hidden) / nh : 0;
+    if (nl <= 0 || nh <= 0 || nkv <= 0 || hd <= 0 || static_cast<int64_t>(hidden) != nh * hd || nh % nkv != 0) {
+        err = "suzume config.json: invalid layer/head dimensions";
+        return false;
+    }
+
+    s.n_layer = nl;
+    s.n_embd = static_cast<int64_t>(hidden);
+    s.vocab_padded = s.vocab_unpadded = static_cast<int64_t>(vocab);
+    s.n_ff = static_cast<int64_t>(dff);
+    s.context_length = static_cast<int64_t>(opt_num(cfg, "max_position_embeddings", 262144.0));
+    s.rms_eps = opt_num(cfg, "rms_norm_eps", 1e-6);
+    s.norm_eps = s.rms_eps;
+    s.n_head = nh;
+    s.key_length = hd;
+    s.value_length = hd;
+    s.rope_dims = hd;
+    s.rope_base = opt_num(cfg, "rope_base", 10000.0);
+    s.rope_base_swa = s.rope_base;
+    s.swa_window = static_cast<int64_t>(opt_num(cfg, "window_size", 512.0));
+    s.suzume_banks = static_cast<int64_t>(opt_num(cfg, "banks", 8.0));
+    s.suzume_reservoir_dim = static_cast<int64_t>(opt_num(cfg, "reservoir_dim", 512.0));
+    s.suzume_tie_word_embeddings = opt_bool(cfg, "tie_word_embeddings", false);
+    s.suzume_bos_token_id = static_cast<int32_t>(opt_num(cfg, "bos_token_id", 2.0));
+    s.suzume_eos_token_id = static_cast<int32_t>(opt_num(cfg, "eos_token_id", 3.0));
+    s.suzume_pad_token_id = static_cast<int32_t>(opt_num(cfg, "pad_token_id", 0.0));
+    if (s.n_ff <= 0 || s.vocab_padded <= 0 || s.context_length <= 0 || s.swa_window <= 0 ||
+        s.suzume_banks <= 0 || s.suzume_reservoir_dim <= 0) {
+        err = "suzume config.json: invalid ffn, vocab, window_size, or reservoir dimensions";
+        return false;
+    }
+
+    s.suzume_attn_layers.assign(static_cast<size_t>(nl), false);
+    std::string al_raw;
+    if (core::ernie5_5::json_top_value(cfg, "attn_layers", al_raw) && al_raw != "null") {
+        for (char& ch : al_raw)
+            if (ch == '[' || ch == ']' || ch == ',') ch = ' ';
+        std::istringstream iss(al_raw);
+        for (int64_t idx = 0; iss >> idx;) {
+            if (idx < 0 || idx >= nl) {
+                err = "suzume config.json: attn_layers index out of range: " + std::to_string(idx);
+                return false;
+            }
+            s.suzume_attn_layers[static_cast<size_t>(idx)] = true;
+        }
+    } else {
+        for (int64_t i = 2; i < nl; i += 3) s.suzume_attn_layers[static_cast<size_t>(i)] = true;
+    }
+    s.n_head_kv.assign(static_cast<size_t>(nl), 0);
+    s.recurrent.assign(static_cast<size_t>(nl), false);
+    s.swa.assign(static_cast<size_t>(nl), false);
+    for (int64_t i = 0; i < nl; ++i) {
+        if (s.suzume_attn_layers[static_cast<size_t>(i)]) {
+            s.n_head_kv[static_cast<size_t>(i)] = nkv;
+            s.swa[static_cast<size_t>(i)] = true;
+        } else {
+            s.recurrent[static_cast<size_t>(i)] = true;
+        }
+    }
+
+    std::string archs;
+    const bool has_archs = core::ernie5_5::json_top_value(cfg, "architectures", archs);
+    s.suzume_has_binding = has_archs && archs.find("SuzumeBindingForCausalLM") != std::string::npos;
+
+    std::string sda_raw;
+    if (core::ernie5_5::json_top_value(cfg, "sda_memory", sda_raw) && !sda_raw.empty() && sda_raw[0] == '{') {
+        s.suzume_has_sda = true;
+        s.suzume_sda_key_dim = static_cast<int64_t>(opt_num(sda_raw, "key_dim", 64.0));
+        s.suzume_sda_value_dim = static_cast<int64_t>(opt_num(sda_raw, "value_dim", 128.0));
+        s.suzume_sda_capacity = static_cast<int64_t>(opt_num(sda_raw, "capacity", 256.0));
+        s.suzume_sda_block_size = static_cast<int64_t>(opt_num(sda_raw, "block_size", 32.0));
+        s.suzume_sda_seed = static_cast<int64_t>(opt_num(sda_raw, "seed", 713.0));
+        s.suzume_sda_beta = opt_num(sda_raw, "beta", 0.25);
+        if (s.suzume_sda_key_dim < 1 || s.suzume_sda_value_dim < 1 || s.suzume_sda_block_size < 1 ||
+            s.suzume_sda_capacity < 0 || !(s.suzume_sda_beta > 0.0 && s.suzume_sda_beta <= 1.0)) {
+            err = "suzume config.json: invalid sda_memory parameters";
+            return false;
+        }
+    } else if (has_archs && (archs.find("SuzumeSDAForCausalLM") != std::string::npos || s.suzume_has_binding)) {
+        err = "suzume config.json: missing sda_memory object";
+        return false;
+    }
+    return true;
+}
+
+/// True when `path` is a directory containing `config.json` with `model_type == "suzume"` (or Suzume architecture)
+/// and at least one `.safetensors` file.
+inline bool is_suzume_safetensors_dir(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(path, ec)) return false;
+    const fs::path cfg_path = fs::path(path) / "config.json";
+    if (!fs::is_regular_file(cfg_path, ec)) return false;
+    bool has_st = false;
+    for (const auto& e : fs::directory_iterator(path, ec)) {
+        if (e.is_regular_file(ec) && e.path().extension() == ".safetensors") {
+            has_st = true;
+            break;
+        }
+    }
+    if (!has_st) return false;
+    std::ifstream f(cfg_path, std::ios::binary);
+    if (!f) return false;
+    const std::string cfg((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::string mtype;
+    if (core::ernie5_5::json_top_value(cfg, "model_type", mtype) && mtype == "suzume") return true;
+    std::string archs;
+    return core::ernie5_5::json_top_value(cfg, "architectures", archs) &&
+           (archs.find("SuzumeBindingForCausalLM") != std::string::npos ||
+            archs.find("SuzumeSDAForCausalLM") != std::string::npos ||
+            archs.find("SuzumeLongForCausalLM") != std::string::npos ||
+            archs.find("SuzumeForCausalLM") != std::string::npos);
 }
 
 }  // namespace strata
