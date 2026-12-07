@@ -725,6 +725,7 @@ private:
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
+    uint32_t* h_ple_flag_ = nullptr; uint32_t* m_ple_flag_ = nullptr;   // MIX1 resident late-PLE signal
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     strata::kernels::SampleCandidates* h_cand_ = nullptr;       // mapped: T filtered candidate rows (traversal)
     strata::kernels::SampleCandidates* m_cand_ = nullptr;

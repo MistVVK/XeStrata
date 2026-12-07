@@ -75,6 +75,19 @@ public:
     /// Quantize already-loaded BF16 hyper-connection down / up rows in `table` to Q8_0 (timed against BF16 when
     /// XESTRATA_HC_Q8 is auto), attaching `ref.hc_q8` without requiring GGUF dense shards (used by MIX1).
     bool load_hc_q8_only(WeightTable& table, std::string& err);
+    /// Host BF16 input row for `load_hc_q8_from_host`.
+    struct HcHostRow {
+        std::string name;
+        const uint16_t* bf16 = nullptr;
+        int64_t ne0 = 0;
+        int64_t ne1 = 0;
+    };
+    /// Quantize hyper-connection down / up BF16 matrices directly from host buffers into Q8_0 device blocks using
+    /// only the reusable single-matrix BF16 scratch (`~4 MiB`) instead of uploading and freeing a 0.62 GiB BF16
+    /// device arena. When Q8_0 is chosen, inserts the Q8_0-backed `WeightRef` entries (with `data == nullptr`) into
+    /// `table` and allocates `hc_bf16_view` scratch; when Auto picks BF16, leaves `table` untouched and
+    /// `hc_q8_chosen() == false`.
+    bool load_hc_q8_from_host(const std::vector<HcHostRow>& rows, WeightTable& table, std::string& err);
     /// The Q8_0 hyper-connection projections' VRAM (0 once they are in pinned memory).
     uint64_t hc_q8_device_bytes() const { return hc_q8_host_ ? 0 : hc_q8_bytes_; }
     /// Moves the Q8_0 hyper-connection projections to pinned host memory, the kernels reading them there in place

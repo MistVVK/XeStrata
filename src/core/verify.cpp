@@ -549,10 +549,11 @@ Verifier::~Verifier() {
     if (fetch_side_) strata::gpu::stream_destroy(fetch_side_);
     if (commit_done_) strata::gpu::event_destroy(commit_done_);
     if (arena_) strata::gpu::free(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_cand_, h_nf_, h_route_, h_rw_, h_rpl_ids_, h_rpl_w_,
-                     h_cd_omega_};
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_cand_, h_nf_, h_route_,
+                     h_rw_, h_rpl_ids_, h_rpl_w_, h_cd_omega_};
     for (void* h : hosts)
         if (h) strata::gpu::free(h);
+    if (h_ple_flag_) strata::gpu::free_signal_u32(h_ple_flag_);
 }
 
 void Verifier::tune_device(const ModelGeometry& g, void* stream) {
@@ -787,6 +788,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;
         ok = mapped(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
         if (ok && h_cd_omega_ != nullptr) std::memset(h_cd_omega_, 0, cd_cap * 4);
+    }
+    if (ok && mix_loader_ != nullptr) {
+        ok = strata::gpu::alloc_signal_u32(&h_ple_flag_, &m_ple_flag_);
+        if (ok && h_ple_flag_ != nullptr) *(volatile uint32_t*) h_ple_flag_ = 0;
     }
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     if (mix_loader_ == nullptr) {   // the routed experts' window (moe_window.hpp)
@@ -1045,8 +1050,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     // ring): the reads no longer hold the window's launch back (0.35 ms a window on the RTX 4070; ~0.25 ms hidden
     // on resident B70 windows too, where the host raises served_flag() right after gather_batch).  Not where a
     // branched graph cannot wait for the host (HIP), a batch window, eager mode, or a stage that starts after layer 0.
-    const bool ple_late = ple_on && !batch_rec_ && !eager_mode && mix_loader_ == nullptr && tree_cur_ == nullptr && lb_ == 0 &&
-                          (!recording_res_ || strata::gpu::graph_branches_may_wait_for_host());
+    const uint32_t* ple_flag_dev = (mix_loader_ != nullptr) ? m_ple_flag_ : win_.served_flag();
+    const bool ple_late = ple_on && !batch_rec_ && !eager_mode && ple_flag_dev != nullptr && tree_cur_ == nullptr &&
+                          lb_ == 0 && (!recording_res_ || strata::gpu::graph_branches_may_wait_for_host());
     if (ple_on && !ple_late) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
@@ -1113,8 +1119,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                : (l > 0 && !cvec().covers(l - 1));
         if (l == 1 && pass == 0 && ple_on) {
             if (ple_late && grp == 0) {
-                if (!strata::gpu::stream_wait_u32_ge(win_.served_flag(), 1, cs))
-                    wait_flag_ge(win_.served_flag(), 1, cs);   // the host answered ring 1 after the late PLE rows
+                if (!strata::gpu::stream_wait_u32_ge(ple_flag_dev, 1, cs))
+                    wait_flag_ge(ple_flag_dev, 1, cs);   // the host answered ring 1 after the late PLE rows
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes((int) N));
@@ -2284,6 +2290,10 @@ bool Verifier::ensure_batch_scratch(int batch_t, std::string& err) {
 
 void Verifier::release_gpu_waits() {
     win_.release_async();
+    if (h_ple_flag_ != nullptr) {
+        *(volatile uint32_t*) h_ple_flag_ = 1u << 30;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     if (next_ != nullptr) next_->release_gpu_waits();
 }
 
@@ -2706,8 +2716,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     stage_loop_cd_omega(T, tokens);
     const bool do_ple = ss.ple.ready() && ple_stage();
-    const bool ple_late = do_ple && !run_eager && mix_loader_ == nullptr && lb_ == 0 &&
-                          (!res || strata::gpu::graph_branches_may_wait_for_host());   // read after launch (record_window's ple_late)
+    const bool ple_late = do_ple && !run_eager &&
+                          ((mix_loader_ == nullptr) ? (win_.served_flag() != nullptr) : (m_ple_flag_ != nullptr)) &&
+                          lb_ == 0 && (!res || strata::gpu::graph_branches_may_wait_for_host());   // read after launch (record_window's ple_late)
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -2720,6 +2731,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!ple_late && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
     }
     if (mix_loader_ == nullptr) win_.reset();
+    else if (h_ple_flag_ != nullptr) {
+        *(volatile uint32_t*) h_ple_flag_ = 0;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     last_t_ = T;
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
@@ -2744,15 +2759,27 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!res && !win_.mark_done(cs_, err)) return false;   // wait_ring reads DEVICE_LOST from this event (#78)
     (void) strata::gpu::stream_idle(cs_);
     VDBG("launched\n");
-    if (ple_late) {   // while the GPU runs layer 0; layer 1 waits for win_.served_flag() >= 1
+    if (ple_late) {   // while the GPU runs layer 0; layer 1 waits for ple_flag >= 1
         const Clock::time_point tp = Clock::now();
         if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
             // the window is running: an empty plan and every flag raised let it finish before the error returns
-            win_.release(cs_);
+            if (mix_loader_ == nullptr) {
+                win_.release(cs_);
+            } else if (h_ple_flag_ != nullptr) {
+                *(volatile uint32_t*) h_ple_flag_ = 1;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                strata::gpu::stream_sync(cs_);
+            }
             return false;
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (res) win_.signal_served(1);
+        if (res) {
+            if (mix_loader_ == nullptr) win_.signal_served(1);
+            else if (h_ple_flag_ != nullptr) {
+                *(volatile uint32_t*) h_ple_flag_ = 1;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+        }
         ms_host += ms_since(tp);
     }
     const int G = groups_[T] > 0 ? groups_[T] : 1;
