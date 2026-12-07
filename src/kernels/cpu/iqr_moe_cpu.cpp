@@ -5,20 +5,82 @@
 // oracle (written after radiance's libref/ref_moe.cpp), and low-VRAM CPU expert offload routines.
 
 #include "strata/kernels/iqr_moe.hpp"
+#include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <immintrin.h>
 #include <mutex>
+#include <set>
 #include <thread>
+#include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace strata::kernels::iqr {
 namespace {
 
+std::vector<int> detect_iqr_cpu_cores() noexcept {
+    size_t target = 0;
+    if (const char* env = strata::env_get("IQR_CPU_THREADS"); env != nullptr && env[0] != '\0') {
+        const long v = std::strtol(env, nullptr, 10);
+        if (v >= 1 && v <= 128) target = static_cast<size_t>(v);
+    }
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    std::vector<int> cores;
+#if defined(__linux__)
+    std::set<std::pair<long, long>> seen;
+    for (unsigned c = 0; c < hw && c < 256u; ++c) {
+        char p_core[96], p_pkg[96];
+        std::snprintf(p_core, sizeof(p_core), "/sys/devices/system/cpu/cpu%u/topology/core_id", c);
+        std::snprintf(p_pkg, sizeof(p_pkg), "/sys/devices/system/cpu/cpu%u/topology/physical_package_id", c);
+        auto read_sysfs_long = [](const char* path, long fallback) -> long {
+            std::FILE* f = std::fopen(path, "r");
+            if (!f) return fallback;
+            char buf[64]{};
+            long val = fallback;
+            if (std::fgets(buf, static_cast<int>(sizeof(buf)), f) != nullptr) {
+                char* end = nullptr;
+                const long parsed = std::strtol(buf, &end, 10);
+                if (end != buf) val = parsed;
+            }
+            std::fclose(f);
+            return val;
+        };
+        const long core_id = read_sysfs_long(p_core, -1);
+        const long pkg_id = read_sysfs_long(p_pkg, 0);
+        if (core_id >= 0 && seen.emplace(pkg_id, core_id).second) {
+            cores.push_back(static_cast<int>(c));
+        }
+    }
+#endif
+    if (cores.empty()) {
+        const size_t n = std::min<size_t>(std::max<size_t>(1u, hw > 2u ? hw - 2u : 1u), 20u);
+        for (size_t i = 0; i < n; ++i) cores.push_back(static_cast<int>(i));
+    }
+    if (target > 0) {
+        if (cores.size() > target) cores.resize(target);
+        while (cores.size() < target && cores.size() < hw) {
+            cores.push_back(static_cast<int>(cores.size() % hw));
+        }
+    } else if (cores.size() > 24u) {
+        cores.resize(24u);
+    }
+    return cores;
+}
+
+// Low-latency spin-then-park thread pool for CPU overflow MoE decode: workers spin briefly (~1-2 ms) on an atomic
+// generation counter so consecutive layers during decode wake in < 1 us with zero futex/mutex overhead, then park
+// cleanly on a condition variable when idle.
 class IqrCpuPool {
 public:
     static IqrCpuPool& get() {
@@ -26,29 +88,30 @@ public:
         return pool;
     }
 
+    int thread_count() const noexcept { return static_cast<int>(workers_.size()) + 1; }
+
     void parallel_for(int count, const std::function<void(int)>& fn) {
         if (count <= 0) return;
         if (count == 1 || workers_.empty()) {
             for (int i = 0; i < count; ++i) fn(i);
             return;
         }
-        std::unique_lock<std::mutex> lk(mu_);
-        // Guard against re-entrant calls from inside a worker.
-        if (busy_) {
-            lk.unlock();
+        bool expected = false;
+        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
             for (int i = 0; i < count; ++i) fn(i);
             return;
         }
-        busy_ = true;
         fn_ = &fn;
         count_ = count;
         next_.store(0, std::memory_order_relaxed);
         const int active = std::min(static_cast<int>(workers_.size()), count - 1);
-        active_ = active;
-        done_ = 0;
-        ++gen_;
-        lk.unlock();
-        cv_.notify_all();
+        active_.store(active, std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+        gen_.fetch_add(1, std::memory_order_release);
+        if (sleeping_.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            cv_.notify_all();
+        }
 
         // Calling thread participates in draining the work queue.
         for (;;) {
@@ -57,38 +120,93 @@ public:
             fn(i);
         }
 
-        lk.lock();
-        done_cv_.wait(lk, [&] { return done_ >= active_; });
-        busy_ = false;
+        while (done_.load(std::memory_order_acquire) < active) {
+            _mm_pause();
+        }
         fn_ = nullptr;
+        busy_.store(false, std::memory_order_release);
     }
 
 private:
+    static constexpr uint32_t kSpinIters = 8000u;  // ~100-200 us on modern x86-64 before parking
+
     IqrCpuPool() {
-        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        const size_t nw = std::min<size_t>(std::max<size_t>(1u, hw > 2u ? hw - 2u : 1u), 24u);
-        if (nw <= 1) return;
-        workers_.reserve(nw - 1);
-        for (size_t tid = 0; tid < nw - 1; ++tid) {
-            workers_.emplace_back([this, tid] {
+        const std::vector<int> cores = detect_iqr_cpu_cores();
+        if (cores.size() <= 1) return;
+        // Host thread may already be pinned to one CPU (e.g. CPU 0) by generate.cpp; skip that CPU when placing
+        // pool workers so workers never contend with the host thread on a single core.
+        int host_cpu = -1;
+#if defined(__linux__)
+        {
+            cpu_set_t cur;
+            CPU_ZERO(&cur);
+            if (sched_getaffinity(0, sizeof(cur), &cur) == 0 && CPU_COUNT(&cur) == 1) {
+                for (int c = 0; c < CPU_SETSIZE; ++c) {
+                    if (CPU_ISSET(c, &cur)) {
+                        host_cpu = c;
+                        break;
+                    }
+                }
+            }
+        }
+#endif
+        std::vector<int> worker_cpus;
+        worker_cpus.reserve(cores.size());
+        for (int c : cores) {
+            if (c != host_cpu) worker_cpus.push_back(c);
+        }
+        if (worker_cpus.size() >= cores.size()) worker_cpus.resize(cores.size() - 1);
+        workers_.reserve(worker_cpus.size());
+        for (size_t tid = 0; tid < worker_cpus.size(); ++tid) {
+            const int pin_cpu = worker_cpus[tid];
+            workers_.emplace_back([this, tid, pin_cpu] {
+#if defined(__linux__)
+                if (pin_cpu >= 0 && pin_cpu < CPU_SETSIZE) {
+                    cpu_set_t mask;
+                    CPU_ZERO(&mask);
+                    CPU_SET(pin_cpu, &mask);
+                    (void) sched_setaffinity(0, sizeof(mask), &mask);
+                }
+#else
+                (void) pin_cpu;
+#endif
                 uint64_t seen = 0;
                 for (;;) {
-                    std::unique_lock<std::mutex> lk(mu_);
-                    cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-                    if (stop_) return;
-                    seen = gen_;
-                    const bool participate = static_cast<int>(tid) < active_;
-                    const std::function<void(int)>* fn = fn_;
-                    const int count = count_;
-                    lk.unlock();
-                    if (participate && fn != nullptr) {
-                        for (;;) {
-                            const int i = next_.fetch_add(1, std::memory_order_relaxed);
-                            if (i >= count) break;
-                            (*fn)(i);
+                    uint64_t g = gen_.load(std::memory_order_acquire);
+                    if (g == seen) {
+                        for (uint32_t sp = 0; sp < kSpinIters; ++sp) {
+                            _mm_pause();
+                            g = gen_.load(std::memory_order_acquire);
+                            if (g != seen || stop_.load(std::memory_order_relaxed)) break;
                         }
-                        lk.lock();
-                        if (++done_ >= active_) done_cv_.notify_one();
+                    }
+                    if (g == seen) {
+                        if (stop_.load(std::memory_order_acquire)) return;
+                        sleeping_.fetch_add(1, std::memory_order_acq_rel);
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_.wait(lk, [&] {
+                            return stop_.load(std::memory_order_acquire) ||
+                                   gen_.load(std::memory_order_acquire) != seen;
+                        });
+                        lk.unlock();
+                        sleeping_.fetch_sub(1, std::memory_order_acq_rel);
+                        if (stop_.load(std::memory_order_acquire)) return;
+                        g = gen_.load(std::memory_order_acquire);
+                    }
+                    if (stop_.load(std::memory_order_acquire)) return;
+                    seen = g;
+                    const int act = active_.load(std::memory_order_relaxed);
+                    if (static_cast<int>(tid) < act) {
+                        const std::function<void(int)>* fn = fn_;
+                        const int count = count_;
+                        if (fn != nullptr) {
+                            for (;;) {
+                                const int i = next_.fetch_add(1, std::memory_order_relaxed);
+                                if (i >= count) break;
+                                (*fn)(i);
+                            }
+                        }
+                        done_.fetch_add(1, std::memory_order_release);
                     }
                 }
             });
@@ -96,9 +214,9 @@ private:
     }
 
     ~IqrCpuPool() {
+        stop_.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
         }
         cv_.notify_all();
         for (auto& w : workers_) {
@@ -108,16 +226,16 @@ private:
 
     std::mutex mu_;
     std::condition_variable cv_;
-    std::condition_variable done_cv_;
     std::vector<std::thread> workers_;
-    std::atomic<int> next_{0};
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<int> next_{0};
+    alignas(64) std::atomic<int> done_{0};
+    alignas(64) std::atomic<int> sleeping_{0};
+    std::atomic<int> active_{0};
+    std::atomic<bool> busy_{false};
+    std::atomic<bool> stop_{false};
     const std::function<void(int)>* fn_ = nullptr;
     int count_ = 0;
-    int active_ = 0;
-    int done_ = 0;
-    uint64_t gen_ = 0;
-    bool busy_ = false;
-    bool stop_ = false;
 };
 
 inline int scale_groups(int K, ActScaleMode mode) noexcept {
@@ -565,7 +683,8 @@ size_t moe_ffn_scratch_bytes(int T, int top_k, int n_expert, int hidden, int int
     if (T <= 0 || top_k <= 0 || n_expert <= 0 || hidden <= 0 || inter <= 0) return 0;
     const size_t n_slots = static_cast<size_t>(T) * static_cast<size_t>(top_k);
     const size_t gu_rows = static_cast<size_t>(has_gate ? 2 * inter : inter);
-    const size_t elem_b = bf16_io ? sizeof(uint16_t) : sizeof(float);
+    // Prefill (T > 8) stores intermediate gu_out and dn_out in BF16 regardless of external FP32/BF16 I/O.
+    const size_t elem_b = (bf16_io || T > 8) ? sizeof(uint16_t) : sizeof(float);
     const size_t x_ngrp = static_cast<size_t>(std::max(1, scale_groups(hidden, act_scale_mode)));
     const size_t h_ngrp = static_cast<size_t>(std::max(1, scale_groups(inter, act_scale_mode)));
 
@@ -815,49 +934,71 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
     const int32_t* live_rs = live_res_slot ? live_res_slot : (n_gu == 1 ? gu0.res_slot : nullptr);
     const uint64_t* live_fb = live_res_slot ? live_fallback : (n_gu == 1 ? gu0.fallback_blobs : nullptr);
 
-    // Resolve each live CPU expert once across heterogeneous buckets.
-    std::vector<WeightDev> gu_w(static_cast<size_t>(n_expert));
-    std::vector<WeightDev> dn_w(static_cast<size_t>(n_expert));
-    std::vector<uint8_t> exp_live(static_cast<size_t>(n_expert), 0u);
-    for (int e = 0; e < n_expert; ++e) {
-        if (!expert_is_live_host(e, n_expert, live_rs, live_fb)) continue;
+    // Reuse thread_local routing & weight-resolution tables to avoid per-layer heap churn and resolve ONLY the
+    // distinct experts actually hit by `expert_ids[0..n_slots)` instead of scanning all `n_expert` entries.
+    thread_local std::vector<int> tl_exp_cnt;
+    thread_local std::vector<int> tl_exp_off;
+    thread_local std::vector<int> tl_active_experts;
+    thread_local std::vector<WeightDev> tl_gu_w;
+    thread_local std::vector<WeightDev> tl_dn_w;
+    thread_local std::vector<int> tl_cursor;
+    thread_local std::vector<int> tl_grouped_slots;
+    thread_local std::vector<int> tl_slot_to_live;
+
+    tl_exp_cnt.assign(static_cast<size_t>(n_expert), 0);
+    tl_active_experts.clear();
+    for (int s = 0; s < n_slots; ++s) {
+        const int e = expert_ids[s];
+        if (e < 0 || e >= n_expert || !expert_is_live_host(e, n_expert, live_rs, live_fb)) continue;
+        if (tl_exp_cnt[static_cast<size_t>(e)]++ == 0) {
+            tl_active_experts.push_back(e);
+        }
+    }
+
+    tl_gu_w.resize(tl_active_experts.size());
+    tl_dn_w.resize(tl_active_experts.size());
+    int n_active = 0;
+    for (size_t i = 0; i < tl_active_experts.size(); ++i) {
+        const int e = tl_active_experts[i];
+        WeightDev gw{}, dw{};
         bool ok_gu = false;
         for (int b = 0; b < n_gu; ++b) {
-            if (resolve_expert_host(gu_buckets[b], e, gu_w[static_cast<size_t>(e)])) {
+            if (resolve_expert_host(gu_buckets[b], e, gw)) {
                 ok_gu = true;
                 break;
             }
         }
-        if (!ok_gu) continue;
         bool ok_dn = false;
-        for (int b = 0; b < n_dn; ++b) {
-            if (resolve_expert_host(dn_buckets[b], e, dn_w[static_cast<size_t>(e)])) {
-                ok_dn = true;
-                break;
+        if (ok_gu) {
+            for (int b = 0; b < n_dn; ++b) {
+                if (resolve_expert_host(dn_buckets[b], e, dw)) {
+                    ok_dn = true;
+                    break;
+                }
             }
         }
-        if (ok_dn) exp_live[static_cast<size_t>(e)] = 1u;
+        if (ok_gu && ok_dn) {
+            tl_active_experts[static_cast<size_t>(n_active)] = e;
+            tl_gu_w[static_cast<size_t>(n_active)] = gw;
+            tl_dn_w[static_cast<size_t>(n_active)] = dw;
+            ++n_active;
+        } else {
+            tl_exp_cnt[static_cast<size_t>(e)] = 0;
+        }
     }
+    tl_active_experts.resize(static_cast<size_t>(n_active));
 
-    // Group live CPU slots by expert so each expert's compressed trellis weights are decoded ONCE for all its tokens
-    // and executed with multi-row SIMD tiling instead of per-slot M=1 decodes.
-    std::vector<int> exp_cnt(static_cast<size_t>(n_expert), 0);
-    for (int s = 0; s < n_slots; ++s) {
-        const int e = expert_ids[s];
-        if (e >= 0 && e < n_expert && exp_live[static_cast<size_t>(e)]) ++exp_cnt[static_cast<size_t>(e)];
+    tl_exp_off.resize(static_cast<size_t>(n_active) + 1u);
+    int total_live = 0;
+    for (int ai = 0; ai < n_active; ++ai) {
+        tl_exp_off[static_cast<size_t>(ai)] = total_live;
+        total_live += tl_exp_cnt[static_cast<size_t>(tl_active_experts[static_cast<size_t>(ai)])];
     }
-    std::vector<int> exp_off(static_cast<size_t>(n_expert + 1), 0);
-    std::vector<int> active_experts;
-    active_experts.reserve(static_cast<size_t>(n_expert));
-    for (int e = 0; e < n_expert; ++e) {
-        exp_off[static_cast<size_t>(e + 1)] = exp_off[static_cast<size_t>(e)] + exp_cnt[static_cast<size_t>(e)];
-        if (exp_cnt[static_cast<size_t>(e)] > 0) active_experts.push_back(e);
-    }
-    const int total_live = exp_off[static_cast<size_t>(n_expert)];
+    tl_exp_off[static_cast<size_t>(n_active)] = total_live;
 
     if (total_live == 0) {
         if (!add_out || shared != nullptr) {
-            IqrCpuPool::get().parallel_for(T, [&](int t) {
+            auto run_zero = [&](int t) {
                 float* op = out + static_cast<size_t>(t) * static_cast<size_t>(ld_out);
                 if (!add_out) std::memset(op, 0, static_cast<size_t>(hidden) * sizeof(float));
                 if (shared != nullptr) {
@@ -865,107 +1006,131 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
                     const float* sp = shared + static_cast<size_t>(t) * static_cast<size_t>(hidden);
                     for (int h = 0; h < hidden; ++h) op[h] = std::fma(sp[h], sh_scale, op[h]);
                 }
-            });
+            };
+            if (T <= 8) {
+                for (int t = 0; t < T; ++t) run_zero(t);
+            } else {
+                IqrCpuPool::get().parallel_for(T, run_zero);
+            }
         }
         return;
     }
 
-    std::vector<int> cursor = exp_off;
-    std::vector<int> grouped_slots(static_cast<size_t>(total_live));
-    std::vector<int> slot_to_live(static_cast<size_t>(n_slots), -1);
+    // Map each active expert id -> dense index [0..n_active) inside `tl_exp_cnt` (reused as exp_to_ai) and scatter slots.
+    thread_local std::vector<int> tl_exp_to_ai;
+    tl_exp_to_ai.assign(static_cast<size_t>(n_expert), -1);
+    for (int ai = 0; ai < n_active; ++ai) {
+        tl_exp_to_ai[static_cast<size_t>(tl_active_experts[static_cast<size_t>(ai)])] = ai;
+    }
+    tl_cursor.assign(tl_exp_off.begin(), tl_exp_off.begin() + n_active);
+    tl_grouped_slots.resize(static_cast<size_t>(total_live));
+    tl_slot_to_live.assign(static_cast<size_t>(n_slots), -1);
     for (int s = 0; s < n_slots; ++s) {
         const int e = expert_ids[s];
-        if (e >= 0 && e < n_expert && exp_live[static_cast<size_t>(e)]) {
-            const int dst = cursor[static_cast<size_t>(e)]++;
-            grouped_slots[static_cast<size_t>(dst)] = s;
-            slot_to_live[static_cast<size_t>(s)] = dst;
+        if (e >= 0 && e < n_expert) {
+            const int ai = tl_exp_to_ai[static_cast<size_t>(e)];
+            if (ai >= 0) {
+                const int dst = tl_cursor[static_cast<size_t>(ai)]++;
+                tl_grouped_slots[static_cast<size_t>(dst)] = s;
+                tl_slot_to_live[static_cast<size_t>(s)] = dst;
+            }
         }
     }
 
     // Compact output buffer sized only to live CPU slots (reusing thread_local buffers to avoid decode heap churn).
     thread_local std::vector<float> tl_dn_live;
     tl_dn_live.resize(static_cast<size_t>(total_live) * static_cast<size_t>(hidden));
-    float* dn_live = tl_dn_live.data();
-    const int n_active = static_cast<int>(active_experts.size());
+    float* const dn_live = tl_dn_live.data();
+    const WeightDev* const gu_w = tl_gu_w.data();
+    const WeightDev* const dn_w = tl_dn_w.data();
+    const int* const exp_off = tl_exp_off.data();
+    const int* const grouped_slots = tl_grouped_slots.data();
+    const int* const slot_to_live = tl_slot_to_live.data();
 
-    // Decode / small-active path (e.g. 1..7 overflow experts on 12 GB GPUs): stripe rows across all CPU pool
-    // threads instead of pinning 1 entire expert onto 1 single thread (~4-6x lower decode overflow latency).
-    if (n_active < 8 && total_live <= 64) {
+    // Decode / hybrid-overflow path: stripe rows across all CPU pool threads whenever `total_live <= 128` (covers
+    // all decode & speculative verify windows T=1..16 even on 4 GB / 8 GB hybrids with 8-48 active CPU experts) so
+    // uneven per-expert token counts and small active counts never leave CPU cores idle.
+    const int n_threads = IqrCpuPool::get().thread_count();
+    if (total_live <= 128) {
         thread_local std::vector<int8_t> tl_xq_all;
         thread_local std::vector<float> tl_xs_all;
         thread_local std::vector<float> tl_gu_all;
         thread_local std::vector<int8_t> tl_hq_all;
         thread_local std::vector<float> tl_hs_all;
-        // Use max scale-group count across all possible bucket modes (Group128 vs Group256).
         const int dn_ngrp_stride = std::max(1, inter / kBlockK);
         tl_xq_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(hidden));
         tl_xs_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(gu_ngrp));
         tl_gu_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(gu_rows));
         tl_hq_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(inter));
         tl_hs_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(dn_ngrp_stride));
-        // Bind raw pointers on the caller thread before parallel_for (capturing thread_local vectors by [&]
-        // resolves to each worker thread's empty TLS instance).
         int8_t* const xq_all = tl_xq_all.data();
         float* const xs_all = tl_xs_all.data();
         float* const gu_all = tl_gu_all.data();
         int8_t* const hq_all = tl_hq_all.data();
         float* const hs_all = tl_hs_all.data();
         for (int i = 0; i < total_live; ++i) {
-            const int tok = grouped_slots[static_cast<size_t>(i)] / top_k;
+            const int tok = grouped_slots[i] / top_k;
             std::memcpy(xq_all + static_cast<size_t>(i) * static_cast<size_t>(hidden),
                         xq + static_cast<size_t>(tok) * static_cast<size_t>(hidden), static_cast<size_t>(hidden));
             std::memcpy(xs_all + static_cast<size_t>(i) * static_cast<size_t>(gu_ngrp),
                         xs + static_cast<size_t>(tok) * static_cast<size_t>(gu_ngrp),
                         static_cast<size_t>(gu_ngrp) * sizeof(float));
         }
-        constexpr int kStripeRows = 128;  // 8 x 16-row trellis tiles per task
-        const int gu_stripes = (gu_rows + kStripeRows - 1) / kStripeRows;
+        // Choose row stripe width dynamically (multiple of 16) to target ~3-6 tasks per thread for load balance.
+        const int target_stripes = std::max(1, (n_threads * 4 + n_active - 1) / std::max(1, n_active));
+        auto pick_stripe = [&](int total_rows) -> int {
+            int s = ((total_rows / target_stripes + 15) / 16) * 16;
+            return std::clamp(s, 64, 512);
+        };
+        const int gu_stripe = pick_stripe(gu_rows);
+        const int gu_stripes = (gu_rows + gu_stripe - 1) / gu_stripe;
         IqrCpuPool::get().parallel_for(n_active * gu_stripes, [&](int task) {
             const int ai = task / gu_stripes;
             const int si = task - ai * gu_stripes;
-            const int e = active_experts[static_cast<size_t>(ai)];
-            const int off0 = exp_off[static_cast<size_t>(e)];
-            const int cnt = exp_cnt[static_cast<size_t>(e)];
-            const int r0 = si * kStripeRows;
-            const int r1 = std::min(gu_rows, r0 + kStripeRows);
-            cpu::gemm_rows(gu_w[static_cast<size_t>(e)],
-                           xq_all + static_cast<size_t>(off0) * static_cast<size_t>(hidden),
+            const int off0 = exp_off[ai];
+            const int cnt = exp_off[ai + 1] - off0;
+            const int r0 = si * gu_stripe;
+            const int r1 = std::min(gu_rows, r0 + gu_stripe);
+            cpu::gemm_rows(gu_w[ai], xq_all + static_cast<size_t>(off0) * static_cast<size_t>(hidden),
                            xs_all + static_cast<size_t>(off0) * static_cast<size_t>(gu_ngrp), cnt, r0, r1,
                            gu_all + static_cast<size_t>(off0) * static_cast<size_t>(gu_rows), gu_rows, false);
         });
-        for (int ai = 0; ai < n_active; ++ai) {
-            const int e = active_experts[static_cast<size_t>(ai)];
-            const int off0 = exp_off[static_cast<size_t>(e)];
-            const int cnt = exp_cnt[static_cast<size_t>(e)];
-            const WeightDev& dw = dn_w[static_cast<size_t>(e)];
+        auto run_act = [&](int ai) {
+            const int off0 = exp_off[ai];
+            const int cnt = exp_off[ai + 1] - off0;
+            const WeightDev& dw = dn_w[ai];
             const ActScaleMode dn_sm = act_scale_mode_for(dw.form);
             moe_gated_had_quant_impl<false>(
                 gu_all + static_cast<size_t>(off0) * static_cast<size_t>(gu_rows), gu_rows, cnt, inter, act,
                 dw.form.rotated, dn_sm, hq_all + static_cast<size_t>(off0) * static_cast<size_t>(inter),
                 hs_all + static_cast<size_t>(off0) * static_cast<size_t>(dn_ngrp_stride), nullptr, 0, nullptr,
                 nullptr);
+        };
+        if (n_active <= 2) {
+            for (int ai = 0; ai < n_active; ++ai) run_act(ai);
+        } else {
+            IqrCpuPool::get().parallel_for(n_active, run_act);
         }
-        const int dn_stripes = (hidden + kStripeRows - 1) / kStripeRows;
+        const int dn_stripe = pick_stripe(hidden);
+        const int dn_stripes = (hidden + dn_stripe - 1) / dn_stripe;
         IqrCpuPool::get().parallel_for(n_active * dn_stripes, [&](int task) {
             const int ai = task / dn_stripes;
             const int si = task - ai * dn_stripes;
-            const int e = active_experts[static_cast<size_t>(ai)];
-            const int off0 = exp_off[static_cast<size_t>(e)];
-            const int cnt = exp_cnt[static_cast<size_t>(e)];
-            const WeightDev& dw = dn_w[static_cast<size_t>(e)];
-            const int r0 = si * kStripeRows;
-            const int r1 = std::min(hidden, r0 + kStripeRows);
+            const int off0 = exp_off[ai];
+            const int cnt = exp_off[ai + 1] - off0;
+            const WeightDev& dw = dn_w[ai];
+            const int r0 = si * dn_stripe;
+            const int r1 = std::min(hidden, r0 + dn_stripe);
             cpu::gemm_rows(dw, hq_all + static_cast<size_t>(off0) * static_cast<size_t>(inter),
                            hs_all + static_cast<size_t>(off0) * static_cast<size_t>(dn_ngrp_stride), cnt, r0, r1,
                            dn_live + static_cast<size_t>(off0) * static_cast<size_t>(hidden), hidden, false);
         });
     } else {
         IqrCpuPool::get().parallel_for(n_active, [&](int ai) {
-            const int e = active_experts[static_cast<size_t>(ai)];
-            const int off0 = exp_off[static_cast<size_t>(e)];
-            const int cnt = exp_cnt[static_cast<size_t>(e)];
-            const WeightDev& gw = gu_w[static_cast<size_t>(e)];
-            const WeightDev& dw = dn_w[static_cast<size_t>(e)];
+            const int off0 = exp_off[ai];
+            const int cnt = exp_off[ai + 1] - off0;
+            const WeightDev& gw = gu_w[ai];
+            const WeightDev& dw = dn_w[ai];
             const ActScaleMode dn_sm = act_scale_mode_for(dw.form);
             const int dn_ngrp = scale_groups(inter, dn_sm);
 
@@ -982,7 +1147,7 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
             tl_hs.resize(static_cast<size_t>(cnt) * static_cast<size_t>(dn_ngrp));
 
             for (int i = 0; i < cnt; ++i) {
-                const int tok = grouped_slots[static_cast<size_t>(off0 + i)] / top_k;
+                const int tok = grouped_slots[off0 + i] / top_k;
                 std::memcpy(tl_xq.data() + static_cast<size_t>(i) * static_cast<size_t>(hidden),
                             xq + static_cast<size_t>(tok) * static_cast<size_t>(hidden), static_cast<size_t>(hidden));
                 std::memcpy(tl_xs.data() + static_cast<size_t>(i) * static_cast<size_t>(gu_ngrp),
@@ -998,18 +1163,14 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
         });
     }
 
-    // Parallel race-free token combine in exact slot order (k = 0..top_k-1).
-    const int block_t = std::max(1, (T + 63) / 64);
-    const int n_blocks = (T + block_t - 1) / block_t;
-    IqrCpuPool::get().parallel_for(n_blocks, [&](int bi) {
-        const int t0 = bi * block_t;
-        const int t1 = std::min(T, t0 + block_t);
+    // Parallel race-free token combine in exact slot order (k = 0..top_k-1); inline for small T <= 8 to save a barrier.
+    auto combine_range = [&](int t0, int t1) {
         for (int t = t0; t < t1; ++t) {
             float* op = out + static_cast<size_t>(t) * static_cast<size_t>(ld_out);
             if (!add_out) std::memset(op, 0, static_cast<size_t>(hidden) * sizeof(float));
             for (int k = 0; k < top_k; ++k) {
                 const int s = t * top_k + k;
-                const int live_idx = slot_to_live[static_cast<size_t>(s)];
+                const int live_idx = slot_to_live[s];
                 if (live_idx < 0) continue;
                 const float rw = router_w[s];
                 const float* dp = dn_live + static_cast<size_t>(live_idx) * static_cast<size_t>(hidden);
@@ -1021,7 +1182,17 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
                 for (int h = 0; h < hidden; ++h) op[h] = std::fma(sp[h], sh_scale, op[h]);
             }
         }
-    });
+    };
+    if (T <= 8) {
+        combine_range(0, T);
+    } else {
+        const int block_t = std::max(1, (T + 63) / 64);
+        const int n_blocks = (T + block_t - 1) / block_t;
+        IqrCpuPool::get().parallel_for(n_blocks, [&](int bi) {
+            const int t0 = bi * block_t;
+            combine_range(t0, std::min(T, t0 + block_t));
+        });
+    }
 }
 
 void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
@@ -1033,23 +1204,23 @@ void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpert
     const int hidden = gu.mat.cols;
     const ActScaleMode sm = act_scale_mode_for(gu.mat.form);
     const int ngrp = scale_groups(hidden, sm);
-    std::vector<int8_t> xq(static_cast<size_t>(T) * static_cast<size_t>(hidden));
-    std::vector<float> xs(static_cast<size_t>(T) * static_cast<size_t>(ngrp));
-    const int block_t = std::max(1, (T + 31) / 32);
-    const int n_blocks = (T + block_t - 1) / block_t;
-    IqrCpuPool::get().parallel_for(n_blocks, [&](int bi) {
-        const int t0 = bi * block_t;
-        const int cnt = std::min(T, t0 + block_t) - t0;
+    thread_local std::vector<int8_t> tl_xq;
+    thread_local std::vector<float> tl_xs;
+    tl_xq.resize(static_cast<size_t>(T) * static_cast<size_t>(hidden));
+    tl_xs.resize(static_cast<size_t>(T) * static_cast<size_t>(ngrp));
+    int8_t* const xq_ptr = tl_xq.data();
+    float* const xs_ptr = tl_xs.data();
+    auto quant_range = [&](int t0, int cnt) {
         if (gu.mat.form.rotated) {
             cpu::had_quant_act_i8(x + static_cast<size_t>(t0) * static_cast<size_t>(ldx), ldx, cnt, hidden,
-                                  xq.data() + static_cast<size_t>(t0) * static_cast<size_t>(hidden),
-                                  xs.data() + static_cast<size_t>(t0) * static_cast<size_t>(ngrp), sm);
+                                  xq_ptr + static_cast<size_t>(t0) * static_cast<size_t>(hidden),
+                                  xs_ptr + static_cast<size_t>(t0) * static_cast<size_t>(ngrp), sm);
         } else {
             const int grp = (sm == ActScaleMode::Group256) ? 256 : kBlockK;
             for (int t = t0; t < t0 + cnt; ++t) {
                 const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(ldx);
-                int8_t* qr = xq.data() + static_cast<size_t>(t) * static_cast<size_t>(hidden);
-                float* sr = xs.data() + static_cast<size_t>(t) * static_cast<size_t>(ngrp);
+                int8_t* qr = xq_ptr + static_cast<size_t>(t) * static_cast<size_t>(hidden);
+                float* sr = xs_ptr + static_cast<size_t>(t) * static_cast<size_t>(ngrp);
                 for (int g = 0; g < ngrp; ++g) {
                     float amax = 0.0f;
                     for (int i = 0; i < grp; ++i) amax = std::max(amax, std::fabs(xr[g * grp + i]));
@@ -1060,9 +1231,19 @@ void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpert
                 }
             }
         }
-    });
-    moe_ffn_from_i8_multi(gu_buckets, n_gu, dn_buckets, n_dn, xq.data(), xs.data(), expert_ids, router_w, T, top_k,
-                          act, out, ld_out, shared, shared_gate, add_out, live_res_slot, live_fallback);
+    };
+    if (T <= 4) {
+        quant_range(0, T);
+    } else {
+        const int block_t = std::max(1, (T + 31) / 32);
+        const int n_blocks = (T + block_t - 1) / block_t;
+        IqrCpuPool::get().parallel_for(n_blocks, [&](int bi) {
+            const int t0 = bi * block_t;
+            quant_range(t0, std::min(T, t0 + block_t) - t0);
+        });
+    }
+    moe_ffn_from_i8_multi(gu_buckets, n_gu, dn_buckets, n_dn, xq_ptr, xs_ptr, expert_ids, router_w, T, top_k, act, out,
+                          ld_out, shared, shared_gate, add_out, live_res_slot, live_fallback);
 }
 
 }  // namespace cpu
