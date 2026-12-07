@@ -473,6 +473,7 @@ struct GdnChunkScan {
     float* y;
     uint16_t* y16;
     const float* z;
+    const uint16_t* z_bf16;
     int64_t z_ld_elems;
     const float* gamma;
     float eps;
@@ -674,7 +675,9 @@ struct GdnChunkScan {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int t = 8 * hi + e;
-                    zv[e] = t < n ? z[(size_t) (tb + t) * z_ld_elems + (size_t) vh * S + (size_t) col] : 0.0f;
+                    const size_t zidx = (size_t) (tb + t) * z_ld_elems + (size_t) vh * S + (size_t) col;
+                    zv[e] = t < n ? (z_bf16 != nullptr ? sycl::bit_cast<float>((uint32_t) z_bf16[zidx] << 16) : z[zidx])
+                                  : 0.0f;
                 }
             }
             // (a) X = K S0 and Q S0, the state as FP16 hi/lo B tiles
@@ -945,7 +948,9 @@ struct GdnChunkScan {
 #pragma unroll
                     for (int k = 0; k < S / SG; ++k) {
                         const int col = lane + k * SG;
-                        const float zv = z[(size_t) (tb + t) * z_ld_elems + (size_t) vh * S + col];
+                        const size_t zidx = (size_t) (tb + t) * z_ld_elems + (size_t) vh * S + col;
+                        const float zv =
+                            z_bf16 != nullptr ? sycl::bit_cast<float>((uint32_t) z_bf16[zidx] << 16) : z[zidx];
                         const float zg = silu ? zv * sigm(zv) : sigm(zv);
                         y16[row + (size_t) col] = kernels::f16_gpu::f16_from_f32(o[k] * rs * gamma[col] * zg);
                     }
@@ -1158,6 +1163,7 @@ struct GdnChunkScanNv {
     float* y;
     uint16_t* y16;
     const float* z;
+    const uint16_t* z_bf16;
     int64_t z_ld_elems;
     const float* gamma;
     float eps;
@@ -1388,7 +1394,12 @@ struct GdnChunkScanNv {
                             const float rs = sycl::rsqrt(ss * (1.0f / (float) S) + eps);
                             const size_t zrow = (size_t) (tb + tok0) * z_ld_elems + (size_t) vh * S;
                             const size_t yrow = (size_t) (tb + tok0) * RS + (size_t) vh * S;
-                            const float z0 = z[zrow + (size_t) col0], z2 = z[zrow + (size_t) col1];
+                            const float z0 =
+                                z_bf16 != nullptr ? sycl::bit_cast<float>((uint32_t) z_bf16[zrow + (size_t) col0] << 16)
+                                                  : z[zrow + (size_t) col0];
+                            const float z2 =
+                                z_bf16 != nullptr ? sycl::bit_cast<float>((uint32_t) z_bf16[zrow + (size_t) col1] << 16)
+                                                  : z[zrow + (size_t) col1];
                             const float zg0 = silu ? z0 * sigm(z0) : sigm(z0);
                             const float zg2 = silu ? z2 * sigm(z2) : sigm(z2);
                             y16[yrow + (size_t) col0] = kernels::f16_gpu::f16_from_f32(ov[mt][hn][0] * rs * g_col0 * zg0);
@@ -1401,7 +1412,12 @@ struct GdnChunkScanNv {
                             const float rs = sycl::rsqrt(ss * (1.0f / (float) S) + eps);
                             const size_t zrow = (size_t) (tb + tok1) * z_ld_elems + (size_t) vh * S;
                             const size_t yrow = (size_t) (tb + tok1) * RS + (size_t) vh * S;
-                            const float z1 = z[zrow + (size_t) col0], z3 = z[zrow + (size_t) col1];
+                            const float z1 =
+                                z_bf16 != nullptr ? sycl::bit_cast<float>((uint32_t) z_bf16[zrow + (size_t) col0] << 16)
+                                                  : z[zrow + (size_t) col0];
+                            const float z3 =
+                                z_bf16 != nullptr ? sycl::bit_cast<float>((uint32_t) z_bf16[zrow + (size_t) col1] << 16)
+                                                  : z[zrow + (size_t) col1];
                             const float zg1 = silu ? z1 * sigm(z1) : sigm(z1);
                             const float zg3 = silu ? z3 * sigm(z3) : sigm(z3);
                             y16[yrow + (size_t) col0] = kernels::f16_gpu::f16_from_f32(ov[mt][hn][1] * rs * g_col0 * zg1);
@@ -1694,6 +1710,7 @@ void launch_scan_generic(sycl::queue& q, const ChunkDev& dv, half* tp, float* sc
     q.submit([&](sycl::handler& hd) {
         hd.parallel_for(sycl::nd_range<1>((size_t) HV * K::NG * K::NT, (size_t) K::NT),
                         K{state, h, tp, sc, y, NORM ? nm->y16 : nullptr, NORM ? nm->z : nullptr,
+                          NORM ? nm->z_bf16 : nullptr,
                           NORM && nm->z_ld_elems > 0 ? nm->z_ld_elems : 128ll * HV,
                           NORM ? nm->gamma : nullptr, NORM ? nm->eps : 0.0f, NORM && nm->silu, grouped, dv.coord, t0,
                           nch, T, sycl::local_accessor<half, 1>(sycl::range<1>(K::H_ALL), hd),
@@ -1708,6 +1725,7 @@ void launch_scan_nv(sycl::queue& q, half* tp, float* sc, float* state, const flo
     q.submit([&](sycl::handler& hd) {
         hd.parallel_for(sycl::nd_range<1>((size_t) HV * K::NG * K::NT, (size_t) K::NT),
                         K{state, h, tp, sc, y, NORM ? nm->y16 : nullptr, NORM ? nm->z : nullptr,
+                          NORM ? nm->z_bf16 : nullptr,
                           NORM && nm->z_ld_elems > 0 ? nm->z_ld_elems : 128ll * HV,
                           NORM ? nm->gamma : nullptr, NORM ? nm->eps : 0.0f, NORM && nm->silu, grouped, t0, nch, T,
                           sycl::local_accessor<half, 1>(sycl::range<1>(K::H_ALL), hd),
