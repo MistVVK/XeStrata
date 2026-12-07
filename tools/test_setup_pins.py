@@ -10,6 +10,7 @@ network - nothing is downloaded.  (XeStrata compiles its engine, so upstream's r
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import re
@@ -238,6 +239,82 @@ class Requirements(unittest.TestCase):
         self.assertEqual(ran, lines)                                          # the old record names another pin set
         self.assertIn("tqdm==4.70.1", ran)
         self.assertEqual(self.pip(lines, lines)[0], [])                       # the new record: nothing
+
+
+class MtpGgufPins(unittest.TestCase):
+    def test_stale_rt_and_gguf_are_replaced_in_one_run(self):
+        """A same-size MTP GGUF update replaces the old file and rebuilds rt without a fail/retry round-trip."""
+        old_data = b"old-mtp-gguf-payload"
+        new_data = b"new-mtp-gguf-payload"
+        old_sha = hashlib.sha256(old_data).hexdigest()
+        new_sha = hashlib.sha256(new_data).hexdigest()
+        spec = {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "path": "MTP/mtp.gguf", "file": "mtp.gguf",
+                "size": len(new_data), "sha256": new_sha}
+        fam = {"title": "Qwen4-35B-A3B"}
+        calls = []
+
+        def fake_download(url, dst, what=None):
+            calls.append(("download", url))
+            dst.write_bytes(new_data)
+            setup.mark(dst, f"sha256 {new_sha}")
+
+        def fake_run(cmd, env=None):
+            calls.append(("run", cmd))
+            out = Path(cmd[cmd.index("--out") + 1])
+            (out / "experts.bin").write_bytes(b"new-exp")
+            (out / "dense.txt").write_text("new-dense\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as d:
+            models = Path(d) / "models"
+            rt = Path(d) / "rt"
+            models.mkdir()
+            rt.mkdir()
+            (rt / "experts.bin").write_bytes(b"old-exp")
+            (rt / "dense.txt").write_text("old-dense\n", encoding="utf-8")
+            gguf_path = models / "mtp.gguf"
+            gguf_path.write_bytes(old_data)
+            setup.mark(gguf_path, f"sha256 {old_sha}")
+            with mock.patch.object(setup, "download", fake_download), \
+                    mock.patch.object(setup, "run", fake_run):
+                _, out = quiet(setup.prepare_mtp_gguf, fam, spec, models, rt, {})
+                self.assertNotIn("[X]", out)
+                self.assertEqual([k for k, _ in calls], ["download", "run"])
+                self.assertEqual(gguf_path.read_bytes(), new_data)
+                self.assertEqual(json.loads((rt / "source.json").read_text(encoding="utf-8"))["sha256"], new_sha)
+                calls.clear()
+                quiet(setup.prepare_mtp_gguf, fam, spec, models, rt, {})
+                self.assertEqual(calls, [])
+
+    def test_matching_unmarked_gguf_is_reused_without_redownload(self):
+        """A manually placed MTP GGUF matching the pin is verified and reused without downloading again."""
+        new_data = b"new-mtp-gguf-payload"
+        new_sha = hashlib.sha256(new_data).hexdigest()
+        spec = {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "path": "MTP/mtp.gguf", "file": "mtp.gguf",
+                "size": len(new_data), "sha256": new_sha}
+        fam = {"title": "Qwen4-35B-A3B"}
+        calls = []
+
+        def fake_download(url, dst, what=None):
+            calls.append(("download", url))
+
+        def fake_run(cmd, env=None):
+            calls.append(("run", cmd))
+            out = Path(cmd[cmd.index("--out") + 1])
+            (out / "experts.bin").write_bytes(b"new-exp")
+            (out / "dense.txt").write_text("new-dense\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as d:
+            models = Path(d) / "models"
+            rt = Path(d) / "rt"
+            models.mkdir()
+            rt.mkdir()
+            gguf_path = models / "mtp.gguf"
+            gguf_path.write_bytes(new_data)
+            with mock.patch.object(setup, "download", fake_download), \
+                    mock.patch.object(setup, "run", fake_run):
+                quiet(setup.prepare_mtp_gguf, fam, spec, models, rt, {})
+                self.assertEqual([k for k, _ in calls], ["run"])
+                self.assertTrue(setup.done(gguf_path))
 
 
 if __name__ == "__main__":
