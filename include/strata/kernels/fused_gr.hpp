@@ -89,4 +89,10 @@ bool fused_gr_up_mix_bf16(const uint16_t* lo16, const uint16_t* w_up, const uint
                           uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
                           uint16_t* mixed16_lo = nullptr, int n_embd = 0, int hc_lr = 0);
 
+/// Fused prefill hyper-connection down-projection + SiLU: computes
+/// `lo16[t, j] = bf16(silu((xn16[t, :] . w_down[j, :]^T) / hc))` in a single pass over `xn16` without writing FP32 `lo`.
+/// Returns false when the device has no supported fused BF16 kernel (caller falls back to GEMM + `gr_silu`).
+bool fused_gr_down_silu_bf16(const uint16_t* xn16, const uint16_t* w_down, uint16_t* lo16, int64_t T, void* stream,
+                             int n_embd = 0, int hc_lr = 0);
+
 }  // namespace strata::kernels

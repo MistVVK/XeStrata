@@ -2297,7 +2297,7 @@ struct PromptAttn {
 #else
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
-        const int64_t gq = (int64_t) it.get_group(0), kvh = (int64_t) it.get_group(1);
+        const int64_t kvh = (int64_t) it.get_group(0), gq = (int64_t) it.get_group(1);
         const int64_t qi = gq * QG;
         const int t = (int) it.get_local_id(1), s = (int) sg.get_group_linear_id();
         const int lane = (int) sg.get_local_linear_id();
@@ -2607,7 +2607,7 @@ sycl::event launch(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_
             sycl::local_accessor<float, 1>(sycl::range<1>(K::RM), h),
             sycl::local_accessor<float, 1>(sycl::range<1>(K::RM), h),
             sycl::local_accessor<float, 1>(sycl::range<1>(K::RM), h)};
-        h.parallel_for(sycl::nd_range<2>({(size_t) ((n_q + QG - 1) / QG), (size_t) (n_kv * K::WG_K)}, {1, K::WG_K}), k);
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_kv, (size_t) ((n_q + QG - 1) / QG) * K::WG_K}, {1, K::WG_K}), k);
     });
 }
 
@@ -2695,7 +2695,7 @@ struct PromptAttnMma {
         using pm::T16;
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
-        const int64_t gq = (int64_t) it.get_group(0), kvh = (int64_t) it.get_group(1);
+        const int64_t kvh = (int64_t) it.get_group(0), gq = (int64_t) it.get_group(1);
         const int64_t qi = gq * QG;
         const int t = (int) it.get_local_id(1), g = (int) sg.get_group_linear_id();
         const int lane = (int) sg.get_local_linear_id();
@@ -2989,7 +2989,7 @@ sycl::event launch_mma(sycl::queue& q, const float* qv, QsaAttnPools p, const in
             sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
             sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
             sycl::local_accessor<float, 1>(sycl::range<1>(R), h)};
-        h.parallel_for(sycl::nd_range<2>({(size_t) ((n_q + QG - 1) / QG), (size_t) (n_kv * pm::WG)}, {1, pm::WG}), k);
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_kv, (size_t) ((n_q + QG - 1) / QG) * pm::WG}, {1, pm::WG}), k);
     });
 }
 
@@ -3040,7 +3040,7 @@ struct PromptAttnWmma {
         using pw::PR;
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
-        const int64_t qi = (int64_t) it.get_group(0), kvh = (int64_t) it.get_group(1);
+        const int64_t kvh = (int64_t) it.get_group(0), qi = (int64_t) it.get_group(1);
         const int t = (int) it.get_local_id(1), g = (int) sg.get_group_linear_id();
         const int lane = (int) sg.get_local_linear_id(), col = lane & 15, hf = lane >> 4;
         const int dim0 = g * 64;
@@ -3266,7 +3266,7 @@ sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const i
                          sycl::local_accessor<float, 1>(sycl::range<1>(16), h),
                          sycl::local_accessor<float, 1>(sycl::range<1>(16), h),
                          sycl::local_accessor<float, 1>(sycl::range<1>(16), h)};
-        h.parallel_for(sycl::nd_range<2>({(size_t) n_q, (size_t) (n_kv * pw::WG)}, {1, pw::WG}), k);
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_kv, (size_t) n_q * pw::WG}, {1, pw::WG}), k);
     });
 }
 
@@ -3279,6 +3279,75 @@ sycl::event union_lists(sycl::queue& q, const int32_t* ids, const int32_t* steps
                         int32_t* uids, uint8_t* umasks, int32_t* ucount, int64_t ucap) {
     constexpr int WG = 256;
     const int64_t groups = (n_q + QG - 1) / QG, cl = cap + 1;
+    // Fast SLM-staged path for QG == 2: reads each id list from global memory once, runs all binary searches
+    // in SLM, skips the trivial all-ones scan of list 0, and reuses list 1's cached lower_bound into list 0.
+    if constexpr (QG == 2) {
+        const size_t need_slm = (size_t) (3 * cap + cl) * sizeof(int32_t);
+        if (cap > 0 && need_slm <= q.get_device().get_info<sycl::info::device::local_mem_size>()) {
+            return q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<int32_t, 1> s0(sycl::range<1>((size_t) cap), h);
+                sycl::local_accessor<int32_t, 1> s1(sycl::range<1>((size_t) cap), h);
+                sycl::local_accessor<int32_t, 1> sp0(sycl::range<1>((size_t) cap), h);
+                sycl::local_accessor<int32_t, 1> sc1(sycl::range<1>((size_t) cl), h);
+                h.parallel_for(sycl::nd_range<1>((size_t) groups * WG, WG), [=](sycl::nd_item<1> it) {
+                    const auto grp = it.get_group();
+                    const int64_t gq = (int64_t) it.get_group(0);
+                    const int t = (int) it.get_local_id(0);
+                    const int64_t q0 = gq * 2, q1 = q0 + 1;
+                    const int n0 = q0 < n_q ? steps[q0 * kStepCount + kStepWidth] : 0;
+                    const int n1 = q1 < n_q ? steps[q1 * kStepCount + kStepWidth] : 0;
+                    const int32_t* l0 = ids + q0 * cap;
+                    const int32_t* l1 = ids + q1 * cap;
+                    for (int i = t; i < n0; i += WG) s0[i] = l0[i];
+                    for (int i = t; i < n1; i += WG) s1[i] = l1[i];
+                    sycl::group_barrier(grp);
+                    auto lower_slm = [](const auto& arr, int len, int32_t v) {
+                        int lo = 0, hi = len;
+                        while (lo < hi) {
+                            const int mid = (lo + hi) >> 1;
+                            if (arr[mid] < v) lo = mid + 1; else hi = mid;
+                        }
+                        return lo;
+                    };
+                    for (int i = t; i < n1; i += WG) {
+                        const int32_t v = s1[i];
+                        const int p0 = lower_slm(s0, n0, v);
+                        sp0[i] = p0;
+                        sc1[i] = (p0 < n0 && s0[p0] == v) ? 0 : 1;
+                    }
+                    sycl::group_barrier(grp);
+                    const int per = (n1 + WG - 1) / WG, i0 = sycl::min(t * per, n1), i1 = sycl::min(i0 + per, n1);
+                    int sum = 0;
+                    for (int i = i0; i < i1; ++i) sum += sc1[i];
+                    int run = sycl::exclusive_scan_over_group(grp, sum, sycl::plus<int>());
+                    sycl::group_barrier(grp);
+                    for (int i = i0; i < i1; ++i) {
+                        const int f = sc1[i];
+                        sc1[i] = run;
+                        run += f;
+                    }
+                    if (t == WG - 1) sc1[n1] = run;
+                    sycl::group_barrier(grp);
+                    int32_t* u = uids + gq * ucap;
+                    uint8_t* m = umasks + gq * ucap;
+                    for (int i = t; i < n0; i += WG) {
+                        const int32_t v = s0[i];
+                        const int p1 = lower_slm(s1, n1, v);
+                        const int at = i + sc1[p1];
+                        u[at] = v;
+                        m[at] = (uint8_t) (1u | ((p1 < n1 && s1[p1] == v) ? 2u : 0u));
+                    }
+                    for (int i = t; i < n1; i += WG) {
+                        if (sc1[i + 1] == sc1[i]) continue;
+                        const int at = sp0[i] + sc1[i];
+                        u[at] = s1[i];
+                        m[at] = (uint8_t) 2u;
+                    }
+                    if (t == 0) ucount[gq] = n0 + sc1[n1];
+                });
+            });
+        }
+    }
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int, 1> sc(sycl::range<1>((size_t) (QG * cl)), h);   // own flags, then their scans
         h.parallel_for(sycl::nd_range<1>((size_t) groups * WG, WG), [=](sycl::nd_item<1> it) {
@@ -3411,7 +3480,7 @@ struct PromptAttnPtx {
         LocalSmem& S = *reinterpret_cast<LocalSmem*>(smem.template get_multi_ptr<sycl::access::decorated::yes>().get_decorated());
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
-        const int qi = (int) it.get_group(0), kvh = (int) it.get_group(1);
+        const int kvh = (int) it.get_group(0), qi = (int) it.get_group(1);
         const int n_head = (int) n_kv * G;
         const float* qp = q + (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
         float* out = attn + (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
@@ -3693,7 +3762,7 @@ struct PromptAttnPtx3 {
         LocalSmem& S = *reinterpret_cast<LocalSmem*>(smem.template get_multi_ptr<sycl::access::decorated::yes>().get_decorated());
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
-        const int qi = (int) it.get_group(0), kvh = (int) it.get_group(1);
+        const int kvh = (int) it.get_group(0), qi = (int) it.get_group(1);
         const int n_head = (int) n_kv * GH;
         const float* qp = q + (size_t) qi * n_head * HD + (size_t) kvh * GH * HD;
         float* out = attn + (size_t) qi * n_head * HD + (size_t) kvh * GH * HD;
@@ -3979,7 +4048,7 @@ sycl::event launch_ptx(sycl::queue& q, const float* qv, QsaAttnPools p, const in
     return q.submit([&](sycl::handler& h) {
         K k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
             sycl::local_accessor<uint8_t, 1>(sycl::range<1>(sizeof(Smem)), h)};
-        h.parallel_for(sycl::nd_range<2>({(size_t) n_q, (size_t) (n_kv * pm::WG)}, {1, pm::WG}), k);
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_kv, (size_t) n_q * pm::WG}, {1, pm::WG}), k);
     });
 }
 

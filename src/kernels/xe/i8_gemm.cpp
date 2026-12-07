@@ -335,6 +335,9 @@ struct Dnnl {
     using DenseKey = std::tuple<bool, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                                 int64_t, int64_t, int64_t, uint32_t>;
     std::map<DenseKey, std::optional<DenseEntry>> dense;
+    // BF16-output matmul with fused eltwise post-op (onednn_dense_bf16_out)
+    using DenseBf16Key = std::tuple<int64_t, int64_t, int64_t, int, uint32_t>;
+    std::map<DenseBf16Key, std::optional<DenseEntry>> dense_bf16;
 };
 
 // oneDNN's stream on a queue: the queue's own belonging (Runtime::queue_item), gone when its stream is destroyed -
@@ -805,6 +808,19 @@ void onednn_dense_warm_async([[maybe_unused]] const std::vector<DenseWarmShape>&
                     const matmul prim(pd);
                     (void) prim;
                 }
+                // Also warm the fused BF16-output + sigmoid matmul used by hyper-connection up projections.
+                if (j.bf16 && !j.accumulate && j.N >= 4 * j.K && j.K <= 512) {
+                    const memory::desc y_bf_md({j.T, j.N}, memory::data_type::bf16, memory::dims{j.N, 1});
+                    primitive_attr attr_sig;
+                    post_ops po_sig;
+                    po_sig.append_eltwise(algorithm::eltwise_logistic, 0.0f, 0.0f);
+                    attr_sig.set_post_ops(po_sig);
+                    const matmul::primitive_desc pd_sig(eng, a_md, w_md, y_bf_md, attr_sig);
+                    if (std::strncmp(pd_sig.impl_info_str(), "ref", 3) != 0) {
+                        const matmul prim_sig(pd_sig);
+                        (void) prim_sig;
+                    }
+                }
             } catch (const std::exception& e) {
                 (void) e;   // unsupported shape during background warm-up; live call picks fallback
             }
@@ -943,6 +959,93 @@ bool onednn_dense(bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int
                   int64_t ldy, bool accumulate, void* stream) {
     return onednn_dense_ex(bf16, false, true, X, W, Y, T, N, K, 1, 0, 0, 0, K, K, ldy > 0 ? ldy : N,
                            accumulate ? 1.0f : 0.0f, stream);
+}
+
+bool onednn_dense_bf16_out([[maybe_unused]] const uint16_t* X, [[maybe_unused]] const uint16_t* W,
+                           [[maybe_unused]] uint16_t* Y, int64_t T, int64_t N, [[maybe_unused]] int64_t K,
+                           [[maybe_unused]] int eltwise, [[maybe_unused]] float scale, [[maybe_unused]] void* stream) {
+    if (T <= 0 || N <= 0) return true;
+#if STRATA_ONEDNN_I8
+    using namespace dnnl;
+    if (strata::env_auto("BLAS") == 1 || strata::env_auto("NO_BLAS") == 1) return false;
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    if (!onednn_ok(q)) return false;
+    uint32_t scale_bits = 0;
+    std::memcpy(&scale_bits, &scale, sizeof(scale_bits));
+    const Dnnl::DenseBf16Key key = std::make_tuple(T, N, K, eltwise, scale_bits);
+    const sycl::device dev = q.get_device();
+    std::optional<engine> eng_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_dnnl_mu);
+        Dnnl& d = g_dnnl[dev];
+        auto it = d.dense_bf16.find(key);
+        if (it != d.dense_bf16.end()) {
+            if (!it->second) return false;
+            try {
+                DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
+                if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+                Dnnl::DenseEntry& e = *it->second;
+                e.a_mem.set_data_handle(const_cast<uint16_t*>(X));
+                e.w_mem.set_data_handle(const_cast<uint16_t*>(W));
+                e.y_mem.set_data_handle(Y);
+                e.prim.execute(*ds.s, e.args);
+                if (!stream) q.wait();
+                return true;
+            } catch (const std::exception&) {
+                it->second.reset();
+                return false;
+            }
+        }
+        eng_copy = d.eng;
+    }
+    if (!eng_copy) return false;
+    const auto dt = memory::data_type::bf16;
+    const memory::desc a_md({T, K}, dt, memory::dims{K, 1});
+    const memory::desc w_md({K, N}, dt, memory::dims{1, K});
+    const memory::desc y_md({T, N}, dt, memory::dims{N, 1});
+    std::optional<Dnnl::DenseEntry> built;
+    try {
+        primitive_attr attr;
+        post_ops po;
+        if (scale != 1.0f) po.append_eltwise(algorithm::eltwise_linear, scale, 0.0f);
+        if (eltwise == 1) po.append_eltwise(algorithm::eltwise_swish, 1.0f, 0.0f);
+        else if (eltwise == 2) po.append_eltwise(algorithm::eltwise_logistic, 0.0f, 0.0f);
+        if (po.len() > 0) attr.set_post_ops(po);
+        const matmul::primitive_desc pd(*eng_copy, a_md, w_md, y_md, attr);
+        if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) {
+            const auto usm = sycl_interop::memory_kind::usm;
+            memory am = sycl_interop::make_memory(a_md, *eng_copy, usm, nullptr);
+            memory wm = sycl_interop::make_memory(w_md, *eng_copy, usm, nullptr);
+            memory ym = sycl_interop::make_memory(y_md, *eng_copy, usm, nullptr);
+            std::unordered_map<int, memory> args{{DNNL_ARG_SRC, am}, {DNNL_ARG_WEIGHTS, wm}, {DNNL_ARG_DST, ym}};
+            built.emplace(Dnnl::DenseEntry{matmul(pd), std::move(am), std::move(wm), std::move(ym), std::move(args)});
+        }
+    } catch (const std::exception&) {
+        built.reset();
+    }
+    std::lock_guard<std::mutex> lock(g_dnnl_mu);
+    Dnnl& d = g_dnnl[dev];
+    if (d.dense_bf16.size() >= 256) d.dense_bf16.clear();
+    auto [it, inserted] = d.dense_bf16.try_emplace(key, std::move(built));
+    (void) inserted;
+    if (!it->second) return false;
+    try {
+        DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
+        if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+        Dnnl::DenseEntry& e = *it->second;
+        e.a_mem.set_data_handle(const_cast<uint16_t*>(X));
+        e.w_mem.set_data_handle(const_cast<uint16_t*>(W));
+        e.y_mem.set_data_handle(Y);
+        e.prim.execute(*ds.s, e.args);
+        if (!stream) q.wait();
+        return true;
+    } catch (const std::exception&) {
+        it->second.reset();
+        return false;
+    }
+#else
+    return false;
+#endif
 }
 
 }  // namespace strata::kernels

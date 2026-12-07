@@ -61,4 +61,18 @@ sycl::event repack_q4_0_s4_vnni(sycl::queue& q, const uint8_t* w_q4_0, uint8_t* 
 bool gemm_q4_0_s4_esimd(sycl::queue& q, const uint8_t* w_vnni, const float* x, float* y, int64_t M, int64_t N,
                         int64_t K, bool two_plane, bool named_barrier, sycl::event& e);
 
+/// Whether device `d` supports Xe2 8x16x16 BF16 ESIMD DPAS + LSC 2D block loads (hardware capability check).
+bool bf16_dpas16(const sycl::device& d);
+
+/// Single-pass Xe2 ESIMD BF16 GEMM + SiLU (`lo16 = bf16(silu((xn16 @ w_down^T) * pre_scale))`): reads each row of
+/// `xn16` once across all `LR` output columns (eliminating multi-pass DRAM re-reads and FP32 `lo` traffic).
+bool fused_gr_down_silu_esimd(sycl::queue& q, const uint16_t* xn16, const uint16_t* w_down, uint16_t* lo16,
+                              int64_t T, int64_t D, int64_t LR, float pre_scale, sycl::event& e);
+
+/// Zero-SLM, zero-barrier Xe2 ESIMD BF16 up-projection + sigmoid + stream mix:
+/// `mixed[t, d] = mean_c f32(xn16[t, c*N+d]) * sigmoid(lo16[t,:] . w_up[c*N+d,:]^T)`.
+bool fused_gr_up_mix_esimd(sycl::queue& q, const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16,
+                           float* mixed, uint16_t* mixed16, uint16_t* mixed_h, uint16_t* mixed16_lo,
+                           int64_t T, int64_t N, int64_t LR, sycl::event& e);
+
 }  // namespace strata::kernels::xe

@@ -19,6 +19,7 @@
 #include "amd_wmma.hpp"
 #include "device_caps.hpp"
 #include "device_target.hpp"
+#include "qsa_prompt_attn_esimd.hpp"
 #include "cuda_intrinsics.hpp"
 #include "strata/kernels/q8_act.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_fused_gr
@@ -1416,7 +1417,7 @@ struct FusedGrUpMixKernel {
             for (int mt = 0; mt < SGM; ++mt) {
                 Ops::store(sg, acc[c][mt], s_out + (size_t) mt * static_cast<size_t>(TM) * TN, TN);
             }
-            sycl::group_barrier(sg);
+            sycl::group_barrier(grp);
 #pragma unroll
             for (int i = 0; i < kPerLane; ++i) {
                 const int idx = lane + i * SG;
@@ -1430,7 +1431,7 @@ struct FusedGrUpMixKernel {
                     mix_acc[i] = sycl::fma(xf, sigmoidf_(s_out[idx]), mix_acc[i]);
                 }
             }
-            sycl::group_barrier(sg);
+            sycl::group_barrier(grp);
         }
 
 #pragma unroll
@@ -1505,13 +1506,32 @@ bool fused_gr_up_mix_bf16(const uint16_t* lo16, const uint16_t* w_up, const uint
                           int n_embd, int hc_lr) {
     if (T <= 0) return true;
     auto& q = queue_for(stream);
-    const int p = detect_bf16_path(q.get_device());
     const int n = n_embd > 0 ? n_embd : 2560;
     const int lr = hc_lr > 0 ? hc_lr : 320;
+    sycl::event ev;
+    if (xe::fused_gr_up_mix_esimd(q, lo16, w_up, xn16, mixed, mixed16, mixed_h, mixed16_lo, T, n, lr, ev)) {
+        if (!stream) core::Runtime::get().wait(ev, "fused_gr_up_mix_esimd");
+        return true;
+    }
+    const int p = detect_bf16_path(q.get_device());
     if (n == 2560 && lr == 320)
         return dispatch_fused_gr_up_mix<2560, 320>(q, p, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
     if (n == 2048 && lr == 256)
         return dispatch_fused_gr_up_mix<2048, 256>(q, p, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+    return false;
+}
+
+bool fused_gr_down_silu_bf16(const uint16_t* xn16, const uint16_t* w_down, uint16_t* lo16, int64_t T, void* stream,
+                             int n_embd, int hc_lr) {
+    if (T <= 0) return true;
+    auto& q = queue_for(stream);
+    const int n = n_embd > 0 ? n_embd : 2560;
+    const int lr = hc_lr > 0 ? hc_lr : 320;
+    sycl::event ev;
+    if (xe::fused_gr_down_silu_esimd(q, xn16, w_down, lo16, T, (int64_t) HC * n, lr, 1.0f / (float) HC, ev)) {
+        if (!stream) core::Runtime::get().wait(ev, "fused_gr_down_silu_esimd");
+        return true;
+    }
     return false;
 }
 

@@ -348,71 +348,93 @@ template <bool FAST, int I4R_BITS>
                 reinterpret_cast<const uint8_t*>(a.vq), 255u, SURF_H, 255u, 64 * t, (int) rowsV[4 * k4]);
             w = v2.template bit_cast_view<int>();
         } else {
-            auto wb = w.template bit_cast_view<uint8_t>();
+            if (contig4(rowsV, 4 * k4)) {
+                simd<uint8_t, 256> v2 = sycl::ext::intel::experimental::esimd::lsc_load_2d<uint8_t, 16, 4, 4, false, true>(
+                    reinterpret_cast<const uint8_t*>(a.vq), 255u, SURF_H, 255u, 64 * t, (int) rowsV[4 * k4]);
+                w = v2.template bit_cast_view<int>();
+            } else {
+                auto wb = w.template bit_cast_view<uint8_t>();
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const size_t r = (size_t) rowsV[4 * k4 + j];
-                wb.template select<64, 4>(j) =
-                    block_load<uint8_t, 64>(reinterpret_cast<const uint8_t*>(a.vq) + r * HD + (ptrdiff_t) t * 64);
+                for (int j = 0; j < 4; ++j) {
+                    const size_t r = (size_t) rowsV[4 * k4 + j];
+                    wb.template select<64, 4>(j) =
+                        block_load<uint8_t, 64>(reinterpret_cast<const uint8_t*>(a.vq) + r * HD + (ptrdiff_t) t * 64);
+                }
             }
         }
         vt.template select<64, 1>(64 * k4) = w;
     }
 }
 
-// ---- P.V for one step of 32 cells: O += P' V (this thread's 64 dims); lsum += sum p.  fill_vt(vt) puts V's 32 rows x
-//      64 dims, four cells to a dword ([k4][64 dims]), after p is formed
-template <int PL, typename FillV>
+// ---- P.V for one step of 32 cells: O += P' V (this thread's 64 dims); lsum += sum p (when !PRE_EXP).
+//      fill_vt(vt) puts V's 32 rows x 64 dims, four cells to a dword ([k4][64 dims]), after p is formed.
+template <int PL, bool PRE_EXP = false, typename FillV>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_core(simd<float, 1024>& O, simd<float, 16>& lsum, const simd<float, 16>& m_new,
                                                          uint32_t s_row0, const simd<float, 32>& vsf, FillV&& fill_vt) {
     constexpr float COEF0P = PL == 2 ? 254.0f : 64516.0f;
-    simd<int8_t, 256> ap[PL][2];   // [level][heads 0-7, 8-15]: 8 rows x 32 cells
-    simd<float, 16> prow[32];
-    simd<float, 16> pm = 0.0f;     // per head: the largest p * v_scale of these 32 cells
+    simd<float, 16> osv;
+    simd<int, 64> aq[PL][2];
+    {
+        simd<float, 16> prow[32];
+        simd<float, 16> pm = 0.0f;     // per head: the largest p * v_scale of these 32 cells
 #pragma unroll
-    for (int c = 0; c < 32; ++c) {
-        simd<float, 16> srow = slm_block_load<float, 16>(s_row0 + (uint32_t) c * 64u);
-        simd<float, 16> p = exp2(srow - m_new);
-        lsum += p;
-        const float vsc = vsf[c];
-        prow[c] = p * vsc;
-        pm = max(pm, prow[c]);
-    }
-    simd<float, 16> pinv = 127.0f / pm;
-    pinv.merge(simd<float, 16>(0.0f), pm <= 0.0f);
-    const simd<float, 16> osv = pm * (1.0f / (127.0f * COEF0P));
+        for (int c = 0; c < 32; ++c) {
+            simd<float, 16> p = slm_block_load<float, 16>(s_row0 + (uint32_t) c * 64u);
+            if constexpr (!PRE_EXP) {
+                p = exp2(p - m_new);
+                lsum += p;
+            }
+            const float vsc = vsf[c];
+            prow[c] = p * vsc;
+            pm = max(pm, prow[c]);
+        }
+        simd<float, 16> pinv = 127.0f / pm;
+        pinv.merge(simd<float, 16>(0.0f), pm <= 0.0f);
+        osv = pm * (1.0f / (127.0f * COEF0P));
 #pragma unroll
-    for (int c = 0; c < 32; ++c) {
-        simd<float, 16> r = prow[c] * pinv;
-        simd<int8_t, 16> pb[PL];
-        split_lv<16, PL>(r, pb);
+        for (int c4 = 0; c4 < 8; ++c4) {
+            simd<int8_t, 16> pb0[PL], pb1[PL], pb2[PL], pb3[PL];
+            split_lv<16, PL>(prow[4 * c4 + 0] * pinv, pb0);
+            split_lv<16, PL>(prow[4 * c4 + 1] * pinv, pb1);
+            split_lv<16, PL>(prow[4 * c4 + 2] * pinv, pb2);
+            split_lv<16, PL>(prow[4 * c4 + 3] * pinv, pb3);
 #pragma unroll
-        for (int l = 0; l < PL; ++l) {
-            ap[l][0].template select<8, 32>(c) = pb[l].template select<8, 1>(0);
-            ap[l][1].template select<8, 32>(c) = pb[l].template select<8, 1>(8);
+            for (int l = 0; l < PL; ++l) {
+                const simd<uint32_t, 16> u0 = simd<uint32_t, 16>(pb0[l].template bit_cast_view<uint8_t>());
+                const simd<uint32_t, 16> u1 = simd<uint32_t, 16>(pb1[l].template bit_cast_view<uint8_t>());
+                const simd<uint32_t, 16> u2 = simd<uint32_t, 16>(pb2[l].template bit_cast_view<uint8_t>());
+                const simd<uint32_t, 16> u3 = simd<uint32_t, 16>(pb3[l].template bit_cast_view<uint8_t>());
+                simd<uint32_t, 16> w = u0 | (u1 << 8u) | (u2 << 16u) | (u3 << 24u);
+                auto wi = w.template bit_cast_view<int>();
+                aq[l][0].template select<8, 8>(c4) = wi.template select<8, 1>(0);
+                aq[l][1].template select<8, 8>(c4) = wi.template select<8, 1>(8);
+            }
         }
     }
     simd<int, 512> vt;
     fill_vt(vt);
-    simd<int, 64> aq[PL][2];
-#pragma unroll
-    for (int l = 0; l < PL; ++l) {
-        aq[l][0] = ap[l][0].template bit_cast_view<int>();
-        aq[l][1] = ap[l][1].template bit_cast_view<int>();
-    }
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
         simd<int, 128> B;
 #pragma unroll
         for (int k4 = 0; k4 < 8; ++k4) B.template select<16, 1>(16 * k4) = vt.template select<16, 1>(64 * k4 + 16 * nt);
         simd<int, 128> z = 0;
-        simd<float, 128> f0 = 0.0f, f1 = 0.0f;
+        simd<float, 128> f0, f1;
+        if constexpr (PL == 2) {
+            const simd<int, 128> d00 = dpas8(z, B, aq[0][0]), d10 = dpas8(z, B, aq[0][1]);
+            const simd<int, 128> d01 = dpas8(z, B, aq[1][0]), d11 = dpas8(z, B, aq[1][1]);
+            f0 = simd<int, 128>(d00 * 254 + d01);
+            f1 = simd<int, 128>(d10 * 254 + d11);
+        } else {
+            f0 = 0.0f;
+            f1 = 0.0f;
 #pragma unroll
-        for (int l = 0; l < PL; ++l) {
-            simd<int, 128> d0 = dpas8(z, B, aq[l][0]), d1 = dpas8(z, B, aq[l][1]);
-            simd<float, 128> e0 = d0, e1 = d1;
-            f0 += e0 * level_coef<PL>(l);
-            f1 += e1 * level_coef<PL>(l);
+            for (int l = 0; l < PL; ++l) {
+                simd<int, 128> d0 = dpas8(z, B, aq[l][0]), d1 = dpas8(z, B, aq[l][1]);
+                simd<float, 128> e0 = d0, e1 = d1;
+                f0 += e0 * level_coef<PL>(l);
+                f1 += e1 * level_coef<PL>(l);
+            }
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -423,10 +445,19 @@ template <int PL, typename FillV>
     }
 }
 
-template <bool FAST, int PL, int I4R_BITS = 0>
+template <bool FAST, int PL, int I4R_BITS = 0, bool PRE_EXP = false>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_step(const Args& a, simd<float, 1024>& O, simd<float, 16>& lsum, const simd<float, 16>& m_new,
                                         uint32_t s_row0, const simd<float, 32>& vsf, const simd<int, 32>& rowsV, int t) {
-    pv_core<PL>(O, lsum, m_new, s_row0, vsf, [&](simd<int, 512>& vt) { v_tile<FAST, I4R_BITS>(a, rowsV, t, vt); });
+    if constexpr (FAST && I4R_BITS == 0) {
+#pragma unroll
+        for (int k4 = 0; k4 < 8; ++k4) {
+            sycl::ext::intel::experimental::esimd::lsc_prefetch_2d<
+                uint8_t, 16, 4, 4, sycl::ext::intel::experimental::esimd::cache_hint::cached,
+                sycl::ext::intel::experimental::esimd::cache_hint::cached>(
+                reinterpret_cast<const uint8_t*>(a.vq), 255u, SURF_H, 255u, 64 * t, (int) rowsV[4 * k4]);
+        }
+    }
+    pv_core<PL, PRE_EXP>(O, lsum, m_new, s_row0, vsf, [&](simd<int, 512>& vt) { v_tile<FAST, I4R_BITS>(a, rowsV, t, vt); });
 }
 
 #else
@@ -464,7 +495,7 @@ struct EsimdAttn {
         (void) ndi; (void) a;
 #else
         slm_init<SLM_BYTES>();
-        const int qi = (int) ndi.get_group(0), kvh = (int) ndi.get_group(1), t = (int) ndi.get_local_id(2);
+        const int kvh = (int) ndi.get_group(0), qi = (int) ndi.get_group(1), t = (int) ndi.get_local_id(2);
         const int n_head = a.nkv * G;
         const int n = a.steps[(size_t) qi * kStepCount + kStepWidth];
         const int32_t* idsb = a.ids + (size_t) qi * a.cap;
@@ -617,7 +648,7 @@ struct EsimdAttn {
 template <int QL, int PL, int I4R_BITS = 0>
 sycl::event launch(sycl::queue& q, const Args& a, int64_t n_q) {
     return q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) n_q, (size_t) a.nkv, (size_t) NTH), sycl::range<3>(1, 1, NTH)),
+        h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) a.nkv, (size_t) n_q, (size_t) NTH), sycl::range<3>(1, 1, NTH)),
                        EsimdAttn<QL, PL, I4R_BITS>{a});
     });
 }
@@ -677,7 +708,7 @@ struct EsimdUnionAttn {
         (void) ndi; (void) a;
 #else
         slm_init<SLM_BYTES>();
-        const int gq = (int) ndi.get_group(0), kvh = (int) ndi.get_group(1), tid = (int) ndi.get_local_id(2);
+        const int kvh = (int) ndi.get_group(0), gq = (int) ndi.get_group(1), tid = (int) ndi.get_local_id(2);
         const int j = tid >> 2, t = tid & 3;
         const int n_head = a.nkv * G;
         const int qi = gq * T + j;
@@ -889,7 +920,7 @@ template <int QL, int PL, int I4R_BITS, int T>
 sycl::event launch_union(sycl::queue& q, const Args& a, int64_t groups) {
     using K = EsimdUnionAttn<QL, PL, I4R_BITS, T>;
     return q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) groups, (size_t) a.nkv, (size_t) K::NT),
+        h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) a.nkv, (size_t) groups, (size_t) K::NT),
                                          sycl::range<3>(1, 1, K::NT)),
                        K{a});
     });
@@ -904,7 +935,12 @@ struct EsimdGqaUnionAttn {
     static_assert(GH * QG <= 16, "packed query*head rows fit one 16-lane DPAS tile");
     static constexpr int ACTIVE = GH * QG;
     static constexpr uint32_t S_OFF = 8u * (uint32_t) QL * 512u;
-    static constexpr uint32_t SLM_BYTES = S_OFF + (uint32_t) SS * 64u;
+    static constexpr uint32_t M_OFF = S_OFF + (uint32_t) SS * 64u;
+    static constexpr uint32_t L_OFF = M_OFF + (uint32_t) NTH * 64u;
+    static constexpr uint32_t R_OFF = L_OFF + (uint32_t) NTH * 64u;     // 128 cached physical KV row indices
+    static constexpr uint32_t OK_OFF = R_OFF + (uint32_t) SS * 4u;      // 128 valid flags (0/1)
+    static constexpr uint32_t FV_OFF = OK_OFF + (uint32_t) SS * 4u;     // 4 fastv flags (contig4 x 8)
+    static constexpr uint32_t SLM_BYTES = FV_OFF + 64u;
     static constexpr float COEF0Q = QL == 2 ? 254.0f : 64516.0f;
     static constexpr float M_FLOOR = -1.0e30f;
     Args a;
@@ -914,7 +950,7 @@ struct EsimdGqaUnionAttn {
         (void) ndi; (void) a;
 #else
         slm_init<SLM_BYTES>();
-        const int gq = (int) ndi.get_group(0), kvh = (int) ndi.get_group(1), t = (int) ndi.get_local_id(2);
+        const int kvh = (int) ndi.get_group(0), gq = (int) ndi.get_group(1), t = (int) ndi.get_local_id(2);
         const int n_head = a.nkv * GH;
         const int U = a.ucnt[gq];
         const int32_t* idsb = a.ids + (size_t) gq * a.cap;
@@ -973,10 +1009,23 @@ struct EsimdGqaUnionAttn {
         simd<float, 16> m = M_FLOOR, l = 0.0f;
 
         for (int c0 = 0; c0 < U; c0 += SS) {
-            // ---- Q.K for this thread's 32 union cells
+            // ---- Q.K for this thread's 32 union cells + local max reduction in registers
+            // Cache resolved physical row indices, validity flags, and contig4 status in SLM so the PV phase
+            // below skips 16 redundant global union_rows<32> gathers per super-step.
             simd_mask<32> okK;
             simd<int, 32> rowsK =
                 union_rows<32>(idsb, a.pt, c0 + 32 * t, U, kvh, a.nkv, a.pshift, a.pmask, fallback, okK);
+            slm_block_store<int, 32>(R_OFF + (uint32_t) t * 128u, rowsK);
+            simd<int, 32> okK_i(0);
+            okK_i.merge(simd<int, 32>(1), okK);
+            slm_block_store<int, 32>(OK_OFF + (uint32_t) t * 128u, okK_i);
+            if constexpr (I4R_BITS == 0) {
+                bool fv = true;
+#pragma unroll
+                for (int g4 = 0; g4 < 8; ++g4) fv = fv && contig4(rowsK, 4 * g4);
+                slm_scalar_store<int>(FV_OFF + (uint32_t) t * 4u, fv ? 1 : 0);
+            }
+            simd<float, 16> mx_loc = -INFINITY;
 #pragma unroll
             for (int tl = 0; tl < 4; ++tl) {
                 const simd<int, 8> r8 = rowsK.template select<8, 1>(8 * tl);
@@ -1027,16 +1076,11 @@ struct EsimdGqaUnionAttn {
                         const uint32_t mk = okK[8 * tl + jj] ? (uint32_t) mb[c0 + 32 * t + 8 * tl + jj] : 0u;
                         const simd_mask<16> keep = ((simd<uint32_t, 16>(mk) >> qshift) & 1u) != 0u;
                         row.merge(simd<float, 16>(-INFINITY), !keep);
+                        mx_loc = max(mx_loc, row);
                         sacc.template select<16, 1>(16 * jj) = row;
                     }
                 } else {
-                    simd<int, 512> kall;
-#pragma unroll
-                    for (int jj = 0; jj < 8; ++jj) {
-                        const size_t r = (size_t) r8[jj];
-                        kall.template select<64, 1>(64 * jj) =
-                            block_load<int, 64>(reinterpret_cast<const int*>(a.kq) + r * 64);
-                    }
+                    const bool fastk = contig4(r8, 0) && contig4(r8, 4);
                     simd<uint32_t, 16> so;
 #pragma unroll
                     for (int jj = 0; jj < 8; ++jj) {
@@ -1046,29 +1090,85 @@ struct EsimdGqaUnionAttn {
                     simd<uint32_t, 16> sd = gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(a.ks), so);
                     simd<sycl::half, 32> ksh = sd.template bit_cast_view<sycl::half>();
                     simd<float, 32> ksf = ksh;
+                    const int rA = r8[0], rB = r8[4];
+                    const bool fastk8 = fastk && (rB == rA + 4);
+                    // Load one 64-byte K group per iteration instead of keeping all 256 bytes live across g = 0..3
+                    // (cuts live K registers from 64 GRFs to 8 GRFs so 256-GRF mode stays spill-free).
 #pragma unroll
                     for (int g = 0; g < 4; ++g) {
                         simd<int, 128> acc[QL];
 #pragma unroll
                         for (int lv = 0; lv < QL; ++lv) acc[lv] = 0;
+                        if (fastk8) {
+                            simd<uint8_t, 512> dAll = esimd_exp::lsc_load_2d<uint8_t, 32, 8, 2, false, false>(
+                                reinterpret_cast<const uint8_t*>(a.kq), 255u, SURF_H, 255u, 64 * g, rA);
+                            simd<int, 128> dall = dAll.template bit_cast_view<int>();
 #pragma unroll
-                        for (int ss = 0; ss < 2; ++ss) {
-                            const int s = 2 * g + ss;
-                            simd<int, 64> A;
+                            for (int ss = 0; ss < 2; ++ss) {
+                                const int s = 2 * g + ss;
+                                simd<int, 64> A = dall.template select<64, 1>(ss * 64);
 #pragma unroll
-                            for (int jj = 0; jj < 8; ++jj)
-                                A.template select<8, 1>(8 * jj) = kall.template select<8, 1>(64 * jj + 8 * s);
+                                for (int lv = 0; lv < QL; ++lv) {
+                                    simd<int, 128> bq =
+                                        slm_block_load<int, 128>(QT_OFF + (uint32_t) (s * QL + lv) * 512u);
+                                    acc[lv] = dpas8(acc[lv], bq, A);
+                                }
+                            }
+                        } else if (fastk) {
+                            simd<uint8_t, 256> dAg = esimd_exp::lsc_load_2d<uint8_t, 32, 4, 2, false, false>(
+                                reinterpret_cast<const uint8_t*>(a.kq), 255u, SURF_H, 255u, 64 * g, rA);
+                            simd<uint8_t, 256> dBg = esimd_exp::lsc_load_2d<uint8_t, 32, 4, 2, false, false>(
+                                reinterpret_cast<const uint8_t*>(a.kq), 255u, SURF_H, 255u, 64 * g, rB);
+                            simd<int, 64> da = dAg.template bit_cast_view<int>();
+                            simd<int, 64> db = dBg.template bit_cast_view<int>();
 #pragma unroll
-                            for (int lv = 0; lv < QL; ++lv) {
-                                simd<int, 128> bq = slm_block_load<int, 128>(QT_OFF + (uint32_t) (s * QL + lv) * 512u);
-                                acc[lv] = dpas8(acc[lv], bq, A);
+                            for (int ss = 0; ss < 2; ++ss) {
+                                const int s = 2 * g + ss;
+                                simd<int, 64> A;
+                                A.template select<32, 1>(0) = da.template select<32, 1>(ss * 32);
+                                A.template select<32, 1>(32) = db.template select<32, 1>(ss * 32);
+#pragma unroll
+                                for (int lv = 0; lv < QL; ++lv) {
+                                    simd<int, 128> bq =
+                                        slm_block_load<int, 128>(QT_OFF + (uint32_t) (s * QL + lv) * 512u);
+                                    acc[lv] = dpas8(acc[lv], bq, A);
+                                }
+                            }
+                        } else {
+                            simd<int, 128> kg;
+#pragma unroll
+                            for (int jj = 0; jj < 8; ++jj) {
+                                const size_t r = (size_t) r8[jj];
+                                kg.template select<16, 1>(16 * jj) = block_load<int, 16>(
+                                    reinterpret_cast<const int*>(a.kq) + r * 64 + static_cast<size_t>(g) * 16u);
+                            }
+#pragma unroll
+                            for (int ss = 0; ss < 2; ++ss) {
+                                const int s = 2 * g + ss;
+                                simd<int, 64> A;
+#pragma unroll
+                                for (int jj = 0; jj < 8; ++jj)
+                                    A.template select<8, 1>(8 * jj) = kg.template select<8, 1>(16 * jj + 8 * ss);
+#pragma unroll
+                                for (int lv = 0; lv < QL; ++lv) {
+                                    simd<int, 128> bq =
+                                        slm_block_load<int, 128>(QT_OFF + (uint32_t) (s * QL + lv) * 512u);
+                                    acc[lv] = dpas8(acc[lv], bq, A);
+                                }
                             }
                         }
-                        simd<float, 128> tf = 0.0f;
+                        simd<float, 128> tf;
+                        if constexpr (QL == 3) {
+                            tf = simd<float, 128>(acc[0]) * 64516.0f + simd<float, 128>(acc[1] * 254 + acc[2]);
+                        } else if constexpr (QL == 2) {
+                            tf = simd<int, 128>(acc[0] * 254 + acc[1]);
+                        } else {
+                            tf = 0.0f;
 #pragma unroll
-                        for (int lv = 0; lv < QL; ++lv) {
-                            simd<float, 128> fl = acc[lv];
-                            tf += fl * level_coef<QL>(lv);
+                            for (int lv = 0; lv < QL; ++lv) {
+                                simd<float, 128> fl = acc[lv];
+                                tf += fl * level_coef<QL>(lv);
+                            }
                         }
 #pragma unroll
                         for (int jj = 0; jj < 8; ++jj) {
@@ -1082,20 +1182,20 @@ struct EsimdGqaUnionAttn {
                         const uint32_t mk = okK[8 * tl + jj] ? (uint32_t) mb[c0 + 32 * t + 8 * tl + jj] : 0u;
                         const simd_mask<16> keep = ((simd<uint32_t, 16>(mk) >> qshift) & 1u) != 0u;
                         row.merge(simd<float, 16>(-INFINITY), !keep);
+                        mx_loc = max(mx_loc, row);
                         sacc.template select<16, 1>(16 * jj) = row;
                     }
                 }
                 slm_block_store<float, 128>(dst, sacc);
             }
+            slm_block_store<float, 16>(M_OFF + (uint32_t) t * 64u, mx_loc);
             barrier();
-            // ---- softmax over the 128 union cells
-            simd<float, 16> mx = -INFINITY;
-#pragma unroll 1
-            for (int b = 0; b < 16; ++b) {
-                simd<float, 128> blk = slm_block_load<float, 128>(S_OFF + (uint32_t) b * 512u);
-#pragma unroll
-                for (int r = 0; r < 8; ++r) mx = max(mx, simd<float, 16>(blk.template select<16, 1>(16 * r)));
-            }
+            // ---- softmax over the 128 union cells (4-thread deduplicated max, exp2, and lsum)
+            const simd<float, 16> mx0 = slm_block_load<float, 16>(M_OFF + 0u);
+            const simd<float, 16> mx1 = slm_block_load<float, 16>(M_OFF + 64u);
+            const simd<float, 16> mx2 = slm_block_load<float, 16>(M_OFF + 128u);
+            const simd<float, 16> mx3 = slm_block_load<float, 16>(M_OFF + 192u);
+            const simd<float, 16> mx = max(max(mx0, mx1), max(mx2, mx3));
             const simd<float, 16> m_new = max(m, mx);
             const simd<float, 16> alpha = exp2(m - m_new);
 #pragma unroll
@@ -1108,12 +1208,25 @@ struct EsimdGqaUnionAttn {
                 }
             }
             l *= alpha;
-            simd<float, 16> lsum = 0.0f;
+            // Each thread converts its own 32 cells from scores to p = exp2(s - m_new) once (4x fewer exp2 ops).
+            simd<float, 16> lsum_loc = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 32; ++c) {
+                const uint32_t off = S_OFF + (uint32_t) (32 * t + c) * 64u;
+                const simd<float, 16> srow = slm_block_load<float, 16>(off);
+                const simd<float, 16> p = exp2(srow - m_new);
+                lsum_loc += p;
+                slm_block_store<float, 16>(off, p);
+            }
+            slm_block_store<float, 16>(L_OFF + (uint32_t) t * 64u, lsum_loc);
+            barrier();
+            l += slm_block_load<float, 16>(L_OFF + 0u) + slm_block_load<float, 16>(L_OFF + 64u) +
+                 slm_block_load<float, 16>(L_OFF + 128u) + slm_block_load<float, 16>(L_OFF + 192u);
+            simd<float, 16> lsum_unused = 0.0f;
 #pragma unroll
             for (int st = 0; st < 4; ++st) {
-                simd_mask<32> okV;
-                const simd<int, 32> rowsV =
-                    union_rows<32>(idsb, a.pt, c0 + 32 * st, U, kvh, a.nkv, a.pshift, a.pmask, fallback, okV);
+                const simd<int, 32> rowsV = slm_block_load<int, 32>(R_OFF + (uint32_t) st * 128u);
+                const simd_mask<32> okV = slm_block_load<int, 32>(OK_OFF + (uint32_t) st * 128u) != 0;
                 simd<float, 32> vf;
                 if constexpr (I4R_BITS > 0) {
                     constexpr uint32_t RB = (uint32_t) (HD * I4R_BITS / 8 + 4);
@@ -1133,16 +1246,13 @@ struct EsimdGqaUnionAttn {
                 }
                 vf.merge(simd<float, 32>(0.0f), !okV);
                 if constexpr (I4R_BITS > 0) {
-                    pv_step<false, PL, I4R_BITS>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                    pv_step<false, PL, I4R_BITS, true>(a, O, lsum_unused, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
                 } else {
-                    bool fastv = true;
-#pragma unroll
-                    for (int g4 = 0; g4 < 8; ++g4) fastv = fastv && contig4(rowsV, 4 * g4);
-                    if (fastv) pv_step<true, PL, 0>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
-                    else pv_step<false, PL, 0>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                    const bool fastv = slm_scalar_load<int>(FV_OFF + (uint32_t) st * 4u) != 0;
+                    if (fastv) pv_step<true, PL, 0, true>(a, O, lsum_unused, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                    else pv_step<false, PL, 0, true>(a, O, lsum_unused, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
                 }
             }
-            l += lsum;
             m = m_new;
             barrier();
         }
@@ -1160,7 +1270,9 @@ struct EsimdGqaUnionAttn {
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     simd<float, 16> v = O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
-                    block_store<float, 16>(outp + (size_t) h_off * HD + (ptrdiff_t) nt * 16, v);
+                    esimd_exp::lsc_block_store<float, 16, esimd_exp::lsc_data_size::default_size,
+                                               esimd_exp::cache_hint::streaming, esimd_exp::cache_hint::uncached>(
+                        outp + (size_t) h_off * HD + (ptrdiff_t) nt * 16, v);
                 }
             }
         }
@@ -1175,7 +1287,7 @@ template <int QL, int PL, int I4R_BITS, int GH, int QG>
 sycl::event launch_gqa_union(sycl::queue& q, const Args& a, int64_t groups) {
     using K = EsimdGqaUnionAttn<QL, PL, I4R_BITS, GH, QG>;
     return q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) groups, (size_t) a.nkv, (size_t) NTH),
+        h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) a.nkv, (size_t) groups, (size_t) NTH),
                                          sycl::range<3>(1, 1, NTH)),
                        K{a});
     });
@@ -1192,6 +1304,17 @@ sycl::event launch_gqa_union(sycl::queue& q, const Args& a, int64_t groups) {
                                                                       const simd<int, 64>& b,
                                                                       const simd<int, 64>& a) {
     return xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8>(acc, b, a);
+}
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, 128> dpas_bf16(const simd<float, 128>& acc,
+                                                                       const simd<uint32_t, 128>& b,
+                                                                       const simd<uint32_t, 64>& a) {
+    return xmx::dpas<8, 8, float, float, uint32_t, uint32_t, xmx::dpas_argument_type::bf16,
+                     xmx::dpas_argument_type::bf16>(acc, b, a);
+}
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<uint16_t, 16> bf16_rne16(simd<float, 16> v) {
+    simd<uint32_t, 16> u = v.template bit_cast_view<uint32_t>();
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return simd<uint16_t, 16>(u >> 16);
 }
 
 // L2 work-group swizzle: walk PANEL_N output-column tiles per M-tile so concurrent work-groups share A rows in L2
@@ -2074,6 +2197,206 @@ struct Q4S4NamedBarrierEsimd {
         return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
     }
 };
+
+struct HcDownSiluArgs {
+    const uint16_t* xn16;
+    const uint16_t* w_down;
+    uint16_t* lo16;
+    int64_t T, D, LR;
+    float pre_scale;
+};
+
+// Zero-SLM, zero-barrier single-pass Xe2 ESIMD BF16 down-projection + SiLU.
+// All WG_T threads share the same 32x16 BF16 xn16 tile in Xe-core L1, reading xn16 from DRAM once across all LR cols.
+template <int CN, int WG_T>
+struct HcDownSiluEsimd {
+    static constexpr int BM = 32;
+    HcDownSiluArgs a;
+
+    void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi; (void) a;
+#else
+        const int64_t m0 = (int64_t) ndi.get_group(0) * BM;
+        const int t = (int) ndi.get_local_id(0);
+        if (m0 >= a.T) return;
+        const auto* x_u8 = reinterpret_cast<const uint8_t*>(a.xn16);
+        const auto* w_u32 = reinterpret_cast<const uint32_t*>(a.w_down);
+        const unsigned surf_w = (unsigned) (a.D * 2 - 1);
+        const unsigned surf_h_x = (unsigned) (a.T - 1);
+        const unsigned surf_h_w = (unsigned) (a.LR - 1);
+
+        simd<float, 128> acc[CN][4];
+#pragma unroll
+        for (int ci = 0; ci < CN; ++ci) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[ci][q] = 0.0f;
+        }
+
+        for (int64_t k0 = 0; k0 < a.D; k0 += 16) {
+            if (k0 + 64 < a.D) {
+                esimd_exp::lsc_prefetch_2d<uint8_t, 32, 32, 1, esimd_exp::cache_hint::cached,
+                                           esimd_exp::cache_hint::cached>(
+                    x_u8, surf_w, surf_h_x, surf_w, (int) ((k0 + 64) * 2), (int) m0);
+#pragma unroll
+                for (int ci = 0; ci < CN; ++ci) {
+                    const int n0 = (t * CN + ci) * 16;
+                    esimd_exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, esimd_exp::cache_hint::cached,
+                                               esimd_exp::cache_hint::cached>(
+                        w_u32, surf_w, surf_h_w, surf_w, (int) ((k0 + 64) / 2), n0);
+                }
+            }
+            simd<uint8_t, 1024> ax = esimd_exp::lsc_load_2d<uint8_t, 32, 32, 1, false, false>(
+                x_u8, surf_w, surf_h_x, surf_w, (int) (k0 * 2), (int) m0);
+            auto ax32 = ax.template bit_cast_view<uint32_t>();
+#pragma unroll
+            for (int ci = 0; ci < CN; ++ci) {
+                const int n0 = (t * CN + ci) * 16;
+                const simd<uint32_t, 128> bw = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                    w_u32, surf_w, surf_h_w, surf_w, (int) (k0 / 2), n0);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    acc[ci][q] = dpas_bf16(acc[ci][q], bw, ax32.template select<64, 1>(q * 64));
+                }
+            }
+        }
+
+#pragma unroll
+        for (int ci = 0; ci < CN; ++ci) {
+            const int64_t n0 = ((int64_t) t * CN + ci) * 16;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int64_t row = m0 + (int64_t) q * 8 + r;
+                    if (row >= a.T) break;
+                    const simd<float, 16> xv = acc[ci][q].template select<16, 1>(r * 16) * a.pre_scale;
+                    const simd<float, 16> sv = xv / (1.0f + exp(-xv));
+                    block_store<uint16_t, 16>(a.lo16 + row * a.LR + n0, bf16_rne16(sv));
+                }
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+struct FusedGrUpMixArgs {
+    const uint16_t* lo16;
+    const uint16_t* w_up;
+    const uint16_t* xn16;
+    float* mixed;
+    uint16_t* mixed16;
+    uint16_t* mixed_h;
+    uint16_t* mixed16_lo;
+    int64_t T, N, LR, tiles_m, tiles_n;
+};
+
+// Zero-SLM, zero-barrier Xe2 ESIMD BF16 up-projection + sigmoid + HC stream mix.
+// Processes one HC stream c=0..3 per outer pass so WM=32 fits in 128-GRF mode (2x occupancy) while lo16 stays
+// L1-hot across streams and xn16 is fetched with coalesced 2D block loads (zero m.gated VRAM traffic).
+template <int WM, int WG_T>
+struct FusedGrUpMixEsimd {
+    static constexpr int WN = WG_T * 16;
+    static constexpr int TPS = WM / 8;
+    static_assert(WM == 32 && TPS == 4);
+    FusedGrUpMixArgs a;
+
+    void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi; (void) a;
+#else
+        const int64_t g = (int64_t) ndi.get_group(0);
+        const int t = (int) ndi.get_local_id(0);
+        int64_t m0 = 0, n0_base = 0;
+        esimd_tile_coords(g, a.tiles_m, a.tiles_n, WM, WN, m0, n0_base);
+        const int64_t n0 = n0_base + (int64_t) t * 16;
+        if (m0 >= a.T || n0 >= a.N) return;
+
+        const auto* lo_u8 = reinterpret_cast<const uint8_t*>(a.lo16);
+        const auto* w_u32 = reinterpret_cast<const uint32_t*>(a.w_up);
+        const auto* xn_u16 = a.xn16;
+        const unsigned surf_w = (unsigned) (a.LR * 2 - 1);
+        const unsigned surf_h_lo = (unsigned) (a.T - 1);
+        const unsigned surf_h_w = (unsigned) (4 * a.N - 1);
+        const unsigned surf_w_xn = (unsigned) (4 * a.N * 2 - 1);
+
+        simd<float, 128> mix[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) mix[q] = 0.0f;
+
+        for (int c = 0; c < 4; ++c) {
+            simd<float, 128> acc[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[q] = 0.0f;
+
+            for (int64_t k0 = 0; k0 < a.LR; k0 += 16) {
+                const simd<uint32_t, 128> bw = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                    w_u32, surf_w, surf_h_w, surf_w, (int) (k0 / 2), (int) (c * a.N + n0));
+                simd<uint8_t, 512> ax0 = esimd_exp::lsc_load_2d<uint8_t, 32, 16, 1, false, false>(
+                    lo_u8, surf_w, surf_h_lo, surf_w, (int) (k0 * 2), (int) m0);
+                auto ax0_32 = ax0.template bit_cast_view<uint32_t>();
+                acc[0] = dpas_bf16(acc[0], bw, ax0_32.template select<64, 1>(0));
+                acc[1] = dpas_bf16(acc[1], bw, ax0_32.template select<64, 1>(64));
+                simd<uint8_t, 512> ax1 = esimd_exp::lsc_load_2d<uint8_t, 32, 16, 1, false, false>(
+                    lo_u8, surf_w, surf_h_lo, surf_w, (int) (k0 * 2), (int) (m0 + 16));
+                auto ax1_32 = ax1.template bit_cast_view<uint32_t>();
+                acc[2] = dpas_bf16(acc[2], bw, ax1_32.template select<64, 1>(0));
+                acc[3] = dpas_bf16(acc[3], bw, ax1_32.template select<64, 1>(64));
+            }
+
+#pragma unroll
+            for (int blk = 0; blk < 2; ++blk) {
+                simd<uint16_t, 256> xh = esimd_exp::lsc_load_2d<uint16_t, 16, 16, 1, false, false>(
+                    xn_u16, surf_w_xn, surf_h_lo, surf_w_xn, (int) (c * a.N + n0),
+                    (int) (m0 + static_cast<int64_t>(blk) * 16));
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int q = blk * 2 + sub;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const simd<uint16_t, 16> xrow = xh.template select<16, 1>((sub * 8 + r) * 16);
+                        simd<uint32_t, 16> xu = simd<uint32_t, 16>(xrow) << 16;
+                        const simd<float, 16> xf = xu.template bit_cast_view<float>();
+                        const simd<float, 16> gv = acc[q].template select<16, 1>(r * 16);
+                        mix[q].template select<16, 1>(r * 16) += xf / (1.0f + exp(-gv));
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int64_t row = m0 + (int64_t) q * 8 + r;
+                if (row >= a.T) break;
+                const simd<float, 16> mv = mix[q].template select<16, 1>(r * 16) * 0.25f;
+                const int64_t out_off = row * a.N + n0;
+                if (a.mixed != nullptr) block_store<float, 16>(a.mixed + out_off, mv);
+                if (a.mixed16 != nullptr) {
+                    const simd<uint16_t, 16> hb = bf16_rne16(mv);
+                    block_store<uint16_t, 16>(a.mixed16 + out_off, hb);
+                    if (a.mixed16_lo != nullptr) {
+                        simd<uint32_t, 16> hu = simd<uint32_t, 16>(hb) << 16;
+                        const simd<float, 16> rem = mv - hu.template bit_cast_view<float>();
+                        block_store<uint16_t, 16>(a.mixed16_lo + out_off, bf16_rne16(rem));
+                    }
+                }
+                if (a.mixed_h != nullptr) {
+                    simd<sycl::half, 16> hf = mv;
+                    block_store<uint16_t, 16>(a.mixed_h + out_off, hf.template bit_cast_view<uint16_t>());
+                }
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+};
 }  // namespace
 
 bool int8_dpas16(const sycl::device& d) {
@@ -2380,14 +2703,90 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
                          attn + g0 * QG * n_kv * GH * HD, (int) n_kv, (int) ucap, sh, (int) (page_size - 1),
                          1.4426950408889634f / std::sqrt((float) HD), 0, umasks + g0 * ucap, ucount + g0,
                          (int) (n_q - g0 * QG)};
-            e = i4r_bits == 6 ? launch_gqa_union<3, 3, 6, GH, QG>(q, a, ng)
-              : i4r_bits == 4 ? launch_gqa_union<3, 3, 4, GH, QG>(q, a, ng)
-                              : launch_gqa_union<3, 3, 0, GH, QG>(q, a, ng);
+            static const int gqa_pl = [] {
+                const char* v = strata::env_get("QSA_GQA_PL");
+                return (v != nullptr && std::strtol(v, nullptr, 10) == 3) ? 3 : 2;
+            }();
+            if (gqa_pl == 2) {
+                e = i4r_bits == 6 ? launch_gqa_union<3, 2, 6, GH, QG>(q, a, ng)
+                  : i4r_bits == 4 ? launch_gqa_union<3, 2, 4, GH, QG>(q, a, ng)
+                                  : launch_gqa_union<3, 2, 0, GH, QG>(q, a, ng);
+            } else {
+                e = i4r_bits == 6 ? launch_gqa_union<3, 3, 6, GH, QG>(q, a, ng)
+                  : i4r_bits == 4 ? launch_gqa_union<3, 3, 4, GH, QG>(q, a, ng)
+                                  : launch_gqa_union<3, 3, 0, GH, QG>(q, a, ng);
+            }
         }
     };
     if (g_heads == 4) dispatch(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
     else if (g_heads == 6) dispatch(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
     else dispatch(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
+    return true;
+}
+
+bool bf16_dpas16(const sycl::device& d) {
+    static core::PerDevice<bool> per_device;
+    return per_device.get(d, [&d] {
+        if (no_xmx() || strata::env_auto("NO_BF16_MMA") == 1) return false;
+        const auto bk = d.get_backend();
+        if (bk != sycl::backend::ext_oneapi_level_zero && bk != sycl::backend::opencl) return false;
+        bool has_sg16 = false;
+        for (size_t s : d.get_info<sycl::info::device::sub_group_sizes>()) {
+            if (s == 16u) { has_sg16 = true; break; }
+        }
+        if (!has_sg16) return false;
+        namespace mx = sycl::ext::oneapi::experimental::matrix;
+        for (const auto& c : matrix_combinations(d)) {
+            if (c.atype == mx::matrix_type::bf16 && c.btype == mx::matrix_type::bf16 &&
+                c.ctype == mx::matrix_type::fp32 && c.dtype == mx::matrix_type::fp32 &&
+                (c.msize == 8 || (c.msize == 0 && c.max_msize >= 8)) &&
+                (c.nsize == 16 || (c.nsize == 0 && c.max_nsize >= 16)) &&
+                (c.ksize == 16 || (c.ksize == 0 && c.max_ksize >= 16))) {
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
+bool fused_gr_down_silu_esimd(sycl::queue& q, const uint16_t* xn16, const uint16_t* w_down, uint16_t* lo16,
+                              int64_t T, int64_t D, int64_t LR, float pre_scale, sycl::event& e) {
+    if (T <= 0 || D <= 0 || (D & 31) != 0 || D * 2 > (1 << 24) || T > (1 << 24)) return false;
+    if ((LR != 256 && LR != 320) || !bf16_dpas16(q.get_device())) return false;
+    if (((reinterpret_cast<uintptr_t>(xn16) | reinterpret_cast<uintptr_t>(w_down)) & 63u) != 0u) return false;
+    const HcDownSiluArgs args{xn16, w_down, lo16, T, D, LR, pre_scale};
+    const size_t gm = (size_t) ((T + 31) / 32);
+    if (LR == 256) {
+        using K = HcDownSiluEsimd<1, 16>;
+        e = q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(gm * 16u, 16u), K{args});
+        });
+    } else {
+        using K = HcDownSiluEsimd<2, 10>;
+        e = q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(gm * 10u, 10u), K{args});
+        });
+    }
+    return true;
+}
+
+bool fused_gr_up_mix_esimd(sycl::queue& q, const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16,
+                           float* mixed, uint16_t* mixed16, uint16_t* mixed_h, uint16_t* mixed16_lo,
+                           int64_t T, int64_t N, int64_t LR, sycl::event& e) {
+    if (T <= 0 || N <= 0 || (N & 15) != 0 || LR <= 0 || (LR & 31) != 0 || LR * 2 > (1 << 24) || T > (1 << 24) ||
+        4 * N * 2 > (1 << 24))
+        return false;
+    if (!bf16_dpas16(q.get_device())) return false;
+    if (((reinterpret_cast<uintptr_t>(lo16) | reinterpret_cast<uintptr_t>(w_up) | reinterpret_cast<uintptr_t>(xn16)) &
+         63u) != 0u)
+        return false;
+    using K = FusedGrUpMixEsimd<32, 8>;
+    const int64_t tiles_m = (T + 31) / 32;
+    const int64_t tiles_n = (N + K::WN - 1) / K::WN;
+    const FusedGrUpMixArgs args{lo16, w_up, xn16, mixed, mixed16, mixed_h, mixed16_lo, T, N, LR, tiles_m, tiles_n};
+    e = q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>((size_t) (tiles_m * tiles_n) * 8u, 8u), K{args});
+    });
     return true;
 }
 
