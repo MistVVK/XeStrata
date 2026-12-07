@@ -195,6 +195,14 @@ void moe_ffn_bf16(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const 
                   uint16_t* out, int64_t ld_out, void* scratch, void* stream, const uint16_t* shared = nullptr,
                   const float* shared_gate = nullptr, bool add_out = false);
 
+/// Optional handle populated by `moe_ffn*_multi` when the caller defers `moe_combine` into a fused epilogue
+/// (e.g. `moe_combine_bf16_gr_write_norm_rs_inj`). Populated only when sorted BF16 down-output runs in a single
+/// pass with all experts GPU-resident (`T > 8`, `!add_out`, `live_res_slot == nullptr`).
+struct MoeDeferredCombine {
+    const uint16_t* dm_bf16 = nullptr;   ///< [T * top_k, hidden] BF16 expert down outputs in caller scratch
+    const int32_t* slot_map = nullptr;   ///< [T * top_k] mapping from (t * top_k + k) to sorted row in dm_bf16
+};
+
 /// Heterogeneous-form MoE FFN (e.g. MIX1 layers with multiple per-expert/per-slot IQR forms sharing the same
 /// activation contract): quantizes input once, runs CSR sort once (T >= 2), dispatches one grouped GEMM per unique
 /// GU/DN form bucket (Mode 3 pointer tables skip experts outside each bucket), fuses activation once, and combines
@@ -204,12 +212,14 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
                            const int8_t* xq, const float* xs, const int32_t* expert_ids, const float* router_w, int T,
                            int top_k, const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                            const float* shared = nullptr, const float* shared_gate = nullptr, bool add_out = false,
-                           const int32_t* live_res_slot = nullptr, const uint64_t* live_fallback = nullptr);
+                           const int32_t* live_res_slot = nullptr, const uint64_t* live_fallback = nullptr,
+                           MoeDeferredCombine* deferred_out = nullptr);
 void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
                    const float* x, int64_t ldx, const int32_t* expert_ids, const float* router_w, int T, int top_k,
                    const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                    const float* shared = nullptr, const float* shared_gate = nullptr, bool add_out = false,
-                   const int32_t* live_res_slot = nullptr, const uint64_t* live_fallback = nullptr);
+                   const int32_t* live_res_slot = nullptr, const uint64_t* live_fallback = nullptr,
+                   MoeDeferredCombine* deferred_out = nullptr);
 
 // ---- CPU reference and small-VRAM offload (src/kernels/cpu/iqr_moe_cpu.cpp) ----
 

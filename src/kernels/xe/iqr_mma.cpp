@@ -849,7 +849,7 @@ struct IqrXmx16I8GemmKernel {
         const uint32_t r1 = r0 + 16u;
 
         const auto base = a.lm.template get_multi_ptr<sycl::access::decorated::no>();
-        auto* s_xs = reinterpret_cast<float*>(base.get() + 2 * kStageBytes);
+        auto* s_xs = reinterpret_cast<float*>(base.get() + static_cast<ptrdiff_t>(2) * kStageBytes);
 
         float acc[2][2][IM] = {};
         mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, JN> ci00, ci01, ci10, ci11;
@@ -894,6 +894,11 @@ struct IqrXmx16I8GemmKernel {
         };
 
         const uint32_t n_steps = a.c.nkb * 2u;  // BK = 64 -> 2 steps per 128-K block
+        const bool g256 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16)) &&
+                          ((a.c.nkb & 1u) == 0u) && (a.c.scale2 != nullptr);
+        const uint32_t nkb256 = a.c.nkb >> 1;
+        const auto* s1_u8 = static_cast<const uint8_t*>(a.c.scale);
+        const uint32_t flush_mask = g256 ? 3u : 1u;
         u32x4 av, bv0, bv1;
         load_step_regs(0u, av, bv0, bv1);
         store_step_slm(0, av, bv0, bv1);
@@ -936,11 +941,17 @@ struct IqrXmx16I8GemmKernel {
                 mx::joint_matrix_mad(sg, ci11, a1, b1, ci11);
             }
 
-            if ((step & 1u) == 1u) {
+            if ((step & flush_mask) == flush_mask) {
                 const uint32_t kb = step >> 1;
-                const float ws0 = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
-                const float ws1 = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
-                const float* as0 = s_xs + wm * 16;
+                const float ws0 = (r0 < a.c.N)
+                                      ? (g256 ? static_cast<float>(s1_u8[static_cast<size_t>(r0) * nkb256 + (kb >> 1)])
+                                              : eval_fold_scale_dyn(a.c, r0, kb))
+                                      : 0.0f;
+                const float ws1 = (r1 < a.c.N)
+                                      ? (g256 ? static_cast<float>(s1_u8[static_cast<size_t>(r1) * nkb256 + (kb >> 1)])
+                                              : eval_fold_scale_dyn(a.c, r1, kb))
+                                      : 0.0f;
+                const float* as0 = s_xs + static_cast<ptrdiff_t>(wm) * 16;
                 const float* as1 = as0 + IM;
                 int idx = 0;
                 mx::joint_matrix_apply(sg, ci00, [&](int32_t& v) {
@@ -972,7 +983,7 @@ struct IqrXmx16I8GemmKernel {
 
             if (has_next) {
                 store_step_slm(nxt, av, bv0, bv1);
-                if ((step & 1u) == 1u && lid < BM) {
+                if ((step & flush_mask) == flush_mask && lid < BM) {
                     const int t_xs = t_base + lid;
                     s_xs[lid] = (t_xs < a.M) ? eval_act_scale(a, t_xs, (step + 1u) >> 1) : 0.0f;
                 }
@@ -980,13 +991,15 @@ struct IqrXmx16I8GemmKernel {
             }
         }
 
+        const float rsc0 = (g256 && r0 < a.c.N) ? dev_f32_from_bf16(static_cast<const uint16_t*>(a.c.scale2)[r0]) : 1.0f;
+        const float rsc1 = (g256 && r1 < a.c.N) ? dev_f32_from_bf16(static_cast<const uint16_t*>(a.c.scale2)[r1]) : 1.0f;
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
             for (int i = 0; i < IM; ++i) {
                 const int tok = t_base + wm * 16 + mt * IM + i;
-                store_out(a, tok, r0, acc[mt][0][i]);
-                store_out(a, tok, r1, acc[mt][1][i]);
+                store_out(a, tok, r0, acc[mt][0][i] * rsc0);
+                store_out(a, tok, r1, acc[mt][1][i] * rsc1);
             }
         }
 #else

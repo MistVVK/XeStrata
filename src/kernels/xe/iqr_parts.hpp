@@ -255,10 +255,46 @@ inline RawUnit<B, IS_TRELLIS> fetch_unit(const uint32_t* w_u32, uint32_t nkb, ui
             const uint32_t* up =
                 w_u32 + (static_cast<size_t>(rp) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
                             static_cast<size_t>(kUdw);
+            if constexpr (B == 2) {
+                const u32x4 pv = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv[0];
+                r.p[1] = pv[1];
+                r.p[2] = pv[2];
+                r.p[3] = pv[3];
+            } else if constexpr (B == 3) {
+                const u32x4 pv = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv[0];
+                r.p[1] = pv[1];
+                r.p[2] = pv[3];
+                r.p[3] = up[128u + static_cast<size_t>(lane) * 2u];
+            } else if constexpr (B == 4) {
+                const u32x4 pv0 = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                const u32x4 pv1 = *reinterpret_cast<const u32x4*>(up + 128u + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv0[0];
+                r.p[1] = pv0[2];
+                r.p[2] = pv1[0];
+                r.p[3] = pv1[2];
+            } else if constexpr (B == 5) {
+                const u32x4 pv0 = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                const u32x4 pv1 = *reinterpret_cast<const u32x4*>(up + 128u + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv0[0];
+                r.p[1] = pv0[2];
+                r.p[2] = pv1[1];
+                r.p[3] = pv1[3];
+            } else if constexpr (B == 6) {
+                const u32x4 pv0 = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                const u32x4 pv1 = *reinterpret_cast<const u32x4*>(up + 128u + static_cast<size_t>(lane) * 4u);
+                const u32x4 pv2 = *reinterpret_cast<const u32x4*>(up + 256u + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv0[0];
+                r.p[1] = pv0[3];
+                r.p[2] = pv1[2];
+                r.p[3] = pv2[1];
+            } else {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int pdw = (e * 16 * B) >> 5;
-                r.p[e] = up[unit_dword_index(B, static_cast<int>(lane), pdw)];
+                for (int e = 0; e < 4; ++e) {
+                    const int pdw = (e * 16 * B) >> 5;
+                    r.p[e] = up[unit_dword_index(B, static_cast<int>(lane), pdw)];
+                }
             }
         }
     }
