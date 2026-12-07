@@ -3513,6 +3513,7 @@ int main(int argc, char** argv) {
     // what binds after its cache is sized (stage_room).  A flat 1 GiB was withheld from every later stage before: B70 +
     // RTX 4070 at 10 GiB, Q2_0, the 4070 kept 1,393 MiB free after everything had loaded and its windows were captured
     const int64_t kWindowMib = 96;
+    const bool prefill_auto_req = o.prefill_auto;
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         o.prefill_chunk = 2048;
@@ -5205,7 +5206,7 @@ int main(int argc, char** argv) {
             {false, QW, N},    {false, KVW, N},   {false, g.n_ff, N}, {false, N, g.n_ff},
             {false, N, N},
         };
-        strata::kernels::onednn_dense_warm_async(shapes, {64, 512, 640, 960, 1024, 2048, 3072, 4096, 16384});
+        strata::kernels::onednn_dense_warm_async(shapes, {64, 512, 640, 960, 1024, 2048, 3072, 4096, 8192, 16384});
     }
     if (o.moe_top_k_core > 0) {
         std::fprintf(stderr, "xestrata generate: --moe-top-k-core %d: this model has no looped core (ignored)\n",
@@ -9439,13 +9440,31 @@ int main(int argc, char** argv) {
             if (borrow == nullptr && o.prefill_chunk > 256) {
                 size_t fb = 0, tb = 0;
                 if (strata::gpu::mem_info(&fb, &tb)) {
+                    const size_t eff_fb = (size_t) strata::core::counted_free(fb, start_free_b, o.vram_free_mib);
                     int64_t ch = o.prefill_chunk;
+                    if (prefill_auto_req) {
+                        const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
+                                               : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                                                                        : 0ull;
+                        const uint64_t keep_auto =
+                            draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
+                        const int64_t max_ch = std::min<int64_t>(8192, std::max<int64_t>(2048, o.max_context));
+                        for (const int64_t cand : {8192, 4096, 2048}) {
+                            if (cand > max_ch || cand <= ch) continue;
+                            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
+                            if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
+                                need <= eff_fb - keep_auto) {
+                                ch = cand;
+                                break;
+                            }
+                        }
+                    }
                     const uint64_t keep = 96ull << 20;
                     while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch, /*mix_mode=*/true) + keep > fb)
                         ch /= 2;
                     if (ch != o.prefill_chunk) {
                         std::fprintf(stderr,
-                                     "xestrata serve: MIX1 prefill chunk %lld -> %lld to fit free VRAM (%llu MiB)\n",
+                                     "xestrata serve: MIX1 prefill chunk %lld -> %lld (free VRAM %llu MiB)\n",
                                      (long long) o.prefill_chunk, (long long) ch, (unsigned long long) (fb >> 20));
                         o.prefill_chunk = ch;
                     }
@@ -17541,13 +17560,33 @@ int main(int argc, char** argv) {
             if (borrow == nullptr && o.prefill_chunk > 256) {
                 size_t fb = 0, tb = 0;
                 if (strata::gpu::mem_info(&fb, &tb)) {
+                    const size_t eff_fb = (size_t) strata::core::counted_free(fb, start_free_b, o.vram_free_mib);
                     int64_t ch = o.prefill_chunk;
+                    if (prefill_auto_req) {
+                        const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
+                                               : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                                                                        : 0ull;
+                        const uint64_t keep_auto =
+                            draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
+                        int64_t want_ch = 2048;
+                        while (want_ch < 8192 && want_ch < (int64_t) o.tokens.size()) want_ch *= 2;
+                        const int64_t max_ch = std::min<int64_t>(want_ch, std::max<int64_t>(2048, o.max_context));
+                        for (const int64_t cand : {8192, 4096, 2048}) {
+                            if (cand > max_ch || cand <= ch) continue;
+                            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
+                            if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
+                                need <= eff_fb - keep_auto) {
+                                ch = cand;
+                                break;
+                            }
+                        }
+                    }
                     const uint64_t keep = 96ull << 20;
                     while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch, /*mix_mode=*/true) + keep > fb)
                         ch /= 2;
                     if (ch != o.prefill_chunk) {
                         std::fprintf(stderr,
-                                     "xestrata generate: MIX1 prefill chunk %lld -> %lld to fit free VRAM (%llu MiB)\n",
+                                     "xestrata generate: MIX1 prefill chunk %lld -> %lld (free VRAM %llu MiB)\n",
                                      (long long) o.prefill_chunk, (long long) ch, (unsigned long long) (fb >> 20));
                         o.prefill_chunk = ch;
                     }
