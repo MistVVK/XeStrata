@@ -10,6 +10,7 @@
 #include <mutex>
 
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/iqr.hpp"
 
 namespace strata::core {
 
@@ -24,11 +25,14 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::string& gguf, int64_t n_in, int64_t n_out, std::string& err);
+    /// Borrow an unrotated SignedI8 IQR head owned by a container loader (e.g. MixLoader).
+    bool load_iqr(const strata::kernels::iqr::WeightDev& w, uint64_t bytes, std::string& err);
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
-    bool loaded() const { return weights_ != nullptr; }
+    bool loaded() const { return weights_ != nullptr || iqr_loaded_; }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
+    const strata::kernels::iqr::WeightDev* iqr_weight() const { return iqr_loaded_ ? &iqr_ : nullptr; }
     int type() const { return type_; }
     /// Bytes of one vocabulary row.
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
@@ -36,6 +40,8 @@ public:
 private:
     void* weights_ = nullptr;
     void* scratch_ = nullptr;
+    strata::kernels::iqr::WeightDev iqr_{};
+    bool iqr_loaded_ = false;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;

@@ -500,4 +500,9 @@ const WeightRef* WeightTable::find(const std::string& name) const {
     return it == table_.end() ? nullptr : &it->second;
 }
 
+void WeightTable::insert(const std::string& name, const WeightRef& ref) {
+    table_[name] = ref;
+    report_.tensors = table_.size();
+}
+
 }  // namespace strata::core

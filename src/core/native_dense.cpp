@@ -742,6 +742,95 @@ const uint16_t* hc_bf16_view(const WeightRef* w, int slot, void* stream) {
     return dst;
 }
 
+bool NativeDense::load_hc_q8_only(WeightTable& table, std::string& err) {
+    if (!hc_q8_requested()) return true;
+    try {
+        sycl::queue& compute = strata::core::Runtime::get().compute();
+        std::vector<Block> hc_blocks;
+        auto free_blocks = [&] {
+            for (const Block& b : hc_blocks) strata::gpu::free(b.p);
+            hc_blocks.clear();
+        };
+        const uint64_t bcap = block_target();
+        uint64_t need_total = 0;
+        for (const auto& [name, ref] : table.table_) {
+            if (name.rfind("blk.", 0) != 0 || !in_range(name) || !hc_q8_name(name) || ref.data == nullptr ||
+                ref.hc_q8 != nullptr)
+                continue;
+            if (ref.ne0 <= 0 || ref.ne1 <= 0 || ref.ne0 > INT_MAX || ref.ne1 > INT_MAX ||
+                ref.elements != ref.ne0 * ref.ne1 || ref.bytes != (uint64_t) ref.elements * 2 ||
+                !strata::kernels::native_q8_0_rows_ok((int) ref.ne0))
+                continue;
+            const uint64_t b = (uint64_t) ref.elements / 32 * 34;
+            need_total += (b + 255) & ~uint64_t{255};
+        }
+        if (need_total == 0) return true;
+        const uint64_t hc_chunk = bcap > 0 ? std::min(bcap, need_total) : need_total;
+        auto take_hc = [&](uint64_t bytes) -> void* {
+            const uint64_t need = (bytes + 255) & ~uint64_t{255};
+            for (Block& b : hc_blocks) {
+                if (b.cap - b.used >= need) {
+                    void* p = static_cast<uint8_t*>(b.p) + b.used;
+                    b.used += need;
+                    return p;
+                }
+            }
+            const uint64_t cap = std::max(hc_chunk, need);
+            void* p = nullptr;
+            if (!strata::gpu::alloc_device(&p, cap)) return nullptr;
+            hc_blocks.push_back(Block{p, cap, need, -1, -1});
+            return p;
+        };
+
+        std::vector<std::pair<WeightRef*, void*>> hc_q8;
+        bool hc_q8_short = false;
+        for (auto& [name, ref] : table.table_) {
+            if (name.rfind("blk.", 0) != 0 || !in_range(name) || !hc_q8_name(name) || ref.data == nullptr ||
+                ref.hc_q8 != nullptr)
+                continue;
+            if (ref.ne0 <= 0 || ref.ne1 <= 0 || ref.ne0 > INT_MAX || ref.ne1 > INT_MAX ||
+                ref.elements != ref.ne0 * ref.ne1 || ref.bytes != (uint64_t) ref.elements * 2 ||
+                !strata::kernels::native_q8_0_rows_ok((int) ref.ne0))
+                continue;
+            const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
+            void* data = take_hc(bytes);
+            if (data == nullptr) {
+                if (hc_q8_mode() == HcQ8::Auto) { hc_q8_short = true; break; }
+                free_blocks();
+                err = "native dense (XESTRATA_HC_Q8) alloc " + name + ": " + strata::gpu::last_error();
+                return false;
+            }
+            strata::kernels::fused_gr_quantize_q8_0(static_cast<const uint16_t*>(ref.data),
+                                                    static_cast<uint8_t*>(data), (int64_t) nb, &compute);
+            strata::kernels::native_q8_0_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+            hc_q8.emplace_back(&ref, data);
+        }
+        compute.wait();
+        if (hc_q8_mode() == HcQ8::Auto && !hc_q8_short && !hc_q8.empty()) {
+            if (!hc_q8_faster(table, hc_q8, &compute)) hc_q8.clear();
+        }
+        if (hc_q8_short || hc_q8.empty()) {
+            free_blocks();
+            return true;
+        }
+        uint64_t hc_q8_bytes = 0;
+        for (auto& [ref, data] : hc_q8) {
+            ref->hc_q8 = data;
+            hc_q8_refs_.push_back(ref);
+            hc_q8_bytes += (uint64_t) ref->ne0 / 32 * 34 * (uint64_t) ref->ne1;
+        }
+        hc_blocks_ = std::move(hc_blocks);
+        hc_q8_bytes_ = hc_q8_bytes;
+        bytes_ += hc_q8_bytes;
+        std::fprintf(stderr, "xestrata: XESTRATA_HC_Q8: %.2f GiB of Q8_0 hyper-connection projections (%zu)\n",
+                     (double) hc_q8_bytes / 1073741824.0, hc_q8_refs_.size());
+        return true;
+    } catch (const std::exception& error) {
+        err = std::string("native dense (XESTRATA_HC_Q8): ") + error.what();
+        return false;
+    }
+}
+
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key) {
     if (scratch_ || !blocks_.empty()) { err = "native dense: already loaded"; return false; }

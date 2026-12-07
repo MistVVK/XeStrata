@@ -19,6 +19,7 @@
 #include <vector>
 
 namespace strata::gpu { struct VmemSegment; }
+namespace strata::kernels::iqr { struct WeightDev; }
 
 namespace strata::core {
 
@@ -145,6 +146,11 @@ public:
     /// full-precision DraftSubset weight copy in VRAM or host RAM.
     bool build_from_device(int type, const void* head_rows_dev, size_t exact_row_bytes, int64_t n_rows, int n_in,
                            const int32_t* subset_ids_dev, void* stream, std::string& err);
+    /// Builds the 1-bit sign+scale sketch directly from a device IQR SignedI8 LM head (`Bf16Group128` or
+    /// `U8Group256RowBf16`) without allocating a gathered exact-weight copy. When `subset_ids_host` is non-null,
+    /// indexes only those `n_rows` token IDs from `w` into the stratified sketch.
+    bool build_from_iqr(const strata::kernels::iqr::WeightDev& w, const int32_t* subset_ids_host, int64_t n_rows,
+                        void* stream, std::string& err);
     bool built() const { return codes_i1_ != nullptr || codes_ != nullptr; }
     bool is_i1() const { return use_i1_; }
     uint64_t bytes() const { return bytes_; }

@@ -134,7 +134,7 @@ std::string architecture(const std::string& path) {
         return man.arch;
     }
     if (strata::artifact::is_yskn_text_file(path)) return "inkling2_loop";   // a .yskn v2 Inkling-2-Mini text model
-    if (strata::rad::RadReader::probe(path)) {
+    if (strata::rad::RadReader::probe(path) || strata::rad::RadReader::probe_mix(path)) {
         strata::rad::RadReader rd;
         std::string err;
         if (!rd.open(path, err)) throw std::runtime_error(err);
@@ -159,7 +159,8 @@ bool is_ernie_arch(const std::string& arch) {
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
     if (arch.empty() || is_ernie_arch(arch) || arch == "suzume" || strata::artifact::is_strata_file(path) ||
-        strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path))
+        strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path) ||
+        strata::rad::RadReader::probe_mix(path))
         return false;
     try {
         const GgufModel m = GgufModel::open(path);
@@ -213,7 +214,7 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
         ids.erase(std::remove(ids.begin(), ids.end(), -1), ids.end());
         return ids;
     }
-    if (strata::rad::RadReader::probe(path)) {
+    if (strata::rad::RadReader::probe(path) || strata::rad::RadReader::probe_mix(path)) {
         strata::rad::RadReader rd;
         std::string err;
         if (rd.open(path, err) && rd.vocab()) {
@@ -243,7 +244,7 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
 // The id of the token spelled `text` in the GGUF's vocabulary, -1 when it has none
 int32_t token_id(const std::string& path, const char* text) {
     if (strata::artifact::is_strata_file(path) || strata::artifact::is_yskn_text_file(path)) return -1;
-    if (strata::rad::RadReader::probe(path)) {
+    if (strata::rad::RadReader::probe(path) || strata::rad::RadReader::probe_mix(path)) {
         strata::rad::RadReader rd;
         std::string err;
         if (!rd.open(path, err) || !rd.vocab() || text == nullptr) return -1;
@@ -318,7 +319,7 @@ bool wants_wide_window(const strata::core::PlainOptions& opt, bool serve) {
         !opt.split_at.empty() || opt.split_auto || opt.batch_slots != 0 || opt.cpu || opt.pipeline_windows >= 2 ||
         !strata::spec::probe_enabled() ||
         std::filesystem::path(opt.draft_model).extension() == ".yskn" ||
-        strata::rad::RadReader::probe(opt.draft_model))
+        strata::rad::RadReader::probe(opt.draft_model) || strata::rad::RadReader::probe_mix(opt.draft_model))
         return false;
     strata::core::Dflash2Drafter::PackShape shape;
     std::string err;
@@ -1496,7 +1497,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (probe_arms.size() >= 2 && !strata::artifact::is_strata_file(opt.gguf) &&
             !strata::artifact::is_yskn_text_file(opt.gguf)) {
             try {
-                if (strata::rad::RadReader::probe(opt.gguf)) {
+                if (strata::rad::RadReader::probe(opt.gguf) || strata::rad::RadReader::probe_mix(opt.gguf)) {
                     strata::rad::RadReader rd;
                     std::string rerr;
                     if (rd.open(opt.gguf, rerr) && rd.vocab()) {
@@ -4361,7 +4362,8 @@ int plain_main(int argc, char** argv) {
             return 2;
         }
         dr.is_bdraft = want && std::filesystem::path(draft_path).extension() == ".yskn";
-        dr.is_rad_df2 = want && !dr.is_bdraft && strata::rad::RadReader::probe(draft_path) &&
+        dr.is_rad_df2 = want && !dr.is_bdraft &&
+                        (strata::rad::RadReader::probe(draft_path) || strata::rad::RadReader::probe_mix(draft_path)) &&
                         strata::core::RadDflash2Runner::has_drafter(draft_path);
         bool shape_ok = true;
         if (want && dr.is_rad_df2) {

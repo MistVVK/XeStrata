@@ -61,6 +61,7 @@ struct VerifyHits {
 };
 
 class Verifier;
+class MixLoader;
 
 /// LAYER SPLIT: what a stage asks of the stage after it.  Everything that crosses a stage boundary of the windows
 /// goes through here: the split point's rows, the requests' control (windows, commits, sampling settings) and the
@@ -182,6 +183,9 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Attach a MIX1 loader so verify dispatches dense IQR projections, head, and routed MoE through MixLoader.
+    void set_mix_loader(MixLoader* loader) { mix_loader_ = loader; }
+
     /// Whether this verifier can run parallel ancestor-mask speculative tree verification (omega mode).
     bool tree_verify_supported() const;
     /// Parallel verify of a multi-branch / multi-level speculative tree with ancestor masks; writes argmax per node.
@@ -671,6 +675,7 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
+    MixLoader* mix_loader_ = nullptr;
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;

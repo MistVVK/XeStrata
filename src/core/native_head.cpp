@@ -108,14 +108,35 @@ bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std:
     }
 }
 
+bool NativeHead::load_iqr(const strata::kernels::iqr::WeightDev& w, uint64_t bytes, std::string& err) {
+    if (loaded()) { err = "native head is already loaded"; return false; }
+    if (w.form.kind != strata::kernels::iqr::Kind::SignedI8 || w.form.rotated ||
+        !w.codes || !w.scale || w.cols <= 0 || w.rows <= 0 ||
+        (w.cols % strata::kernels::iqr::kBlockK) != 0) {
+        err = "native head: IQR head requires unrotated SignedI8 weights with 128-aligned columns";
+        return false;
+    }
+    iqr_ = w;
+    iqr_loaded_ = true;
+    bytes_ = bytes;
+    n_in_ = w.cols;
+    n_out_ = w.rows;
+    type_ = -1;
+    return true;
+}
+
 bool NativeHead::run(const float* mixed, float* logits, void* stream, std::string& err) const {
     if (!loaded() || !mixed || !logits || !stream) {
         err = "native head requires loaded weights, device buffers and an explicit stream";
         return false;
     }
     try {
-        strata::kernels::quantize_q8_1(mixed, scratch_, n_in_, 1, strata::kernels::Q81Rule::Decode, stream);
-        strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
+        if (iqr_loaded_) {
+            strata::kernels::iqr::logits_i8(iqr_, mixed, n_in_, 1, logits, n_out_, stream);
+        } else {
+            strata::kernels::quantize_q8_1(mixed, scratch_, n_in_, 1, strata::kernels::Q81Rule::Decode, stream);
+            strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
+        }
     } catch (const std::exception& error) {
         err = std::string("native head launch: ") + error.what();
         return false;

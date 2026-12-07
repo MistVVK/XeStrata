@@ -30,6 +30,7 @@
 #include <vector>
 
 namespace strata::kernels::cpu { class ExpertPool; }
+namespace strata::core { class MixLoader; }
 namespace strata::gpu { struct Event; }
 
 namespace strata::prefill {
@@ -233,6 +234,9 @@ public:
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
     /// callbacks stay.  The device `init` ran on must be current.
     void reset();
+
+    /// Attach a MIX1 loader so prefill dispatches routed experts through `MixLoader::run_moe`.
+    void set_mix_loader(core::MixLoader* loader);
 
     /// `host_res`: the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.
     /// `borrow`/`borrow_bytes`: device memory to carve every buffer from (the top slots of the expert cache,

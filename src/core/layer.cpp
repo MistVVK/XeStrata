@@ -24,6 +24,7 @@
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/iqr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_gdn.hpp"
@@ -61,7 +62,7 @@ uint64_t q8k_bytes(int64_t n) { return (uint64_t) (n / Q8K_ELEMS_PER_BLOCK) * Q8
 /// `s_gemv_q8k` takes the canonical-form attributes; a `WeightRef` carries them, and a tensor that is NOT
 /// quantized has none.  Returns false and names the tensor rather than building a form out of zeroes - which
 /// would decode every code as `0 + bias` and produce a perfectly finite wrong answer.
-bool sform_of(const WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
+bool sform_of(const WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {    if (r.iq) return true;    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
 // carried, not derived - see the note on `SForm::act_kind`
 return true;}
 /// The three canonical planes of a quantized tensor, located INSIDE the loaded region.
@@ -91,6 +92,7 @@ struct Planes {    const uint8_t* codes = nullptr;    const float* scales = null
 ///< null when the form has none
 };
 bool plane_ptrs(const WeightRef& r, const std::string& name, Planes& out, std::string& err) {
+if (r.iq) return true;
 // S2, S4 AND S8 ALL SPLIT THE SAME WAY.  The plane LOCATION does not depend on the code width - the three
 // sizes come from the index and are checked against the tensor below - so the guard is here to catch a
 // tensor that is not quantized at all, not to pick a decoder.  WHICH KERNEL reads the planes is the
@@ -152,6 +154,27 @@ bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::
             if (!x_q8_1_ready) quantize_q8_1(x_f32, w.native_q8_1, (int) n_in, 1, Q81Rule::Decode, stream);
             native_mmvq(w.native_type, w.native_data, w.native_q8_1, y,
                         (int) n_in, (int) n_out, 1, stream);
+        } catch (const std::exception& error) {
+            err = name + ": " + error.what();
+            return false;
+        }
+        return true;
+    }
+    if (w.iq) {
+        if (!x_f32 || !w.iq_xq || !w.iq_xs || !stream || n_in != w.ne0 || n_out != w.ne1) {
+            err = name + ": iqr projection requires matching FP32 input and session scratch";
+            return false;
+        }
+        try {
+            if (w.iq->form.rotated) {
+                if (!x_q8_1_ready) {
+                    iqr::had_quant_act_i8(x_f32, n_in, 1, (int) n_in, w.iq_xq, w.iq_xs,
+                                          iqr::ActScaleMode::Group128, stream);
+                }
+                iqr::gemm(*w.iq, w.iq_xq, w.iq_xs, 1, y, n_out, stream);
+            } else {
+                iqr::logits_i8(*w.iq, x_f32, n_in, 1, y, n_out, stream);
+            }
         } catch (const std::exception& error) {
             err = name + ": " + error.what();
             return false;
@@ -233,7 +256,7 @@ const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm
 //         layer - producing only the "right" one is how the per-role assumption gets baked back in.
 st_begin(layer, 8, stream);
     // Plan v0.3 P3: the canonical activation images only when a canonical projection reads them.
-    if (!w_qkv->native_data || !w_gate->native_data) {
+    if ((!w_qkv->native_data && !w_qkv->iq) || (!w_gate->native_data && !w_gate->iq)) {
         quantize_q8_K(mixed, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(mixed, b.x_q8_0, g.n_embd, stream);
     }
@@ -291,7 +314,8 @@ st_begin(layer, 12, stream);
 // ---- 7. z, then y = rms_norm(o) * ssm_norm * sigmoid(z).  SIGMOID, not SiLU.
 // qkv's native quantize of `mixed` is still in the shared q8_1 scratch: nothing native ran in between.
 if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
-                    w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
+                    (w_qkv->native_data != nullptr && w_gate->native_data != nullptr) ||
+                    (w_qkv->iq != nullptr && w_gate->iq != nullptr && w_qkv->iq->form.rotated && w_gate->iq->form.rotated))) return false;
 try {
     if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
                                        (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
@@ -300,7 +324,7 @@ try {
 st_end(layer, 14, stream);
 // ---- 8. out = ssm_out @ y, whose activation is whatever THIS layer's `ssm_out` asks for
 st_begin(layer, 15, stream);
-    if (!w_out->native_data) {
+    if (!w_out->native_data && !w_out->iq) {
         quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
         quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
     }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
@@ -361,7 +385,7 @@ if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_s
 // the rest, `ffn_up_shexp` Q2_0 on 13, and `ffn_down_shexp` is LEGACY in every layer (IQ4_NL/Q4_0/Q5_0/
 // Q8_0/Q2_0, `n_in` 640 so Q8_K is impossible).  So BOTH quantized images of the activation are produced
 // and each projection takes the one its own form asks for.
-    if (!w_sgate->native_data || !w_sup->native_data) {
+    if ((!w_sgate->native_data && !w_sgate->iq) || (!w_sup->native_data && !w_sup->iq)) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }
@@ -372,6 +396,11 @@ if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_s
     // The NativeDense owner publishes one shared workspace for this ordered session stream.
     native.q8_1 = w_sgate->native_q8_1 ? w_sgate->native_q8_1 :
                   w_sup->native_q8_1 ? w_sup->native_q8_1 : w_sdown->native_q8_1;
+    native.iqr_gate = w_sgate->iq;
+    native.iqr_up = w_sup->iq;
+    native.iqr_down = w_sdown->iq;
+    native.iqr_xq = w_sgate->iq_xq ? w_sgate->iq_xq : (w_sup->iq_xq ? w_sup->iq_xq : w_sdown->iq_xq);
+    native.iqr_xs = w_sgate->iq_xs ? w_sgate->iq_xs : (w_sup->iq_xs ? w_sup->iq_xs : w_sdown->iq_xs);
     try {
         shared_expert(b.x_q8_0, b.x_q8k, f_gate, p_gate.codes, p_gate.scales, p_gate.offset,
                       f_up, p_up.codes, p_up.scales, p_up.offset, f_down, p_down.codes, p_down.scales,
@@ -1012,7 +1041,8 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 // Reading one as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
 // ---- 1. the three activation formats, once each
-if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+if ((!w_attnk->native_data && !w_attnk->iq) || (!w_attnv->native_data && !w_attnv->iq) ||
+    (!w_attnq->native_data && !w_attnq->iq)) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }
@@ -1039,7 +1069,7 @@ SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"
 // k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
 // artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
 // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
-if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);    if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
+if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, (w_attnk->native_data && w_attnv->native_data) || (w_attnk->iq && w_attnv->iq && w_attnk->iq->form.rotated && w_attnv->iq->form.rotated))) return false;    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);    if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
 // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
@@ -1087,7 +1117,7 @@ if (st.kv_i4r != 0) {
 // four, and this line used to call `s2_gemv_q8` unconditionally - so TEN of the twelve layers decoded an
 // S4 code plane with a Q8_0 activation.  Both are "a quantized activation", both produce a plausible
 // vector, and the difference is 0.6-1.4%.
-if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
+if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, (w_attnv->native_data && w_attnq->native_data) || (w_attnv->iq && w_attnq->iq && w_attnv->iq->form.rotated && w_attnq->iq->form.rotated))) return false;
 // `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
 // the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
 // case A) and needs no kernel.
@@ -1157,7 +1187,7 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
 try {
     native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
-    if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);    if (w_attno->native_data) {
+    if (!w_attno->native_data && !w_attno->iq) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);    if (w_attno->native_data || w_attno->iq) {
     if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,
         g.n_head * g.head_dim, g.n_embd, v.name("attn_output.weight"), stream, err, b.attn32)) return false;
 } else {
@@ -1185,6 +1215,18 @@ bool embed_table(const WeightTable& tables, const ModelGeometry& g, void* stream
     }
     const WeightRef* w = tables.find(EMBEDDING_NAME);
     if (w == nullptr) { err = "token_embd.weight is missing"; return false; }
+    if (w->iq && w->iq->form.kind == strata::kernels::iqr::Kind::SignedI8 && !w->iq->form.rotated &&
+        w->iq->form.scale == strata::kernels::iqr::ScaleKind::Bf16Group128) {
+        table = strata::kernels::EmbedTable{};
+        table.type = strata::kernels::EmbedTable::kIqrI8Bf16G128;
+        table.rows = w->iq->codes;
+        table.row_bytes = (size_t) w->iq->cols;
+        table.n_rows = w->iq->rows;
+        table.n_embd = w->iq->cols;
+        table.scales = reinterpret_cast<const float*>(w->iq->scale);
+        table.group_elems = strata::kernels::iqr::kBlockK;
+        return true;
+    }
     if (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8) {
         err = "embed_rows: token_embd.weight is not an S2/S4/S8 tensor";
         return false;
@@ -1483,8 +1525,10 @@ bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t
 // `bb.mixed` and `bb.inject` are what `block_layer_pre` left, and NOTHING between the two calls may touch
 // them - that is what makes `post[l]` safe to launch after the host has run the pool.
 st_begin(layer, 5, stream);
-    if (g_shared_early ? !moe_combine_parts(g, layer, k, mb, parts, bb.block_out, stream, err)
-                       : !moe_finish(tables, g, layer, k, mb, bb.mixed, parts, bb.block_out, stream, err)) return false;
+    if (parts != nullptr) {
+        if (g_shared_early ? !moe_combine_parts(g, layer, k, mb, parts, bb.block_out, stream, err)
+                           : !moe_finish(tables, g, layer, k, mb, bb.mixed, parts, bb.block_out, stream, err)) return false;
+    }
     if (strata::kernels::cvec().covers_block_out(layer)) {
         try {
             strata::kernels::cvec_apply_block_out(bb.block_out, layer, 1, g.n_embd, stream);

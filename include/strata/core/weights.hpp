@@ -36,6 +36,8 @@
 #include <string>
 #include <vector>
 
+namespace strata::kernels::iqr { struct WeightDev; }
+
 namespace strata::core {
 
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
@@ -99,6 +101,11 @@ struct WeightRef {
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;
+
+    /// Optional IQR / MIX1 quantized projection, owned by MixLoader.
+    const strata::kernels::iqr::WeightDev* iq = nullptr;
+    int8_t* iq_xq = nullptr;
+    float* iq_xs = nullptr;
 };
 
 struct LoadReport {
@@ -137,6 +144,10 @@ public:
     const WeightRef* find(const std::string& name) const;
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
+
+    /// Insert or replace a single entry (used by container loaders such as MixLoader).
+    void insert(const std::string& name, const WeightRef& ref);
+    void clear() { table_.clear(); report_ = LoadReport{}; }
 
 private:
     friend class NativeDense;

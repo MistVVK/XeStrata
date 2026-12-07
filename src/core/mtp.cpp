@@ -17,6 +17,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/iqr.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -743,15 +744,29 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     // the draft head's token subset, when tools/draft_vocab.py wrote one (the shared part: core/draft_head)
     const std::string vocab = rt_dir_ + "/" + vocab_file_;
     if (dhead_ == nullptr && shared == nullptr && !full_head_env() && DraftSubset::file_tokens(vocab) > 0) {
-        auto sub = std::make_shared<DraftSubset>();
-        if (!sub->load(vocab, n_vocab_, head->weights(), head->row_bytes(), nullptr, "xestrata mtp", err, parkable_head_)) return false;
-        if (sub->size() > 0) {
-            subset_ = sub;
-            dhead_ = const_cast<uint8_t*>(sub->rows());
-            dvocab_ = const_cast<int32_t*>(sub->ids_device());
-            dvocab_host_ = sub->ids();
-            n_dvocab_ = sub->size();
-            vram_ += sub->bytes();
+        if (head->weights() != nullptr) {
+            auto sub = std::make_shared<DraftSubset>();
+            if (!sub->load(vocab, n_vocab_, head->weights(), head->row_bytes(), nullptr, "xestrata mtp", err, parkable_head_)) return false;
+            if (sub->size() > 0) {
+                subset_ = sub;
+                dhead_ = const_cast<uint8_t*>(sub->rows());
+                dvocab_ = const_cast<int32_t*>(sub->ids_device());
+                dvocab_host_ = sub->ids();
+                n_dvocab_ = sub->size();
+                vram_ += sub->bytes();
+            }
+        } else if (head->iqr_weight() != nullptr && DraftHeadSketch::env_mode() != 0 &&
+                   head->iqr_weight()->form.kind == strata::kernels::iqr::Kind::SignedI8) {
+            auto sub = std::make_shared<DraftSubset>();
+            if (sub->load_ids(vocab, n_vocab_, "xestrata mtp", err) && sub->size() > 0 && sub->size() <= n_vocab_) {
+                subset_ = sub;
+                dvocab_ = const_cast<int32_t*>(sub->ids_device());
+                dvocab_host_ = sub->ids();
+                n_dvocab_ = sub->size();
+                vram_ += sub->bytes();
+            } else {
+                err.clear();
+            }
         }
     }
     if (shared != nullptr) {
@@ -803,6 +818,68 @@ bool MtpDrafter::setup_shortlist() {
 // Builds the 2-stage exact sketch draft head (vocab >= 64K) and/or falls back to the 2-bit head, reusing a single
 // pinned host copy of the head rows so startup never transfers the head over PCIe twice.
 void MtpDrafter::setup_fast_head() {
+    if (head_ == nullptr) return;
+    if (head_->iqr_weight() != nullptr) {
+        using namespace strata::kernels;
+        const auto* iq_w = head_->iqr_weight();
+        const int sk_mode = DraftHeadSketch::env_mode();
+        const bool has_sub = (subset_ != nullptr && dvocab_ != nullptr && !dvocab_host_.empty());
+        const int64_t nv = has_sub ? n_dvocab_ : n_vocab_;
+        if (sk_mode == 0 || iq_w->form.kind != iqr::Kind::SignedI8 ||
+            (sk_mode < 0 && nv < DraftHeadSketch::kMinVocab)) {
+            if (has_sub) {
+                vram_ -= subset_->bytes();
+                subset_.reset();
+                dvocab_ = nullptr;
+                dvocab_host_.clear();
+                n_dvocab_ = n_vocab_;
+            }
+            return;
+        }
+        strata::gpu::Stream s = strata::gpu::stream_create();
+        bool on = false;
+        auto h = std::make_shared<DraftHeadSketch>();
+        std::string e;
+        if (s != nullptr && h->build_from_iqr(*iq_w, has_sub ? dvocab_host_.data() : nullptr, nv, s, e)) {
+            const DraftHeadSketch::Exact exact{};
+            const DraftHeadSketch::ExactIndexed exact_idx = [this, iq_w](const uint8_t*, const int32_t* cand,
+                                                                         const int32_t* vmap, int n, float* y,
+                                                                         void* st) {
+                iqr::logits_i8_indexed(*iq_w, sample_, cand, vmap, n, y, st);
+                return true;
+            };
+            const auto full_greedy = [this](int32_t* out_id, float* out_p, void* st) {
+                std::string herr;
+                if (!head_->run(sample_, head_logits_, st, herr)) {
+                    throw std::runtime_error(herr.empty() ? "mtp: IQR head failed" : herr);
+                }
+                SamplerParams sp;
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                sample_tokens(head_logits_, 1, (int) n_vocab_, nullptr, 0, sp, out_id, st);
+                row_top_prob(head_logits_, 1, (int) n_vocab_, out_id, out_p, st);
+            };
+            if (strata::gpu::memset(sample_, 0, (size_t) g_->n_embd * sizeof(float))) {
+                on = h->choose(sample_, nullptr, exact, full_greedy, has_sub ? dvocab_ : nullptr, out_ids_, probs_, s,
+                               "xestrata mtp", has_sub, exact_idx);
+            }
+        } else if (!e.empty()) {
+            std::fprintf(stderr, "xestrata mtp: IQR draft sketch head skipped (%s)\n", e.c_str());
+        }
+        if (s != nullptr) strata::gpu::stream_destroy(s);
+        if (on) {
+            sketch_ = h;
+            vram_ += h->bytes();
+        } else if (has_sub) {
+            vram_ -= subset_->bytes();
+            subset_.reset();
+            dvocab_ = nullptr;
+            dvocab_host_.clear();
+            n_dvocab_ = n_vocab_;
+        }
+        return;
+    }
+    if (head_->weights() == nullptr || head_->row_bytes() == 0) return;
     const int64_t N = g_->n_embd;
     const bool sub = dhead_ != nullptr;
     const int64_t nv = sub ? n_dvocab_ : n_vocab_;
@@ -1178,36 +1255,61 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                     bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
                     bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
                     sample_ + t * N, dummy_inj_, cs);
-        if (!head_q8_fused) quantize_q8_1(sample_, xq_, (int) N, T, Q81Rule::Decode, cs);
+        if (head_->iqr_weight() != nullptr) {
+            const auto* iq_w = head_->iqr_weight();
+            if (sketch_ != nullptr && T == 1 && !coupled_rec_) {
+                const bool has_sub = (dvocab_ != nullptr);
+                const DraftHeadSketch::Exact exact{};
+                const DraftHeadSketch::ExactIndexed exact_idx = [this, iq_w](const uint8_t*, const int32_t* cand,
+                                                                             const int32_t* vmap, int n, float* y,
+                                                                             void* s) {
+                    iqr::logits_i8_indexed(*iq_w, sample_, cand, vmap, n, y, s);
+                    return true;
+                };
+                if (!top2_env()) {
+                    sketch_->greedy_pick(sample_, nullptr, exact, has_sub ? dvocab_ : nullptr, out_ids_, probs_, cs,
+                                         false, has_sub, exact_idx);
+                    return true;
+                }
+                sketch_->logits(sample_, nullptr, exact, head_logits_, cs, pos, has_sub ? dvocab_ : nullptr, has_sub,
+                                exact_idx);
+            } else {
+                if (!head_->run(sample_, head_logits_, cs, err)) return false;
+            }
+        } else {
+            if (!head_q8_fused) quantize_q8_1(sample_, xq_, (int) N, T, Q81Rule::Decode, cs);
+            const bool sub = dhead_ != nullptr;
+            const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+            if (sketch_ != nullptr && T == 1 && !coupled_rec_) {   // 2-stage exact sketch head (id mod 64 stratified + exact rerank)
+                const int type = head_->type();
+                const auto* rows = (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights());
+                const DraftHeadSketch::Exact exact = [this, type, N](const uint8_t* r, int n, float* y, void* s) {
+                    native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
+                };
+                const DraftHeadSketch::ExactIndexed exact_idx = [this, type, N](const uint8_t* w, const int32_t* cand,
+                                                                                const int32_t* vmap, int n, float* y,
+                                                                                void* s) {
+                    return native_mmvq_indexed(type, w, xq_, y, (int) N, n, cand, vmap, s);
+                };
+                if (!top2_env()) {
+                    sketch_->greedy_pick(sample_, rows, exact, sub ? dvocab_ : nullptr, out_ids_, probs_, cs, false, false,
+                                         exact_idx);
+                    return true;
+                }
+                sketch_->logits(sample_, rows, exact, head_logits_, cs, pos, nullptr, false, exact_idx);
+            } else if (int2_ != nullptr && T == 1 && !coupled_rec_) {   // the head at 2 bits, its best rows taken again from the head
+                const int type = head_->type();
+                int2_->logits(sample_, (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights()),
+                              [this, type, N](const uint8_t* r, int n, float* y, void* s) {
+                                  native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
+                              },
+                              head_logits_, cs, pos);
+            } else {
+                native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
+            }
+        }
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        if (sketch_ != nullptr && T == 1 && !coupled_rec_) {   // 2-stage exact sketch head (id mod 64 stratified + exact rerank)
-            const int type = head_->type();
-            const auto* rows = (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights());
-            const DraftHeadSketch::Exact exact = [this, type, N](const uint8_t* r, int n, float* y, void* s) {
-                native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
-            };
-            const DraftHeadSketch::ExactIndexed exact_idx = [this, type, N](const uint8_t* w, const int32_t* cand,
-                                                                            const int32_t* vmap, int n, float* y,
-                                                                            void* s) {
-                return native_mmvq_indexed(type, w, xq_, y, (int) N, n, cand, vmap, s);
-            };
-            if (!top2_env()) {
-                sketch_->greedy_pick(sample_, rows, exact, sub ? dvocab_ : nullptr, out_ids_, probs_, cs, false, false,
-                                     exact_idx);
-                return true;
-            }
-            sketch_->logits(sample_, rows, exact, head_logits_, cs, pos, nullptr, false, exact_idx);
-        } else if (int2_ != nullptr && T == 1 && !coupled_rec_) {   // the head at 2 bits, its best rows taken again from the head
-            const int type = head_->type();
-            int2_->logits(sample_, (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights()),
-                          [this, type, N](const uint8_t* r, int n, float* y, void* s) {
-                              native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
-                          },
-                          head_logits_, cs, pos);
-        } else {
-            native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
-        }
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)

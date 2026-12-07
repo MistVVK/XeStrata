@@ -72,6 +72,9 @@ public:
     void set_hc_side(bool on) { hc_side_ = on; }
     /// After `load`: the Q8_0 read was chosen.
     bool hc_q8_chosen() const { return !hc_q8_refs_.empty(); }
+    /// Quantize already-loaded BF16 hyper-connection down / up rows in `table` to Q8_0 (timed against BF16 when
+    /// XESTRATA_HC_Q8 is auto), attaching `ref.hc_q8` without requiring GGUF dense shards (used by MIX1).
+    bool load_hc_q8_only(WeightTable& table, std::string& err);
     /// The Q8_0 hyper-connection projections' VRAM (0 once they are in pinned memory).
     uint64_t hc_q8_device_bytes() const { return hc_q8_host_ ? 0 : hc_q8_bytes_; }
     /// Moves the Q8_0 hyper-connection projections to pinned host memory, the kernels reading them there in place

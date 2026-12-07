@@ -1950,8 +1950,8 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     if (is_suzume_safetensors_dir(opt_.gguf)) {
         return load_suzume(err);
     }
-    // Generic .rad v2 container: open directly via RadReader without GGUF skeleton.
-    if (strata::rad::RadReader::probe(opt_.gguf)) {
+    // Generic .rad v2 / MIX1 v1 container: open directly via RadReader without GGUF skeleton.
+    if (strata::rad::RadReader::probe(opt_.gguf) || strata::rad::RadReader::probe_mix(opt_.gguf)) {
         if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
             strata::platform::drop_file_cache(opt_.gguf);
         if (!open_rad(err)) return false;
@@ -2138,7 +2138,7 @@ bool PlainModel::load_stage(const PlainOptions& opt, PlainModel* root, int64_t l
     dev_ = dev;
     route_dump_ = root->route_dump_;
     const OnDevice on(dev_);
-    if (strata::rad::RadReader::probe(opt_.gguf)) {
+    if (strata::rad::RadReader::probe(opt_.gguf) || strata::rad::RadReader::probe_mix(opt_.gguf)) {
         if (!open_rad(err)) return false;
         return load_arch(err);
     }

@@ -14,6 +14,7 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/native_dense.hpp"
+#include "strata/core/mix_loader.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_link.hpp"
 #include "strata/core/twindex.hpp"
@@ -812,6 +813,7 @@ struct Prefill::Impl {
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
     core::ExpertSource* src = nullptr;
+    core::MixLoader* mix_moe = nullptr;
     const core::ExpertCache* cache = nullptr;
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0, K = kModelK, dynamic_chunk_cap = 0;
@@ -2223,6 +2225,10 @@ bool Prefill::latent_experts(int64_t l, int64_t T, int64_t K, Impl& m, std::stri
     return true;
 }
 
+void Prefill::set_mix_loader(core::MixLoader* loader) {
+    if (impl_) impl_->mix_moe = loader;
+}
+
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
                    core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
                    void* stream, std::string& err, void* borrow, uint64_t borrow_bytes) {
@@ -2326,7 +2332,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     for (int p = 0; p < 2; ++p)
         if (!m.mgrp_used[p] && !strata::gpu::event_create(&m.mgrp_used[p])) ok = false;
-    if (!m.stager) {
+    if (!m.stager && src != nullptr && MAXBLOB() > 0) {
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
         const char* stv = strata::env_get("STAGER_THREADS");   // D-5: the host copy threads of unpinned blobs
@@ -3005,6 +3011,10 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
 }
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0) {
+    if (w->iq) {
+        gm.iqr(X, *w->iq, Y, T, ldy);
+        return true;
+    }
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     // dense=false: this engine's models have experts (Prefill::init rejects n_expert < 1), so the W8A8 form is
     // their opt-in (XESTRATA_LLM_W8A8=1), never the timed default
@@ -4373,9 +4383,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                !steered_e && !loop_mat_e && !has_mlp_lora_e && !strata::kernels::cvec().covers_block_out(l) &&
                                next_exists_e && !(nl_e == 1 && ple_on) && K >= 1 && K <= 15;
                     };
-                    // E1 Fast Path 1: All experts of layer l are resident -> pure GPU grouping + compact run-map MMQ
-                    // with ZERO per-layer host sync / D2H / H2D.
-                    if (all_res_mmq_ok && m.ensure_gpu_grp_bufs(n_exp) && m.ensure_gpu_res_wtab(m.g->n_layers, n_exp) &&
+                    // MIX1 heterogeneous-form MoE path: GPU multi-form buckets + optional CPU overflow.
+                    if (m.mix_moe != nullptr) {
+                        if (!m.mix_moe->run_moe(l, m.mixed, m.ids, m.w, T, K, m.bo, m.shared, m.sg, m.cs, err))
+                            return false;
+                    } else if (all_res_mmq_ok && m.ensure_gpu_grp_bufs(n_exp) && m.ensure_gpu_res_wtab(m.g->n_layers, n_exp) &&
                         mmq::run_map_reserve(std::min<int64_t>(T * K, n_exp) + (T * K) / 16 + 1, m.cs)) {
                         const auto& f = lay_c.fmt[(size_t) l];
                         const int64_t nr = T * K;
@@ -7656,7 +7668,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         const double res_frac = total_pairs > 0 ? (double) res_pairs / (double) total_pairs : 1.0;
         return res_frac < 0.85 && (impl_->T <= 2048 || n >= 4 * impl_->T);
     };
-    if (hand_in_ == nullptr && impl_ && !(strata::kernels::flash_loop::adapter().loaded() && !loop_bypass_) &&
+    if (hand_in_ == nullptr && impl_ && impl_->mix_moe == nullptr &&
+        !(strata::kernels::flash_loop::adapter().loaded() && !loop_bypass_) &&
         (mode == LmMode::Force || auto_wants_lm())) {
         std::string why;
         if (lm_prepare_chain(n, why) > 0) {

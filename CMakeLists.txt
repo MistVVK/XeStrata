@@ -770,7 +770,8 @@ if(STRATA_ENABLE_XE)
                                    src/core/kv_split_decode.cpp src/core/conversation_arena.cpp
                                    src/core/remote_experts.cpp src/core/expert_cache.cpp
                                    src/core/startup_staging_pool.cpp src/core/native_head.cpp
-                                   src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
+                                   src/core/native_dense.cpp src/core/mix_loader.cpp
+                                   src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp
                                    src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_loop.cpp
                                    src/core/plain_model_ernie.cpp src/core/plain_model_suzume.cpp

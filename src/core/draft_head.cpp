@@ -6,6 +6,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/draft_head.hpp"
+#include "strata/kernels/iqr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
@@ -982,6 +983,207 @@ bool DraftHeadSketch::build_from_device(int type, const void* head_rows_dev, siz
     k_per_stratum_ = kp;
     n_cand_ = n_cand;
     exact_row_bytes_ = exact_row_bytes;
+    use_i1_ = true;
+    return true;
+}
+
+bool DraftHeadSketch::build_from_iqr(const strata::kernels::iqr::WeightDev& w, const int32_t* subset_ids_host,
+                                     int64_t n_rows, void* stream, std::string& err) {
+    namespace iqr = strata::kernels::iqr;
+    if (w.form.kind != iqr::Kind::SignedI8 || w.codes == nullptr || w.scale == nullptr || w.rows <= 0 || w.cols <= 0) {
+        err = "the IQR draft sketch head requires a SignedI8 weight";
+        return false;
+    }
+    const bool g256 = (w.form.scale == iqr::ScaleKind::U8Group256RowBf16);
+    if (!g256 && w.form.scale != iqr::ScaleKind::Bf16Group128) {
+        err = "the IQR draft sketch head supports Bf16Group128 and U8Group256RowBf16 scales";
+        return false;
+    }
+    if (g256 && w.scale2 == nullptr) {
+        err = "the IQR draft sketch head is missing row scales";
+        return false;
+    }
+    const int n_in = w.cols;
+    if (n_rows < k::kSketchStrata || n_in < 16 || (n_in % k::kSketchI1Group) != 0 || (g256 && (n_in % 256) != 0)) {
+        err = "the IQR draft sketch head shape is out of range";
+        return false;
+    }
+
+    const int kp = derive_per_stratum(n_rows);
+    const int n_cand = k::kSketchStrata * kp;
+    const int64_t stride = (n_rows + k::kSketchStrata - 1) / k::kSketchStrata;
+    const size_t total_slots = (size_t) k::kSketchStrata * (size_t) stride;
+
+    const uint64_t need_bytes = estimate_bytes(n_rows, n_in, 16);
+    size_t free_b = 0, total_b = 0;
+    if (gpu::mem_info(&free_b, &total_b) && free_b > 0) {
+        constexpr size_t kMinLeave = size_t(128) << 20;
+        if (free_b <= kMinLeave || need_bytes > free_b - kMinLeave) {
+            err = "no VRAM headroom for the IQR draft sketch head";
+            return false;
+        }
+    }
+
+    std::vector<int32_t> full_to_sub;
+    if (subset_ids_host != nullptr) {
+        full_to_sub.assign((size_t) w.rows, -1);
+        for (int64_t i = 0; i < n_rows; ++i) {
+            const int32_t fid = subset_ids_host[i];
+            if (fid >= 0 && fid < w.rows) full_to_sub[(size_t) fid] = (int32_t) i;
+        }
+    }
+
+    const int grp = g256 ? 256 : 128;
+    const int ngrp = n_in / grp;
+    const size_t scale_row_bytes = g256 ? (size_t) ngrp : (size_t) ngrp * sizeof(uint16_t);
+    const int64_t full_rows = (subset_ids_host != nullptr) ? (int64_t) w.rows : std::min<int64_t>(n_rows, w.rows);
+    constexpr int64_t kChunkRows = 8192;
+    const int64_t chunk_cap = std::min(kChunkRows, full_rows);
+
+    uint8_t* h_codes_chunk = nullptr;
+    uint8_t* h_scale_chunk = nullptr;
+    uint16_t* h_scale2_chunk = nullptr;
+    struct StagingGuard {
+        uint8_t*& c;
+        uint8_t*& s;
+        uint16_t*& s2;
+        ~StagingGuard() {
+            if (c != nullptr) { gpu::free(c); c = nullptr; }
+            if (s != nullptr) { gpu::free(s); s = nullptr; }
+            if (s2 != nullptr) { gpu::free(s2); s2 = nullptr; }
+        }
+    } guard{h_codes_chunk, h_scale_chunk, h_scale2_chunk};
+
+    if (!gpu::alloc_host(&h_codes_chunk, (size_t) chunk_cap * (size_t) n_in) ||
+        !gpu::alloc_host(&h_scale_chunk, (size_t) chunk_cap * scale_row_bytes) ||
+        (g256 && !gpu::alloc_host(&h_scale2_chunk, (size_t) chunk_cap * sizeof(uint16_t)))) {
+        err = "no pinned host memory for IQR draft sketch head staging";
+        return false;
+    }
+
+    const int threads = (int) std::clamp<unsigned>(std::thread::hardware_concurrency() / 2, 1u, 16u);
+    const int n_hw = n_in / 16;
+    const int n_groups = n_in / k::kSketchI1Group;
+    std::vector<uint16_t> h_codes(total_slots * (size_t) n_hw, 0);
+    std::vector<uint16_t> h_scales(total_slots * (size_t) (n_groups * 2), 0);
+    std::vector<uint16_t> h_res(total_slots, 0);
+
+    const auto* w_scale_u8 = static_cast<const uint8_t*>(w.scale);
+    const auto* w_scale2_u16 = static_cast<const uint16_t*>(w.scale2);
+
+    for (int64_t r0 = 0; r0 < full_rows; r0 += chunk_cap) {
+        const int64_t cnt = std::min(chunk_cap, full_rows - r0);
+        if (!gpu::copy_async(h_codes_chunk, w.codes + (size_t) r0 * (size_t) n_in, (size_t) cnt * (size_t) n_in, stream) ||
+            !gpu::copy_async(h_scale_chunk, w_scale_u8 + (size_t) r0 * scale_row_bytes, (size_t) cnt * scale_row_bytes, stream) ||
+            (g256 && !gpu::copy_async(h_scale2_chunk, w_scale2_u16 + (size_t) r0, (size_t) cnt * sizeof(uint16_t), stream)) ||
+            !(stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync())) {
+            err = "IQR draft sketch head chunk copy failed";
+            return false;
+        }
+        std::atomic<int64_t> next{0};
+        std::vector<std::thread> pool;
+        pool.reserve((size_t) threads);
+        for (int t = 0; t < threads; ++t) {
+            pool.emplace_back([&] {
+                std::vector<float> f((size_t) n_in);
+                constexpr int64_t kStep = 128;
+                for (int64_t i0 = next.fetch_add(kStep); i0 < cnt; i0 = next.fetch_add(kStep)) {
+                    const int64_t i1 = std::min(cnt, i0 + kStep);
+                    for (int64_t i = i0; i < i1; ++i) {
+                        const int64_t fr = r0 + i;
+                        const int64_t r = (subset_ids_host != nullptr) ? (int64_t) full_to_sub[(size_t) fr] : fr;
+                        if (r < 0 || r >= n_rows) continue;
+                        const auto* wr = reinterpret_cast<const int8_t*>(h_codes_chunk) + (size_t) i * (size_t) n_in;
+                        if (!g256) {
+                            const auto* sr = reinterpret_cast<const uint16_t*>(h_scale_chunk + (size_t) i * scale_row_bytes);
+                            for (int g = 0; g < ngrp; ++g) {
+                                const float sc = k::f32_from_bf16(sr[g]);
+                                const int k0 = g * 128;
+                                for (int j = 0; j < 128; ++j) f[(size_t) (k0 + j)] = (float) wr[k0 + j] * sc;
+                            }
+                        } else {
+                            const uint8_t* sr = h_scale_chunk + (size_t) i * scale_row_bytes;
+                            const float r_s2 = k::f32_from_bf16(h_scale2_chunk[i]);
+                            for (int g = 0; g < ngrp; ++g) {
+                                const float sc = (float) sr[g] * r_s2;
+                                const int k0 = g * 256;
+                                for (int j = 0; j < 256; ++j) f[(size_t) (k0 + j)] = (float) wr[k0 + j] * sc;
+                            }
+                        }
+                        const int64_t p = r & (k::kSketchStrata - 1);
+                        const int64_t idx = r / k::kSketchStrata;
+                        const size_t slot = (size_t) (p * stride + idx);
+                        uint16_t* dst_c = h_codes.data() + slot * (size_t) n_hw;
+                        uint16_t* dst_s = h_scales.data() + slot * (size_t) (n_groups * 2);
+                        double err2 = 0.0;
+                        for (int g = 0; g < n_groups; ++g) {
+                            const float* fg = f.data() + (size_t) g * k::kSketchI1Group;
+                            float sum = 0.0f;
+                            for (int j = 0; j < k::kSketchI1Group; ++j) sum += fg[j];
+                            const float mean = sum * (1.0f / (float) k::kSketchI1Group);
+                            float abs_sum = 0.0f;
+                            for (int j = 0; j < k::kSketchI1Group; ++j) abs_sum += std::fabs(fg[j] - mean);
+                            const float scale = abs_sum * (1.0f / (float) k::kSketchI1Group);
+                            const uint16_t hm = float_to_fp16_rne(mean);
+                            const uint16_t hs = float_to_fp16_rne(scale);
+                            dst_s[(size_t) g * 2 + 0] = hm;
+                            dst_s[(size_t) g * 2 + 1] = hs;
+                            const float fm = fp16_to_float(hm);
+                            const float fs = fp16_to_float(hs);
+                            for (int hw = 0; hw < 8; ++hw) {
+                                uint16_t bits = 0;
+                                const float* xw = fg + (size_t) hw * 16;
+                                for (int b = 0; b < 16; ++b) {
+                                    const bool pos_bit = xw[b] >= mean;
+                                    if (pos_bit) bits |= (uint16_t) (1u << b);
+                                    const double diff = (double) xw[b] - (double) (fm + (pos_bit ? fs : -fs));
+                                    err2 += diff * diff;
+                                }
+                                dst_c[(size_t) g * 8 + (size_t) hw] = bits;
+                            }
+                        }
+                        h_res[slot] = float_to_fp16_ceil((float) std::sqrt(std::max(0.0, err2)));
+                    }
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+    }
+
+    if (h_codes_chunk != nullptr) { gpu::free(h_codes_chunk); h_codes_chunk = nullptr; }
+    if (h_scale_chunk != nullptr) { gpu::free(h_scale_chunk); h_scale_chunk = nullptr; }
+    if (h_scale2_chunk != nullptr) { gpu::free(h_scale2_chunk); h_scale2_chunk = nullptr; }
+
+    const size_t codes_bytes = h_codes.size() * sizeof(uint16_t);
+    const size_t scales_bytes = h_scales.size() * sizeof(uint16_t);
+    const size_t scores_bytes = total_slots * sizeof(float);
+    const size_t cand_bytes = (size_t) n_cand * sizeof(int32_t);
+    const size_t cand_rows_bytes = 256u;  // unused when ExactIndexed handles verification
+    const size_t cand_y_bytes = (size_t) n_cand * sizeof(float);
+    const size_t norms_f16_bytes = total_slots * sizeof(uint16_t);
+    const bool alloc_ok =
+        gpu::alloc_device(&codes_i1_, codes_bytes) && gpu::alloc_device(&scales_i1_, scales_bytes) &&
+        gpu::alloc_device(&res_norm_f16_, norms_f16_bytes) && gpu::alloc_device(&norms_, 2 * sizeof(float)) &&
+        gpu::alloc_device(&stratum_scores_, scores_bytes) && gpu::alloc_device(&cand_, cand_bytes) &&
+        gpu::alloc_device(&cand_rows_, cand_rows_bytes) && gpu::alloc_device(&cand_y_, cand_y_bytes) &&
+        gpu::alloc_device(&part_bounds_, (size_t) k::kSketchStrata * sizeof(float)) &&
+        gpu::alloc_device(&certified_, sizeof(int32_t)) &&
+        gpu::copy(codes_i1_, h_codes.data(), codes_bytes) &&
+        gpu::copy(scales_i1_, h_scales.data(), scales_bytes) &&
+        gpu::copy(res_norm_f16_, h_res.data(), norms_f16_bytes);
+    if (!alloc_ok) {
+        err = "no VRAM for the IQR draft sketch head";
+        return false;
+    }
+    bytes_ = codes_bytes + scales_bytes + norms_f16_bytes + 2 * sizeof(float) + scores_bytes + cand_bytes +
+             cand_rows_bytes + cand_y_bytes + (size_t) k::kSketchStrata * sizeof(float) + sizeof(int32_t);
+    n_rows_ = n_rows;
+    stride_ = stride;
+    n_in_ = n_in;
+    rank_ = 0;
+    k_per_stratum_ = kp;
+    n_cand_ = n_cand;
+    exact_row_bytes_ = 0;
     use_i1_ = true;
     return true;
 }

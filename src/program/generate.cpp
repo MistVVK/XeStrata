@@ -105,6 +105,7 @@
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the engine's part (kva_engine)
 #include "strata/prefill/share_rules.hpp"
 #include "strata/core/native_dense.hpp"
+#include "strata/core/mix_loader.hpp"
 #include "strata/program/plain_generate.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/spec/ngram_chain.hpp"
@@ -2054,7 +2055,7 @@ int check_model(const std::string& gguf) {
         std::printf("{\"ok\":true,\"arch\":\"suzume\",\"experts\":[],\"ple\":\"\",\"problems\":[]}\n");
         return 0;
     }
-    if (strata::rad::RadReader::probe(gguf)) {
+    if (strata::rad::RadReader::probe(gguf) || strata::rad::RadReader::probe_mix(gguf)) {
         strata::rad::RadReader rd;
         std::string rerr;
         if (!rd.open(gguf, rerr)) {
@@ -3633,7 +3634,16 @@ int main(int argc, char** argv) {
         (o.mtp_max_t == 0 || o.mtp_max_t > (int) strata::kernels::kVerifyNarrowT))
         o.mtp_max_t = strata::kernels::kVerifyNarrowT;
     strata::core::layer_set_shared_early(!o.shared_late);
-    if (!o.native_preset.empty()) {
+    const bool is_mix = !o.native_preset.empty() && strata::rad::RadReader::probe_mix(o.native_preset);
+    if (is_mix) {
+        if (!o.no_ple && o.ple_gguf.empty()) {
+            std::fprintf(stderr, "xestrata generate: --native MIX1 requires --ple-gguf (or --no-ple for ablation)\n");
+            return 2;
+        }
+        o.stream_token = true;
+        o.expert_cache = 0;
+        o.no_pool = true;
+    } else if (!o.native_preset.empty()) {
         // every shard of --native's model, once: a missing shard is an error that names it (upstream 02cfe36; the
         // shards used to be skipped silently when one could not be opened)
         std::vector<std::string> native_shards;
@@ -3792,7 +3802,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--native-head-gguf requires --stream-token\n");
         return 2;
     }
-    if (!strata::core::dense_nq_init(o.pack, err)) {
+    if (!is_mix && !strata::core::dense_nq_init(o.pack, err)) {
         std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
         return 1;
     }
@@ -3807,7 +3817,29 @@ int main(int argc, char** argv) {
     double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
     bool has_gguf_ple_consts = false;
     strata::kernels::PleConsts gguf_ple_consts = strata::kernels::ple_artifact_consts();
-    if (!o.native_preset.empty()) {
+    if (is_mix) {
+        if (!o.ple_gguf.empty()) {
+            try {
+                strata::GgufFile ext_ple(o.ple_gguf);
+                std::string ext_err;
+                if (strata::kernels::ple_consts_from_gguf(ext_ple, gguf_ple_consts, ext_err))
+                    has_gguf_ple_consts = true;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "xestrata generate: reading PLE metadata from %s: %s\n",
+                             o.ple_gguf.c_str(), e.what());
+                return 1;
+            }
+        }
+        int64_t mix_vocab = 0;
+        std::string mix_err;
+        if (!strata::core::MixLoader::read_geometry(o.native_preset, g, mix_vocab, gguf_ple_consts,
+                                                    has_gguf_ple_consts, mix_err)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", mix_err.c_str());
+            return 1;
+        }
+        K = g.n_expert_used;
+        gguf_rope_base = 10000000.0;
+    } else if (!o.native_preset.empty()) {
         try {
             strata::GgufFile model_gguf(o.native_preset);
             strata::ModelSpec spec;
@@ -3847,7 +3879,7 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
-    {
+    if (!is_mix) {
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g.n_layers, g.n_expert, err, g.n_embd, g.n_ff)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
@@ -3858,7 +3890,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    const bool native_pack = !is_mix && strata::kernels::cpu::expert_layout().native;
     if (o.expert_cache_remote[0] > 0) {
         // Keep CUDA1's proven startup order: initialise its context before
         // allocating GPU0 weights or mapping the large host expert arena.
@@ -4049,8 +4081,8 @@ int main(int argc, char** argv) {
                                  "to keep the copies in line)\n", link_gbps);
         }
     }
-    // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
-    if (!native_pack) {
+    // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack or MIX1 runs on AVX2 CPUs as well
+    if (!is_mix && !native_pack) {
         // #2347 (upstream ed7c7f33): an i-quant or Unsloth pack IS a native pack and runs on an AVX2 CPU.  This
         // refusal is the canonical Q2_0 pack's, reached when the --pack folder has no native_experts.txt - a
         // hand-written config pointing --pack at the wrong folder reads as "this CPU is too old".  Say so before the
@@ -4843,28 +4875,30 @@ int main(int argc, char** argv) {
     // the arena and loaded beside it, so that when NativeDense chooses their Q8_0 read their BF16 (1.17 GiB with
     // IQ3_XXS, against 0.62 GiB of Q8_0) goes back to the expert cache.
     std::set<std::string> hc_side, hc_others;
-    const bool hc_side_on = split_devs.empty() && !o.keep_canonical && !o.native_dense_gguf.empty() &&
+    const bool hc_side_on = !is_mix && split_devs.empty() && !o.keep_canonical && !o.native_dense_gguf.empty() &&
                             strata::core::NativeDense::hc_q8_wanted() &&
                             strata::core::NativeDense::hc_side_names(o.pack, hc_side, hc_others, err) &&
                             !hc_side.empty();
     if (hc_side_on) skip.insert(hc_side.begin(), hc_side.end());
     uint64_t pool_bytes = 0;
-    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-        std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-        return 1;
-    }
     void* arena = nullptr;
-    if (!strata::gpu::alloc_device(&arena, pool_bytes)) {
-        // #486 (upstream bd649ac): the arena is the first large allocation and its size does not depend on the
-        // context, so what is missing is held by something else: say how much was free
-        size_t free_b = 0, total_b = 0;
-        strata::gpu::mem_info(&free_b, &total_b);
-        std::fprintf(stderr, "xestrata generate: device allocation of %llu bytes for the weight arena failed (%s): %llu "
-                             "MiB of %llu MiB VRAM free on this GPU. The arena is allocated first, before the KV and "
-                             "expert caches: another program (or an engine that is still exiting) holds the rest\n",
-                     (unsigned long long) pool_bytes, strata::gpu::last_error(), (unsigned long long) (free_b >> 20),
-                     (unsigned long long) (total_b >> 20));
-        return 1;
+    if (!is_mix) {
+        if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (!strata::gpu::alloc_device(&arena, pool_bytes)) {
+            // #486 (upstream bd649ac): the arena is the first large allocation and its size does not depend on the
+            // context, so what is missing is held by something else: say how much was free
+            size_t free_b = 0, total_b = 0;
+            strata::gpu::mem_info(&free_b, &total_b);
+            std::fprintf(stderr, "xestrata generate: device allocation of %llu bytes for the weight arena failed (%s): %llu "
+                                 "MiB of %llu MiB VRAM free on this GPU. The arena is allocated first, before the KV and "
+                                 "expert caches: another program (or an engine that is still exiting) holds the rest\n",
+                         (unsigned long long) pool_bytes, strata::gpu::last_error(), (unsigned long long) (free_b >> 20),
+                         (unsigned long long) (total_b >> 20));
+            return 1;
+        }
     }
     mem_mark("the GPU context and the weight arena");
     auto load_t0 = std::chrono::steady_clock::now();
@@ -4875,13 +4909,48 @@ int main(int argc, char** argv) {
         return s;
     };
     strata::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-        std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-        return 1;
+    strata::core::MixLoader mix_loader;
+    if (is_mix) {
+        size_t free_b = 0, total_b = 0;
+        strata::gpu::mem_info(&free_b, &total_b);
+        const uint64_t sess_est = strata::core::session_bytes(g, o.max_context, K);
+        // MIX1 runs in-register trellis MoE (no FP16 expert dequant ring) and sub-batches prefill MoE scratch when
+        // VRAM is tight, so 12 GB GPUs can keep all experts resident and shrink prefill chunk only if needed.
+        const uint64_t draft_est =
+            (!o.mtp.empty() || !o.draft.empty() || !o.draft_model.empty()) ? (384ull << 20) : 0ull;
+        const int64_t pf_plan_chunk = o.prefill_chunk > 0 ? std::min<int64_t>(o.prefill_chunk, 1024) : 0;
+        const uint64_t pf_est = pf_plan_chunk > 0
+                                    ? (uint64_t) (128 + pf_plan_chunk * 160 / 1024) << 20
+                                    : (96ull << 20);
+        const uint64_t base_res =
+            o.vram_reserve_given
+                ? ((uint64_t) std::max(0, o.vram_reserve_mib) << 20)
+                : ((uint64_t) std::min(std::max(224, o.vram_reserve_mib), 224) << 20);
+        const uint64_t reserve_b = base_res + sess_est + pf_est + draft_est;
+        const uint64_t mix_budget = free_b > reserve_b ? (free_b - reserve_b) : 0u;
+        if (!mix_loader.open_and_load(o.native_preset, wt, nullptr, g, gguf_ple_consts, has_gguf_ple_consts,
+                                      mix_budget, err)) {
+            std::fprintf(stderr, "xestrata generate: MIX1 load failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr,
+                     "xestrata generate: MIX1 loaded from %s in %.1f s (VRAM %.2f GiB: plain %.0f MiB, "
+                     "dense/embed/head %.0f MiB, MoE %.2f GiB [%zu/%zu experts GPU, %zu CPU %.2f GiB])\n",
+                     o.native_preset.c_str(), load_s(), (double) mix_loader.total_vram_bytes() / 1073741824.0,
+                     (double) mix_loader.plain_vram_bytes() / 1048576.0,
+                     (double) mix_loader.dense_vram_bytes() / 1048576.0,
+                     (double) mix_loader.moe_vram_bytes() / 1073741824.0, mix_loader.gpu_expert_count(),
+                     mix_loader.total_expert_count(), mix_loader.cpu_expert_count(),
+                     (double) mix_loader.moe_cpu_bytes() / 1073741824.0);
+    } else {
+        if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "xestrata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
+                             "skipped: served natively)\n",
+                     (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
     }
-    std::fprintf(stderr, "xestrata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
-                         "skipped: served natively)\n",
-                 (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
     mem_mark("the pack weights");
     strata::core::WeightTable hc_wt;
     void* hc_arena = nullptr;
@@ -5972,7 +6041,12 @@ int main(int argc, char** argv) {
     bool static_selected = static_mode == 1;
     int block_selected = strata::core::wide_window() == strata::core::WideWindow::On ? 1 : 0;
     strata::core::NativeHead native_head;
-    if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+    if (is_mix) {
+        if (!wo->iq || !native_head.load_iqr(*wo->iq, wo->bytes, err)) {
+            std::fprintf(stderr, "xestrata generate: MIX1 head: %s\n", err.c_str());
+            return 1;
+        }
+    } else if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_gguf, g.n_embd, n_vocab, err)) {
             std::fprintf(stderr, "xestrata generate: %s%s\n", err.c_str(), vram_free_note().c_str());
@@ -6286,7 +6360,7 @@ int main(int argc, char** argv) {
     // before the first start) is, and a start without the room does not share it.
     const bool shared_empty = !o.shared_expert_arena.empty() &&
                               !strata::core::PinnedArena::shared_filled(o.shared_expert_arena);
-    if (!o.mmap_experts && !o.stream_experts && (o.shared_expert_arena.empty() || shared_empty) &&
+    if (!is_mix && !o.mmap_experts && !o.stream_experts && (o.shared_expert_arena.empty() || shared_empty) &&
         !(native_pack && !std::ifstream(o.pack + (strata::kernels::cpu::expert_layout().mixed() ? "/experts.v2.bin" : "/experts.bin"), std::ios::binary) && o.native_preset.empty())) {
         const char* keep = strata::env_get("ARENA_LOW_RAM");
         strata::core::detail::HostMemory hm;
@@ -6337,7 +6411,9 @@ int main(int argc, char** argv) {
             }
         }
     }
-    if (o.stream_experts) {
+    if (is_mix) {
+        // MIX1 experts live inside MixLoader (GPU VRAM buckets + automatic CPU RAM overflow).
+    } else if (o.stream_experts) {
         if (!native_pack || o.native_preset.empty()) {
             std::fprintf(stderr, "xestrata generate: --stream-experts needs a native (IQ) pack and --native SHARD1\n");
             return 2;
@@ -6990,7 +7066,7 @@ int main(int argc, char** argv) {
     }
     // the speculative loop and the serve path read the residency table, which an empty cache does not have: say so now,
     // before a long prompt is read for nothing (an 8 GB card at a 262K context, its KV cache in VRAM: four minutes)
-    if (o.spec > 0 && o.expert_cache == 0) {
+    if (!is_mix && o.spec > 0 && o.expert_cache == 0) {
         std::fprintf(stderr, "xestrata generate: --spec %d needs an expert cache, and this card has no VRAM left for one "
                              "(see above): stopping before the prompt\n", o.spec);
         return 2;
@@ -7442,6 +7518,7 @@ int main(int argc, char** argv) {
     int64_t gpu_held_now = 0;
     bool gpu_holds_all = false;
     auto count_gpu_held = [&]() -> int64_t {
+        if (is_mix) return (int64_t) mix_loader.gpu_expert_count();
         int64_t held = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const int st = multi_gpu ? stage_of(l) : 0;
@@ -7648,8 +7725,8 @@ int main(int argc, char** argv) {
 
     // ---- the graphs
     strata::core::SessionGraphs gr;
-    bool graph_fallback = false;
-    if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
+    bool graph_fallback = is_mix;
+    if (!o.no_capture && !native_pack && !is_mix) {   // plan v0.3 P6: a native pack runs verify windows only
         bool cap_ok = false;
         try {
             cap_ok = strata::core::session_capture(wt, g, ss, d_parts, gr, err, /*split=*/o.gpu_stages);
@@ -8624,7 +8701,7 @@ int main(int argc, char** argv) {
                      (long long) resident);
     }
     if (!o.no_capture && !graph_fallback && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
-        (hit_fn == nullptr || thits.on()) && !native_pack) {
+        (hit_fn == nullptr || thits.on()) && !native_pack && !is_mix) {
         bool tg_ok = false;
         try {
             tg_ok = strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss,
@@ -9080,7 +9157,7 @@ int main(int argc, char** argv) {
     const int win_rows = std::max({(int) strata::kernels::kVerifyNarrowT, o.spec, batch_mtp ? batch_rows : o.batch});
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
-            (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
+            (graph_hits && !is_mix && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "xestrata serve: needs --spec T and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
@@ -9245,6 +9322,23 @@ int main(int argc, char** argv) {
         // a DFlash2 measured at the start: the measurement's short prompts need a small staging; the window's 2048
         // rows are taken only if it stays
         else if (df2_deferred && !dfly2_mode) sp.set_taps(df2_shape.taps, 0, kProbeTapRows);
+        if (is_mix) {
+            sp.set_mix_loader(&mix_loader);
+            if (borrow == nullptr && o.prefill_chunk > 256) {
+                size_t fb = 0, tb = 0;
+                if (strata::gpu::mem_info(&fb, &tb)) {
+                    int64_t ch = o.prefill_chunk;
+                    const uint64_t keep = mix_loader.cpu_expert_count() > 0 ? (224ull << 20) : (96ull << 20);
+                    while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch) + keep > fb) ch /= 2;
+                    if (ch != o.prefill_chunk) {
+                        std::fprintf(stderr,
+                                     "xestrata serve: MIX1 prefill chunk %lld -> %lld to fit free VRAM (%llu MiB)\n",
+                                     (long long) o.prefill_chunk, (long long) ch, (unsigned long long) (fb >> 20));
+                        o.prefill_chunk = ch;
+                    }
+                }
+            }
+        }
         if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes)) {
             std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
             if (err.find("fit") != std::string::npos)   // #85: say what frees VRAM
@@ -9504,7 +9598,7 @@ int main(int argc, char** argv) {
         }
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp: slot rotation makes many layouts (LRU)
         // When every expert is resident in VRAM, the adaptive tier cannot swap any slot, so the resident graph stays valid.
-        if (adapt_device_table_lags() && (int64_t) xcache.slots() < (int64_t) g.n_layers * g.n_expert)
+        if (!is_mix && adapt_device_table_lags() && (int64_t) xcache.slots() < (int64_t) g.n_layers * g.n_expert)
             ver.set_always_publish(true);
         if (df2_loaded) {
             if (dfly2_mode) ver.set_qsa_sel_taps(dfly2.target_kv_layers());
@@ -9537,6 +9631,7 @@ int main(int argc, char** argv) {
             park_head = larger > o.prefill_chunk;
         }
         mtp.set_parkable_head(park_head);
+        if (is_mix) ver.set_mix_loader(&mix_loader);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
                       batch_mtp ? batch_rows : std::max(o.spec, o.batch), err) ||
             (use_mtp &&
@@ -10503,8 +10598,10 @@ int main(int argc, char** argv) {
             // A layer split is fine: each stage skips by itself; so is a helper GPU, whose experts are computed there and
             // only the misses it does not hold are skipped (#53).
             const bool tail_auto = strata::core::tail_skip_auto();
-            const bool all_experts_resident = !host_res.empty() &&
-                std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+            const bool all_experts_resident = is_mix
+                ? mix_loader.all_gpu_resident()
+                : (!host_res.empty() &&
+                   std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }));
             // #1884 (upstream 6ab541f6): with nearly every expert in the GPU cache the few misses are cheap and the skip
             // costs more draft acceptance than it saves (upstream: V100 32 GB, Coder IQ1_M, 94.8% cached, -1..2% decode).
             // STRATA_TAIL_SKIP_MAX_CACHED=<percent> (default 90) moves the line of auto; 101 = never.
@@ -10546,7 +10643,7 @@ int main(int argc, char** argv) {
                                      "quality drops (at rank 4 they drift 3 to 4 times as far as at 7)\n",
                              strata::core::tail_skip_rank());
         }
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (!is_mix && o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         setup_adapt_fetch(drive.d, host_res, g.n_layers, g.n_expert, xcache.slots(), ver.plan_sink(),
                           !multi_gpu && !pipe && !o.adapt_async && o.batch <= 0 && !src.complement_ready(),
                           "xestrata serve");
@@ -11587,7 +11684,7 @@ int main(int argc, char** argv) {
             };
         }
         {
-            const bool want_arms = probe_ok && !o.native_head_gguf.empty() &&
+            const bool want_arms = probe_ok && (is_mix || !o.native_head_gguf.empty()) &&
                 (o.draft == "auto" || o.spec_auto || (df2_loaded && static_mode < 0 && static_drafter.loaded()) ||
                  (df2_loaded && !dfly2_mode && S >= strata::kernels::kWindowMaxT && strata::core::wide_window() == strata::core::WideWindow::Auto));
             if (df2_deferred && want_arms) {
@@ -11734,8 +11831,23 @@ int main(int argc, char** argv) {
             std::vector<int32_t> prompt;
             if (probe_arms.size() >= 2) {
                 try {
-                    const strata::GgufFile vf(o.native_head_gguf);
-                    prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
+                    if (is_mix) {
+                        strata::rad::RadReader rd;
+                        std::string rerr;
+                        if (rd.open(o.native_preset, rerr) && rd.vocab()) {
+                            const auto& v = rd.vocab();
+                            std::vector<std::string> toks;
+                            toks.reserve(v.hdr->n_tokens);
+                            for (uint32_t i = 0; i < v.hdr->n_tokens; ++i) toks.emplace_back(rd.str(v.tok_text[i]));
+                            prompt = strata::spec::probe_prompt(toks);
+                        } else {
+                            std::fprintf(stderr, "xestrata serve: the drafters are not measured (MIX1 vocab: %s)\n",
+                                         rerr.c_str());
+                        }
+                    } else {
+                        const strata::GgufFile vf(o.native_head_gguf);
+                        prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
+                    }
                 } catch (const std::exception& ex) {
                     std::fprintf(stderr, "xestrata serve: the drafters are not measured (the vocabulary: %s)\n", ex.what());
                 }
@@ -17311,6 +17423,23 @@ int main(int argc, char** argv) {
             arm_share_rule(link_gbps, g, (int64_t) xcache.slots(), pool.workers(), "generate");
         }
         if (df2_loaded && !dfly2_mode) prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, (int64_t) o.tokens.size() - 2047), 2048);
+        if (is_mix) {
+            prefill.set_mix_loader(&mix_loader);
+            if (borrow == nullptr && o.prefill_chunk > 256) {
+                size_t fb = 0, tb = 0;
+                if (strata::gpu::mem_info(&fb, &tb)) {
+                    int64_t ch = o.prefill_chunk;
+                    const uint64_t keep = mix_loader.cpu_expert_count() > 0 ? (224ull << 20) : (96ull << 20);
+                    while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch) + keep > fb) ch /= 2;
+                    if (ch != o.prefill_chunk) {
+                        std::fprintf(stderr,
+                                     "xestrata generate: MIX1 prefill chunk %lld -> %lld to fit free VRAM (%llu MiB)\n",
+                                     (long long) o.prefill_chunk, (long long) ch, (unsigned long long) (fb >> 20));
+                        o.prefill_chunk = ch;
+                    }
+                }
+            }
+        }
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -17556,6 +17685,65 @@ int main(int argc, char** argv) {
         drive.d.failed = false;
         err.clear();
         auto run_eager_step = [&](int64_t step_pos) -> bool {
+            if (is_mix) {
+                if (layer_stage != nullptr) {
+                    const size_t rn = (size_t) g.hc * (size_t) g.n_embd;
+                    if (!strata::gpu::copy_async(layer_stage, ss.R, rn * sizeof(float), main_cs)) {
+                        err = std::string("mix decode: dump input residual: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                }
+                const uint64_t gdn_stride =
+                    (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                    (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+                int64_t qsa_index = 0;
+                int64_t gdn_index = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const bool qsa = strata::core::is_qsa_layer(g, l);
+                    if (!qsa) {
+                        ss.gdn.state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_stride;
+                        ss.gdn.conv_state = ss.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        ++gdn_index;
+                    }
+                    const strata::core::QsaState& qst = qsa ? ss.qsa_states[qsa_index] : ss.qsa_states[ss.qsa_primary()];
+                    err.clear();
+                    if (!strata::core::block_layer_pre(wt, g, l, step_pos, /*pos_base=*/0, ss.gdn, qst, ss.qsa_bufs,
+                                                       ss.moe, ss.k, ss.block, main_cs, err, /*db=*/nullptr,
+                                                       ss.ple.ready() ? &ss.ple : nullptr)) {
+                        err.insert(0, "mix decode: pre layer " + std::to_string(l) + ": ");
+                        return false;
+                    }
+                    if (o.shared_late && !strata::core::moe_shared(wt, g, l, ss.moe, ss.block.mixed, main_cs, err)) {
+                        err.insert(0, "mix decode: shared layer " + std::to_string(l) + ": ");
+                        return false;
+                    }
+                    if (!mix_loader.run_moe(l, ss.block.mixed, ss.moe.ids, ss.moe.weights, 1, ss.k,
+                                            ss.block.block_out, ss.moe.shared, nullptr, main_cs, err)) {
+                        err.insert(0, "mix decode: moe layer " + std::to_string(l) + ": ");
+                        return false;
+                    }
+                    if (!strata::core::block_layer_post(wt, g, l, ss.k, ss.moe, ss.block, /*parts=*/nullptr, main_cs,
+                                                        err)) {
+                        err.insert(0, "mix decode: post layer " + std::to_string(l) + ": ");
+                        return false;
+                    }
+                    if (layer_stage != nullptr) {
+                        const size_t rn = (size_t) g.hc * (size_t) g.n_embd;
+                        if (!strata::gpu::copy_async(layer_stage + (size_t) (l + 1) * rn, ss.R, rn * sizeof(float),
+                                                     main_cs)) {
+                            err = std::string("mix decode: dump layer ") + std::to_string(l) + ": " +
+                                  strata::gpu::last_error();
+                            return false;
+                        }
+                    }
+                    if (qsa) ++qsa_index;
+                }
+                if (!strata::gpu::stream_sync(main_cs)) {
+                    err = std::string("mix decode: final sync: ") + strata::gpu::last_error();
+                    return false;
+                }
+                return true;
+            }
             if (pool_fn == nullptr && hit_fn == nullptr && layer_stage == nullptr) {
                 return strata::core::session_token(wt, g, step_pos, /*pos_base=*/0, ss, d_parts, main_cs,
                                                    o.sync_every_layer, err);
@@ -17878,7 +18066,7 @@ int main(int argc, char** argv) {
         // --spec-follow: the run ends with the continuation
         const int64_t max_new = follow.empty() ? o.max_new : std::min<int64_t>(o.max_new, (int64_t) follow.size());
         int64_t follow_differ = 0, follow_emitted = 0;
-        if (thits.d_res == nullptr) {
+        if (!is_mix && thits.d_res == nullptr) {
             std::fprintf(stderr, "xestrata generate: --spec needs the device residency table (--expert-profile, "
                                  "--expert-cache and the token graph)\n");
             return 2;
@@ -17893,12 +18081,13 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         vh.h_res = host_res.empty() ? nullptr : host_res.data();   // every expert resident: windows without the host
         // When every expert is resident in VRAM, the adaptive tier cannot swap any slot, so the resident graph stays valid.
-        if (adapt_device_table_lags() && (int64_t) xcache.slots() < (int64_t) g.n_layers * g.n_expert)
+        if (!is_mix && adapt_device_table_lags() && (int64_t) xcache.slots() < (int64_t) g.n_layers * g.n_expert)
             ver.set_always_publish(true);
         if (df2_loaded) {
             if (dfly2_mode) ver.set_qsa_sel_taps(dfly2.target_kv_layers());
             else ver.set_taps(df2.tap_layers());
         }
+        if (is_mix) ver.set_mix_loader(&mix_loader);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
@@ -17999,7 +18188,7 @@ int main(int argc, char** argv) {
         const double per_expert_ms = pcie_split.c > 0.0 ? std::max(0.0, pcie_split.c - pcie_split.q) : 0.04;
         pcie_move_if_pays(drive.d, ver.fetch_branch(), saved_prefill_stats, host_res, o.spec);
         const int64_t pcie0 = drive.d.pcie_experts;
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (!is_mix && o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         setup_adapt_fetch(drive.d, host_res, g.n_layers, g.n_expert, xcache.slots(), ver.plan_sink(),
                           !multi_gpu && !src.complement_ready(), "xestrata generate");
         {
@@ -19185,7 +19374,7 @@ int main(int argc, char** argv) {
             std::printf("%-24s   wait-park %.3f  drain %.3f  re-park %.3f  ms/token\n",
                         "  pool phases", wp / per, dr / per, rp / per);
         }
-        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
+        std::printf("%-24s %lld blobs read\n", "  expert blobs", srcp ? (long long) srcp->reads() : 0ll);
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
             std::printf("  CUDA%d experts           %lld routed entries computed\n",
                         r + 1, (long long) remote_experts[(size_t) r].computed());
@@ -19252,6 +19441,7 @@ int main(int argc, char** argv) {
     strata::core::session_release(ss);
     strata::gpu::free(sbuf);
     strata::gpu::free(arena);
+    mix_loader.release_all();
     strata::kernels::flash_loop::free();
     return 0;
 }

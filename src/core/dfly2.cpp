@@ -10,6 +10,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/dfly2.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/iqr.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -741,6 +742,89 @@ bool Dfly2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const Nat
     embed_ = [wtp, gp](const int32_t* tok, int n, float* out, void* s, std::string& e) {
         return ::strata::core::embed_rows(*wtp, *gp, tok, 0, n, out, s, e);
     };
+    if (head->iqr_weight() != nullptr) {
+        const auto* iq_w = head->iqr_weight();
+        native_head_ = head;
+        head_w_ = nullptr;
+        dvocab_ = nullptr;
+        head_type_ = -1;
+        head_is_full_vocab_ = false;
+        n_dvocab_ = iq_w->rows;
+        raw_head_logits_ = [head](const float* x, float* logits, void* s) {
+            std::string head_err;
+            if (!head->run(x, logits, s, head_err)) {
+                throw std::runtime_error(head_err.empty() ? "dfly2: IQR head projection failed" : head_err);
+            }
+        };
+        if (logits_ == nullptr) {
+            if (!strata::gpu::alloc_device(&logits_, (size_t) iq_w->rows * sizeof(float))) {
+                err = "dfly2: failed to allocate single-slot logits";
+                return false;
+            }
+            vram_ += (uint64_t) iq_w->rows * sizeof(float);
+        }
+        const int sk_mode = DraftHeadSketch::env_mode();
+        if (sk_mode != 0 && iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8) {
+            bool has_sub = false;
+            if (!vocab_file.empty() && DraftSubset::file_tokens(vocab_file) > 0) {
+                auto sub = std::make_unique<DraftSubset>();
+                if (sub->load_ids(vocab_file, iq_w->rows, "xestrata dfly2", err) && sub->size() > 0 &&
+                    sub->size() <= iq_w->rows) {
+                    dvocab_ = sub->ids_device();
+                    n_dvocab_ = sub->size();
+                    vram_ += sub->bytes();
+                    subset_ = std::move(sub);
+                    has_sub = true;
+                } else {
+                    err.clear();
+                }
+            }
+            if (sk_mode == 1 || n_dvocab_ >= DraftHeadSketch::kMinVocab) {
+                std::string sk_err;
+                auto sk = std::make_shared<DraftHeadSketch>();
+                const int32_t* sub_host = has_sub ? subset_->ids().data() : nullptr;
+                if (sk->build_from_iqr(*iq_w, sub_host, n_dvocab_, cs_, sk_err)) {
+                    using namespace strata::kernels;
+                    const DraftHeadSketch::Exact exact_fn{};
+                    const DraftHeadSketch::ExactIndexed exact_idx = [this, iq_w](const uint8_t*, const int32_t* cand,
+                                                                                 const int32_t* vmap, int n, float* y,
+                                                                                 void* s) {
+                        iqr::logits_i8_indexed(*iq_w, hc_delta_, cand, vmap, n, y, s);
+                        return true;
+                    };
+                    const auto full_greedy = [this, iq_w](int32_t* out_id, float* out_p, void* s) {
+                        raw_head_logits_(hc_delta_, logits_, s);
+                        SamplerParams sp;
+                        sp.greedy = true;
+                        sp.temperature = 0.0f;
+                        sample_tokens(logits_, 1, iq_w->rows, nullptr, 0, sp, out_id, s);
+                        row_top_prob(logits_, 1, iq_w->rows, out_id, out_p, s);
+                    };
+                    if (strata::gpu::memset(hc_delta_, 0, (size_t) shape_.hidden * sizeof(float)) &&
+                        sk->choose(hc_delta_, nullptr, exact_fn, full_greedy, dvocab_, d_toks_, d_probs_, cs_,
+                                   "xestrata dfly2", has_sub, exact_idx)) {
+                        sketch_ = sk;
+                        head_is_full_vocab_ = has_sub;
+                        vram_ += sk->bytes();
+                    }
+                } else {
+                    std::fprintf(stderr, "xestrata dfly2: IQR draft sketch head skipped (%s)\n",
+                                 sk_err.empty() ? "build" : sk_err.c_str());
+                }
+            }
+            if (!sketch_ && has_sub) {
+                vram_ -= subset_->bytes();
+                subset_.reset();
+                dvocab_ = nullptr;
+                n_dvocab_ = iq_w->rows;
+            }
+        }
+        bound_ = true;
+        std::fprintf(stderr, "xestrata dfly2: bound %lld-token IQR head%s, total %.1f MiB VRAM\n",
+                     (long long) n_dvocab_, sketch_ ? (head_is_full_vocab_ ? " (sketch, direct gather)" : " (sketch)") : "",
+                     (double) vram_ / 1048576.0);
+        return true;
+    }
     raw_head_logits_ = nullptr;
     native_head_ = head;
     head_type_ = head->type();
@@ -886,6 +970,18 @@ void Dfly2Drafter::pick_slot_token(const float* h_corr, int32_t* d_tok_out, floa
                                    int32_t* m_tok_out, float* m_prob_out) const {
     using namespace strata::kernels;
     const int N = shape_.hidden;
+    if (sketch_ && native_head_ != nullptr && native_head_->iqr_weight() != nullptr) {
+        const auto* iq_w = native_head_->iqr_weight();
+        const DraftHeadSketch::Exact exact_fn{};
+        const DraftHeadSketch::ExactIndexed exact_idx = [iq_w, h_corr](const uint8_t*, const int32_t* cand,
+                                                                       const int32_t* vmap, int n, float* y, void* s) {
+            iqr::logits_i8_indexed(*iq_w, h_corr, cand, vmap, n, y, s);
+            return true;
+        };
+        sketch_->greedy_pick(h_corr, nullptr, exact_fn, dvocab_, d_tok_out, d_prob_out, cs_, false,
+                             head_is_full_vocab_, exact_idx, m_tok_out, m_prob_out);
+        return;
+    }
     if (raw_head_logits_) {
         raw_head_logits_(h_corr, logits_, cs_);
         SamplerParams sp;
