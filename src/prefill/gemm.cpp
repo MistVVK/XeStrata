@@ -665,12 +665,14 @@ void Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems)
     external_ = true;
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
+    iqr_cache_.valid = false;
 }
 
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems) {
     if (scratch_ != nullptr && (scratch_ != scratch || scratch_elems_ != scratch_elems)) core::graph_epoch_bump();
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
+    iqr_cache_.valid = false;
 }
 
 
@@ -681,6 +683,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
         return false;
     }
     scratch_elems_ = scratch_elems;
+    iqr_cache_.valid = false;
     return true;
 }
 
@@ -777,6 +780,7 @@ bool Gemm::iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, Ac
     const int64_t fit = scratch_elems_ / x.cols;
     const int64_t tile = fit >= y.cols ? y.cols : (fit & ~15LL);
     if (!k::xmx_gemm_ok(in, scratch_, out, tile, x.cols, y.ld_elems) || y.cols % 16 != 0) return false;
+    iqr_cache_.valid = false;
     const float* src = x.as_f32();
     auto& q = core::Runtime::get().stream(stream_);
     k::rows16::saturated(q, x.rows * x.cols, in, [=](int64_t i) { return src[i]; });
@@ -811,6 +815,22 @@ void Gemm::iqr(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, 
             const int64_t max_rows = std::max<int64_t>(1, static_cast<int64_t>((scr_bytes - 512u) / per_row_bytes));
             const auto sm = g256 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
             auto* scr_u8 = reinterpret_cast<uint8_t*>(scratch_);
+            if (T <= max_rows) {
+                auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+                const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(T) * static_cast<size_t>(K));
+                auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+                const bool hit = iqr_cache_.valid && iqr_cache_.x == X_f16 && iqr_cache_.T == T && iqr_cache_.K == K &&
+                                 iqr_cache_.rotated == w.form.rotated && iqr_cache_.g256 == g256 &&
+                                 iqr_cache_.xq == xq && iqr_cache_.xs == xs;
+                if (!hit) {
+                    k::iqr::had_quant_act_i8_f16(X_f16, K, static_cast<int>(T), static_cast<int>(K), xq, xs, sm,
+                                                 stream_, w.form.rotated);
+                    iqr_cache_ = {X_f16, T, K, w.form.rotated, g256, xq, xs, true};
+                }
+                k::iqr::gemm(w, xq, xs, static_cast<int>(T), Y, ld, stream_);
+                return;
+            }
+            iqr_cache_.valid = false;
             for (int64_t t0 = 0; t0 < T; t0 += max_rows) {
                 const int64_t nt = std::min(max_rows, T - t0);
                 auto* xq = reinterpret_cast<int8_t*>(scr_u8);
@@ -823,6 +843,7 @@ void Gemm::iqr(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, 
             return;
         }
     }
+    iqr_cache_.valid = false;
 
     const bool rotated = w.form.rotated;
     const int64_t fit = scratch_elems_ / K;
@@ -1709,6 +1730,7 @@ template<class F> void Gemm::with_f16(int ggml_type, const void* W_blocks, int64
         prod(static_cast<const uint16_t*>(W_blocks), 0, N);
         return;
     }
+    iqr_cache_.valid = false;
     uint16_t* buf = scratch_;
     int64_t cap_elems = scratch_elems_;
     if (N * K > cap_elems) {
@@ -1772,6 +1794,7 @@ bool Gemm::native_w8a8(const uint16_t* X, int ggml_type, const void* W_blocks, f
             int64_t rows = std::min(N, K > 0 ? (scratch_elems_ / K / 16 * 16) : 0);
             if (rows <= 0 && K > 0) rows = std::min(N, scratch_elems_ / K);
             if (rows <= 0) return false;
+            iqr_cache_.valid = false;
             for (int64_t r0 = 0; r0 < N; r0 += rows) {
                 const int64_t n = std::min(rows, N - r0);
                 strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
@@ -1805,6 +1828,7 @@ bool Gemm::native_w8a8_bf16(const uint16_t* X, int ggml_type, const void* W_bloc
             int64_t rows = std::min(N, K > 0 ? (scratch_elems_ / K / 16 * 16) : 0);
             if (rows <= 0 && K > 0) rows = std::min(N, scratch_elems_ / K);
             if (rows <= 0) return false;
+            iqr_cache_.valid = false;
             for (int64_t r0 = 0; r0 < N; r0 += rows) {
                 const int64_t n = std::min(rows, N - r0);
                 strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
@@ -1864,6 +1888,7 @@ bool Gemm::native_fp8(const uint16_t* X, int ggml_type, const void* W_blocks, vo
         int64_t rows = std::min(N, K > 0 ? (scratch_elems_ / K / 16 * 16) : 0);
         if (rows <= 0 && K > 0) rows = std::min(N, scratch_elems_ / K);
         if (rows <= 0) return false;
+        iqr_cache_.valid = false;
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = std::min(rows, N - r0);
             strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);

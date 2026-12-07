@@ -28,6 +28,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/per_device.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "strata/prefill/act_contract.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU prefill_kernels
 #include "strata/kernels/device_arch_tag.hpp"
@@ -1207,6 +1208,20 @@ struct Gdn {
                 cp.decided = true;
                 return false;
             }
+            const core::TuneCache tcache(q);
+            const std::string tkey = core::tune_fields({HK, HV, with_out ? 1 : 0});
+            int64_t saved[2];
+            if (const auto val = tcache.get("prefill.gdn_chunk", tkey);
+                val && core::parse_tune_fields(*val, saved)) {
+                const bool form_ok =
+                    (saved[0] < 0) || (std::find(forms.begin(), forms.end(), (int) saved[0]) != forms.end());
+                if (form_ok && saved[1] >= 64) {
+                    cp.decided = true;
+                    cp.form = (int) saved[0];
+                    cp.min_t = saved[1];
+                    return cp.form >= 0 && T >= cp.min_t && gdn_chunk_prepare(q, HK, HV, T);
+                }
+            }
             const int64_t n1 = 256, n2 = std::min<int64_t>(T, 2048);
             const size_t ns = (size_t) S * HV * S, ny = (size_t) n2 * HV * S;
             const size_t st_b = ns * sizeof(float), yy_b = ny * sizeof(float), yo_b = ny * sizeof(uint16_t);
@@ -1277,6 +1292,8 @@ struct Gdn {
                 else
                     std::fprintf(stderr, "xestrata: the DeltaNet recurrence, %lld tokens: token by token %.0f us, the "
                                  "chunked scan %.0f us: token by token\n", (long long) n2, s2, c2);
+                tcache.put("prefill.gdn_chunk", tkey, core::tune_fields({cp.form, cp.form >= 0 ? cp.min_t : n2}));
+                tcache.flush();
             } else {
                 static bool said = false;   // token by token meanwhile; the next call tries again
                 if (!said)

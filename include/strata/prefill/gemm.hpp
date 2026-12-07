@@ -110,6 +110,29 @@ public:
     /// IQR / MIX1 quantized dense projection from FP16 activations `X[T, K]` to FP32 `Y[T, N]` (row stride `ldy`).
     /// Applies fwht128 to `X` when `w.form.rotated` is true, dequantizes strips of `w` into `scratch_` and calls `f16`.
     void iqr(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, float* Y, int64_t T, int64_t ldy = 0);
+    /// Invalidate cached quantized INT8 activations stored in `scratch_` (call whenever the activation buffer is
+    /// overwritten in place before the next `iqr()` call).
+    void invalidate_iqr_cache() noexcept { iqr_cache_.valid = false; }
+    /// True when `scratch_` is large enough to hold all `T` rows of quantized `(xq, xs)` in one pass for `iqr()`.
+    bool can_cache_iqr(int64_t T, int64_t K, bool g256) const noexcept {
+        if (!scratch_ || T <= 0 || K <= 0) return false;
+        const size_t scr_bytes = static_cast<size_t>(scratch_elems_) * sizeof(uint16_t);
+        const size_t ngrp = static_cast<size_t>(K / (g256 ? 256 : 128));
+        const size_t per_row = static_cast<size_t>(K) + ngrp * sizeof(float);
+        return scr_bytes >= 512u + per_row && static_cast<size_t>(T) <= (scr_bytes - 512u) / per_row;
+    }
+    /// Retrieve the most recently quantized `(xq, xs)` still live in `scratch_` if it matches `(X_f16, T, K, rotated,
+    /// g256)`. Allows sharing one activation quantization across consecutive dense projections and MIX1 MoE.
+    bool iqr_cached_i8(const uint16_t* X_f16, int64_t T, int64_t K, bool rotated, bool g256, const int8_t*& xq,
+                       const float*& xs) const noexcept {
+        if (!iqr_cache_.valid || iqr_cache_.x != X_f16 || iqr_cache_.T != T || iqr_cache_.K != K ||
+            iqr_cache_.rotated != rotated || iqr_cache_.g256 != g256 || !iqr_cache_.xq || !iqr_cache_.xs) {
+            return false;
+        }
+        xq = iqr_cache_.xq;
+        xs = iqr_cache_.xs;
+        return true;
+    }
 
     /// W0-2 typed 16-bit dense prompt product (C2/C3/C4): tries W8A8 BF16 (`i8_gemm_bf16`), then FP8 BF16, then FP16
     /// (`native_half` when `allow_half`). Returns the actual written ActDtype (`BF16` or `FP16`), or `ActDtype::None`
@@ -203,6 +226,16 @@ private:
     uint16_t* tc_w_ = nullptr;   // bf16_through_f16's FP16 images of W and of a slice of X, grown on demand
     uint16_t* tc_x_ = nullptr;
     int64_t tc_w_elems_ = 0, tc_x_elems_ = 0;
+    struct IqrActCache {
+        const uint16_t* x = nullptr;
+        int64_t T = 0;
+        int64_t K = 0;
+        bool rotated = false;
+        bool g256 = false;
+        const int8_t* xq = nullptr;
+        const float* xs = nullptr;
+        bool valid = false;
+    } iqr_cache_;
 };
 
 }  // namespace strata::prefill
