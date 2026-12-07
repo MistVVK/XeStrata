@@ -276,7 +276,11 @@ public:
     static int64_t moe_top_k();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
-    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
+    /// When `mix_mode` is true, omits unused GGUF FP16/MMQ expert buffers and accounts for the reused MIX1 MoE scratch.
+    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                 bool mix_mode = false);
+    /// Estimate MIX1 prefill device bytes from geometry and `max_context` before `SessionState` is allocated.
+    static uint64_t bytes_needed_mix_est(const core::ModelGeometry& g, int64_t max_context, int64_t chunk);
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.

@@ -3679,10 +3679,11 @@ int main(int argc, char** argv) {
             bool ple_only = false;
             try {
                 strata::GgufFile pg(o.ple_gguf);
-                if (const strata::MetaValue* v = pg.get("general.architecture"); v && v->s == "strata-ple")
-                    ple_only = true;
-                else if (pg.tensors().size() == 1 && pg.tensors()[0].name == "per_layer_token_embd.weight")
-                    ple_only = true;
+                const strata::MetaValue* v = pg.get("general.architecture");
+                const bool is_ple_arch = (v != nullptr && v->s == "strata-ple");
+                const bool is_ple_only_tensor =
+                    (pg.tensors().size() == 1 && pg.tensors()[0].name == "per_layer_token_embd.weight");
+                if (is_ple_arch || is_ple_only_tensor) ple_only = true;
             } catch (const std::exception&) {
                 ple_only = false;   // an unreadable table fails with its own message when it loads
             }
@@ -3863,7 +3864,9 @@ int main(int argc, char** argv) {
                     strata::GgufFile ext_ple(o.ple_gguf);
                     if (strata::kernels::ple_consts_from_gguf(ext_ple, gguf_ple_consts, ext_err))
                         has_gguf_ple_consts = true;
-                } catch (const std::exception&) {}
+                } catch (const std::exception&) {
+                    has_gguf_ple_consts = false;
+                }
             }
             if (!has_gguf_ple_consts && !o.ple_gguf.empty() && g.n_embd != strata::core::kCompiledGeometry.n_embd) {
                 std::fprintf(stderr, "xestrata generate: %s: %s\n", o.native_preset.c_str(),
@@ -4908,38 +4911,210 @@ int main(int argc, char** argv) {
         load_t0 = t;
         return s;
     };
+    // THE ROPE CONFIGURATION, resolved before MIX1 / Twindex / session_init so Twindex calibration sees the exact RoPE.
+    {
+        using RST = strata::kernels::RopeScalingType;
+        if (!o.rope_scaling.empty()) {
+            // `none` here is the CLI opting out of the model file's keys
+            rope_cfg.type = o.rope_scaling == "linear" ? RST::Linear : o.rope_scaling == "yarn" ? RST::YaRN : RST::None;
+        } else if (!gguf_rope_type.empty()) {
+            if (gguf_rope_type == "linear") rope_cfg.type = RST::Linear;
+            else if (gguf_rope_type == "yarn") rope_cfg.type = RST::YaRN;
+            else if (gguf_rope_type != "none") {
+                std::fprintf(stderr, "xestrata generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
+                             o.native_preset.c_str(), gguf_rope_type.c_str());
+                return 2;
+            }
+        }
+        if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;
+        else if (gguf_rope_factor > 1.0) rope_cfg.factor = gguf_rope_factor;
+        if (o.rope_freq_base > 0) rope_cfg.freq_base = o.rope_freq_base;
+        else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
+        if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
+        else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
+        rope_cfg.freq_scale_in = o.rope_freq_scale;
+        rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
+        rope_cfg.attn_factor = o.yarn_attn_factor;
+        rope_cfg.beta_fast = o.yarn_beta_fast;
+        rope_cfg.beta_slow = o.yarn_beta_slow;
+        if (rope_cfg.type == RST::None) {
+            // the trained rotation exactly: the scaling knobs are inert; only the frequency base survives
+            const bool knobs = o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0 ||
+                               o.yarn_attn_factor != 1.0;
+            const double base = rope_cfg.freq_base;
+            rope_cfg = strata::kernels::RopeScaling{};
+            rope_cfg.freq_base = base;
+            if (knobs)
+                std::fprintf(stderr, "xestrata generate: note: no rope scaling is active (none), so --rope-scale, "
+                                     "--rope-freq-scale and the --yarn-* knobs have no effect\n");
+        }
+        if (const char* why = strata::kernels::rope_scaling_invalid(rope_cfg)) {
+            std::fprintf(stderr, "xestrata generate: invalid rope scaling configuration: %s (factor %g, freq_scale %g, "
+                                 "base %g, original context %g)\n",
+                         why, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.orig_ctx);
+            return 2;
+        }
+        strata::kernels::rope_scaling_set(rope_cfg);
+        if (rope_cfg.type != RST::None) {
+            std::fprintf(stderr,
+                         "xestrata generate: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
+                         "--max-context %lld against a trained context of %.0f\n",
+                         rope_cfg.type == RST::YaRN ? "yarn" : "linear", rope_cfg.factor, rope_cfg.freq_scale(),
+                         rope_cfg.freq_base, rope_cfg.mscale(), (long long) o.max_context, rope_cfg.orig_ctx);
+            if ((double) o.max_context <= rope_cfg.orig_ctx)
+                std::fprintf(stderr, "xestrata generate: note: the context is within the trained %.0f - no position "
+                                     "needs the extension, and the scaling still applies to every angle\n",
+                             rope_cfg.orig_ctx);
+        }
+    }
+    const int64_t tw_max_nq = std::max<int64_t>(16, (int64_t) strata::kernels::kVerifyMaxT);
+    const bool carve = multi_gpu && !split_auto && !split_at.empty();
+    const int64_t hi0 = carve ? split_at[0] : -1;
+    strata::core::TwindexFit tw_fit;
+    strata::core::TwindexStartupDecision tw_dec;
+    bool tw_active = false;
+    bool tw_decided = false;
+    bool kv_res_decided = false;
     strata::core::WeightTable wt;
     strata::core::MixLoader mix_loader;
     if (is_mix) {
         size_t free_b = 0, total_b = 0;
         strata::gpu::mem_info(&free_b, &total_b);
-        const uint64_t sess_est = strata::core::session_bytes(g, o.max_context, K);
         // MIX1 runs in-register trellis MoE (no FP16 expert dequant ring) and sub-batches prefill MoE scratch when
         // VRAM is tight, so 12 GB GPUs can keep all experts resident and shrink prefill chunk only if needed.
-        const uint64_t draft_est =
-            (!o.mtp.empty() || !o.draft.empty() || !o.draft_model.empty()) ? (384ull << 20) : 0ull;
-        const int64_t pf_plan_chunk = o.prefill_chunk > 0 ? std::min<int64_t>(o.prefill_chunk, 1024) : 0;
+        const uint64_t draft_est = !o.draft_model.empty() ? (384ull << 20)
+                                   : !o.mtp.empty()       ? (352ull << 20)
+                                                          : 0ull;
+        const int64_t pf_plan_chunk = o.prefill_chunk > 0 ? std::min<int64_t>(o.prefill_chunk, 2048) : 0;
         const uint64_t pf_est = pf_plan_chunk > 0
-                                    ? (uint64_t) (128 + pf_plan_chunk * 160 / 1024) << 20
-                                    : (96ull << 20);
+                                    ? strata::prefill::Prefill::bytes_needed_mix_est(g, o.max_context, pf_plan_chunk)
+                                    : (64ull << 20);
+        // Keep headroom for runtime/AuxIqrScratch (2-stage dense INT8/oneDNN dequant scratch ~32 MiB) and Verifier
+        // window buffers (~32 MiB) so neither prefill chunk nor AuxIqrScratch starves on 4-16 GB GPUs.
         const uint64_t base_res =
             o.vram_reserve_given
                 ? ((uint64_t) std::max(0, o.vram_reserve_mib) << 20)
-                : ((uint64_t) std::min(std::max(224, o.vram_reserve_mib), 224) << 20);
-        const uint64_t reserve_b = base_res + sess_est + pf_est + draft_est;
-        const uint64_t mix_budget = free_b > reserve_b ? (free_b - reserve_b) : 0u;
+                : ((uint64_t) std::min(std::max(192, o.vram_reserve_mib), 192) << 20);
+        auto mix_budget_fn = [&](const strata::core::WeightTable& cur_wt, uint64_t fixed_used,
+                                 uint64_t all_experts_bytes) -> uint64_t {
+            // Resolve --kv-resident auto before computing session_bytes / MoE VRAM budget so 64K-262K contexts
+            // credit host-streamed K/V savings directly toward GPU-resident MoE experts.
+            if (!kv_res_decided) {
+                const char* ev_grow = strata::env_get("KV_GROW");
+                const bool grow_forced = o.kv_grow > 0 || (ev_grow != nullptr && ev_grow[0] != '\0' && ev_grow[0] != '0');
+                if (o.kv_resident < 0) {
+                    if (grow_forced || o.kv_vram > 0 || o.batch > 0 || o.max_context < 65536 || g.n_qsa_layers() <= 0) {
+                        o.kv_resident = 0;
+                    } else {
+                        const int64_t layers = g.n_qsa_layers() + (!o.mtp.empty() ? 1 : 0);
+                        const uint64_t hd = (uint64_t) g.head_dim;
+                        const uint64_t cell_per_head =
+                            (o.kv == "i4r" || o.kv == "i6r")
+                                ? 2 * (uint64_t) strata::kernels::kv_i4r_bytes_per_head((int) g.head_dim,
+                                                                                        o.kv == "i4r" ? 4 : 6)
+                            : o.kv == "q4_0" ? 2 * (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                            : o.kv == "k8v4" ? hd + (hd / strata::kernels::KV_Q8_GROUP) * 2 +
+                                                   (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                            : o.kv == "int8" ? 2 * (hd + (hd / strata::kernels::KV_Q8_GROUP) * 2)
+                                             : 4 * hd;
+                        const uint64_t kv_host =
+                            (uint64_t) layers * (uint64_t) o.max_context * (uint64_t) g.n_head_kv * cell_per_head;
+                        const uint64_t need = all_experts_bytes + (8ull << 30) + kv_host + (1ull << 30);
+                        const auto avail = strata::core::available_host_bytes();
+                        if (avail && *avail >= need) {
+                            o.kv_resident = 32768;
+                            std::fprintf(stderr,
+                                         "xestrata generate: --kv-resident auto: 32768 resident cells/layer at "
+                                         "--max-context %lld (%.2f GiB host K/V copy, %.1f GiB RAM available; "
+                                         "--kv-resident off keeps all K/V in VRAM)\n",
+                                         (long long) o.max_context, (double) kv_host / 1073741824.0,
+                                         (double) *avail / 1073741824.0);
+                        } else {
+                            o.kv_resident = 0;
+                            std::fprintf(stderr,
+                                         "xestrata generate: --kv-resident auto: off (experts + K/V host copy need "
+                                         "%.1f GiB of RAM, %.1f GiB available)\n",
+                                         (double) need / 1073741824.0, avail ? (double) *avail / 1073741824.0 : 0.0);
+                        }
+                    }
+                }
+                strata::core::qsa_set_kv_resident(o.kv_resident);
+                kv_res_decided = true;
+            }
+            // Decide Twindex against the loaded MIX1 indexer weights before placing MoE experts so host-offloaded
+            // idx_pooled VRAM savings directly expand GPU-resident MoE capacity on long contexts / tight GPUs.
+            if (!tw_decided && strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
+                const auto& tw_cfg = strata::core::twindex_config();
+                const std::string tw_sha = strata::core::twindex_indexer_sha256_weights(cur_wt, g);
+                std::vector<std::string> tw_hints;
+                if (!o.native_preset.empty()) tw_hints.push_back(o.native_preset);
+                if (!o.pack.empty()) tw_hints.push_back(o.pack);
+                if (!o.native_head_gguf.empty()) tw_hints.push_back(o.native_head_gguf);
+                if (!o.native_dense_gguf.empty()) tw_hints.push_back(o.native_dense_gguf.front());
+                std::string tw_err;
+                bool tw_not_found = false;
+                if (strata::core::twindex_load_fit(tw_sha, g.n_qsa_layers(), tw_fit, tw_err, tw_hints, &tw_not_found)) {
+                    const int64_t qsa_I = std::max<int64_t>(g.qsa_interval, 1);
+                    const int64_t qsa_hi0 = (hi0 < 0 || hi0 > g.n_layers) ? g.n_layers : hi0;
+                    const int64_t active_qsa0 = std::max<int64_t>(qsa_hi0 / qsa_I, 1);
+                    const int64_t tw_max_blocks = o.max_context / 4 + 2;
+                    strata::core::qsa_set_idx_host(true);
+                    const uint64_t sess_no_idx = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+                    strata::core::qsa_set_idx_host(false);
+                    const uint64_t full_model_need = fixed_used + all_experts_bytes + sess_no_idx + pf_est + draft_est + base_res;
+                    const uint64_t avail_vram = (free_b > full_model_need) ? (free_b - full_model_need) : 0u;
+                    tw_dec = strata::core::twindex_decide_startup(active_qsa0, tw_max_blocks, tw_max_nq, avail_vram,
+                                                                  free_b > 0, /*with_current=*/false,
+                                                                  /*native_use_rows=*/true, rope_cfg,
+                                                                  /*rope_bf16_table=*/false, tw_fit,
+                                                                  "xestrata generate");
+                    if (tw_dec.enable) {
+                        strata::core::qsa_set_idx_host(true);
+                        tw_active = true;
+                    }
+                } else if (!tw_not_found || tw_cfg.force_on()) {
+                    std::fprintf(stderr, "xestrata generate: twindex disabled: %s (falling back to native QSA)\n",
+                                 tw_err.c_str());
+                }
+                tw_decided = true;
+            }
+            const uint64_t sess_est = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+            const uint64_t tw_vram = tw_active ? tw_dec.twindex_bytes : 0ull;
+            // Query live free VRAM AFTER plain/dense/HC_Q8/Twindex-calib so backend USM pool retention (e.g. Level Zero
+            // / HIP) is accounted for directly rather than guessed from startup free_b.
+            size_t cur_free_b = 0, cur_total_b = 0;
+            const bool have_cur = strata::gpu::mem_info(&cur_free_b, &cur_total_b);
+            const uint64_t tight_res = base_res + sess_est + tw_vram + pf_est + draft_est;
+            if (have_cur) {
+                const bool fits_all_gpu = (cur_free_b > tight_res) && (all_experts_bytes <= cur_free_b - tight_res);
+                // When overflowing to hybrid, keep an extra 224 MiB for Verifier/oneDNN/runtime allocations so Prefill
+                // retains its full 2048-token chunk without falling back to 256-token chunks.
+                const uint64_t hybrid_pad = (!fits_all_gpu && !o.vram_reserve_given) ? (224ull << 20) : 0ull;
+                const uint64_t post_need = tight_res + hybrid_pad;
+                const uint64_t moe_avail = (cur_free_b > post_need) ? (cur_free_b - post_need) : 0ull;
+                return fixed_used + moe_avail;
+            }
+            const bool fits_all_gpu = (free_b > tight_res) && (fixed_used + all_experts_bytes <= free_b - tight_res);
+            const uint64_t hybrid_pad = (!fits_all_gpu && !o.vram_reserve_given) ? (384ull << 20) : 0ull;
+            const uint64_t reserve_b = tight_res + hybrid_pad;
+            return free_b > reserve_b ? (free_b - reserve_b) : 0u;
+        };
+        const uint64_t init_budget = free_b > (base_res + pf_est + draft_est) ? (free_b - base_res - pf_est - draft_est) : 0u;
         if (!mix_loader.open_and_load(o.native_preset, wt, nullptr, g, gguf_ple_consts, has_gguf_ple_consts,
-                                      mix_budget, err)) {
+                                      init_budget, err, mix_budget_fn)) {
             std::fprintf(stderr, "xestrata generate: MIX1 load failed: %s\n", err.c_str());
             return 1;
         }
         std::fprintf(stderr,
                      "xestrata generate: MIX1 loaded from %s in %.1f s (VRAM %.2f GiB: plain %.0f MiB, "
-                     "dense/embed/head %.0f MiB, MoE %.2f GiB [%zu/%zu experts GPU, %zu CPU %.2f GiB])\n",
+                     "dense/head %.0f MiB, host embed %.0f MiB, MoE %.2f GiB + slab %.0f MiB [%zu/%zu experts GPU, "
+                     "%zu CPU %.2f GiB])\n",
                      o.native_preset.c_str(), load_s(), (double) mix_loader.total_vram_bytes() / 1073741824.0,
                      (double) mix_loader.plain_vram_bytes() / 1048576.0,
                      (double) mix_loader.dense_vram_bytes() / 1048576.0,
-                     (double) mix_loader.moe_vram_bytes() / 1073741824.0, mix_loader.gpu_expert_count(),
+                     (double) mix_loader.embed_host_bytes() / 1048576.0,
+                     (double) mix_loader.moe_vram_bytes() / 1073741824.0,
+                     (double) mix_loader.stream_slab_vram_bytes() / 1048576.0, mix_loader.gpu_expert_count(),
                      mix_loader.total_expert_count(), mix_loader.cpu_expert_count(),
                      (double) mix_loader.moe_cpu_bytes() / 1073741824.0);
     } else {
@@ -5090,62 +5265,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: routed experts a token: %lld in decode/verify, %lld in prefill (the "
                              "model's %lld)\n", (long long) K, (long long) K_pre, (long long) K_model);
     }
-    // THE ROPE CONFIGURATION, before session_init builds the table and the graphs capture the kernels
-    {
-        using RST = strata::kernels::RopeScalingType;
-        if (!o.rope_scaling.empty()) {
-            // `none` here is the CLI opting out of the model file's keys
-            rope_cfg.type = o.rope_scaling == "linear" ? RST::Linear : o.rope_scaling == "yarn" ? RST::YaRN : RST::None;
-        } else if (!gguf_rope_type.empty()) {
-            if (gguf_rope_type == "linear") rope_cfg.type = RST::Linear;
-            else if (gguf_rope_type == "yarn") rope_cfg.type = RST::YaRN;
-            else if (gguf_rope_type != "none") {
-                std::fprintf(stderr, "xestrata generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
-                             o.native_preset.c_str(), gguf_rope_type.c_str());
-                return 2;
-            }
-        }
-        if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;
-        else if (gguf_rope_factor > 1.0) rope_cfg.factor = gguf_rope_factor;
-        if (o.rope_freq_base > 0) rope_cfg.freq_base = o.rope_freq_base;
-        else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
-        if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
-        else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
-        rope_cfg.freq_scale_in = o.rope_freq_scale;
-        rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
-        rope_cfg.attn_factor = o.yarn_attn_factor;
-        rope_cfg.beta_fast = o.yarn_beta_fast;
-        rope_cfg.beta_slow = o.yarn_beta_slow;
-        if (rope_cfg.type == RST::None) {
-            // the trained rotation exactly: the scaling knobs are inert; only the frequency base survives
-            const bool knobs = o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0 ||
-                               o.yarn_attn_factor != 1.0;
-            const double base = rope_cfg.freq_base;
-            rope_cfg = strata::kernels::RopeScaling{};
-            rope_cfg.freq_base = base;
-            if (knobs)
-                std::fprintf(stderr, "xestrata generate: note: no rope scaling is active (none), so --rope-scale, "
-                                     "--rope-freq-scale and the --yarn-* knobs have no effect\n");
-        }
-        if (const char* why = strata::kernels::rope_scaling_invalid(rope_cfg)) {
-            std::fprintf(stderr, "xestrata generate: invalid rope scaling configuration: %s (factor %g, freq_scale %g, "
-                                 "base %g, original context %g)\n",
-                         why, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.orig_ctx);
-            return 2;
-        }
-        strata::kernels::rope_scaling_set(rope_cfg);
-        if (rope_cfg.type != RST::None) {
-            std::fprintf(stderr,
-                         "xestrata generate: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
-                         "--max-context %lld against a trained context of %.0f\n",
-                         rope_cfg.type == RST::YaRN ? "yarn" : "linear", rope_cfg.factor, rope_cfg.freq_scale(),
-                         rope_cfg.freq_base, rope_cfg.mscale(), (long long) o.max_context, rope_cfg.orig_ctx);
-            if ((double) o.max_context <= rope_cfg.orig_ctx)
-                std::fprintf(stderr, "xestrata generate: note: the context is within the trained %.0f - no position "
-                                     "needs the extension, and the scaling still applies to every angle\n",
-                             rope_cfg.orig_ctx);
-        }
-    }
+    // RoPE configuration was resolved before MIX1 / Twindex loading above.
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
@@ -5187,7 +5307,7 @@ int main(int argc, char** argv) {
     // --kv-resident auto: from 64K up, stream QSA K/V from pinned RAM (32768 cells in VRAM) when RAM holds the host
     // copy beside the experts (setup.py:kv_streaming_wanted / PlainModel::resolve_kv_resident). Explicit --kv-grow,
     // --kv-vram or --batch keep K/V in VRAM.
-    {
+    if (!kv_res_decided) {
         const char* ev_grow = strata::env_get("KV_GROW");
         const bool grow_forced = o.kv_grow > 0 || (ev_grow != nullptr && ev_grow[0] != '\0' && ev_grow[0] != '0');
         if (o.kv_resident < 0) {
@@ -5254,11 +5374,6 @@ int main(int argc, char** argv) {
         strata::core::qsa_set_kv_elastic(on, init > 0 ? init : 16384);
         strata::core::ExpertCache::set_vmm(on);
     }
-    const int64_t tw_max_nq = std::max<int64_t>(16, (int64_t) strata::kernels::kVerifyMaxT);
-    // a layer split with explicit split points (upstream #216, the carve): every GPU's sessions hold the state of its
-    // own layers only ([0, K) here, [lb, le) on a later stage); --layer-split auto and one GPU hold every layer
-    const bool carve = multi_gpu && !split_auto && !split_at.empty();
-    const int64_t hi0 = carve ? split_at[0] : -1;
     auto stage_lo = [&](size_t i) { return split_at[i]; };
     auto stage_hi = [&](size_t i) { return i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers; };
     auto estimate_later_vram = [&](bool* head_ok) -> uint64_t {
@@ -5288,10 +5403,7 @@ int main(int argc, char** argv) {
         return later;
     };
 
-    strata::core::TwindexFit tw_fit;
-    strata::core::TwindexStartupDecision tw_dec;
-    bool tw_active = false;
-    if (strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
+    if (!tw_decided && strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
         const auto& tw_cfg = strata::core::twindex_config();
         const std::string tw_sha = strata::core::twindex_indexer_sha256_weights(wt, g);
         std::vector<std::string> tw_hints;
@@ -9328,8 +9440,9 @@ int main(int argc, char** argv) {
                 size_t fb = 0, tb = 0;
                 if (strata::gpu::mem_info(&fb, &tb)) {
                     int64_t ch = o.prefill_chunk;
-                    const uint64_t keep = mix_loader.cpu_expert_count() > 0 ? (224ull << 20) : (96ull << 20);
-                    while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch) + keep > fb) ch /= 2;
+                    const uint64_t keep = 96ull << 20;
+                    while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch, /*mix_mode=*/true) + keep > fb)
+                        ch /= 2;
                     if (ch != o.prefill_chunk) {
                         std::fprintf(stderr,
                                      "xestrata serve: MIX1 prefill chunk %lld -> %lld to fit free VRAM (%llu MiB)\n",
@@ -10443,7 +10556,7 @@ int main(int argc, char** argv) {
             // E-9: batched through the prompt path when it can (a layer split: not with STRATA_SPLIT_MTP_BATCH=0)
             bool batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
-                use_mtp && mtp.loaded(), multi_gpu, split_mtp_batch, strata::core::native_embed() != nullptr);
+                use_mtp && mtp.loaded(), multi_gpu, split_mtp_batch, strata::core::native_embed() != nullptr || is_mix);
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
@@ -17429,8 +17542,9 @@ int main(int argc, char** argv) {
                 size_t fb = 0, tb = 0;
                 if (strata::gpu::mem_info(&fb, &tb)) {
                     int64_t ch = o.prefill_chunk;
-                    const uint64_t keep = mix_loader.cpu_expert_count() > 0 ? (224ull << 20) : (96ull << 20);
-                    while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch) + keep > fb) ch /= 2;
+                    const uint64_t keep = 96ull << 20;
+                    while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch, /*mix_mode=*/true) + keep > fb)
+                        ch /= 2;
                     if (ch != o.prefill_chunk) {
                         std::fprintf(stderr,
                                      "xestrata generate: MIX1 prefill chunk %lld -> %lld to fit free VRAM (%llu MiB)\n",
@@ -17625,9 +17739,21 @@ int main(int argc, char** argv) {
         kvg_start(xcache.slots());
         if (!kvg_ensure(n_prompt + o.max_new + 64, [] { strata::gpu::device_sync(); })) return 1;
     }
+    // All-resident MIX1 without a drafter (--draft off / o.spec == 0): run through Verifier's captured T=1
+    // resident graph (self-commit + late PLE overlap) instead of the uncaptured per-layer eager loop.
+    const bool mix_graph_t1 = is_mix && !o.serve && o.spec == 0 && mix_loader.all_gpu_resident() && !o.no_capture &&
+                              layer_dump == nullptr && half_dump == nullptr && final_r == nullptr &&
+                              o.dump_mixed.empty() && o.dump_residual.empty() && !o.stage_timing &&
+                              o.dump_routing.empty();
+    if (mix_graph_t1) {
+        o.spec = 2;
+        o.suffix_draft = 0;
+        o.lookup_chain = 0;
+        o.ngram_chain = 0;
+    }
     for (int64_t pos = pos_start;; ++pos) {
-        // plan v0.3 P6: a native pack's last prompt token is the first verify window (T = 1)
-        if (native_pack) { spec_pos = pos; break; }
+        // plan v0.3 P6: a native pack's (or all-resident MIX1 T=1's) last prompt token is the first verify window (T = 1)
+        if (native_pack || (mix_graph_t1 && pos == n_prompt - 1)) { spec_pos = pos; break; }
         if (pos >= o.max_context) {
             std::fprintf(stderr, "xestrata generate: ran out of context at position %lld\n", (long long) pos);
             return 2;
@@ -17839,13 +17965,13 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        if (o.no_capture) {
+        if (o.no_capture && !is_mix) {
             if (!strata::core::session_token(wt, g, pos, /*pos_base=*/0, ss, d_parts, main_cs,
                                              o.sync_every_layer, err)) {
                 std::fprintf(stderr, "xestrata generate: session_token: %s\n", err.c_str());
                 return 1;
             }
-        } else if (graph_fallback) {
+        } else if (o.no_capture || graph_fallback) {
             if (!run_eager_step(pos)) {
                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                 return 1;
@@ -18334,9 +18460,9 @@ int main(int argc, char** argv) {
         std::vector<int32_t> drafts((size_t) o.spec, 0);
         std::vector<float> dprob((size_t) o.spec, 1.0f);
         std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
-        // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
-        // generated token and the MTP's first cell); otherwise the token loop already did that.
-        bool first_window = native_pack;
+        // plan v0.3 P6: with a native pack (or all-resident MIX1 T=1) the first window is the last prompt token
+        // alone (it produces the first generated token and the MTP's first cell); otherwise the token loop already did that.
+        bool first_window = native_pack || mix_graph_t1;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         const bool use_df2 = df2_loaded;   // the CLI: DFlash2 is the drafter when loaded (--draft auto acts as dflash2)
@@ -18369,8 +18495,8 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::CopyEditDrafter copy_edit;
         strata::spec::OmegaTreeBuilder omega;
-        const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
-                                  strata::spec::CopyEditDrafter::edit_copy_enabled();
+        const bool copy_edit_on = !mix_graph_t1 && (strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                                                    strata::spec::CopyEditDrafter::edit_copy_enabled());
         strata::spec::WideCalibResult wide_calib;
         if (strata::spec::wide_copy_enabled() && o.spec >= 4 && !multi_gpu &&
             o.max_context >= strata::spec::kWideCopyMaxTokens + 8) {
