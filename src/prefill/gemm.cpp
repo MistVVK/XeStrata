@@ -792,6 +792,56 @@ bool Gemm::iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, Ac
     return true;
 }
 
+bool Gemm::iqr_bf16(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, uint16_t* Y_bf16, int64_t T,
+                    int64_t ldy) {
+    namespace k = strata::kernels;
+    if (T <= 0 || w.rows <= 0 || w.cols <= 0) return true;
+    const int64_t N = w.rows;
+    const int64_t K = w.cols;
+    const int64_t ld = ldy > 0 ? ldy : N;
+    if (!scratch_ || scratch_elems_ / K < 16) return false;
+    const bool mma_kind = (w.form.kind == k::iqr::Kind::TrellisMad && w.form.bits >= 2 && w.form.bits <= 7) ||
+                          w.form.kind == k::iqr::Kind::SignedI8;
+    const bool g256 = (w.form.scale == k::iqr::ScaleKind::U8Group256RowBf16);
+    if (prefill_fp32_ref_enabled() || !mma_kind || T < 2 || (K % k::iqr::kBlockK) != 0 ||
+        (g256 && (K % 256) != 0) || !k::iqr::mma_usable(stream_)) {
+        return false;
+    }
+    const size_t scr_bytes = static_cast<size_t>(scratch_elems_) * sizeof(uint16_t);
+    const int64_t ngrp = K / (g256 ? 256 : k::iqr::kBlockK);
+    const size_t per_row_bytes = static_cast<size_t>(K) + static_cast<size_t>(ngrp) * sizeof(float);
+    if (scr_bytes <= 512u || per_row_bytes == 0u) return false;
+    const int64_t max_rows = std::max<int64_t>(1, static_cast<int64_t>((scr_bytes - 512u) / per_row_bytes));
+    const auto sm = g256 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+    auto* scr_u8 = reinterpret_cast<uint8_t*>(scratch_);
+    if (T <= max_rows) {
+        auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+        const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(T) * static_cast<size_t>(K));
+        auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+        const bool hit = iqr_cache_.valid && iqr_cache_.x == X_f16 && iqr_cache_.T == T && iqr_cache_.K == K &&
+                         iqr_cache_.rotated == w.form.rotated && iqr_cache_.g256 == g256 &&
+                         iqr_cache_.xq == xq && iqr_cache_.xs == xs;
+        if (!hit) {
+            k::iqr::had_quant_act_i8_f16(X_f16, K, static_cast<int>(T), static_cast<int>(K), xq, xs, sm,
+                                         stream_, w.form.rotated);
+            iqr_cache_ = {X_f16, T, K, w.form.rotated, g256, xq, xs, true};
+        }
+        k::iqr::gemm_bf16(w, xq, xs, static_cast<int>(T), Y_bf16, ld, stream_);
+        return true;
+    }
+    iqr_cache_.valid = false;
+    for (int64_t t0 = 0; t0 < T; t0 += max_rows) {
+        const int64_t nt = std::min(max_rows, T - t0);
+        auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+        const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(nt) * static_cast<size_t>(K));
+        auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+        k::iqr::had_quant_act_i8_f16(X_f16 + t0 * K, K, static_cast<int>(nt), static_cast<int>(K), xq, xs, sm,
+                                     stream_, w.form.rotated);
+        k::iqr::gemm_bf16(w, xq, xs, static_cast<int>(nt), Y_bf16 + t0 * ld, ld, stream_);
+    }
+    return true;
+}
+
 void Gemm::iqr(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, float* Y, int64_t T, int64_t ldy) {
     namespace k = strata::kernels;
     if (T <= 0 || w.rows <= 0 || w.cols <= 0) return;

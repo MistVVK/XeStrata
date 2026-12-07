@@ -1768,7 +1768,9 @@ void MixLoader::reset_prefetch(void* compute_stream) noexcept {
 bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_dev, const float* weights_dev, int64_t T,
                         int64_t top_k, float* out_f32, const float* shared_f32, const float* shared_gate_f32,
                         void* stream, std::string& err, void* ext_scratch, size_t ext_scratch_bytes,
-                        const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256) {
+                        const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256,
+                        strata::kernels::iqr::MoeDeferredCombine* deferred_out) {
+    if (deferred_out != nullptr) *deferred_out = {};
     if (!loaded_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size()) {
         err = "mix loader: invalid layer for run_moe";
         return false;
@@ -1932,6 +1934,10 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                     (lay.gpu_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) ==
                         (lay.stream_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16);
 
+                iqr::MoeDeferredCombine* const def_ptr =
+                    (deferred_out != nullptr && !want_stream && lay.has_gpu && !lay.has_cpu && step >= T)
+                        ? deferred_out
+                        : nullptr;
                 for (int64_t t0 = 0; t0 < T; t0 += step) {
                     const int64_t tc = std::min(step, T - t0);
                     const float* x_sub = x_f32 + t0 * N;
@@ -1946,13 +1952,13 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                                 lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
                                 static_cast<int>(lay.gpu_dn.size()), pre_xq + t0 * N, pre_xs + t0 * pre_ngrp, ids_sub,
                                 w_sub, static_cast<int>(tc), static_cast<int>(top_k), act, out_sub, N, pf_scratch,
-                                stream, sh_sub, sg_sub, /*add_out=*/false, gpu_live, nullptr);
+                                stream, sh_sub, sg_sub, /*add_out=*/false, gpu_live, nullptr, def_ptr);
                         } else {
                             iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()),
                                                lay.gpu_dn.data(), static_cast<int>(lay.gpu_dn.size()), x_sub, N,
                                                ids_sub, w_sub, static_cast<int>(tc), static_cast<int>(top_k), act,
                                                out_sub, N, pf_scratch, stream, sh_sub, sg_sub, /*add_out=*/false,
-                                               gpu_live, nullptr);
+                                               gpu_live, nullptr, def_ptr);
                         }
                     }
                     if (want_stream) {

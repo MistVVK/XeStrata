@@ -110,6 +110,11 @@ public:
     /// IQR / MIX1 quantized dense projection from FP16 activations `X[T, K]` to FP32 `Y[T, N]` (row stride `ldy`).
     /// Applies fwht128 to `X` when `w.form.rotated` is true, dequantizes strips of `w` into `scratch_` and calls `f16`.
     void iqr(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, float* Y, int64_t T, int64_t ldy = 0);
+    /// BF16-output fast path of `iqr()` on the 3-GPU INT8 matrix-engine path (`iqr::gemm_bf16`).
+    /// Returns true if `Y_bf16` was written directly; returns false (without writing `Y_bf16`) when the caller must
+    /// fall back to FP32 `iqr()`.
+    bool iqr_bf16(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, uint16_t* Y_bf16, int64_t T,
+                  int64_t ldy = 0);
     /// Invalidate cached quantized INT8 activations stored in `scratch_` (call whenever the activation buffer is
     /// overwritten in place before the next `iqr()` call).
     void invalidate_iqr_cache() noexcept { iqr_cache_.valid = false; }

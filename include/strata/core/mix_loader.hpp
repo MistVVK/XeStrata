@@ -54,7 +54,7 @@ public:
                  int64_t top_k, float* out_f32, const float* shared_f32, const float* shared_gate_f32, void* stream,
                  std::string& err, void* ext_scratch = nullptr, size_t ext_scratch_bytes = 0,
                  const int8_t* pre_xq = nullptr, const float* pre_xs = nullptr, bool pre_xq_rotated = false,
-                 bool pre_xq_g256 = false);
+                 bool pre_xq_g256 = false, strata::kernels::iqr::MoeDeferredCombine* deferred_out = nullptr);
     /// Asynchronously prefetch `layer`'s CPU overflow experts into the dedicated PCIe stream slab on the copy stream
     /// so DMA overlaps with Attention / Shared Expert / GPU MoE computation during prefill.
     void prefetch_layer(int64_t layer, void* compute_stream) noexcept;
@@ -65,6 +65,18 @@ public:
     void release_all() noexcept;
 
     bool loaded() const noexcept { return loaded_; }
+    /// True when `layer` has all experts GPU-resident and `ext_scratch_bytes` fits `T` in one pass so `run_moe`
+    /// will defer combine into BF16 `hc write`.
+    bool can_defer_chunk(int64_t layer, int64_t T, int64_t top_k, size_t ext_scratch_bytes) const noexcept {
+        if (!loaded_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size() || T <= 0 || top_k <= 0) return false;
+        const auto& lay = layers_[static_cast<size_t>(layer)];
+        if (!lay.has_gpu || lay.has_cpu) return false;
+        const size_t need = strata::kernels::iqr::moe_ffn_scratch_bytes(
+            static_cast<int>(T), static_cast<int>(top_k), static_cast<int>(g_.n_expert), static_cast<int>(g_.n_embd),
+            static_cast<int>(g_.n_ff), /*has_gate=*/true, /*bf16_io=*/false,
+            strata::kernels::iqr::ActScaleMode::Group128);
+        return ext_scratch_bytes >= need;
+    }
     bool all_gpu_resident() const noexcept { return loaded_ && cpu_experts_ == 0; }
     const ModelGeometry& geometry() const noexcept { return g_; }
     int64_t vocab_size() const noexcept { return n_vocab_; }
