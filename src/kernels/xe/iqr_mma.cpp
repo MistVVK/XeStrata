@@ -12,6 +12,7 @@
 #include "nv_mma.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "strata/core/vram_budget.hpp"
 #include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/matrix_report.hpp"
@@ -23,7 +24,14 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace strata::kernels::iqr {
@@ -78,6 +86,47 @@ struct MmaArgs {
     bool add = false;
     sycl::local_accessor<uint8_t, 1> lm;
 };
+
+struct EmptyPair {};
+
+struct PairSide {
+    DevCtx c1{};
+    const int8_t* w8_1 = nullptr;
+    float* y1_f32 = nullptr;
+    uint16_t* y1_bf16 = nullptr;
+    uint16_t* y1_f16 = nullptr;
+    int64_t ldy1 = 0;
+    int n_tn0 = 0;
+};
+
+template<bool Paired>
+inline void unpack_tile_128(MmaArgs& a, const int8_t*& w8, const std::conditional_t<Paired, PairSide, EmptyPair>& pr,
+                            int gid, int bm, int& tm, int& tn) noexcept {
+    constexpr int kBn = 128;
+    int n_tn = (static_cast<int>(a.c.N) + kBn - 1) / kBn;
+    if constexpr (Paired) {
+        n_tn = pr.n_tn0 + (static_cast<int>(pr.c1.N) + kBn - 1) / kBn;
+    }
+    const int n_tm = (a.M + bm - 1) / bm;
+    const int grp_sz = n_tm * kGrpN;
+    const int g_idx = gid / grp_sz;
+    const int rem = gid - g_idx * grp_sz;
+    const int tn0 = g_idx * kGrpN;
+    const int gn = sycl::min(kGrpN, n_tn - tn0);
+    tm = rem / gn;
+    tn = tn0 + (rem - tm * gn);
+    if constexpr (Paired) {
+        if (tn >= pr.n_tn0) {
+            a.c = pr.c1;
+            if (w8 != nullptr) w8 = pr.w8_1;
+            a.y_f32 = pr.y1_f32;
+            a.y_bf16 = pr.y1_bf16;
+            a.y_f16 = pr.y1_f16;
+            a.ldy = pr.ldy1;
+            tn -= pr.n_tn0;
+        }
+    }
+}
 
 [[maybe_unused]] inline float eval_fold_scale_dyn(const DevCtx& c, uint32_t r, uint32_t kb) noexcept {
     switch (static_cast<ScaleKind>(c.scale_kind)) {
@@ -299,7 +348,8 @@ struct IqrDequantToI8Kernel {
     static constexpr int kLocal = kWaves * kTrDwords * 4;
     DevCtx c;
     int8_t* dst;
-    float* ws_kn;  // optional [K/group_k, N] float weight scales for oneDNN group-K INT8 matmul
+    float* ws_kn;  // optional [K/group_k, ws_ld] float weight scales for oneDNN group-K INT8 matmul
+    uint32_t ws_ld;
     sycl::local_accessor<uint8_t, 1> lm;
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
@@ -335,14 +385,15 @@ struct IqrDequantToI8Kernel {
         }
         if (ws_kn != nullptr && lane < 16) {
             const uint32_t r = row0 + static_cast<uint32_t>(lane);
+            const size_t wld = static_cast<size_t>(ws_ld > 0u ? ws_ld : c.N);
             if (r < c.N) {
                 if (c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16)) {
                     if ((kb & 1u) == 0u) {
-                        ws_kn[static_cast<size_t>(kb >> 1) * static_cast<size_t>(c.N) + static_cast<size_t>(r)] =
+                        ws_kn[static_cast<size_t>(kb >> 1) * wld + static_cast<size_t>(r)] =
                             eval_fold_scale_dyn(c, r, kb) * eval_row_scale_dyn(c, r);
                     }
                 } else {
-                    ws_kn[static_cast<size_t>(kb) * static_cast<size_t>(c.N) + static_cast<size_t>(r)] =
+                    ws_kn[static_cast<size_t>(kb) * wld + static_cast<size_t>(r)] =
                         eval_fold_scale_dyn(c, r, kb) * eval_row_scale_dyn(c, r);
                 }
             }
@@ -803,6 +854,7 @@ struct IqrXmxPrefillKernel {
 
 /// High-throughput Intel Xe2 XMX16 2-stage double-buffered INT8 GEMM (BM=64, BN=128, BK=64, 16 SGs = 256 threads,
 /// ~26.8 KiB SLM = 2 stages + s_xs, 1 barrier/step, overlapping global loads with XMX compute) over int8_t W[N, K].
+template<bool Paired = false>
 struct IqrXmx16I8GemmKernel {
     [[maybe_unused]] static constexpr int IM = 8;
     [[maybe_unused]] static constexpr int JN = 16;
@@ -818,11 +870,14 @@ struct IqrXmx16I8GemmKernel {
     [[maybe_unused]] static constexpr int kStageBytes = kSaBytes + kSbBytes;  // 13568 B
     [[maybe_unused]] static constexpr int kXsBytes = BM * 4;                  // 256 B
     static constexpr int kLocal = 2 * kStageBytes + kXsBytes;                 // 27392 B (fits 32 KiB)
-    MmaArgs a;
-    const int8_t* w8;
+    MmaArgs a_in;
+    const int8_t* w8_in;
+    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_INTEL
+        MmaArgs a = a_in;
+        const int8_t* w8 = w8_in;
         if (a.c.nkb == 0u) return;
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
@@ -832,16 +887,8 @@ struct IqrXmx16I8GemmKernel {
         const int wm = sgid >> 2;  // 0..3 (16 tokens each)
         const int wn = sgid & 3;   // 0..3 (32 rows each)
 
-        const int n_tn = (static_cast<int>(a.c.N) + BN - 1) / BN;
-        const int n_tm = (a.M + BM - 1) / BM;
-        const int gid = static_cast<int>(it.get_group(0));
-        const int grp_sz = n_tm * kGrpN;
-        const int g_idx = gid / grp_sz;
-        const int rem = gid - g_idx * grp_sz;
-        const int tn0 = g_idx * kGrpN;
-        const int gn = sycl::min(kGrpN, n_tn - tn0);
-        const int tm = rem / gn;
-        const int tn = tn0 + (rem - tm * gn);
+        int tm = 0, tn = 0;
+        unpack_tile_128<Paired>(a, w8, pr, static_cast<int>(it.get_group(0)), BM, tm, tn);
 
         const int t_base = tm * BM;
         const int n_base = tn * BN;
@@ -1016,7 +1063,7 @@ struct IqrXmx16I8GemmKernel {
 /// Fused in-register dequant + Intel Xe2 XMX16 tiled INT8 GEMM (BM=64, BN=128, BK=128, 16 SGs = 256 threads,
 /// 256 GRF, ~25.5 KiB SLM, zero VRAM weight scratch). Each pair of SGs (32 threads) decodes one 16x128 trellis unit
 /// (1 virtual lane per thread) directly into bank-padded VNNI SLM while prefetching the next K-block's compressed unit.
-template<int B>
+template<int B, bool Paired = false>
 struct IqrXmx16FusedGemmKernel {
     [[maybe_unused]] static constexpr int IM = 8;
     [[maybe_unused]] static constexpr int JN = 16;
@@ -1030,10 +1077,13 @@ struct IqrXmx16FusedGemmKernel {
     [[maybe_unused]] static constexpr int kSaBytes = BM * kSaLd;            // 9216 B
     [[maybe_unused]] static constexpr int kSbBytes = (BK / 4) * kSbLd * 4;  // 16896 B (VNNI packed)
     static constexpr int kLocal = kSaBytes + kSbBytes;                      // 26112 B
-    MmaArgs a;
+    MmaArgs a_in;
+    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_INTEL
+        MmaArgs a = a_in;
+        const int8_t* dummy_w8 = nullptr;
         if (a.c.nkb == 0u) return;
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
@@ -1043,16 +1093,8 @@ struct IqrXmx16FusedGemmKernel {
         const int wm = sgid >> 2;  // 0..3 (16 tokens each)
         const int wn = sgid & 3;   // 0..3 (32 rows each)
 
-        const int n_tn = (static_cast<int>(a.c.N) + BN - 1) / BN;
-        const int n_tm = (a.M + BM - 1) / BM;
-        const int gid = static_cast<int>(it.get_group(0));
-        const int grp_sz = n_tm * kGrpN;
-        const int g_idx = gid / grp_sz;
-        const int rem = gid - g_idx * grp_sz;
-        const int tn0 = g_idx * kGrpN;
-        const int gn = sycl::min(kGrpN, n_tn - tn0);
-        const int tm = rem / gn;
-        const int tn = tn0 + (rem - tm * gn);
+        int tm = 0, tn = 0;
+        unpack_tile_128<Paired>(a, dummy_w8, pr, static_cast<int>(it.get_group(0)), BM, tm, tn);
 
         const int t_base = tm * BM;
         const int n_base = tn * BN;
@@ -1236,7 +1278,8 @@ struct IqrXmx16FusedGemmKernel {
     }
 };
 
-template<int B> using Xmx16Fused64 = IqrXmx16FusedGemmKernel<B>;
+template<int B> using Xmx16Fused64 = IqrXmx16FusedGemmKernel<B, false>;
+template<int B> using Xmx16Fused64Pair = IqrXmx16FusedGemmKernel<B, true>;
 template<int B> using Xmx16Small8 = IqrXmx16SmallKernel<B, false, false>;
 template<int B> using Xmx16Small16 = IqrXmx16SmallKernel<B, true, false>;
 template<int B> using Xmx16Small8Vh = IqrXmx16SmallKernel<B, false, true>;
@@ -1461,7 +1504,7 @@ struct IqrNvPrefillKernel {
         const bool sg_live = (row0 < a.c.N);
 
         auto* base_u8 = a.lm.template get_multi_ptr<sycl::access::decorated::no>().get();
-        auto* s_tr = reinterpret_cast<uint32_t*>(base_u8) + static_cast<size_t>(sgid) * (16u * kTrLd);
+        auto* s_tr = reinterpret_cast<uint32_t*>(base_u8) + static_cast<size_t>(sgid) * (size_t{16} * static_cast<size_t>(kTrLd));
         int8_t* s_xq_base = reinterpret_cast<int8_t*>(base_u8 + kTrBytes);
 
         constexpr int kChunks = (BM * kBlockK) / 16;
@@ -1585,6 +1628,7 @@ struct IqrNvPrefillKernel {
 
 /// High-throughput NVIDIA sm_80+ tiled INT8 GEMM (BM=64, BN=128, BK=64, 8 warps = 256 threads, 3-stage cp.async 36 KiB,
 /// ldmatrix.x4 shared loads, exact_float) over pre-decoded or native int8_t W[N, K].
+template<bool Paired = false>
 struct IqrNvI8GemmKernel {
     static constexpr int BM = 64;
     static constexpr int BN = 128;
@@ -1595,12 +1639,15 @@ struct IqrNvI8GemmKernel {
     [[maybe_unused]] static constexpr int kSbBytes = BN * BK;  // 8192 B
     [[maybe_unused]] static constexpr int kStageBytes = kSaBytes + kSbBytes;  // 12288 B
     static constexpr int kLocal = kStages * kStageBytes;     // 36864 B (2 WGs/SM on sm_80+)
-    MmaArgs a;
-    const int8_t* w8;
+    MmaArgs a_in;
+    const int8_t* w8_in;
+    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if STRATA_NV_MMA
+        MmaArgs a = a_in;
+        const int8_t* w8 = w8_in;
         const auto grp = it.get_group();
         const int lid = static_cast<int>(it.get_local_id(0));
         const int warp = lid >> 5;
@@ -1612,16 +1659,8 @@ struct IqrNvI8GemmKernel {
         const int l_row = lane & 15;
         const int l_hi = lane >> 4;
 
-        const int n_tn = (static_cast<int>(a.c.N) + BN - 1) / BN;
-        const int n_tm = (a.M + BM - 1) / BM;
-        const int gid = static_cast<int>(it.get_group(0));
-        const int grp_sz = n_tm * kGrpN;
-        const int g_idx = gid / grp_sz;
-        const int rem = gid - g_idx * grp_sz;
-        const int tn0 = g_idx * kGrpN;
-        const int gn = sycl::min(kGrpN, n_tn - tn0);
-        const int tm = rem / gn;
-        const int tn = tn0 + (rem - tm * gn);
+        int tm = 0, tn = 0;
+        unpack_tile_128<Paired>(a, w8, pr, static_cast<int>(it.get_group(0)), BM, tm, tn);
 
         const int t_base = tm * BM;
         const int n_base = tn * BN;
@@ -1766,7 +1805,7 @@ struct IqrNvI8GemmKernel {
 /// Fused in-register dequant + NVIDIA sm_80+ tiled INT8 GEMM (BM=64, BN=128, BK=128, 8 warps = 256 threads,
 /// 32 KiB SMEM = 2-stage cp.async XOR-swizzled sA + XOR-swizzled sB, zero VRAM weight scratch).
 /// Each warp decodes one 16x128 trellis unit directly into XOR-swizzled SMEM while prefetching the next K-block.
-template<int B>
+template<int B, bool Paired = false>
 struct IqrNvFusedGemmKernel {
     static constexpr int BM = 64;
     static constexpr int BN = 128;
@@ -1775,11 +1814,14 @@ struct IqrNvFusedGemmKernel {
     [[maybe_unused]] static constexpr int kSaBytes = BM * BK;    // 8192 B
     [[maybe_unused]] static constexpr int kSbBytes = BN * BK;    // 16384 B
     static constexpr int kLocal = 2 * kSaBytes + kSbBytes;       // 32768 B (fits 48 KiB default, 2 WGs/SM on Ada)
-    MmaArgs a;
+    MmaArgs a_in;
+    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if STRATA_NV_MMA
+        MmaArgs a = a_in;
+        const int8_t* dummy_w8 = nullptr;
         if (a.c.nkb == 0u) return;
         const auto grp = it.get_group();
         const int lid = static_cast<int>(it.get_local_id(0));
@@ -1792,22 +1834,14 @@ struct IqrNvFusedGemmKernel {
         const int l_row = lane & 15;
         const int l_hi = lane >> 4;
 
-        const int n_tn = (static_cast<int>(a.c.N) + BN - 1) / BN;
-        const int n_tm = (a.M + BM - 1) / BM;
-        const int gid = static_cast<int>(it.get_group(0));
-        const int grp_sz = n_tm * kGrpN;
-        const int g_idx = gid / grp_sz;
-        const int rem = gid - g_idx * grp_sz;
-        const int tn0 = g_idx * kGrpN;
-        const int gn = sycl::min(kGrpN, n_tn - tn0);
-        const int tm = rem / gn;
-        const int tn = tn0 + (rem - tm * gn);
+        int tm = 0, tn = 0;
+        unpack_tile_128<Paired>(a, dummy_w8, pr, static_cast<int>(it.get_group(0)), BM, tm, tn);
 
         const int t_base = tm * BM;
         const int n_base = tn * BN;
         auto* base_u8 = a.lm.template get_multi_ptr<sycl::access::decorated::no>().get();
         uint8_t* sA_base = base_u8;
-        uint8_t* sB = base_u8 + 2 * kSaBytes;
+        uint8_t* sB = base_u8 + ptrdiff_t{2} * kSaBytes;
         auto* sB_u32 = reinterpret_cast<uint32_t*>(sB);
 
         const int ld_r0 = lid >> 3;        // 0..31
@@ -1979,7 +2013,8 @@ struct IqrNvFusedGemmKernel {
     }
 };
 
-template<int B> using NvFused64 = IqrNvFusedGemmKernel<B>;
+template<int B> using NvFused64 = IqrNvFusedGemmKernel<B, false>;
+template<int B> using NvFused64Pair = IqrNvFusedGemmKernel<B, true>;
 template<int B> using NvSmall8 = IqrNvSmallKernel<B, false, false>;
 template<int B> using NvSmall16 = IqrNvSmallKernel<B, true, false>;
 template<int B> using NvSmall8Vh = IqrNvSmallKernel<B, false, true>;
@@ -2284,6 +2319,7 @@ struct IqrWmPrefillKernel {
 
 /// High-throughput AMD RDNA3/4 WMMA 2-stage double-buffered INT8 GEMM (BM=64, BN=128, BK=64, 8 waves = 256 threads,
 /// bank-conflict-free padded LDS <= 31 KiB = 2 WGs/CU, 1 barrier/step, overlapping global loads with WMMA compute).
+template<bool Paired = false>
 struct IqrWmI8GemmKernel {
     static constexpr int BM = 64;
     static constexpr int BN = 128;
@@ -2299,12 +2335,15 @@ struct IqrWmI8GemmKernel {
     [[maybe_unused]] static constexpr int kStageBytes = kSaBytes + kSbBytes;
     [[maybe_unused]] static constexpr int kXsBytes = BM * 4;
     static constexpr int kLocal = 2 * (BM + BN) * 80 + kXsBytes;  // 30976 B (host/device upper bound, fits 2 WGs/CU)
-    MmaArgs a;
-    const int8_t* w8;
+    MmaArgs a_in;
+    const int8_t* w8_in;
+    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_WMMA
+        MmaArgs a = a_in;
+        const int8_t* w8 = w8_in;
         if (a.c.nkb == 0u) return;
         const auto grp = it.get_group();
         const int lid = static_cast<int>(it.get_local_id(0));
@@ -2315,16 +2354,8 @@ struct IqrWmI8GemmKernel {
         const int lo = lane & 15;
         const int hi = lane >> 4;
 
-        const int n_tn = (static_cast<int>(a.c.N) + BN - 1) / BN;
-        const int n_tm = (a.M + BM - 1) / BM;
-        const int gid = static_cast<int>(it.get_group(0));
-        const int grp_sz = n_tm * kGrpN;
-        const int g_idx = gid / grp_sz;
-        const int rem = gid - g_idx * grp_sz;
-        const int tn0 = g_idx * kGrpN;
-        const int gn = sycl::min(kGrpN, n_tn - tn0);
-        const int tm = rem / gn;
-        const int tn = tn0 + (rem - tm * gn);
+        int tm = 0, tn = 0;
+        unpack_tile_128<Paired>(a, w8, pr, static_cast<int>(it.get_group(0)), BM, tm, tn);
 
         const int t_base = tm * BM;
         const int n_base = tn * BN;
@@ -2465,7 +2496,7 @@ struct IqrWmI8GemmKernel {
 /// Fused in-register dequant + AMD RDNA3/4 WMMA tiled INT8 GEMM (BM=64, BN=128, BK=128, 8 waves = 256 threads,
 /// bank-conflict-free padded LDS ~27 KiB = 2 WGs/CU, zero VRAM weight scratch).
 /// Each wave decodes one 16x128 trellis unit directly into LDS while prefetching the next K-block's compressed unit.
-template<int B>
+template<int B, bool Paired = false>
 struct IqrWmFusedGemmKernel {
     static constexpr int BM = 64;
     static constexpr int BN = 128;
@@ -2479,11 +2510,14 @@ struct IqrWmFusedGemmKernel {
     [[maybe_unused]] static constexpr int kBkLdU32 = kBkLd / 4;
     [[maybe_unused]] static constexpr int kSaBytes = BM * kBkLd;
     static constexpr int kLocal = (BM + BN) * 144;       // 27648 B upper bound (2 WGs/CU in 64 KiB LDS)
-    MmaArgs a;
+    MmaArgs a_in;
+    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_WMMA
+        MmaArgs a = a_in;
+        const int8_t* dummy_w8 = nullptr;
         if (a.c.nkb == 0u) return;
         const auto grp = it.get_group();
         const int lid = static_cast<int>(it.get_local_id(0));
@@ -2494,16 +2528,8 @@ struct IqrWmFusedGemmKernel {
         const int lo = lane & 15;
         const int hi = lane >> 4;
 
-        const int n_tn = (static_cast<int>(a.c.N) + BN - 1) / BN;
-        const int n_tm = (a.M + BM - 1) / BM;
-        const int gid = static_cast<int>(it.get_group(0));
-        const int grp_sz = n_tm * kGrpN;
-        const int g_idx = gid / grp_sz;
-        const int rem = gid - g_idx * grp_sz;
-        const int tn0 = g_idx * kGrpN;
-        const int gn = sycl::min(kGrpN, n_tn - tn0);
-        const int tm = rem / gn;
-        const int tn = tn0 + (rem - tm * gn);
+        int tm = 0, tn = 0;
+        unpack_tile_128<Paired>(a, dummy_w8, pr, static_cast<int>(it.get_group(0)), BM, tm, tn);
 
         const int t_base = tm * BM;
         const int n_base = tn * BN;
@@ -2659,7 +2685,8 @@ struct IqrWmFusedGemmKernel {
     }
 };
 
-template<int B> using WmFused64 = IqrWmFusedGemmKernel<B>;
+template<int B> using WmFused64 = IqrWmFusedGemmKernel<B, false>;
+template<int B> using WmFused64Pair = IqrWmFusedGemmKernel<B, true>;
 template<int B> using WmSmall = IqrWmSmallKernel<B, false>;
 template<int B> using WmSmallVh = IqrWmSmallKernel<B, true>;
 template<int B> using WmPref32 = IqrWmPrefillKernel<B, 2, false>;
@@ -2936,6 +2963,21 @@ sycl::event launch_prefill(sycl::queue& q, const MmaArgs& a) {
 }
 
 template<class KT>
+sycl::event launch_prefill_pair(sycl::queue& q, const MmaArgs& a, const PairSide& pr) {
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(KT::kLocal)), h);
+        MmaArgs ff = a;
+        ff.lm = lm;
+        const size_t n_tn =
+            static_cast<size_t>(pr.n_tn0) + static_cast<size_t>((static_cast<int>(pr.c1.N) + KT::BN - 1) / KT::BN);
+        const size_t n_tm = static_cast<size_t>((a.M + KT::BM - 1) / KT::BM);
+        const size_t groups = n_tn * n_tm;
+        h.parallel_for(sycl::nd_range<1>(groups * static_cast<size_t>(KT::kLanes), static_cast<size_t>(KT::kLanes)),
+                       KT{ff, pr});
+    });
+}
+
+template<class KT>
 sycl::event launch_i8_gemm(sycl::queue& q, const MmaArgs& a, const int8_t* w8) {
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(KT::kLocal)), h);
@@ -2949,26 +2991,42 @@ sycl::event launch_i8_gemm(sycl::queue& q, const MmaArgs& a, const int8_t* w8) {
     });
 }
 
+template<class KT>
+sycl::event launch_i8_gemm_pair(sycl::queue& q, const MmaArgs& a, const int8_t* w8, const PairSide& pr) {
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(KT::kLocal)), h);
+        MmaArgs ff = a;
+        ff.lm = lm;
+        const size_t n_tn =
+            static_cast<size_t>(pr.n_tn0) + static_cast<size_t>((static_cast<int>(pr.c1.N) + KT::BN - 1) / KT::BN);
+        const size_t n_tm = static_cast<size_t>((a.M + KT::BM - 1) / KT::BM);
+        const size_t groups = n_tn * n_tm;
+        h.parallel_for(sycl::nd_range<1>(groups * static_cast<size_t>(KT::kLanes), static_cast<size_t>(KT::kLanes)),
+                       KT{ff, w8, pr});
+    });
+}
+
 template<int B>
-sycl::event launch_dequant_i8(sycl::queue& q, const DevCtx& c, int8_t* dst, float* ws_kn) {
+sycl::event launch_dequant_i8(sycl::queue& q, const DevCtx& c, int8_t* dst, float* ws_kn, uint32_t ws_ld = 0u) {
     using KT = IqrDequantToI8Kernel<B>;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(KT::kLocal)), h);
         const size_t total = static_cast<size_t>(c.N / 16u) * static_cast<size_t>(c.nkb);
         const size_t groups = (total + static_cast<size_t>(KT::kWaves) - 1u) / static_cast<size_t>(KT::kWaves);
         h.parallel_for(sycl::nd_range<1>(groups * static_cast<size_t>(KT::kLanes), static_cast<size_t>(KT::kLanes)),
-                       KT{c, dst, ws_kn, lm});
+                       KT{c, dst, ws_kn, ws_ld, lm});
     });
 }
 
-sycl::event dispatch_dequant_i8(sycl::queue& q, const DevCtx& c, int b, int8_t* dst, float* ws_kn) {
+sycl::event dispatch_dequant_i8(sycl::queue& q, const DevCtx& c, int b, int8_t* dst, float* ws_kn,
+                                uint32_t ws_ld = 0u) {
     switch (b) {
-        case 2: return launch_dequant_i8<2>(q, c, dst, ws_kn);
-        case 3: return launch_dequant_i8<3>(q, c, dst, ws_kn);
-        case 4: return launch_dequant_i8<4>(q, c, dst, ws_kn);
-        case 5: return launch_dequant_i8<5>(q, c, dst, ws_kn);
-        case 6: return launch_dequant_i8<6>(q, c, dst, ws_kn);
-        default: return launch_dequant_i8<7>(q, c, dst, ws_kn);
+        case 2: return launch_dequant_i8<2>(q, c, dst, ws_kn, ws_ld);
+        case 3: return launch_dequant_i8<3>(q, c, dst, ws_kn, ws_ld);
+        case 4: return launch_dequant_i8<4>(q, c, dst, ws_kn, ws_ld);
+        case 5: return launch_dequant_i8<5>(q, c, dst, ws_kn, ws_ld);
+        case 6: return launch_dequant_i8<6>(q, c, dst, ws_kn, ws_ld);
+        default: return launch_dequant_i8<7>(q, c, dst, ws_kn, ws_ld);
     }
 }
 
@@ -3019,14 +3077,30 @@ sycl::event dispatch_b_mad(sycl::queue& q, const MmaArgs& a, int b) {
     }
 }
 
-bool xmx16_i8_gemm_ok(sycl::queue& q) {
+template<template<int> class KT>
+sycl::event dispatch_b_mad_pair(sycl::queue& q, const MmaArgs& a, const PairSide& pr, int b) {
+    auto run = [&](auto tag) {
+        constexpr int BV = decltype(tag)::value;
+        return launch_prefill_pair<KT<BV>>(q, a, pr);
+    };
+    switch (b) {
+        case 2: return run(std::integral_constant<int, 2>{});
+        case 3: return run(std::integral_constant<int, 3>{});
+        case 4: return run(std::integral_constant<int, 4>{});
+        case 5: return run(std::integral_constant<int, 5>{});
+        case 6: return run(std::integral_constant<int, 6>{});
+        default: return run(std::integral_constant<int, 7>{});
+    }
+}
+
+template<class KT>
+bool i8_kernel_ok(sycl::queue& q) {
     static core::PerDevice<bool> per_device;
     return per_device.get(q.get_device(), [&q] {
         const sycl::device d = q.get_device();
-        return d.get_info<sycl::info::device::local_mem_size>() >= static_cast<size_t>(IqrXmx16I8GemmKernel::kLocal) &&
-               d.get_info<sycl::info::device::max_work_group_size>() >=
-                   static_cast<size_t>(IqrXmx16I8GemmKernel::kLanes) &&
-               builds<IqrXmx16I8GemmKernel>(q);
+        return d.get_info<sycl::info::device::local_mem_size>() >= static_cast<size_t>(KT::kLocal) &&
+               d.get_info<sycl::info::device::max_work_group_size>() >= static_cast<size_t>(KT::kLanes) &&
+               builds<KT>(q);
     });
 }
 
@@ -3041,80 +3115,295 @@ bool fused_large_ok(sycl::queue& q) {
     });
 }
 
-bool try_fused_large_prefill(sycl::queue& q, int backend, const MmaArgs& a, int b, sycl::event& ev) {
+int m_tune_bucket(int M) noexcept {
+    if (M <= 64) return 64;
+    if (M <= 128) return 128;
+    if (M <= 256) return 256;
+    if (M <= 512) return 512;
+    if (M <= 1024) return 1024;
+    if (M <= 2048) return 2048;
+    if (M <= 4096) return 4096;
+    return 8192;
+}
+
+struct MmaPickTable {
+    std::mutex mu;
+    std::map<std::tuple<int, int, int, int, int, int, int>, int> single;
+    std::map<std::tuple<int, int, int, int, int, int, int, int, int, int>, int> pair;
+};
+
+MmaPickTable& mma_pick_table(sycl::queue& q) {
+    static core::PerDevice<std::shared_ptr<MmaPickTable>> per_device;
+    return *per_device.get(q.get_device(), [] { return std::make_shared<MmaPickTable>(); });
+}
+
+bool fused_large_supported(sycl::queue& q, int backend, int b) {
     if (b < 2 || b > 7 || prefill::prefill_fp32_ref_enabled()) return false;
-    if (backend == 1 && fused_large_ok<Xmx16Fused64>(q)) {
-        ev = dispatch_b_mad<Xmx16Fused64, false>(q, a, b);
+    if (backend == 1) return fused_large_ok<Xmx16Fused64>(q);
+    if (backend == 3) return fused_large_ok<WmFused64>(q);
+    if (backend == 4) return fused_large_ok<NvFused64>(q);
+    return false;
+}
+
+bool fused_pair_supported(sycl::queue& q, int backend, int b) {
+    if (b < 2 || b > 7 || prefill::prefill_fp32_ref_enabled()) return false;
+    if (backend == 1) return fused_large_ok<Xmx16Fused64Pair>(q);
+    if (backend == 3) return fused_large_ok<WmFused64Pair>(q);
+    if (backend == 4) return fused_large_ok<NvFused64Pair>(q);
+    return false;
+}
+
+bool own_i8_supported(sycl::queue& q, int backend, bool paired) {
+    if (backend == 1) {
+        return paired ? i8_kernel_ok<IqrXmx16I8GemmKernel<true>>(q) : i8_kernel_ok<IqrXmx16I8GemmKernel<false>>(q);
+    }
+    if (backend == 3) return true;
+    if (backend == 4) {
+        return q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+               static_cast<size_t>(IqrNvI8GemmKernel<false>::kLocal);
+    }
+    return false;
+}
+
+bool exec_single_mma_choice(sycl::queue& q, void* stream, int backend, const MmaArgs& a, int b, int choice,
+                            sycl::event& ev) {
+    if (choice == 0) {
+        if (!fused_large_supported(q, backend, b)) return false;
+        if (backend == 1) ev = dispatch_b_mad<Xmx16Fused64, false>(q, a, b);
+        else if (backend == 3) ev = dispatch_b_mad<WmFused64, false>(q, a, b);
+        else ev = dispatch_b_mad<NvFused64, false>(q, a, b);
         return true;
     }
-    if (backend == 3 && fused_large_ok<WmFused64>(q)) {
-        ev = dispatch_b_mad<WmFused64, false>(q, a, b);
+    const bool g256 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16));
+    const int64_t group_k = g256 ? 256 : kBlockK;
+    const size_t n_grp = static_cast<size_t>(g256 ? (a.c.nkb >> 1) : a.c.nkb);
+    if (choice == 1) {
+        if (!own_i8_supported(q, backend, false)) return false;
+        const int8_t* w8 = nullptr;
+        if (b == 8) {
+            w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
+        } else {
+            if (a.M <= 64) return false;
+            const size_t w_bytes = align256(static_cast<size_t>(a.c.N) * static_cast<size_t>(a.c.K));
+            int8_t* scr = acquire_i8_scratch(q, stream, w_bytes);
+            if (!scr) return false;
+            (void) dispatch_dequant_i8(q, a.c, b, scr, nullptr);
+            w8 = scr;
+        }
+        if (backend == 1) ev = launch_i8_gemm<IqrXmx16I8GemmKernel<false>>(q, a, w8);
+        else if (backend == 3) ev = launch_i8_gemm<IqrWmI8GemmKernel<false>>(q, a, w8);
+        else ev = launch_i8_gemm<IqrNvI8GemmKernel<false>>(q, a, w8);
         return true;
     }
-    if (backend == 4 && fused_large_ok<NvFused64>(q)) {
-        ev = dispatch_b_mad<NvFused64, false>(q, a, b);
+    if (choice == 2) {
+        const bool try_onednn = (backend == 1 || backend == 2) && a.row_ids == nullptr &&
+                                !prefill::prefill_fp32_ref_enabled() && strata::kernels::onednn_dense_ok(stream);
+        if (!try_onednn) return false;
+        const size_t ws_bytes = align256(n_grp * static_cast<size_t>(a.c.N) * sizeof(float));
+        const int8_t* w8 = nullptr;
+        float* ws_kn = nullptr;
+        if (b == 8) {
+            int8_t* scr = acquire_i8_scratch(q, stream, ws_bytes);
+            if (!scr) return false;
+            ws_kn = reinterpret_cast<float*>(scr);
+            (void) launch_extract_scales(q, a.c, ws_kn);
+            w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
+        } else {
+            if (a.M <= 64) return false;
+            const size_t w_bytes = align256(static_cast<size_t>(a.c.N) * static_cast<size_t>(a.c.K));
+            int8_t* scr = acquire_i8_scratch(q, stream, w_bytes + ws_bytes);
+            if (!scr) return false;
+            ws_kn = reinterpret_cast<float*>(scr + w_bytes);
+            (void) dispatch_dequant_i8(q, a.c, b, scr, ws_kn);
+            w8 = scr;
+        }
+        void* y_ptr = a.y_f16 != nullptr    ? static_cast<void*>(a.y_f16)
+                      : a.y_bf16 != nullptr ? static_cast<void*>(a.y_bf16)
+                                            : static_cast<void*>(a.y_f32);
+        const int out_kind = a.y_f16 != nullptr ? 2 : (a.y_bf16 != nullptr ? 1 : 0);
+        if (!strata::kernels::onednn_i8_group_gemm(a.xq, a.xs, w8, ws_kn, y_ptr, out_kind, a.M, a.c.N, a.c.K, a.ldy,
+                                                   group_k, a.add, stream)) {
+            return false;
+        }
+        ev = sycl::event{};
         return true;
     }
     return false;
 }
 
-bool try_two_stage_i8_prefill(sycl::queue& q, void* stream, int backend, const MmaArgs& a, int b, sycl::event& ev) {
-    const bool try_onednn = (backend == 1 || backend == 2) && a.row_ids == nullptr &&
-                            !prefill::prefill_fp32_ref_enabled() && strata::kernels::onednn_dense_ok(stream);
-    const bool own_ok = (backend == 1 && xmx16_i8_gemm_ok(q)) || (backend == 3) ||
-                        (backend == 4 && q.get_device().get_info<sycl::info::device::local_mem_size>() >=
-                                             static_cast<size_t>(IqrNvI8GemmKernel::kLocal));
-    if (!try_onednn && !own_ok) return false;
+bool try_tuned_large_prefill(sycl::queue& q, void* stream, int backend, const MmaArgs& a, int b, sycl::event& ev) {
+    if (a.row_ids != nullptr || prefill::prefill_fp32_ref_enabled()) return false;
+    const int out_kind = a.y_f16 != nullptr ? 2 : (a.y_bf16 != nullptr ? 1 : 0);
+    const int g256 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16)) ? 1 : 0;
+    const int mb = m_tune_bucket(a.M);
+    const auto mem_key =
+        std::make_tuple(backend, b, out_kind, mb, static_cast<int>(a.c.N), static_cast<int>(a.c.K), g256);
 
-    const bool g256 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16));
-    const int64_t group_k = g256 ? 256 : kBlockK;
-    const size_t n_grp = static_cast<size_t>(g256 ? (a.c.nkb >> 1) : a.c.nkb);
-    const size_t ws_bytes = try_onednn ? align256(n_grp * static_cast<size_t>(a.c.N) * sizeof(float)) : 0u;
+    auto run_with_fallback = [&](int primary) -> bool {
+        if (exec_single_mma_choice(q, stream, backend, a, b, primary, ev)) return true;
+        const int order[3] = {1, 0, 2};
+        for (int c : order) {
+            if (c != primary && exec_single_mma_choice(q, stream, backend, a, b, c, ev)) return true;
+        }
+        return false;
+    };
 
-    const int8_t* w8 = nullptr;
-    float* ws_kn = nullptr;
-    if (b == 8) {
-        w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
-        if (try_onednn && ws_bytes > 0u) {
-            int8_t* scr = acquire_i8_scratch(q, stream, ws_bytes);
-            if (scr) {
-                ws_kn = reinterpret_cast<float*>(scr);
-                (void) launch_extract_scales(q, a.c, ws_kn);
+    MmaPickTable& tbl = mma_pick_table(q);
+    {
+        std::lock_guard<std::mutex> lk(tbl.mu);
+        const auto it = tbl.single.find(mem_key);
+        if (it != tbl.single.end()) return run_with_fallback(it->second);
+    }
+
+    const core::TuneCache cache(q);
+    const auto disk_key = core::tune_fields({backend, b, out_kind, mb, a.c.N, a.c.K, g256});
+    int64_t saved[1] = {-1};
+    if (const auto val = cache.get("iqr.mma_pick", disk_key);
+        val && core::parse_tune_fields(*val, saved) && saved[0] >= 0 && saved[0] <= 2) {
+        const int pick = static_cast<int>(saved[0]);
+        {
+            std::lock_guard<std::mutex> lk(tbl.mu);
+            tbl.single[mem_key] = pick;
+        }
+        return run_with_fallback(pick);
+    }
+
+    const bool recording = (q.ext_oneapi_get_state() == syclex::queue_state::recording);
+    if (a.M < 128 || stream == nullptr || a.add || recording) {
+        return run_with_fallback(b == 8 ? 1 : 0);
+    }
+
+    int cands[3];
+    int n_cands = 0;
+    if (b < 8 && fused_large_supported(q, backend, b)) cands[n_cands++] = 0;
+    if (own_i8_supported(q, backend, false)) cands[n_cands++] = 1;
+    if ((backend == 1 || backend == 2) && strata::kernels::onednn_dense_ok(stream)) cands[n_cands++] = 2;
+    if (n_cands == 0) return false;
+    if (n_cands == 1) {
+        {
+            std::lock_guard<std::mutex> lk(tbl.mu);
+            tbl.single[mem_key] = cands[0];
+        }
+        return exec_single_mma_choice(q, stream, backend, a, b, cands[0], ev);
+    }
+
+    if ((backend == 1 || backend == 2) && strata::kernels::onednn_dense_ok(stream)) {
+        strata::kernels::onednn_dense_warm_wait();
+    }
+    q.wait();
+    int best_c = -1;
+    int last_c = -1;
+    double best_ns = std::numeric_limits<double>::infinity();
+    constexpr int kReps = 2;
+    for (int i = 0; i < n_cands; ++i) {
+        const int c = cands[i];
+        sycl::event tmp_ev;
+        if (!exec_single_mma_choice(q, stream, backend, a, b, c, tmp_ev)) continue;
+        q.wait();
+        const auto t0 = std::chrono::steady_clock::now();
+        bool ok = true;
+        for (int r = 0; r < kReps; ++r) {
+            if (!exec_single_mma_choice(q, stream, backend, a, b, c, tmp_ev)) {
+                ok = false;
+                break;
             }
         }
-    } else {
-        // Dequant compressed weights once when M > 64 amortizes the single int8 write + read over >= 2 BM=64 tiles.
-        if (a.M <= 64) return false;
-        const size_t w_bytes = align256(static_cast<size_t>(a.c.N) * static_cast<size_t>(a.c.K));
-        int8_t* scr = acquire_i8_scratch(q, stream, w_bytes + ws_bytes);
-        if (!scr) return false;
-        ws_kn = (try_onednn && ws_bytes > 0u) ? reinterpret_cast<float*>(scr + w_bytes) : nullptr;
-        (void) dispatch_dequant_i8(q, a.c, b, scr, ws_kn);
-        w8 = scr;
-    }
-
-    if (try_onednn && ws_kn != nullptr) {
-        void* y_ptr = a.y_f16 != nullptr    ? static_cast<void*>(a.y_f16)
-                      : a.y_bf16 != nullptr ? static_cast<void*>(a.y_bf16)
-                                            : static_cast<void*>(a.y_f32);
-        const int out_kind = a.y_f16 != nullptr ? 2 : (a.y_bf16 != nullptr ? 1 : 0);
-        if (strata::kernels::onednn_i8_group_gemm(a.xq, a.xs, w8, ws_kn, y_ptr, out_kind, a.M, a.c.N, a.c.K, a.ldy,
-                                                  group_k, a.add, stream)) {
-            ev = sycl::event{};
-            return true;
+        q.wait();
+        if (!ok) continue;
+        const double ns =
+            std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+        ev = tmp_ev;
+        last_c = c;
+        if (ns < best_ns) {
+            best_ns = ns;
+            best_c = c;
         }
     }
-    if (!own_ok) return false;
-    if (backend == 1) {
-        ev = launch_i8_gemm<IqrXmx16I8GemmKernel>(q, a, w8);
-        return true;
+    if (best_c < 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(tbl.mu);
+        tbl.single[mem_key] = best_c;
     }
-    if (backend == 3) {
-        ev = launch_i8_gemm<IqrWmI8GemmKernel>(q, a, w8);
-        return true;
+    cache.put("iqr.mma_pick", disk_key, core::tune_fields({best_c}));
+    cache.flush();
+    if (last_c != best_c) {
+        (void) exec_single_mma_choice(q, stream, backend, a, b, best_c, ev);
     }
-    ev = launch_i8_gemm<IqrNvI8GemmKernel>(q, a, w8);
     return true;
+}
+
+bool exec_pair_mma_choice(sycl::queue& q, void* stream, int backend, const MmaArgs& a0, const PairSide& pr,
+                          void* y0_raw, int out_kind0, void* y1_raw, int out_kind1, bool y_packed, int b, int choice,
+                          sycl::event& ev) {
+    if (choice == 0) {
+        if (!fused_pair_supported(q, backend, b)) return false;
+        if (backend == 1) ev = dispatch_b_mad_pair<Xmx16Fused64Pair>(q, a0, pr, b);
+        else if (backend == 3) ev = dispatch_b_mad_pair<WmFused64Pair>(q, a0, pr, b);
+        else ev = dispatch_b_mad_pair<NvFused64Pair>(q, a0, pr, b);
+        return true;
+    }
+    const bool g256 = (a0.c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16));
+    const int64_t group_k = g256 ? 256 : kBlockK;
+    const size_t n_grp = static_cast<size_t>(g256 ? (a0.c.nkb >> 1) : a0.c.nkb);
+    if (choice == 1) {
+        if (!own_i8_supported(q, backend, true)) return false;
+        const int8_t* w8_0 = nullptr;
+        PairSide pr_loc = pr;
+        if (b == 8) {
+            w8_0 = reinterpret_cast<const int8_t*>(a0.c.w_u32);
+            pr_loc.w8_1 = reinterpret_cast<const int8_t*>(pr.c1.w_u32);
+        } else {
+            if (a0.M <= 64) return false;
+            const size_t w0_b = align256(static_cast<size_t>(a0.c.N) * static_cast<size_t>(a0.c.K));
+            const size_t w1_b = align256(static_cast<size_t>(pr.c1.N) * static_cast<size_t>(pr.c1.K));
+            int8_t* scr = acquire_i8_scratch(q, stream, w0_b + w1_b);
+            if (!scr) return false;
+            (void) dispatch_dequant_i8(q, a0.c, b, scr, nullptr);
+            (void) dispatch_dequant_i8(q, pr.c1, b, scr + w0_b, nullptr);
+            w8_0 = scr;
+            pr_loc.w8_1 = scr + w0_b;
+        }
+        if (backend == 1) ev = launch_i8_gemm_pair<IqrXmx16I8GemmKernel<true>>(q, a0, w8_0, pr_loc);
+        else if (backend == 3) ev = launch_i8_gemm_pair<IqrWmI8GemmKernel<true>>(q, a0, w8_0, pr_loc);
+        else ev = launch_i8_gemm_pair<IqrNvI8GemmKernel<true>>(q, a0, w8_0, pr_loc);
+        return true;
+    }
+    if (choice == 2) {
+        const bool try_onednn = (backend == 1 || backend == 2) && !prefill::prefill_fp32_ref_enabled() &&
+                                strata::kernels::onednn_dense_ok(stream);
+        if (!try_onednn) return false;
+        const uint32_t n_tot = a0.c.N + pr.c1.N;
+        if (b < 8 && y_packed && a0.M > 64) {
+            const size_t w0_raw = static_cast<size_t>(a0.c.N) * static_cast<size_t>(a0.c.K);
+            const size_t w_tot_b = align256(static_cast<size_t>(n_tot) * static_cast<size_t>(a0.c.K));
+            const size_t ws_tot_b = align256(n_grp * static_cast<size_t>(n_tot) * sizeof(float));
+            int8_t* scr = acquire_i8_scratch(q, stream, w_tot_b + ws_tot_b);
+            if (scr) {
+                auto* ws_kn = reinterpret_cast<float*>(scr + w_tot_b);
+                (void) dispatch_dequant_i8(q, a0.c, b, scr, ws_kn, n_tot);
+                (void) dispatch_dequant_i8(q, pr.c1, b, scr + w0_raw, ws_kn + a0.c.N, n_tot);
+                if (strata::kernels::onednn_i8_group_gemm(a0.xq, a0.xs, scr, ws_kn, y0_raw, out_kind0, a0.M, n_tot,
+                                                          a0.c.K, a0.ldy, group_k, false, stream)) {
+                    ev = sycl::event{};
+                    return true;
+                }
+            }
+        }
+        MmaArgs a1 = a0;
+        a1.c = pr.c1;
+        a1.y_f32 = pr.y1_f32;
+        a1.y_bf16 = pr.y1_bf16;
+        a1.y_f16 = pr.y1_f16;
+        a1.ldy = pr.ldy1;
+        sycl::event ev0, ev1;
+        if (!exec_single_mma_choice(q, stream, backend, a0, b, 2, ev0)) return false;
+        if (!exec_single_mma_choice(q, stream, backend, a1, b, 2, ev1)) return false;
+        (void) y1_raw;
+        (void) out_kind1;
+        ev = ev1;
+        return true;
+    }
+    return false;
 }
 
 // Probe the direct-load kernel once per device and retain the staged path when the driver cannot build it.
@@ -3140,15 +3429,8 @@ sycl::event dispatch_xmx16_small(sycl::queue& q, const MmaArgs& a, int b) {
 bool run_mma_one(sycl::queue& q, void* stream, int backend, const MmaArgs& a, int b, bool vhead, sycl::event& ev) {
     const bool small = (a.M <= 16);
     if (!vhead) {
-        if (b == 8 && a.M > 16) {
-            if (try_two_stage_i8_prefill(q, stream, backend, a, b, ev)) return true;
-        } else if (b < 8 && a.M > 32) {
-            // For M > 128 (>2 BM=64 tiles), dequant compressed trellis weights once into int8 scratch and run
-            // high-throughput tiled INT8 MMA (or oneDNN group-K INT8 on Intel GPUs) instead of re-decoding weights
-            // on every M-tile; fall back to zero-scratch fused MMA if VRAM scratch is unavailable or M <= 128.
-            if (a.M > 128 && try_two_stage_i8_prefill(q, stream, backend, a, b, ev)) return true;
-            if (try_fused_large_prefill(q, backend, a, b, ev)) return true;
-            if (a.M > 64 && try_two_stage_i8_prefill(q, stream, backend, a, b, ev)) return true;
+        if ((b == 8 && a.M > 16) || (b < 8 && a.M > 32)) {
+            if (try_tuned_large_prefill(q, stream, backend, a, b, ev)) return true;
         }
         switch (backend) {
             case 1:
@@ -3251,6 +3533,159 @@ bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const fl
     a.M = M;
     a.add = add;
     return run_mma_one(q, stream, backend, a, b, false, ev);
+}
+
+bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs,
+                       int M, void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1,
+                       void* stream, sycl::event& ev) {
+    if (M <= 16 || prefill::prefill_fp32_ref_enabled()) return false;
+    if (w0.form.kind != w1.form.kind || w0.form.bits != w1.form.bits || w0.cols != w1.cols ||
+        w0.form.rotated != w1.form.rotated || w0.form.has_256_group() != w1.form.has_256_group() ||
+        (w0.rows % 128) != 0) {
+        return false;
+    }
+    int b = 0;
+    if (w0.form.kind == Kind::TrellisMad) {
+        if (w0.form.bits < 2 || w0.form.bits > 7 || M <= 32) return false;
+        b = w0.form.bits;
+    } else if (w0.form.kind == Kind::SignedI8) {
+        b = 8;
+    } else {
+        return false;
+    }
+    const int backend = detect_backend(q);
+    if (backend == 0) return false;
+
+    MmaArgs a0{};
+    a0.c = make_dev_ctx(w0);
+    a0.xq = xq;
+    a0.xs = xs;
+    a0.y_f32 = (out_kind0 == 0) ? static_cast<float*>(y0) : nullptr;
+    a0.y_bf16 = (out_kind0 == 1) ? static_cast<uint16_t*>(y0) : nullptr;
+    a0.y_f16 = (out_kind0 == 2) ? static_cast<uint16_t*>(y0) : nullptr;
+    a0.ldy = ldy0;
+    a0.M = M;
+    a0.add = false;
+
+    PairSide pr{};
+    pr.c1 = make_dev_ctx(w1);
+    pr.y1_f32 = (out_kind1 == 0) ? static_cast<float*>(y1) : nullptr;
+    pr.y1_bf16 = (out_kind1 == 1) ? static_cast<uint16_t*>(y1) : nullptr;
+    pr.y1_f16 = (out_kind1 == 2) ? static_cast<uint16_t*>(y1) : nullptr;
+    pr.ldy1 = ldy1;
+    pr.n_tn0 = w0.rows / 128;
+
+    const size_t elem_b = (out_kind0 == 0) ? sizeof(float) : sizeof(uint16_t);
+    const int64_t n_tot = static_cast<int64_t>(w0.rows) + static_cast<int64_t>(w1.rows);
+    const bool y_packed = (out_kind0 == out_kind1) && (ldy0 == n_tot) && (ldy1 == n_tot) &&
+                          (static_cast<const uint8_t*>(y1) ==
+                           static_cast<const uint8_t*>(y0) + static_cast<size_t>(w0.rows) * elem_b);
+    const int g256 = w0.form.has_256_group() ? 1 : 0;
+    const int mb = m_tune_bucket(M);
+    const auto mem_key = std::make_tuple(backend, b, out_kind0, out_kind1, y_packed ? 1 : 0, mb, w0.rows, w1.rows,
+                                         w0.cols, g256);
+
+    auto run_with_fallback = [&](int primary) -> bool {
+        if (exec_pair_mma_choice(q, stream, backend, a0, pr, y0, out_kind0, y1, out_kind1, y_packed, b, primary, ev)) {
+            return true;
+        }
+        const int order[3] = {1, 0, 2};
+        for (int c : order) {
+            if (c != primary &&
+                exec_pair_mma_choice(q, stream, backend, a0, pr, y0, out_kind0, y1, out_kind1, y_packed, b, c, ev)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    MmaPickTable& tbl = mma_pick_table(q);
+    {
+        std::lock_guard<std::mutex> lk(tbl.mu);
+        const auto it = tbl.pair.find(mem_key);
+        if (it != tbl.pair.end()) return run_with_fallback(it->second);
+    }
+
+    const core::TuneCache cache(q);
+    const auto disk_key =
+        core::tune_fields({backend, b, out_kind0, out_kind1, y_packed ? 1 : 0, mb, w0.rows, w1.rows, w0.cols, g256});
+    int64_t saved[1] = {-1};
+    if (const auto val = cache.get("iqr.mma_pair_pick", disk_key);
+        val && core::parse_tune_fields(*val, saved) && saved[0] >= 0 && saved[0] <= 2) {
+        const int pick = static_cast<int>(saved[0]);
+        {
+            std::lock_guard<std::mutex> lk(tbl.mu);
+            tbl.pair[mem_key] = pick;
+        }
+        return run_with_fallback(pick);
+    }
+
+    const bool recording = (q.ext_oneapi_get_state() == syclex::queue_state::recording);
+    if (M < 128 || stream == nullptr || recording) {
+        return run_with_fallback(b == 8 ? 1 : 0);
+    }
+
+    int cands[3];
+    int n_cands = 0;
+    if (b < 8 && fused_pair_supported(q, backend, b)) cands[n_cands++] = 0;
+    if (own_i8_supported(q, backend, true)) cands[n_cands++] = 1;
+    if ((backend == 1 || backend == 2) && strata::kernels::onednn_dense_ok(stream)) cands[n_cands++] = 2;
+    if (n_cands == 0) return false;
+    if (n_cands == 1) {
+        {
+            std::lock_guard<std::mutex> lk(tbl.mu);
+            tbl.pair[mem_key] = cands[0];
+        }
+        return exec_pair_mma_choice(q, stream, backend, a0, pr, y0, out_kind0, y1, out_kind1, y_packed, b, cands[0],
+                                    ev);
+    }
+
+    if ((backend == 1 || backend == 2) && strata::kernels::onednn_dense_ok(stream)) {
+        strata::kernels::onednn_dense_warm_wait();
+    }
+    q.wait();
+    int best_c = -1;
+    int last_c = -1;
+    double best_ns = std::numeric_limits<double>::infinity();
+    constexpr int kReps = 2;
+    for (int i = 0; i < n_cands; ++i) {
+        const int c = cands[i];
+        sycl::event tmp_ev;
+        if (!exec_pair_mma_choice(q, stream, backend, a0, pr, y0, out_kind0, y1, out_kind1, y_packed, b, c, tmp_ev)) {
+            continue;
+        }
+        q.wait();
+        const auto t0 = std::chrono::steady_clock::now();
+        bool ok = true;
+        for (int r = 0; r < kReps; ++r) {
+            if (!exec_pair_mma_choice(q, stream, backend, a0, pr, y0, out_kind0, y1, out_kind1, y_packed, b, c,
+                                      tmp_ev)) {
+                ok = false;
+                break;
+            }
+        }
+        q.wait();
+        if (!ok) continue;
+        const double ns =
+            std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+        ev = tmp_ev;
+        last_c = c;
+        if (ns < best_ns) {
+            best_ns = ns;
+            best_c = c;
+        }
+    }
+    if (best_c < 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(tbl.mu);
+        tbl.pair[mem_key] = best_c;
+    }
+    cache.put("iqr.mma_pair_pick", disk_key, core::tune_fields({best_c}));
+    cache.flush();
+    if (last_c != best_c) {
+        (void) exec_pair_mma_choice(q, stream, backend, a0, pr, y0, out_kind0, y1, out_kind1, y_packed, b, best_c, ev);
+    }
+    return true;
 }
 
 bool iqr_mma_logits_vocab(sycl::queue& q, const VheadDev& head, const int8_t* xh, const int8_t* xl, const float* xs,

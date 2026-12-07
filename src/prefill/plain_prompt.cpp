@@ -3135,13 +3135,12 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                                     k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs, nullptr,
                                                                     iqr_mode, cs);
                                 } else {
-                                    auto* g_bf16 = reinterpret_cast<uint16_t*>(P.sh_gate);
-                                    auto* u_bf16 = reinterpret_cast<uint16_t*>(P.sh_up);
-                                    k::iqr::gemm_bf16(*b.sh_gate.iq, P.iqr_xq, P.iqr_xs, (int) T, g_bf16, df, cs);
-                                    k::iqr::gemm_bf16(*b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T, u_bf16, df, cs);
-                                    k::iqr::gated_had_quant_i8_bf16(g_bf16, u_bf16, (int) T, (int) df,
+                                    auto* gu_bf16 = reinterpret_cast<uint16_t*>(P.sh_gate);
+                                    k::iqr::gemm_pair_ex(*b.sh_gate.iq, *b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T,
+                                                         gu_bf16, 2 * df, 1, gu_bf16 + df, 2 * df, 1, cs);
+                                    k::iqr::gated_had_quant_i8_bf16(gu_bf16, nullptr, (int) T, (int) df,
                                                                     k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs, nullptr,
-                                                                    iqr_mode, cs);
+                                                                    iqr_mode, cs, b.sh_down.iq->form.rotated);
                                 }
                             } else if (b.gu_all.iq != nullptr) {
                                 k::iqr::gemm(*b.gu_all.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, 2 * df, cs);

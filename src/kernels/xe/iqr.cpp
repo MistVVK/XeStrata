@@ -401,6 +401,7 @@ struct GatedHadQuantGroupKernel {
     float* s;
     int M, K;
     int act_mode;
+    bool rotated;
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
     void operator()(sycl::nd_item<1> it) const {
@@ -451,7 +452,7 @@ struct GatedHadQuantGroupKernel {
                 float v[kNv];
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) v[j] = eval_gated(base + j * SG + lane);
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                if (rotated) xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
                 float amax = 0.0f;
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
@@ -468,8 +469,10 @@ struct GatedHadQuantGroupKernel {
                     v0[j] = eval_gated(base + j * SG + lane);
                     v1[j] = eval_gated(base + kBlockK + j * SG + lane);
                 }
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v0);
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v1);
+                if (rotated) {
+                    xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v0);
+                    xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v1);
+                }
                 float amax = 0.0f;
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) {
@@ -502,6 +505,7 @@ struct GatedHadQuantPerRowKernel {
     float* s;
     int K;
     int act_mode;
+    bool rotated;
     sycl::local_accessor<float, 1> smax;
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
@@ -550,7 +554,7 @@ struct GatedHadQuantPerRowKernel {
                 const int base = blk * kBlockK;
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) v[j] = eval_gated(base + j * SG + lane, true);
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                if (rotated) xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
             }
@@ -562,7 +566,9 @@ struct GatedHadQuantPerRowKernel {
             for (int w = 0; w < kNw; ++w) row_max = sycl::fmax(row_max, smax[static_cast<size_t>(w)]);
             row_max = sycl::fmax(row_max, 1e-8f);
             const float inv = 127.0f / row_max;
-            if (it.get_local_id(0) == 0) s[m] = row_max / (127.0f * sycl::sqrt(static_cast<float>(kBlockK)));
+            if (it.get_local_id(0) == 0) {
+                s[m] = rotated ? (row_max / (127.0f * sycl::sqrt(static_cast<float>(kBlockK)))) : (row_max / 127.0f);
+            }
 
             int8_t* qr = q + row_off;
             for (int blk = sgid; blk < nblk; blk += kNw) {
@@ -570,7 +576,7 @@ struct GatedHadQuantPerRowKernel {
                 const int base = blk * kBlockK;
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) v[j] = eval_gated(base + j * SG + lane, false);
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                if (rotated) xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) qr[base + j * SG + lane] = dev_quant_i8(v[j] * inv);
             }
@@ -1561,8 +1567,11 @@ void launch_rmsnorm_had_quant(const void* x, void* residual, const void* norm_w,
 
 template<bool BF16>
 void launch_gated_had_quant(const void* gate_up, const void* up_opt, int M, int K, ActMode act, int8_t* q, float* s,
-                            void* out_gated, ActScaleMode mode, void* stream) {
+                            void* out_gated, ActScaleMode mode, void* stream, bool rotated = true) {
     if (M <= 0 || K <= 0 || (K % kBlockK) != 0) throw core::DeviceError("iqr::gated_had_quant_i8: invalid shape");
+    if (mode == ActScaleMode::Group256 && (K % 256) != 0) {
+        throw core::DeviceError("iqr::gated_had_quant_i8: Group256 requires K % 256 == 0");
+    }
     auto& queue = queue_for(stream);
     const int sg = pick_fwht_sg(queue.get_device());
     sycl::event ev;
@@ -1573,7 +1582,7 @@ void launch_gated_had_quant(const void* gate_up, const void* up_opt, int M, int 
             return queue.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> smax(sycl::range<1>(K_t::kNw), h);
                 h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * K_t::kWg, K_t::kWg),
-                               K_t{gate_up, up_opt, out_gated, q, s, K, static_cast<int>(act), smax});
+                               K_t{gate_up, up_opt, out_gated, q, s, K, static_cast<int>(act), rotated, smax});
             });
         };
         if (sg == 16) ev = go(std::integral_constant<int, 16>{});
@@ -1589,7 +1598,7 @@ void launch_gated_had_quant(const void* gate_up, const void* up_opt, int M, int 
             constexpr int64_t per_wg = K_t::kWg / S;
             const size_t groups = static_cast<size_t>((ngrp + per_wg - 1) / per_wg);
             return queue.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
-                                      K_t{gate_up, up_opt, out_gated, q, s, M, K, static_cast<int>(act)});
+                                      K_t{gate_up, up_opt, out_gated, q, s, M, K, static_cast<int>(act), rotated});
         };
         if (sg == 16) {
             ev = g256 ? go(std::integral_constant<int, 16>{}, std::true_type{})
@@ -1918,13 +1927,13 @@ void rmsnorm_had_quant_i8_bf16(const uint16_t* x, uint16_t* residual_inout, cons
 }
 
 void gated_had_quant_i8(const float* gate_up, const float* up_opt, int M, int K, ActMode act, int8_t* q, float* s,
-                        float* out_gated_opt, ActScaleMode mode, void* stream) {
-    launch_gated_had_quant<false>(gate_up, up_opt, M, K, act, q, s, out_gated_opt, mode, stream);
+                        float* out_gated_opt, ActScaleMode mode, void* stream, bool rotated) {
+    launch_gated_had_quant<false>(gate_up, up_opt, M, K, act, q, s, out_gated_opt, mode, stream, rotated);
 }
 
 void gated_had_quant_i8_bf16(const uint16_t* gate_up, const uint16_t* up_opt, int M, int K, ActMode act, int8_t* q,
-                             float* s, uint16_t* out_gated_opt, ActScaleMode mode, void* stream) {
-    launch_gated_had_quant<true>(gate_up, up_opt, M, K, act, q, s, out_gated_opt, mode, stream);
+                             float* s, uint16_t* out_gated_opt, ActScaleMode mode, void* stream, bool rotated) {
+    launch_gated_had_quant<true>(gate_up, up_opt, M, K, act, q, s, out_gated_opt, mode, stream, rotated);
 }
 
 void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, void* stream, bool add) {
@@ -1937,6 +1946,37 @@ void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uin
 
 void gemm_f16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y_f16, int64_t ldy, void* stream) {
     launch_gemm_impl<true>(w, xq, xs, M, nullptr, y_f16, true, ldy, stream, false);
+}
+
+void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs, int M,
+                  void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1, void* stream) {
+    if (!w0.codes || !w0.scale || !w1.codes || !w1.scale || !xq || !xs || !y0 || !y1 || M <= 0 || w0.rows <= 0 ||
+        w1.rows <= 0 || w0.cols <= 0 || w1.cols <= 0 || (w0.cols % kBlockK) != 0 || (w1.cols % kBlockK) != 0 ||
+        out_kind0 < 0 || out_kind0 > 2 || out_kind1 < 0 || out_kind1 > 2) {
+        throw core::DeviceError("iqr::gemm_pair_ex: invalid arguments");
+    }
+    const int64_t ld0 = ldy0 > 0 ? ldy0 : w0.rows;
+    const int64_t ld1 = ldy1 > 0 ? ldy1 : w1.rows;
+    const bool compat = (w0.cols == w1.cols) && (w0.form.rotated == w1.form.rotated) &&
+                        (w0.form.has_256_group() == w1.form.has_256_group()) && ((w0.rows % 128) == 0);
+    if (compat) {
+        const int min_mma_m = (w0.form.kind == Kind::TrellisMad || w1.form.kind == Kind::TrellisMad) ? 4 : 2;
+        if (M >= min_mma_m) {
+            auto& q = queue_for(stream);
+            sycl::event ev;
+            if (iqr_mma_gemm_pair(q, w0, w1, xq, xs, M, y0, ld0, out_kind0, y1, ld1, out_kind1, stream, ev)) {
+                finish_launch(stream, ev, "iqr_mma_gemm_pair");
+                return;
+            }
+        }
+    }
+    auto run_one = [&](const WeightDev& w, void* y, int64_t ld, int out_kind) {
+        if (out_kind == 2) gemm_f16(w, xq, xs, M, static_cast<uint16_t*>(y), ld, stream);
+        else if (out_kind == 1) gemm_bf16(w, xq, xs, M, static_cast<uint16_t*>(y), ld, stream);
+        else gemm(w, xq, xs, M, static_cast<float*>(y), ld, stream, false);
+    };
+    run_one(w0, y0, ld0, out_kind0);
+    run_one(w1, y1, ld1, out_kind1);
 }
 
 void logits_vocab(const VheadDev& head, const float* x, int64_t ldx, int M, float* logits, int64_t ld_logits,

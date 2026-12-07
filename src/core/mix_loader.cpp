@@ -1624,18 +1624,25 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     // Pre-compile oneDNN group-scaled INT8 matmul kernels on background CPU threads (zero VRAM / GPU exec)
     // so the very first prompt avoids synchronous JIT stalls on Intel GPUs.
     {
-        std::set<std::tuple<int64_t, int64_t, int64_t>> seen;
+        std::set<std::tuple<int, int64_t, int64_t, int64_t>> seen;
         std::vector<strata::kernels::I8GroupWarmShape> warm_shapes;
+        auto add_warm = [&](int out_kind, int64_t n, int64_t k, int64_t gk) {
+            if (seen.emplace(out_kind, n, k, gk).second) {
+                warm_shapes.push_back({out_kind, n, k, gk, false});
+            }
+        };
         for (const auto& dw : dense_weights_) {
             if (dw.rows <= 0 || dw.cols <= 0 || (dw.cols % iqr::kBlockK) != 0) continue;
             if (dw.rows == n_vocab_) continue;  // lm_head uses LogitsI8Kernel, not prefill group-128 matmul
             const int64_t gk = (dw.form.scale == iqr::ScaleKind::U8Group256RowBf16) ? 256 : iqr::kBlockK;
-            if (seen.emplace(dw.rows, dw.cols, gk).second) {
-                warm_shapes.push_back({0, dw.rows, dw.cols, gk, false});
+            add_warm(0, dw.rows, dw.cols, gk);
+            add_warm(1, dw.rows, dw.cols, gk);
+            if (dw.rows == g_.n_ff && dw.cols == g_.n_embd) {
+                add_warm(1, 2 * dw.rows, dw.cols, gk);  // packed BF16 shared-expert [gate, up]
             }
         }
         if (!warm_shapes.empty()) {
-            strata::kernels::onednn_i8_group_warm_async(warm_shapes, {2048}, nullptr);
+            strata::kernels::onednn_i8_group_warm_async(warm_shapes, {2048, 8192}, nullptr);
         }
     }
     loaded_ = true;

@@ -5,6 +5,7 @@
 // kernels (written after radiance's libr4d/r4d_iqr_layout.cpp and libref/ref_{quant,gemm}.cpp).
 
 #include "strata/kernels/iqr.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <algorithm>
@@ -176,20 +177,20 @@ uint32_t read_stream_bits(const uint32_t* d, int nd, int bit_off, int width) noe
 }
 
 template<typename LoadFn>
-void had_quant_row_impl(LoadFn load_fn, int K, int8_t* q_row, float* s_row, ActScaleMode mode) {
+void had_quant_row_impl(LoadFn load_fn, int K, int8_t* q_row, float* s_row, ActScaleMode mode, bool rotated = true) {
     if (mode == ActScaleMode::PerRow) {
         std::vector<float> tmp(static_cast<size_t>(K));
         float amax = 0.0f;
         for (int b = 0; b < K; b += kBlockK) {
             for (int i = 0; i < kBlockK; ++i) tmp[static_cast<size_t>(b) + static_cast<size_t>(i)] = load_fn(b + i);
-            cpu::fwht128_inplace(tmp.data() + b);
+            if (rotated) cpu::fwht128_inplace(tmp.data() + b);
             for (int i = 0; i < kBlockK; ++i) {
                 amax = std::max(amax, std::fabs(tmp[static_cast<size_t>(b) + static_cast<size_t>(i)]));
             }
         }
         const float m = std::max(amax, 1e-8f);
         const float inv = 127.0f / m;
-        s_row[0] = m / (127.0f * std::sqrt(static_cast<float>(kBlockK)));
+        s_row[0] = rotated ? (m / (127.0f * std::sqrt(static_cast<float>(kBlockK)))) : (m / 127.0f);
         for (int i = 0; i < K; ++i) q_row[i] = quant_i8_rne(tmp[static_cast<size_t>(i)] * inv);
         return;
     }
@@ -200,7 +201,9 @@ void had_quant_row_impl(LoadFn load_fn, int K, int8_t* q_row, float* s_row, ActS
     for (int g = 0; g < ngrp; ++g) {
         const int base = g * grp;
         for (int i = 0; i < grp; ++i) buf[i] = load_fn(base + i);
-        for (int b = 0; b < grp; b += kBlockK) cpu::fwht128_inplace(buf + b);
+        if (rotated) {
+            for (int b = 0; b < grp; b += kBlockK) cpu::fwht128_inplace(buf + b);
+        }
         float amax = 0.0f;
         for (int i = 0; i < grp; ++i) amax = std::max(amax, std::fabs(buf[i]));
         const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
@@ -1036,7 +1039,7 @@ void rmsnorm_had_quant_i8_bf16(const uint16_t* x, uint16_t* residual_inout, cons
 }
 
 void gated_had_quant_i8(const float* gate_up, const float* up_opt, int M, int K, ActMode act, int8_t* q, float* s,
-                        float* out_gated_opt, ActScaleMode mode) {
+                        float* out_gated_opt, ActScaleMode mode, bool rotated) {
     const int ngrp = (mode == ActScaleMode::PerRow) ? 1 : (mode == ActScaleMode::Group256 ? K / 256 : K / kBlockK);
     std::vector<float> gated(static_cast<size_t>(K));
     const size_t g_stride = static_cast<size_t>(up_opt ? K : 2 * K);
@@ -1052,12 +1055,12 @@ void gated_had_quant_i8(const float* gate_up, const float* up_opt, int M, int K,
         }
         had_quant_row_impl([&](int i) { return gated[static_cast<size_t>(i)]; }, K,
                            q + static_cast<size_t>(m) * static_cast<size_t>(K),
-                           s + static_cast<size_t>(m) * static_cast<size_t>(ngrp), mode);
+                           s + static_cast<size_t>(m) * static_cast<size_t>(ngrp), mode, rotated);
     }
 }
 
 void gated_had_quant_i8_bf16(const uint16_t* gate_up, const uint16_t* up_opt, int M, int K, ActMode act, int8_t* q,
-                             float* s, uint16_t* out_gated_opt, ActScaleMode mode) {
+                             float* s, uint16_t* out_gated_opt, ActScaleMode mode, bool rotated) {
     const int ngrp = (mode == ActScaleMode::PerRow) ? 1 : (mode == ActScaleMode::Group256 ? K / 256 : K / kBlockK);
     std::vector<float> gated(static_cast<size_t>(K));
     const size_t g_stride = static_cast<size_t>(up_opt ? K : 2 * K);
@@ -1074,7 +1077,7 @@ void gated_had_quant_i8_bf16(const uint16_t* gate_up, const uint16_t* up_opt, in
         }
         had_quant_row_impl([&](int i) { return gated[static_cast<size_t>(i)]; }, K,
                            q + static_cast<size_t>(m) * static_cast<size_t>(K),
-                           s + static_cast<size_t>(m) * static_cast<size_t>(ngrp), mode);
+                           s + static_cast<size_t>(m) * static_cast<size_t>(ngrp), mode, rotated);
     }
 }
 
@@ -2237,6 +2240,31 @@ void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uin
                 bf16_from_f32(tmp[static_cast<size_t>(m) * static_cast<size_t>(w.rows) + static_cast<size_t>(r)]);
         }
     }
+}
+
+void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs, int M,
+                  void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1) {
+    auto run_one = [&](const WeightDev& w, void* y, int64_t ldy, int out_kind) {
+        const int64_t ld = ldy > 0 ? ldy : w.rows;
+        if (out_kind == 0) {
+            gemm(w, xq, xs, M, static_cast<float*>(y), ld, false);
+        } else if (out_kind == 1) {
+            gemm_bf16(w, xq, xs, M, static_cast<uint16_t*>(y), ld);
+        } else {
+            std::vector<float> tmp(static_cast<size_t>(M) * static_cast<size_t>(w.rows));
+            gemm(w, xq, xs, M, tmp.data(), w.rows, false);
+            auto* y16 = static_cast<uint16_t*>(y);
+            for (int m = 0; m < M; ++m) {
+                for (int r = 0; r < w.rows; ++r) {
+                    const float v = tmp[static_cast<size_t>(m) * static_cast<size_t>(w.rows) + static_cast<size_t>(r)];
+                    const float cl = std::isnan(v) ? v : std::min(std::max(v, -65504.0f), 65504.0f);
+                    y16[static_cast<size_t>(m) * static_cast<size_t>(ld) + static_cast<size_t>(r)] = f16_from_f32(cl);
+                }
+            }
+        }
+    };
+    run_one(w0, y0, ldy0, out_kind0);
+    run_one(w1, y1, ldy1, out_kind1);
 }
 
 void gemm_canonical(const Form& f, int rows, int cols, const CanonicalPlanes& planes, const int8_t* xq, const float* xs,

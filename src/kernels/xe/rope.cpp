@@ -13,6 +13,7 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/qk_norm_rope.hpp"
+#include "strata/kernels/row_stats.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_rope
@@ -163,6 +164,107 @@ void rope_rows(const float* x, float* out, int64_t T, int64_t heads, int head_di
     const qk::Rope ang{mrope_for(n_rot), tab.cos, tab.sin, tab.max_pos, n_rot / 2, theta_scale,
                        scaling.type != RopeScalingType::None, scaling.kernel_args(n_rot), positions, pos0};
     rope_launch(queue_for(stream), x, out, T, heads, head_dim, ld_in, ld_out, n_rot, ang);
+}
+
+void rms_norm_rope_heads(const float* in, int64_t ld_in, int64_t head_stride_in, const float* gamma, float* out,
+                         int64_t ld_out, int64_t T, int64_t heads, int head_dim, int n_rot, float eps, int64_t pos0,
+                         const RopeScaling& scaling, void* stream) {
+    if (T <= 0 || heads <= 0) return;
+    if (!in || !gamma || !out || (head_dim != 128 && head_dim != 256) || (n_rot != 64 && n_rot != 128 && n_rot != 256) ||
+        n_rot > head_dim || head_stride_in < head_dim || ld_in < (heads - 1) * head_stride_in + head_dim ||
+        ld_out < heads * head_dim) {
+        throw std::invalid_argument("rms_norm_rope_heads: invalid dimensions");
+    }
+    auto& q = queue_for(stream);
+    const float theta_scale = std::pow((float) scaling.freq_base, -2.0f / (float) n_rot);
+    const RopeTab tab = n_rot == 64 ? rope_table_for(scaling) : RopeTab{};
+    const qk::Rope ang{mrope_for(n_rot), tab.cos, tab.sin, tab.max_pos, n_rot / 2, theta_scale,
+                       scaling.type != RopeScalingType::None, scaling.kernel_args(n_rot), nullptr, pos0};
+    const size_t total_rows = static_cast<size_t>(T) * static_cast<size_t>(heads);
+    const size_t u_heads = static_cast<size_t>(heads);
+    const size_t u_ld_in = static_cast<size_t>(ld_in);
+    const size_t u_hs_in = static_cast<size_t>(head_stride_in);
+    const size_t u_ld_out = static_cast<size_t>(ld_out);
+    const size_t u_hd = static_cast<size_t>(head_dim);
+    const int half = n_rot / 2;
+
+    if (row_stats::subgroup_width(q.get_device()) == 16) {
+        constexpr int kThreads = 128;
+        sycl::event ev = q.parallel_for(
+            sycl::nd_range<1>(total_rows * static_cast<size_t>(kThreads), static_cast<size_t>(kThreads)),
+            [=](sycl::nd_item<1> it) {
+                const int tid = static_cast<int>(it.get_local_id(0));
+                const size_t row = it.get_group(0);
+                const size_t t = row / u_heads;
+                const size_t h = row - t * u_heads;
+                const float* xin = in + t * u_ld_in + h * u_hs_in;
+                float* xout = out + t * u_ld_out + h * u_hd;
+                const float x_lo = tid < head_dim ? xin[tid] : 0.0f;
+                const float x_hi = tid < half ? xin[tid + half] : 0.0f;
+                const float x_tail = (tid + kThreads < head_dim) ? xin[tid + kThreads] : 0.0f;
+                const float scale = row_stats::calculate<row_stats::Kind::rms, true>(
+                    tid, kThreads, head_dim, eps,
+                    [&](int64_t c) { return c == tid ? x_lo : x_tail; },
+                    [&](float v) { return sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>()); }).inv;
+                if (tid < half) {
+                    const float a = scale * x_lo * gamma[tid];
+                    const float b = scale * x_hi * gamma[tid + half];
+                    float c = 1.0f, s = 0.0f;
+                    ang.row(static_cast<int64_t>(t))(tid, c, s);
+                    xout[tid] = a * c - b * s;
+                    xout[tid + half] = a * s + b * c;
+                } else if (tid >= n_rot && tid < head_dim) {
+                    xout[tid] = scale * x_lo * gamma[tid];
+                }
+                const int col1 = tid + kThreads;
+                if (col1 >= n_rot && col1 < head_dim) {
+                    xout[col1] = scale * x_tail * gamma[col1];
+                }
+            });
+        if (!stream) ev.wait();
+        return;
+    }
+
+    constexpr int kBlock = 256;
+    sycl::event ev = q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> sums(sycl::range<1>(32), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(total_rows * static_cast<size_t>(kBlock), static_cast<size_t>(kBlock)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int tid = static_cast<int>(it.get_local_id(0));
+                const size_t row = it.get_group(0);
+                const size_t t = row / u_heads;
+                const size_t h = row - t * u_heads;
+                const float* xin = in + t * u_ld_in + h * u_hs_in;
+                float* xout = out + t * u_ld_out + h * u_hd;
+                const float x_lo = tid < head_dim ? xin[tid] : 0.0f;
+                const float x_hi = tid < half ? xin[tid + half] : 0.0f;
+                float partial = (tid < head_dim) ? (x_lo * x_lo) : 0.0f;
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    partial += sycl::permute_group_by_xor(sg, partial, offset);
+                }
+                const int lane = tid & 31;
+                if (lane == 0) sums[static_cast<size_t>(tid >> 5)] = partial;
+                sycl::group_barrier(it.get_group());
+                partial = (lane < (kBlock / 32)) ? sums[static_cast<size_t>(lane)] : 0.0f;
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    partial += sycl::permute_group_by_xor(sg, partial, offset);
+                }
+                const float scale = sycl::rsqrt(partial / static_cast<float>(head_dim) + eps);
+                if (tid < half) {
+                    const float a = scale * x_lo * gamma[tid];
+                    const float b = scale * x_hi * gamma[tid + half];
+                    float c = 1.0f, s = 0.0f;
+                    ang.row(static_cast<int64_t>(t))(tid, c, s);
+                    xout[tid] = a * c - b * s;
+                    xout[tid + half] = a * s + b * c;
+                } else if (tid >= n_rot && tid < head_dim) {
+                    xout[tid] = scale * x_lo * gamma[tid];
+                }
+            });
+    });
+    if (!stream) ev.wait();
 }
 
 void native_rope_apply(const float* x, float* out, int rows, int head_dim,

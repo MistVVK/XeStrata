@@ -34,6 +34,10 @@ struct DevCtx {
     uint32_t state_bits = 16;          ///< L
     uint32_t scale_kind = 0;           ///< static_cast<uint32_t>(ScaleKind)
     uint32_t kind = 0;                 ///< static_cast<uint32_t>(Kind)
+
+    /// Direct per-(output column `col`, group `g_idx`) weight scale (`g_idx` = 256-K group for U8Group256RowBf16,
+    /// else 128-K group `kb`), including any per-row factor so no epilogue rescale is required.
+    inline float row_scale(uint32_t col, uint32_t g_idx) const noexcept;
 };
 
 inline DevCtx make_dev_ctx(const WeightDev& w) noexcept {
@@ -203,6 +207,42 @@ inline float eval_row_scale(const DevCtx& c, uint32_t r) noexcept {
         (void) c;
         (void) r;
         return 1.0f;
+    }
+}
+
+inline float DevCtx::row_scale(uint32_t col, uint32_t g_idx) const noexcept {
+    switch (static_cast<ScaleKind>(scale_kind)) {
+        case ScaleKind::RowF32: {
+            const float rs = static_cast<const float*>(scale)[col];
+            const float cf = scale2 != nullptr ? static_cast<const float*>(scale2)[g_idx] : 1.0f;
+            return rs * cf;
+        }
+        case ScaleKind::Bf16Group128: {
+            const size_t idx =
+                (kind == static_cast<uint32_t>(Kind::SignedI8))
+                    ? (static_cast<size_t>(col) * static_cast<size_t>(nkb) + static_cast<size_t>(g_idx))
+                    : ((static_cast<size_t>(col >> 4) * static_cast<size_t>(nkb) + static_cast<size_t>(g_idx)) * 16u +
+                       static_cast<size_t>(col & 15u));
+            return dev_f32_from_bf16(static_cast<const uint16_t*>(scale)[idx]);
+        }
+        case ScaleKind::E4m3Group128TensorF32:
+        case ScaleKind::E4m3Group128RowF32: {
+            const size_t idx =
+                (static_cast<size_t>(col >> 4) * static_cast<size_t>(nkb) + static_cast<size_t>(g_idx)) * 16u +
+                static_cast<size_t>(col & 15u);
+            const uint8_t e = static_cast<const uint8_t*>(scale)[idx];
+            const float s2 = static_cast<const float*>(
+                scale2)[scale_kind == static_cast<uint32_t>(ScaleKind::E4m3Group128RowF32) ? col : 0u];
+            return dev_f32_from_bf16(dev_bf16_from_f32(s2 * dev_f32_from_e4m3(e)));
+        }
+        default: {
+            const uint32_t nkb256 = nkb >> 1;
+            const uint8_t s1 =
+                static_cast<const uint8_t*>(scale)[static_cast<size_t>(col) * static_cast<size_t>(nkb256) +
+                                                   static_cast<size_t>(g_idx)];
+            const float s2 = dev_f32_from_bf16(static_cast<const uint16_t*>(scale2)[col]);
+            return static_cast<float>(s1) * s2;
+        }
     }
 }
 
@@ -435,6 +475,10 @@ inline void decode_scalar_unit_i8(const RawUnit<B, false>& r, const DevCtx& c, c
 /// Returns true and fills `ev` if a matrix-engine kernel handled the call, false to fall back to DP4a.
 bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y,
                   uint16_t* y_bf16, uint16_t* y_f16, int64_t ldy, bool add, void* stream, sycl::event& ev);
+
+bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs,
+                       int M, void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1,
+                       void* stream, sycl::event& ev);
 
 bool iqr_mma_logits_vocab(sycl::queue& q, const VheadDev& head, const int8_t* xh, const int8_t* xl, const float* xs,
                           int M, float* logits, int64_t ld_logits, sycl::event& ev);

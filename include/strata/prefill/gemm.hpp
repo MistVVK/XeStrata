@@ -115,6 +115,12 @@ public:
     /// fall back to FP32 `iqr()`.
     bool iqr_bf16(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, uint16_t* Y_bf16, int64_t T,
                   int64_t ldy = 0);
+    /// Paired IQR / MIX1 quantized dense projections sharing `X_f16[T, K]` (`out_kind`: 0=FP32, 1=BF16, 2=FP16).
+    /// Quantizes `X_f16` once (or reuses `iqr_cache_`) and dispatches `iqr::gemm_pair_ex`. Returns false without
+    /// writing outputs when the 3-GPU INT8 matrix-engine path is unavailable or shapes are incompatible.
+    bool iqr_pair(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w0,
+                  const strata::kernels::iqr::WeightDev& w1, void* Y0, int64_t ldy0, int out_kind0, void* Y1,
+                  int64_t ldy1, int out_kind1, int64_t T);
     /// Invalidate cached quantized INT8 activations stored in `scratch_` (call whenever the activation buffer is
     /// overwritten in place before the next `iqr()` call).
     void invalidate_iqr_cache() noexcept { iqr_cache_.valid = false; }
