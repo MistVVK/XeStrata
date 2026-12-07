@@ -111,8 +111,8 @@ HF_REVISIONS = {
     # 2026-10-07: the commit that adds Swift's IQ3_S (upstream e193161de)
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "99bb8f7f95c7aa7b24a36a7786a4f657b30f5d3d",
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "5348543e0147355ac9cbcb031184a3546350988e",  # 2026-09-29
-    # 2026-12-05: Unsloth's Qwen4-35B-A3B GGUFs, mmproj-BF16.gguf and MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
-    "unsloth/Qwen4-35B-A3B-GGUF": "85a51187d937d87d799be9a10fa30732ee31432c",                        # 2026-12-05
+    # 2026-12-07: Official Qwen4 MTP update (MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf and built-in MTP in all shards)
+    "unsloth/Qwen4-35B-A3B-GGUF": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",                        # 2026-12-07
     # 2026-12-05: AtomicChat's Atomic Dynamic (AD) Qwen4-35B-A3B GGUFs
     "AtomicChat/Qwen4-35B-A3B-GGUF": "10a32931bc6fe77cd89b8f1bb2cb930dc9c1dd23",                     # 2026-12-05
     # 2026-11-04: Unsloth's Dynamic v3.1 (UD-Q2_0 to UD-Q4_K_XL); the 5- to 8-bit files are those of 2026-09-30
@@ -659,7 +659,7 @@ MODEL_TERMS: dict[str, dict] = {
         "card": "apache-2.0",
         "texts": [
             ("hf:unsloth/Qwen4-35B-A3B-GGUF",
-             "85a51187d937d87d799be9a10fa30732ee31432c", "LICENSE", 11544,
+             "400b9113d44de8dfb8541a690aebbeaf8f597d3b", "LICENSE", 11544,
              "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
         ],
     },
@@ -1774,62 +1774,62 @@ _QWEN4_35B_PLE_Q5 = (15360344256, "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4
 _QWEN4_35B_PLE_Q8 = (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")
 QWEN4_35B_SHARDS: dict[str, tuple[int, str]] = {
     "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": (
-        11876524128, "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295"),
+        11876524128, "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b"),
     "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": (
-        12954108000, "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569"),
+        12954108000, "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"),
     "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": (
-        14020075616, "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc"),
+        14020075616, "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4"),
     "Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": (
-        15092736096, "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"),
+        15092736096, "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd"),
     "Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": (
-        16161538144, "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a"),
+        16161538144, "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"),
     "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": (
-        17214963808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
+        17214963808, "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"),
     "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": (
-        18288935008, "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74"),
+        18288935008, "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b"),
     "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": (
-        19360743520, "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"),
+        19360743520, "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"),
     "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": (
-        20516282464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"),
+        20516282464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"),
     "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": (
-        21581766752, "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b"),
+        21581766752, "4bf992f33edca0846495fd2ca4cf2ebd1bebca039447bebeb0d990d816b6d119"),
     "Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": (
-        22655508576, "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df"),
+        22655508576, "abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080"),
     "Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": (
-        23664328800, "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"),
+        23664328800, "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"),
     "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": (
-        24719106144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+        24719106144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"),
     "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_IQ4,
     "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": (
-        27017822816, "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e"),
+        27017822816, "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"),
     "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": _QWEN4_35B_PLE_Q5,
     "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": (
-        27838636640, "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"),
+        27838636640, "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3"),
     "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_Q5,
     "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": (
-        30450999392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"),
+        30450999392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33"),
     "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_Q8,
     "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": (
-        38232743776, "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f"),
+        38232743776, "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04"),
     "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": _QWEN4_35B_PLE_Q8,
     "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": (
-        40530169952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
+        40530169952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"),
     "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf": _QWEN4_35B_PLE_Q8,
     "mmproj-BF16.gguf": (902822144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
     "mtp-Qwen4-35B-A3B-Q8_0.gguf": (
-        2006805984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"),
+        2006805984, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"),
 }
 QWEN4_35B_MODELS: dict[str, dict[str, Any]] = {
     "UD-IQ2_XXS": {"about": "2-bit i-quant (Unsloth Dynamic)", "download_gb": 23.4, "ram_gb": 16, "arena_gb": 8.6,
@@ -1885,7 +1885,7 @@ FAMILIES["qwen4-35b-a3b"] = {
     "mmproj_file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
     "mtp_gguf": {"repo": _QWEN4_35B, "path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
                  "file": "mtp-Qwen4-35B-A3B-Q8_0.gguf", "size": 2006805984,
-                 "sha256": "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"},
+                 "sha256": "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"},
     "mtp_dir": "mtp/rt-qwen4-35b-a3b",
     "dflash2": False,
     "dfly2": "qwen4-35b-a3b",
@@ -3672,6 +3672,51 @@ def fetch_dfly2(data: Path, key: str | None) -> Path | None:
         warn(f"DFly2-KV drafter {spec['file']} could not be fetched ({e}); the MTP layer continues")
         dst.unlink(missing_ok=True)
         return None
+
+
+def _mtp_gguf_matches(path: Path, size: int, sha: str) -> bool:
+    """Whether `path` already matches the pinned MTP GGUF (via its finish mark or SHA-256)."""
+    if not path.is_file():
+        return False
+    kept = mark_text(path)
+    if kept is not None and f"sha256 {sha}" in kept:
+        return True
+    try:
+        if path.stat().st_size != size:
+            return False
+    except OSError:
+        return False
+    say(f"  checking {path.name} (SHA-256, {size / 1e9:.1f} GB) ...")
+    if _hash_file(path, size) == sha:
+        mark(path, f"sha256 {sha}")
+        return True
+    return False
+
+
+def prepare_mtp_gguf(fam: dict, spec: dict, models_dir: Path, rt: Path, env: dict) -> None:
+    """Download/verify the family's pinned MTP GGUF and (re)build its runtime directory when stale."""
+    src = {"file": spec["file"], "size": spec["size"], "sha256": spec["sha256"]}
+    try:
+        made = json.loads((rt / "source.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        made = None
+    if made == src and (rt / "experts.bin").exists() and (rt / "dense.txt").exists():
+        return
+    mtp_gguf_path = models_dir / spec["file"]
+    if mtp_gguf_path.exists() and not _mtp_gguf_matches(mtp_gguf_path, spec["size"], spec["sha256"]):
+        say(f"  Updating the {fam['title']} MTP draft layer to the pinned revision ...")
+        gone = _kept_mark(mtp_gguf_path)
+        mtp_gguf_path.unlink(missing_ok=True)
+        mtp_gguf_path.with_name(mtp_gguf_path.name + ".done").unlink(missing_ok=True)
+        if gone is not None:
+            gone.unlink(missing_ok=True)
+    if not (mtp_gguf_path.exists() and done(mtp_gguf_path)):
+        say(f"  Downloading the {fam['title']} MTP draft layer (~{spec['size'] / 1e9:.1f} GB) ...")
+        download(hf(spec["repo"]) + spec["path"], mtp_gguf_path, "MTP draft layer")
+    verify_sha256(mtp_gguf_path, spec["size"], spec["sha256"])
+    (rt / "source.json").unlink(missing_ok=True)
+    run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp_gguf_path), "--out", str(rt)], env=env)
+    (rt / "source.json").write_text(json.dumps(src, indent=1), encoding="utf-8")
 
 
 def append_refusal_cvec_args(args: list[str], cvec_path: Path, key: str) -> None:
@@ -14315,14 +14360,7 @@ def main() -> int:
     if mtp_gguf_spec is not None:
         rt_rel = fam.get("mtp_dir", "mtp/rt")
         rt = (find_in(roots, f"{rt_rel}/experts.bin") or data / f"{rt_rel}/experts.bin").parent
-        if not (rt / "experts.bin").exists() or not (rt / "dense.txt").exists():
-            mtp_gguf_path = Path(a.models_dir) / mtp_gguf_spec["file"]
-            if not (mtp_gguf_path.exists() and done(mtp_gguf_path)):
-                say(f"  Downloading the {fam['title']} MTP draft layer (~{mtp_gguf_spec['size'] / 1e9:.1f} GB) ...")
-                download(hf(mtp_gguf_spec["repo"]) + mtp_gguf_spec["path"], mtp_gguf_path, "MTP draft layer")
-            verify_sha256(mtp_gguf_path, mtp_gguf_spec["size"], mtp_gguf_spec["sha256"])
-            run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp_gguf_path),
-                 "--out", str(rt)], env=env)
+        prepare_mtp_gguf(fam, mtp_gguf_spec, Path(a.models_dir), rt, env)
     else:
         mtp = (find_in(roots, "mtp/rt/experts.bin") or data / "mtp/rt/experts.bin").parent.parent
         rt = mtp / "rt"
