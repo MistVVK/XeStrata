@@ -788,6 +788,82 @@ bool Gemm::iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, Ac
     return true;
 }
 
+void Gemm::iqr(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, float* Y, int64_t T, int64_t ldy) {
+    namespace k = strata::kernels;
+    if (T <= 0 || w.rows <= 0 || w.cols <= 0) return;
+    const int64_t N = w.rows;
+    const int64_t K = w.cols;
+    const int64_t ld = ldy > 0 ? ldy : N;
+    if (!scratch_ || scratch_elems_ / K < 16)
+        throw std::runtime_error("Gemm::iqr: dequant scratch too small for weight width");
+
+    // Fast path: 3-GPU INT8 matrix-engine path (Intel XMX, AMD WMMA, NVIDIA sm_80+ mma_s8) directly on compressed
+    // TrellisMad / SignedI8 weights, skipping FP16 weight dequantization and doubling peak matrix throughput.
+    const bool mma_kind = (w.form.kind == k::iqr::Kind::TrellisMad && w.form.bits >= 2 && w.form.bits <= 7) ||
+                          w.form.kind == k::iqr::Kind::SignedI8;
+    const bool g256 = (w.form.scale == k::iqr::ScaleKind::U8Group256RowBf16);
+    if (!prefill_fp32_ref_enabled() && mma_kind && T >= 2 && (K % k::iqr::kBlockK) == 0 &&
+        (!g256 || (K % 256) == 0) && k::iqr::mma_usable(stream_)) {
+        const size_t scr_bytes = static_cast<size_t>(scratch_elems_) * sizeof(uint16_t);
+        const int64_t ngrp = K / (g256 ? 256 : k::iqr::kBlockK);
+        const size_t per_row_bytes = static_cast<size_t>(K) + static_cast<size_t>(ngrp) * sizeof(float);
+        if (scr_bytes > 512u && per_row_bytes > 0u) {
+            const int64_t max_rows = std::max<int64_t>(1, static_cast<int64_t>((scr_bytes - 512u) / per_row_bytes));
+            const auto sm = g256 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+            auto* scr_u8 = reinterpret_cast<uint8_t*>(scratch_);
+            for (int64_t t0 = 0; t0 < T; t0 += max_rows) {
+                const int64_t nt = std::min(max_rows, T - t0);
+                auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+                const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(nt) * static_cast<size_t>(K));
+                auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+                k::iqr::had_quant_act_i8_f16(X_f16 + t0 * K, K, static_cast<int>(nt), static_cast<int>(K), xq, xs, sm,
+                                             stream_, w.form.rotated);
+                k::iqr::gemm(w, xq, xs, static_cast<int>(nt), Y + t0 * ld, ld, stream_);
+            }
+            return;
+        }
+    }
+
+    const bool rotated = w.form.rotated;
+    const int64_t fit = scratch_elems_ / K;
+    const int64_t tile = (w.form.kind == k::iqr::Kind::SignedI8)
+                             ? std::min(N, fit)
+                             : std::min(N, (fit / 16) * 16);
+    if (tile <= 0) throw std::runtime_error("Gemm::iqr: dequant scratch cannot hold one weight tile");
+
+    if (!rotated) {
+        for (int64_t n0 = 0; n0 < N; n0 += tile) {
+            const int64_t nr = std::min(tile, N - n0);
+            k::rad_ops::iqr_dequant_f16(w, n0, nr, scratch_, stream_, /*unrotated=*/true);
+            f16(X_f16, scratch_, Y + n0, T, nr, K, ld);
+        }
+        return;
+    }
+
+    constexpr int64_t kXSliceElems = 16ll << 20;
+    const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
+    const int64_t want_x = x_rows * K;
+    if (tc_x_elems_ < want_x) {
+        if (tc_x_) {
+            strata::gpu::stream_sync(stream_);
+            core::graph_epoch_bump();
+            strata::gpu::free(tc_x_);
+        }
+        tc_x_ = static_cast<uint16_t*>(strata::gpu::alloc_device((size_t) want_x * sizeof(uint16_t)));
+        tc_x_elems_ = tc_x_ ? want_x : 0;
+        if (!tc_x_) throw std::runtime_error("Gemm::iqr: failed to allocate rotated FP16 activation scratch");
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
+        const int64_t nt = std::min(x_rows, T - t0);
+        k::rad_ops::fwht_f16_from_f16(X_f16 + t0 * K, K, (int) nt, (int) K, tc_x_, stream_);
+        for (int64_t n0 = 0; n0 < N; n0 += tile) {
+            const int64_t nr = std::min(tile, N - n0);
+            k::rad_ops::iqr_dequant_f16(w, n0, nr, scratch_, stream_, /*unrotated=*/false);
+            f16(tc_x_, scratch_, Y + t0 * ld + n0, nt, nr, K, ld);
+        }
+    }
+}
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                bool half, bool accumulate) {
     if (T <= 0 || N <= 0) return;

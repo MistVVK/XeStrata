@@ -21,6 +21,8 @@
 
 #include "strata/kernels/s_gemv.hpp"
 
+namespace strata::kernels::iqr { struct WeightDev; }
+
 namespace strata::kernels {
 
 /// Optional native GGUF projections. Each supported type with nonnull data
@@ -35,6 +37,11 @@ struct NativeSharedWeights {
     const void* up_data = nullptr;
     const void* down_data = nullptr;
     void* q8_1 = nullptr;
+    const iqr::WeightDev* iqr_gate = nullptr;
+    const iqr::WeightDev* iqr_up = nullptr;
+    const iqr::WeightDev* iqr_down = nullptr;
+    int8_t* iqr_xq = nullptr;
+    float* iqr_xs = nullptr;
 };
 
 /// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL USED TO `cudaMalloc` FOUR BUFFERS ON

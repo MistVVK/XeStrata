@@ -320,6 +320,17 @@ struct Dnnl {
         dnnl::memory y_mem;
         std::unordered_map<int, dnnl::memory> args;
     };
+    struct I8GroupEntry {
+        dnnl::matmul prim;
+        dnnl::memory a_mem;
+        dnnl::memory w_mem;
+        dnnl::memory y_mem;
+        dnnl::memory sa_mem;
+        dnnl::memory sw_mem;
+        std::unordered_map<int, dnnl::memory> args;
+    };
+    using I8GroupKey = std::tuple<int, int64_t, int64_t, int64_t, int64_t, int64_t, bool>;
+    std::map<I8GroupKey, std::optional<I8GroupEntry>> i8_group;
     // the dense FP16 / BF16 products (onednn_dense, onednn_dense_ex): none where oneDNN refused the shape
     using DenseKey = std::tuple<bool, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                                 int64_t, int64_t, int64_t, uint32_t>;
@@ -436,6 +447,105 @@ bool onednn_gemm_s32(sycl::queue& q, const int8_t* X, const int8_t* W, int32_t* 
         return true;
     } catch (const std::exception&) {
         d.failed = true;
+        return false;
+    }
+}
+
+bool onednn_i8_group_gemm_impl(sycl::queue& q, const int8_t* X, const float* xs, const int8_t* W, const float* ws_kn,
+                               void* Y, int out_kind, int64_t M, int64_t N, int64_t K, int64_t ldy, int64_t group_k,
+                               bool accumulate) {
+    using namespace dnnl;
+    if (group_k <= 0 || (K % group_k) != 0) return false;
+    namespace sx = sycl::ext::oneapi::experimental;
+    if (q.ext_oneapi_get_state() == sx::queue_state::recording) return false;
+    if (!onednn_ok(q)) return false;
+    const Dnnl::I8GroupKey key = std::make_tuple(out_kind, M, N, K, ldy, group_k, accumulate);
+    const sycl::device dev = q.get_device();
+    std::optional<engine> eng_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_dnnl_mu);
+        Dnnl& d = g_dnnl[dev];
+        auto it = d.i8_group.find(key);
+        if (it != d.i8_group.end()) {
+            if (!it->second) return false;
+            try {
+                DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
+                if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+                Dnnl::I8GroupEntry& e = *it->second;
+                e.a_mem.set_data_handle(const_cast<int8_t*>(X));
+                e.w_mem.set_data_handle(const_cast<int8_t*>(W));
+                e.y_mem.set_data_handle(Y);
+                e.sa_mem.set_data_handle(const_cast<float*>(xs));
+                e.sw_mem.set_data_handle(const_cast<float*>(ws_kn));
+                e.prim.execute(*ds.s, e.args);
+                return true;
+            } catch (const std::exception&) {
+                it->second.reset();
+                return false;
+            }
+        }
+        eng_copy = d.eng;
+    }
+    if (!eng_copy) return false;
+    const auto y_dt = out_kind == 2   ? memory::data_type::f16
+                      : out_kind == 1 ? memory::data_type::bf16
+                                      : memory::data_type::f32;
+    const int64_t n_grp = K / group_k;
+    const memory::desc a_md({M, K}, memory::data_type::s8, memory::format_tag::ab);
+    const memory::desc w_md({K, N}, memory::data_type::s8, memory::format_tag::ba);
+    const memory::desc y_md({M, N}, y_dt, memory::dims{ldy, 1});
+    const memory::desc sa_md({M, n_grp}, memory::data_type::f32, memory::format_tag::ab);
+    const memory::desc sw_md({n_grp, N}, memory::data_type::f32, memory::format_tag::ab);
+    std::optional<Dnnl::I8GroupEntry> built;
+    try {
+        primitive_attr attr;
+        attr.set_scales(DNNL_ARG_SRC, 3, {1, group_k}, memory::data_type::f32);
+        attr.set_scales(DNNL_ARG_WEIGHTS, 3, {group_k, 1}, memory::data_type::f32);
+        if (accumulate) {
+            post_ops po;
+            po.append_sum(1.0f);
+            attr.set_post_ops(po);
+        }
+        const matmul::primitive_desc pd(*eng_copy, a_md, w_md, y_md, attr);
+        if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) {
+            const auto usm = sycl_interop::memory_kind::usm;
+            memory am = sycl_interop::make_memory(a_md, *eng_copy, usm, nullptr);
+            memory wm = sycl_interop::make_memory(w_md, *eng_copy, usm, nullptr);
+            memory ym = sycl_interop::make_memory(y_md, *eng_copy, usm, nullptr);
+            memory sam = sycl_interop::make_memory(sa_md, *eng_copy, usm, nullptr);
+            memory swm = sycl_interop::make_memory(sw_md, *eng_copy, usm, nullptr);
+            std::unordered_map<int, memory> args{
+                {DNNL_ARG_SRC, am},
+                {DNNL_ARG_WEIGHTS, wm},
+                {DNNL_ARG_DST, ym},
+                {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, sam},
+                {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, swm},
+            };
+            built.emplace(Dnnl::I8GroupEntry{matmul(pd), std::move(am), std::move(wm), std::move(ym), std::move(sam),
+                                             std::move(swm), std::move(args)});
+        }
+    } catch (const std::exception&) {
+        built.reset();
+    }
+    std::lock_guard<std::mutex> lock(g_dnnl_mu);
+    Dnnl& d = g_dnnl[dev];
+    if (d.i8_group.size() >= 512) d.i8_group.clear();
+    auto [it, inserted] = d.i8_group.try_emplace(key, std::move(built));
+    (void) inserted;
+    if (!it->second) return false;
+    try {
+        DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
+        if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+        Dnnl::I8GroupEntry& e = *it->second;
+        e.a_mem.set_data_handle(const_cast<int8_t*>(X));
+        e.w_mem.set_data_handle(const_cast<int8_t*>(W));
+        e.y_mem.set_data_handle(Y);
+        e.sa_mem.set_data_handle(const_cast<float*>(xs));
+        e.sw_mem.set_data_handle(const_cast<float*>(ws_kn));
+        e.prim.execute(*ds.s, e.args);
+        return true;
+    } catch (const std::exception&) {
+        it->second.reset();
         return false;
     }
 }
@@ -611,6 +721,28 @@ bool i8_gemm_s32([[maybe_unused]] const int8_t* X, [[maybe_unused]] const int8_t
 #endif
 }
 
+bool onednn_i8_group_gemm([[maybe_unused]] const int8_t* X, [[maybe_unused]] const float* xs,
+                          [[maybe_unused]] const int8_t* W, [[maybe_unused]] const float* ws_kn,
+                          [[maybe_unused]] void* Y, [[maybe_unused]] int out_kind, int64_t M, int64_t N,
+                          [[maybe_unused]] int64_t K, int64_t ldy, [[maybe_unused]] int64_t group_k,
+                          [[maybe_unused]] bool accumulate, void* stream) {
+    if (M <= 0 || N <= 0) return true;
+#if STRATA_ONEDNN_I8
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    const sycl::device dev = q.get_device();
+    const sycl::backend be = dev.get_backend();
+    if (!dev.is_gpu() || (be != sycl::backend::ext_oneapi_level_zero && be != sycl::backend::opencl)) return false;
+    if (!onednn_i8_group_gemm_impl(q, X, xs, W, ws_kn, Y, out_kind, M, N, K, ldy > 0 ? ldy : N, group_k, accumulate))
+        return false;
+    if (!stream) q.wait();
+    return true;
+#else
+    (void) ldy;
+    (void) stream;
+    return false;
+#endif
+}
+
 bool onednn_dense_ok([[maybe_unused]] void* stream) {
 #if STRATA_ONEDNN_I8
     sycl::queue& q = core::Runtime::get().stream(stream);
@@ -678,6 +810,86 @@ void onednn_dense_warm_async([[maybe_unused]] const std::vector<DenseWarmShape>&
             }
         };
         // Build one seed kernel first so oneDNN / Level Zero module-loader init runs without thread contention.
+        build_one(jobs[0]);
+        if (jobs.size() <= 1) return;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n_threads = std::min<size_t>(std::max<size_t>(1, std::min<unsigned>(hw > 0 ? hw : 1, 4u)),
+                                                  jobs.size() - 1);
+        std::atomic<size_t> next{1};
+        std::vector<std::thread> helpers;
+        helpers.reserve(n_threads > 0 ? n_threads - 1 : 0);
+        auto worker = [&] {
+            for (;;) {
+                const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= jobs.size()) break;
+                build_one(jobs[i]);
+            }
+        };
+        for (size_t t = 1; t < n_threads; ++t) helpers.emplace_back(worker);
+        worker();
+        for (std::thread& h : helpers) {
+            if (h.joinable()) h.join();
+        }
+    });
+#endif
+}
+
+void onednn_i8_group_warm_async([[maybe_unused]] const std::vector<I8GroupWarmShape>& shapes,
+                                [[maybe_unused]] const std::vector<int64_t>& rows, [[maybe_unused]] void* stream) {
+#if STRATA_ONEDNN_I8
+    if (shapes.empty() || rows.empty()) return;
+    if (!onednn_dense_ok(stream)) return;
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    std::optional<dnnl::engine> eng_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_dnnl_mu);
+        eng_copy = g_dnnl[q.get_device()].eng;
+    }
+    if (!eng_copy) return;
+    struct Job {
+        int out_kind;
+        int64_t M, N, K, group_k;
+        bool accumulate;
+    };
+    std::vector<Job> jobs;
+    jobs.reserve(shapes.size() * rows.size());
+    for (const I8GroupWarmShape& s : shapes) {
+        if (s.N <= 0 || s.K <= 0 || s.group_k <= 0 || (s.K % s.group_k) != 0) continue;
+        for (int64_t M : rows) {
+            if (M <= 0) continue;
+            jobs.push_back({s.out_kind, M, s.N, s.K, s.group_k, s.accumulate});
+        }
+    }
+    if (jobs.empty()) return;
+    dnnl::engine eng = *eng_copy;
+    std::lock_guard<std::mutex> lk(g_dnnl_warm.mu);
+    g_dnnl_warm.threads.emplace_back([eng = std::move(eng), jobs = std::move(jobs)]() mutable {
+        using namespace dnnl;
+        auto build_one = [&](const Job& j) {
+            try {
+                const auto y_dt = j.out_kind == 2   ? memory::data_type::f16
+                                  : j.out_kind == 1 ? memory::data_type::bf16
+                                                    : memory::data_type::f32;
+                const memory::desc a_md({j.M, j.K}, memory::data_type::s8, memory::format_tag::ab);
+                const memory::desc w_md({j.K, j.N}, memory::data_type::s8, memory::format_tag::ba);
+                const memory::desc y_md({j.M, j.N}, y_dt, memory::dims{j.N, 1});
+                primitive_attr attr;
+                attr.set_scales(DNNL_ARG_SRC, 3, {1, j.group_k}, memory::data_type::f32);
+                attr.set_scales(DNNL_ARG_WEIGHTS, 3, {j.group_k, 1}, memory::data_type::f32);
+                if (j.accumulate) {
+                    post_ops po;
+                    po.append_sum(1.0f);
+                    attr.set_post_ops(po);
+                }
+                const matmul::primitive_desc pd(eng, a_md, w_md, y_md, attr);
+                if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) {
+                    const matmul prim(pd);
+                    (void) prim;
+                }
+            } catch (const std::exception& e) {
+                (void) e;
+            }
+        };
         build_one(jobs[0]);
         if (jobs.size() <= 1) return;
         const unsigned hw = std::thread::hardware_concurrency();

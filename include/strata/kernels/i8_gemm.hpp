@@ -33,6 +33,27 @@ bool i8_gemm_s32(const int8_t* X, const int8_t* W, int32_t* Y, int64_t T, int64_
 /// Whether i8_gemm_s32 takes `stream`'s GPU.
 bool i8_gemm_s32_ok(void* stream);
 
+/// Group-scaled INT8 GEMM through oneDNN (`jit:gemm:any`, both free and contrib-llvm):
+/// Y [M][N] (out_kind: 0=f32, 1=bf16, 2=f16; row stride ldy, 0: N) =
+///   sum_g (X [M][K] . W [N][K]^T)_g * xs[M][K/group_k] * ws_kn[K/group_k][N] (+ Y if accumulate).
+/// Returns false (nothing written) when oneDNN does not take the GPU, shape, or queue state (e.g. graph recording).
+bool onednn_i8_group_gemm(const int8_t* X, const float* xs, const int8_t* W, const float* ws_kn, void* Y, int out_kind,
+                          int64_t M, int64_t N, int64_t K, int64_t ldy, int64_t group_k, bool accumulate, void* stream);
+
+/// One group-scaled INT8 GEMM shape `(out_kind, N, K, group_k, accumulate)` to pre-compile in oneDNN's GPU cache.
+struct I8GroupWarmShape {
+    int out_kind = 0;  // 0=f32, 1=bf16, 2=f16
+    int64_t N = 0;
+    int64_t K = 0;
+    int64_t group_k = 128;
+    bool accumulate = false;
+};
+
+/// Pre-compiles oneDNN's `jit:gemm:any` group-scaled INT8 kernels on background CPU threads (zero VRAM / GPU exec)
+/// so the very first prompt avoids synchronous JIT stalls.  No-op when oneDNN is unavailable.
+void onednn_i8_group_warm_async(const std::vector<I8GroupWarmShape>& shapes, const std::vector<int64_t>& rows,
+                                void* stream = nullptr);
+
 /// Y [T][N] (FP32, row stride ldy, 0: N) = X [T][K] . W [N][K]^T (`accumulate`: added to Y), X and W FP16 or BF16
 /// (`bf16`) row-major, through oneDNN's matmul on the int8 products' engine: one of the dense products' candidates
 /// (prefill::Gemm, own_first).  False (nothing written) where oneDNN does not take the GPU or the shape.

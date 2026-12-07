@@ -48,7 +48,7 @@ void finish_launch(void* stream, const sycl::event& e, const char* what) {
 // 1. Fused fwht128 + int8 activation quantization kernels
 // ============================================================================
 
-template<int SG, bool BF16, bool G256>
+template<int SG, int IN_FMT, bool G256>
 struct HadQuantGroupKernel {
     static constexpr int kWg = 64;
     static constexpr int kNv = kBlockK / SG;
@@ -57,6 +57,7 @@ struct HadQuantGroupKernel {
     int8_t* q;
     float* s;
     int M, K;
+    bool rotated;
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
     void operator()(sycl::nd_item<1> it) const {
@@ -76,13 +77,13 @@ struct HadQuantGroupKernel {
             const int base = g * grp;
 
             auto load_el = [&](int idx) -> float {
-                if constexpr (BF16) {
-                    return dev_f32_from_bf16(
-                        static_cast<const uint16_t*>(x)[static_cast<size_t>(m) * static_cast<size_t>(ldx) +
-                                                        static_cast<size_t>(idx)]);
+                const size_t off = static_cast<size_t>(m) * static_cast<size_t>(ldx) + static_cast<size_t>(idx);
+                if constexpr (IN_FMT == 1) {
+                    return dev_f32_from_bf16(static_cast<const uint16_t*>(x)[off]);
+                } else if constexpr (IN_FMT == 2) {
+                    return static_cast<float>(reinterpret_cast<const sycl::half*>(x)[off]);
                 } else {
-                    return static_cast<const float*>(x)[static_cast<size_t>(m) * static_cast<size_t>(ldx) +
-                                                        static_cast<size_t>(idx)];
+                    return static_cast<const float*>(x)[off];
                 }
             };
 
@@ -90,7 +91,7 @@ struct HadQuantGroupKernel {
                 float v[kNv];
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) v[j] = load_el(base + j * SG + lane);
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                if (rotated) xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
                 float amax = 0.0f;
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
@@ -108,8 +109,10 @@ struct HadQuantGroupKernel {
                     v0[j] = load_el(base + j * SG + lane);
                     v1[j] = load_el(base + kBlockK + j * SG + lane);
                 }
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v0);
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v1);
+                if (rotated) {
+                    xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v0);
+                    xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v1);
+                }
                 float amax = 0.0f;
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) {
@@ -131,7 +134,7 @@ struct HadQuantGroupKernel {
     }
 };
 
-template<int SG, bool BF16>
+template<int SG, int IN_FMT>
 struct HadQuantPerRowKernel {
     static constexpr int kWg = 256;
     static constexpr int kNv = kBlockK / SG;
@@ -141,6 +144,7 @@ struct HadQuantPerRowKernel {
     int8_t* q;
     float* s;
     int K;
+    bool rotated;
     sycl::local_accessor<float, 1> smax;
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
@@ -155,13 +159,13 @@ struct HadQuantPerRowKernel {
             const int nblk = K / kBlockK;
 
             auto load_el = [&](int idx) -> float {
-                if constexpr (BF16) {
-                    return dev_f32_from_bf16(
-                        static_cast<const uint16_t*>(x)[static_cast<size_t>(m) * static_cast<size_t>(ldx) +
-                                                        static_cast<size_t>(idx)]);
+                const size_t off = static_cast<size_t>(m) * static_cast<size_t>(ldx) + static_cast<size_t>(idx);
+                if constexpr (IN_FMT == 1) {
+                    return dev_f32_from_bf16(static_cast<const uint16_t*>(x)[off]);
+                } else if constexpr (IN_FMT == 2) {
+                    return static_cast<float>(reinterpret_cast<const sycl::half*>(x)[off]);
                 } else {
-                    return static_cast<const float*>(x)[static_cast<size_t>(m) * static_cast<size_t>(ldx) +
-                                                        static_cast<size_t>(idx)];
+                    return static_cast<const float*>(x)[off];
                 }
             };
 
@@ -171,7 +175,7 @@ struct HadQuantPerRowKernel {
                 const int base = blk * kBlockK;
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) v[j] = load_el(base + j * SG + lane);
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                if (rotated) xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
             }
@@ -184,7 +188,9 @@ struct HadQuantPerRowKernel {
             for (int w = 0; w < kNw; ++w) row_max = sycl::fmax(row_max, smax[static_cast<size_t>(w)]);
             row_max = sycl::fmax(row_max, 1e-8f);
             const float inv = 127.0f / row_max;
-            if (it.get_local_id(0) == 0) s[m] = row_max / (127.0f * sycl::sqrt(static_cast<float>(kBlockK)));
+            if (it.get_local_id(0) == 0) {
+                s[m] = rotated ? (row_max / (127.0f * sycl::sqrt(static_cast<float>(kBlockK)))) : (row_max / 127.0f);
+            }
 
             int8_t* qr = q + static_cast<size_t>(m) * static_cast<size_t>(K);
             for (int blk = sgid; blk < nblk; blk += kNw) {
@@ -192,7 +198,7 @@ struct HadQuantPerRowKernel {
                 const int base = blk * kBlockK;
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) v[j] = load_el(base + j * SG + lane);
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                if (rotated) xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) qr[base + j * SG + lane] = dev_quant_i8(v[j] * inv);
             }
@@ -1204,13 +1210,14 @@ struct VheadDp4aKernel {
 // 7. Unrotated i8 lm_head and Embedding lookup kernels
 // ============================================================================
 
-template<int SC>
+template<int SC, int MT>
 struct LogitsI8Kernel {
     static constexpr int kWg = 128;
     DevCtx c;
     const float* x;
     int64_t ldx;
-    int M;
+    int m0;
+    int m_cnt;
     float* logits;
     int64_t ld_logits;
 
@@ -1223,35 +1230,116 @@ struct LogitsI8Kernel {
         if (r >= c.N) return;
         const auto* w8 = reinterpret_cast<const int8_t*>(c.w_u32) + static_cast<size_t>(r) * static_cast<size_t>(c.K);
         constexpr bool kG256 = (SC == static_cast<int>(ScaleKind::U8Group256RowBf16));
+        constexpr uint32_t kGrp = kG256 ? 256u : 128u;
+        constexpr uint32_t kChunks = kGrp / 128u;  // 1 for group128, 2 for group256 (32 lanes x 4 bytes = 128 B)
+        const uint32_t ngrp = c.K / kGrp;
+        const float r_s2 = kG256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r]) : 1.0f;
+
+        float acc[MT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+        for (uint32_t g = 0; g < ngrp; ++g) {
+            float ws = 1.0f;
+            if constexpr (!kG256) {
+                ws = dev_f32_from_bf16(
+                    static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+            } else {
+                ws = static_cast<float>(
+                         static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]) *
+                     r_s2;
+            }
+            float sub[MT];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) sub[m] = 0.0f;
+
+#pragma unroll
+            for (uint32_t ch = 0; ch < kChunks; ++ch) {
+                const uint32_t k_off = g * kGrp + ch * 128u + static_cast<uint32_t>(lane) * 4u;
+                // Coalesced 4-byte weight load (128 B/subgroup) reused across all MT tokens in registers.
+                const uint32_t w4 = *reinterpret_cast<const uint32_t*>(w8 + k_off);
+                const float fw0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
+                const float fw1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
+                const float fw2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
+                const float fw3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT == 1 || m < m_cnt) {
+                        const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(
+                            x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off);
+                        sub[m] = sycl::fma(xv.x(), fw0,
+                                           sycl::fma(xv.y(), fw1, sycl::fma(xv.z(), fw2, sycl::fma(xv.w(), fw3, sub[m]))));
+                    }
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (MT == 1 || m < m_cnt) acc[m] = sycl::fma(sub[m], ws, acc[m]);
+            }
+        }
+
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (MT == 1 || m < m_cnt) {
+                const float sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                if (lane == 0) {
+                    logits[static_cast<size_t>(m0 + m) * static_cast<size_t>(ld_logits) + static_cast<size_t>(r)] = sum;
+                }
+            }
+        }
+    }
+};
+
+template<int SC>
+struct LogitsI8IndexedKernel {
+    static constexpr int kWg = 128;
+    DevCtx c;
+    const float* x;
+    const int32_t* cand;
+    const int32_t* vocab_map;
+    uint32_t n_cand;
+    float* out;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const uint32_t ci = static_cast<uint32_t>(it.get_group(0)) * 4u + static_cast<uint32_t>(sgid);
+        if (ci >= n_cand) return;
+        const int32_t raw_idx = cand[ci];
+        const int32_t mapped = (vocab_map != nullptr && raw_idx >= 0) ? vocab_map[raw_idx] : raw_idx;
+        if (mapped < 0 || static_cast<uint32_t>(mapped) >= c.N) {
+            if (lane == 0) out[ci] = -1e30f;
+            return;
+        }
+        const uint32_t r = static_cast<uint32_t>(mapped);
+        const auto* w8 = reinterpret_cast<const int8_t*>(c.w_u32) + static_cast<size_t>(r) * static_cast<size_t>(c.K);
+        constexpr bool kG256 = (SC == static_cast<int>(ScaleKind::U8Group256RowBf16));
         const uint32_t grp = kG256 ? 256u : 128u;
         const uint32_t ngrp = c.K / grp;
         const float r_s2 = kG256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r]) : 1.0f;
 
-        for (int m = 0; m < M; ++m) {
-            const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(ldx);
-            float acc = 0.0f;
-            for (uint32_t g = 0; g < ngrp; ++g) {
-                float sub = 0.0f;
-                const uint32_t k0 = g * grp;
-                for (uint32_t i = static_cast<uint32_t>(lane); i < grp; i += 32u) {
-                    sub = sycl::fma(xr[k0 + i], static_cast<float>(w8[k0 + i]), sub);
-                }
-                float ws = 1.0f;
-                if constexpr (!kG256) {
-                    ws = dev_f32_from_bf16(
-                        static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
-                } else {
-                    ws = static_cast<float>(
-                             static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]) *
-                         r_s2;
-                }
-                acc = sycl::fma(sub, ws, acc);
+        float acc = 0.0f;
+        for (uint32_t g = 0; g < ngrp; ++g) {
+            float sub = 0.0f;
+            const uint32_t k0 = g * grp;
+            for (uint32_t i = static_cast<uint32_t>(lane); i < grp; i += 32u) {
+                sub = sycl::fma(x[k0 + i], static_cast<float>(w8[k0 + i]), sub);
             }
-            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-            if (lane == 0) {
-                logits[static_cast<size_t>(m) * static_cast<size_t>(ld_logits) + static_cast<size_t>(r)] = sum;
+            float ws = 1.0f;
+            if constexpr (!kG256) {
+                ws = dev_f32_from_bf16(
+                    static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+            } else {
+                ws = static_cast<float>(
+                         static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]) *
+                     r_s2;
             }
+            acc = sycl::fma(sub, ws, acc);
         }
+        const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) out[ci] = sum;
     }
 };
 
@@ -1400,8 +1488,9 @@ int pick_gemv_sg(const sycl::device& d) {
     return 32;
 }
 
-template<bool BF16>
-void launch_had_quant(const void* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode, void* stream) {
+template<int IN_FMT>
+void launch_had_quant(const void* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode, void* stream,
+                      bool rotated = true) {
     if (M <= 0 || K <= 0 || (K % kBlockK) != 0) throw core::DeviceError("iqr::had_quant_act_i8: invalid shape");
     if (mode == ActScaleMode::Group256 && (K % 256) != 0) {
         throw core::DeviceError("iqr::had_quant_act_i8: Group256 requires K % 256 == 0");
@@ -1412,11 +1501,11 @@ void launch_had_quant(const void* x, int64_t ldx, int M, int K, int8_t* q, float
     if (mode == ActScaleMode::PerRow) {
         auto go = [&](auto sg_tag) {
             constexpr int S = decltype(sg_tag)::value;
-            using K_t = HadQuantPerRowKernel<S, BF16>;
+            using K_t = HadQuantPerRowKernel<S, IN_FMT>;
             return queue.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> smax(sycl::range<1>(K_t::kNw), h);
                 h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * K_t::kWg, K_t::kWg),
-                               K_t{x, ldx, q, s, K, smax});
+                               K_t{x, ldx, q, s, K, rotated, smax});
             });
         };
         if (sg == 16) ev = go(std::integral_constant<int, 16>{});
@@ -1428,10 +1517,11 @@ void launch_had_quant(const void* x, int64_t ldx, int M, int K, int8_t* q, float
         auto go = [&](auto sg_tag, auto g256_tag) {
             constexpr int S = decltype(sg_tag)::value;
             constexpr bool G2 = decltype(g256_tag)::value;
-            using K_t = HadQuantGroupKernel<S, BF16, G2>;
+            using K_t = HadQuantGroupKernel<S, IN_FMT, G2>;
             constexpr int64_t per_wg = K_t::kWg / S;
             const size_t groups = static_cast<size_t>((ngrp + per_wg - 1) / per_wg);
-            return queue.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{x, ldx, q, s, M, K});
+            return queue.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                      K_t{x, ldx, q, s, M, K, rotated});
         };
         if (sg == 16) {
             ev = g256 ? go(std::integral_constant<int, 16>{}, std::true_type{})
@@ -1541,6 +1631,14 @@ sycl::event dispatch_gemv_mad_kw(sycl::queue& q, const DevCtx& c, const int8_t* 
         return use_kw8 ? submit_gemv_mad<B, SC, 1, 8, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add)
                        : submit_gemv_mad<B, SC, 1, 4, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add);
     }
+    if (M == 2) {
+        if (sg == 16) {
+            return use_kw8 ? submit_gemv_mad<B, SC, 2, 8, 16, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 2, add)
+                           : submit_gemv_mad<B, SC, 2, 4, 16, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 2, add);
+        }
+        return use_kw8 ? submit_gemv_mad<B, SC, 2, 8, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 2, add)
+                       : submit_gemv_mad<B, SC, 2, 4, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 2, add);
+    }
     for (int m0 = 0; m0 < M; m0 += 4) {
         const int mc = std::min(4, M - m0);
         if (sg == 16) {
@@ -1632,8 +1730,11 @@ void launch_gemm_impl(const WeightDev& w, const int8_t* xq, const float* xs, int
     }
     auto& q = queue_for(stream);
 
-    // Prefer 3-GPU matrix engine path for M >= 2 (or M >= 1 if MMA reports faster) when usable.
-    if (M >= 2) {
+    // Prefer 3-GPU matrix engine path when M amortizes SLM staging + MMA tile padding:
+    // for TrellisMad at M = 2..3, register-direct Split-K DP4a GEMV (MT=2/4, KW=8) avoids SLM writes/barriers
+    // and 62-75% zero-padded 8-row XMX tiles; SignedI8 still enters MMA from M >= 2.
+    const int min_mma_m = (w.form.kind == Kind::TrellisMad) ? 4 : 2;
+    if (M >= min_mma_m) {
         sycl::event ev;
         uint16_t* y_bf16 = (OUT16 && !out_f16) ? y_16 : nullptr;
         uint16_t* y_f16 = (OUT16 && out_f16) ? y_16 : nullptr;
@@ -1792,12 +1893,17 @@ void launch_embed_impl(const WeightDev& em, const int32_t* token_ids, int M, voi
 }  // namespace
 
 void had_quant_act_i8(const float* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode, void* stream) {
-    launch_had_quant<false>(x, ldx, M, K, q, s, mode, stream);
+    launch_had_quant<0>(x, ldx, M, K, q, s, mode, stream, true);
 }
 
 void had_quant_act_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
                            void* stream) {
-    launch_had_quant<true>(x, ldx, M, K, q, s, mode, stream);
+    launch_had_quant<1>(x, ldx, M, K, q, s, mode, stream, true);
+}
+
+void had_quant_act_i8_f16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
+                          void* stream, bool rotated) {
+    launch_had_quant<2>(x, ldx, M, K, q, s, mode, stream, rotated);
 }
 
 void rmsnorm_had_quant_i8(const float* x, float* residual_inout, const float* norm_w, int M, int K, float eps,
@@ -1852,15 +1958,50 @@ void logits_i8(const WeightDev& head_i8, const float* x, int64_t ldx, int M, flo
     auto& q = queue_for(stream);
     const DevCtx c = make_dev_ctx(head_i8);
     const size_t groups = static_cast<size_t>((head_i8.rows + 3) / 4);
+    auto launch_sc = [&](auto sc_tag) -> sycl::event {
+        constexpr int SC_V = decltype(sc_tag)::value;
+        auto submit_mt = [&](auto mt_tag, int m0, int mc) -> sycl::event {
+            constexpr int MT_V = decltype(mt_tag)::value;
+            using K_t = LogitsI8Kernel<SC_V, MT_V>;
+            return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                  K_t{c, x, ldx, m0, mc, logits, ld_logits});
+        };
+        if (M == 1) return submit_mt(std::integral_constant<int, 1>{}, 0, 1);
+        if (M == 2) return submit_mt(std::integral_constant<int, 2>{}, 0, 2);
+        if (M <= 4) return submit_mt(std::integral_constant<int, 4>{}, 0, M);
+        sycl::event last;
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            last = submit_mt(std::integral_constant<int, 8>{}, m0, std::min(8, M - m0));
+        }
+        return last;
+    };
+    const sycl::event ev =
+        (head_i8.form.scale == ScaleKind::U8Group256RowBf16)
+            ? launch_sc(std::integral_constant<int, static_cast<int>(ScaleKind::U8Group256RowBf16)>{})
+            : launch_sc(std::integral_constant<int, static_cast<int>(ScaleKind::Bf16Group128)>{});
+    finish_launch(stream, ev, "iqr_logits_i8");
+}
+
+void logits_i8_indexed(const WeightDev& head_i8, const float* x, const int32_t* cand, const int32_t* vocab_map,
+                       int n_cand, float* out, void* stream) {
+    if (head_i8.form.kind != Kind::SignedI8 || !head_i8.codes || !head_i8.scale || !x || !cand || !out ||
+        n_cand <= 0 || head_i8.rows <= 0 || head_i8.cols <= 0 || (head_i8.cols % kBlockK) != 0) {
+        throw core::DeviceError("iqr::logits_i8_indexed: invalid arguments");
+    }
+    auto& q = queue_for(stream);
+    const DevCtx c = make_dev_ctx(head_i8);
+    const size_t groups = static_cast<size_t>((n_cand + 3) / 4);
     sycl::event ev;
     if (head_i8.form.scale == ScaleKind::U8Group256RowBf16) {
-        using K_t = LogitsI8Kernel<static_cast<int>(ScaleKind::U8Group256RowBf16)>;
-        ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{c, x, ldx, M, logits, ld_logits});
+        using K_t = LogitsI8IndexedKernel<static_cast<int>(ScaleKind::U8Group256RowBf16)>;
+        ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                            K_t{c, x, cand, vocab_map, static_cast<uint32_t>(n_cand), out});
     } else {
-        using K_t = LogitsI8Kernel<static_cast<int>(ScaleKind::Bf16Group128)>;
-        ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{c, x, ldx, M, logits, ld_logits});
+        using K_t = LogitsI8IndexedKernel<static_cast<int>(ScaleKind::Bf16Group128)>;
+        ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                            K_t{c, x, cand, vocab_map, static_cast<uint32_t>(n_cand), out});
     }
-    finish_launch(stream, ev, "iqr_logits_i8");
+    finish_launch(stream, ev, "iqr_logits_i8_indexed");
 }
 
 void embed_lookup(const WeightDev& embed_canonical, const int32_t* token_ids, int M, float* out, int64_t ld_out,

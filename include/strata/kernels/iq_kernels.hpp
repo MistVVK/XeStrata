@@ -105,6 +105,7 @@ void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void*
 /// decode).  `n_rows`: the vocabulary, for the caller's checks of host ids.
 struct EmbedTable {
     static constexpr int kPacked = -1;
+    static constexpr int kIqrI8Bf16G128 = -2;
     int type = kPacked;
     const void* rows = nullptr;
     size_t row_bytes = 0;

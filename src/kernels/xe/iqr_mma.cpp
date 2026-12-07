@@ -13,6 +13,7 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/vram_budget.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/prefill/act_contract.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_iqr_mma
@@ -298,6 +299,7 @@ struct IqrDequantToI8Kernel {
     static constexpr int kLocal = kWaves * kTrDwords * 4;
     DevCtx c;
     int8_t* dst;
+    float* ws_kn;  // optional [K/group_k, N] float weight scales for oneDNN group-K INT8 matmul
     sycl::local_accessor<uint8_t, 1> lm;
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
@@ -331,6 +333,39 @@ struct IqrDequantToI8Kernel {
                                                 static_cast<size_t>(c.K) +
                                       k0 + static_cast<size_t>(c16) * 16u) = v;
         }
+        if (ws_kn != nullptr && lane < 16) {
+            const uint32_t r = row0 + static_cast<uint32_t>(lane);
+            if (r < c.N) {
+                if (c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16)) {
+                    if ((kb & 1u) == 0u) {
+                        ws_kn[static_cast<size_t>(kb >> 1) * static_cast<size_t>(c.N) + static_cast<size_t>(r)] =
+                            eval_fold_scale_dyn(c, r, kb) * eval_row_scale_dyn(c, r);
+                    }
+                } else {
+                    ws_kn[static_cast<size_t>(kb) * static_cast<size_t>(c.N) + static_cast<size_t>(r)] =
+                        eval_fold_scale_dyn(c, r, kb) * eval_row_scale_dyn(c, r);
+                }
+            }
+        }
+    }
+};
+
+struct IqrExtractScalesKernel {
+    static constexpr int kLanes = 256;
+    DevCtx c;
+    float* ws_kn;
+
+    [[sycl::reqd_work_group_size(kLanes)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t idx = static_cast<uint32_t>(it.get_global_linear_id());
+        const bool g256 = (c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16));
+        const uint32_t n_grp = g256 ? (c.nkb >> 1) : c.nkb;
+        const uint32_t total = n_grp * c.N;
+        if (idx >= total) return;
+        const uint32_t g = idx / c.N;
+        const uint32_t r = idx - g * c.N;
+        const uint32_t kb = g256 ? (g << 1) : g;
+        ws_kn[idx] = eval_fold_scale_dyn(c, r, kb) * eval_row_scale_dyn(c, r);
     }
 };
 
@@ -766,8 +801,8 @@ struct IqrXmxPrefillKernel {
     }
 };
 
-/// High-throughput Intel Xe2 XMX16 tiled INT8 GEMM (BM=64, BN=128, BK=64, 16 SGs = 256 threads, ~13.3 KiB SLM,
-/// bank-conflict-free padded SLM, register-direct scalar joint_matrix_apply) over pre-decoded or native int8_t W[N, K].
+/// High-throughput Intel Xe2 XMX16 2-stage double-buffered INT8 GEMM (BM=64, BN=128, BK=64, 16 SGs = 256 threads,
+/// ~26.8 KiB SLM = 2 stages + s_xs, 1 barrier/step, overlapping global loads with XMX compute) over int8_t W[N, K].
 struct IqrXmx16I8GemmKernel {
     [[maybe_unused]] static constexpr int IM = 8;
     [[maybe_unused]] static constexpr int JN = 16;
@@ -780,7 +815,9 @@ struct IqrXmx16I8GemmKernel {
     static constexpr int kLanes = 256;                       // 16 SGs: 4 M-SGs (16 tok) x 4 N-SGs (32 rows)
     [[maybe_unused]] static constexpr int kSaBytes = BM * kSaLd;            // 5120 B
     [[maybe_unused]] static constexpr int kSbBytes = (BK / 4) * kSbLd * 4;  // 8448 B (VNNI packed)
-    static constexpr int kLocal = kSaBytes + kSbBytes;                      // 13568 B
+    [[maybe_unused]] static constexpr int kStageBytes = kSaBytes + kSbBytes;  // 13568 B
+    [[maybe_unused]] static constexpr int kXsBytes = BM * 4;                  // 256 B
+    static constexpr int kLocal = 2 * kStageBytes + kXsBytes;                 // 27392 B (fits 32 KiB)
     MmaArgs a;
     const int8_t* w8;
 
@@ -812,56 +849,71 @@ struct IqrXmx16I8GemmKernel {
         const uint32_t r1 = r0 + 16u;
 
         const auto base = a.lm.template get_multi_ptr<sycl::access::decorated::no>();
-        auto sA = local_as<int8_t>(base);
-        auto sB_i8 = local_as<int8_t>(base + kSaBytes);
-        auto* sB_u32 = reinterpret_cast<uint32_t*>(sB_i8.get());
+        auto* s_xs = reinterpret_cast<float*>(base.get() + 2 * kStageBytes);
 
         float acc[2][2][IM] = {};
         mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, JN> ci00, ci01, ci10, ci11;
+        mx::joint_matrix_fill(sg, ci00, 0);
+        mx::joint_matrix_fill(sg, ci01, 0);
+        mx::joint_matrix_fill(sg, ci10, 0);
+        mx::joint_matrix_fill(sg, ci11, 0);
 
         const int ld_ar = lid >> 2;  // 0..63
         const int ld_ac = lid & 3;   // 0..3
         const int ld_br0 = lid >> 2;
         const int ld_br1 = ld_br0 + 64;
         const int ld_bc = lid & 3;
+        const int tok_ld = t_base + ld_ar;
+        const int nr0 = n_base + ld_br0;
+        const int nr1 = n_base + ld_br1;
 
-        const uint32_t n_steps = a.c.nkb * 2u;  // BK = 64 -> 2 steps per 128-K block
-        for (uint32_t step = 0; step < n_steps; ++step) {
-            const size_t k0 = static_cast<size_t>(step) * BK;
-            if ((step & 1u) == 0u) {
-                mx::joint_matrix_fill(sg, ci00, 0);
-                mx::joint_matrix_fill(sg, ci01, 0);
-                mx::joint_matrix_fill(sg, ci10, 0);
-                mx::joint_matrix_fill(sg, ci11, 0);
-            }
+        auto load_step_regs = [&](uint32_t step, u32x4& av, u32x4& bv0, u32x4& bv1) {
+            const size_t k0 = static_cast<size_t>(step) * BK + static_cast<size_t>(ld_ac) * 16u;
+            av = (tok_ld < a.M)
+                     ? *reinterpret_cast<const u32x4*>(a.xq + static_cast<size_t>(tok_ld) * static_cast<size_t>(a.c.K) +
+                                                       k0)
+                     : u32x4{0u, 0u, 0u, 0u};
+            bv0 = (nr0 < static_cast<int>(a.c.N))
+                      ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(nr0) * static_cast<size_t>(a.c.K) + k0)
+                      : u32x4{0u, 0u, 0u, 0u};
+            bv1 = (nr1 < static_cast<int>(a.c.N))
+                      ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(nr1) * static_cast<size_t>(a.c.K) + k0)
+                      : u32x4{0u, 0u, 0u, 0u};
+        };
 
-            // Cooperative load of sA (1 u32x4/thread) and VNNI sB (2 u32x4/thread)
-            const int tok_ld = t_base + ld_ar;
-            const u32x4 av = (tok_ld < a.M)
-                                 ? *reinterpret_cast<const u32x4*>(a.xq + static_cast<size_t>(tok_ld) *
-                                                                              static_cast<size_t>(a.c.K) +
-                                                                   k0 + static_cast<size_t>(ld_ac) * 16u)
-                                 : u32x4{0u, 0u, 0u, 0u};
+        auto store_step_slm = [&](int stage, const u32x4& av, const u32x4& bv0, const u32x4& bv1) {
+            const auto st = base + static_cast<ptrdiff_t>(stage) * kStageBytes;
+            auto sA = local_as<int8_t>(st);
+            auto* sB_u32 = reinterpret_cast<uint32_t*>(local_as<int8_t>(st + kSaBytes).get());
             *reinterpret_cast<u32x4*>(sA.get() + static_cast<size_t>(ld_ar * kSaLd + ld_ac * 16)) = av;
-
-            const int nr0 = n_base + ld_br0;
-            const u32x4 bv0 = (nr0 < static_cast<int>(a.c.N))
-                                  ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(nr0) *
-                                                                             static_cast<size_t>(a.c.K) +
-                                                                    k0 + static_cast<size_t>(ld_bc) * 16u)
-                                  : u32x4{0u, 0u, 0u, 0u};
-            const int nr1 = n_base + ld_br1;
-            const u32x4 bv1 = (nr1 < static_cast<int>(a.c.N))
-                                  ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(nr1) *
-                                                                             static_cast<size_t>(a.c.K) +
-                                                                    k0 + static_cast<size_t>(ld_bc) * 16u)
-                                  : u32x4{0u, 0u, 0u, 0u};
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 sB_u32[static_cast<size_t>(ld_bc * 4 + j) * kSbLd + static_cast<size_t>(ld_br0)] = bv0[j];
                 sB_u32[static_cast<size_t>(ld_bc * 4 + j) * kSbLd + static_cast<size_t>(ld_br1)] = bv1[j];
             }
-            sycl::group_barrier(grp);
+        };
+
+        const uint32_t n_steps = a.c.nkb * 2u;  // BK = 64 -> 2 steps per 128-K block
+        u32x4 av, bv0, bv1;
+        load_step_regs(0u, av, bv0, bv1);
+        store_step_slm(0, av, bv0, bv1);
+        if (lid < BM) {
+            const int t_xs = t_base + lid;
+            s_xs[lid] = (t_xs < a.M) ? eval_act_scale(a, t_xs, 0u) : 0.0f;
+        }
+        sycl::group_barrier(grp);
+
+        for (uint32_t step = 0; step < n_steps; ++step) {
+            const int cur = static_cast<int>(step & 1u);
+            const int nxt = cur ^ 1;
+            const bool has_next = (step + 1u < n_steps);
+            if (has_next) {
+                load_step_regs(step + 1u, av, bv0, bv1);
+            }
+
+            const auto st = base + static_cast<ptrdiff_t>(cur) * kStageBytes;
+            const auto sA = local_as<int8_t>(st);
+            const auto sB_i8 = local_as<int8_t>(st + kSaBytes);
 
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
@@ -888,14 +940,8 @@ struct IqrXmx16I8GemmKernel {
                 const uint32_t kb = step >> 1;
                 const float ws0 = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
                 const float ws1 = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
-                float as0[IM], as1[IM];
-#pragma unroll
-                for (int i = 0; i < IM; ++i) {
-                    const int t0 = t_base + wm * 16 + i;
-                    const int t1 = t0 + IM;
-                    as0[i] = (t0 < a.M) ? eval_act_scale(a, t0, kb) : 0.0f;
-                    as1[i] = (t1 < a.M) ? eval_act_scale(a, t1, kb) : 0.0f;
-                }
+                const float* as0 = s_xs + wm * 16;
+                const float* as1 = as0 + IM;
                 int idx = 0;
                 mx::joint_matrix_apply(sg, ci00, [&](int32_t& v) {
                     acc[0][0][idx] = sycl::fma(static_cast<float>(v), ws0 * as0[idx], acc[0][0][idx]);
@@ -916,8 +962,22 @@ struct IqrXmx16I8GemmKernel {
                     acc[1][1][idx] = sycl::fma(static_cast<float>(v), ws1 * as1[idx], acc[1][1][idx]);
                     ++idx;
                 });
+                if (has_next) {
+                    mx::joint_matrix_fill(sg, ci00, 0);
+                    mx::joint_matrix_fill(sg, ci01, 0);
+                    mx::joint_matrix_fill(sg, ci10, 0);
+                    mx::joint_matrix_fill(sg, ci11, 0);
+                }
             }
-            sycl::group_barrier(grp);
+
+            if (has_next) {
+                store_step_slm(nxt, av, bv0, bv1);
+                if ((step & 1u) == 1u && lid < BM) {
+                    const int t_xs = t_base + lid;
+                    s_xs[lid] = (t_xs < a.M) ? eval_act_scale(a, t_xs, (step + 1u) >> 1) : 0.0f;
+                }
+                sycl::group_barrier(grp);
+            }
         }
 
 #pragma unroll
@@ -2209,8 +2269,8 @@ struct IqrWmPrefillKernel {
     }
 };
 
-/// High-throughput AMD RDNA3/4 WMMA tiled INT8 GEMM (BM=64, BN=128, BK=64, 8 waves = 256 threads, bank-conflict-free
-/// padded LDS) over pre-decoded or native int8_t W[N, K].
+/// High-throughput AMD RDNA3/4 WMMA 2-stage double-buffered INT8 GEMM (BM=64, BN=128, BK=64, 8 waves = 256 threads,
+/// bank-conflict-free padded LDS <= 31 KiB = 2 WGs/CU, 1 barrier/step, overlapping global loads with WMMA compute).
 struct IqrWmI8GemmKernel {
     static constexpr int BM = 64;
     static constexpr int BN = 128;
@@ -2223,13 +2283,16 @@ struct IqrWmI8GemmKernel {
 #endif
     [[maybe_unused]] static constexpr int kSaBytes = BM * kBkLd;
     [[maybe_unused]] static constexpr int kSbBytes = BN * kBkLd;
-    static constexpr int kLocal = (BM + BN) * 80;  // 15360 B (host/device upper bound, fits 4 WGs/SIMD!)
+    [[maybe_unused]] static constexpr int kStageBytes = kSaBytes + kSbBytes;
+    [[maybe_unused]] static constexpr int kXsBytes = BM * 4;
+    static constexpr int kLocal = 2 * (BM + BN) * 80 + kXsBytes;  // 30976 B (host/device upper bound, fits 2 WGs/CU)
     MmaArgs a;
     const int8_t* w8;
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_WMMA
+        if (a.c.nkb == 0u) return;
         const auto grp = it.get_group();
         const int lid = static_cast<int>(it.get_local_id(0));
         const int wave = lid >> 5;
@@ -2256,11 +2319,15 @@ struct IqrWmI8GemmKernel {
         const uint32_t r1 = r0 + 16u;
 
         auto* base_u8 = a.lm.template get_multi_ptr<sycl::access::decorated::no>().get();
-        auto* sA = reinterpret_cast<int8_t*>(base_u8);
-        auto* sB = sA + kSaBytes;
+        auto* s_xs = reinterpret_cast<float*>(base_u8 + 2 * kStageBytes);
 
         float acc[2][2][8] = {};
         xe::wmma::iv8 ci[2][2];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) ci[mt][nt] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
+        }
         using s8f = xe::wmma::s8f;
 
         const int ld_r = lid >> 2;
@@ -2275,36 +2342,50 @@ struct IqrWmI8GemmKernel {
             d2[1] = u32x2{v[2], v[3]};
         };
 
-        const uint32_t n_steps = a.c.nkb * 2u;
-        for (uint32_t step = 0; step < n_steps; ++step) {
+        auto load_step_regs = [&](uint32_t step, u32x4& av, u32x4& bv0, u32x4& bv1) {
             const size_t k0 = static_cast<size_t>(step) * BK + static_cast<size_t>(ld_c16) * 16u;
-            if ((step & 1u) == 0u) {
-#pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-#pragma unroll
-                    for (int nt = 0; nt < 2; ++nt) ci[mt][nt] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
-                }
-            }
+            av = (ld_tok < a.M)
+                     ? *reinterpret_cast<const u32x4*>(a.xq + static_cast<size_t>(ld_tok) * static_cast<size_t>(a.c.K) +
+                                                       k0)
+                     : u32x4{0u, 0u, 0u, 0u};
+            bv0 = (ld_n0 < static_cast<int>(a.c.N))
+                      ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(ld_n0) * static_cast<size_t>(a.c.K) +
+                                                        k0)
+                      : u32x4{0u, 0u, 0u, 0u};
+            bv1 = (ld_n1 < static_cast<int>(a.c.N))
+                      ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(ld_n1) * static_cast<size_t>(a.c.K) +
+                                                        k0)
+                      : u32x4{0u, 0u, 0u, 0u};
+        };
 
-            const u32x4 av = (ld_tok < a.M)
-                                 ? *reinterpret_cast<const u32x4*>(a.xq + static_cast<size_t>(ld_tok) *
-                                                                              static_cast<size_t>(a.c.K) +
-                                                                   k0)
-                                 : u32x4{0u, 0u, 0u, 0u};
-            const u32x4 bv0 = (ld_n0 < static_cast<int>(a.c.N))
-                                  ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(ld_n0) *
-                                                                             static_cast<size_t>(a.c.K) +
-                                                                    k0)
-                                  : u32x4{0u, 0u, 0u, 0u};
-            const u32x4 bv1 = (ld_n1 < static_cast<int>(a.c.N))
-                                  ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(ld_n1) *
-                                                                             static_cast<size_t>(a.c.K) +
-                                                                    k0)
-                                  : u32x4{0u, 0u, 0u, 0u};
+        auto store_step_lds = [&](int stage, const u32x4& av, const u32x4& bv0, const u32x4& bv1) {
+            auto* sA = reinterpret_cast<int8_t*>(base_u8 + static_cast<size_t>(stage) * kStageBytes);
+            auto* sB = sA + kSaBytes;
             store16(sA + static_cast<size_t>(ld_r * kBkLd + ld_c16 * 16), av);
             store16(sB + static_cast<size_t>(ld_r * kBkLd + ld_c16 * 16), bv0);
             store16(sB + static_cast<size_t>((ld_r + 64) * kBkLd + ld_c16 * 16), bv1);
-            sycl::group_barrier(grp);
+        };
+
+        const uint32_t n_steps = a.c.nkb * 2u;
+        u32x4 av, bv0, bv1;
+        load_step_regs(0u, av, bv0, bv1);
+        store_step_lds(0, av, bv0, bv1);
+        if (lid < BM) {
+            const int t_xs = t_base + lid;
+            s_xs[lid] = (t_xs < a.M) ? eval_act_scale(a, t_xs, 0u) : 0.0f;
+        }
+        sycl::group_barrier(grp);
+
+        for (uint32_t step = 0; step < n_steps; ++step) {
+            const int cur = static_cast<int>(step & 1u);
+            const int nxt = cur ^ 1;
+            const bool has_next = (step + 1u < n_steps);
+            if (has_next) {
+                load_step_regs(step + 1u, av, bv0, bv1);
+            }
+
+            const auto* sA = reinterpret_cast<const int8_t*>(base_u8 + static_cast<size_t>(cur) * kStageBytes);
+            const auto* sB = sA + kSaBytes;
 
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
@@ -2331,16 +2412,26 @@ struct IqrWmI8GemmKernel {
                 for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        const int tok = t_base + wm * 32 + mt * 16 + xe::wmma::row_of(hi, e);
-                        if (tok < a.M) {
-                            const float as = eval_act_scale(a, tok, kb);
-                            acc[mt][0][e] = sycl::fma(static_cast<float>(ci[mt][0][e]), ws0 * as, acc[mt][0][e]);
-                            acc[mt][1][e] = sycl::fma(static_cast<float>(ci[mt][1][e]), ws1 * as, acc[mt][1][e]);
-                        }
+                        const int r_loc = wm * 32 + mt * 16 + xe::wmma::row_of(hi, e);
+                        const float as = s_xs[r_loc];
+                        acc[mt][0][e] = sycl::fma(static_cast<float>(ci[mt][0][e]), ws0 * as, acc[mt][0][e]);
+                        acc[mt][1][e] = sycl::fma(static_cast<float>(ci[mt][1][e]), ws1 * as, acc[mt][1][e]);
+                    }
+                    if (has_next) {
+                        ci[mt][0] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
+                        ci[mt][1] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
                     }
                 }
             }
-            sycl::group_barrier(grp);
+
+            if (has_next) {
+                store_step_lds(nxt, av, bv0, bv1);
+                if ((step & 1u) == 1u && lid < BM) {
+                    const int t_xs = t_base + lid;
+                    s_xs[lid] = (t_xs < a.M) ? eval_act_scale(a, t_xs, (step + 1u) >> 1) : 0.0f;
+                }
+                sycl::group_barrier(grp);
+            }
         }
 
 #pragma unroll
@@ -2846,26 +2937,38 @@ sycl::event launch_i8_gemm(sycl::queue& q, const MmaArgs& a, const int8_t* w8) {
 }
 
 template<int B>
-sycl::event launch_dequant_i8(sycl::queue& q, const DevCtx& c, int8_t* dst) {
+sycl::event launch_dequant_i8(sycl::queue& q, const DevCtx& c, int8_t* dst, float* ws_kn) {
     using KT = IqrDequantToI8Kernel<B>;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(KT::kLocal)), h);
         const size_t total = static_cast<size_t>(c.N / 16u) * static_cast<size_t>(c.nkb);
         const size_t groups = (total + static_cast<size_t>(KT::kWaves) - 1u) / static_cast<size_t>(KT::kWaves);
         h.parallel_for(sycl::nd_range<1>(groups * static_cast<size_t>(KT::kLanes), static_cast<size_t>(KT::kLanes)),
-                       KT{c, dst, lm});
+                       KT{c, dst, ws_kn, lm});
     });
 }
 
-sycl::event dispatch_dequant_i8(sycl::queue& q, const DevCtx& c, int b, int8_t* dst) {
+sycl::event dispatch_dequant_i8(sycl::queue& q, const DevCtx& c, int b, int8_t* dst, float* ws_kn) {
     switch (b) {
-        case 2: return launch_dequant_i8<2>(q, c, dst);
-        case 3: return launch_dequant_i8<3>(q, c, dst);
-        case 4: return launch_dequant_i8<4>(q, c, dst);
-        case 5: return launch_dequant_i8<5>(q, c, dst);
-        case 6: return launch_dequant_i8<6>(q, c, dst);
-        default: return launch_dequant_i8<7>(q, c, dst);
+        case 2: return launch_dequant_i8<2>(q, c, dst, ws_kn);
+        case 3: return launch_dequant_i8<3>(q, c, dst, ws_kn);
+        case 4: return launch_dequant_i8<4>(q, c, dst, ws_kn);
+        case 5: return launch_dequant_i8<5>(q, c, dst, ws_kn);
+        case 6: return launch_dequant_i8<6>(q, c, dst, ws_kn);
+        default: return launch_dequant_i8<7>(q, c, dst, ws_kn);
     }
+}
+
+sycl::event launch_extract_scales(sycl::queue& q, const DevCtx& c, float* ws_kn) {
+    const bool g256 = (c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16));
+    const size_t n_grp = static_cast<size_t>(g256 ? (c.nkb >> 1) : c.nkb);
+    const size_t total = n_grp * static_cast<size_t>(c.N);
+    const size_t groups =
+        (total + static_cast<size_t>(IqrExtractScalesKernel::kLanes) - 1u) / static_cast<size_t>(IqrExtractScalesKernel::kLanes);
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * static_cast<size_t>(IqrExtractScalesKernel::kLanes),
+                          static_cast<size_t>(IqrExtractScalesKernel::kLanes)),
+        IqrExtractScalesKernel{c, ws_kn});
 }
 
 template<template<int> class KT, bool SMALL>
@@ -2943,24 +3046,52 @@ bool try_fused_large_prefill(sycl::queue& q, int backend, const MmaArgs& a, int 
 }
 
 bool try_two_stage_i8_prefill(sycl::queue& q, void* stream, int backend, const MmaArgs& a, int b, sycl::event& ev) {
-    if (backend != 1 && backend != 3 && backend != 4) return false;
-    if (backend == 1 && !xmx16_i8_gemm_ok(q)) return false;
-    if (backend == 4 &&
-        q.get_device().get_info<sycl::info::device::local_mem_size>() < static_cast<size_t>(IqrNvI8GemmKernel::kLocal)) {
-        return false;
-    }
+    const bool try_onednn = (backend == 1 || backend == 2) && a.row_ids == nullptr &&
+                            !prefill::prefill_fp32_ref_enabled() && strata::kernels::onednn_dense_ok(stream);
+    const bool own_ok = (backend == 1 && xmx16_i8_gemm_ok(q)) || (backend == 3) ||
+                        (backend == 4 && q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+                                             static_cast<size_t>(IqrNvI8GemmKernel::kLocal));
+    if (!try_onednn && !own_ok) return false;
+
+    const bool g256 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16));
+    const int64_t group_k = g256 ? 256 : kBlockK;
+    const size_t n_grp = static_cast<size_t>(g256 ? (a.c.nkb >> 1) : a.c.nkb);
+    const size_t ws_bytes = try_onednn ? align256(n_grp * static_cast<size_t>(a.c.N) * sizeof(float)) : 0u;
+
     const int8_t* w8 = nullptr;
+    float* ws_kn = nullptr;
     if (b == 8) {
         w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
+        if (try_onednn && ws_bytes > 0u) {
+            int8_t* scr = acquire_i8_scratch(q, stream, ws_bytes);
+            if (scr) {
+                ws_kn = reinterpret_cast<float*>(scr);
+                (void) launch_extract_scales(q, a.c, ws_kn);
+            }
+        }
     } else {
         // Dequant compressed weights once when M > 64 amortizes the single int8 write + read over >= 2 BM=64 tiles.
         if (a.M <= 64) return false;
-        const size_t w_bytes = static_cast<size_t>(a.c.N) * static_cast<size_t>(a.c.K);
-        int8_t* scr = acquire_i8_scratch(q, stream, w_bytes);
+        const size_t w_bytes = align256(static_cast<size_t>(a.c.N) * static_cast<size_t>(a.c.K));
+        int8_t* scr = acquire_i8_scratch(q, stream, w_bytes + ws_bytes);
         if (!scr) return false;
-        (void) dispatch_dequant_i8(q, a.c, b, scr);
+        ws_kn = (try_onednn && ws_bytes > 0u) ? reinterpret_cast<float*>(scr + w_bytes) : nullptr;
+        (void) dispatch_dequant_i8(q, a.c, b, scr, ws_kn);
         w8 = scr;
     }
+
+    if (try_onednn && ws_kn != nullptr) {
+        void* y_ptr = a.y_f16 != nullptr    ? static_cast<void*>(a.y_f16)
+                      : a.y_bf16 != nullptr ? static_cast<void*>(a.y_bf16)
+                                            : static_cast<void*>(a.y_f32);
+        const int out_kind = a.y_f16 != nullptr ? 2 : (a.y_bf16 != nullptr ? 1 : 0);
+        if (strata::kernels::onednn_i8_group_gemm(a.xq, a.xs, w8, ws_kn, y_ptr, out_kind, a.M, a.c.N, a.c.K, a.ldy,
+                                                  group_k, a.add, stream)) {
+            ev = sycl::event{};
+            return true;
+        }
+    }
+    if (!own_ok) return false;
     if (backend == 1) {
         ev = launch_i8_gemm<IqrXmx16I8GemmKernel>(q, a, w8);
         return true;
@@ -2999,7 +3130,10 @@ bool run_mma_one(sycl::queue& q, void* stream, int backend, const MmaArgs& a, in
         if (b == 8 && a.M > 16) {
             if (try_two_stage_i8_prefill(q, stream, backend, a, b, ev)) return true;
         } else if (b < 8 && a.M > 32) {
-            // C7: zero-scratch fused in-register trellis dequant + BM=64 x BN=128 INT8 MMA across all 3 GPU families.
+            // For M > 128 (>2 BM=64 tiles), dequant compressed trellis weights once into int8 scratch and run
+            // high-throughput tiled INT8 MMA (or oneDNN group-K INT8 on Intel GPUs) instead of re-decoding weights
+            // on every M-tile; fall back to zero-scratch fused MMA if VRAM scratch is unavailable or M <= 128.
+            if (a.M > 128 && try_two_stage_i8_prefill(q, stream, backend, a, b, ev)) return true;
             if (try_fused_large_prefill(q, backend, a, b, ev)) return true;
             if (a.M > 64 && try_two_stage_i8_prefill(q, stream, backend, a, b, ev)) return true;
         }

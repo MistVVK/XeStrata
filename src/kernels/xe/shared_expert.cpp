@@ -9,6 +9,7 @@
 // precise division and exp.  The scalar gate's warp sums are xor butterflies whose lane 0 adds in the order of
 // CUDA's shuffle-down tree and is then broadcast, as CUDA broadcast lane 0.
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/iqr.hpp"
 #include "strata/kernels/flash_loop_adapter.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -71,47 +72,81 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, bool gate_later, bool g_ready, const void* x_q8_1, int loop_pass,
                          int64_t loop_layer) {
-    if (n_tok < 1 || n_tok > kWindowMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
-        throw std::invalid_argument("shared_expert_multi: needs 1..16 tokens, native weights, scratch and a stream");
+    const bool iqr_all = nw.iqr_gate && nw.iqr_up && nw.iqr_down;
+    if (n_tok < 1 || n_tok > kWindowMaxT || !stream ||
+        (!iqr_all && (!nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data)) ||
+        (iqr_all && (!nw.iqr_xq || !nw.iqr_xs)))
+        throw std::invalid_argument("shared_expert_multi: needs 1..16 tokens, native/iqr weights, scratch and a stream");
     namespace fl = strata::kernels::flash_loop;
     const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && fl::adapter().has_sh_lora(loop_pass, loop_layer);
     const bool has_down_lora = has_sh_lora && fl::adapter().has_lora(loop_pass, loop_layer, fl::Target::ShDown);
     auto& q = queue_for(stream);
-    const void* xq = x_q8_1;
-    if (xq == nullptr) {
-        quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, Q81Rule::Decode, stream);
-        xq = nw.q8_1;
-    }
-    // gate and up in one launch where the layout allows (upstream b08cf3e1; STRATA_LFUSE_PAIR=0: two)
-    static const bool pair_on = [] {
-        const char* v = strata::env_get("LFUSE_PAIR");
-        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
-    }();
-    if (!(pair_on && nw.gate_type == nw.up_type &&
-          native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, xq, gate, up, (int) n_embd, (int) n_ff, n_tok,
-                           stream))) {
-        native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n_tok, stream);
-        native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    }
-    if (has_sh_lora) {
-        fl::lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, fl::Target::ShGate, n_tok, stream);
-        fl::lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, fl::Target::ShUp, n_tok, stream);
-    }
-    // the SwiGLU and its q8_1 image in one launch (upstream be7889ed); STRATA_VERIFY_QDEDUP=0: two.
-    // The down LoRA reads the SwiGLU output in FP32, so its presence keeps the two-launch form.
-    static const bool fused_q8 = [] {
-        const char* v = strata::env_get("VERIFY_QDEDUP");
-        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
-    }();
-    if (fused_q8 && !has_down_lora) {
-        native_swiglu_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+    if (iqr_all) {
+        const auto run_iqr_proj = [&](const iqr::WeightDev& w, const float* in_x, int64_t nin, float* y,
+                                      int64_t nout, bool xq_ready) {
+            if (w.form.rotated) {
+                if (!xq_ready)
+                    iqr::had_quant_act_i8(in_x, nin, n_tok, (int) nin, nw.iqr_xq, nw.iqr_xs,
+                                          iqr::ActScaleMode::Group128, stream);
+                iqr::gemm(w, nw.iqr_xq, nw.iqr_xs, n_tok, y, nout, stream);
+            } else {
+                iqr::logits_i8(w, in_x, nin, n_tok, y, nout, stream);
+            }
+        };
+        run_iqr_proj(*nw.iqr_gate, x, n_embd, gate, n_ff, false);
+        run_iqr_proj(*nw.iqr_up, x, n_embd, up, n_ff, nw.iqr_gate->form.rotated && nw.iqr_up->form.rotated);
+        if (has_sh_lora) {
+            fl::lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, fl::Target::ShGate, n_tok, stream);
+            fl::lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, fl::Target::ShUp, n_tok, stream);
+        }
+        if (nw.iqr_down->form.rotated && !has_down_lora) {
+            iqr::gated_had_quant_i8(gate, up, n_tok, (int) n_ff, iqr::ActMode::SiLU, nw.iqr_xq, nw.iqr_xs, nullptr,
+                                    iqr::ActScaleMode::Group128, stream);
+            iqr::gemm(*nw.iqr_down, nw.iqr_xq, nw.iqr_xs, n_tok, out, n_embd, stream);
+        } else {
+            native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
+            run_iqr_proj(*nw.iqr_down, gate, n_ff, out, n_embd, false);
+            if (has_down_lora)
+                fl::lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, fl::Target::ShDown, n_tok,
+                             stream);
+        }
     } else {
-        native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
-        quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, Q81Rule::Decode, stream);
+        const void* xq = x_q8_1;
+        if (xq == nullptr) {
+            quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, Q81Rule::Decode, stream);
+            xq = nw.q8_1;
+        }
+        // gate and up in one launch where the layout allows (upstream b08cf3e1; STRATA_LFUSE_PAIR=0: two)
+        static const bool pair_on = [] {
+            const char* v = strata::env_get("LFUSE_PAIR");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        if (!(pair_on && nw.gate_type == nw.up_type &&
+              native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, xq, gate, up, (int) n_embd, (int) n_ff, n_tok,
+                               stream))) {
+            native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+            native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n_tok, stream);
+        }
+        if (has_sh_lora) {
+            fl::lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, fl::Target::ShGate, n_tok, stream);
+            fl::lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, fl::Target::ShUp, n_tok, stream);
+        }
+        // the SwiGLU and its q8_1 image in one launch (upstream be7889ed); STRATA_VERIFY_QDEDUP=0: two.
+        // The down LoRA reads the SwiGLU output in FP32, so its presence keeps the two-launch form.
+        static const bool fused_q8 = [] {
+            const char* v = strata::env_get("VERIFY_QDEDUP");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        if (fused_q8 && !has_down_lora) {
+            native_swiglu_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        } else {
+            native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
+            quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, Q81Rule::Decode, stream);
+        }
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        if (has_down_lora)   // gate holds the SwiGLU output (h) in FP32; the delta is scaled by the scalar gate below
+            fl::lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, fl::Target::ShDown, n_tok, stream);
     }
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
-    if (has_down_lora)   // gate holds the SwiGLU output (h) in FP32; the delta is scaled by the scalar gate below
-        fl::lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, fl::Target::ShDown, n_tok, stream);
     static const bool batch = [] { const char* v = strata::env_get("DEC_BATCH"); return v == nullptr || std::strtol(v, nullptr, 10) != 0; }();
     if (g_ready) {
         // the router's launch computed the raw gates
@@ -141,11 +176,16 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
                    const NativeSharedWeights* native) {
     if (n_embd <= 0 || n_ff <= 0) return;
-    const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
-    const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
-    const bool native_down = native && native->down_data && native_mmvq_supported(native->down_type);
+    const bool iqr_gate = native && native->iqr_gate != nullptr;
+    const bool iqr_up = native && native->iqr_up != nullptr;
+    const bool iqr_down = native && native->iqr_down != nullptr;
+    const bool native_gate = !iqr_gate && native && native->gate_data && native_mmvq_supported(native->gate_type);
+    const bool native_up = !iqr_up && native && native->up_data && native_mmvq_supported(native->up_type);
+    const bool native_down = !iqr_down && native && native->down_data && native_mmvq_supported(native->down_type);
     const bool native_projection = native_gate || native_up || native_down;
     if (!x_f32) throw std::invalid_argument("shared_expert requires the unrounded x_f32 (its scalar gate reads it)");
+    if ((iqr_gate || iqr_up || iqr_down) && (!native->iqr_xq || !native->iqr_xs))
+        throw std::invalid_argument("shared_expert IQR projections require activation scratch");
     if (native_projection) {
         if (!native->q8_1 || !stream || n_embd > INT_MAX || n_ff > INT_MAX)
             throw std::invalid_argument("shared_expert native projections require scratch, stream and int32 dimensions");
@@ -156,7 +196,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     }
     if (scratch == nullptr)
         throw core::DeviceError("shared_expert: scratch is null; the caller owns it (see shared_expert_scratch_bytes)");
-    if (!native_down && down_form.act_kind == 1 && n_ff % 256 != 0)
+    if (!native_down && !iqr_down && down_form.act_kind == 1 && n_ff % 256 != 0)
         throw core::DeviceError("shared_expert: the down weight wants Q8_K but n_ff " + std::to_string(n_ff) +
                                 " is not a multiple of 256; Q8_K is structurally impossible here");
     auto& q = queue_for(stream);
@@ -182,26 +222,55 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     };
 
     if (native_gate || native_up) quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, Q81Rule::Decode, s);
-    if (native_gate)
+    bool iqr_rot_ready = false;
+    if (iqr_gate) {
+        if (native->iqr_gate->form.rotated) {
+            iqr::had_quant_act_i8(x_f32, n_embd, 1, (int) n_embd, native->iqr_xq, native->iqr_xs,
+                                  iqr::ActScaleMode::Group128, s);
+            iqr_rot_ready = true;
+            iqr::gemm(*native->iqr_gate, native->iqr_xq, native->iqr_xs, 1, gate, n_ff, s);
+        } else {
+            iqr::logits_i8(*native->iqr_gate, x_f32, n_embd, 1, gate, n_ff, s);
+        }
+    } else if (native_gate) {
         native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, s);
-    else
-        gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
-    if (native_up)
-        native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, s);
-    else
-        gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
-    native_swiglu(q, gate, up, gate, (int) n_ff);
-
-    // down, with the intermediate quantized to the down weight's own activation contract
-    if (native_down) {
-        quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, Q81Rule::Decode, s);
-        native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, s);
-    } else if (down_form.act_kind == 1) {
-        quantize_q8_K(gate, h_q8k, n_ff, s);
-        gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
     } else {
-        quantize_q8_0(gate, h_q8_0, n_ff, s);
-        gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+        gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
+    }
+    if (iqr_up) {
+        if (native->iqr_up->form.rotated) {
+            if (!iqr_rot_ready)
+                iqr::had_quant_act_i8(x_f32, n_embd, 1, (int) n_embd, native->iqr_xq, native->iqr_xs,
+                                      iqr::ActScaleMode::Group128, s);
+            iqr::gemm(*native->iqr_up, native->iqr_xq, native->iqr_xs, 1, up, n_ff, s);
+        } else {
+            iqr::logits_i8(*native->iqr_up, x_f32, n_embd, 1, up, n_ff, s);
+        }
+    } else if (native_up) {
+        native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, s);
+    } else {
+        gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+    }
+    if (iqr_down && native->iqr_down->form.rotated) {
+        iqr::gated_had_quant_i8(gate, up, 1, (int) n_ff, iqr::ActMode::SiLU, native->iqr_xq, native->iqr_xs, nullptr,
+                                iqr::ActScaleMode::Group128, s);
+        iqr::gemm(*native->iqr_down, native->iqr_xq, native->iqr_xs, 1, out, n_embd, s);
+    } else {
+        native_swiglu(q, gate, up, gate, (int) n_ff);
+
+        // down, with the intermediate quantized to the down weight's own activation contract
+        if (iqr_down) {
+            iqr::logits_i8(*native->iqr_down, gate, n_ff, 1, out, n_embd, s);
+        } else if (native_down) {
+            quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, Q81Rule::Decode, s);
+            native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, s);
+        } else if (down_form.act_kind == 1) {
+            quantize_q8_K(gate, h_q8k, n_ff, s);
+            gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+        } else {
+            quantize_q8_0(gate, h_q8_0, n_ff, s);
+            gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+        }
     }
 
     // the per-token scalar gate, from the ORIGINAL hidden state, then the multiply

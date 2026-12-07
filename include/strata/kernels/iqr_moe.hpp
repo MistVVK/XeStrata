@@ -93,6 +93,7 @@ bool repack_expert_blob(const ExpertBlobLayout& layout, const CanonicalPlanes& g
 struct MoeExpertWeights {
     ExpertMatLayout mat{};
     int n_expert = 0;
+    int n_active = 0;  ///< optional upper bound of live experts in this bucket (0 = n_expert)
     const uint8_t* blob_base = nullptr;
     size_t blob_stride = 0;
     size_t mat_off = 0;

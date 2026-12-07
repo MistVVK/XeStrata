@@ -107,6 +107,10 @@ public:
     /// Returns false without writing Y when the device, form or scratch cannot take it.
     bool iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, ActView y, ActView x16);
 
+    /// IQR / MIX1 quantized dense projection from FP16 activations `X[T, K]` to FP32 `Y[T, N]` (row stride `ldy`).
+    /// Applies fwht128 to `X` when `w.form.rotated` is true, dequantizes strips of `w` into `scratch_` and calls `f16`.
+    void iqr(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, float* Y, int64_t T, int64_t ldy = 0);
+
     /// W0-2 typed 16-bit dense prompt product (C2/C3/C4): tries W8A8 BF16 (`i8_gemm_bf16`), then FP8 BF16, then FP16
     /// (`native_half` when `allow_half`). Returns the actual written ActDtype (`BF16` or `FP16`), or `ActDtype::None`
     /// if nothing was written (caller runs FP32 `native_llm`). Always returns `ActDtype::None` under FP32_REF=1.

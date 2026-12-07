@@ -4104,6 +4104,19 @@ void embed_rows(const EmbedTable& tb, const int32_t* ids, int64_t token, int64_t
             const float product = (float) (code + bias) * sc[group];
             out[(size_t) t * n + i] = product + (of ? of[group] : 0.0f);
         });
+    } else if (tb.type == EmbedTable::kIqrI8Bf16G128) {
+        require(tb.group_elems == 128 && n % 128 == 0 && tb.scales != nullptr, "embed_rows");
+        const auto* codes = reinterpret_cast<const int8_t*>(tb.rows);
+        const auto* sc16 = reinterpret_cast<const uint16_t*>(tb.scales);
+        const uint64_t row_groups = (uint64_t) (n / 128);
+        e = queue_for(stream).parallel_for(sycl::range<2>((size_t) n_tok, (size_t) n), [=](sycl::id<2> id) {
+            const int64_t t = (int64_t) id[0], i = (int64_t) id[1];
+            const uint64_t row = (uint64_t) (ids ? (int64_t) ids[t] : token);
+            const uint32_t bits = static_cast<uint32_t>(sc16[row * row_groups + (uint64_t) (i >> 7)]) << 16;
+            const float sc = sycl::bit_cast<float>(bits);
+            out[(size_t) t * (size_t) n + (size_t) i] =
+                static_cast<float>(codes[row * (uint64_t) n + (uint64_t) i]) * sc;
+        });
     } else {
         require(n % 256 == 0 && embed_type_supported(tb.type), "embed_rows");
         const int ty = tb.type;
