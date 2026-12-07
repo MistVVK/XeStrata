@@ -206,6 +206,7 @@ HF_REVISIONS = {
     # Suzume-1Bv0 (summerAIO, MIT, BF16 safetensors)
     "summerAIO/Suzume-1Bv0": "7c57e6ba9e2d3dd16ef9a9f989b9c84752bbf11a",                            # 2026-12-06
     "strata-engine/Qwen4-35B-A3B-Strata": "e41f3637798568c4e0f7844bf14c217bbbe0f69e",              # 2026-12-05
+    "MistVVK/Qwen4-35B-A3B-MIX1": "486b94a74e86282398d43dc2993b25777941d6ae",                      # 2026-12-06
     "StillDeadcode/inkling-2-mini-iq4r-v4": "e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e",            # 2026-12-02
 }
 
@@ -481,6 +482,7 @@ MODEL_TERMS: dict[str, dict] = {
     "StillDeadcode/inkling-2-mini-iq4r-v4": {"license": "Apache License", "card": "apache-2.0"},
     "alesha-pro/Looped-Qwen3.8-Flash-Next": {"license": "MIT", "card": "mit"},
     "strata-engine/Qwen4-35B-A3B-Strata": {"license": "Apache License", "card": "apache-2.0"},
+    "MistVVK/Qwen4-35B-A3B-MIX1": {"license": "Apache License", "card": "apache-2.0"},
     "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive": {
         "license": "Apache License",
         "card": "apache-2.0",
@@ -2000,6 +2002,75 @@ FAMILIES["qwen4-35b-a3b-atomicchat"] = {
     "loop_spec": FAMILIES["qwen4-35b-a3b"]["loop_spec"],
     "license": "Apache-2.0: https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF",
 }
+# Qwen4-35B-A3B MIX1 (IQR-V4 mixed-bit .mix v1 containers by MistVVK, Apache-2.0): 5 VRAM tiers paired automatically
+# with external PLE tables (Q8_0 for mix-xl/mix-l; IQ4_NL for mix-m/mix-s/mix-xs, reusing Q8_0 if already present).
+# Vision encoder, MTP draft layer, DFly2-KV drafter, Twindex, refusal cvec, and Loop adapter
+# are shared with qwen4-35b-a3b.
+_QWEN4_35B_MIX1 = "MistVVK/Qwen4-35B-A3B-MIX1"
+_QWEN4_35B_MIX1_PLE_Q8 = "Qwen4-35B-A3B-PLE-Q8_0.gguf"
+_QWEN4_35B_MIX1_PLE_IQ4 = "Qwen4-35B-A3B-PLE-IQ4_NL.gguf"
+QWEN4_35B_MIX1_SHARDS: dict[str, tuple[int, str]] = {
+    "Qwen4-35B-A3B-mix-xl.mix": (
+        28943660032, "4dbdac45e90e96c07f0126c3c8adf510e965950ddeea85c649e3f8f76274b55e"),
+    "Qwen4-35B-A3B-mix-l.mix": (
+        20323665408, "e4b60ea191fad175a2d4053e50d7ce0ff14d8395d1f9e041ee544f29682c2582"),
+    "Qwen4-35B-A3B-mix-m.mix": (
+        16348515584, "fc149815380809c323b2f24972ebbba42d6fda3ff0b4408bddd7428c1571d33f"),
+    "Qwen4-35B-A3B-mix-s.mix": (
+        13354306816, "ebb94d5f329322201cc0409dde0ccbc44f775b779cfee9f497d94b1f43ffd5e3"),
+    "Qwen4-35B-A3B-mix-xs.mix": (
+        11165404416, "d0480252f24b9048df1cd7c1785e554ba8a153591e247281d8595ed92ec45bf5"),
+    _QWEN4_35B_MIX1_PLE_Q8: (
+        21760488352, "4123e1f2fbab2d0d6c820e1c83043209a2dabfa642841c243c4a97123b869422"),
+    _QWEN4_35B_MIX1_PLE_IQ4: (
+        11520258976, "7c3b736cbf47d66cf5cf8ed5b10628ffe0633fc5f3bd2e49280856d9a4da180c"),
+}
+QWEN4_35B_MIX1_MODELS: dict[str, dict[str, Any]] = {
+    "mix-xs": {"about": "MIX1 XS (~10.4 GiB body, IQ4_NL PLE; 4 GB+ VRAM hybrid or 12 GB GPU all-resident)",
+               "download_gb": 22.7, "ram_gb": 24, "arena_gb": 10.4, "vision": True, "tested": True},
+    "mix-s": {"about": "MIX1 S (~12.4 GiB body, IQ4_NL PLE; 8 GB+ VRAM hybrid or 16 GB GPU all-resident)",
+              "download_gb": 24.9, "ram_gb": 28, "arena_gb": 12.4, "vision": True},
+    "mix-m": {"about": "MIX1 M (~15.2 GiB body, IQ4_NL PLE; 12 GB+ VRAM hybrid or 24 GB GPU all-resident)",
+              "download_gb": 27.9, "ram_gb": 32, "arena_gb": 15.2, "vision": True},
+    "mix-l": {"about": "MIX1 L (~18.9 GiB body, Q8_0 PLE; 16 GB+ VRAM hybrid or 24-32 GB GPU all-resident)",
+              "download_gb": 42.1, "ram_gb": 40, "arena_gb": 18.9, "vision": True, "tested": True},
+    "mix-xl": {"about": "MIX1 XL (~27.0 GiB body, Q8_0 PLE; 32 GB GPU all-resident)",
+               "download_gb": 50.7, "ram_gb": 48, "arena_gb": 27.0, "vision": True, "tested": True},
+}
+FAMILIES["qwen4-35b-a3b-mix1"] = {
+    "title": "Qwen4-35B-A3B (MIX1)",
+    "by": "Qwen (Apache-2.0), MIX1 (.mix IQR-V4) by MistVVK",
+    "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); mixed-bit IQR-V4 (.mix) with "
+             "automatic PLE pairing, vision, MTP, DFly2-KV and Twindex",
+    "hf": hf(_QWEN4_35B_MIX1),
+    "file": "Qwen4-35B-A3B-{q}.mix",
+    "shards": 1,
+    "mix1": True,
+    "ple_auto": {
+        "mix-xl": _QWEN4_35B_MIX1_PLE_Q8,
+        "mix-l": _QWEN4_35B_MIX1_PLE_Q8,
+        "mix-m": _QWEN4_35B_MIX1_PLE_IQ4,
+        "mix-s": _QWEN4_35B_MIX1_PLE_IQ4,
+        "mix-xs": _QWEN4_35B_MIX1_PLE_IQ4,
+    },
+    "ple_upgrade": _QWEN4_35B_MIX1_PLE_Q8,
+    "tag": "qwen4-35b-a3b-mix1-",
+    "name": "qwen4-35b-a3b-mix1",
+    "models": QWEN4_35B_MIX1_MODELS,
+    "vision": True,
+    "mmproj_hf": hf(_QWEN4_35B),
+    "mmproj": "mmproj-BF16.gguf",
+    "mmproj_file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+    "mtp_gguf": FAMILIES["qwen4-35b-a3b"]["mtp_gguf"],
+    "mtp_dir": "mtp/rt-qwen4-35b-a3b",
+    "dflash2": False,
+    "dfly2": "qwen4-35b-a3b",
+    "sha256": QWEN4_35B_MIX1_SHARDS,
+    "refusal_cvec": "qwen4-35b-a3b",
+    "twindex": "qwen4-35b-a3b",
+    "loop_spec": FAMILIES["qwen4-35b-a3b"]["loop_spec"],
+    "license": "Apache-2.0: https://huggingface.co/MistVVK/Qwen4-35B-A3B-MIX1",
+}
 FAMILIES["image-only"] = {"title": "Image generation only (no LLM)",
                           "by": "XeStrata image engine and image tools",
                           "about": "Image generation, editing, upscaling and SVG vectorization without loading a "
@@ -3184,6 +3255,7 @@ VARIANTS = {"original": "the original", "swift": "Swift 1.5 (UkisAI's fine-tune)
 QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
               "yasakani": "YASAKANI (trellis-coded .yskn)",
               "iqr-v4": "IQR-V4 (.rad by StillDeadcode)",
+              "mix1": "MIX1 (IQR-V4 mixed-bit .mix by MistVVK)",
               "gyro": "Gyro by agentionai", "sync": "Sync by hiruhiru2005",
               "ad": "AD by AtomicChat", "ornith-ai": "GGUFs by Ornith AI", "gsq-rco-pfeifferj": "GSQ-RCO by pfeifferj",
               "dealignai": "GGUFs by dealignai", "llm-jp": "GGUFs by LLM-jp", "apex": "APEX by SC117",
@@ -3213,6 +3285,7 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "sc117-swift": ("qwen3.8-flash-next", "swift-sc117", "gsq-rco"),
     "huihui-unsloth": ("qwen3.8-flash-next", "huihui-ai", "unsloth"),
     "huihui-swift": ("qwen3.8-flash-next", "swift-huihui-ai", "gsq-rco"),
+    "qwen4-35b-a3b-mix1": ("qwen4-35b-a3b", "original", "mix1"),
     "qwen4-35b-a3b": ("qwen4-35b-a3b", "original", "unsloth"),
     "qwen4-35b-a3b-atomicchat": ("qwen4-35b-a3b", "original", "ad"),
     # Qwen3.8-27B: Loop + QSA first (default ON for external add-ons), YASAKANI and IQR-V4 first among quantizers.
@@ -3273,7 +3346,8 @@ ADDON_QSA_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen3
                    "inkling", "inkling-yasakani", "inkling-unsloth", "inkling-gsq-rco", "inkling-iqr-v4", "usuzumi"}
 ADDON_LOOP_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen38-iqr-v4",
                     "qwen", "unsloth", "gyro", "sync", "atomicchat", "swift", "sc117", "sc117-swift",
-                    "huihui-unsloth", "huihui-swift", "signal2", "qwen4-35b-a3b", "qwen4-35b-a3b-atomicchat"}
+                    "huihui-unsloth", "huihui-swift", "signal2", "qwen4-35b-a3b", "qwen4-35b-a3b-atomicchat",
+                    "qwen4-35b-a3b-mix1"}
 for _f, _d in FAMILIES.items():
     if _f in ADDON_QSA_BASES:
         _d["qsa_addon"] = True
@@ -3375,6 +3449,7 @@ REPO_PINS: dict[str, dict[str, tuple[int, str]]] = {
     "AtomicChat/Qwen3.8-Flash-Next-GGUF": ATOMICCHAT_FILES,
     _QWEN4_35B: QWEN4_35B_SHARDS,
     _QWEN4_35B_AD: QWEN4_35B_AD_SHARDS,
+    _QWEN4_35B_MIX1: QWEN4_35B_MIX1_SHARDS,
 }
 for _fam in PLAIN_FAMILIES.values():                 # the other models' files, from their own tables
     for _d in _fam["models"].values():
@@ -6727,6 +6802,24 @@ def gguf_dir_problem(folder: Path, first: Path, fam: dict, model: str) -> tuple 
     return f"{folder} has no {fam['title']} {model} file", hint
 
 
+def mix1_auto_ple(fam: dict[str, Any], model: str, ple_dir: Path) -> Path:
+    """Resolve the automatic PLE table path for a MIX1 model without prompting the user.
+
+    High-precision lines (mix-xl, mix-l) always select Q8_0 PLE; compact lines (mix-m, mix-s, mix-xs)
+    select IQ4_NL PLE unless Q8_0 PLE is already downloaded in `ple_dir` (reused automatically).
+    """
+    ple_map = fam.get("ple_auto", {})
+    default_name = ple_map.get(model)
+    if not default_name:
+        fail(f"{fam['title']} {model}: no automatic PLE table mapping")
+    upgrade_name = fam.get("ple_upgrade")
+    if upgrade_name and upgrade_name != default_name:
+        up = ple_dir / upgrade_name
+        if up.exists() and (done(up) or up.stat().st_size == fam.get("sha256", {}).get(upgrade_name, (0, ""))[0]):
+            return up
+    return ple_dir / default_name
+
+
 def check_shards(shards):
     """Every shard present and whole, or setup stops naming the file and the numbers.  Whole means as long as
     its own tensor directory says (the header is read, the data is not): a truncated copy (--gguf-dir, a .part
@@ -6734,9 +6827,14 @@ def check_shards(shards):
     fails much later, at the first tensor that runs past the end."""
     sys.path.insert(0, str(ROOT / "tools"))
     from gguf_reader import GGUFFile
+    import strata_tokenizer as ST
     for s in shards:
         if not s.exists():
             fail(f"missing {s}")
+        if s.suffix.lower() in (".mix", ".rad"):
+            if not ST.is_rad_file(s):
+                fail(f"{s.name} is not a valid MIX1 / .rad container", "delete it and run setup again")
+            continue
         try:
             g = GGUFFile(s)
         except (ValueError, struct.error) as e:
@@ -9226,6 +9324,8 @@ def files_gb(family: str, model: str) -> float:
         return sum(n for files in (sync_models.PACK_FILES[model], sync_models.SHARED_FILES)
                    for n, _ in files.values()) / 1e9
     pins = [published_pin(model_file(fam, model, i), fam, model) for i in range(1, model_shards(fam, model) + 1)]
+    if fam.get("mix1") and model in fam.get("ple_auto", {}):
+        pins.append(published_pin(fam["ple_auto"][model], fam, model))
     if None in pins:
         raise KeyError(f"{family} {model}: a model file without a pinned size")
     return sum(p[0] for p in pins if p) / 1e9
@@ -14044,9 +14144,15 @@ def main() -> int:
                           vision, low_ram, resident, scaling, rope_scale, vis_budget=vis_budget,
                           cvec_path=cvec_path, cvec_key=cvec_key)
     own = bool(a.gguf_dir or a.custom)                 # the person's own files: never downloaded, deleted or marked
-    models_dir = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
+    is_mix1 = bool(fam.get("mix1"))
+    models_dir = (Path(a.gguf_dir) if a.gguf_dir else
+                  (Path(a.models_dir) / fam["name"] if is_mix1 else Path(a.models_dir) / tag))
     shards = gguf_dir_shards(models_dir, fam, model) if a.gguf_dir else \
         [models_dir / model_file(fam, model, i) for i in range(1, model_shards(fam, model) + 1)]
+    mix1_ple: Path | None = None
+    if is_mix1 and not a.custom:
+        mix1_ple = mix1_auto_ple(fam, model, models_dir)
+        shards.append(mix1_ple)
     if a.custom:
         shards = [Path(f["path"]) for f in a.custom["files"]]
         models_dir = shards[0].parent
@@ -14174,7 +14280,9 @@ def main() -> int:
     step(6, "preparing the model for XeStrata")
     pack = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     env = dict(os.environ, XESTRATA_GGUF_PY=str(llama / "gguf-py"))
-    if model == "Q2_0" and avx512 and family == "qwen":
+    if is_mix1:
+        ok(f"MIX1 container ready (no pack conversion needed; PLE: {mix1_ple.name if mix1_ple else 'auto'})")
+    elif model == "Q2_0" and avx512 and family == "qwen":
         # the Q2_0 experts repacked for the AVX-512 kernel (the measured speed): a one-time ~40 GB conversion
         if not (pack / "index.txt").exists() or not (pack / "experts.bin").exists():   # index.txt is written last
             say("  Converting the Q2_0 experts for the AVX-512 kernel (one time, ~40 GB written, 2-5 min) ...")
@@ -14288,13 +14396,25 @@ def main() -> int:
     step(7, "writing the model's settings" if PACKAGED else "writing the start script")
     sys.path.insert(0, str(ROOT / "tools"))
     from gguf_reader import GGUFFile                   # the PLE table's shard: shard 2 (original) or 1 (Swift)
-    ple = next((s for s in shards if any(t.name == "per_layer_token_embd.weight" for t in GGUFFile(s).tensors)), None)
-    if ple is None:
-        fail("the model has no per_layer_token_embd tensor (is this a Qwen3.8-Flash-Next or Qwen4-35B-A3B GGUF?)")
-    args = ["--pack", str(pack), "--native", str(shards[0]), "--ple-gguf", str(ple),
-            "--expert-profile", str(ROOT / "data" / fam.get("profile", "expert-profile.bin")), "--expert-cache", "auto",
-            "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5", "--mtp", str(rt),
-            "--max-context", str(ctx)]
+    if is_mix1:
+        ple = mix1_ple
+        if ple is None or not ple.exists():
+            fail("MIX1 model is missing its external PLE table GGUF")
+        args = ["--native", str(shards[0]), "--ple-gguf", str(ple),
+                "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5", "--mtp", str(rt),
+                "--max-context", str(ctx)]
+    else:
+        ple = next(
+            (s for s in shards if any(t.name == "per_layer_token_embd.weight" for t in GGUFFile(s).tensors)),
+            None,
+        )
+        if ple is None:
+            fail("the model has no per_layer_token_embd tensor (is this a Qwen3.8-Flash-Next or Qwen4-35B-A3B GGUF?)")
+        args = ["--pack", str(pack), "--native", str(shards[0]), "--ple-gguf", str(ple),
+                "--expert-profile", str(ROOT / "data" / fam.get("profile", "expert-profile.bin")),
+                "--expert-cache", "auto",
+                "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5", "--mtp", str(rt),
+                "--max-context", str(ctx)]
     df2_use = df2_pack if df2_pack.exists() else df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack"
     block_use = dfly2_pack if dfly2_key else (df2_use if df2_allowed and df2_use.exists() else None)
     if drafting == "off":
@@ -14394,7 +14514,7 @@ def main() -> int:
         append_refusal_cvec_args(args, cvec_path, cvec_key)
     fetch_twindex(data, fam.get("twindex"))
     cfg: dict[str, Any] = {"exe": str(eng / EXE), "args": args, "cwd": str(STATE),
-                           "tokenizer": str(pack / "tokenizer"),
+                           "tokenizer": str(shards[0]) if is_mix1 else str(pack / "tokenizer"),
                            "model_name": served_name(family, model), "family": family,
                            "log": str(STATE / f"xestrata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
     if gpu_chosen or sum(1 for x in found if gpu_problem(x) is None) > 1:

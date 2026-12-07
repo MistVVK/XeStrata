@@ -190,6 +190,10 @@ FALLBACK_FAMILIES = {
                                           "AtomicChat AD quantizations (Quality / v2 / IQ2-Q8_0), vision, MTP and "
                                           "Twindex",
                                  "tag": "qwen4-35b-a3b-atomicchat-"},
+    "qwen4-35b-a3b-mix1": {"title": "Qwen4-35B-A3B (MIX1)",
+                           "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); mixed-bit "
+                                    "IQR-V4 (.mix) with automatic PLE pairing, vision, MTP, DFly2-KV and Twindex",
+                           "tag": "qwen4-35b-a3b-mix1-"},
     "image-only": {"title": "Image generation only (no LLM)",
                    "about": "Run XeStrata's image generation and editing tools without downloading or loading "
                             "a text model",
