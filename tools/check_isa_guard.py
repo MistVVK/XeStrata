@@ -69,7 +69,10 @@ WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq
                 "pinned_copy.cpp",
                 # .strata S_K / SF4 / MX8 codecs: sk_codecs.cpp stays on baseline with target("avx2...") and
                 # target("...avxvnni") in anonymous namespace; sk_codecs_avx512.cpp holds the AVX-512 VNNI kernels
-                "sk_codecs.cpp", "sk_codecs_avx512.cpp")
+                "sk_codecs.cpp", "sk_codecs_avx512.cpp",
+                # IQR / MIX1 CPU kernels: baseline TU with anonymous-namespace target("avx2") / ("avx2,avxvnni") /
+                # ("avx2,avxvnniint8") / ("avx512f,avx512vnni") dispatched from cpu_*_ok() reports
+                "iqr_cpu.cpp")
 
 # An instruction is "wide" if it is EVEX encoded (first byte 0x62 in 64-bit mode), or one of these VEX / legacy
 # extensions that an AVX2 CPU may lack.  AVX-VNNI is VEX encoded (vpdpbusd, vpdpwssd ...).

@@ -7,12 +7,118 @@
 #include "strata/kernels/iqr_moe.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace strata::kernels::iqr {
 namespace {
+
+class IqrCpuPool {
+public:
+    static IqrCpuPool& get() {
+        static IqrCpuPool pool;
+        return pool;
+    }
+
+    void parallel_for(int count, const std::function<void(int)>& fn) {
+        if (count <= 0) return;
+        if (count == 1 || workers_.empty()) {
+            for (int i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        // Guard against re-entrant calls from inside a worker.
+        if (busy_) {
+            lk.unlock();
+            for (int i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        busy_ = true;
+        fn_ = &fn;
+        count_ = count;
+        next_.store(0, std::memory_order_relaxed);
+        const int active = std::min(static_cast<int>(workers_.size()), count - 1);
+        active_ = active;
+        done_ = 0;
+        ++gen_;
+        lk.unlock();
+        cv_.notify_all();
+
+        // Calling thread participates in draining the work queue.
+        for (;;) {
+            const int i = next_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= count) break;
+            fn(i);
+        }
+
+        lk.lock();
+        done_cv_.wait(lk, [&] { return done_ >= active_; });
+        busy_ = false;
+        fn_ = nullptr;
+    }
+
+private:
+    IqrCpuPool() {
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const size_t nw = std::min<size_t>(std::max<size_t>(1u, hw > 2u ? hw - 2u : 1u), 24u);
+        if (nw <= 1) return;
+        workers_.reserve(nw - 1);
+        for (size_t tid = 0; tid < nw - 1; ++tid) {
+            workers_.emplace_back([this, tid] {
+                uint64_t seen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                    if (stop_) return;
+                    seen = gen_;
+                    const bool participate = static_cast<int>(tid) < active_;
+                    const std::function<void(int)>* fn = fn_;
+                    const int count = count_;
+                    lk.unlock();
+                    if (participate && fn != nullptr) {
+                        for (;;) {
+                            const int i = next_.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= count) break;
+                            (*fn)(i);
+                        }
+                        lk.lock();
+                        if (++done_ >= active_) done_cv_.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~IqrCpuPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::vector<std::thread> workers_;
+    std::atomic<int> next_{0};
+    const std::function<void(int)>* fn_ = nullptr;
+    int count_ = 0;
+    int active_ = 0;
+    int done_ = 0;
+    uint64_t gen_ = 0;
+    bool busy_ = false;
+    bool stop_ = false;
+};
 
 inline int scale_groups(int K, ActScaleMode mode) noexcept {
     if (K <= 0) return 0;
@@ -115,16 +221,16 @@ void moe_gemm_direct_impl(const MoeExpertWeights& w, const int8_t* xq, const flo
     const int n_slots = route.T * route.top_k;
     const int K = w.mat.cols;
     const int ngrp = scale_groups(K, act_scale_mode_for(w.mat.form));
-    for (int s = 0; s < n_slots; ++s) {
+    auto run_slot = [&](int s) {
         const int e = route.expert_ids[s];
         if (e < 0 || e >= w.n_expert) {
             store_zero_row<BF16_OUT>(y, ldy, s, w.mat.rows);
-            continue;
+            return;
         }
         WeightDev wd{};
         if (!resolve_expert_host(w, e, wd)) {
             if (route.zero_missing) store_zero_row<BF16_OUT>(y, ldy, s, w.mat.rows);
-            continue;
+            return;
         }
         const int tok = route.a_sorted ? s : (s / route.top_k);
         const int8_t* xr = xq + static_cast<size_t>(tok) * static_cast<size_t>(K);
@@ -134,7 +240,8 @@ void moe_gemm_direct_impl(const MoeExpertWeights& w, const int8_t* xq, const flo
         } else {
             gemm_single_row<false>(wd, xr, xsr, static_cast<float*>(y) + static_cast<size_t>(s) * static_cast<size_t>(ldy));
         }
-    }
+    };
+    IqrCpuPool::get().parallel_for(n_slots, run_slot);
 }
 
 template<bool BF16_OUT>
@@ -696,43 +803,225 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
         !router_w || !out) {
         return;
     }
-    const MoeExpertWeights& gu = gu_buckets[0];
-    const MoeExpertWeights& dn = dn_buckets[0];
+    const MoeExpertWeights& gu0 = gu_buckets[0];
+    const MoeExpertWeights& dn0 = dn_buckets[0];
+    const int n_expert = gu0.n_expert;
     const int n_slots = T * top_k;
-    const int gu_rows = gu.mat.rows;
-    const int inter = dn.mat.cols;
-    const int hidden = dn.mat.rows;
-    const ActScaleMode dn_sm = act_scale_mode_for(dn.mat.form);
-    const int dn_ngrp = scale_groups(inter, dn_sm);
-    const int32_t* gu_live = live_res_slot ? live_res_slot : (n_gu == 1 ? gu.res_slot : nullptr);
-    const uint64_t* gu_fb = live_res_slot ? live_fallback : (n_gu == 1 ? gu.fallback_blobs : nullptr);
-    const int32_t* dn_live = live_res_slot ? live_res_slot : (n_dn == 1 ? dn.res_slot : nullptr);
-    const uint64_t* dn_fb = live_res_slot ? live_fallback : (n_dn == 1 ? dn.fallback_blobs : nullptr);
+    const int gu_rows = gu0.mat.rows;
+    const int inter = dn0.mat.cols;
+    const int hidden = dn0.mat.rows;
+    const ActScaleMode gu_sm = act_scale_mode_for(gu0.mat.form);
+    const int gu_ngrp = scale_groups(hidden, gu_sm);
+    const int32_t* live_rs = live_res_slot ? live_res_slot : (n_gu == 1 ? gu0.res_slot : nullptr);
+    const uint64_t* live_fb = live_res_slot ? live_fallback : (n_gu == 1 ? gu0.fallback_blobs : nullptr);
 
-    std::vector<float> gu_buf(static_cast<size_t>(n_slots) * static_cast<size_t>(gu_rows), 0.0f);
-    std::vector<int8_t> hq(static_cast<size_t>(n_slots) * static_cast<size_t>(inter), 0);
-    std::vector<float> hs(static_cast<size_t>(n_slots) * static_cast<size_t>(dn_ngrp), 1.0f);
-    std::vector<float> dn_buf(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden), 0.0f);
-
-    MoeDirectRoute r_gu{};
-    r_gu.expert_ids = expert_ids;
-    r_gu.T = T;
-    r_gu.top_k = top_k;
-    r_gu.a_sorted = false;
-    r_gu.zero_missing = false;
-    MoeDirectRoute r_dn = r_gu;
-    r_dn.a_sorted = true;
-
-    for (int b = 0; b < n_gu; ++b) {
-        moe_gemm_direct_impl<false>(gu_buckets[b], xq, xs, r_gu, gu_buf.data(), gu_rows);
+    // Resolve each live CPU expert once across heterogeneous buckets.
+    std::vector<WeightDev> gu_w(static_cast<size_t>(n_expert));
+    std::vector<WeightDev> dn_w(static_cast<size_t>(n_expert));
+    std::vector<uint8_t> exp_live(static_cast<size_t>(n_expert), 0u);
+    for (int e = 0; e < n_expert; ++e) {
+        if (!expert_is_live_host(e, n_expert, live_rs, live_fb)) continue;
+        bool ok_gu = false;
+        for (int b = 0; b < n_gu; ++b) {
+            if (resolve_expert_host(gu_buckets[b], e, gu_w[static_cast<size_t>(e)])) {
+                ok_gu = true;
+                break;
+            }
+        }
+        if (!ok_gu) continue;
+        bool ok_dn = false;
+        for (int b = 0; b < n_dn; ++b) {
+            if (resolve_expert_host(dn_buckets[b], e, dn_w[static_cast<size_t>(e)])) {
+                ok_dn = true;
+                break;
+            }
+        }
+        if (ok_dn) exp_live[static_cast<size_t>(e)] = 1u;
     }
-    moe_gated_had_quant_impl<false>(gu_buf.data(), gu_rows, n_slots, inter, act, dn.mat.form.rotated, dn_sm,
-                                    hq.data(), hs.data(), expert_ids, gu.n_expert, gu_live, gu_fb);
-    for (int b = 0; b < n_dn; ++b) {
-        moe_gemm_direct_impl<false>(dn_buckets[b], hq.data(), hs.data(), r_dn, dn_buf.data(), hidden);
+
+    // Group live CPU slots by expert so each expert's compressed trellis weights are decoded ONCE for all its tokens
+    // and executed with multi-row SIMD tiling instead of per-slot M=1 decodes.
+    std::vector<int> exp_cnt(static_cast<size_t>(n_expert), 0);
+    for (int s = 0; s < n_slots; ++s) {
+        const int e = expert_ids[s];
+        if (e >= 0 && e < n_expert && exp_live[static_cast<size_t>(e)]) ++exp_cnt[static_cast<size_t>(e)];
     }
-    moe_combine_impl<false>(dn_buf.data(), hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out, nullptr,
-                            shared, shared_gate, add_out, dn.n_expert, dn_live, dn_fb);
+    std::vector<int> exp_off(static_cast<size_t>(n_expert + 1), 0);
+    std::vector<int> active_experts;
+    active_experts.reserve(static_cast<size_t>(n_expert));
+    for (int e = 0; e < n_expert; ++e) {
+        exp_off[static_cast<size_t>(e + 1)] = exp_off[static_cast<size_t>(e)] + exp_cnt[static_cast<size_t>(e)];
+        if (exp_cnt[static_cast<size_t>(e)] > 0) active_experts.push_back(e);
+    }
+    const int total_live = exp_off[static_cast<size_t>(n_expert)];
+
+    if (total_live == 0) {
+        if (!add_out || shared != nullptr) {
+            IqrCpuPool::get().parallel_for(T, [&](int t) {
+                float* op = out + static_cast<size_t>(t) * static_cast<size_t>(ld_out);
+                if (!add_out) std::memset(op, 0, static_cast<size_t>(hidden) * sizeof(float));
+                if (shared != nullptr) {
+                    const float sh_scale = shared_gate ? (1.0f / (1.0f + std::exp(-shared_gate[t]))) : 1.0f;
+                    const float* sp = shared + static_cast<size_t>(t) * static_cast<size_t>(hidden);
+                    for (int h = 0; h < hidden; ++h) op[h] = std::fma(sp[h], sh_scale, op[h]);
+                }
+            });
+        }
+        return;
+    }
+
+    std::vector<int> cursor = exp_off;
+    std::vector<int> grouped_slots(static_cast<size_t>(total_live));
+    std::vector<int> slot_to_live(static_cast<size_t>(n_slots), -1);
+    for (int s = 0; s < n_slots; ++s) {
+        const int e = expert_ids[s];
+        if (e >= 0 && e < n_expert && exp_live[static_cast<size_t>(e)]) {
+            const int dst = cursor[static_cast<size_t>(e)]++;
+            grouped_slots[static_cast<size_t>(dst)] = s;
+            slot_to_live[static_cast<size_t>(s)] = dst;
+        }
+    }
+
+    // Compact output buffer sized only to live CPU slots (reusing thread_local buffers to avoid decode heap churn).
+    thread_local std::vector<float> tl_dn_live;
+    tl_dn_live.resize(static_cast<size_t>(total_live) * static_cast<size_t>(hidden));
+    float* dn_live = tl_dn_live.data();
+    const int n_active = static_cast<int>(active_experts.size());
+
+    // Decode / small-active path (e.g. 1..7 overflow experts on 12 GB GPUs): stripe rows across all CPU pool
+    // threads instead of pinning 1 entire expert onto 1 single thread (~4-6x lower decode overflow latency).
+    if (n_active < 8 && total_live <= 64) {
+        thread_local std::vector<int8_t> tl_xq_all;
+        thread_local std::vector<float> tl_xs_all;
+        thread_local std::vector<float> tl_gu_all;
+        thread_local std::vector<int8_t> tl_hq_all;
+        thread_local std::vector<float> tl_hs_all;
+        // Use max scale-group count across all possible bucket modes (Group128 vs Group256).
+        const int dn_ngrp_stride = std::max(1, inter / kBlockK);
+        tl_xq_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(hidden));
+        tl_xs_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(gu_ngrp));
+        tl_gu_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(gu_rows));
+        tl_hq_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(inter));
+        tl_hs_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(dn_ngrp_stride));
+        // Bind raw pointers on the caller thread before parallel_for (capturing thread_local vectors by [&]
+        // resolves to each worker thread's empty TLS instance).
+        int8_t* const xq_all = tl_xq_all.data();
+        float* const xs_all = tl_xs_all.data();
+        float* const gu_all = tl_gu_all.data();
+        int8_t* const hq_all = tl_hq_all.data();
+        float* const hs_all = tl_hs_all.data();
+        for (int i = 0; i < total_live; ++i) {
+            const int tok = grouped_slots[static_cast<size_t>(i)] / top_k;
+            std::memcpy(xq_all + static_cast<size_t>(i) * static_cast<size_t>(hidden),
+                        xq + static_cast<size_t>(tok) * static_cast<size_t>(hidden), static_cast<size_t>(hidden));
+            std::memcpy(xs_all + static_cast<size_t>(i) * static_cast<size_t>(gu_ngrp),
+                        xs + static_cast<size_t>(tok) * static_cast<size_t>(gu_ngrp),
+                        static_cast<size_t>(gu_ngrp) * sizeof(float));
+        }
+        constexpr int kStripeRows = 128;  // 8 x 16-row trellis tiles per task
+        const int gu_stripes = (gu_rows + kStripeRows - 1) / kStripeRows;
+        IqrCpuPool::get().parallel_for(n_active * gu_stripes, [&](int task) {
+            const int ai = task / gu_stripes;
+            const int si = task - ai * gu_stripes;
+            const int e = active_experts[static_cast<size_t>(ai)];
+            const int off0 = exp_off[static_cast<size_t>(e)];
+            const int cnt = exp_cnt[static_cast<size_t>(e)];
+            const int r0 = si * kStripeRows;
+            const int r1 = std::min(gu_rows, r0 + kStripeRows);
+            cpu::gemm_rows(gu_w[static_cast<size_t>(e)],
+                           xq_all + static_cast<size_t>(off0) * static_cast<size_t>(hidden),
+                           xs_all + static_cast<size_t>(off0) * static_cast<size_t>(gu_ngrp), cnt, r0, r1,
+                           gu_all + static_cast<size_t>(off0) * static_cast<size_t>(gu_rows), gu_rows, false);
+        });
+        for (int ai = 0; ai < n_active; ++ai) {
+            const int e = active_experts[static_cast<size_t>(ai)];
+            const int off0 = exp_off[static_cast<size_t>(e)];
+            const int cnt = exp_cnt[static_cast<size_t>(e)];
+            const WeightDev& dw = dn_w[static_cast<size_t>(e)];
+            const ActScaleMode dn_sm = act_scale_mode_for(dw.form);
+            moe_gated_had_quant_impl<false>(
+                gu_all + static_cast<size_t>(off0) * static_cast<size_t>(gu_rows), gu_rows, cnt, inter, act,
+                dw.form.rotated, dn_sm, hq_all + static_cast<size_t>(off0) * static_cast<size_t>(inter),
+                hs_all + static_cast<size_t>(off0) * static_cast<size_t>(dn_ngrp_stride), nullptr, 0, nullptr,
+                nullptr);
+        }
+        const int dn_stripes = (hidden + kStripeRows - 1) / kStripeRows;
+        IqrCpuPool::get().parallel_for(n_active * dn_stripes, [&](int task) {
+            const int ai = task / dn_stripes;
+            const int si = task - ai * dn_stripes;
+            const int e = active_experts[static_cast<size_t>(ai)];
+            const int off0 = exp_off[static_cast<size_t>(e)];
+            const int cnt = exp_cnt[static_cast<size_t>(e)];
+            const WeightDev& dw = dn_w[static_cast<size_t>(e)];
+            const int r0 = si * kStripeRows;
+            const int r1 = std::min(hidden, r0 + kStripeRows);
+            cpu::gemm_rows(dw, hq_all + static_cast<size_t>(off0) * static_cast<size_t>(inter),
+                           hs_all + static_cast<size_t>(off0) * static_cast<size_t>(dn_ngrp_stride), cnt, r0, r1,
+                           dn_live + static_cast<size_t>(off0) * static_cast<size_t>(hidden), hidden, false);
+        });
+    } else {
+        IqrCpuPool::get().parallel_for(n_active, [&](int ai) {
+            const int e = active_experts[static_cast<size_t>(ai)];
+            const int off0 = exp_off[static_cast<size_t>(e)];
+            const int cnt = exp_cnt[static_cast<size_t>(e)];
+            const WeightDev& gw = gu_w[static_cast<size_t>(e)];
+            const WeightDev& dw = dn_w[static_cast<size_t>(e)];
+            const ActScaleMode dn_sm = act_scale_mode_for(dw.form);
+            const int dn_ngrp = scale_groups(inter, dn_sm);
+
+            thread_local std::vector<int8_t> tl_xq;
+            thread_local std::vector<float> tl_xs;
+            thread_local std::vector<float> tl_gu;
+            thread_local std::vector<int8_t> tl_hq;
+            thread_local std::vector<float> tl_hs;
+
+            tl_xq.resize(static_cast<size_t>(cnt) * static_cast<size_t>(hidden));
+            tl_xs.resize(static_cast<size_t>(cnt) * static_cast<size_t>(gu_ngrp));
+            tl_gu.resize(static_cast<size_t>(cnt) * static_cast<size_t>(gu_rows));
+            tl_hq.resize(static_cast<size_t>(cnt) * static_cast<size_t>(inter));
+            tl_hs.resize(static_cast<size_t>(cnt) * static_cast<size_t>(dn_ngrp));
+
+            for (int i = 0; i < cnt; ++i) {
+                const int tok = grouped_slots[static_cast<size_t>(off0 + i)] / top_k;
+                std::memcpy(tl_xq.data() + static_cast<size_t>(i) * static_cast<size_t>(hidden),
+                            xq + static_cast<size_t>(tok) * static_cast<size_t>(hidden), static_cast<size_t>(hidden));
+                std::memcpy(tl_xs.data() + static_cast<size_t>(i) * static_cast<size_t>(gu_ngrp),
+                            xs + static_cast<size_t>(tok) * static_cast<size_t>(gu_ngrp),
+                            static_cast<size_t>(gu_ngrp) * sizeof(float));
+            }
+
+            cpu::gemm(gw, tl_xq.data(), tl_xs.data(), cnt, tl_gu.data(), gu_rows, false);
+            moe_gated_had_quant_impl<false>(tl_gu.data(), gu_rows, cnt, inter, act, dw.form.rotated, dn_sm,
+                                            tl_hq.data(), tl_hs.data(), nullptr, 0, nullptr, nullptr);
+            cpu::gemm(dw, tl_hq.data(), tl_hs.data(), cnt,
+                      dn_live + static_cast<size_t>(off0) * static_cast<size_t>(hidden), hidden, false);
+        });
+    }
+
+    // Parallel race-free token combine in exact slot order (k = 0..top_k-1).
+    const int block_t = std::max(1, (T + 63) / 64);
+    const int n_blocks = (T + block_t - 1) / block_t;
+    IqrCpuPool::get().parallel_for(n_blocks, [&](int bi) {
+        const int t0 = bi * block_t;
+        const int t1 = std::min(T, t0 + block_t);
+        for (int t = t0; t < t1; ++t) {
+            float* op = out + static_cast<size_t>(t) * static_cast<size_t>(ld_out);
+            if (!add_out) std::memset(op, 0, static_cast<size_t>(hidden) * sizeof(float));
+            for (int k = 0; k < top_k; ++k) {
+                const int s = t * top_k + k;
+                const int live_idx = slot_to_live[static_cast<size_t>(s)];
+                if (live_idx < 0) continue;
+                const float rw = router_w[s];
+                const float* dp = dn_live + static_cast<size_t>(live_idx) * static_cast<size_t>(hidden);
+                for (int h = 0; h < hidden; ++h) op[h] = std::fma(dp[h], rw, op[h]);
+            }
+            if (shared != nullptr) {
+                const float sh_scale = shared_gate ? (1.0f / (1.0f + std::exp(-shared_gate[t]))) : 1.0f;
+                const float* sp = shared + static_cast<size_t>(t) * static_cast<size_t>(hidden);
+                for (int h = 0; h < hidden; ++h) op[h] = std::fma(sp[h], sh_scale, op[h]);
+            }
+        }
+    });
 }
 
 void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
@@ -746,24 +1035,32 @@ void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpert
     const int ngrp = scale_groups(hidden, sm);
     std::vector<int8_t> xq(static_cast<size_t>(T) * static_cast<size_t>(hidden));
     std::vector<float> xs(static_cast<size_t>(T) * static_cast<size_t>(ngrp));
-    if (gu.mat.form.rotated) {
-        cpu::had_quant_act_i8(x, ldx, T, hidden, xq.data(), xs.data(), sm);
-    } else {
-        const int grp = (sm == ActScaleMode::Group256) ? 256 : kBlockK;
-        for (int t = 0; t < T; ++t) {
-            const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(ldx);
-            int8_t* qr = xq.data() + static_cast<size_t>(t) * static_cast<size_t>(hidden);
-            float* sr = xs.data() + static_cast<size_t>(t) * static_cast<size_t>(ngrp);
-            for (int g = 0; g < ngrp; ++g) {
-                float amax = 0.0f;
-                for (int i = 0; i < grp; ++i) amax = std::max(amax, std::fabs(xr[g * grp + i]));
-                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
-                const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
-                sr[g] = sc;
-                for (int i = 0; i < grp; ++i) qr[g * grp + i] = quant_i8_rne(xr[g * grp + i] * inv);
+    const int block_t = std::max(1, (T + 31) / 32);
+    const int n_blocks = (T + block_t - 1) / block_t;
+    IqrCpuPool::get().parallel_for(n_blocks, [&](int bi) {
+        const int t0 = bi * block_t;
+        const int cnt = std::min(T, t0 + block_t) - t0;
+        if (gu.mat.form.rotated) {
+            cpu::had_quant_act_i8(x + static_cast<size_t>(t0) * static_cast<size_t>(ldx), ldx, cnt, hidden,
+                                  xq.data() + static_cast<size_t>(t0) * static_cast<size_t>(hidden),
+                                  xs.data() + static_cast<size_t>(t0) * static_cast<size_t>(ngrp), sm);
+        } else {
+            const int grp = (sm == ActScaleMode::Group256) ? 256 : kBlockK;
+            for (int t = t0; t < t0 + cnt; ++t) {
+                const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(ldx);
+                int8_t* qr = xq.data() + static_cast<size_t>(t) * static_cast<size_t>(hidden);
+                float* sr = xs.data() + static_cast<size_t>(t) * static_cast<size_t>(ngrp);
+                for (int g = 0; g < ngrp; ++g) {
+                    float amax = 0.0f;
+                    for (int i = 0; i < grp; ++i) amax = std::max(amax, std::fabs(xr[g * grp + i]));
+                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                    const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                    sr[g] = sc;
+                    for (int i = 0; i < grp; ++i) qr[g * grp + i] = quant_i8_rne(xr[g * grp + i] * inv);
+                }
             }
         }
-    }
+    });
     moe_ffn_from_i8_multi(gu_buckets, n_gu, dn_buckets, n_dn, xq.data(), xs.data(), expert_ids, router_w, T, top_k,
                           act, out, ld_out, shared, shared_gate, add_out, live_res_slot, live_fallback);
 }

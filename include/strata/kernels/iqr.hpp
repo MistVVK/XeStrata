@@ -255,11 +255,13 @@ bool mma_usable(void* stream);
 /// 0=DP4a, 1=Intel XMX16, 2=Intel XMX8, 3=AMD WMMA, 4=NVIDIA sm_80+ mma_s8, 5=joint_matrix 16x16x16.
 int mma_backend_kind(void* stream);
 
-/// Fused fwht128 + int8 activation quantization (FP32 or BF16 input).
+/// Fused fwht128 + int8 activation quantization (FP32, BF16, or FP16 input).
 void had_quant_act_i8(const float* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
                       void* stream);
 void had_quant_act_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
                            void* stream);
+void had_quant_act_i8_f16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
+                          void* stream, bool rotated = true);
 
 /// Fused (optional residual add) + RMSNorm((w + wadd)) + fwht128 + int8 activation quantization.
 void rmsnorm_had_quant_i8(const float* x, float* residual_inout, const float* norm_w, int M, int K, float eps,
@@ -317,6 +319,10 @@ void logits_vocab_bf16(const VheadDev& head, const uint16_t* x, int64_t ldx, int
 /// Unrotated int8 lm_head (IQ6R-L..IQ8R): Y[M, N] = X[M, K] @ W_i8[N, K]^T.
 void logits_i8(const WeightDev& head_i8, const float* x, int64_t ldx, int M, float* logits, int64_t ld_logits,
                void* stream);
+/// Indexed unrotated int8 lm_head for DraftHeadSketch candidate verification:
+/// out[i] = dot(W_i8[vocab_map ? vocab_map[cand[i]] : cand[i]], x) for i in [0, n_cand).
+void logits_i8_indexed(const WeightDev& head_i8, const float* x, const int32_t* cand, const int32_t* vocab_map,
+                       int n_cand, float* out, void* stream);
 
 /// Embedding lookup from canonical row-major IQR table (TrellisLut, TrellisMad, SignedI8, ScalarTable, Zero).
 /// Applies inverse unnormalized fwht128 when `embed_canonical.form.rotated` is true.
@@ -350,6 +356,9 @@ void dequant_row_i8(const WeightDev& w, int row, int8_t* out_i8);
 
 /// CPU GEMM over a repacked WeightDev (bit-exact integer dots per 128/256 group, matching GPU).
 void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, bool add = false);
+/// Row-range variant of `cpu::gemm` for multi-core row striping over `[r0, r1)` (`0 <= r0 <= r1 <= w.rows`).
+void gemm_rows(const WeightDev& w, const int8_t* xq, const float* xs, int M, int r0, int r1, float* y, int64_t ldy,
+               bool add = false);
 void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y, int64_t ldy);
 
 /// Direct CPU oracle GEMM from canonical .rad planes (no repacking required).

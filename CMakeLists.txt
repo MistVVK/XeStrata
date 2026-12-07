@@ -2203,6 +2203,7 @@ set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/canon_expert.cpp
 # dispatch file to know whether the VNNI copy exists to be reached.
 set_property(SOURCE src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp src/kernels/cpu/i8_gemm_avx512.cpp
              src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp src/quant/sk_codecs.cpp
+             src/kernels/cpu/iqr_cpu.cpp
              APPEND PROPERTY
              COMPILE_DEFINITIONS ${_strata_avxvnni})
 # AVX-VNNI-INT8 (Arrow Lake, Lunar Lake and later): the int8 product's vpdpbssd copy (i8_gemm_rows.inl), in functions
@@ -2219,7 +2220,8 @@ int main() {
 ]=] STRATA_HAVE_AVXVNNIINT8_INTRINSICS)
 unset(CMAKE_REQUIRED_FLAGS)
 if(STRATA_HAVE_AVXVNNIINT8_INTRINSICS)
-  set_property(SOURCE src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp APPEND PROPERTY
+  set_property(SOURCE src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp src/kernels/cpu/iqr_cpu.cpp
+               APPEND PROPERTY
                COMPILE_DEFINITIONS STRATA_AVXVNNIINT8=1)
 endif()
 find_package(Threads REQUIRED)
