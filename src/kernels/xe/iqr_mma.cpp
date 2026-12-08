@@ -3341,12 +3341,14 @@ struct IqrWmPrefillKernel {
     static constexpr int BM = NT * 16;
 #if defined(__GFX12__)
     static constexpr int kTrLd = 34;
+    static constexpr int kSaLd = 136;
 #else
     static constexpr int kTrLd = 36;
+    static constexpr int kSaLd = 144;
 #endif
     static constexpr int kTrDwords = 16 * kTrLd;
     static constexpr int kTrBytes = 4 * 16 * 36 * 4;
-    static constexpr int kSaBytes = BM * kBlockK * (VHEAD ? 2 : 1);
+    static constexpr int kSaBytes = BM * 144 * (VHEAD ? 2 : 1);
     static constexpr int kLocal = kSaBytes + kTrBytes;
     MmaArgs a;
 
@@ -3380,7 +3382,7 @@ struct IqrWmPrefillKernel {
 
         auto* base_u8 = a.lm.template get_multi_ptr<sycl::access::decorated::no>().get();
         auto* sA_hi = reinterpret_cast<int8_t*>(base_u8);
-        auto* sA_lo = sA_hi + (VHEAD ? (BM * kBlockK) : 0);
+        auto* sA_lo = sA_hi + (VHEAD ? (BM * kSaLd) : 0);
         auto* s_tr = reinterpret_cast<uint32_t*>(base_u8 + kSaBytes) + static_cast<size_t>(sgid) * kTrDwords;
 
         float acc[NT][8] = {};
@@ -3399,7 +3401,9 @@ struct IqrWmPrefillKernel {
                         ? *reinterpret_cast<const u32x4*>(src_x + static_cast<size_t>(tok) * static_cast<size_t>(a.c.K) +
                                                           k0 + static_cast<size_t>(c16) * 16u)
                         : u32x4{0u, 0u, 0u, 0u};
-                *reinterpret_cast<u32x4*>(dst + static_cast<size_t>(rr * kBlockK + c16 * 16)) = v;
+                auto* d2 = reinterpret_cast<u32x2*>(dst + static_cast<size_t>(rr * kSaLd + c16 * 16));
+                d2[0] = u32x2{v[0], v[1]};
+                d2[1] = u32x2{v[2], v[3]};
             }
         };
 
@@ -3429,11 +3433,11 @@ struct IqrWmPrefillKernel {
                     for (int nt = 0; nt < NT; ++nt) {
                         const int rr = nt * 16 + lo;
                         const s8f af =
-                            *reinterpret_cast<const s8f*>(sA_hi + static_cast<size_t>(rr * kBlockK + 16 * p + 8 * hi));
+                            *reinterpret_cast<const s8f*>(sA_hi + static_cast<size_t>(rr * kSaLd + 16 * p + 8 * hi));
                         ch[nt] = xe::wmma::mad_s8(af, bf, ch[nt]);
                         if constexpr (VHEAD) {
                             const s8f afl = *reinterpret_cast<const s8f*>(
-                                sA_lo + static_cast<size_t>(rr * kBlockK + 16 * p + 8 * hi));
+                                sA_lo + static_cast<size_t>(rr * kSaLd + 16 * p + 8 * hi));
                             cl[nt] = xe::wmma::mad_s8(afl, bf, cl[nt]);
                         }
                     }
@@ -3443,11 +3447,11 @@ struct IqrWmPrefillKernel {
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
                         const int rr = nt * 16 + lo;
-                        const s8f af = *reinterpret_cast<const s8f*>(sA_hi + static_cast<size_t>(rr * kBlockK + 16 * p));
+                        const s8f af = *reinterpret_cast<const s8f*>(sA_hi + static_cast<size_t>(rr * kSaLd + 16 * p));
                         ch[nt] = xe::wmma::mad_s8(af, bf, ch[nt]);
                         if constexpr (VHEAD) {
                             const s8f afl =
-                                *reinterpret_cast<const s8f*>(sA_lo + static_cast<size_t>(rr * kBlockK + 16 * p));
+                                *reinterpret_cast<const s8f*>(sA_lo + static_cast<size_t>(rr * kSaLd + 16 * p));
                             cl[nt] = xe::wmma::mad_s8(afl, bf, cl[nt]);
                         }
                     }
@@ -3504,8 +3508,8 @@ struct IqrWmI8GemmKernel {
     [[maybe_unused]] static constexpr int kSaBytes = BM * kBkLd;
     [[maybe_unused]] static constexpr int kSbBytes = BN * kBkLd;
     [[maybe_unused]] static constexpr int kStageBytes = kSaBytes + kSbBytes;
-    [[maybe_unused]] static constexpr int kXsBytes = BM * 4;
-    static constexpr int kLocal = 2 * (BM + BN) * 80 + kXsBytes;  // 30976 B (host/device upper bound, fits 2 WGs/CU)
+    [[maybe_unused]] static constexpr int kXsBytes = 2 * BM * 4;
+    static constexpr int kLocal = 2 * (BM + BN) * 80 + kXsBytes;  // 31232 B (host/device upper bound, fits 2 WGs/CU)
     MmaArgs a_in;
     const int8_t* w8_in;
     std::conditional_t<Paired, PairSide, EmptyPair> pr{};
@@ -3582,6 +3586,8 @@ struct IqrWmI8GemmKernel {
         };
 
         const uint32_t n_steps = a.c.nkb * 2u;
+        const bool row_only_scale =
+            (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32) && a.c.scale2 == nullptr);
         u32x4 av, bv0, bv1;
         load_step_regs(0u, av, bv0, bv1);
         store_step_lds(0, av, bv0, bv1);
@@ -3621,20 +3627,38 @@ struct IqrWmI8GemmKernel {
 
             if ((step & 1u) == 1u) {
                 const uint32_t kb = step >> 1;
-                const float ws0 = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
-                const float ws1 = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
+                const float* xs_cur = s_xs + static_cast<size_t>(kb & 1u) * BM;
+                if (row_only_scale) {
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
+                    for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        const int r_loc = wm * 32 + mt * 16 + xe::wmma::row_of(hi, e);
-                        const float as = s_xs[r_loc];
-                        acc[mt][0][e] = sycl::fma(static_cast<float>(ci[mt][0][e]), ws0 * as, acc[mt][0][e]);
-                        acc[mt][1][e] = sycl::fma(static_cast<float>(ci[mt][1][e]), ws1 * as, acc[mt][1][e]);
+                        for (int e = 0; e < 8; ++e) {
+                            const int r_loc = wm * 32 + mt * 16 + xe::wmma::row_of(hi, e);
+                            const float as = xs_cur[r_loc];
+                            acc[mt][0][e] = sycl::fma(static_cast<float>(ci[mt][0][e]), as, acc[mt][0][e]);
+                            acc[mt][1][e] = sycl::fma(static_cast<float>(ci[mt][1][e]), as, acc[mt][1][e]);
+                        }
+                        if (has_next) {
+                            ci[mt][0] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
+                            ci[mt][1] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
+                        }
                     }
-                    if (has_next) {
-                        ci[mt][0] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
-                        ci[mt][1] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
+                } else {
+                    const float ws0 = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
+                    const float ws1 = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const int r_loc = wm * 32 + mt * 16 + xe::wmma::row_of(hi, e);
+                            const float as = xs_cur[r_loc];
+                            acc[mt][0][e] = sycl::fma(static_cast<float>(ci[mt][0][e]), ws0 * as, acc[mt][0][e]);
+                            acc[mt][1][e] = sycl::fma(static_cast<float>(ci[mt][1][e]), ws1 * as, acc[mt][1][e]);
+                        }
+                        if (has_next) {
+                            ci[mt][0] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
+                            ci[mt][1] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
+                        }
                     }
                 }
             }
@@ -3642,8 +3666,10 @@ struct IqrWmI8GemmKernel {
             if (has_next) {
                 store_step_lds(nxt, av, bv0, bv1);
                 if ((step & 1u) == 1u && lid < BM) {
+                    const uint32_t kb_nxt = (step + 1u) >> 1;
                     const int t_xs = t_base + lid;
-                    s_xs[lid] = (t_xs < a.M) ? eval_act_scale(a, t_xs, (step + 1u) >> 1) : 0.0f;
+                    s_xs[static_cast<size_t>(kb_nxt & 1u) * BM + lid] =
+                        (t_xs < a.M) ? eval_act_scale(a, t_xs, kb_nxt) : 0.0f;
                 }
                 sycl::group_barrier(grp);
             }
@@ -3680,7 +3706,9 @@ struct IqrWmFusedGemmKernel {
 #endif
     [[maybe_unused]] static constexpr int kBkLdU32 = kBkLd / 4;
     [[maybe_unused]] static constexpr int kSaBytes = BM * kBkLd;
-    static constexpr int kLocal = (BM + BN) * 144;       // 27648 B upper bound (2 WGs/CU in 64 KiB LDS)
+    [[maybe_unused]] static constexpr int kSbBytes = BN * kBkLd;
+    [[maybe_unused]] static constexpr int kXsBytes = BM * 4;
+    static constexpr int kLocal = (BM + BN) * 144 + kXsBytes;  // 27904 B upper bound (2 WGs/CU in 64 KiB LDS)
     MmaArgs a_in;
     std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
@@ -3711,6 +3739,7 @@ struct IqrWmFusedGemmKernel {
         auto* sA = reinterpret_cast<int8_t*>(base_u8);
         auto* sB = sA + kSaBytes;
         auto* sB_u32 = reinterpret_cast<uint32_t*>(sB);
+        auto* s_xs = reinterpret_cast<float*>(base_u8 + kSaBytes + kSbBytes);
 
         float acc[2][2][8] = {};
         using s8f = xe::wmma::s8f;
@@ -3756,6 +3785,10 @@ struct IqrWmFusedGemmKernel {
                     : u32x4{0u, 0u, 0u, 0u};
             store16(sA + static_cast<size_t>(ld_r0 * kBkLd + ld_c16 * 16), av0);
             store16(sA + static_cast<size_t>(ld_r1 * kBkLd + ld_c16 * 16), av1);
+            if (lid < BM) {
+                const int t_xs = t_base + lid;
+                s_xs[lid] = (t_xs < a.M) ? eval_act_scale(a, t_xs, kb) : 0.0f;
+            }
 
             if (w_live) {
                 uint32_t cw[4][RawUnit<B, true>::NW];
@@ -3814,12 +3847,10 @@ struct IqrWmFusedGemmKernel {
                 for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        const int tok = t_base + wm * 32 + mt * 16 + xe::wmma::row_of(hi, e);
-                        if (tok < a.M) {
-                            const float as = a.xs[static_cast<size_t>(tok) * static_cast<size_t>(a.c.nkb) + kb];
-                            acc[mt][0][e] = sycl::fma(static_cast<float>(ci[mt][0][e]), as, acc[mt][0][e]);
-                            acc[mt][1][e] = sycl::fma(static_cast<float>(ci[mt][1][e]), as, acc[mt][1][e]);
-                        }
+                        const int r_loc = wm * 32 + mt * 16 + xe::wmma::row_of(hi, e);
+                        const float as = s_xs[r_loc];
+                        acc[mt][0][e] = sycl::fma(static_cast<float>(ci[mt][0][e]), as, acc[mt][0][e]);
+                        acc[mt][1][e] = sycl::fma(static_cast<float>(ci[mt][1][e]), as, acc[mt][1][e]);
                     }
                 }
             } else {
@@ -3829,12 +3860,10 @@ struct IqrWmFusedGemmKernel {
                 for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        const int tok = t_base + wm * 32 + mt * 16 + xe::wmma::row_of(hi, e);
-                        if (tok < a.M) {
-                            const float as = eval_act_scale(a, tok, kb);
-                            acc[mt][0][e] = sycl::fma(static_cast<float>(ci[mt][0][e]), ws0 * as, acc[mt][0][e]);
-                            acc[mt][1][e] = sycl::fma(static_cast<float>(ci[mt][1][e]), ws1 * as, acc[mt][1][e]);
-                        }
+                        const int r_loc = wm * 32 + mt * 16 + xe::wmma::row_of(hi, e);
+                        const float as = s_xs[r_loc];
+                        acc[mt][0][e] = sycl::fma(static_cast<float>(ci[mt][0][e]), ws0 * as, acc[mt][0][e]);
+                        acc[mt][1][e] = sycl::fma(static_cast<float>(ci[mt][1][e]), ws1 * as, acc[mt][1][e]);
                     }
                 }
             }
