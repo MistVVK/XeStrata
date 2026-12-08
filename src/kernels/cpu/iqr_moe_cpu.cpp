@@ -5,6 +5,7 @@
 // oracle (written after radiance's libref/ref_moe.cpp), and low-VRAM CPU expert offload routines.
 
 #include "strata/kernels/iqr_moe.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
@@ -16,7 +17,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 #include <mutex>
 #include <set>
 #include <thread>
@@ -26,8 +29,21 @@
 #include <sched.h>
 #endif
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#define STRATA_IQR_MOE_AVX2_SIMD 1
+#define STRATA_IQR_MOE_AVX2_FN __attribute__((target("avx2,fma")))
+#else
+#define STRATA_IQR_MOE_AVX2_SIMD 0
+#endif
+
 namespace strata::kernels::iqr {
 namespace {
+
+inline void cpu_spin_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+}
 
 std::vector<int> detect_iqr_cpu_cores() noexcept {
     size_t target = 0;
@@ -104,24 +120,24 @@ public:
         fn_ = &fn;
         count_ = count;
         next_.store(0, std::memory_order_relaxed);
-        const int active = std::min(static_cast<int>(workers_.size()), count - 1);
-        active_.store(active, std::memory_order_relaxed);
         done_.store(0, std::memory_order_relaxed);
-        gen_.fetch_add(1, std::memory_order_release);
-        if (sleeping_.load(std::memory_order_acquire) > 0) {
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
         }
 
         // Calling thread participates in draining the work queue.
         for (;;) {
+            if (next_.load(std::memory_order_relaxed) >= count) break;
             const int i = next_.fetch_add(1, std::memory_order_relaxed);
             if (i >= count) break;
             fn(i);
         }
 
-        while (done_.load(std::memory_order_acquire) < active) {
-            _mm_pause();
+        const int n_workers = static_cast<int>(workers_.size());
+        while (done_.load(std::memory_order_acquire) < n_workers) {
+            cpu_spin_pause();
         }
         fn_ = nullptr;
         busy_.store(false, std::memory_order_release);
@@ -159,7 +175,7 @@ private:
         workers_.reserve(worker_cpus.size());
         for (size_t tid = 0; tid < worker_cpus.size(); ++tid) {
             const int pin_cpu = worker_cpus[tid];
-            workers_.emplace_back([this, tid, pin_cpu] {
+            workers_.emplace_back([this, pin_cpu] {
 #if defined(__linux__)
                 if (pin_cpu >= 0 && pin_cpu < CPU_SETSIZE) {
                     cpu_set_t mask;
@@ -175,39 +191,37 @@ private:
                     uint64_t g = gen_.load(std::memory_order_acquire);
                     if (g == seen) {
                         for (uint32_t sp = 0; sp < kSpinIters; ++sp) {
-                            _mm_pause();
+                            cpu_spin_pause();
                             g = gen_.load(std::memory_order_acquire);
                             if (g != seen || stop_.load(std::memory_order_relaxed)) break;
                         }
                     }
                     if (g == seen) {
                         if (stop_.load(std::memory_order_acquire)) return;
-                        sleeping_.fetch_add(1, std::memory_order_acq_rel);
+                        sleeping_.fetch_add(1, std::memory_order_seq_cst);
                         std::unique_lock<std::mutex> lk(mu_);
                         cv_.wait(lk, [&] {
                             return stop_.load(std::memory_order_acquire) ||
-                                   gen_.load(std::memory_order_acquire) != seen;
+                                   gen_.load(std::memory_order_seq_cst) != seen;
                         });
                         lk.unlock();
-                        sleeping_.fetch_sub(1, std::memory_order_acq_rel);
+                        sleeping_.fetch_sub(1, std::memory_order_seq_cst);
                         if (stop_.load(std::memory_order_acquire)) return;
                         g = gen_.load(std::memory_order_acquire);
                     }
                     if (stop_.load(std::memory_order_acquire)) return;
                     seen = g;
-                    const int act = active_.load(std::memory_order_relaxed);
-                    if (static_cast<int>(tid) < act) {
-                        const std::function<void(int)>* fn = fn_;
-                        const int count = count_;
-                        if (fn != nullptr) {
-                            for (;;) {
-                                const int i = next_.fetch_add(1, std::memory_order_relaxed);
-                                if (i >= count) break;
-                                (*fn)(i);
-                            }
+                    const std::function<void(int)>* fn = fn_;
+                    const int count = count_;
+                    if (fn != nullptr) {
+                        for (;;) {
+                            if (next_.load(std::memory_order_relaxed) >= count) break;
+                            const int i = next_.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= count) break;
+                            (*fn)(i);
                         }
-                        done_.fetch_add(1, std::memory_order_release);
                     }
+                    done_.fetch_add(1, std::memory_order_release);
                 }
             });
         }
@@ -231,7 +245,6 @@ private:
     alignas(64) std::atomic<int> next_{0};
     alignas(64) std::atomic<int> done_{0};
     alignas(64) std::atomic<int> sleeping_{0};
-    std::atomic<int> active_{0};
     std::atomic<bool> busy_{false};
     std::atomic<bool> stop_{false};
     const std::function<void(int)>* fn_ = nullptr;
@@ -372,6 +385,8 @@ void moe_gemm_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const flo
     const int K = w.mat.cols;
     const int ngrp = scale_groups(K, act_scale_mode_for(w.mat.form));
     const int div = route.tok_div > 0 ? route.tok_div : std::max(1, route.top_k);
+    thread_local std::vector<int8_t> tl_xq;
+    thread_local std::vector<float> tl_xs;
 
     for (int e = 0; e < w.n_expert; ++e) {
         const int rs = std::clamp(route.expert_off[e], 0, route.n_slots);
@@ -384,13 +399,53 @@ void moe_gemm_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const flo
             }
             continue;
         }
+        const int cnt = re - rs;
+        if (route.a_sorted) {
+            const int8_t* xr = xq + static_cast<size_t>(rs) * static_cast<size_t>(K);
+            const float* xsr = xs + static_cast<size_t>(rs) * static_cast<size_t>(ngrp);
+            if constexpr (BF16_OUT) {
+                cpu::gemm_bf16(wd, xr, xsr, cnt,
+                               static_cast<uint16_t*>(y) + static_cast<size_t>(rs) * static_cast<size_t>(ldy), ldy);
+            } else {
+                cpu::gemm(wd, xr, xsr, cnt, static_cast<float*>(y) + static_cast<size_t>(rs) * static_cast<size_t>(ldy),
+                          ldy, false);
+            }
+            continue;
+        }
+        bool any_neg = false;
+        for (int r = rs; r < re; ++r) {
+            if (route.sorted_slots[r] < 0) {
+                any_neg = true;
+                break;
+            }
+        }
+        if (!any_neg && cnt >= 2) {
+            tl_xq.resize(static_cast<size_t>(cnt) * static_cast<size_t>(K));
+            tl_xs.resize(static_cast<size_t>(cnt) * static_cast<size_t>(ngrp));
+            for (int i = 0; i < cnt; ++i) {
+                const int tok = route.sorted_slots[rs + i] / div;
+                std::memcpy(tl_xq.data() + static_cast<size_t>(i) * static_cast<size_t>(K),
+                            xq + static_cast<size_t>(tok) * static_cast<size_t>(K), static_cast<size_t>(K));
+                std::memcpy(tl_xs.data() + static_cast<size_t>(i) * static_cast<size_t>(ngrp),
+                            xs + static_cast<size_t>(tok) * static_cast<size_t>(ngrp),
+                            static_cast<size_t>(ngrp) * sizeof(float));
+            }
+            if constexpr (BF16_OUT) {
+                cpu::gemm_bf16(wd, tl_xq.data(), tl_xs.data(), cnt,
+                               static_cast<uint16_t*>(y) + static_cast<size_t>(rs) * static_cast<size_t>(ldy), ldy);
+            } else {
+                cpu::gemm(wd, tl_xq.data(), tl_xs.data(), cnt,
+                          static_cast<float*>(y) + static_cast<size_t>(rs) * static_cast<size_t>(ldy), ldy, false);
+            }
+            continue;
+        }
         for (int r = rs; r < re; ++r) {
             const int32_t sl = route.sorted_slots[r];
-            if (!route.a_sorted && sl < 0) {
+            if (sl < 0) {
                 store_zero_row<BF16_OUT>(y, ldy, r, w.mat.rows);
                 continue;
             }
-            const int tok = route.a_sorted ? r : (sl / div);
+            const int tok = sl / div;
             const int8_t* xr = xq + static_cast<size_t>(tok) * static_cast<size_t>(K);
             const float* xsr = xs + static_cast<size_t>(tok) * static_cast<size_t>(ngrp);
             if constexpr (BF16_OUT) {
@@ -406,6 +461,268 @@ void moe_gemm_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const flo
     for (int r = live; r < route.n_slots; ++r) store_zero_row<BF16_OUT>(y, ldy, r, w.mat.rows);
 }
 
+#if STRATA_IQR_MOE_AVX2_SIMD
+
+STRATA_IQR_MOE_AVX2_FN inline __m256 fast_exp_f32_avx2(__m256 z) noexcept {
+    const __m256 vmin = _mm256_set1_ps(-88.0f);
+    const __m256 vmax = _mm256_set1_ps(88.0f);
+    z = _mm256_max_ps(_mm256_min_ps(z, vmax), vmin);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(z, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 r = _mm256_fnmadd_ps(n, ln2_lo, _mm256_fnmadd_ps(n, ln2_hi, z));
+    __m256 p = _mm256_set1_ps(1.38888889e-3f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.33333333e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.16666667e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.66666667e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256i ni = _mm256_cvtps_epi32(n);
+    const __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
+    return _mm256_mul_ps(p, pow2);
+}
+
+STRATA_IQR_MOE_AVX2_FN inline void fwht128_regs_moe_avx2(__m256 (&v)[16]) noexcept {
+    const __m256 sign_odd = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+    const __m256 sign_hi2 = _mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f);
+    const __m256 sign_hi4 = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, -0.0f, -0.0f, -0.0f, -0.0f);
+    for (int i = 0; i < 16; ++i) {
+        __m256 x = v[i];
+        x = _mm256_add_ps(_mm256_moveldup_ps(x), _mm256_xor_ps(_mm256_movehdup_ps(x), sign_odd));
+        x = _mm256_add_ps(_mm256_shuffle_ps(x, x, 0x44), _mm256_xor_ps(_mm256_shuffle_ps(x, x, 0xEE), sign_hi2));
+        x = _mm256_add_ps(_mm256_permute2f128_ps(x, x, 0x00),
+                          _mm256_xor_ps(_mm256_permute2f128_ps(x, x, 0x11), sign_hi4));
+        v[i] = x;
+    }
+    for (int i = 0; i < 16; i += 2) {
+        const __m256 a = v[i], b = v[i + 1];
+        v[i] = _mm256_add_ps(a, b);
+        v[i + 1] = _mm256_sub_ps(a, b);
+    }
+    for (int i = 0; i < 16; i += 4) {
+        for (int j = 0; j < 2; ++j) {
+            const __m256 a = v[i + j], b = v[i + j + 2];
+            v[i + j] = _mm256_add_ps(a, b);
+            v[i + j + 2] = _mm256_sub_ps(a, b);
+        }
+    }
+    for (int i = 0; i < 16; i += 8) {
+        for (int j = 0; j < 4; ++j) {
+            const __m256 a = v[i + j], b = v[i + j + 4];
+            v[i + j] = _mm256_add_ps(a, b);
+            v[i + j + 4] = _mm256_sub_ps(a, b);
+        }
+    }
+    for (int j = 0; j < 8; ++j) {
+        const __m256 a = v[j], b = v[j + 8];
+        v[j] = _mm256_add_ps(a, b);
+        v[j + 8] = _mm256_sub_ps(a, b);
+    }
+}
+
+STRATA_IQR_MOE_AVX2_FN inline float hmax_ymm_moe_ps(__m256 v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 0x55));
+    return _mm_cvtss_f32(m);
+}
+
+STRATA_IQR_MOE_AVX2_FN inline __m128i quant16_f32_to_i8_moe_avx2(__m256 a, __m256 b, __m256 vinv) noexcept {
+    const __m256i vmin = _mm256_set1_epi32(-127);
+    const __m256i vmax = _mm256_set1_epi32(127);
+    const __m256i qa = _mm256_max_epi32(_mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(a, vinv)), vmax), vmin);
+    const __m256i qb = _mm256_max_epi32(_mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(b, vinv)), vmax), vmin);
+    __m256i p16 = _mm256_packs_epi32(qa, qb);
+    p16 = _mm256_permute4x64_epi64(p16, 0xD8);
+    const __m256i p8 = _mm256_packs_epi16(p16, p16);
+    return _mm_unpacklo_epi64(_mm256_castsi256_si128(p8), _mm256_extracti128_si256(p8, 1));
+}
+
+STRATA_IQR_MOE_AVX2_FN inline void eval_moe_act_block128_avx2(const float* gp, const float* up,
+                                                              const MoeActParams& act, bool rotated,
+                                                              __m256 (&dst)[16]) noexcept {
+    const __m256 neg_zero = _mm256_set1_ps(-0.0f);
+    const __m256 v_one = _mm256_set1_ps(1.0f);
+    const __m256 v_zero = _mm256_setzero_ps();
+    if (act.kind == MoeActKind::SwiGLU && act.has_gate) {
+        for (int i = 0; i < 16; ++i) {
+            const size_t off = static_cast<size_t>(i) * 8;
+            const __m256 g = _mm256_loadu_ps(gp + off);
+            const __m256 u = _mm256_loadu_ps(up + off);
+            const __m256 sig = _mm256_div_ps(v_one, _mm256_add_ps(v_one, fast_exp_f32_avx2(_mm256_xor_ps(g, neg_zero))));
+            dst[i] = _mm256_mul_ps(_mm256_mul_ps(g, sig), u);
+        }
+    } else if (act.kind == MoeActKind::SigmoidMul && act.has_gate) {
+        for (int i = 0; i < 16; ++i) {
+            const size_t off = static_cast<size_t>(i) * 8;
+            const __m256 g = _mm256_loadu_ps(gp + off);
+            const __m256 u = _mm256_loadu_ps(up + off);
+            const __m256 sig = _mm256_div_ps(v_one, _mm256_add_ps(v_one, fast_exp_f32_avx2(_mm256_xor_ps(g, neg_zero))));
+            dst[i] = _mm256_mul_ps(sig, u);
+        }
+    } else if (act.kind == MoeActKind::ReLU2) {
+        if (!act.has_gate) {
+            for (int i = 0; i < 16; ++i) {
+                const __m256 v = _mm256_max_ps(_mm256_loadu_ps(up + static_cast<size_t>(i) * 8), v_zero);
+                dst[i] = _mm256_mul_ps(v, v);
+            }
+        } else {
+            for (int i = 0; i < 16; ++i) {
+                const size_t off = static_cast<size_t>(i) * 8;
+                const __m256 v = _mm256_max_ps(_mm256_loadu_ps(gp + off), v_zero);
+                dst[i] = _mm256_mul_ps(_mm256_mul_ps(v, v), _mm256_loadu_ps(up + off));
+            }
+        }
+    } else {
+        alignas(32) float buf[kBlockK];
+        for (int i = 0; i < kBlockK; ++i) {
+            buf[i] = cpu::eval_moe_act(act.has_gate ? gp[i] : 0.0f, up[i], act);
+        }
+        for (int i = 0; i < 16; ++i) dst[i] = _mm256_load_ps(buf + static_cast<size_t>(i) * 8);
+    }
+    if (rotated) fwht128_regs_moe_avx2(dst);
+}
+
+STRATA_IQR_MOE_AVX2_FN void moe_act_had_quant_strip_f32_avx2(const float* gate_base, int64_t ld_g, const float* up_base,
+                                                             int64_t ld_u, int n_rows, int strip_len,
+                                                             const MoeActParams& act, bool rotated, bool g256,
+                                                             int8_t* q_base, int64_t ld_q, float* s_base,
+                                                             int64_t ld_s) noexcept {
+    const int grp = g256 ? 256 : kBlockK;
+    const int ngrp = strip_len / grp;
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+
+    for (int r = 0; r < n_rows; ++r) {
+        const float* gr = gate_base ? (gate_base + static_cast<size_t>(r) * static_cast<size_t>(ld_g)) : nullptr;
+        const float* ur = up_base + static_cast<size_t>(r) * static_cast<size_t>(ld_u);
+        int8_t* qr = q_base + static_cast<size_t>(r) * static_cast<size_t>(ld_q);
+        float* sr = s_base + static_cast<size_t>(r) * static_cast<size_t>(ld_s);
+        for (int g = 0; g < ngrp; ++g) {
+            const int b0 = g * grp;
+            __m256 v0[16];
+            __m256 v1[16];
+            eval_moe_act_block128_avx2(gr ? gr + b0 : nullptr, ur + b0, act, rotated, v0);
+            __m256 am = _mm256_setzero_ps();
+            for (int i = 0; i < 16; ++i) am = _mm256_max_ps(am, _mm256_and_ps(v0[i], abs_mask));
+            if (g256) {
+                eval_moe_act_block128_avx2(gr ? gr + b0 + kBlockK : nullptr, ur + b0 + kBlockK, act, rotated, v1);
+                for (int i = 0; i < 16; ++i) am = _mm256_max_ps(am, _mm256_and_ps(v1[i], abs_mask));
+            }
+            const float amax = hmax_ymm_moe_ps(am);
+            const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+            const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+            sr[g] = sc;
+            const __m256 vinv = _mm256_set1_ps(inv);
+            for (int i = 0; i < 16; i += 2) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(qr + b0 + static_cast<size_t>(i) * 8),
+                                 quant16_f32_to_i8_moe_avx2(v0[i], v0[i + 1], vinv));
+            }
+            if (g256) {
+                for (int i = 0; i < 16; i += 2) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(qr + b0 + kBlockK + static_cast<size_t>(i) * 8),
+                                     quant16_f32_to_i8_moe_avx2(v1[i], v1[i + 1], vinv));
+                }
+            }
+        }
+    }
+}
+
+STRATA_IQR_MOE_AVX2_FN void quant_unrotated_f32_avx2(const float* x, int64_t ldx, int cnt, int K, int8_t* q, float* s,
+                                                     bool g256) noexcept {
+    const int grp = g256 ? 256 : kBlockK;
+    const int ngrp = K / grp;
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    for (int t = 0; t < cnt; ++t) {
+        const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(ldx);
+        int8_t* qr = q + static_cast<size_t>(t) * static_cast<size_t>(K);
+        float* sr = s + static_cast<size_t>(t) * static_cast<size_t>(ngrp);
+        for (int g = 0; g < ngrp; ++g) {
+            const int b0 = g * grp;
+            __m256 am = _mm256_setzero_ps();
+            for (int i = 0; i < grp; i += 8) {
+                am = _mm256_max_ps(am, _mm256_and_ps(_mm256_loadu_ps(xr + b0 + i), abs_mask));
+            }
+            const float amax = hmax_ymm_moe_ps(am);
+            const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+            const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+            sr[g] = sc;
+            const __m256 vinv = _mm256_set1_ps(inv);
+            for (int i = 0; i < grp; i += 16) {
+                const __m256 a = _mm256_loadu_ps(xr + b0 + i);
+                const __m256 b = _mm256_loadu_ps(xr + b0 + i + 8);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(qr + b0 + i), quant16_f32_to_i8_moe_avx2(a, b, vinv));
+            }
+        }
+    }
+}
+
+STRATA_IQR_MOE_AVX2_FN void fma_accum_f32_avx2(float* dst, const float* src, float w, int n) noexcept {
+    const __m256 vw = _mm256_set1_ps(w);
+    int h = 0;
+    for (; h + 32 <= n; h += 32) {
+        _mm256_storeu_ps(dst + h + 0, _mm256_fmadd_ps(_mm256_loadu_ps(src + h + 0), vw, _mm256_loadu_ps(dst + h + 0)));
+        _mm256_storeu_ps(dst + h + 8, _mm256_fmadd_ps(_mm256_loadu_ps(src + h + 8), vw, _mm256_loadu_ps(dst + h + 8)));
+        _mm256_storeu_ps(dst + h + 16, _mm256_fmadd_ps(_mm256_loadu_ps(src + h + 16), vw, _mm256_loadu_ps(dst + h + 16)));
+        _mm256_storeu_ps(dst + h + 24, _mm256_fmadd_ps(_mm256_loadu_ps(src + h + 24), vw, _mm256_loadu_ps(dst + h + 24)));
+    }
+    for (; h + 8 <= n; h += 8) {
+        _mm256_storeu_ps(dst + h, _mm256_fmadd_ps(_mm256_loadu_ps(src + h), vw, _mm256_loadu_ps(dst + h)));
+    }
+    for (; h < n; ++h) dst[h] = std::fma(src[h], w, dst[h]);
+}
+
+#endif  // STRATA_IQR_MOE_AVX2_SIMD
+
+void moe_act_had_quant_strip_f32(const float* gate_base, int64_t ld_g, const float* up_base, int64_t ld_u, int n_rows,
+                                 int strip_len, const MoeActParams& act, bool rotated, ActScaleMode scale_mode,
+                                 int8_t* q_base, int64_t ld_q, float* s_base, int64_t ld_s) {
+#if STRATA_IQR_MOE_AVX2_SIMD
+    if (scale_mode != ActScaleMode::PerRow && strata::kernels::cpu::cpu_avx2_ok()) {
+        moe_act_had_quant_strip_f32_avx2(gate_base, ld_g, up_base, ld_u, n_rows, strip_len, act, rotated,
+                                         scale_mode == ActScaleMode::Group256, q_base, ld_q, s_base, ld_s);
+        return;
+    }
+#endif
+    const int grp = (scale_mode == ActScaleMode::Group256) ? 256 : kBlockK;
+    const int ngrp = strip_len / grp;
+    float buf[256];
+    for (int r = 0; r < n_rows; ++r) {
+        const float* gr = gate_base ? (gate_base + static_cast<size_t>(r) * static_cast<size_t>(ld_g)) : nullptr;
+        const float* ur = up_base + static_cast<size_t>(r) * static_cast<size_t>(ld_u);
+        int8_t* qr = q_base + static_cast<size_t>(r) * static_cast<size_t>(ld_q);
+        float* sr = s_base + static_cast<size_t>(r) * static_cast<size_t>(ld_s);
+        for (int g_idx = 0; g_idx < ngrp; ++g_idx) {
+            const int b0 = g_idx * grp;
+            for (int i = 0; i < grp; ++i) {
+                buf[i] = cpu::eval_moe_act(act.has_gate ? gr[b0 + i] : 0.0f, ur[b0 + i], act);
+            }
+            if (rotated) {
+                for (int b = 0; b < grp; b += kBlockK) cpu::fwht128_inplace(buf + b);
+            }
+            float amax = 0.0f;
+            for (int i = 0; i < grp; ++i) amax = std::max(amax, std::fabs(buf[i]));
+            const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+            const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+            sr[g_idx] = sc;
+            for (int i = 0; i < grp; ++i) qr[b0 + i] = quant_i8_rne(buf[i] * inv);
+        }
+    }
+}
+
+inline void fma_accum_f32(float* dst, const float* src, float w, int n) noexcept {
+#if STRATA_IQR_MOE_AVX2_SIMD
+    if (strata::kernels::cpu::cpu_avx2_ok()) {
+        fma_accum_f32_avx2(dst, src, w, n);
+        return;
+    }
+#endif
+    for (int h = 0; h < n; ++h) dst[h] = std::fma(src[h], w, dst[h]);
+}
+
 template<bool BF16_IN>
 void moe_gated_had_quant_impl(const void* gate_up, int64_t ld_gu, int n_rows, int inter, const MoeActParams& act,
                               bool rotated, ActScaleMode scale_mode, int8_t* q, float* s, const int32_t* row_expert,
@@ -414,12 +731,34 @@ void moe_gated_had_quant_impl(const void* gate_up, int64_t ld_gu, int n_rows, in
     if (scale_mode == ActScaleMode::Group256 && (inter % 256) != 0) return;
 
     const int ngrp = scale_groups(inter, scale_mode);
-    std::vector<float> tmp(static_cast<size_t>(inter));
+    if constexpr (!BF16_IN) {
+        if (scale_mode != ActScaleMode::PerRow && (row_expert == nullptr || n_expert <= 0)) {
+            const auto* gp = static_cast<const float*>(gate_up);
+            const float* gate_ptr = act.has_gate ? gp : nullptr;
+            const float* up_ptr = act.has_gate ? (gp + inter) : gp;
+            moe_act_had_quant_strip_f32(gate_ptr, ld_gu, up_ptr, ld_gu, n_rows, inter, act, rotated, scale_mode, q,
+                                        inter, s, ngrp);
+            return;
+        }
+    }
+
+    thread_local std::vector<float> tmp;
+    tmp.resize(static_cast<size_t>(inter));
     for (int r = 0; r < n_rows; ++r) {
         if (row_expert != nullptr && n_expert > 0) {
             if (!expert_is_live_host(row_expert[r], n_expert, res_slot, fallback_blobs)) continue;
         }
         const size_t base = static_cast<size_t>(r) * static_cast<size_t>(ld_gu);
+        if constexpr (!BF16_IN) {
+            if (scale_mode != ActScaleMode::PerRow) {
+                const auto* gp = static_cast<const float*>(gate_up) + base;
+                moe_act_had_quant_strip_f32(act.has_gate ? gp : nullptr, ld_gu, act.has_gate ? (gp + inter) : gp, ld_gu,
+                                            1, inter, act, rotated, scale_mode,
+                                            q + static_cast<size_t>(r) * static_cast<size_t>(inter), inter,
+                                            s + static_cast<size_t>(r) * static_cast<size_t>(ngrp), ngrp);
+                continue;
+            }
+        }
         for (int i = 0; i < inter; ++i) {
             float g = 0.0f;
             float u = 0.0f;
@@ -741,14 +1080,40 @@ void moe_expert_gu_dn(const WeightDev& gu, const WeightDev& dn, const int8_t* xq
     const int gu_rows = gu.rows;
     const ActScaleMode dn_sm = act_scale_mode_for(dn.form);
     const int dn_ngrp = scale_groups(inter, dn_sm);
+    const int strip = (dn_sm == ActScaleMode::Group256) ? 256 : kBlockK;
 
-    std::vector<float> gu_out(static_cast<size_t>(n_rows) * static_cast<size_t>(gu_rows));
-    std::vector<int8_t> hq(static_cast<size_t>(n_rows) * static_cast<size_t>(inter));
-    std::vector<float> hs(static_cast<size_t>(n_rows) * static_cast<size_t>(dn_ngrp));
+    thread_local std::vector<int8_t> tl_hq;
+    thread_local std::vector<float> tl_hs;
+    tl_hq.resize(static_cast<size_t>(n_rows) * static_cast<size_t>(inter));
+    tl_hs.resize(static_cast<size_t>(n_rows) * static_cast<size_t>(dn_ngrp));
 
-    cpu::gemm(gu, xq, xs, n_rows, gu_out.data(), gu_rows, false);
-    moe_gated_had_quant_i8(gu_out.data(), gu_rows, n_rows, inter, act, dn.form.rotated, dn_sm, hq.data(), hs.data());
-    cpu::gemm(dn, hq.data(), hs.data(), n_rows, out, ld_out, false);
+    // Strip-fused GU + activation + FWHT128 + INT8 quantization keeps gate/up intermediates hot in L1/L2.
+    if (dn_sm != ActScaleMode::PerRow && (inter % strip) == 0 && gu_rows == (act.has_gate ? 2 * inter : inter)) {
+        thread_local std::vector<float> tl_gate;
+        thread_local std::vector<float> tl_up;
+        const size_t strip_elems = static_cast<size_t>(n_rows) * static_cast<size_t>(strip);
+        if (act.has_gate) tl_gate.resize(static_cast<size_t>(inter) + strip_elems);
+        tl_up.resize(static_cast<size_t>(gu_rows) + strip_elems);
+        for (int s0 = 0; s0 < inter; s0 += strip) {
+            const int up_r0 = act.has_gate ? (inter + s0) : s0;
+            if (act.has_gate) {
+                cpu::gemm_rows(gu, xq, xs, n_rows, s0, s0 + strip, tl_gate.data(), strip, false);
+                cpu::gemm_rows(gu, xq, xs, n_rows, up_r0, up_r0 + strip, tl_up.data(), strip, false);
+            } else {
+                cpu::gemm_rows(gu, xq, xs, n_rows, up_r0, up_r0 + strip, tl_up.data(), strip, false);
+            }
+            moe_act_had_quant_strip_f32(act.has_gate ? (tl_gate.data() + s0) : nullptr, strip, tl_up.data() + up_r0,
+                                        strip, n_rows, strip, act, dn.form.rotated, dn_sm, tl_hq.data() + s0, inter,
+                                        tl_hs.data() + (s0 / strip), dn_ngrp);
+        }
+    } else {
+        thread_local std::vector<float> tl_gu;
+        tl_gu.resize(static_cast<size_t>(n_rows) * static_cast<size_t>(gu_rows));
+        cpu::gemm(gu, xq, xs, n_rows, tl_gu.data(), gu_rows, false);
+        moe_gated_had_quant_i8(tl_gu.data(), gu_rows, n_rows, inter, act, dn.form.rotated, dn_sm, tl_hq.data(),
+                               tl_hs.data());
+    }
+    cpu::gemm(dn, tl_hq.data(), tl_hs.data(), n_rows, out, ld_out, false);
 }
 
 void moe_expert_gu_dn_bf16(const WeightDev& gu, const WeightDev& dn, const int8_t* xq, const float* xs, int n_rows,
@@ -1047,28 +1412,36 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
     const int* const grouped_slots = tl_grouped_slots.data();
     const int* const slot_to_live = tl_slot_to_live.data();
 
-    // Decode / hybrid-overflow path: stripe rows across all CPU pool threads whenever `total_live <= 128` (covers
-    // all decode & speculative verify windows T=1..16 even on 4 GB / 8 GB hybrids with 8-48 active CPU experts) so
-    // uneven per-expert token counts and small active counts never leave CPU cores idle.
+    // Unified strip-fused GU+Act+FWHT128+Quant + row-striped DN across all CPU pool threads:
+    //  - Zero full FP32 `gu_all` materialization: each strip keeps gate/up intermediates hot in L1/L2.
+    //  - Eliminates the GU->Act barrier and balances P-cores/E-cores across both decode (T=1) and prefill (T=32..512).
     const int n_threads = IqrCpuPool::get().thread_count();
-    if (total_live <= 128) {
-        thread_local std::vector<int8_t> tl_xq_all;
-        thread_local std::vector<float> tl_xs_all;
-        thread_local std::vector<float> tl_gu_all;
-        thread_local std::vector<int8_t> tl_hq_all;
-        thread_local std::vector<float> tl_hs_all;
-        const int dn_ngrp_stride = std::max(1, inter / kBlockK);
-        tl_xq_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(hidden));
-        tl_xs_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(gu_ngrp));
-        tl_gu_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(gu_rows));
-        tl_hq_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(inter));
-        tl_hs_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(dn_ngrp_stride));
-        int8_t* const xq_all = tl_xq_all.data();
-        float* const xs_all = tl_xs_all.data();
-        float* const gu_all = tl_gu_all.data();
-        int8_t* const hq_all = tl_hq_all.data();
-        float* const hs_all = tl_hs_all.data();
-        for (int i = 0; i < total_live; ++i) {
+    bool any_dn_g256 = false;
+    bool can_strip_fuse = (gu_rows == (act.has_gate ? 2 * inter : inter));
+    for (int ai = 0; ai < n_active; ++ai) {
+        const ActScaleMode dsm = act_scale_mode_for(dn_w[ai].form);
+        if (dsm == ActScaleMode::Group256) any_dn_g256 = true;
+        if (dsm == ActScaleMode::PerRow) can_strip_fuse = false;
+    }
+    const int strip_unit = any_dn_g256 ? 256 : kBlockK;
+    if ((inter % strip_unit) != 0) can_strip_fuse = false;
+
+    thread_local std::vector<int8_t> tl_xq_all;
+    thread_local std::vector<float> tl_xs_all;
+    thread_local std::vector<int8_t> tl_hq_all;
+    thread_local std::vector<float> tl_hs_all;
+    const int dn_ngrp_stride = std::max(1, inter / kBlockK);
+    tl_xq_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(hidden));
+    tl_xs_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(gu_ngrp));
+    tl_hq_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(inter));
+    tl_hs_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(dn_ngrp_stride));
+    int8_t* const xq_all = tl_xq_all.data();
+    float* const xs_all = tl_xs_all.data();
+    int8_t* const hq_all = tl_hq_all.data();
+    float* const hs_all = tl_hs_all.data();
+
+    auto gather_x = [&](int i0, int i1) {
+        for (int i = i0; i < i1; ++i) {
             const int tok = grouped_slots[i] / top_k;
             std::memcpy(xq_all + static_cast<size_t>(i) * static_cast<size_t>(hidden),
                         xq + static_cast<size_t>(tok) * static_cast<size_t>(hidden), static_cast<size_t>(hidden));
@@ -1076,12 +1449,73 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
                         xs + static_cast<size_t>(tok) * static_cast<size_t>(gu_ngrp),
                         static_cast<size_t>(gu_ngrp) * sizeof(float));
         }
-        // Choose row stripe width dynamically (multiple of 16) to target ~3-6 tasks per thread for load balance.
-        const int target_stripes = std::max(1, (n_threads * 4 + n_active - 1) / std::max(1, n_active));
-        auto pick_stripe = [&](int total_rows) -> int {
-            int s = ((total_rows / target_stripes + 15) / 16) * 16;
-            return std::clamp(s, 64, 512);
-        };
+    };
+    if (total_live <= 64) {
+        gather_x(0, total_live);
+    } else {
+        const int gblk = std::max(16, (total_live + n_threads * 2 - 1) / (n_threads * 2));
+        const int ngb = (total_live + gblk - 1) / gblk;
+        IqrCpuPool::get().parallel_for(ngb, [&](int bi) {
+            const int i0 = bi * gblk;
+            gather_x(i0, std::min(total_live, i0 + gblk));
+        });
+    }
+
+    const int target_stripes = std::max(1, (n_threads * 4 + n_active - 1) / std::max(1, n_active));
+    auto pick_stripe = [&](int total_rows) -> int {
+        int s = ((total_rows / target_stripes + 15) / 16) * 16;
+        return std::clamp(s, 64, 512);
+    };
+
+    if (can_strip_fuse) {
+        // Choose fused GU+Act strip width (multiple of strip_unit = 128 or 256) so total tasks balance hybrid cores
+        // while keeping each thread's temporary gate/up buffers small enough to stay hot in L1/L2.
+        const int raw_strip = ((inter / target_stripes + strip_unit - 1) / strip_unit) * strip_unit;
+        const int gu_strip = std::clamp(raw_strip, strip_unit, std::max(strip_unit, std::min(inter, 512)));
+        const int gu_strips = (inter + gu_strip - 1) / gu_strip;
+        IqrCpuPool::get().parallel_for(n_active * gu_strips, [&](int task) {
+            const int ai = task / gu_strips;
+            const int si = task - ai * gu_strips;
+            const int off0 = exp_off[ai];
+            const int cnt = exp_off[ai + 1] - off0;
+            const int s0 = si * gu_strip;
+            const int s1 = std::min(inter, s0 + gu_strip);
+            const int slen = s1 - s0;
+            const WeightDev& gw = gu_w[ai];
+            const WeightDev& dw = dn_w[ai];
+            const ActScaleMode dn_sm = act_scale_mode_for(dw.form);
+            const int dn_grp = (dn_sm == ActScaleMode::Group256) ? 256 : kBlockK;
+            const int dn_ngrp = scale_groups(inter, dn_sm);
+            const int8_t* xq_ai = xq_all + static_cast<size_t>(off0) * static_cast<size_t>(hidden);
+            const float* xs_ai = xs_all + static_cast<size_t>(off0) * static_cast<size_t>(gu_ngrp);
+            int8_t* hq_ai = hq_all + static_cast<size_t>(off0) * static_cast<size_t>(inter);
+            float* hs_ai = hs_all + static_cast<size_t>(off0) * static_cast<size_t>(dn_ngrp_stride);
+
+            // Process in sub-strips of `dn_grp` (128 or 256) so gate+up intermediates remain L1-resident.
+            // `gemm_rows` indexes `y + m * ldy + r` for `r in [r0, r0 + dn_grp)`, so sizing the thread-local buffer to
+            // `gu_rows + cnt * dn_grp` keeps the active `cnt * dn_grp` slice strictly in-bounds and contiguous in L1.
+            thread_local std::vector<float> tl_g;
+            thread_local std::vector<float> tl_u;
+            const size_t sub_elems = static_cast<size_t>(cnt) * static_cast<size_t>(dn_grp);
+            if (act.has_gate) tl_g.resize(static_cast<size_t>(inter) + sub_elems);
+            tl_u.resize(static_cast<size_t>(gu_rows) + sub_elems);
+            for (int off = s0; off < s0 + slen; off += dn_grp) {
+                const int up_r0 = act.has_gate ? (inter + off) : off;
+                if (act.has_gate) {
+                    cpu::gemm_rows(gw, xq_ai, xs_ai, cnt, off, off + dn_grp, tl_g.data(), dn_grp, false);
+                    cpu::gemm_rows(gw, xq_ai, xs_ai, cnt, up_r0, up_r0 + dn_grp, tl_u.data(), dn_grp, false);
+                } else {
+                    cpu::gemm_rows(gw, xq_ai, xs_ai, cnt, up_r0, up_r0 + dn_grp, tl_u.data(), dn_grp, false);
+                }
+                moe_act_had_quant_strip_f32(act.has_gate ? (tl_g.data() + off) : nullptr, dn_grp, tl_u.data() + up_r0,
+                                            dn_grp, cnt, dn_grp, act, dw.form.rotated, dn_sm, hq_ai + off, inter,
+                                            hs_ai + (off / dn_grp), dn_ngrp);
+            }
+        });
+    } else {
+        thread_local std::vector<float> tl_gu_all;
+        tl_gu_all.resize(static_cast<size_t>(total_live) * static_cast<size_t>(gu_rows));
+        float* const gu_all = tl_gu_all.data();
         const int gu_stripe = pick_stripe(gu_rows);
         const int gu_stripes = (gu_rows + gu_stripe - 1) / gu_stripe;
         IqrCpuPool::get().parallel_for(n_active * gu_stripes, [&](int task) {
@@ -1111,57 +1545,22 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
         } else {
             IqrCpuPool::get().parallel_for(n_active, run_act);
         }
-        const int dn_stripe = pick_stripe(hidden);
-        const int dn_stripes = (hidden + dn_stripe - 1) / dn_stripe;
-        IqrCpuPool::get().parallel_for(n_active * dn_stripes, [&](int task) {
-            const int ai = task / dn_stripes;
-            const int si = task - ai * dn_stripes;
-            const int off0 = exp_off[ai];
-            const int cnt = exp_off[ai + 1] - off0;
-            const WeightDev& dw = dn_w[ai];
-            const int r0 = si * dn_stripe;
-            const int r1 = std::min(hidden, r0 + dn_stripe);
-            cpu::gemm_rows(dw, hq_all + static_cast<size_t>(off0) * static_cast<size_t>(inter),
-                           hs_all + static_cast<size_t>(off0) * static_cast<size_t>(dn_ngrp_stride), cnt, r0, r1,
-                           dn_live + static_cast<size_t>(off0) * static_cast<size_t>(hidden), hidden, false);
-        });
-    } else {
-        IqrCpuPool::get().parallel_for(n_active, [&](int ai) {
-            const int off0 = exp_off[ai];
-            const int cnt = exp_off[ai + 1] - off0;
-            const WeightDev& gw = gu_w[ai];
-            const WeightDev& dw = dn_w[ai];
-            const ActScaleMode dn_sm = act_scale_mode_for(dw.form);
-            const int dn_ngrp = scale_groups(inter, dn_sm);
-
-            thread_local std::vector<int8_t> tl_xq;
-            thread_local std::vector<float> tl_xs;
-            thread_local std::vector<float> tl_gu;
-            thread_local std::vector<int8_t> tl_hq;
-            thread_local std::vector<float> tl_hs;
-
-            tl_xq.resize(static_cast<size_t>(cnt) * static_cast<size_t>(hidden));
-            tl_xs.resize(static_cast<size_t>(cnt) * static_cast<size_t>(gu_ngrp));
-            tl_gu.resize(static_cast<size_t>(cnt) * static_cast<size_t>(gu_rows));
-            tl_hq.resize(static_cast<size_t>(cnt) * static_cast<size_t>(inter));
-            tl_hs.resize(static_cast<size_t>(cnt) * static_cast<size_t>(dn_ngrp));
-
-            for (int i = 0; i < cnt; ++i) {
-                const int tok = grouped_slots[off0 + i] / top_k;
-                std::memcpy(tl_xq.data() + static_cast<size_t>(i) * static_cast<size_t>(hidden),
-                            xq + static_cast<size_t>(tok) * static_cast<size_t>(hidden), static_cast<size_t>(hidden));
-                std::memcpy(tl_xs.data() + static_cast<size_t>(i) * static_cast<size_t>(gu_ngrp),
-                            xs + static_cast<size_t>(tok) * static_cast<size_t>(gu_ngrp),
-                            static_cast<size_t>(gu_ngrp) * sizeof(float));
-            }
-
-            cpu::gemm(gw, tl_xq.data(), tl_xs.data(), cnt, tl_gu.data(), gu_rows, false);
-            moe_gated_had_quant_impl<false>(tl_gu.data(), gu_rows, cnt, inter, act, dw.form.rotated, dn_sm,
-                                            tl_hq.data(), tl_hs.data(), nullptr, 0, nullptr, nullptr);
-            cpu::gemm(dw, tl_hq.data(), tl_hs.data(), cnt,
-                      dn_live + static_cast<size_t>(off0) * static_cast<size_t>(hidden), hidden, false);
-        });
     }
+
+    const int dn_stripe = pick_stripe(hidden);
+    const int dn_stripes = (hidden + dn_stripe - 1) / dn_stripe;
+    IqrCpuPool::get().parallel_for(n_active * dn_stripes, [&](int task) {
+        const int ai = task / dn_stripes;
+        const int si = task - ai * dn_stripes;
+        const int off0 = exp_off[ai];
+        const int cnt = exp_off[ai + 1] - off0;
+        const WeightDev& dw = dn_w[ai];
+        const int r0 = si * dn_stripe;
+        const int r1 = std::min(hidden, r0 + dn_stripe);
+        cpu::gemm_rows(dw, hq_all + static_cast<size_t>(off0) * static_cast<size_t>(inter),
+                       hs_all + static_cast<size_t>(off0) * static_cast<size_t>(dn_ngrp_stride), cnt, r0, r1,
+                       dn_live + static_cast<size_t>(off0) * static_cast<size_t>(hidden), hidden, false);
+    });
 
     // Parallel race-free token combine in exact slot order (k = 0..top_k-1); inline for small T <= 8 to save a barrier.
     auto combine_range = [&](int t0, int t1) {
@@ -1174,12 +1573,12 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
                 if (live_idx < 0) continue;
                 const float rw = router_w[s];
                 const float* dp = dn_live + static_cast<size_t>(live_idx) * static_cast<size_t>(hidden);
-                for (int h = 0; h < hidden; ++h) op[h] = std::fma(dp[h], rw, op[h]);
+                fma_accum_f32(op, dp, rw, hidden);
             }
             if (shared != nullptr) {
                 const float sh_scale = shared_gate ? (1.0f / (1.0f + std::exp(-shared_gate[t]))) : 1.0f;
                 const float* sp = shared + static_cast<size_t>(t) * static_cast<size_t>(hidden);
-                for (int h = 0; h < hidden; ++h) op[h] = std::fma(sp[h], sh_scale, op[h]);
+                fma_accum_f32(op, sp, sh_scale, hidden);
             }
         }
     };
@@ -1216,6 +1615,15 @@ void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpert
                                   xq_ptr + static_cast<size_t>(t0) * static_cast<size_t>(hidden),
                                   xs_ptr + static_cast<size_t>(t0) * static_cast<size_t>(ngrp), sm);
         } else {
+#if STRATA_IQR_MOE_AVX2_SIMD
+            if (strata::kernels::cpu::cpu_avx2_ok()) {
+                quant_unrotated_f32_avx2(x + static_cast<size_t>(t0) * static_cast<size_t>(ldx), ldx, cnt, hidden,
+                                         xq_ptr + static_cast<size_t>(t0) * static_cast<size_t>(hidden),
+                                         xs_ptr + static_cast<size_t>(t0) * static_cast<size_t>(ngrp),
+                                         sm == ActScaleMode::Group256);
+                return;
+            }
+#endif
             const int grp = (sm == ActScaleMode::Group256) ? 256 : kBlockK;
             for (int t = t0; t < t0 + cnt; ++t) {
                 const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(ldx);
