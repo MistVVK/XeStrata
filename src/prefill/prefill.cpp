@@ -3487,6 +3487,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     } ple_drain{m.ple_copy};
     int hand_buf = 0;
     bool ple_emb_live = false;   // E5: previous chunk recorded ple_emb_free after layer-1 PLE
+    bool ple_raw_live = false;   // previous chunk recorded ple_raw_free after ple_dequant
+    bool ple_buf_used[2] = {false, false};
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // STRATA_PREFILL_TIMING: the host's share
     double host_route_ms = 0, host_fold_ms = 0, host_group_ms = 0;   // ...at each MoE layer: the routing's sync, the
                                                                      // timer's own folding, the grouping
@@ -3549,6 +3551,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    // Start chunk 0's PLE gather immediately before chunk setup / embedding / QSA step prep so host I/O overlaps
+    // with all of chunk 0's setup and layer 0 compute.
+    if (ple_on && n > 0) {
+        ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err] {
+            strata::aux_cpus::pin_current_thread();
+            return ple_gather(0, 0, ple_next_err);
+        });
+    }
 
     KvStagePrefetch kv_prefetch(cs, s, ss.qsa_states[ss.qsa_primary()].n_pages, m.stage, m.ident_table);
     size_t stream_ring_head = 0;
@@ -3669,18 +3679,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             });
         bool ple_pending = ple_on;
         bool ple_pre_uploaded = false;
-        // E5: for c0 > 0, the host PLE gather ran during the previous chunk's 47 layers and is already ready; launch
-        // its H2D copy on m.ple_copy immediately so the 84-168 MB upload overlaps with layer 0 instead of stalling at
-        // layer 1.
+        // E5: when the host PLE gather is already ready (for c0 > 0 from the previous chunk, or for c0 == 0 when the
+        // early gather finished during embedding setup), launch its H2D copy on m.ple_copy immediately so the upload
+        // overlaps with layer 0 instead of stalling at layer 1.
         if (ple_on && expert_stream_overlap_enabled() && m.ple_copy != nullptr && m.ple_emb_free != nullptr &&
-            c0 > 0 && m.ple_pageable[ple_buf].empty() &&
+            m.ple_pageable[ple_buf].empty() && ple_next.valid() &&
             ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
             }
             if (m.ple_compact[ple_buf]) {
-                if (m.ple_raw_free) strata::gpu::stream_wait_event(m.ple_copy, m.ple_raw_free);
+                if (ple_raw_live && m.ple_raw_free) strata::gpu::stream_wait_event(m.ple_copy, m.ple_raw_free);
                 strata::gpu::copy_async(m.ple_raw_dev, m.ple_emb_host[ple_buf],
                                         (size_t) T * strata::kernels::PLE_N_HEADS * ple_rb,
                                         m.ple_copy);
@@ -3689,6 +3699,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 strata::gpu::copy_async(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.ple_copy);
             }
             strata::gpu::event_record(m.ple_copied[ple_buf], m.ple_copy);
+            ple_buf_used[ple_buf] = true;
             ple_pre_uploaded = true;
         }
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
@@ -3706,16 +3717,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // has read the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at
                     // the dequant.  ple_copied still marks the buffer's upload done for the host-side reuse guard below.
                     const strata::gpu::Stream up = m.ple_copy != nullptr ? m.ple_copy : m.cs;
-                    if (up != m.cs) strata::gpu::stream_wait_event(up, m.ple_raw_free);
+                    if (up != m.cs && ple_raw_live && m.ple_raw_free)
+                        strata::gpu::stream_wait_event(up, m.ple_raw_free);
                     strata::gpu::copy_async(m.ple_raw_dev, m.ple_emb_host[ple_buf],
                                             (size_t) T * strata::kernels::PLE_N_HEADS * ple_rb,
                                             up);
                     strata::gpu::event_record(m.ple_copied[ple_buf], up);
+                    ple_buf_used[ple_buf] = true;
                     if (up != m.cs) strata::gpu::stream_wait_event(m.cs, m.ple_copied[ple_buf]);
                     strata::kernels::ple_dequant(ss.ple.table->format_id(), m.ple_raw_dev,
                                                  T * strata::kernels::PLE_N_HEADS, ss.ple.table->fp8_scale(),
                                                  m.ple_emb, m.cs, ple_hd);
-                    if (up != m.cs) strata::gpu::event_record(m.ple_raw_free, m.cs);
+                    if (up != m.cs && m.ple_raw_free) {
+                        strata::gpu::event_record(m.ple_raw_free, m.cs);
+                        ple_raw_live = true;
+                    }
                 } else {
                     const strata::gpu::Stream up =
                         (expert_stream_overlap_enabled() && m.ple_copy != nullptr && m.ple_pageable[ple_buf].empty())
@@ -3724,6 +3740,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (up != m.cs && ple_emb_live) strata::gpu::stream_wait_event(up, m.ple_emb_free);
                     strata::gpu::copy_async(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, up);
                     strata::gpu::event_record(m.ple_copied[ple_buf], up);
+                    ple_buf_used[ple_buf] = true;
                     if (up != m.cs) strata::gpu::stream_wait_event(m.cs, m.ple_copied[ple_buf]);
                 }
                 // the pageable fallback (no pinned RAM): waited for, as a pageable source can be read out of order
@@ -3735,11 +3752,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     strata::kernels::ple_dequant(ss.ple.table->format_id(), m.ple_raw_dev,
                                                  T * strata::kernels::PLE_N_HEADS, ss.ple.table->fp8_scale(),
                                                  m.ple_emb, m.cs, ple_hd);
-                    if (m.ple_raw_free) strata::gpu::event_record(m.ple_raw_free, m.cs);
+                    if (m.ple_raw_free) {
+                        strata::gpu::event_record(m.ple_raw_free, m.cs);
+                        ple_raw_live = true;
+                    }
                 }
             }
             if (c0 + T < n) {
-                strata::gpu::event_sync(m.ple_copied[ple_buf ^ 1]);   // the other buffer's upload (a chunk ago) is done
+                if (ple_buf_used[ple_buf ^ 1])
+                    strata::gpu::event_sync(m.ple_copied[ple_buf ^ 1]);   // the other buffer's upload (a chunk ago) is done
                 ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + T, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
@@ -7367,9 +7388,22 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     const bool ple_batch = ple_on && ple_batch_env &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / (((uint64_t) 3 * (uint64_t) D + (uint64_t) N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+    // When compact raw PLE rows for an entire super-chunk (S tokens) fit inside one pinned host staging buffer
+    // (m.T * N * 4 bytes), gather the whole super-chunk in one batched I/O during layer 0 and stream each sub-chunk's
+    // slice at layer 1 with zero mid-super-chunk CPU event_sync stalls.
+    const bool ple_sc_bulk = ple_on && ple_compact_on() && m.ple_pageable[0].empty() && m.ple_pageable[1].empty() &&
+                             m.ple_raw_dev != nullptr && ss.ple.table->can_gather_raw() &&
+                             (uint64_t) S * (uint64_t) strata::kernels::PLE_N_HEADS * (uint64_t) ple_rb <=
+                                 (uint64_t) m.T * (uint64_t) N * 4;
+    struct PleDrain {
+        strata::gpu::Stream s;
+        ~PleDrain() { if (s) strata::gpu::stream_sync(s); }
+    } ple_drain{m.ple_copy};
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(m.T, n - c0);
+    auto ple_gather = [&m, &ss, tokens, n, prev0, ple_sc_bulk](int64_t c0, int64_t count, int buf, std::string& e) -> bool {
+        const int64_t T = std::min(count, n - c0);
+        const size_t need_rows = (size_t) T * strata::kernels::PLE_N_HEADS;
+        if (m.ple_rows[buf].size() < need_rows) m.ple_rows[buf].resize(need_rows);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -7379,8 +7413,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             pv[0] = pv[1];
             pv[1] = tok;
         }
-        if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
-            ss.ple.table->can_gather_raw()) {
+        if ((ple_sc_bulk || (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
+                             ss.ple.table->can_gather_raw()))) {
             if (!ss.ple.table->gather_raw(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf], e))
                 return false;
             m.ple_compact[buf] = true;
@@ -7392,31 +7426,78 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
-    auto ple_land = [&](int64_t c0, int64_t T) -> bool {
+    bool ple_raw_live = false;
+    bool ple_buf_used[2] = {false, false};
+    auto ple_land = [&](int64_t c, int64_t nc, int64_t sc0, int64_t c0, int64_t T) -> bool {
         const auto tp = Clock::now();
-        if (!ple_next.get()) { err = ple_next_err; return false; }
-        if (m.ple_compact[ple_buf]) {
+        if (ple_sc_bulk) {
+            if (c == 0) {
+                if (!ple_next.get()) { err = ple_next_err; return false; }
+            }
             const strata::gpu::Stream up = m.ple_copy != nullptr ? m.ple_copy : cs;
-            if (up != cs && m.ple_raw_free != nullptr) strata::gpu::stream_wait_event(up, m.ple_raw_free);
-            strata::gpu::copy_async(m.ple_raw_dev, m.ple_emb_host[ple_buf],
+            if (up != cs && ple_raw_live && m.ple_raw_free != nullptr)
+                strata::gpu::stream_wait_event(up, m.ple_raw_free);
+            const uint8_t* src_raw = (const uint8_t*) m.ple_emb_host[ple_buf] +
+                                     (size_t) (c * m.T) * strata::kernels::PLE_N_HEADS * ple_rb;
+            strata::gpu::copy_async(m.ple_raw_dev, src_raw,
                                     (size_t) T * strata::kernels::PLE_N_HEADS * ple_rb, up);
             strata::gpu::event_record(m.ple_copied[ple_buf], up);
+            ple_buf_used[ple_buf] = true;
             if (up != cs) strata::gpu::stream_wait_event(cs, m.ple_copied[ple_buf]);
             strata::kernels::ple_dequant(ss.ple.table->format_id(), m.ple_raw_dev,
                                          T * strata::kernels::PLE_N_HEADS, ss.ple.table->fp8_scale(),
                                          m.ple_emb, cs, ple_hd);
-            if (up != cs && m.ple_raw_free != nullptr) strata::gpu::event_record(m.ple_raw_free, cs);
+            if (up != cs && m.ple_raw_free != nullptr) {
+                strata::gpu::event_record(m.ple_raw_free, cs);
+                ple_raw_live = true;
+            }
+            if (c + 1 == nc) {
+                if (sc0 + S < n) {
+                    if (ple_buf_used[ple_buf ^ 1])
+                        strata::gpu::event_sync(m.ple_copied[ple_buf ^ 1]);
+                    const int64_t next_sc = sc0 + S;
+                    const int64_t next_sn = std::min(S, n - next_sc);
+                    ple_next = std::async(std::launch::async,
+                                          [&ple_gather, &ple_next_err, next_sc, next_sn, b = ple_buf ^ 1] {
+                                              strata::aux_cpus::pin_current_thread();
+                                              return ple_gather(next_sc, next_sn, b, ple_next_err);
+                                          });
+                }
+                ple_buf ^= 1;
+            }
+            stats_.ms_ple += ms_since(tp);
+            return true;
+        }
+        if (!ple_next.get()) { err = ple_next_err; return false; }
+        if (m.ple_compact[ple_buf]) {
+            const strata::gpu::Stream up = m.ple_copy != nullptr ? m.ple_copy : cs;
+            if (up != cs && ple_raw_live && m.ple_raw_free != nullptr)
+                strata::gpu::stream_wait_event(up, m.ple_raw_free);
+            strata::gpu::copy_async(m.ple_raw_dev, m.ple_emb_host[ple_buf],
+                                    (size_t) T * strata::kernels::PLE_N_HEADS * ple_rb, up);
+            strata::gpu::event_record(m.ple_copied[ple_buf], up);
+            ple_buf_used[ple_buf] = true;
+            if (up != cs) strata::gpu::stream_wait_event(cs, m.ple_copied[ple_buf]);
+            strata::kernels::ple_dequant(ss.ple.table->format_id(), m.ple_raw_dev,
+                                         T * strata::kernels::PLE_N_HEADS, ss.ple.table->fp8_scale(),
+                                         m.ple_emb, cs, ple_hd);
+            if (up != cs && m.ple_raw_free != nullptr) {
+                strata::gpu::event_record(m.ple_raw_free, cs);
+                ple_raw_live = true;
+            }
         } else {
             strata::gpu::copy_async(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cs);
             strata::gpu::event_record(m.ple_copied[ple_buf], cs);
+            ple_buf_used[ple_buf] = true;
             // the pageable fallback (no pinned RAM): waited for, as a pageable source can be read out of order (#1996)
             if (!m.ple_pageable[ple_buf].empty()) strata::gpu::stream_sync(cs);
         }
         if (c0 + m.T < n) {
-            strata::gpu::event_sync(m.ple_copied[ple_buf ^ 1]);   // the other buffer's upload (a chunk ago) is done
-            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + m.T, b = ple_buf ^ 1] {
+            if (ple_buf_used[ple_buf ^ 1])
+                strata::gpu::event_sync(m.ple_copied[ple_buf ^ 1]);   // the other buffer's upload (a chunk ago) is done
+            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + m.T, b = ple_buf ^ 1, cnt = m.T] {
                 strata::aux_cpus::pin_current_thread();
-                return ple_gather(c1, b, ple_next_err);
+                return ple_gather(c1, cnt, b, ple_next_err);
             });
         }
         ple_buf ^= 1;
@@ -7846,9 +7927,17 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
 
     KvStagePrefetch kv_prefetch(cs, s, ss.qsa_states[ss.qsa_primary()].n_pages, m.stage, m.ident_table);
     for (int64_t sc0 = 0; sc0 < n; sc0 += S) {
+        const int64_t Sn = std::min(S, n - sc0);
+        // Start the super-chunk's PLE gather before QSA step prep, token upload, and layer-0 prefetch/compute.
+        if (ple_on && !ple_next.valid()) {
+            const int64_t cnt = ple_sc_bulk ? Sn : std::min(m.T, Sn);
+            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, sc0, cnt, b = ple_buf] {
+                strata::aux_cpus::pin_current_thread();
+                return ple_gather(sc0, cnt, b, ple_next_err);
+            });
+        }
         kv_prefetch.begin_sweep();
         if (mix_mode) m.mix_moe->reset_prefetch(cs);
-        const int64_t Sn = std::min(S, n - sc0);
         const int64_t nc = (Sn + m.T - 1) / m.T;
         ++lm_supers;
         lm_mid_ = true;
@@ -7973,11 +8062,13 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                 return false;
                     }
                     gr_broadcast(m.emb, m.R, T, cs, (int) N);
-                    if (ple_on && !ple_next.valid())
-                        ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
+                    if (ple_on && !ple_next.valid()) {
+                        const int64_t cnt = ple_sc_bulk ? Sn : T;
+                        ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, cnt, b = ple_buf] {
                             strata::aux_cpus::pin_current_thread();
-                            return ple_gather(c0, b, ple_next_err);
+                            return ple_gather(c0, cnt, b, ple_next_err);
                         });
+                    }
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
                     pt.mark(kPfHcWrite, cs);
@@ -8051,7 +8142,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     continue;
                 }
                 const core::LayerView v(*m.wt, l);
-                if (l == 1 && ple_on && !ple_land(c0, T)) return false;
+                if (l == 1 && ple_on && !ple_land(c, nc, sc0, c0, T)) return false;
                 // ---- the PLE block at layer 1 (the default path's, batched or token by token)
                 if (l == 1 && ple_on && ple_batch) {
                     pt.mark(kPfPle, cs);
