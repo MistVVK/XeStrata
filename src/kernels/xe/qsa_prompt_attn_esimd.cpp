@@ -2198,6 +2198,20 @@ struct Q4S4NamedBarrierEsimd {
     }
 };
 
+#if STRATA_ESIMD_BODY
+template <int VL>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<uint16_t, VL> bf16_rne_v(simd<float, VL> v) {
+    simd<uint32_t, VL> u = v.template bit_cast_view<uint32_t>();
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return simd<uint16_t, VL>(u >> 16);
+}
+template <int VL>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, VL> bf16_to_f32_v(simd<uint16_t, VL> v) {
+    simd<uint32_t, VL> u = simd<uint32_t, VL>(v) << 16;
+    return u.template bit_cast_view<float>();
+}
+#endif
+
 struct HcDownSiluArgs {
     const uint16_t* xn16;
     const uint16_t* w_down;
@@ -2397,6 +2411,158 @@ struct FusedGrUpMixEsimd {
         return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
     }
 };
+
+// 2D-WG SLM-staged, 64-byte full-cacheline Xe2 ESIMD BF16 up-projection + sigmoid + HC stream mix.
+// 2x8 threads cover WM=64 x WN=256: lo16 [64, LR_C] is cooperatively staged into SLM (32/40 KiB) once in DPAS A-tile
+// layout (32x reuse, zero redundant global lo16 loads), both M-subgroups share w_up in Xe-core L1 (2x less L2 w_up
+// traffic), and each thread owns 32 cols (CN=2) for 64-byte coalesced xn16 2D loads and mixed16/mixed_h 2D stores.
+template <int LR_C>
+struct FusedGrUpMixSlmEsimd {
+    static constexpr int WG_M = 2;
+    static constexpr int WG_N = 8;
+    static constexpr int WG_T = WG_M * WG_N;
+    static constexpr int WM = WG_M * 32;
+    static constexpr int WN = 256;
+    static constexpr int N_KS = LR_C / 16;
+    static constexpr uint32_t SLM_BYTES = (uint32_t) (WM * LR_C * 2);
+    FusedGrUpMixArgs a;
+
+    void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi; (void) a;
+#else
+        slm_init<SLM_BYTES>();
+        const int64_t g = (int64_t) ndi.get_group(0);
+        const int tid = (int) ndi.get_local_id(0);
+        const int64_t n0_base = (g % a.tiles_n) * WN;
+        const int64_t m_wg = (g / a.tiles_n) * WM;
+        if (m_wg >= a.T) return;
+
+        const int tm = tid / WG_N;
+        const int tn = tid % WG_N;
+        const int64_t m0 = m_wg + (int64_t) tm * 32;
+        const int64_t n0 = n0_base + (int64_t) tn * 32;
+
+        const auto* lo_u8 = reinterpret_cast<const uint8_t*>(a.lo16);
+        const auto* w_u32 = reinterpret_cast<const uint32_t*>(a.w_up);
+        const auto* xn_u16 = a.xn16;
+        const unsigned surf_w = (unsigned) (LR_C * 2 - 1);
+        const unsigned surf_h_lo = (unsigned) (a.T - 1);
+        const unsigned surf_h_w = (unsigned) (4 * a.N - 1);
+        const unsigned surf_w_xn = (unsigned) (4 * a.N * 2 - 1);
+        const unsigned surf_w_out = (unsigned) (a.N * 2 - 1);
+
+        const uint32_t my_m_slm = (uint32_t) tm * (uint32_t) (N_KS * 1024);
+        if (m0 < a.T) {
+            for (int ks = tn; ks < N_KS; ks += WG_N) {
+                simd<uint8_t, 1024> ax = esimd_exp::lsc_load_2d<uint8_t, 32, 32, 1, false, false>(
+                    lo_u8, surf_w, surf_h_lo, surf_w, ks * 32, (int) m0);
+                auto ax32 = ax.template bit_cast_view<uint32_t>();
+                const uint32_t off = my_m_slm + (uint32_t) ks * 1024u;
+                slm_block_store<uint32_t, 128>(off, ax32.template select<128, 1>(0), properties{alignment<16>});
+                slm_block_store<uint32_t, 128>(off + 512u, ax32.template select<128, 1>(128), properties{alignment<16>});
+            }
+        }
+        barrier();
+
+        if (m0 >= a.T || n0 >= a.N) return;
+
+        simd<float, 128> mix0[4], mix1[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            mix0[q] = 0.0f;
+            mix1[q] = 0.0f;
+        }
+
+        for (int c = 0; c < 4; ++c) {
+            simd<float, 128> acc0[4], acc1[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                acc0[q] = 0.0f;
+                acc1[q] = 0.0f;
+            }
+            for (int ks = 0; ks < N_KS; ++ks) {
+                const simd<uint32_t, 128> bw0 = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                    w_u32, surf_w, surf_h_w, surf_w, ks * 8, (int) (c * a.N + n0));
+                const simd<uint32_t, 128> bw1 = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                    w_u32, surf_w, surf_h_w, surf_w, ks * 8, (int) (c * a.N + n0 + 16));
+                const uint32_t slm_off = my_m_slm + (uint32_t) ks * 1024u;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const simd<uint32_t, 64> a_tile =
+                        slm_block_load<uint32_t, 64>(slm_off + (uint32_t) q * 256u, properties{alignment<16>});
+                    acc0[q] = dpas_bf16(acc0[q], bw0, a_tile);
+                    acc1[q] = dpas_bf16(acc1[q], bw1, a_tile);
+                }
+            }
+            simd<uint16_t, 1024> xh = esimd_exp::lsc_load_2d<uint16_t, 32, 32, 1, false, false>(
+                xn_u16, surf_w_xn, surf_h_lo, surf_w_xn, (int) (c * a.N + n0), (int) m0);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row_i = q * 8 + r;
+                    const simd<float, 16> xf0 = bf16_to_f32_v<16>(xh.template select<16, 1>(row_i * 32));
+                    const simd<float, 16> xf1 = bf16_to_f32_v<16>(xh.template select<16, 1>(row_i * 32 + 16));
+                    const simd<float, 16> g0 = acc0[q].template select<16, 1>(r * 16);
+                    const simd<float, 16> g1 = acc1[q].template select<16, 1>(r * 16);
+                    mix0[q].template select<16, 1>(r * 16) += xf0 / (1.0f + exp(-g0));
+                    mix1[q].template select<16, 1>(r * 16) += xf1 / (1.0f + exp(-g1));
+                }
+            }
+        }
+
+        const bool s2d_m16 = (a.mixed16 != nullptr && a.mixed16_lo == nullptr &&
+                              (reinterpret_cast<uintptr_t>(a.mixed16) & 63u) == 0u);
+        const bool s2d_mh = (a.mixed_h != nullptr && (reinterpret_cast<uintptr_t>(a.mixed_h) & 63u) == 0u);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int64_t q_row0 = m0 + (int64_t) q * 8;
+            if (q_row0 >= a.T) break;
+            simd<uint16_t, 256> obf, ohf;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int64_t row = q_row0 + r;
+                simd<float, 32> mv;
+                mv.template select<16, 1>(0) = mix0[q].template select<16, 1>(r * 16) * 0.25f;
+                mv.template select<16, 1>(16) = mix1[q].template select<16, 1>(r * 16) * 0.25f;
+                const int64_t out_off = row * a.N + n0;
+                if (a.mixed != nullptr && row < a.T) block_store<float, 32>(a.mixed + out_off, mv);
+                if (a.mixed16 != nullptr) {
+                    const simd<uint16_t, 32> hb = bf16_rne_v<32>(mv);
+                    if (s2d_m16) {
+                        obf.template select<32, 1>(r * 32) = hb;
+                    } else if (row < a.T) {
+                        block_store<uint16_t, 32>(a.mixed16 + out_off, hb);
+                        if (a.mixed16_lo != nullptr) {
+                            const simd<float, 32> rem = mv - bf16_to_f32_v<32>(hb);
+                            block_store<uint16_t, 32>(a.mixed16_lo + out_off, bf16_rne_v<32>(rem));
+                        }
+                    }
+                }
+                if (a.mixed_h != nullptr) {
+                    simd<sycl::half, 32> hf = mv;
+                    const simd<uint16_t, 32> h16 = hf.template bit_cast_view<uint16_t>();
+                    if (s2d_mh) ohf.template select<32, 1>(r * 32) = h16;
+                    else if (row < a.T) block_store<uint16_t, 32>(a.mixed_h + out_off, h16);
+                }
+            }
+            if (s2d_m16) {
+                esimd_exp::lsc_store_2d<uint16_t, 32, 8>(a.mixed16, surf_w_out, surf_h_lo, surf_w_out,
+                                                         (int) n0, (int) q_row0, obf);
+            }
+            if (s2d_mh) {
+                esimd_exp::lsc_store_2d<uint16_t, 32, 8>(a.mixed_h, surf_w_out, surf_h_lo, surf_w_out,
+                                                         (int) n0, (int) q_row0, ohf);
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
 }  // namespace
 
 bool int8_dpas16(const sycl::device& d) {
@@ -2776,10 +2942,31 @@ bool fused_gr_up_mix_esimd(sycl::queue& q, const uint16_t* lo16, const uint16_t*
     if (T <= 0 || N <= 0 || (N & 15) != 0 || LR <= 0 || (LR & 31) != 0 || LR * 2 > (1 << 24) || T > (1 << 24) ||
         4 * N * 2 > (1 << 24))
         return false;
-    if (!bf16_dpas16(q.get_device())) return false;
+    const sycl::device d = q.get_device();
+    if (!bf16_dpas16(d)) return false;
     if (((reinterpret_cast<uintptr_t>(lo16) | reinterpret_cast<uintptr_t>(w_up) | reinterpret_cast<uintptr_t>(xn16)) &
          63u) != 0u)
         return false;
+    const uint64_t lmem = d.get_info<sycl::info::device::local_mem_size>();
+    if (T >= 64 && (N & 31) == 0 && (LR == 256 || LR == 320)) {
+        auto launch_slm = [&](auto lr_tag) -> bool {
+            constexpr int LRC = decltype(lr_tag)::value;
+            using K = FusedGrUpMixSlmEsimd<LRC>;
+            if (lmem < K::SLM_BYTES) return false;
+            const int64_t tiles_m = (T + K::WM - 1) / K::WM;
+            const int64_t tiles_n = (N + K::WN - 1) / K::WN;
+            const FusedGrUpMixArgs args{lo16, w_up, xn16, mixed, mixed16, mixed_h, mixed16_lo,
+                                        T, N, LR, tiles_m, tiles_n};
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>((size_t) (tiles_m * tiles_n) * (size_t) K::WG_T, (size_t) K::WG_T),
+                               K{args});
+            });
+            return true;
+        };
+        if (LR == 256 ? launch_slm(std::integral_constant<int, 256>{})
+                      : launch_slm(std::integral_constant<int, 320>{}))
+            return true;
+    }
     using K = FusedGrUpMixEsimd<32, 8>;
     const int64_t tiles_m = (T + 31) / 32;
     const int64_t tiles_n = (N + K::WN - 1) / K::WN;

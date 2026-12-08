@@ -3131,7 +3131,7 @@ bool hc_up_fuse_pick(Gemm& gm, const core::WeightRef* wuv, const uint16_t* lo16,
     if (cur >= 0) return cur != 0;
     if (T < 256 || core::timing_depth != 0) return false;
     const core::TuneCache cache(core::Runtime::get().stream(cs));
-    const std::string tkey = "v5:" + std::to_string(n_embd) + "x" + std::to_string(hc_lr);
+    const std::string tkey = "v6:" + std::to_string(n_embd) + "x" + std::to_string(hc_lr);
     int64_t saved[1];
     if (const auto value = cache.get("prefill.hc_up_fuse", tkey);
         value && core::parse_tune_fields(*value, saved) && (saved[0] == 0 || saved[0] == 1)) {
