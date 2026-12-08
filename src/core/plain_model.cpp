@@ -3037,13 +3037,25 @@ bool PlainModel::load_qwen(std::string& err) {
         // avoids synchronous JIT stalls on Intel GPUs.
         std::set<std::tuple<int, int64_t, int64_t, int64_t>> seen;
         std::vector<k::I8GroupWarmShape> warm_shapes;
+        auto add_shape = [&](int out_kind, int64_t rows, int64_t cols, int64_t gk) {
+            if (rows <= 0 || cols <= 0 || (cols % k::iqr::kBlockK) != 0) return;
+            if (seen.emplace(out_kind, rows, cols, gk).second) {
+                warm_shapes.push_back({out_kind, rows, cols, gk, false});
+            }
+        };
         auto add_iq = [&](const W& w) {
-            if (w.iq == nullptr || w.iq->rows <= 0 || w.iq->cols <= 0 || (w.iq->cols % k::iqr::kBlockK) != 0) return;
+            if (w.iq == nullptr) return;
             const int64_t gk =
                 (w.iq->form.scale == k::iqr::ScaleKind::U8Group256RowBf16) ? 256 : k::iqr::kBlockK;
-            if (seen.emplace(0, w.iq->rows, w.iq->cols, gk).second) {
-                warm_shapes.push_back({0, w.iq->rows, w.iq->cols, gk, false});
-            }
+            add_shape(0, w.iq->rows, w.iq->cols, gk);
+        };
+        auto add_iq_pair = [&](const W& w0, const W& w1) {
+            if (w0.iq == nullptr || w1.iq == nullptr || w0.iq->cols != w1.iq->cols ||
+                w0.iq->form.has_256_group() != w1.iq->form.has_256_group())
+                return;
+            const int64_t gk =
+                (w0.iq->form.scale == k::iqr::ScaleKind::U8Group256RowBf16) ? 256 : k::iqr::kBlockK;
+            add_shape(0, w0.iq->rows + w1.iq->rows, w0.iq->cols, gk);
         };
         for (int64_t l = lb_; l < le_; ++l) {
             const Block& b = blocks_[(size_t) l];
@@ -3051,6 +3063,9 @@ bool PlainModel::load_qwen(std::string& err) {
                                &b.gu_all, &b.sh_gate, &b.sh_up, &b.sh_down}) {
                 add_iq(*w);
             }
+            add_iq_pair(b.qkv, b.z);
+            add_iq_pair(b.k, b.v);
+            add_iq_pair(b.sh_gate, b.sh_up);
         }
         if (!warm_shapes.empty()) {
             const std::vector<int64_t> ms =

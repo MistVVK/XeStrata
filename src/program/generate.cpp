@@ -9450,8 +9450,8 @@ int main(int argc, char** argv) {
                                                                         : 0ull;
                         const uint64_t keep_auto =
                             draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
-                        const int64_t max_ch = std::min<int64_t>(8192, std::max<int64_t>(2048, o.max_context));
-                        for (const int64_t cand : {8192, 4096, 2048}) {
+                        const int64_t max_ch = std::min<int64_t>(16384, std::max<int64_t>(2048, o.max_context));
+                        for (const int64_t cand : {16384, 12288, 8192, 4096, 2048}) {
                             if (cand > max_ch || cand <= ch) continue;
                             const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
                             if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
@@ -17571,9 +17571,12 @@ int main(int argc, char** argv) {
                         const uint64_t keep_auto =
                             draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
                         int64_t want_ch = 2048;
-                        while (want_ch < 8192 && want_ch < (int64_t) o.tokens.size()) want_ch *= 2;
+                        for (const int64_t step : {2048, 4096, 8192, 12288, 16384}) {
+                            want_ch = step;
+                            if (want_ch >= (int64_t) o.tokens.size()) break;
+                        }
                         const int64_t max_ch = std::min<int64_t>(want_ch, std::max<int64_t>(2048, o.max_context));
-                        for (const int64_t cand : {8192, 4096, 2048}) {
+                        for (const int64_t cand : {16384, 12288, 8192, 4096, 2048}) {
                             if (cand > max_ch || cand <= ch) continue;
                             const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
                             if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
