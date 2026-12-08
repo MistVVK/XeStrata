@@ -20,7 +20,7 @@ A catalog of all models managed by `xestrata --setup`, their automatic recommend
    1. **SenseNova-Loop-9B (QSA)**
    1. **Qwen3.5-2B** (also runs CPU-only)
 1. **Manual-selection only (not offered by default):** Signal-2-Flash-Next, ERNIE-5.5, GigaChat 4 37B-A4B, Edge0,
-   Usuzumi-Inkling-2-Mini-A2.5B (v2), and Suzume-1Bv0.
+   Usuzumi-Inkling-2-Mini-A2.5B (v2), and Suzume-1Bv0 (Original / SFT).
 
 - **Three badges:** setup labels entries with **`[Vision]`**, **`[Text only]`**, or **`[Image only / No LLM]`**. The
   **`image-only`** mode runs image generation, tools, and video without installing a text model.
@@ -120,7 +120,7 @@ default.
 | **Qwen3.6-35B-A3B** | 35B (3B active) | 31-46 GB RAM | **`[Vision]`**; thinking model for smaller-RAM PCs |
 | **Qwen3.5-9B** | 9B (dense) | 8 GB RAM + 8-20 GB VRAM | **`[Vision]`**; full weights resident in GPU |
 | **Qwen3.5-2B / 0.8B** | 2B / 0.8B (dense) | 4-8 GB RAM / 2-6 GB VRAM | **`[Vision]`** (text-only on CPU); #4 default recommendation |
-| **Suzume-1Bv0** | 1.2B (dense, 18L) | ~3 GB VRAM | Manual-only, **`[Text only]`**, MIT; loads [official BF16 safetensors](https://huggingface.co/summerAIO/Suzume-1Bv0) directly (12 Reservoir + 6 SWA-512 layers + CausalSDAMemory + TokenBinding, Japanese/English bilingual, model-card sampling with `no_repeat_ngram_size=3` by default) |
+| **Suzume-1Bv0 / Suzume-1Bv0-SFT** | 1.2B (dense, 18L) | ~3 GB VRAM | Manual-only, **`[Text only]`**, MIT; loads official BF16 safetensors from [Suzume-1Bv0](https://huggingface.co/summerAIO/Suzume-1Bv0) or [Suzume-1Bv0-SFT](https://huggingface.co/summerAIO/Suzume-1Bv0-SFT) directly (12 Reservoir + 6 SWA-512 layers + CausalSDAMemory + TokenBinding, Japanese/English bilingual, model-card sampling with `no_repeat_ngram_size=3` by default) |
 | **GLM-5.3-Flash** | 320B (18B active) | 101-165 GB RAM + VRAM | Large thinking model for high-RAM PCs |
 
 ## Image, video, and translation models

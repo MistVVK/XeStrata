@@ -282,6 +282,10 @@ FALLBACK_FAMILIES = {
                      "about": "1B Japanese/English from-scratch hybrid Reservoir + SWA + SDA + TokenBinding "
                               "(~2.5 GB VRAM); text only",
                      "tag": "suzume-1b-v0-", "vision": False},
+    "suzume-1b-v0-sft": {"title": "Suzume-1Bv0-SFT",
+                         "about": "1B Japanese/English SFT + reservoir reasoning tuned hybrid Reservoir + SWA + SDA + "
+                                  "TokenBinding (~2.5 GB VRAM); text only",
+                         "tag": "suzume-1b-v0-sft-", "vision": False},
     "qwen38-27b": {"title": "Qwen3.8-27B",
                    "about": "27B, dense, reads images: for a GPU of 16 GB or more, every weight in its VRAM",
                    "tag": "qwen38-27b-"},

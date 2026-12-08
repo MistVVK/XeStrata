@@ -203,8 +203,9 @@ HF_REVISIONS = {
     "StillDeadcode/qwen3.8-27b-iqr-v4": "e5f1b3ef70741d705a64a28b852acf3fcefcead7",                # 2026-12-01
     # Looped-Qwen3.8-Flash-Next adapter (alesha-pro, MIT) and Inkling-2-Mini IQR-V4 (.rad v2 by StillDeadcode)
     "alesha-pro/Looped-Qwen3.8-Flash-Next": "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec",            # 2026-12-02
-    # Suzume-1Bv0 (summerAIO, MIT, BF16 safetensors)
+    # Suzume-1Bv0 / Suzume-1Bv0-SFT (summerAIO, MIT, BF16 safetensors)
     "summerAIO/Suzume-1Bv0": "7c57e6ba9e2d3dd16ef9a9f989b9c84752bbf11a",                            # 2026-12-06
+    "summerAIO/Suzume-1Bv0-SFT": "fd2efce89483aaa1b6a5383278bc2bdfe049e73e",                        # 2026-12-08
     "strata-engine/Qwen4-35B-A3B-Strata": "e41f3637798568c4e0f7844bf14c217bbbe0f69e",              # 2026-12-05
     "MistVVK/Qwen4-35B-A3B-MIX1": "486b94a74e86282398d43dc2993b25777941d6ae",                      # 2026-12-06
     "StillDeadcode/inkling-2-mini-iq4r-v4": "e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e",            # 2026-12-02
@@ -598,6 +599,11 @@ MODEL_TERMS: dict[str, dict] = {
     "summerAIO/Suzume-1Bv0": {
         "license": "MIT",
         "card": "mit",
+        "texts": [],
+    },
+    "summerAIO/Suzume-1Bv0-SFT": {
+        "license": "MIT (base model summerAIO/Suzume-1Bv0)",
+        "card": None,
         "texts": [],
     },
     "MistVVK/Qwen3.8-Flash-Next-Refusal-Removal": {
@@ -2873,6 +2879,38 @@ PLAIN_FAMILIES["suzume-1b-v0"] = {
         },
     },
 }
+_SUZUME_1B_V0_SFT_PARTS = [
+    {"path": "config.json", "size": 918,
+     "sha256": "e1946e2904d00baa3e56b64fa232135e838a35b5f7eabad022ea1e01118263a2"},
+    {"path": "generation_config.json", "size": 154,
+     "sha256": "5c8925f06d63085e63286bcfc6dfa2631fe2cf751731c84dc93f712548590a0c"},
+    {"path": "chat_template.jinja", "size": 791,
+     "sha256": "39fd7c76aaa0b1f3ba51b54978951c2d3e7bce651c86041ef0b23fc4d3cc1f8f"},
+    {"path": "tokenizer_config.json", "size": 248,
+     "sha256": "7cb0a306d4cd223dc8618419afb5d8b2744fa6f9f23fda481da784cddea9bf1d"},
+    {"path": "tokenizer.json", "size": 5097223,
+     "sha256": "c133481ca4c7e8209b4be1053c9fe8f04d3f16e4db0946f09b5bdd6c3e33ba6a"},
+    {"path": "model.safetensors", "size": 2483794716,
+     "sha256": "70a69a82a9b5208cffb861b6a1146d53c09d36e284def3095bf46680093d97f0"},
+]
+PLAIN_FAMILIES["suzume-1b-v0-sft"] = {
+    "title": "Suzume-1Bv0-SFT",
+    "by": "summerAIO (MIT, from Suzume-1Bv0), official BF16 safetensors",
+    "about": "1B Japanese/English SFT + reservoir reasoning tuned hybrid Reservoir + SWA + SDA + TokenBinding "
+             "(~2.5 GB VRAM); text only",
+    "tag": "suzume-1b-v0-sft-", "name": "suzume-1b-v0-sft", "max_context": 262144,
+    "plain": True, "dense": True, "kv_bytes": 0, "arch": "suzume", "safetensors_dir": True,
+    "license": "MIT (base model summerAIO/Suzume-1Bv0): https://huggingface.co/summerAIO/Suzume-1Bv0-SFT",
+    "models": {
+        "BF16": {
+            "repo": "summerAIO/Suzume-1Bv0-SFT",
+            "file": "config.json",
+            "parts": _SUZUME_1B_V0_SFT_PARTS,
+            "size": sum(x["size"] for x in _SUZUME_1B_V0_SFT_PARTS),
+            "about": "Official BF16 safetensors (~2.49 GB)",
+        },
+    },
+}
 # Qwen3.8-27B (qwen35): dense 27B, 64 layers (48 GDN + 16 full attention, 24 Q / 4 KV heads of 256: 16 x 2 x 4 x 256 x
 # 2 = 65536 B/tok FP16 KV; with Looped T=3 core 24..39 looped twice, 24 full-attn visits = 98304 B/tok FP16 KV).
 # All 4 branches (original, qsa, loop, loop-qsa) share one base GGUF folder per quantizer (files_tag) and Unsloth's
@@ -3249,6 +3287,7 @@ VARIANTS = {"original": "the original", "swift": "Swift 1.5 (UkisAI's fine-tune)
             "llmfan46": "uncensored by llmfan46", "hauhaucs": "uncensored by HauhauCS",
             "indrasmirror": "uncensored by IndrasMirror",
             "signal-2": "Signal-2, agentionai's fine-tune",
+            "sft": "SFT (supervised fine-tune)",
             "qsa": "QSA (block-sparse long-context attention)",
             "loop": "Looped (2- or 3-pass looped reasoning)",
             "loop-qsa": "Looped + QSA"}
@@ -3326,6 +3365,7 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "ernie55-mxfp4": ("ernie-5.5", "original", "mxfp4"),
     "gigachat4": ("gigachat4-37b-a4b", "original", "ai-sage"),
     "suzume-1b-v0": ("suzume-1b-v0", "original", "summeraio"),
+    "suzume-1b-v0-sft": ("suzume-1b-v0", "sft", "summeraio"),
     "ornith": ("ornith-1.5", "original", "ornith-ai"),
     "ornith-uncensored": ("ornith-1.5", "dealignai", "dealignai"),
     "qwen36": ("qwen3.6", "original", "unsloth"),
