@@ -796,6 +796,8 @@ private:
     float* ple_key_ = nullptr;   ///< the window rows' PLE key and value projections (ple_batch)
     float* ple_val_ = nullptr;   ///< device 1: a one-token window's n_keep (it commits itself)
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
+    int8_t* iqr_moe_xq_ = nullptr;                            // T * n_embd: MIX1 shared->routed MoE pre-quantized x
+    float* iqr_moe_xs_ = nullptr;                             // T * (n_embd / 128)
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     float* redo_hist_ = nullptr;                              // WINDOW_REDO: PLE history snapshot before launch
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;

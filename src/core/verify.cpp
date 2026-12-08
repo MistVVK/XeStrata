@@ -861,6 +861,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
         sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
+        iqr_moe_xq_ = b.take<int8_t>(T * N);
+        iqr_moe_xs_ = b.take<float>(T * ((N + 127) / 128));
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
@@ -1028,6 +1030,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     bool gate_later_[2] = {false, false};   // the group's shared rows still to be scaled by the combine (pre -> post)
+    bool iqr_pre_ready_[2] = {false, false};
+    bool iqr_pre_rot_[2] = {false, false};
+    bool iqr_pre_g256_[2] = {false, false};
     if (!batch_rec_) groups_[T] = G;
     const int64_t nQall = g.n_qsa_layers();
     // a batch window: row t is slot t, whose state lives in its own session (upstream PR #559)
@@ -1902,7 +1907,28 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }();
             qdedup = mix_loader_ == nullptr && qdedup_on && strata::kernels::cpu::expert_layout().native;
             if (qdedup) win_.expert_input(tb, n, xm, cs);
+            iqr_pre_ready_[grp] = false;
+            iqr_pre_rot_[grp] = false;
+            iqr_pre_g256_[grp] = false;
             try {
+                if (mix_loader_ != nullptr && qdedup_on && iqr_moe_xq_ != nullptr && iqr_moe_xs_ != nullptr &&
+                    wsg->iq != nullptr && wsu->iq != nullptr && wsd->iq != nullptr &&
+                    (wsg->iq->form.rotated || wsu->iq->form.rotated)) {
+                    namespace iqr = strata::kernels::iqr;
+                    const iqr::WeightDev* w_ref = wsg->iq->form.rotated ? wsg->iq : wsu->iq;
+                    const bool g256 = w_ref->form.has_256_group();
+                    const auto sm = g256 ? iqr::ActScaleMode::Group256 : iqr::ActScaleMode::Group128;
+                    const int64_t ngrp = N / (g256 ? 256 : iqr::kBlockK);
+                    int8_t* xq_dst = iqr_moe_xq_ + (size_t) tb * (size_t) N;
+                    float* xs_dst = iqr_moe_xs_ + (size_t) tb * (size_t) ngrp;
+                    iqr::had_quant_act_i8(xm, N, n, (int) N, xq_dst, xs_dst, sm, cs);
+                    nsw.iqr_in_xq = xq_dst;
+                    nsw.iqr_in_xs = xs_dst;
+                    nsw.iqr_in_g256 = g256;
+                    iqr_pre_ready_[grp] = true;
+                    iqr_pre_rot_[grp] = true;
+                    iqr_pre_g256_[grp] = g256;
+                }
                 // the window's combine scales the shared rows itself (upstream b08cf3e1; the same bits, a launch fewer)
                 gate_later_[grp] = shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data,
                                                        sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
@@ -1948,8 +1974,21 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         mode.had_signs = had_sh_;
         if (prof_on_ && grp == 0) mode.stamp = [&stamp, l, grp](int i) { stamp(l, i, grp); };
         if (mix_loader_ != nullptr) {
+            const int8_t* pre_xq = nullptr;
+            const float* pre_xs = nullptr;
+            bool pre_rot = false;
+            bool pre_g256 = false;
+            if (iqr_pre_ready_[grp]) {
+                const int64_t ngrp = N / (iqr_pre_g256_[grp] ? 256 : strata::kernels::iqr::kBlockK);
+                pre_xq = iqr_moe_xq_ + (size_t) tb * (size_t) N;
+                pre_xs = iqr_moe_xs_ + (size_t) tb * (size_t) ngrp;
+                pre_rot = iqr_pre_rot_[grp];
+                pre_g256 = iqr_pre_g256_[grp];
+            }
             if (!mix_loader_->run_moe(l, mixed_ + (size_t) tb * N, ids_ + tb * K, w_ + tb * K, n, K, bo_ + tb * N,
-                                      shared_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr, cs, err))
+                                      shared_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr, cs, err,
+                                      /*ext_scratch=*/nullptr, /*ext_scratch_bytes=*/0, pre_xq, pre_xs, pre_rot,
+                                      pre_g256))
                 return false;
         } else {
             if (eager_kv && !recording_res_) {
