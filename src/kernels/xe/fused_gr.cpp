@@ -93,16 +93,16 @@ inline float dot8(const uint4 w, const float* x) {
     return acc;
 }
 inline float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
-inline float dot4_q8(uint32_t q, const float4 x) {
+[[maybe_unused]] inline float dot4_q8(uint32_t q, const float4 x) {
     float a = (float) (int8_t) (q & 255u) * x.x();
     a = sycl::fma((float) (int8_t) ((q >> 8) & 255u), x.y(), a);
     a = sycl::fma((float) (int8_t) ((q >> 16) & 255u), x.z(), a);
     return sycl::fma((float) (int8_t) ((q >> 24) & 255u), x.w(), a);
 }
-inline float dot16_q8(const uint4 q, const float4 x0, const float4 x1, const float4 x2, const float4 x3) {
+[[maybe_unused]] inline float dot16_q8(const uint4 q, const float4 x0, const float4 x1, const float4 x2, const float4 x3) {
     return (dot4_q8(q.x(), x0) + dot4_q8(q.y(), x1)) + (dot4_q8(q.z(), x2) + dot4_q8(q.w(), x3));
 }
-inline float half_warp_sum(const sycl::sub_group& sg, float v) {
+[[maybe_unused]] inline float half_warp_sum(const sycl::sub_group& sg, float v) {
     for (int o = 8; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
     return v;
 }
@@ -243,28 +243,30 @@ GrUpArgs<T> pack_gr_up_args(const GrMulti& m) {
     return a;
 }
 
-template <int N, int LR, int T, int COLS, bool DP4A = false, int SG = WARP>
-sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
+template <int N, int LR, int T, int COLS, bool DP4A, int SG>
+struct GrUpQ8Kernel {
     static_assert(COLS == 16 || COLS == 32, "a work-group's columns");
     static_assert(SG == 16 || SG == 32, "gr_up_q8 sub-group width");
     static_assert((LR == 256 || LR == 320) && (HC * COLS) % 32 == 0, "gr_up_q8 16-lane geometry");
-    constexpr int kSgs = THREADS / SG;
-    constexpr int PR = LR + HC;
-    constexpr size_t Q8_ROW_U = (size_t) LR / 32 * 34;
-    constexpr bool kHasTail64 = (LR == 320);
-    constexpr bool kAligned16 = (Q8_ROW_U % 16 == 0);
-    const GrUpArgs<T> args = pack_gr_up_args<T>(m);
-    return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) T * LR / 4), h);
-        sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(DP4A ? (size_t) T * LR / 4 : 1), h);
-        sycl::local_accessor<float, 1> lo_d(sycl::range<1>(DP4A ? (size_t) T * (LR / 32) : 1), h);
-        sycl::local_accessor<float, 1> rs_s(sycl::range<1>((size_t) T * HC), h);
-        sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) T * HC * COLS), h);
-        sycl::local_accessor<float, 1> mx(sycl::range<1>((size_t) T * COLS), h);
-        sycl::local_accessor<GrUpTokPtrs, 1> s_tok(sycl::range<1>(T > 1 ? (size_t) T : 1), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) (N / COLS) * THREADS, THREADS),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS),
-                                                  sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    static constexpr int kSgs = THREADS / SG;
+    static constexpr int PR = LR + HC;
+    static constexpr size_t Q8_ROW_U = (size_t) LR / 32 * 34;
+    static constexpr bool kHasTail64 = (LR == 320);
+    static constexpr bool kAligned16 = (Q8_ROW_U % 16 == 0);
+
+    GrUpArgs<T> args;
+    const float* part;
+    const float* ssg;
+    sycl::local_accessor<float4, 1> lo;
+    sycl::local_accessor<uint32_t, 1> lo_q;
+    sycl::local_accessor<float, 1> lo_d;
+    sycl::local_accessor<float, 1> rs_s;
+    sycl::local_accessor<float, 1> g;
+    sycl::local_accessor<float, 1> mx;
+    sycl::local_accessor<GrUpTokPtrs, 1> s_tok;
+
+    [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
             if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
                 (void) it;
                 return;
@@ -483,7 +485,22 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                 }
             }
             }
-        });
+    }
+};
+
+template <int N, int LR, int T, int COLS, bool DP4A = false, int SG = WARP>
+sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
+    const GrUpArgs<T> args = pack_gr_up_args<T>(m);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) T * LR / 4), h);
+        sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(DP4A ? (size_t) T * LR / 4 : 1), h);
+        sycl::local_accessor<float, 1> lo_d(sycl::range<1>(DP4A ? (size_t) T * (LR / 32) : 1), h);
+        sycl::local_accessor<float, 1> rs_s(sycl::range<1>((size_t) T * HC), h);
+        sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) T * HC * COLS), h);
+        sycl::local_accessor<float, 1> mx(sycl::range<1>((size_t) T * COLS), h);
+        sycl::local_accessor<GrUpTokPtrs, 1> s_tok(sycl::range<1>(T > 1 ? (size_t) T : 1), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) (N / COLS) * THREADS, THREADS),
+                       GrUpQ8Kernel<N, LR, T, COLS, DP4A, SG>{args, part, ssg, lo, lo_q, lo_d, rs_s, g, mx, s_tok});
     });
 }
 
@@ -575,29 +592,31 @@ sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part,
 // SG=32 (NVIDIA/AMD: 8 SGs x 4 rows = 32 rows/WG), plus optional SLM Q8_0 quantization of `xs` for DP4a reuse across
 // rows and tokens (while `inj` rows always read the exact FP32 `xs`).
 template <int N, int LR, int T, bool DP4A, int SG>
-sycl::event gr_read_q8_down(sycl::queue& q, const GrMulti& m, float* part) {
+struct GrReadQ8DownKernel {
     static_assert(SG == 16 || SG == 32, "gr_read_q8 sub-group width");
-    constexpr int D = N * HC;
-    constexpr int kSgs = THREADS / SG;
-    constexpr int kRpw = (SG == 16) ? 2 : Q8_RPW;
-    constexpr int Q8_RG = LR / (kSgs * kRpw);
-    constexpr int Q8_KC = N / Q8_CPS;
-    constexpr int NB_KC = Q8_KC / 32;
-    constexpr int Q8_SPB = Q8_KC / 128;
-    constexpr int PR = LR + HC;
-    constexpr size_t Q8_ROW_D = (size_t) D / 32 * 34;
-    constexpr bool kHasTail128 = (Q8_KC == 640);
+    static constexpr int D = N * HC;
+    static constexpr int kSgs = THREADS / SG;
+    static constexpr int kRpw = (SG == 16) ? 2 : Q8_RPW;
+    static constexpr int Q8_RG = LR / (kSgs * kRpw);
+    static constexpr int Q8_KC = N / Q8_CPS;
+    static constexpr int NB_KC = Q8_KC / 32;
+    static constexpr int Q8_SPB = Q8_KC / 128;
+    static constexpr int PR = LR + HC;
+    static constexpr size_t Q8_ROW_D = (size_t) D / 32 * 34;
+    static constexpr bool kHasTail128 = (Q8_KC == 640);
     static_assert((Q8_KC == 512 || Q8_KC == 640) && Q8_ROW_D % 16 == 0 && LR % (kSgs * kRpw) == 0,
                   "gr_read_q8 geometry");
-    float* ssg = part + (size_t) T * Q8_NKC * PR;
-    return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) T * Q8_KC / 4), h);
-        sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) kSgs * T), h);
-        sycl::local_accessor<uint32_t, 1> xs_q(sycl::range<1>(DP4A ? (size_t) T * Q8_KC / 4 : 1), h);
-        sycl::local_accessor<float, 1> xs_d(sycl::range<1>(DP4A ? (size_t) T * NB_KC : 1), h);
-        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) (Q8_RG + 1) * THREADS, Q8_NKC), sycl::range<2>(THREADS, 1)),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(THREADS, 1),
-                                                  sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+
+    GrMulti m;
+    float* part;
+    float* ssg;
+    sycl::local_accessor<float4, 1> xs;
+    sycl::local_accessor<float, 1> red;
+    sycl::local_accessor<uint32_t, 1> xs_q;
+    sycl::local_accessor<float, 1> xs_d;
+
+    [[sycl::reqd_work_group_size(THREADS, 1), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<2> it) const {
             if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
                 (void) it;
                 return;
@@ -824,7 +843,21 @@ sycl::event gr_read_q8_down(sycl::queue& q, const GrMulti& m, float* part) {
                 }
             }
             }
-        });
+    }
+};
+
+template <int N, int LR, int T, bool DP4A, int SG>
+sycl::event gr_read_q8_down(sycl::queue& q, const GrMulti& m, float* part) {
+    using K = GrReadQ8DownKernel<N, LR, T, DP4A, SG>;
+    float* ssg = part + (size_t) T * Q8_NKC * K::PR;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) T * K::Q8_KC / 4), h);
+        sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) K::kSgs * T), h);
+        sycl::local_accessor<uint32_t, 1> xs_q(sycl::range<1>(DP4A ? (size_t) T * K::Q8_KC / 4 : 1), h);
+        sycl::local_accessor<float, 1> xs_d(sycl::range<1>(DP4A ? (size_t) T * K::NB_KC : 1), h);
+        h.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) (K::Q8_RG + 1) * THREADS, Q8_NKC), sycl::range<2>(THREADS, 1)),
+            K{m, part, ssg, xs, red, xs_q, xs_d});
     });
 }
 

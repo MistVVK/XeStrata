@@ -233,7 +233,8 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
-inline float bf16_vec8_fma(const sycl::uint4& wv, const sycl::float4& x0, const sycl::float4& x1, float acc) {
+[[maybe_unused]] inline float bf16_vec8_fma(const sycl::uint4& wv, const sycl::float4& x0, const sycl::float4& x1,
+                                            float acc) {
     const uint32_t u0 = wv.x(), u1 = wv.y(), u2 = wv.z(), u3 = wv.w();
     acc = sycl::fma(sycl::bit_cast<float>(u0 << 16), x0.x(), acc);
     acc = sycl::fma(sycl::bit_cast<float>(u0 & 0xffff0000u), x0.y(), acc);
@@ -249,18 +250,19 @@ inline float bf16_vec8_fma(const sycl::uint4& wv, const sycl::float4& x0, const 
 // Single-token vectorized sub-group BF16 GEMV: R output rows per SG-lane sub-group (SG=16 on Intel Xe/Xe2, SG=32 on
 // NVIDIA/AMD), 128-bit weight loads (8 BF16s = uint4) and 128-bit FP32 activation loads (2 x float4), 2x K-unroll with
 // two independent accumulators per row, zero local memory and zero work-group barriers.
-template<int R, int SG = WARP>
-sycl::event launch_mmvf_t1_vec(sycl::queue& q, const float* x, const uint16_t* w, float* y, int n_in, int64_t n_out) {
+template<int R, int SG>
+struct MmvfT1VecKernel {
     static_assert(SG == 16 || SG == 32, "mmvf sub-group width");
-    constexpr int kSgPerWg = (R == 1) ? (256 / SG) : (128 / SG);
-    const int64_t n_sg = (n_out + R - 1) / R;
-    const size_t n_wg = (size_t) ((n_sg + kSgPerWg - 1) / kSgPerWg);
-    const size_t wg_threads = (size_t) kSgPerWg * (size_t) SG;
-    const int64_t n_vec = n_in >> 3;
-    return q.parallel_for(
-        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * SG),
-                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    static constexpr int kSgPerWg = (R == 1) ? (256 / SG) : (128 / SG);
+    const float* x;
+    const uint16_t* w;
+    float* y;
+    int n_in;
+    int64_t n_out;
+    int64_t n_vec;
+
+    [[sycl::reqd_work_group_size(kSgPerWg * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
             if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
                 (void) it;
                 return;
@@ -300,27 +302,38 @@ sycl::event launch_mmvf_t1_vec(sycl::queue& q, const float* x, const uint16_t* w
                 }
             }
             }
-        });
+    }
+};
+
+template<int R, int SG = WARP>
+sycl::event launch_mmvf_t1_vec(sycl::queue& q, const float* x, const uint16_t* w, float* y, int n_in, int64_t n_out) {
+    using K = MmvfT1VecKernel<R, SG>;
+    const int64_t n_sg = (n_out + R - 1) / R;
+    const size_t n_wg = (size_t) ((n_sg + K::kSgPerWg - 1) / K::kSgPerWg);
+    const size_t wg_threads = (size_t) K::kSgPerWg * (size_t) SG;
+    return q.parallel_for(sycl::nd_range<1>(n_wg * wg_threads, wg_threads), K{x, w, y, n_in, n_out, n_in >> 3});
 }
 
 // Multi-token vectorized sub-group BF16 GEMV (NT in 2..8): R output rows per SG-lane sub-group, adaptive kSgPerWg
 // (fewer SGs/WG for small n_out so WG count fills all CUs/SMs/Xe-cores), zero local memory and zero barriers.
 template<int NT, int SG, int R, int kSgPerWg>
-sycl::event launch_mmvf_multi_vec(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
-                                  int n_in, int64_t n_out, int n_tok_arg, MmvfAux aux = {}) {
+struct MmvfMultiVecKernel {
     static_assert(SG == 16 || SG == 32, "mmvf sub-group width");
     static_assert(R == 1 || R == 2, "mmvf multi rows per sub-group");
-    const int64_t rows_all = n_out + (R == 1 && aux.w != nullptr ? 1 : 0);
-    const int64_t n_sg = (rows_all + R - 1) / R;
-    const size_t n_wg = (size_t) ((n_sg + kSgPerWg - 1) / kSgPerWg);
-    const size_t wg_threads = (size_t) kSgPerWg * (size_t) SG;
-    const int64_t n_vec = n_in >> 3;
-    const int64_t ldx4 = ldx >> 2;
-    const int n_tok = n_tok_arg;
-    return q.parallel_for(
-        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * SG),
-                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    const float* x;
+    const uint16_t* w;
+    float* y;
+    int64_t ldy;
+    int n_in;
+    int64_t n_out;
+    int64_t rows_all;
+    int64_t n_vec;
+    int64_t ldx4;
+    int n_tok;
+    MmvfAux aux;
+
+    [[sycl::reqd_work_group_size(kSgPerWg * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
             if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
                 (void) it;
                 return;
@@ -409,31 +422,45 @@ sycl::event launch_mmvf_multi_vec(sycl::queue& q, const float* x, int64_t ldx, c
                 }
             }
             }
-        });
+    }
+};
+
+template<int NT, int SG, int R, int kSgPerWg>
+sycl::event launch_mmvf_multi_vec(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                  int n_in, int64_t n_out, int n_tok_arg, MmvfAux aux = {}) {
+    const int64_t rows_all = n_out + (R == 1 && aux.w != nullptr ? 1 : 0);
+    const int64_t n_sg = (rows_all + R - 1) / R;
+    const size_t n_wg = (size_t) ((n_sg + kSgPerWg - 1) / kSgPerWg);
+    const size_t wg_threads = (size_t) kSgPerWg * (size_t) SG;
+    return q.parallel_for(
+        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
+        MmvfMultiVecKernel<NT, SG, R, kSgPerWg>{x, w, y, ldy, n_in, n_out, rows_all, n_in >> 3, ldx >> 2, n_tok_arg, aux});
 }
 
 // Multi-token vectorized sub-group BF16 GEMV (NT in 2..8) with SLM activation caching: all kSgPerWg sub-groups
 // cooperatively stage each K-tile of `x` (4 * SG float4s per token) into local memory once and reuse it across
 // kSgPerWg * R output rows. Supports SG=16 (Intel) and SG=32 (NVIDIA/AMD), adaptive kSgPerWg, and R=1 or R=2.
 template<int NT, int SG, int R, int kSgPerWg>
-sycl::event launch_mmvf_multi_vec_slm(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y,
-                                      int64_t ldy, int n_in, int64_t n_out, int n_tok_arg, MmvfAux aux = {}) {
+struct MmvfMultiVecSlmKernel {
     static_assert(SG == 16 || SG == 32, "mmvf sub-group width");
     static_assert(R == 1 || R == 2, "mmvf multi rows per sub-group");
-    constexpr int kTileF4 = 4 * SG;   // 64 float4s (SG=16) or 128 float4s (SG=32) = 2 * SG vec8s
-    const int64_t rows_all = n_out + (R == 1 && aux.w != nullptr ? 1 : 0);
-    const int64_t n_sg = (rows_all + R - 1) / R;
-    const size_t n_wg = (size_t) ((n_sg + kSgPerWg - 1) / kSgPerWg);
-    const size_t wg_threads = (size_t) kSgPerWg * (size_t) SG;
-    const int64_t n_vec = n_in >> 3;
-    const int64_t ldx4 = ldx >> 2;
-    const int n_tok = n_tok_arg;
-    return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<sycl::float4, 1> x_slm(sycl::range<1>((size_t) NT * (size_t) kTileF4), h);
-        h.parallel_for(
-            sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
-            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * SG),
-                                       sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    static constexpr int kTileF4 = 4 * SG;   // 64 float4s (SG=16) or 128 float4s (SG=32) = 2 * SG vec8s
+    static constexpr size_t wg_threads = (size_t) kSgPerWg * (size_t) SG;
+    const float* x;
+    const uint16_t* w;
+    float* y;
+    int64_t ldy;
+    int n_in;
+    int64_t n_out;
+    int64_t rows_all;
+    int64_t n_vec;
+    int64_t ldx4;
+    int n_tok;
+    MmvfAux aux;
+    sycl::local_accessor<sycl::float4, 1> x_slm;
+
+    [[sycl::reqd_work_group_size(kSgPerWg * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
                 if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
                     (void) it;
                     return;
@@ -583,7 +610,21 @@ sycl::event launch_mmvf_multi_vec_slm(sycl::queue& q, const float* x, int64_t ld
                     }
                 }
                 }
-            });
+    }
+};
+
+template<int NT, int SG, int R, int kSgPerWg>
+sycl::event launch_mmvf_multi_vec_slm(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y,
+                                      int64_t ldy, int n_in, int64_t n_out, int n_tok_arg, MmvfAux aux = {}) {
+    using K = MmvfMultiVecSlmKernel<NT, SG, R, kSgPerWg>;
+    const int64_t rows_all = n_out + (R == 1 && aux.w != nullptr ? 1 : 0);
+    const int64_t n_sg = (rows_all + R - 1) / R;
+    const size_t n_wg = (size_t) ((n_sg + kSgPerWg - 1) / kSgPerWg);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::float4, 1> x_slm(sycl::range<1>((size_t) NT * (size_t) K::kTileF4), h);
+        h.parallel_for(
+            sycl::nd_range<1>(n_wg * K::wg_threads, K::wg_threads),
+            K{x, w, y, ldy, n_in, n_out, rows_all, n_in >> 3, ldx >> 2, n_tok_arg, aux, x_slm});
     });
 }
 
@@ -880,24 +921,28 @@ bool multi_vec_ok(const float* x, int64_t ldx, const uint16_t* w, int64_t n_in, 
 
 // Single-token fused 3-matrix BF16 GEMV sharing input x (e.g. Q, K, V): R output rows per SG-lane sub-group, each
 // sub-group staying within one matrix so there is zero branch divergence inside the K loop.
-template<int R, int SG = WARP>
-sycl::event launch_mmvf_t1_triple(sycl::queue& q, const float* x,
-                                  const uint16_t* w0, float* y0, int64_t n_out0,
-                                  const uint16_t* w1, float* y1, int64_t n_out1,
-                                  const uint16_t* w2, float* y2, int64_t n_out2, int n_in) {
+template<int R, int SG>
+struct MmvfT1TripleKernel {
     static_assert(SG == 16 || SG == 32, "mmvf sub-group width");
-    constexpr int kSgPerWg = (R == 1) ? (256 / SG) : (128 / SG);
-    const int64_t sg0 = (n_out0 + R - 1) / R;
-    const int64_t sg1 = (n_out1 + R - 1) / R;
-    const int64_t sg2 = (n_out2 + R - 1) / R;
-    const int64_t total_sg = sg0 + sg1 + sg2;
-    const size_t n_wg = (size_t) ((total_sg + kSgPerWg - 1) / kSgPerWg);
-    const size_t wg_threads = (size_t) kSgPerWg * (size_t) SG;
-    const int64_t n_vec = n_in >> 3;
-    return q.parallel_for(
-        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * SG),
-                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    static constexpr int kSgPerWg = (R == 1) ? (256 / SG) : (128 / SG);
+    const float* x;
+    const uint16_t* w0;
+    float* y0;
+    int64_t n_out0;
+    const uint16_t* w1;
+    float* y1;
+    int64_t n_out1;
+    const uint16_t* w2;
+    float* y2;
+    int64_t n_out2;
+    int n_in;
+    int64_t sg0;
+    int64_t sg1;
+    int64_t total_sg;
+    int64_t n_vec;
+
+    [[sycl::reqd_work_group_size(kSgPerWg * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
             if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
                 (void) it;
                 return;
@@ -947,24 +992,42 @@ sycl::event launch_mmvf_t1_triple(sycl::queue& q, const float* x,
                 }
             }
             }
-        });
+    }
+};
+
+template<int R, int SG = WARP>
+sycl::event launch_mmvf_t1_triple(sycl::queue& q, const float* x,
+                                  const uint16_t* w0, float* y0, int64_t n_out0,
+                                  const uint16_t* w1, float* y1, int64_t n_out1,
+                                  const uint16_t* w2, float* y2, int64_t n_out2, int n_in) {
+    using K = MmvfT1TripleKernel<R, SG>;
+    const int64_t sg0 = (n_out0 + R - 1) / R;
+    const int64_t sg1 = (n_out1 + R - 1) / R;
+    const int64_t sg2 = (n_out2 + R - 1) / R;
+    const int64_t total_sg = sg0 + sg1 + sg2;
+    const size_t n_wg = (size_t) ((total_sg + K::kSgPerWg - 1) / K::kSgPerWg);
+    const size_t wg_threads = (size_t) K::kSgPerWg * (size_t) SG;
+    return q.parallel_for(
+        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
+        K{x, w0, y0, n_out0, w1, y1, n_out1, w2, y2, n_out2, n_in, sg0, sg1, total_sg, n_in >> 3});
 }
 
 // Single-token fused gate + up + SwiGLU BF16 GEMV: R output pairs (2*R weight rows) per SG-lane sub-group, sharing x
 // once and computing silu(gate) * up in registers.
-template<int R, int SG = WARP>
-sycl::event launch_mmvf_t1_swiglu(sycl::queue& q, const float* x, const uint16_t* w_gate, const uint16_t* w_up,
-                                  float* y, int n_in, int64_t n_out) {
+template<int R, int SG>
+struct MmvfT1SwigluKernel {
     static_assert(SG == 16 || SG == 32, "mmvf sub-group width");
-    constexpr int kSgPerWg = (R == 1) ? (256 / SG) : (128 / SG);
-    const int64_t n_sg = (n_out + R - 1) / R;
-    const size_t n_wg = (size_t) ((n_sg + kSgPerWg - 1) / kSgPerWg);
-    const size_t wg_threads = (size_t) kSgPerWg * (size_t) SG;
-    const int64_t n_vec = n_in >> 3;
-    return q.parallel_for(
-        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kSgPerWg * SG),
-                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    static constexpr int kSgPerWg = (R == 1) ? (256 / SG) : (128 / SG);
+    const float* x;
+    const uint16_t* w_gate;
+    const uint16_t* w_up;
+    float* y;
+    int n_in;
+    int64_t n_out;
+    int64_t n_vec;
+
+    [[sycl::reqd_work_group_size(kSgPerWg * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
             if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
                 (void) it;
                 return;
@@ -1017,7 +1080,17 @@ sycl::event launch_mmvf_t1_swiglu(sycl::queue& q, const float* x, const uint16_t
                 }
             }
             }
-        });
+    }
+};
+
+template<int R, int SG = WARP>
+sycl::event launch_mmvf_t1_swiglu(sycl::queue& q, const float* x, const uint16_t* w_gate, const uint16_t* w_up,
+                                  float* y, int n_in, int64_t n_out) {
+    using K = MmvfT1SwigluKernel<R, SG>;
+    const int64_t n_sg = (n_out + R - 1) / R;
+    const size_t n_wg = (size_t) ((n_sg + K::kSgPerWg - 1) / K::kSgPerWg);
+    const size_t wg_threads = (size_t) K::kSgPerWg * (size_t) SG;
+    return q.parallel_for(sycl::nd_range<1>(n_wg * wg_threads, wg_threads), K{x, w_gate, w_up, y, n_in, n_out, n_in >> 3});
 }
 
 // Multi-token form indices for bf16_gemv_fp32_mmvf_multi:

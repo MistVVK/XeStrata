@@ -792,19 +792,22 @@ inline float mmvq_sg_sum(sycl::sub_group sg, float v) {
 // A column's arithmetic does not depend on NCOLS, so every column is bitwise its single-column call.
 // With `weights2` (a second matrix of the same type and shape, upstream b08cf3e1's pair), rows n_out .. 2 n_out - 1
 // are its rows, written to y2: two products of the same activations in one launch, each row's arithmetic unchanged.
-template<typename F, int NCOLS, int RPG, int SG = WARP>
-sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
-                       const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
+template<typename F, int NCOLS, int RPG, int SG>
+struct MmvqRowKernel {
     static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
     static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
-    const int rows_all = n_out + m2;
-    const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
-    return q.parallel_for(
-        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
-                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    const void* weights;
+    const Q81Block* x;
+    float* y;
+    int n_in;
+    int n_out;
+    const void* weights2;
+    float* y2;
+    int m2;
+    int rows_all;
+
+    [[sycl::reqd_work_group_size(RPG * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
         if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
             (void) it;
             return;
@@ -848,7 +851,19 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
             if (lane == 0) ydst[std::size_t(j) * y_stride + row] = s;
         }
         }
-    });
+    }
+};
+
+template<typename F, int NCOLS, int RPG, int SG = WARP>
+sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                       const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
+    const int rows_all = n_out + m2;
+    const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        MmvqRowKernel<F, NCOLS, RPG, SG>{weights, x, y, n_in, n_out, weights2, y2, m2, rows_all});
 }
 
 // Multi-column SLM activation-staged row kernel (NCOLS >= 4): all RPG sub-groups in the work-group cooperatively stage
@@ -860,27 +875,29 @@ constexpr std::size_t mmvq_row_slm_bytes() {
     return std::size_t(NCOLS) * std::size_t((SG / F::T) * F::KBY) * sizeof(Q81Block);
 }
 
-template<typename F, int NCOLS, int RPG, int SG = WARP>
-sycl::event launch_row_slm(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
-                           const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
+template<typename F, int NCOLS, int RPG, int SG>
+struct MmvqRowSlmKernel {
     static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
     static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
     static_assert(sizeof(Q81Block) == 36, "Q81Block must be 9 x uint32_t");
-    constexpr int kBlocksPerStep = SG / F::T;
-    constexpr int kTileQ8 = kBlocksPerStep * F::KBY;
-    constexpr int kQ8Words = sizeof(Q81Block) / sizeof(uint32_t);
-    constexpr int kTileWords = kTileQ8 * kQ8Words;
-    constexpr int kWgThreads = RPG * SG;
-    const auto* x_u32 = static_cast<const uint32_t*>(x_q8_1);
-    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
-    const int rows_all = n_out + m2;
-    const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
-    return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint32_t, 1> x_slm_u32(sycl::range<1>(std::size_t(NCOLS) * std::size_t(kTileWords)), h);
-        h.parallel_for(
-            sycl::nd_range<1>(groups * kWgThreads, kWgThreads),
-            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWgThreads),
-                                       sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    static constexpr int kBlocksPerStep = SG / F::T;
+    static constexpr int kTileQ8 = kBlocksPerStep * F::KBY;
+    static constexpr int kQ8Words = sizeof(Q81Block) / sizeof(uint32_t);
+    static constexpr int kTileWords = kTileQ8 * kQ8Words;
+    static constexpr int kWgThreads = RPG * SG;
+    const void* weights;
+    const uint32_t* x_u32;
+    float* y;
+    int n_in;
+    int n_out;
+    const void* weights2;
+    float* y2;
+    int m2;
+    int rows_all;
+    sycl::local_accessor<uint32_t, 1> x_slm_u32;
+
+    [[sycl::reqd_work_group_size(kWgThreads), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
             if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
                 (void) it;
                 return;
@@ -945,26 +962,44 @@ sycl::event launch_row_slm(sycl::queue& q, const void* weights, const void* x_q8
                 }
             }
             }
-        });
+    }
+};
+
+template<typename F, int NCOLS, int RPG, int SG = WARP>
+sycl::event launch_row_slm(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                           const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
+    using K = MmvqRowSlmKernel<F, NCOLS, RPG, SG>;
+    const auto* x_u32 = static_cast<const uint32_t*>(x_q8_1);
+    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
+    const int rows_all = n_out + m2;
+    const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> x_slm_u32(sycl::range<1>(std::size_t(NCOLS) * std::size_t(K::kTileWords)), h);
+        h.parallel_for(
+            sycl::nd_range<1>(groups * K::kWgThreads, K::kWgThreads),
+            K{weights, x_u32, y, n_in, n_out, weights2, y2, m2, rows_all, x_slm_u32});
     });
 }
 
 // Heterogeneous-format pair row kernel: rows [0, n_out1) run F1 on w1 -> y1, rows [n_out1, n_out1 + m2) run F2 on
 // w2 -> y2 in one launch sharing x_q8_1.  The branch is uniform per sub-group (zero intra-warp divergence) and every
 // row's arithmetic is bitwise identical to launch_row.
-template<typename F1, typename F2, int NCOLS, int RPG, int SG = WARP>
-sycl::event launch_row_pair2(sycl::queue& q, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
-                             int n_in, int n_out1, int n_out2) {
+template<typename F1, typename F2, int NCOLS, int RPG, int SG>
+struct MmvqRowPair2Kernel {
     static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
     static_assert(SG % F1::T == 0 && SG % F2::T == 0, "a block's lanes must divide the sub-group");
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const int m2 = n_out2 > 0 ? n_out2 : n_out1;
-    const int rows_all = n_out1 + m2;
-    const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
-    return q.parallel_for(
-        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
-                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    const void* w1;
+    const void* w2;
+    const Q81Block* x;
+    float* y1;
+    float* y2;
+    int n_in;
+    int n_out1;
+    int m2;
+    int rows_all;
+
+    [[sycl::reqd_work_group_size(RPG * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
         if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
             (void) it;
             return;
@@ -1004,22 +1039,37 @@ sycl::event launch_row_pair2(sycl::queue& q, const void* w1, const void* w2, con
         if (row < n_out1) run_one(std::type_identity<F1>{}, w1, y1, row, n_out1);
         else run_one(std::type_identity<F2>{}, w2, y2, row - n_out1, m2);
         }
-    });
+    }
+};
+
+template<typename F1, typename F2, int NCOLS, int RPG, int SG = WARP>
+sycl::event launch_row_pair2(sycl::queue& q, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
+                             int n_in, int n_out1, int n_out2) {
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int m2 = n_out2 > 0 ? n_out2 : n_out1;
+    const int rows_all = n_out1 + m2;
+    const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        MmvqRowPair2Kernel<F1, F2, NCOLS, RPG, SG>{w1, w2, x, y1, y2, n_in, n_out1, m2, rows_all});
 }
 
 // Single-column indexed row MMVQ: reads candidate rows directly from the full weight table via `cand` (and optional
 // `vocab_map`), eliminating the intermediate `gather_rows` copy for 2-stage exact sketch LM heads.
-template<typename F, int RPG, int SG = WARP>
-sycl::event launch_row_indexed(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_cand,
-                               const int32_t* cand, const int32_t* vocab_map) {
+template<typename F, int RPG, int SG>
+struct MmvqRowIndexedKernel {
     static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
     static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const std::size_t groups = (std::size_t(n_cand) + RPG - 1) / RPG;
-    return q.parallel_for(
-        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
-                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    const void* weights;
+    const Q81Block* x;
+    float* y;
+    int n_in;
+    int n_cand;
+    const int32_t* cand;
+    const int32_t* vocab_map;
+
+    [[sycl::reqd_work_group_size(RPG * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
         if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
             (void) it;
             return;
@@ -1053,26 +1103,39 @@ sycl::event launch_row_indexed(sycl::queue& q, const void* weights, const void* 
         const float s = mmvq_sg_sum<SG>(sg, tmp);
         if (lane == 0) y[out_row] = s;
         }
-    });
+    }
+};
+
+template<typename F, int RPG, int SG = WARP>
+sycl::event launch_row_indexed(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_cand,
+                               const int32_t* cand, const int32_t* vocab_map) {
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const std::size_t groups = (std::size_t(n_cand) + RPG - 1) / RPG;
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        MmvqRowIndexedKernel<F, RPG, SG>{weights, x, y, n_in, n_cand, cand, vocab_map});
 }
 
 // Interleaved 2-row per sub-group layout (G1): each sub-group computes two consecutive output rows in a single K
 // pass, loading the activation x (and Q4_K/Q5_K min-term sum s2) once per block and sharing it across both rows.
 // Each row accumulates the exact same block sequence and xor reduction as launch_row (bit-exact with 1-row/SG).
-template<typename F, int NCOLS, int RPG, int SG = WARP>
-sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
-                        const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
+template<typename F, int NCOLS, int RPG, int SG>
+struct MmvqRow2Kernel {
     static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
     static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
-    const int sg1 = (n_out + 1) / 2;
-    const int sg_total = sg1 + (weights2 ? (m2 + 1) / 2 : 0);
-    const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
-    return q.parallel_for(
-        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
-                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    const void* weights;
+    const Q81Block* x;
+    float* y;
+    int n_in;
+    int n_out;
+    const void* weights2;
+    float* y2;
+    int m2;
+    int sg1;
+    int sg_total;
+
+    [[sycl::reqd_work_group_size(RPG * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
         if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
             (void) it;
             return;
@@ -1134,25 +1197,39 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
             }
         }
         }
-    });
+    }
+};
+
+template<typename F, int NCOLS, int RPG, int SG = WARP>
+sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                        const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
+    const int sg1 = (n_out + 1) / 2;
+    const int sg_total = sg1 + (weights2 ? (m2 + 1) / 2 : 0);
+    const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        MmvqRow2Kernel<F, NCOLS, RPG, SG>{weights, x, y, n_in, n_out, weights2, y2, m2, sg1, sg_total});
 }
 
 // Multi-row sub-group layout (kept distinct from launch_row so the 1-row/SG hot loop retains zero extra live state):
 // each sub-group processes `rows_per_sg` consecutive output rows with identical per-row arithmetic (bitwise equal to
 // launch_row), reducing tail-wave underutilization on large GPUs when selected by the out-of-cache autotuner.
-template<typename F, int NCOLS, int RPG, int SG = WARP>
-sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
-                             int rows_per_sg) {
+template<typename F, int NCOLS, int RPG, int SG>
+struct MmvqRowMultiKernel {
     static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
     static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
-    const auto* w = static_cast<const typename F::Block*>(weights);
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const int sg_total = (n_out + rows_per_sg - 1) / rows_per_sg;
-    const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
-    return q.parallel_for(
-        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
-                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+    const void* weights;
+    const typename F::Block* w;
+    const Q81Block* x;
+    float* y;
+    int n_in;
+    int n_out;
+    int rows_per_sg;
+
+    [[sycl::reqd_work_group_size(RPG * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
         if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
             (void) it;
             return;
@@ -1189,7 +1266,19 @@ sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_
             }
         }
         }
-    });
+    }
+};
+
+template<typename F, int NCOLS, int RPG, int SG = WARP>
+sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                             int rows_per_sg) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int sg_total = (n_out + rows_per_sg - 1) / rows_per_sg;
+    const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        MmvqRowMultiKernel<F, NCOLS, RPG, SG>{weights, w, x, y, n_in, n_out, rows_per_sg});
 }
 
 // the work-group layout: four sub-groups a row (or a row each, for rows of fewer blocks than an iteration takes)

@@ -939,7 +939,7 @@
   },
   "GR_READ_DP4A": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:843"
+    "src/kernels/xe/fused_gr.cpp:876"
    ]
   },
   "GR_UP_DP4A": {
@@ -1700,8 +1700,8 @@
   },
   "MMVF_MMA": {
    "reads": [
-    "src/kernels/xe/bf16_gemv.cpp:855",
-    "src/kernels/xe/bf16_gemv.cpp:1053"
+    "src/kernels/xe/bf16_gemv.cpp:896",
+    "src/kernels/xe/bf16_gemv.cpp:1126"
    ]
   },
   "MMVF_MULTI_VEC": {
