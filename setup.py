@@ -168,7 +168,7 @@ HF_REVISIONS = {
     "MistVVK/Qwen3.8-Flash-Next-Refusal-Removal": "7d361569ca0861090cc950921ac7ef9b8fd18260",       # 2026-12-01
     "MistVVK/Qwen3.8-27B-Refusal-Removal": "205ab8304494874a1b29bbd5f9a40a6004ddcbcc",              # 2026-12-01
     "MistVVK/Inkling-2-Mini-Refusal-Removal": "b434fe9f3ca9a5e9d320879b0b7781ed90328e46",           # 2026-12-01
-    "MistVVK/Qwen4-35B-A3B-Refusal-Removal": "aa759cd47ad47bbc7aca9540a781a3cb28508e5d",            # 2026-12-05
+    "MistVVK/Qwen4-35B-A3B-Refusal-Removal": "7726c32aa50823cee8459daa16ccb9ee4ddd8a36",            # 2026-12-08
     # Twindex dual-index KV compression fits (fetched to <data>/models/twindex/)
     "MistVVK/Qwen3.8-Flash-Next-Twindex": "147c540e0dc6b05706a2e5f48b88d65e35db56bf",               # 2026-11-30
     "MistVVK/Inkling-2-Mini-QSA-Twindex": "c1dc2f7445524b598d449518c62dfbe7bc2d0899",               # 2026-11-30
@@ -692,7 +692,7 @@ MODEL_TERMS: dict[str, dict] = {
         "card": "apache-2.0",
         "texts": [
             ("hf:MistVVK/Qwen4-35B-A3B-Refusal-Removal",
-             "aa759cd47ad47bbc7aca9540a781a3cb28508e5d", "LICENSE", 10280,
+             "7726c32aa50823cee8459daa16ccb9ee4ddd8a36", "LICENSE", 10280,
              "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
         ],
     },
@@ -3563,13 +3563,13 @@ REFUSAL_CVECS: dict[str, dict[str, Any]] = {
     },
     "qwen4-35b-a3b": {
         "repo": "MistVVK/Qwen4-35B-A3B-Refusal-Removal",
-        "file": "qwen4-35b-a3b-refusal-removal-rank1.gguf",
-        "size": 8384,
-        "sha256": "bcc1f4df0edaa17580e384033ff028399ec4f3e4070608335c5b5fa9b9aee1ef",
-        "layers": (0, 39),
+        "file": "qwen4-35b-a3b-refusal-removal-sc117-p3-rank2.gguf",
+        "size": 857344,
+        "sha256": "cb8bba720b46bbf3ffd1a21453b3e6a2f7207f0a41052e19715420a7f411d1e2",
+        "layers": (8, 33),
         "mode": "block-project",
-        "dir": "single:0",
-        "scale": "1.4",
+        "dir": "per-layer",
+        "scale": "1.0",
     },
 }
 for _cv in REFUSAL_CVECS.values():

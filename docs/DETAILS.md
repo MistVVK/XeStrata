@@ -79,8 +79,8 @@ For supported non-abliterated models (Qwen3.8-Flash-Next, Edge0, Qwen3.8-27B, In
 
 - **4-layer guard:** pre-abliterated models (SC117, huihui-ai, Usuzumi, IndrasMirror, etc.) automatically suppress
   `cvec` via name, family flag, metadata, and runtime checks to prevent double application.
-- **Override:** pass `--refusal-removal off` to disable, or append `:<scale>` to adjust strength (defaults are `1.3`
-  for Qwen3.8-27B and `1.4` for Qwen4-35B-A3B).
+- **Override:** pass `--refusal-removal off` to disable, or append `:<scale>` to adjust strength (default is `1.3` for
+  Qwen3.8-27B and `1.0` for the other supported models, including Qwen4-35B-A3B's SC117 `P3` rank-2 split vector).
 
 ## Local GGUFs and low-RAM mode
 
