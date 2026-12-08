@@ -14498,7 +14498,7 @@ def main() -> int:
     if drafting == "off":
         args += ["--draft", "off"]
     elif drafting == "dfly2" and dfly2_pack is not None and dfly2_pack.exists():
-        args += ["--draft", "dfly2", "--draft-model", str(dfly2_pack), "--spec", "8"]   # the anchor + up to 7 drafts
+        args += ["--draft", "dfly2", "--draft-model", str(dfly2_pack)]
     elif drafting == "dflash2" and df2_allowed and df2_use.exists():
         args += ["--draft", "dflash2", "--draft-model", str(df2_use), "--spec", "6"]   # the anchor + up to 7 drafts
     elif drafting == "auto":
