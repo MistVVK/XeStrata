@@ -4129,7 +4129,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         return e != nullptr && (int) std::strtol(e, nullptr, 10) != 0;
                     }();
                     const bool want_gdn_z = (!kva_state_only || kva_gdn_norm);
-                    const bool use_iqr_bf16_gdn = !has_gdn_l && !prefill_fp32_ref_enabled();
+                    const bool use_iqr_bf16_gdn =
+                        !has_gdn_l && !prefill_fp32_ref_enabled() && !strata::kernels::onednn_dense_ok(m.cs);
                     bool qkv_bf16 = false;
                     bool z_bf16 = false;
                     const bool qkv_z_paired =
@@ -4566,9 +4567,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     bool shexp_fused_done = false;
                     if (!has_sh_l && !prefill_fp32_ref_enabled() && wsg->iq != nullptr && wsu->iq != nullptr &&
                         wsd->iq != nullptr && (FF % strata::kernels::iqr::kBlockK) == 0) {
-                        auto* g_bf16 = reinterpret_cast<uint16_t*>(m.sgate);
-                        if (m.gemm.iqr_pair(m.mixed_h, *wsg->iq, *wsu->iq, g_bf16, 2 * FF, 1, g_bf16 + FF, 2 * FF, 1,
-                                            T_gemm)) {
+                        if (m.gemm.iqr_pair(m.mixed_h, *wsg->iq, *wsu->iq, m.sgate, FF, 0, m.sup, FF, 0, T_gemm)) {
+                            swiglu_pair(m.sgate, m.sup, m.sh_h, T_gemm, m.cs, FF);
                             const bool r_sh = wsg->iq->form.rotated;
                             const bool g2_sh = wsg->iq->form.has_256_group();
                             const bool d_g256 = wsd->iq->form.has_256_group();
@@ -4605,10 +4605,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 auto* sh_xs = reinterpret_cast<float*>(sh_base + sh_xq_b);
                                 const auto sm_d = d_g256 ? strata::kernels::iqr::ActScaleMode::Group256
                                                          : strata::kernels::iqr::ActScaleMode::Group128;
-                                strata::kernels::iqr::gated_had_quant_i8_bf16(
-                                    g_bf16, nullptr, static_cast<int>(T_gemm), static_cast<int>(FF),
-                                    strata::kernels::iqr::ActMode::SiLU, sh_xq, sh_xs, nullptr, sm_d, m.cs,
-                                    wsd->iq->form.rotated);
+                                strata::kernels::iqr::had_quant_act_i8_f16(
+                                    m.sh_h, FF, static_cast<int>(T_gemm), static_cast<int>(FF), sh_xq, sh_xs, sm_d,
+                                    m.cs, wsd->iq->form.rotated);
                                 if (defer_mix_now) {
                                     strata::kernels::iqr::gemm_bf16(*wsd->iq, sh_xq, sh_xs, static_cast<int>(T_gemm),
                                                                     reinterpret_cast<uint16_t*>(m.shared), N, m.cs);
@@ -4642,8 +4641,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         }
                                     }
                                 }
-                                swiglu_pair_16(ActView{g_bf16, T, 2 * FF, 2 * FF, ActDtype::BF16}, ActView{},
-                                               ActView{m.sh_h, T, FF, FF, ActDtype::FP16}, m.cs);
                                 m.gemm.invalidate_iqr_cache();
                                 shared_is_bf16 =
                                     defer_mix_now &&

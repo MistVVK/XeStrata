@@ -3241,7 +3241,7 @@ bool try_tuned_large_prefill(sycl::queue& q, void* stream, int backend, const Mm
 
     auto run_with_fallback = [&](int primary) -> bool {
         if (exec_single_mma_choice(q, stream, backend, a, b, primary, ev)) return true;
-        const int order[3] = {1, 0, 2};
+        const int order[3] = {0, 1, 2};
         for (int c : order) {
             if (c != primary && exec_single_mma_choice(q, stream, backend, a, b, c, ev)) return true;
         }
@@ -3255,11 +3255,15 @@ bool try_tuned_large_prefill(sycl::queue& q, void* stream, int backend, const Mm
         if (it != tbl.single.end()) return run_with_fallback(it->second);
     }
 
+    const bool onednn_ok = (backend == 1 || backend == 2) && strata::kernels::onednn_dense_ok(stream);
+    const bool recording = (q.ext_oneapi_get_state() == syclex::queue_state::recording);
+
     const core::TuneCache cache(q);
     const auto disk_key = core::tune_fields({backend, b, out_kind, mb, a.c.N, a.c.K, g256});
     int64_t saved[1] = {-1};
     if (const auto val = cache.get("iqr.mma_pick", disk_key);
-        val && core::parse_tune_fields(*val, saved) && saved[0] >= 0 && saved[0] <= 2) {
+        val && core::parse_tune_fields(*val, saved) && saved[0] >= 0 && saved[0] <= 2 &&
+        (saved[0] != 2 || onednn_ok)) {
         const int pick = static_cast<int>(saved[0]);
         {
             std::lock_guard<std::mutex> lk(tbl.mu);
@@ -3268,7 +3272,6 @@ bool try_tuned_large_prefill(sycl::queue& q, void* stream, int backend, const Mm
         return run_with_fallback(pick);
     }
 
-    const bool recording = (q.ext_oneapi_get_state() == syclex::queue_state::recording);
     if (a.M < 128 || stream == nullptr || a.add || recording) {
         return run_with_fallback(b == 8 ? 1 : 0);
     }
@@ -3589,7 +3592,7 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
         if (exec_pair_mma_choice(q, stream, backend, a0, pr, y0, out_kind0, y1, out_kind1, y_packed, b, primary, ev)) {
             return true;
         }
-        const int order[3] = {1, 0, 2};
+        const int order[3] = {0, 1, 2};
         for (int c : order) {
             if (c != primary &&
                 exec_pair_mma_choice(q, stream, backend, a0, pr, y0, out_kind0, y1, out_kind1, y_packed, b, c, ev)) {
@@ -3606,12 +3609,15 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
         if (it != tbl.pair.end()) return run_with_fallback(it->second);
     }
 
+    const bool allow_onednn_pair = (backend == 1 || backend == 2) && strata::kernels::onednn_dense_ok(stream);
+    const bool recording = (q.ext_oneapi_get_state() == syclex::queue_state::recording);
     const core::TuneCache cache(q);
     const auto disk_key =
         core::tune_fields({backend, b, out_kind0, out_kind1, y_packed ? 1 : 0, mb, w0.rows, w1.rows, w0.cols, g256});
     int64_t saved[1] = {-1};
     if (const auto val = cache.get("iqr.mma_pair_pick", disk_key);
-        val && core::parse_tune_fields(*val, saved) && saved[0] >= 0 && saved[0] <= 2) {
+        val && core::parse_tune_fields(*val, saved) && saved[0] >= 0 && saved[0] <= 2 &&
+        (saved[0] != 2 || allow_onednn_pair)) {
         const int pick = static_cast<int>(saved[0]);
         {
             std::lock_guard<std::mutex> lk(tbl.mu);
@@ -3620,7 +3626,6 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
         return run_with_fallback(pick);
     }
 
-    const bool recording = (q.ext_oneapi_get_state() == syclex::queue_state::recording);
     if (M < 128 || stream == nullptr || recording) {
         return run_with_fallback(b == 8 ? 1 : 0);
     }
@@ -3629,7 +3634,7 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
     int n_cands = 0;
     if (b < 8 && fused_pair_supported(q, backend, b)) cands[n_cands++] = 0;
     if (own_i8_supported(q, backend, true)) cands[n_cands++] = 1;
-    if ((backend == 1 || backend == 2) && strata::kernels::onednn_dense_ok(stream)) cands[n_cands++] = 2;
+    if (allow_onednn_pair) cands[n_cands++] = 2;
     if (n_cands == 0) return false;
     if (n_cands == 1) {
         {
