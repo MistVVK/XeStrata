@@ -17,7 +17,6 @@ Needs clang-offload-extract and clang-offload-bundler (intel/llvm's: .tools/inte
 .tools/intel-llvm/install/bin, or XESTRATA_LLVM_BIN) and, for NVIDIA, NVIDIA's cuobjdump (a developer's tool, not a
 build or test dependency).  No GPU.  Exit 0 when every architecture holds the same sources' marks, all its own.
 """
-import os
 import re
 import shutil
 import subprocess
@@ -27,6 +26,9 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from serve import envvars  # noqa: E402
 MARK = re.compile(rb"xestrata-device-arch:([A-Za-z0-9_]+):([A-Za-z0-9_]+)")
 DEVICE_LIB = re.compile(r"libxestrata_dev_[^.]+\.(spir64|amd_gpu_gfx[0-9a-f]+|nvidia_gpu_sm_\d+)\.so")
 FATBIN = bytes.fromhex("50ed55ba")
@@ -34,7 +36,7 @@ BUNDLE = b"__CLANG_OFFLOAD_BUNDLE__"
 
 
 def tool(name: str) -> str:
-    dirs = [os.environ.get("XESTRATA_LLVM_BIN", ""), str(ROOT / ".tools/intel-llvm-contrib/install/bin"),
+    dirs = [envvars.get("LLVM_BIN", "") or "", str(ROOT / ".tools/intel-llvm-contrib/install/bin"),
             str(ROOT / ".tools/intel-llvm/install/bin")]
     for d in dirs:
         if d and (Path(d) / name).is_file():
