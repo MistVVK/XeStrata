@@ -888,7 +888,7 @@ struct IqrXmx16I8GemmKernel {
     static constexpr int kLocal = 2 * kStageBytes + kXsBytes;                 // 27392 B (fits 32 KiB)
     MmaArgs a_in;
     const int8_t* w8_in;
-    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_INTEL
@@ -1094,7 +1094,7 @@ struct IqrXmx16FusedGemmKernel {
     [[maybe_unused]] static constexpr int kSbBytes = (BK / 4) * kSbLd * 4;  // 16896 B (VNNI packed)
     static constexpr int kLocal = kSaBytes + kSbBytes;                      // 26112 B
     MmaArgs a_in;
-    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_INTEL
@@ -2779,7 +2779,7 @@ struct IqrNvI8GemmKernel {
     static constexpr int kLocal = kStages * kStageBytes;     // 36864 B (2 WGs/SM on sm_80+)
     MmaArgs a_in;
     const int8_t* w8_in;
-    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
@@ -2953,7 +2953,7 @@ struct IqrNvFusedGemmKernel {
     [[maybe_unused]] static constexpr int kSbBytes = BN * BK;    // 16384 B
     static constexpr int kLocal = 2 * kSaBytes + kSbBytes;       // 32768 B (fits 48 KiB default, 2 WGs/SM on Ada)
     MmaArgs a_in;
-    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
@@ -3475,7 +3475,7 @@ struct IqrWmI8GemmKernel {
     static constexpr int kLocal = 2 * (BM + BN) * 80 + kXsBytes;  // 30976 B (host/device upper bound, fits 2 WGs/CU)
     MmaArgs a_in;
     const int8_t* w8_in;
-    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
@@ -3649,7 +3649,7 @@ struct IqrWmFusedGemmKernel {
     [[maybe_unused]] static constexpr int kSaBytes = BM * kBkLd;
     static constexpr int kLocal = (BM + BN) * 144;       // 27648 B upper bound (2 WGs/CU in 64 KiB LDS)
     MmaArgs a_in;
-    [[no_unique_address]] std::conditional_t<Paired, PairSide, EmptyPair> pr{};
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
