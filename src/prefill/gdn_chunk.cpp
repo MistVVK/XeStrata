@@ -328,7 +328,8 @@ struct GdnChunkPrep {
                 tc[t] = v;
                 const half hi = half(v);
                 tv[t * CK + c] = hi;
-                tv[CK * CK + t * CK + c] = half(v - (float) hi);   // the lo of the state update's pair
+                tv[CK * CK + t * CK + c] =
+                    half(v - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(hi)));   // the lo of the state update's pair
             }
         }
     }
@@ -543,7 +544,9 @@ struct GdnChunkScan {
             }
             pre.q[n] = xq.template convert<half>();
             pre.k[n] = xk.template convert<half>();
-            pre.klo[n] = (xk - pre.k[n].template convert<float>()).template convert<half>();
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                pre.klo[n][e] = half(xk[e] - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(pre.k[n][e])));
         }
 #pragma unroll
         for (int n = 0; n < NV; ++n) {
@@ -621,7 +624,10 @@ struct GdnChunkScan {
             }
             const auto qh4 = xq.template convert<half>();
             const auto kh4 = xk.template convert<half>();
-            const auto kl4 = (xk - kh4.template convert<float>()).template convert<half>();
+            sycl::vec<half, 4> kl4;
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                kl4[e] = half(xk[e] - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(kh4[e])));
             qh4.store(0, at(lh, O_SQ + (size_t) (t * KP + r)));
             kh4.store(0, at(lh, O_SK + (size_t) (t * KP + r)));
 #pragma unroll
@@ -849,7 +855,8 @@ struct GdnChunkScan {
                             const half hi = half(v);
                             const int rr = jj * TM + cr_of(i), cc = cc_of(i);
                             lh[o_s + (size_t) (rr * SP + cc)] = hi;
-                            lh[o_s + (size_t) (TK * SP) + (size_t) (rr * SP + cc)] = half(v - (float) hi);
+                            lh[o_s + (size_t) (TK * SP) + (size_t) (rr * SP + cc)] =
+                                half(v - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(hi)));
                         });
                     sycl::group_barrier(sg);
                     Ops::load(sg, bhi, at(lh, o_s), SP);
@@ -874,7 +881,8 @@ struct GdnChunkScan {
                                          (lf[O_SV + (size_t) (t * VP + g * TN + cc)] - lf[O_SE + (size_t) t] * v);
                         const half hi = half(yv);
                         lh[o_y0 + (size_t) (t * SP + cc)] = hi;
-                        lh[o_y1 + (size_t) (t * SP + cc)] = half(yv - (float) hi);
+                        lh[o_y1 + (size_t) (t * SP + cc)] =
+                            half(yv - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(hi)));
                     });
             }
             sycl::group_barrier(sg);
@@ -930,7 +938,8 @@ struct GdnChunkScan {
                     const float fd = v * lf[O_SF + (size_t) t];
                     const half hi = half(fd);
                     lh[o_y0 + (size_t) (t * SP + cc)] = hi;
-                    lh[o_y1 + (size_t) (t * SP + cc)] = half(fd - (float) hi);
+                    lh[o_y1 + (size_t) (t * SP + cc)] =
+                        half(fd - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(hi)));
                 });
             sycl::group_barrier(sg);   // f D written; D hi's loads done
             // (g) S = e_L S + K^T (f D) = e_L S + K hi^T f D hi + K hi^T f D lo + K lo^T f D hi
