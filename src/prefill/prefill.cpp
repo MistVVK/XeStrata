@@ -851,6 +851,8 @@ struct Prefill::Impl {
     float* sel_scores = nullptr;          // [sel_batch, max_blocks]
     int64_t sel_batch = 256, max_blocks = 0;
     float* attn_scratch = nullptr;
+    float* attn_union_scratch = nullptr;
+    size_t attn_union_scratch_bytes = 0;
     int64_t attn_batch = 32, cap = 0;
     // MoE
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
@@ -1203,9 +1205,12 @@ bool staged_kv(const core::QsaState& st) {
 // The attention stage is shared by chunk-major and layer-major prefill.
 void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
                    const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& shapes,
-                   float* scratch, float* out, int64_t n, int64_t batch, bool rotate, gpu::Stream stream) {
+                   float* scratch, float* out, int64_t n, int64_t batch, bool rotate, gpu::Stream stream,
+                   size_t scratch_bytes_override = 0) {
     // the decode kernel's scratch serves the prompt kernel's union lists too (flash_attn_select)
-    const size_t scratch_bytes = (size_t) batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, shapes) * 4;
+    const size_t min_scratch_bytes = (size_t) batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, shapes) * 4;
+    const size_t scratch_bytes =
+        scratch_bytes_override >= min_scratch_bytes ? scratch_bytes_override : min_scratch_bytes;
     const int64_t q_width = shapes.n_head * shapes.head_dim;
     if (!strata::kernels::flash_attn_select(q, pools, ids, steps, cap, shapes, out, n, stream, scratch, scratch_bytes))
         for (int64_t t = 0; t < n; t += batch) {
@@ -2625,7 +2630,25 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.attn = b.take<float>(T * QDIM, ok); m.attn_h = b.take<uint16_t>(T * QDIM, ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-        m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+        const size_t min_attn_scr_floats =
+            (size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s);
+        m.attn_scratch = b.take<float>(min_attn_scr_floats, ok);
+        // After selection completes, sel_scores + attn_scratch + trailing region slack form one contiguous scratch block
+        // so flash_attn_select's union_lists runs in a single pass with zero extra VRAM.
+        if (ok && base != nullptr && m.sel_scores != nullptr) {
+            const size_t sel_off = static_cast<size_t>(reinterpret_cast<uint8_t*>(m.sel_scores) - base);
+            const size_t avail = sel_off < region ? static_cast<size_t>(region - sel_off) : 0u;
+            if (avail >= min_attn_scr_floats * sizeof(float)) {
+                m.attn_union_scratch = m.sel_scores;
+                m.attn_union_scratch_bytes = avail;
+            } else {
+                m.attn_union_scratch = m.attn_scratch;
+                m.attn_union_scratch_bytes = min_attn_scr_floats * sizeof(float);
+            }
+        } else {
+            m.attn_union_scratch = m.attn_scratch;
+            m.attn_union_scratch_bytes = min_attn_scr_floats * sizeof(float);
+        }
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * kModelK, ok); m.ids = c.take<int32_t>(T * kModelK, ok);
@@ -4578,8 +4601,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                       pools, s, m.cs);
                     }
                     pt.mark(kPfQsaAttn, cs);
-                    qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch, m.attn,
-                                  T, m.attn_batch, st.kv_rot || st.kv_hybrid, m.cs);
+                    qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                  m.attn_union_scratch ? m.attn_union_scratch : m.attn_scratch, m.attn, T, m.attn_batch,
+                                  st.kv_rot || st.kv_hybrid, m.cs, m.attn_union_scratch_bytes);
                     pt.mark(kPfQsa, cs);
                     kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, m.cs, m.attn_h);
                     m.gemm.invalidate_iqr_cache();
@@ -8054,8 +8078,9 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(*kv_plane, m.ident_table)
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
-                        qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch, m.attn,
-                                      T, m.attn_batch, st.kv_rot || st.kv_hybrid, cs);
+                        qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                      m.attn_union_scratch ? m.attn_union_scratch : m.attn_scratch, m.attn, T,
+                                      m.attn_batch, st.kv_rot || st.kv_hybrid, cs, m.attn_union_scratch_bytes);
                         pt.mark(kPfQsa, cs);
                         kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, cs, m.attn_h);
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) return false;
