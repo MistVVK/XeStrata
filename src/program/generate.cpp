@@ -9445,19 +9445,34 @@ int main(int argc, char** argv) {
                     const size_t eff_fb = (size_t) strata::core::counted_free(fb, start_free_b, o.vram_free_mib);
                     int64_t ch = o.prefill_chunk;
                     if (prefill_auto_req) {
-                        const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
-                                               : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
-                                                                        : 0ull;
-                        const uint64_t keep_auto =
-                            draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
-                        const int64_t max_ch = std::min<int64_t>(16384, std::max<int64_t>(2048, o.max_context));
-                        for (const int64_t cand : {16384, 12288, 8192, 4096, 2048}) {
-                            if (cand > max_ch || cand <= ch) continue;
-                            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
-                            if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
-                                need <= eff_fb - keep_auto) {
-                                ch = cand;
-                                break;
+                        const char* lm_env = strata::env_get("PREFILL_LAYER_MAJOR");
+                        const bool lm_off =
+                            lm_env != nullptr && (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
+                                                  (std::strcmp(lm_env, "auto") != 0 && std::strcmp(lm_env, "on") != 0 &&
+                                                   lm_env[0] != '\0' && std::strtol(lm_env, nullptr, 10) == 0));
+                        const bool mix_lm_overflow =
+                            !mix_loader.all_gpu_resident() &&
+                            (mix_loader.moe_cpu_bytes() >= (128ull << 20) ||
+                             (mix_loader.total_expert_count() > 0 &&
+                              (double) mix_loader.gpu_expert_count() / (double) mix_loader.total_expert_count() < 0.98));
+                        // When MIX1 overflows experts to CPU/PCIe, keep serve's chunk at 2048 so lm_prepare has VRAM
+                        // headroom to run layer-major over multi-chunk prompts (single DMA per layer per super-chunk).
+                        if (!mix_lm_overflow || lm_off) {
+                            const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
+                                                   : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                                                                            : 0ull;
+                            const uint64_t keep_auto =
+                                draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
+                            const int64_t max_ch = std::min<int64_t>(16384, std::max<int64_t>(2048, o.max_context));
+                            for (const int64_t cand : {16384, 12288, 8192, 4096, 2048}) {
+                                if (cand > max_ch || cand <= ch) continue;
+                                const uint64_t need =
+                                    strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
+                                if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
+                                    need <= eff_fb - keep_auto) {
+                                    ch = cand;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -17565,6 +17580,19 @@ int main(int argc, char** argv) {
                     const size_t eff_fb = (size_t) strata::core::counted_free(fb, start_free_b, o.vram_free_mib);
                     int64_t ch = o.prefill_chunk;
                     if (prefill_auto_req) {
+                        const char* lm_env = strata::env_get("PREFILL_LAYER_MAJOR");
+                        const bool lm_off =
+                            lm_env != nullptr && (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
+                                                  (std::strcmp(lm_env, "auto") != 0 && std::strcmp(lm_env, "on") != 0 &&
+                                                   lm_env[0] != '\0' && std::strtol(lm_env, nullptr, 10) == 0));
+                        const bool mix_lm_overflow =
+                            !mix_loader.all_gpu_resident() &&
+                            (mix_loader.moe_cpu_bytes() >= (128ull << 20) ||
+                             (mix_loader.total_expert_count() > 0 &&
+                              (double) mix_loader.gpu_expert_count() / (double) mix_loader.total_expert_count() < 0.98));
+                        // When MIX1 overflows experts to CPU/PCIe, only expand chunk above 2048 if the whole prompt
+                        // fits in one chunk (1 PCIe pass); otherwise keep ch=2048 to preserve VRAM for layer-major.
+                        const bool prefer_lm_headroom = mix_lm_overflow && !lm_off;
                         const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
                                                : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
                                                                         : 0ull;
@@ -17578,6 +17606,7 @@ int main(int argc, char** argv) {
                         const int64_t max_ch = std::min<int64_t>(want_ch, std::max<int64_t>(2048, o.max_context));
                         for (const int64_t cand : {16384, 12288, 8192, 4096, 2048}) {
                             if (cand > max_ch || cand <= ch) continue;
+                            if (prefer_lm_headroom && cand < (int64_t) o.tokens.size()) continue;
                             const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
                             if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
                                 need <= eff_fb - keep_auto) {
