@@ -2838,8 +2838,8 @@ struct HcWriteEsimdArgs {
 // 1 WG = 16 threads x BM=8 tokens (Nt=2048 -> 128 cols/thr, Nt=2560 -> 160 cols/thr): contiguous 256/512B bursts for
 // Dm/bo/R/xn16, 8x weight reuse on w_norm_next & w_inj_next, and hardware XMX dpas_bf16 for the 4-stream injection dot
 // product (replacing scalar FMA loops). Independent per-stream SLM slices avoid inter-stream barriers; 0 B GRF spill.
-// MODE: 0 = GrNormRsInj (read-only R), 1 = GrWriteNormRsInj, 2 = MoeCombine(F32 Dm, F32 sh),
-//       3 = MoeCombine(BF16 Dm, F32 sh), 4 = MoeCombine(BF16 Dm, BF16 sh).
+// MODE: 0 = GrNormRsInj (read-only R), 1 = GrWriteNormRsInj (F32 bo), 2 = MoeCombine(F32 Dm, F32 sh),
+//       3 = MoeCombine(BF16 Dm, F32 sh), 4 = MoeCombine(BF16 Dm, BF16 sh), 5 = GrWriteNormRsInj (BF16 bo).
 template <int Nt, int MODE>
 struct HcWriteEsimd {
     static constexpr int HC = 4;
@@ -2895,7 +2895,14 @@ struct HcWriteEsimd {
                 if (m < live) bo[m] = hc_load_f32<COLS>(a.bo + (size_t) (t0 + m) * Nt + d0);
                 else bo[m] = 0.0f;
             }
-        } else if constexpr (MODE >= 2) {
+        } else if constexpr (MODE == 5) {
+            const auto* bo16 = reinterpret_cast<const uint16_t*>(a.bo);
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                if (m < live) bo[m] = bf16_to_f32_v<COLS>(hc_load_u16<COLS>(bo16 + (size_t) (t0 + m) * Nt + d0));
+                else bo[m] = 0.0f;
+            }
+        } else if constexpr (MODE >= 2 && MODE <= 4) {
             constexpr bool BF16_DM = (MODE == 3 || MODE == 4);
             constexpr bool BF16_SH = (MODE == 4);
 #pragma unroll
@@ -3523,7 +3530,8 @@ bool hc_norm_rs_inj_esimd(sycl::queue& q, const float* R, const float* w_norm, c
 
 bool hc_write_norm_rs_inj_esimd(sycl::queue& q, float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                                 const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
-                                uint16_t* xn16, float* inj_next, int64_t T, int n_embd, sycl::event& e) {
+                                uint16_t* xn16, float* inj_next, int64_t T, int n_embd, sycl::event& e,
+                                bool bo_bf16) {
     const uintptr_t am = reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(bo) |
                          reinterpret_cast<uintptr_t>(w_norm_next) | reinterpret_cast<uintptr_t>(xn16) |
                          reinterpret_cast<uintptr_t>(w_inj_next);
@@ -3532,13 +3540,25 @@ bool hc_write_norm_rs_inj_esimd(sycl::queue& q, float* R, const float* bo, const
                                 w_inj_next, eps, rs_out, xn16, inj_next, T};
     const size_t ng = (size_t) ((T + 7) / 8);
     if (n_embd == 2048) {
-        e = q.submit([&](sycl::handler& h) {
-            h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2048, 1>{args});
-        });
+        if (bo_bf16) {
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2048, 5>{args});
+            });
+        } else {
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2048, 1>{args});
+            });
+        }
     } else {
-        e = q.submit([&](sycl::handler& h) {
-            h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2560, 1>{args});
-        });
+        if (bo_bf16) {
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2560, 5>{args});
+            });
+        } else {
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2560, 1>{args});
+            });
+        }
     }
     return true;
 }

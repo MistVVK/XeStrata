@@ -33,7 +33,7 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// the same bits as the two calls, without reading R back.
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
-                      int n_embd = 2560);
+                      int n_embd = 2560, bool bo_bf16 = false);
 /// E4: vectorized gr_norm_rs fused with hc_inject projection (w_inj [HC, D] BF16 -> inj_out [T, HC] FP32) in one
 /// pass per token, eliminating the separate hc_inject GEMM and its global re-read of xn16.
 void gr_norm_rs_inj(const float* R, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint16_t* xn16,
@@ -42,7 +42,7 @@ void gr_norm_rs_inj(const float* R, const float* w_norm, const uint16_t* w_inj, 
 /// next-half hc_inject projection (safe when inj_next == inj_prev because inj_prev is loaded before the first barrier).
 void gr_write_norm_rs_inj(float* R, const float* bo, const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                           const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next, int64_t T,
-                          void* stream, int n_embd = 2560);
+                          void* stream, int n_embd = 2560, bool bo_bf16 = false);
 /// E4 fallback mix: vectorized stream mix reading BF16 xn16 (half the bandwidth of FP32 R) with FP32 accumulation.
 void gr_mix_xn16(const uint16_t* xn16, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
                  uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr, int n_embd = 2560);
@@ -52,7 +52,8 @@ void gr_mix_xn16_sig_bf16(const uint16_t* xn16, const uint16_t* sig_g16, float* 
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo = nullptr, int hc_lr = 320);
 /// R[t, c, d] += bo[t, d] * 2 sigmoid(inj[t, c] / hc)   (inj has row stride inj_ld)
-void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream, int n_embd = 2560);
+void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream, int n_embd = 2560,
+              bool bo_bf16 = false);
 /// gr_write, cvec_apply(R, layer, ...) of the loaded control vector and gr_norm_rs of the next half in one pass over R
 /// (upstream 6448f0f7): gr_write's expression, cvec_apply's dot order and two-level sum, gr_norm_rs's sum order and
 /// block_sum - the same bits as the three launches.

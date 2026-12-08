@@ -4190,6 +4190,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 }
 
+                bool bo_is_bf16 = false;
+                const bool allow_bo_bf16 = !prefill_fp32_ref_enabled() && !(loop_on && la.dual_coda) &&
+                                           !strata::kernels::cvec().covers_block_out(l);
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
                     const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
@@ -4278,7 +4281,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdnOut, cs);
                     // KVA: the out projection feeds only the residual write and the MoE half
                     m.gemm.invalidate_iqr_cache();
-                    if (!kva_state_only && !native_proj(m.gemm, wo, m.y_h, m.bo, T_gemm, v.name("ssm_out.weight"), err)) return false;
+                    if (!kva_state_only) {
+                        if (allow_bo_bf16 && !has_gdn_l &&
+                            native_proj_bf16(m.gemm, wo, m.y_h, reinterpret_cast<uint16_t*>(m.bo), T_gemm)) {
+                            bo_is_bf16 = true;
+                        } else if (!native_proj(m.gemm, wo, m.y_h, m.bo, T_gemm, v.name("ssm_out.weight"), err)) {
+                            return false;
+                        }
+                    }
                     if (has_gdn_l && !kva_state_only)
                         strata::kernels::flash_loop::lora_add_f16(m.y_h, (int) ZV, m.bo, (int) N, pass, l,
                                                                   strata::kernels::flash_loop::Target::GdnOut, (int) T, m.cs);
@@ -4607,7 +4617,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfQsa, cs);
                     kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, m.cs, m.attn_h);
                     m.gemm.invalidate_iqr_cache();
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) return false;
+                    if (allow_bo_bf16 && !has_qsa_l &&
+                        native_proj_bf16(m.gemm, wo, m.attn_h, reinterpret_cast<uint16_t*>(m.bo), T_gemm)) {
+                        bo_is_bf16 = true;
+                    } else if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) {
+                        return false;
+                    }
                     if (has_qsa_l) strata::kernels::flash_loop::lora_add_f16(m.attn_h, (int) QDIM, m.bo, (int) N,
                                                                               pass, l, strata::kernels::flash_loop::Target::QsaO, (int) T, m.cs);
                     ++qsa_index;
@@ -6387,10 +6402,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 m.inj + t0 * HC, bt, m.cs, (int) N);
                                         }
                                     } else {
-                                        gr_write_norm_rs_inj(m.R + t0 * D, m.bo + t0 * N, m.inj + t0 * HC, HC,
+                                        const float* bo_p =
+                                            bo_is_bf16
+                                                ? reinterpret_cast<const float*>(
+                                                      reinterpret_cast<const uint16_t*>(m.bo) + t0 * N)
+                                                : (m.bo + t0 * N);
+                                        gr_write_norm_rs_inj(m.R + t0 * D, bo_p, m.inj + t0 * HC, HC,
                                                              (const float*) wnn->data, (const uint16_t*) win->data, EPS,
                                                              m.xn + t0 * HC, m.xn16, m.inj + t0 * HC, bt, m.cs,
-                                                             (int) N);
+                                                             (int) N, bo_is_bf16);
                                     }
                                     if (!strata::kernels::fused_gr_down_silu_bf16(
                                             m.xn16, (const uint16_t*) wdv_n.data, lo16_ring, bt, m.cs, (int) N, (int) LR)) {
@@ -6456,18 +6476,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             (win != nullptr && win->kind == core::WeightKind::Bf16InF32 && win->data != nullptr);
                         gr_write_norm_rs_inj(m.R, m.bo, m.inj, HC, (const float*) wnn->data,
                                              win_ok ? (const uint16_t*) win->data : nullptr, EPS, m.xn, m.xn16,
-                                             win_ok ? m.inj : nullptr, T, m.cs, (int) N);
+                                             win_ok ? m.inj : nullptr, T, m.cs, (int) N, bo_is_bf16);
                         normed = true;
                         inj_ready = win_ok;
                     } else {
                         gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.xn, m.xn16, T, m.cs,
-                                         m.xn16_lo, (int) N);
+                                         m.xn16_lo, (int) N, bo_is_bf16);
                         normed = true;
                         inj_ready = false;
                     }
                 } else {
                     if (combine_deferred) moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K, (int) N);
-                    gr_write(m.R, m.bo, m.inj, HC, T, m.cs, (int) N);
+                    gr_write(m.R, m.bo, m.inj, HC, T, m.cs, (int) N, bo_is_bf16);
                     if (steered)   // --control-vector-scaled
                         strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
                     inj_ready = false;
@@ -7901,6 +7921,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         gr_mix_r(m.R, m.xn, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                  m.mixed_bf_lo, (int) N);
                     }
+                    bool lm_bo_bf16 = false;
+                    const bool lm_allow_bo_bf16 = !prefill_fp32_ref_enabled() && !strata::kernels::cvec().covers_block_out(l);
                     if (half == 0 && !core::is_qsa_layer(g, l)) {
                         // ======================= GDN (the default path's) =======================
                         const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
@@ -7929,7 +7951,13 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         pt.mark(kPfGdnRec, cs);
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs, HK, HV);
                         pt.mark(kPfGdnOut, cs);
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+                        m.gemm.invalidate_iqr_cache();
+                        if (lm_allow_bo_bf16 &&
+                            native_proj_bf16(m.gemm, wo, m.y_h, reinterpret_cast<uint16_t*>(m.bo), T)) {
+                            lm_bo_bf16 = true;
+                        } else if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) {
+                            return false;
+                        }
                         ++gdn_index;
                     } else if (half == 0) {
                         // ======================= QSA (the default path's, without its debug dumps) ==========
@@ -8083,7 +8111,13 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                       m.attn_batch, st.kv_rot || st.kv_hybrid, cs, m.attn_union_scratch_bytes);
                         pt.mark(kPfQsa, cs);
                         kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, cs, m.attn_h);
-                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) return false;
+                        m.gemm.invalidate_iqr_cache();
+                        if (lm_allow_bo_bf16 &&
+                            native_proj_bf16(m.gemm, wo, m.attn_h, reinterpret_cast<uint16_t*>(m.bo), T_gemm)) {
+                            lm_bo_bf16 = true;
+                        } else if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) {
+                            return false;
+                        }
                         ++qsa_index;
                     } else {
                         // ======================= the FFN half: router + shared expert now, the experts later =========
@@ -8124,10 +8158,11 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             (win != nullptr && win->kind == core::WeightKind::Bf16InF32 && win->data != nullptr);
                         gr_write_norm_rs_inj(m.R, m.bo, m.inj, HC, (const float*) wnn->data,
                                              win_ok ? (const uint16_t*) win->data : nullptr, EPS, m.xn, m.xn16,
-                                             win_ok ? m.inj : nullptr, T, cs, (int) N);
+                                             win_ok ? m.inj : nullptr, T, cs, (int) N, lm_bo_bf16);
                         lm_inj_ready = win_ok;
                     } else {
-                        gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo, (int) N);
+                        gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.xn, m.xn16, T, cs,
+                                         m.xn16_lo, (int) N, lm_bo_bf16);
                     }
                 }
                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done

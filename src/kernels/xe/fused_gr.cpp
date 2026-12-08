@@ -1549,12 +1549,12 @@ bool hc_norm_rs_inj_fast(const float* R, const float* w_norm, const uint16_t* w_
 
 bool hc_write_norm_rs_inj_fast(float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                                const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
-                               uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd) {
+                               uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd, bool bo_bf16) {
     if (T <= 0) return true;
     auto& q = queue_for(stream);
     sycl::event ev;
     if (xe::hc_write_norm_rs_inj_esimd(q, R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                       inj_next, T, n_embd, ev)) {
+                                       inj_next, T, n_embd, ev, bo_bf16)) {
         if (!stream) core::Runtime::get().wait(ev, "hc_write_norm_rs_inj_esimd");
         return true;
     }

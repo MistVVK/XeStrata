@@ -83,7 +83,8 @@ bool hc_norm_rs_inj_esimd(sycl::queue& q, const float* R, const float* w_norm, c
 /// Multi-token Xe2 ESIMD fused HC residual write + next-half RMSNorm + XMX BF16 DPAS injection.
 bool hc_write_norm_rs_inj_esimd(sycl::queue& q, float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                                 const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
-                                uint16_t* xn16, float* inj_next, int64_t T, int n_embd, sycl::event& e);
+                                uint16_t* xn16, float* inj_next, int64_t T, int n_embd, sycl::event& e,
+                                bool bo_bf16 = false);
 
 /// Multi-token Xe2 ESIMD fused MoE combine + HC residual write + next-half RMSNorm + XMX BF16 DPAS injection.
 /// Supports FP32 or BF16 `Dm` (`dm_bf16`) and FP32 or BF16 `shared` (`shared_bf16`).
