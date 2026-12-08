@@ -5372,15 +5372,67 @@ struct IqrMoeWm128Kernel {
             sycl::group_barrier(grp);
         }
 
+        const float rsc0 =
+            (n0_live && r0 < c.N)
+                ? (g256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r0]) : eval_row_scale_dyn(c, r0))
+                : 0.0f;
+        const float rsc1 =
+            (n1_live && r1 < c.N)
+                ? (g256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r1]) : eval_row_scale_dyn(c, r1))
+                : 0.0f;
+        // Dead-LDS 128-bit coalesced BF16 epilogue for BM=64 (zero spill, 184 VGPRs); BM=128 keeps direct stores to
+        // stay within RDNA4's 256-VGPR zero-spill budget with 64-VGPR accumulators.
+        if constexpr (BM == 64) {
+            const bool fast_bf16 = (a.y_bf16 != nullptr) && ((a.ldy & 7) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(a.y_bf16) & 15u) == 0u) &&
+                                   (tn * 128u + 128u <= c.N);
+            if (fast_bf16) {
+                static_assert(kXsBytes + kSaBytes + kTrBytes >= 64 * BN * 2,
+                              "dead LDS holds 64x128 BF16 coalesced epilogue tile");
+                auto* s_epi = reinterpret_cast<uint16_t*>(base_u8 + kTokBytes);
+                if (m0_live) {
+                    const uint32_t col0_loc = static_cast<uint32_t>(wn * 32 + lo);
+                    const uint32_t col1_loc = col0_loc + 16u;
+#pragma unroll
+                    for (int e8 = 0; e8 < 8; ++e8) {
+                        const uint32_t rr0 = static_cast<uint32_t>(row_base + xe::wmma::row_of(hi, e8));
+                        if (rr0 < re.nrows) {
+                            const bool valid0 = (s_tok[rr0] >= 0);
+                            s_epi[static_cast<size_t>(rr0) * BN + col0_loc] =
+                                valid0 ? dev_bf16_from_f32(acc[0][0][e8] * rsc0) : static_cast<uint16_t>(0u);
+                            s_epi[static_cast<size_t>(rr0) * BN + col1_loc] =
+                                valid0 ? dev_bf16_from_f32(acc[0][1][e8] * rsc1) : static_cast<uint16_t>(0u);
+                        }
+                        if (m0b_live) {
+                            const uint32_t rr1 = static_cast<uint32_t>(row_base + 16 + xe::wmma::row_of(hi, e8));
+                            if (rr1 < re.nrows) {
+                                const bool valid1 = (s_tok[rr1] >= 0);
+                                s_epi[static_cast<size_t>(rr1) * BN + col0_loc] =
+                                    valid1 ? dev_bf16_from_f32(acc[1][0][e8] * rsc0) : static_cast<uint16_t>(0u);
+                                s_epi[static_cast<size_t>(rr1) * BN + col1_loc] =
+                                    valid1 ? dev_bf16_from_f32(acc[1][1][e8] * rsc1) : static_cast<uint16_t>(0u);
+                            }
+                        }
+                    }
+                }
+                sycl::group_barrier(grp);
+                const size_t col_off = static_cast<size_t>(tn) * 128u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t idx = static_cast<uint32_t>(i * kLanes + lid);
+                    const uint32_t rr = idx >> 4;
+                    const uint32_t c8 = idx & 15u;
+                    if (rr < re.nrows) {
+                        const u32x4 v = *reinterpret_cast<const u32x4*>(
+                            s_epi + static_cast<size_t>(rr) * BN + static_cast<size_t>(c8) * 8u);
+                        *reinterpret_cast<u32x4*>(a.y_bf16 + static_cast<size_t>(re.rs + rr) * static_cast<size_t>(a.ldy) +
+                                                  col_off + static_cast<size_t>(c8) * 8u) = v;
+                    }
+                }
+                return;
+            }
+        }
         if (m0_live && n0_live) {
-            const float rsc0 =
-                (r0 < c.N)
-                    ? (g256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r0]) : eval_row_scale_dyn(c, r0))
-                    : 0.0f;
-            const float rsc1 =
-                (n1_live && r1 < c.N)
-                    ? (g256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r1]) : eval_row_scale_dyn(c, r1))
-                    : 0.0f;
             auto store_wm_pass64 = [&](int pass_row0, bool p_m1_live, const float (&a00)[8], const float (&a01)[8],
                                        const float (&a10)[8], const float (&a11)[8]) {
 #pragma unroll
@@ -5418,9 +5470,9 @@ struct IqrMoeWm128Kernel {
 
 // Fused GU + SwiGLU + FWHT128 + INT8 Grouped MoE Kernel for AMD RDNA3/4 WMMA (BM=64, pair BN=128, 16 waves = 512
 // threads, 45.5 KiB LDS = 16 waves/CU full occupancy). Waves split across 2 M-halves x (4 gate + 4 up) N-tiles so each
-// wave holds only one 2x2 accumulator set (32 VGPRs, zero spill) and runs 1-phase trellis decode (2 barriers/kb) while
-// sharing sA (1x 128-bit load per thread). Epilogue reuses LDS as dual 64x128 BF16 tiles (32 KiB, 1 barrier) so all 16
-// waves run SwiGLU + in-register 32-lane FWHT128 + group-128 INT8 quantization directly into (h_q, h_s).
+// wave holds only one 2x2 accumulator set (32 VGPRs, zero spill within the 128-VGPR 16-wave/CU ceiling) and runs
+// 1-phase trellis decode (2 barriers/kb) while sharing sA (1x 128-bit load per thread). Epilogue reuses LDS as dual
+// 64x128 BF16 tiles (32 KiB, 1 barrier) so all 16 waves run SwiGLU + FWHT128 + INT8 quant directly into (h_q, h_s).
 template<int B>
 struct IqrMoeWm128GuActKernel {
     static constexpr int kLanes = 512;  // 16 waves: 2 M-waves (32 rows) x 8 N-waves (4 gate + 4 up, 32 cols each)
