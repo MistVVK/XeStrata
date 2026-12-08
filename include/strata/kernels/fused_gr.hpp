@@ -95,4 +95,20 @@ bool fused_gr_up_mix_bf16(const uint16_t* lo16, const uint16_t* w_up, const uint
 bool fused_gr_down_silu_bf16(const uint16_t* xn16, const uint16_t* w_down, uint16_t* lo16, int64_t T, void* stream,
                              int n_embd = 0, int hc_lr = 0);
 
+/// Capability-gated multi-token ESIMD HC norm + XMX BF16 DPAS injection. Returns false if unsupported (caller uses SIMT).
+bool hc_norm_rs_inj_fast(const float* R, const float* w_norm, const uint16_t* w_inj, float eps, float* rs_out,
+                         uint16_t* xn16, float* inj_out, int64_t T, void* stream, int n_embd);
+
+/// Capability-gated multi-token ESIMD HC write + norm + XMX BF16 DPAS injection. Returns false if unsupported.
+bool hc_write_norm_rs_inj_fast(float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
+                               const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
+                               uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd);
+
+/// Capability-gated multi-token ESIMD MoE combine + HC write + norm + XMX BF16 DPAS injection. Returns false if unsupported.
+bool hc_moe_combine_write_norm_rs_inj_fast(const void* Dm, const int32_t* slot, const float* w_exp, const void* shared,
+                                           const float* sg_ptr, int k, float* R, const float* inj_prev, int64_t inj_ld,
+                                           const float* w_norm_next, const uint16_t* w_inj_next, float eps,
+                                           float* rs_out, uint16_t* xn16, float* inj_next, int64_t T, void* stream,
+                                           int n_embd, bool dm_bf16, bool shared_bf16);
+
 }  // namespace strata::kernels

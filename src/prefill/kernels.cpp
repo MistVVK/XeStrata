@@ -12,6 +12,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/matrix_report.hpp"
@@ -499,6 +500,7 @@ void gr_norm_rs_inj(const float* R, const float* w_norm, const uint16_t* w_inj, 
                     uint16_t* xn16, float* inj_out, int64_t T, void* stream, int n_embd) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
+    if (kernels::hc_norm_rs_inj_fast(R, w_norm, w_inj, eps, rs_out, xn16, inj_out, T, stream, ne)) return;
     if (ne == 2560) gr_norm_rs_inj_impl<2560>(R, w_norm, w_inj, eps, rs_out, xn16, inj_out, T, stream);
     else if (ne == 2048) gr_norm_rs_inj_impl<2048>(R, w_norm, w_inj, eps, rs_out, xn16, inj_out, T, stream);
     else throw core::DeviceError("gr_norm_rs_inj: unsupported n_embd");
@@ -508,6 +510,9 @@ void gr_write_norm_rs_inj(float* R, const float* bo, const float* inj_prev, int6
                           int64_t T, void* stream, int n_embd) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
+    if (kernels::hc_write_norm_rs_inj_fast(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
+                                           inj_next, T, stream, ne))
+        return;
     if (ne == 2560)
         gr_write_norm_rs_inj_impl<2560>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next,
                                         T, stream);
@@ -2053,6 +2058,10 @@ void moe_combine_gr_write_norm_rs_inj(const float* Dm, const int32_t* slot, cons
                                       uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
+    if (kernels::hc_moe_combine_write_norm_rs_inj_fast(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
+                                                       w_inj_next, eps, rs_out, xn16, inj_next, T, stream, ne, false,
+                                                       false))
+        return;
     if (ne == 2560)
         moe_combine_gr_write_norm_rs_inj_impl<2560, false>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
                                                            w_inj_next, eps, rs_out, xn16, inj_next, T, stream);
@@ -2068,6 +2077,10 @@ void moe_combine_bf16_gr_write_norm_rs_inj(const uint16_t* Dm, const int32_t* sl
                                            float* inj_next, int64_t T, void* stream, int n_embd, bool shared_bf16) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
+    if (kernels::hc_moe_combine_write_norm_rs_inj_fast(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
+                                                       w_inj_next, eps, rs_out, xn16, inj_next, T, stream, ne, true,
+                                                       shared_bf16))
+        return;
     if (ne == 2560) {
         if (shared_bf16)
             moe_combine_gr_write_norm_rs_inj_impl<2560, true, true>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld,

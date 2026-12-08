@@ -69,10 +69,29 @@ bool bf16_dpas16(const sycl::device& d);
 bool fused_gr_down_silu_esimd(sycl::queue& q, const uint16_t* xn16, const uint16_t* w_down, uint16_t* lo16,
                               int64_t T, int64_t D, int64_t LR, float pre_scale, sycl::event& e);
 
-/// Zero-SLM, zero-barrier Xe2 ESIMD BF16 up-projection + sigmoid + stream mix:
+/// Zero-SLM / SLM-staged Xe2 ESIMD BF16 up-projection + sigmoid + stream mix:
 /// `mixed[t, d] = mean_c f32(xn16[t, c*N+d]) * sigmoid(lo16[t,:] . w_up[c*N+d,:]^T)`.
 bool fused_gr_up_mix_esimd(sycl::queue& q, const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16,
                            float* mixed, uint16_t* mixed16, uint16_t* mixed_h, uint16_t* mixed16_lo,
                            int64_t T, int64_t N, int64_t LR, sycl::event& e);
+
+/// Multi-token Xe2 ESIMD HC norm + XMX BF16 DPAS injection (no residual write):
+/// reads `R [T, 4*N]`, computes per-stream RMSNorm -> `rs_out`, `xn16`, and optional `inj_out`.
+bool hc_norm_rs_inj_esimd(sycl::queue& q, const float* R, const float* w_norm, const uint16_t* w_inj, float eps,
+                          float* rs_out, uint16_t* xn16, float* inj_out, int64_t T, int n_embd, sycl::event& e);
+
+/// Multi-token Xe2 ESIMD fused HC residual write + next-half RMSNorm + XMX BF16 DPAS injection.
+bool hc_write_norm_rs_inj_esimd(sycl::queue& q, float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
+                                const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
+                                uint16_t* xn16, float* inj_next, int64_t T, int n_embd, sycl::event& e);
+
+/// Multi-token Xe2 ESIMD fused MoE combine + HC residual write + next-half RMSNorm + XMX BF16 DPAS injection.
+/// Supports FP32 or BF16 `Dm` (`dm_bf16`) and FP32 or BF16 `shared` (`shared_bf16`).
+bool hc_moe_combine_write_norm_rs_inj_esimd(sycl::queue& q, const void* Dm, const int32_t* slot, const float* w_exp,
+                                            const void* shared, const float* sg_ptr, int k, float* R,
+                                            const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
+                                            const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16,
+                                            float* inj_next, int64_t T, int n_embd, bool dm_bf16, bool shared_bf16,
+                                            sycl::event& e);
 
 }  // namespace strata::kernels::xe
