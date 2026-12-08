@@ -63,6 +63,7 @@
 #include "strata/core/wide_probe_cache.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/glm5.hpp"
@@ -121,6 +122,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <set>
+#include <tuple>
 #include <type_traits>
 #include <thread>
 #include <utility>
@@ -3028,6 +3031,32 @@ bool PlainModel::load_qwen(std::string& err) {
         err = "plain model: --kv i4r and i6r require power-of-two head_dim 128 or 256 (kv_i4r.hpp); this model's "
               "are " + std::to_string((long long) s.key_length) + " wide";
         return false;
+    }
+    if (rad_ != nullptr) {
+        // Pre-compile oneDNN group-scaled INT8 matmul kernels asynchronously on CPU threads so the first prompt
+        // avoids synchronous JIT stalls on Intel GPUs.
+        std::set<std::tuple<int, int64_t, int64_t, int64_t>> seen;
+        std::vector<k::I8GroupWarmShape> warm_shapes;
+        auto add_iq = [&](const W& w) {
+            if (w.iq == nullptr || w.iq->rows <= 0 || w.iq->cols <= 0 || (w.iq->cols % k::iqr::kBlockK) != 0) return;
+            const int64_t gk =
+                (w.iq->form.scale == k::iqr::ScaleKind::U8Group256RowBf16) ? 256 : k::iqr::kBlockK;
+            if (seen.emplace(0, w.iq->rows, w.iq->cols, gk).second) {
+                warm_shapes.push_back({0, w.iq->rows, w.iq->cols, gk, false});
+            }
+        };
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            for (const W* w : {&b.qkv_all, &b.qkv, &b.z, &b.ssm_out, &b.q, &b.k, &b.v, &b.o,
+                               &b.gu_all, &b.sh_gate, &b.sh_up, &b.sh_down}) {
+                add_iq(*w);
+            }
+        }
+        if (!warm_shapes.empty()) {
+            const std::vector<int64_t> ms =
+                opt_.prompt_chunk >= 4096 ? std::vector<int64_t>{2048, 8192} : std::vector<int64_t>{2048};
+            k::onednn_i8_group_warm_async(warm_shapes, ms, cs_);
+        }
     }
     if (!tune_uploaded(err) || !yskn_scratch(err) || !rad_scratch(err)) return false;
     if (yskn_ != nullptr && !yskn_devs_.empty()) {

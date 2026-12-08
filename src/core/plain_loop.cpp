@@ -32,6 +32,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/expert_act.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iqr.hpp"
 #include "strata/kernels/iqr_moe.hpp"
@@ -2096,6 +2097,23 @@ bool PlainModel::load_loop(std::string& err) {
 
     if (L.is_rad) {
         if (!load_rad_trunk(*rad_, L, spec_, msg_q_host, sconv_host, rel_pad_host, err)) return false;
+        // Pre-compile oneDNN group-scaled INT8 matmul kernels on background CPU threads during the MoE expert
+        // unpack/upload phase so the first prompt avoids synchronous JIT stalls on Intel GPUs.
+        std::set<std::tuple<int, int64_t, int64_t, int64_t>> seen;
+        std::vector<k::I8GroupWarmShape> warm_shapes;
+        for (const auto& wd : L.rad_wdevs) {
+            if (!wd || wd->rows <= 0 || wd->cols <= 0 || (wd->cols % iqr::kBlockK) != 0) continue;
+            if (wd->rows == L.V_un || wd->rows == L.rad_embed.rows) continue;
+            const int64_t gk = (wd->form.scale == iqr::ScaleKind::U8Group256RowBf16) ? 256 : iqr::kBlockK;
+            if (seen.emplace(0, wd->rows, wd->cols, gk).second) {
+                warm_shapes.push_back({0, wd->rows, wd->cols, gk, false});
+            }
+        }
+        if (!warm_shapes.empty()) {
+            const std::vector<int64_t> ms =
+                opt_.prompt_chunk >= 4096 ? std::vector<int64_t>{2048, 8192} : std::vector<int64_t>{2048};
+            k::onednn_i8_group_warm_async(warm_shapes, ms, cs_);
+        }
     } else if (L.is_strata) {
         // the trunk's tensors: the .strata manifest's, or the .yskn container's (all but the routed experts) in the
         // layouts the .strata path runs, each read into the staging buffer by read_tensor
