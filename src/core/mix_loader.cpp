@@ -1785,7 +1785,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                         int64_t top_k, float* out_f32, const float* shared_f32, const float* shared_gate_f32,
                         void* stream, std::string& err, void* ext_scratch, size_t ext_scratch_bytes,
                         const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256,
-                        strata::kernels::iqr::MoeDeferredCombine* deferred_out) {
+                        strata::kernels::iqr::MoeDeferredCombine* deferred_out, bool add_to_out) {
     if (deferred_out != nullptr) *deferred_out = {};
     if (!loaded_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size()) {
         err = "mix loader: invalid layer for run_moe";
@@ -1864,18 +1864,21 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                     }
                     if (!pf_scratch && (!lay.has_cpu || slab != nullptr)) {
                         if (ext_scratch != nullptr && ext_scratch_bytes > 0) {
-                            while (step > 64) {
-                                const size_t sub_need = iqr::moe_ffn_scratch_bytes(
-                                    static_cast<int>(step), static_cast<int>(top_k), static_cast<int>(g_.n_expert),
-                                    static_cast<int>(g_.n_embd), static_cast<int>(g_.n_ff), /*has_gate=*/true,
-                                    /*bf16_io=*/false, iqr::ActScaleMode::Group128);
-                                if (sub_need <= ext_scratch_bytes) break;
-                                step /= 2;
-                            }
-                            if (iqr::moe_ffn_scratch_bytes(static_cast<int>(step), static_cast<int>(top_k),
-                                                           static_cast<int>(g_.n_expert), static_cast<int>(g_.n_embd),
-                                                           static_cast<int>(g_.n_ff), true, false,
-                                                           iqr::ActScaleMode::Group128) <= ext_scratch_bytes) {
+                            const auto need_for = [&](int64_t s) {
+                                return iqr::moe_ffn_scratch_bytes(static_cast<int>(s), static_cast<int>(top_k),
+                                                                  static_cast<int>(g_.n_expert),
+                                                                  static_cast<int>(g_.n_embd),
+                                                                  static_cast<int>(g_.n_ff), /*has_gate=*/true,
+                                                                  /*bf16_io=*/false, iqr::ActScaleMode::Group128);
+                            };
+                            if (need_for(64) <= ext_scratch_bytes) {
+                                int64_t lo = 64, hi = T;
+                                while (lo < hi) {
+                                    const int64_t mid = lo + (hi - lo + 1) / 2;
+                                    if (need_for(mid) <= ext_scratch_bytes) lo = mid;
+                                    else hi = mid - 1;
+                                }
+                                step = (lo >= 128 && lo < T) ? (lo & ~int64_t{63}) : lo;
                                 pf_scratch = ext_scratch;
                             }
                         }
@@ -1951,9 +1954,10 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                         (lay.stream_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16);
 
                 iqr::MoeDeferredCombine* const def_ptr =
-                    (deferred_out != nullptr && !want_stream && lay.has_gpu && !lay.has_cpu && step >= T)
+                    (deferred_out != nullptr && !add_to_out && !want_stream && lay.has_gpu && !lay.has_cpu && step >= T)
                         ? deferred_out
                         : nullptr;
+                const bool stream_add = lay.has_gpu || add_to_out;
                 for (int64_t t0 = 0; t0 < T; t0 += step) {
                     const int64_t tc = std::min(step, T - t0);
                     const float* x_sub = x_f32 + t0 * N;
@@ -1968,12 +1972,12 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                                 lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
                                 static_cast<int>(lay.gpu_dn.size()), pre_xq + t0 * N, pre_xs + t0 * pre_ngrp, ids_sub,
                                 w_sub, static_cast<int>(tc), static_cast<int>(top_k), act, out_sub, N, pf_scratch,
-                                stream, sh_sub, sg_sub, /*add_out=*/false, gpu_live, nullptr, def_ptr);
+                                stream, sh_sub, sg_sub, /*add_out=*/add_to_out, gpu_live, nullptr, def_ptr);
                         } else {
                             iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()),
                                                lay.gpu_dn.data(), static_cast<int>(lay.gpu_dn.size()), x_sub, N,
                                                ids_sub, w_sub, static_cast<int>(tc), static_cast<int>(top_k), act,
-                                               out_sub, N, pf_scratch, stream, sh_sub, sg_sub, /*add_out=*/false,
+                                               out_sub, N, pf_scratch, stream, sh_sub, sg_sub, /*add_out=*/add_to_out,
                                                gpu_live, nullptr, def_ptr);
                         }
                     }
@@ -1988,7 +1992,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                                 static_cast<int>(lay.stream_dn.size()), pre_xq + t0 * N, pre_xs + t0 * pre_ngrp,
                                 ids_sub, w_sub, static_cast<int>(tc), static_cast<int>(top_k), act, out_sub, N,
                                 pf_scratch, stream, lay.has_gpu ? nullptr : sh_sub, lay.has_gpu ? nullptr : sg_sub,
-                                /*add_out=*/lay.has_gpu, lay.stream_live_res_slot, nullptr);
+                                /*add_out=*/stream_add, lay.stream_live_res_slot, nullptr);
                         } else if (share_xq) {
                             const auto* xq_cached = static_cast<const int8_t*>(pf_scratch);
                             const auto* xs_cached = reinterpret_cast<const float*>(
@@ -2004,7 +2008,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                                                lay.stream_dn.data(), static_cast<int>(lay.stream_dn.size()), x_sub, N,
                                                ids_sub, w_sub, static_cast<int>(tc), static_cast<int>(top_k), act,
                                                out_sub, N, pf_scratch, stream, lay.has_gpu ? nullptr : sh_sub,
-                                               lay.has_gpu ? nullptr : sg_sub, /*add_out=*/lay.has_gpu,
+                                               lay.has_gpu ? nullptr : sg_sub, /*add_out=*/stream_add,
                                                lay.stream_live_res_slot, nullptr);
                         }
                     }
@@ -2105,7 +2109,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
             iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
                                static_cast<int>(lay.gpu_dn.size()), x_f32, N, ids_dev, weights_dev,
                                static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_, stream,
-                               shared_f32, shared_gate_f32, /*add_out=*/false, gpu_live, nullptr);
+                               shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live, nullptr);
         }
 
         if (lay.has_cpu) {
@@ -2118,7 +2122,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                 err = std::string("mix loader: sync CPU overflow stream failed: ") + strata::gpu::last_error();
                 return false;
             }
-            bool any_cpu = !lay.has_gpu;
+            bool any_cpu = !lay.has_gpu && (!add_to_out || shared_f32 != nullptr);
             if (!any_cpu) {
                 for (size_t s = 0; s < n_slots; ++s) {
                     const int32_t eid = p_ids[s];
@@ -2134,7 +2138,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                                         static_cast<int>(lay.cpu_dn.size()), p_x, N, p_ids, p_w, static_cast<int>(T),
                                         static_cast<int>(top_k), act, p_cpu_out, N, cpu_shared, cpu_shared_gate,
                                         /*add_out=*/false, lay.cpu_live_res_slot.data(), nullptr);
-                if (!lay.has_gpu) {
+                if (!lay.has_gpu && !add_to_out) {
                     if (!strata::gpu::copy_async(out_f32, p_cpu_out, x_elems * sizeof(float), stream)) {
                         err = std::string("mix loader: upload CPU-only MoE output failed: ") +
                               strata::gpu::last_error();

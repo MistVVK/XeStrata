@@ -47,14 +47,15 @@ public:
                        std::string& err, const BudgetFn& budget_fn = {});
 
     /// Execute routed MoE + shared expert combination for `layer` (`T` tokens, `top_k` routed experts per token).
-    /// Writes `out_f32[T, n_embd] = routed + (shared_gate ? sigmoid(shared_gate) : 1) * shared`.
+    /// Writes `out_f32[T, n_embd] = (add_to_out ? out_f32 : 0) + routed + (shared_gate ? sigmoid(shared_gate) : 1) * shared`.
     /// When `ext_scratch` / `ext_scratch_bytes` are supplied (e.g. from Prefill's reused scratch region) and large
     /// enough, `run_moe` uses them directly without allocating extra MoE scratch VRAM.
     bool run_moe(int64_t layer, const float* x_f32, const int32_t* ids_dev, const float* weights_dev, int64_t T,
                  int64_t top_k, float* out_f32, const float* shared_f32, const float* shared_gate_f32, void* stream,
                  std::string& err, void* ext_scratch = nullptr, size_t ext_scratch_bytes = 0,
                  const int8_t* pre_xq = nullptr, const float* pre_xs = nullptr, bool pre_xq_rotated = false,
-                 bool pre_xq_g256 = false, strata::kernels::iqr::MoeDeferredCombine* deferred_out = nullptr);
+                 bool pre_xq_g256 = false, strata::kernels::iqr::MoeDeferredCombine* deferred_out = nullptr,
+                 bool add_to_out = false);
     /// Asynchronously prefetch `layer`'s CPU overflow experts into the dedicated PCIe stream slab on the copy stream
     /// so DMA overlaps with Attention / Shared Expert / GPU MoE computation during prefill.
     void prefetch_layer(int64_t layer, void* compute_stream) noexcept;
@@ -92,6 +93,22 @@ public:
     size_t total_expert_count() const noexcept { return gpu_experts_ + cpu_experts_; }
     bool layer_has_cpu_overflow(int64_t layer) const noexcept {
         return layer >= 0 && static_cast<size_t>(layer) < layers_.size() && layers_[static_cast<size_t>(layer)].has_cpu;
+    }
+    uint64_t layer_cpu_blob_bytes(int64_t layer) const noexcept {
+        if (layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return 0;
+        return layers_[static_cast<size_t>(layer)].cpu_blob_bytes;
+    }
+    size_t layer_gpu_expert_count(int64_t layer) const noexcept {
+        if (layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return 0;
+        size_t n = 0;
+        for (uint8_t v : layers_[static_cast<size_t>(layer)].is_gpu_res) n += (v != 0);
+        return n;
+    }
+    size_t layer_cpu_expert_count(int64_t layer) const noexcept {
+        if (layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return 0;
+        size_t n = 0;
+        for (uint8_t v : layers_[static_cast<size_t>(layer)].is_gpu_res) n += (v == 0);
+        return n;
     }
     /// True when `layer` is fully GPU-resident and its GU weights match `(rotated, g256)` so pre-quantized INT8
     /// activations can be reused directly without writing FP32 `mixed`.
