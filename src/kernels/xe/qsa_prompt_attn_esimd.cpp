@@ -512,13 +512,15 @@ struct EsimdAttn {
 #pragma unroll
             for (int hh = 0; hh < G; ++hh) {
                 const float* row = qp + (size_t) hh * HD;
-                simd<float, 64> r0 = block_load<float, 64>(row), r1 = block_load<float, 64>(row + 64);
-                simd<float, 64> r2 = block_load<float, 64>(row + 128), r3 = block_load<float, 64>(row + 192);
+                simd<float, 64> r0 = block_load<float, 64>(row, properties{alignment<64>});
+                simd<float, 64> r1 = block_load<float, 64>(row + 64, properties{alignment<64>});
+                simd<float, 64> r2 = block_load<float, 64>(row + 128, properties{alignment<64>});
+                simd<float, 64> r3 = block_load<float, 64>(row + 192, properties{alignment<64>});
                 simd<float, 64> mx = max(max(abs(r0), abs(r1)), max(abs(r2), abs(r3)));
                 const float amax = hmax<float>(mx);
                 const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
                 sqv.merge(simd<float, 16>(amax * (1.0f / 127.0f)), lane16 == (uint32_t) hh);
-                simd<float, 64> mine = block_load<float, 64>(row + (ptrdiff_t) t * 64);
+                simd<float, 64> mine = block_load<float, 64>(row + (ptrdiff_t) t * 64, properties{alignment<64>});
                 simd<int8_t, 64> qb[QL];
                 split_lv<64, QL>(mine * inv, qb);
 #pragma unroll
@@ -937,10 +939,10 @@ struct EsimdGqaUnionAttn {
     static constexpr uint32_t S_OFF = 8u * (uint32_t) QL * 512u;
     static constexpr uint32_t M_OFF = S_OFF + (uint32_t) SS * 64u;
     static constexpr uint32_t L_OFF = M_OFF + (uint32_t) NTH * 64u;
-    static constexpr uint32_t R_OFF = L_OFF + (uint32_t) NTH * 64u;     // 128 cached physical KV row indices
-    static constexpr uint32_t OK_OFF = R_OFF + (uint32_t) SS * 4u;      // 128 valid flags (0/1)
-    static constexpr uint32_t FV_OFF = OK_OFF + (uint32_t) SS * 4u;     // 4 fastv flags (contig4 x 8)
-    static constexpr uint32_t SLM_BYTES = FV_OFF + 64u;
+    // Pack physical KV row index (bits 0..29), !okK (bit 31), and per-thread contig4 fastv flag (bit 30 of lane 0)
+    // into R_OFF so SLM_BYTES stays at 21,504 B = 21.000 KiB exactly (6 WGs/Xe-core in 128 KiB SLM instead of 5).
+    static constexpr uint32_t R_OFF = L_OFF + (uint32_t) NTH * 64u;
+    static constexpr uint32_t SLM_BYTES = R_OFF + (uint32_t) SS * 4u;
     static constexpr float COEF0Q = QL == 2 ? 254.0f : 64516.0f;
     static constexpr float M_FLOOR = -1.0e30f;
     Args a;
@@ -972,13 +974,15 @@ struct EsimdGqaUnionAttn {
                 const int qi = gq * QG + q_off;
                 const int q_src = qi < a.nq ? qi : a.nq - 1;
                 const float* row = a.q + ((size_t) q_src * n_head + (size_t) kvh * GH + (size_t) h_off) * HD;
-                simd<float, 64> r0 = block_load<float, 64>(row), r1 = block_load<float, 64>(row + 64);
-                simd<float, 64> r2 = block_load<float, 64>(row + 128), r3 = block_load<float, 64>(row + 192);
+                simd<float, 64> r0 = block_load<float, 64>(row, properties{alignment<64>});
+                simd<float, 64> r1 = block_load<float, 64>(row + 64, properties{alignment<64>});
+                simd<float, 64> r2 = block_load<float, 64>(row + 128, properties{alignment<64>});
+                simd<float, 64> r3 = block_load<float, 64>(row + 192, properties{alignment<64>});
                 simd<float, 64> mx = max(max(abs(r0), abs(r1)), max(abs(r2), abs(r3)));
                 const float amax = hmax<float>(mx);
                 const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
                 sqv.merge(simd<float, 16>(amax * (1.0f / 127.0f)), lane16 == (uint32_t) hh);
-                simd<float, 64> mine = block_load<float, 64>(row + (ptrdiff_t) t * 64);
+                simd<float, 64> mine = block_load<float, 64>(row + (ptrdiff_t) t * 64, properties{alignment<64>});
                 simd<int8_t, 64> qb[QL];
                 split_lv<64, QL>(mine * inv, qb);
 #pragma unroll
@@ -1015,16 +1019,15 @@ struct EsimdGqaUnionAttn {
             simd_mask<32> okK;
             simd<int, 32> rowsK =
                 union_rows<32>(idsb, a.pt, c0 + 32 * t, U, kvh, a.nkv, a.pshift, a.pmask, fallback, okK);
-            slm_block_store<int, 32>(R_OFF + (uint32_t) t * 128u, rowsK);
-            simd<int, 32> okK_i(0);
-            okK_i.merge(simd<int, 32>(1), okK);
-            slm_block_store<int, 32>(OK_OFF + (uint32_t) t * 128u, okK_i);
+            simd<uint32_t, 32> rpack = rowsK.template bit_cast_view<uint32_t>();
+            rpack.merge(rpack | 0x80000000u, !okK);
             if constexpr (I4R_BITS == 0) {
                 bool fv = true;
 #pragma unroll
                 for (int g4 = 0; g4 < 8; ++g4) fv = fv && contig4(rowsK, 4 * g4);
-                slm_scalar_store<int>(FV_OFF + (uint32_t) t * 4u, fv ? 1 : 0);
+                if (fv) rpack[0] = rpack[0] | 0x40000000u;
             }
+            slm_block_store<uint32_t, 32>(R_OFF + (uint32_t) t * 128u, rpack);
             simd<float, 16> mx_loc = -INFINITY;
 #pragma unroll
             for (int tl = 0; tl < 4; ++tl) {
@@ -1140,7 +1143,8 @@ struct EsimdGqaUnionAttn {
                             for (int jj = 0; jj < 8; ++jj) {
                                 const size_t r = (size_t) r8[jj];
                                 kg.template select<16, 1>(16 * jj) = block_load<int, 16>(
-                                    reinterpret_cast<const int*>(a.kq) + r * 64 + static_cast<size_t>(g) * 16u);
+                                    reinterpret_cast<const int*>(a.kq) + r * 64 + static_cast<size_t>(g) * 16u,
+                                    properties{alignment<64>});
                             }
 #pragma unroll
                             for (int ss = 0; ss < 2; ++ss) {
@@ -1225,8 +1229,10 @@ struct EsimdGqaUnionAttn {
             simd<float, 16> lsum_unused = 0.0f;
 #pragma unroll
             for (int st = 0; st < 4; ++st) {
-                const simd<int, 32> rowsV = slm_block_load<int, 32>(R_OFF + (uint32_t) st * 128u);
-                const simd_mask<32> okV = slm_block_load<int, 32>(OK_OFF + (uint32_t) st * 128u) != 0;
+                simd<uint32_t, 32> rpack = slm_block_load<uint32_t, 32>(R_OFF + (uint32_t) st * 128u);
+                simd<uint32_t, 32> rclean = rpack & 0x3FFFFFFFu;
+                const simd<int, 32> rowsV = rclean.template bit_cast_view<int>();
+                const simd_mask<32> okV = (rpack & 0x80000000u) == 0u;
                 simd<float, 32> vf;
                 if constexpr (I4R_BITS > 0) {
                     constexpr uint32_t RB = (uint32_t) (HD * I4R_BITS / 8 + 4);
@@ -1248,7 +1254,7 @@ struct EsimdGqaUnionAttn {
                 if constexpr (I4R_BITS > 0) {
                     pv_step<false, PL, I4R_BITS, true>(a, O, lsum_unused, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
                 } else {
-                    const bool fastv = slm_scalar_load<int>(FV_OFF + (uint32_t) st * 4u) != 0;
+                    const bool fastv = (rpack[0] & 0x40000000u) != 0u;
                     if (fastv) pv_step<true, PL, 0, true>(a, O, lsum_unused, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
                     else pv_step<false, PL, 0, true>(a, O, lsum_unused, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
                 }
@@ -2213,37 +2219,49 @@ template <int VL>
 template <int COLS>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, COLS> hc_load_f32(const float* p) {
     simd<float, COLS> v;
-    v.template select<64, 1>(0) = block_load<float, 64>(p);
-    v.template select<64, 1>(64) = block_load<float, 64>(p + 64);
-    if constexpr (COLS == 160) v.template select<32, 1>(128) = block_load<float, 32>(p + 128);
+    v.template select<64, 1>(0) = block_load<float, 64>(p, properties{alignment<32>});
+    v.template select<64, 1>(64) = block_load<float, 64>(p + 64, properties{alignment<32>});
+    if constexpr (COLS == 160) v.template select<32, 1>(128) = block_load<float, 32>(p + 128, properties{alignment<32>});
     return v;
 }
 template <int COLS>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline void hc_store_f32(float* p, simd<float, COLS> v) {
-    block_store<float, 64>(p, v.template select<64, 1>(0));
-    block_store<float, 64>(p + 64, v.template select<64, 1>(64));
-    if constexpr (COLS == 160) block_store<float, 32>(p + 128, v.template select<32, 1>(128));
+    block_store<float, 64>(p, v.template select<64, 1>(0), properties{alignment<32>});
+    block_store<float, 64>(p + 64, v.template select<64, 1>(64), properties{alignment<32>});
+    if constexpr (COLS == 160)
+        block_store<float, 32>(p + 128, v.template select<32, 1>(128), properties{alignment<32>});
 }
 template <int COLS>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<uint16_t, COLS> hc_load_u16(const uint16_t* p) {
     if constexpr (COLS == 128) {
-        return block_load<uint16_t, 128>(p);
+        simd<uint32_t, 64> u =
+            block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(p), properties{alignment<32>});
+        return u.template bit_cast_view<uint16_t>();
     } else {
         static_assert(COLS == 160);
         simd<uint16_t, 160> v;
-        v.template select<128, 1>(0) = block_load<uint16_t, 128>(p);
-        v.template select<32, 1>(128) = block_load<uint16_t, 32>(p + 128);
+        simd<uint32_t, 64> u0 =
+            block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(p), properties{alignment<32>});
+        simd<uint32_t, 16> u1 =
+            block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(p + 128), properties{alignment<32>});
+        v.template select<128, 1>(0) = u0.template bit_cast_view<uint16_t>();
+        v.template select<32, 1>(128) = u1.template bit_cast_view<uint16_t>();
         return v;
     }
 }
 template <int COLS>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline void hc_store_u16(uint16_t* p, simd<uint16_t, COLS> v) {
     if constexpr (COLS == 128) {
-        block_store<uint16_t, 128>(p, v);
+        block_store<uint32_t, 64>(reinterpret_cast<uint32_t*>(p), v.template bit_cast_view<uint32_t>(),
+                                  properties{alignment<32>});
     } else {
         static_assert(COLS == 160);
-        block_store<uint16_t, 128>(p, v.template select<128, 1>(0));
-        block_store<uint16_t, 32>(p + 128, v.template select<32, 1>(128));
+        simd<uint16_t, 128> v0 = v.template select<128, 1>(0);
+        simd<uint16_t, 32> v1 = v.template select<32, 1>(128);
+        block_store<uint32_t, 64>(reinterpret_cast<uint32_t*>(p), v0.template bit_cast_view<uint32_t>(),
+                                  properties{alignment<32>});
+        block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(p + 128), v1.template bit_cast_view<uint32_t>(),
+                                  properties{alignment<32>});
     }
 }
 template <int COLS>
@@ -2344,7 +2362,9 @@ struct HcDownSiluEsimd {
                     if (row >= a.T) break;
                     const simd<float, 16> xv = acc[ci][q].template select<16, 1>(r * 16) * a.pre_scale;
                     const simd<float, 16> sv = xv / (1.0f + exp(-xv));
-                    block_store<uint16_t, 16>(a.lo16 + row * a.LR + n0, bf16_rne16(sv));
+                    simd<uint16_t, 16> lo_h = bf16_rne16(sv);
+                    block_store<uint32_t, 8>(reinterpret_cast<uint32_t*>(a.lo16 + row * a.LR + n0),
+                                             lo_h.template bit_cast_view<uint32_t>(), properties{alignment<32>});
                 }
             }
         }
@@ -2447,19 +2467,23 @@ struct FusedGrUpMixEsimd {
                 if (row >= a.T) break;
                 const simd<float, 16> mv = mix[q].template select<16, 1>(r * 16) * 0.25f;
                 const int64_t out_off = row * a.N + n0;
-                if (a.mixed != nullptr) block_store<float, 16>(a.mixed + out_off, mv);
+                if (a.mixed != nullptr) block_store<float, 16>(a.mixed + out_off, mv, properties{alignment<64>});
                 if (a.mixed16 != nullptr) {
-                    const simd<uint16_t, 16> hb = bf16_rne16(mv);
-                    block_store<uint16_t, 16>(a.mixed16 + out_off, hb);
+                    simd<uint16_t, 16> hb = bf16_rne16(mv);
+                    block_store<uint32_t, 8>(reinterpret_cast<uint32_t*>(a.mixed16 + out_off),
+                                             hb.template bit_cast_view<uint32_t>(), properties{alignment<32>});
                     if (a.mixed16_lo != nullptr) {
                         simd<uint32_t, 16> hu = simd<uint32_t, 16>(hb) << 16;
                         const simd<float, 16> rem = mv - hu.template bit_cast_view<float>();
-                        block_store<uint16_t, 16>(a.mixed16_lo + out_off, bf16_rne16(rem));
+                        simd<uint16_t, 16> hr = bf16_rne16(rem);
+                        block_store<uint32_t, 8>(reinterpret_cast<uint32_t*>(a.mixed16_lo + out_off),
+                                                 hr.template bit_cast_view<uint32_t>(), properties{alignment<32>});
                     }
                 }
                 if (a.mixed_h != nullptr) {
                     simd<sycl::half, 16> hf = mv;
-                    block_store<uint16_t, 16>(a.mixed_h + out_off, hf.template bit_cast_view<uint16_t>());
+                    block_store<uint32_t, 8>(reinterpret_cast<uint32_t*>(a.mixed_h + out_off),
+                                             hf.template bit_cast_view<uint32_t>(), properties{alignment<32>});
                 }
             }
         }
@@ -2585,24 +2609,30 @@ struct FusedGrUpMixSlmEsimd {
                 mv.template select<16, 1>(0) = mix0[q].template select<16, 1>(r * 16) * 0.25f;
                 mv.template select<16, 1>(16) = mix1[q].template select<16, 1>(r * 16) * 0.25f;
                 const int64_t out_off = row * a.N + n0;
-                if (a.mixed != nullptr && row < a.T) block_store<float, 32>(a.mixed + out_off, mv);
+                if (a.mixed != nullptr && row < a.T)
+                    block_store<float, 32>(a.mixed + out_off, mv, properties{alignment<64>});
                 if (a.mixed16 != nullptr) {
-                    const simd<uint16_t, 32> hb = bf16_rne_v<32>(mv);
+                    simd<uint16_t, 32> hb = bf16_rne_v<32>(mv);
                     if (s2d_m16) {
                         obf.template select<32, 1>(r * 32) = hb;
                     } else if (row < a.T) {
-                        block_store<uint16_t, 32>(a.mixed16 + out_off, hb);
+                        block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(a.mixed16 + out_off),
+                                                  hb.template bit_cast_view<uint32_t>(), properties{alignment<64>});
                         if (a.mixed16_lo != nullptr) {
                             const simd<float, 32> rem = mv - bf16_to_f32_v<32>(hb);
-                            block_store<uint16_t, 32>(a.mixed16_lo + out_off, bf16_rne_v<32>(rem));
+                            simd<uint16_t, 32> hr = bf16_rne_v<32>(rem);
+                            block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(a.mixed16_lo + out_off),
+                                                      hr.template bit_cast_view<uint32_t>(), properties{alignment<64>});
                         }
                     }
                 }
                 if (a.mixed_h != nullptr) {
                     simd<sycl::half, 32> hf = mv;
-                    const simd<uint16_t, 32> h16 = hf.template bit_cast_view<uint16_t>();
+                    simd<uint16_t, 32> h16 = hf.template bit_cast_view<uint16_t>();
                     if (s2d_mh) ohf.template select<32, 1>(r * 32) = h16;
-                    else if (row < a.T) block_store<uint16_t, 32>(a.mixed_h + out_off, h16);
+                    else if (row < a.T)
+                        block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(a.mixed_h + out_off),
+                                                  h16.template bit_cast_view<uint32_t>(), properties{alignment<64>});
                 }
             }
             if (s2d_m16) {
