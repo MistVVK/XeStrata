@@ -1324,7 +1324,7 @@ struct FusedGrUpMixNvKernel {
     static constexpr int kSaBytes = BM * kRowBytes;              // 4096 B
     static constexpr int kSbBytes = HC * BN * kRowBytes;         // 16384 B
     static constexpr int kStageBytes = kSaBytes + kSbBytes;      // 20480 B
-    static constexpr size_t kSmemBytes = (size_t) (2 * kStageBytes);  // 40960 B (<= 48 KiB)
+    static constexpr size_t kSmemBytes = 2u * static_cast<size_t>(kStageBytes);  // 40960 B (<= 48 KiB)
     static constexpr size_t kSmemV4 = kSmemBytes / 16u;
 
     static_assert(LR % BK == 0 && N % BN == 0, "FusedGrUpMixNvKernel requires LR % 32 == 0 and N % 64 == 0");
@@ -2422,7 +2422,7 @@ struct HcWriteXe1Kernel {
     static constexpr int NSG = Nt / 64;   // 32 (Nt=2048) or 40 (Nt=2560)
     static constexpr int WG = NSG * SG;   // 256 (Nt=2048) or 320 (Nt=2560)
     static constexpr int Dt = Nt * HC_;
-    static constexpr size_t kSlmFloats = (size_t) (NSG * 4 + 4 + 16);
+    static constexpr size_t kSlmFloats = static_cast<size_t>(NSG) * 4u + 4u + 16u;
     static_assert(Nt % 64 == 0 && NSG >= 4);
     HcWriteXe1Args a;
     sycl::local_accessor<float, 1> sm;
@@ -2446,7 +2446,7 @@ struct HcWriteXe1Kernel {
         const bool do_inj = (a.w_inj_next != nullptr && a.inj_next != nullptr);
 
         float* s_red = sm.template get_multi_ptr<sycl::access::decorated::no>().get();
-        float* s_rs = s_red + NSG * 4;
+        float* s_rs = s_red + static_cast<ptrdiff_t>(NSG) * 4;
         float* s_sc = s_rs + 4;
 
         // Stage inj_prev into SLM before inj_next can be overwritten (callers may alias inj_prev == inj_next).

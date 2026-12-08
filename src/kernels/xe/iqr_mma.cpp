@@ -2010,9 +2010,8 @@ struct RawUnitVec8 {
 template<int B>
 struct RawUnitNoP8 {
     static constexpr int kN4 = B / 2;
-    static constexpr int kOdd = B & 1;
     simd<uint32_t, 32> g4[kN4];
-    simd<uint32_t, 16> g2[kOdd > 0 ? 1 : 1];
+    simd<uint32_t, 16> g2[1];
 };
 
 template<int B>
@@ -2283,7 +2282,7 @@ SYCL_ESIMD_FUNCTION inline void decode_trellis_vec8_to_sb_xe1(const RawUnitVec8<
     simd<uint32_t, 64> b0 = 0u;
     simd<uint32_t, 64> b1 = 0u;
     const size_t k_stride_dw = static_cast<size_t>(K >> 2);
-    const size_t k_dw0 = static_cast<size_t>(kb * 32u + half_k * 16u);
+    const size_t k_dw0 = static_cast<size_t>(kb) * 32u + static_cast<size_t>(half_k) * 16u;
     if (r0 + 8u <= N) {
         const uint32_t* base = w8_u32 + static_cast<size_t>(r0) * k_stride_dw + k_dw0;
 #pragma unroll
@@ -2324,9 +2323,9 @@ SYCL_ESIMD_FUNCTION inline void decode_trellis_vec8_to_sb_xe1(const RawUnitVec8<
             block_store<uint32_t, 4>(reinterpret_cast<uint32_t*>(y_f16 + off),
                                      h.template bit_cast_view<uint32_t>(), properties{alignment<16>});
         } else {
-            const uint32_t lim = (col0 + 8u <= N) ? 8u : (N - col0);
+            const int lim = static_cast<int>((col0 + 8u <= N) ? 8u : (N - col0));
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_f16[off + l] = h[l];
+            for (int l = 0; l < lim; ++l) y_f16[off + static_cast<size_t>(l)] = h[l];
         }
     } else if (y_bf16 != nullptr) {
         simd<uint16_t, 8> h = bf16_from_f32_8(v);
@@ -2334,26 +2333,26 @@ SYCL_ESIMD_FUNCTION inline void decode_trellis_vec8_to_sb_xe1(const RawUnitVec8<
             block_store<uint32_t, 4>(reinterpret_cast<uint32_t*>(y_bf16 + off),
                                      h.template bit_cast_view<uint32_t>(), properties{alignment<16>});
         } else {
-            const uint32_t lim = (col0 + 8u <= N) ? 8u : (N - col0);
+            const int lim = static_cast<int>((col0 + 8u <= N) ? 8u : (N - col0));
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_bf16[off + l] = h[l];
+            for (int l = 0; l < lim; ++l) y_bf16[off + static_cast<size_t>(l)] = h[l];
         }
     } else if (add) {
         if (aligned_y && col0 + 8u <= N) {
             const simd<float, 8> prev = block_load<float, 8>(y_f32 + off, properties{alignment<16>});
             block_store<float, 8>(y_f32 + off, prev + v, properties{alignment<16>});
         } else {
-            const uint32_t lim = (col0 + 8u <= N) ? 8u : (N - col0);
+            const int lim = static_cast<int>((col0 + 8u <= N) ? 8u : (N - col0));
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_f32[off + l] += v[l];
+            for (int l = 0; l < lim; ++l) y_f32[off + static_cast<size_t>(l)] += v[l];
         }
     } else {
         if (aligned_y && col0 + 8u <= N) {
             block_store<float, 8>(y_f32 + off, v, properties{alignment<16>});
         } else {
-            const uint32_t lim = (col0 + 8u <= N) ? 8u : (N - col0);
+            const int lim = static_cast<int>((col0 + 8u <= N) ? 8u : (N - col0));
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_f32[off + l] = v[l];
+            for (int l = 0; l < lim; ++l) y_f32[off + static_cast<size_t>(l)] = v[l];
         }
     }
 }
@@ -3136,12 +3135,12 @@ struct IqrXmx8EsimdGemmKernel {
                     }
                 } else {
                     const uint32_t rem_g = (xs_g < xs_ngrp) ? (xs_ngrp - xs_g) : 0u;
-                    const uint32_t lim = (rem_g < static_cast<uint32_t>(kXsChunk)) ? rem_g : static_cast<uint32_t>(kXsChunk);
+                    const int lim = static_cast<int>((rem_g < static_cast<uint32_t>(kXsChunk)) ? rem_g : static_cast<uint32_t>(kXsChunk));
                     if (my_r0 < nrows) {
-                        for (uint32_t j = 0u; j < lim; ++j) xpair[j] = a.xs[my_xs_base0 + xs_g + j];
+                        for (int j = 0; j < lim; ++j) xpair[j] = a.xs[my_xs_base0 + xs_g + static_cast<size_t>(j)];
                     }
                     if (my_r0 + 1u < nrows) {
-                        for (uint32_t j = 0u; j < lim; ++j) xpair[static_cast<uint32_t>(kXsChunk) + j] = a.xs[my_xs_base1 + xs_g + j];
+                        for (int j = 0; j < lim; ++j) xpair[kXsChunk + j] = a.xs[my_xs_base1 + xs_g + static_cast<size_t>(j)];
                     }
                 }
                 exp::lsc_slm_scatter<float, 2>(xs_sc_off, xpair);
@@ -3164,13 +3163,13 @@ struct IqrXmx8EsimdGemmKernel {
                             s[j] = u.template bit_cast_view<uint16_t>();
                         }
                     } else {
-                        const uint32_t lim = (c.nkb - kb < 8u) ? (c.nkb - kb) : 8u;
+                        const int lim = static_cast<int>((c.nkb - kb < 8u) ? (c.nkb - kb) : 8u);
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const uint32_t rr = ws_r0 + static_cast<uint32_t>(j);
                             if (rr < c.N) {
                                 const size_t off = static_cast<size_t>(rr) * static_cast<size_t>(c.nkb) + kb;
-                                for (uint32_t m = 0u; m < lim; ++m) s[j][m] = s16[off + m];
+                                for (int m = 0; m < lim; ++m) s[j][m] = s16[off + static_cast<size_t>(m)];
                             }
                         }
                     }
@@ -3185,13 +3184,13 @@ struct IqrXmx8EsimdGemmKernel {
                     simd<uint16_t, 8> s[4];
 #pragma unroll
                     for (int j = 0; j < 4; ++j) s[j] = 0u;
-                    const uint32_t lim = (nkb256 - g0 < 8u) ? (nkb256 - g0) : 8u;
+                    const int lim = static_cast<int>((nkb256 - g0 < 8u) ? (nkb256 - g0) : 8u);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         const uint32_t rr = ws_r0 + static_cast<uint32_t>(j);
                         if (rr < c.N) {
                             const size_t off = static_cast<size_t>(rr) * static_cast<size_t>(nkb256) + g0;
-                            for (uint32_t m = 0u; m < lim; ++m) s[j][m] = static_cast<uint16_t>(s8[off + m]);
+                            for (int m = 0; m < lim; ++m) s[j][m] = static_cast<uint16_t>(s8[off + static_cast<size_t>(m)]);
                         }
                     }
                     simd<uint32_t, 16> wp;

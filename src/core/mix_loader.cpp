@@ -855,7 +855,6 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                 }
                 if (du.aux_bytes > 0) {
                     du.aux_off = off;
-                    off += align_up(du.aux_bytes);
                 }
                 continue;
             }
@@ -956,7 +955,11 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                                 hbase + du.scale_off, du.scale_bytes,
                                 du.scale2_bytes ? (hbase + du.scale2_off) : nullptr, du.scale2_bytes,
                                 du.aux_bytes ? (hbase + du.aux_off) : nullptr, du.aux_bytes, &rerr)) {
-            err = path + ": repack " + du.dst_name + ": " + rerr;
+            err = path;
+            err += ": repack ";
+            err += du.dst_name;
+            err += ": ";
+            err += rerr;
             release_all();
             return false;
         }
@@ -986,7 +989,12 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                                     sbase + du.scale_off, du.scale_bytes,
                                     du.scale2_bytes ? (sbase + du.scale2_off) : nullptr, du.scale2_bytes,
                                     du.aux_bytes ? (sbase + du.aux_off) : nullptr, du.aux_bytes, &rerr)) {
-                record_err(path + ": repack " + du.dst_name + ": " + rerr);
+                std::string msg = path;
+                msg += ": repack ";
+                msg += du.dst_name;
+                msg += ": ";
+                msg += rerr;
+                record_err(msg);
                 return false;
             }
             return true;
@@ -1124,12 +1132,24 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             int gr = 0, gc = 0, dr = 0, dc = 0;
             std::string perr;
             if (!iqr::extract_canonical_planes(rd, ge, gf, gr, gc, em.gu_planes, &perr)) {
-                err = path + ": L" + std::to_string(l) + " E" + std::to_string(e) + " GU: " + perr;
+                err = path;
+                err += ": L";
+                err += std::to_string(l);
+                err += " E";
+                err += std::to_string(e);
+                err += " GU: ";
+                err += perr;
                 release_all();
                 return false;
             }
             if (!iqr::extract_canonical_planes(rd, de, df, dr, dc, em.dn_planes, &perr)) {
-                err = path + ": L" + std::to_string(l) + " E" + std::to_string(e) + " DN: " + perr;
+                err = path;
+                err += ": L";
+                err += std::to_string(l);
+                err += " E";
+                err += std::to_string(e);
+                err += " DN: ";
+                err += perr;
                 release_all();
                 return false;
             }
@@ -1238,7 +1258,6 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             const uint64_t slab_need = align_up(max_layer_cpu_bytes);
             if (gpu_total + slab_need <= moe_budget_total) break;
             if (slab_need >= moe_budget_total) {
-                gpu_cap = 0;
                 plan_placement(0);
                 break;
             }
@@ -1313,8 +1332,14 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                                         &rerr) ||
                 !iqr::repack_expert_mat(em.dn_lay, em.dn_planes, moe_cpu_base + em.dn_off, em.dn_lay.total_bytes,
                                         &rerr)) {
-                record_err(path + ": CPU repack L" + std::to_string(em.layer) + " E" + std::to_string(em.expert) +
-                           ": " + rerr);
+                std::string msg = path;
+                msg += ": CPU repack L";
+                msg += std::to_string(em.layer);
+                msg += " E";
+                msg += std::to_string(em.expert);
+                msg += ": ";
+                msg += rerr;
+                record_err(msg);
                 return false;
             }
             return true;
@@ -1384,8 +1409,14 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                                             em.gu_lay.total_bytes, &rerr) ||
                     !iqr::repack_expert_mat(em.dn_lay, em.dn_planes, stage_base + (em.dn_off - s0),
                                             em.dn_lay.total_bytes, &rerr)) {
-                    record_err(path + ": GPU repack L" + std::to_string(em.layer) + " E" + std::to_string(em.expert) +
-                               ": " + rerr);
+                    std::string msg = path;
+                    msg += ": GPU repack L";
+                    msg += std::to_string(em.layer);
+                    msg += " E";
+                    msg += std::to_string(em.expert);
+                    msg += ": ";
+                    msg += rerr;
+                    record_err(msg);
                     return false;
                 }
                 return true;
@@ -1740,7 +1771,7 @@ bool MixLoader::ensure_decode_host_pin(size_t n_slots, size_t x_elems, size_t T)
         decode_host_pin_ = nullptr;
         decode_host_pin_bytes_ = 0;
     }
-    const size_t alloc_sz = std::max<size_t>(need, 512u * 1024u);
+    const size_t alloc_sz = std::max<size_t>(need, size_t{512} * 1024u);
     if (!strata::gpu::alloc_host(&decode_host_pin_, alloc_sz)) {
         decode_host_pin_ = nullptr;
         decode_host_pin_bytes_ = 0;
@@ -2043,7 +2074,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
         const float* cpu_shared_gate = nullptr;
 
         if (lay.has_cpu) {
-            if (ensure_decode_host_pin(n_slots, x_elems, static_cast<size_t>(T))) {
+            if (ensure_decode_host_pin(n_slots, x_elems, static_cast<size_t>(T)) && decode_host_pin_ != nullptr) {
                 const size_t slot_bytes = align_up(n_slots * sizeof(int32_t)) + align_up(n_slots * sizeof(float)) +
                                           align_up(x_elems * sizeof(float)) + align_up(x_elems * sizeof(float)) +
                                           align_up(static_cast<size_t>(T) * sizeof(float)) +
@@ -2123,7 +2154,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                 return false;
             }
             bool any_cpu = !lay.has_gpu && (!add_to_out || shared_f32 != nullptr);
-            if (!any_cpu) {
+            if (!any_cpu && p_ids != nullptr) {
                 for (size_t s = 0; s < n_slots; ++s) {
                     const int32_t eid = p_ids[s];
                     if (eid >= 0 && eid < g_.n_expert && !lay.is_gpu_res[static_cast<size_t>(eid)]) {
@@ -2132,7 +2163,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                     }
                 }
             }
-            if (any_cpu) {
+            if (any_cpu && p_cpu_out != nullptr) {
                 std::memset(p_cpu_out, 0, x_elems * sizeof(float));
                 iqr::cpu::moe_ffn_multi(lay.cpu_gu.data(), static_cast<int>(lay.cpu_gu.size()), lay.cpu_dn.data(),
                                         static_cast<int>(lay.cpu_dn.size()), p_x, N, p_ids, p_w, static_cast<int>(T),

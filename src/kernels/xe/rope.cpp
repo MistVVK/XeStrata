@@ -364,12 +364,12 @@ struct RmsNormRopeSg32Kernel {
             xout[lane + 32] = ga * s + gb * c;
         }
         {
-            const sycl::float2 g0 = *reinterpret_cast<const sycl::float2*>(gamma + 64 + lane * 2);
-            *reinterpret_cast<sycl::float2*>(xout + 64 + lane * 2) = v0 * g0 * scale;
+            const sycl::float2 g0 = *reinterpret_cast<const sycl::float2*>(gamma + 64 + static_cast<ptrdiff_t>(lane) * 2);
+            *reinterpret_cast<sycl::float2*>(xout + 64 + static_cast<ptrdiff_t>(lane) * 2) = v0 * g0 * scale;
         }
         if (is_hd256) {
-            const sycl::float4 g1 = *reinterpret_cast<const sycl::float4*>(gamma + 128 + lane * 4);
-            *reinterpret_cast<sycl::float4*>(xout + 128 + lane * 4) = v1 * g1 * scale;
+            const sycl::float4 g1 = *reinterpret_cast<const sycl::float4*>(gamma + 128 + static_cast<ptrdiff_t>(lane) * 4);
+            *reinterpret_cast<sycl::float4*>(xout + 128 + static_cast<ptrdiff_t>(lane) * 4) = v1 * g1 * scale;
         }
 #endif
     }

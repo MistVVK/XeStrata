@@ -1275,7 +1275,8 @@ struct ChunkMqDp4aKernel {
                                 const long long rc = srow[c];
                                 if (rc >= 0) {
                                     const bool use_h = has_host && shost[c] != 0;
-                                    const int8_t* kp = (use_h ? kh : kd) + rc * HD + lane * N_FP;
+                                    const int8_t* kp =
+                                        (use_h ? kh : kd) + rc * HD + static_cast<ptrdiff_t>(lane) * N_FP;
                                     const uint16_t* ksp = (use_h ? cp.hk_scale : cp.k_scale) + rc * NG;
                                     const float ksc = h2f(ksp[k_grp]) * scale;
 #pragma unroll
@@ -1293,7 +1294,8 @@ struct ChunkMqDp4aKernel {
                                 const long long rc = srow[c];
                                 if (rc >= 0) {
                                     const bool use_h = has_host && shost[c] != 0;
-                                    const uint16_t* kp = (use_h ? kh : kd) + rc * HD + lane * N_FP;
+                                    const uint16_t* kp =
+                                        (use_h ? kh : kd) + rc * HD + static_cast<ptrdiff_t>(lane) * N_FP;
 #pragma unroll
                                     for (int e = 0; e < N_FP; ++e) {
                                         sk_f[((size_t) k * N_FP + (size_t) e) * SG + (size_t) lane] = h2f(kp[e]) * scale;
