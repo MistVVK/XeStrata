@@ -1807,14 +1807,17 @@ struct VheadDp4aKernel {
     return sycl::fma(xv.x(), fw0, sycl::fma(xv.y(), fw1, sycl::fma(xv.z(), fw2, sycl::fma(xv.w(), fw3, acc))));
 }
 
-// Unrotated i8 lm_head kernel (non-SLM: primary path for MT=1 where x stays hot in L1/L2, fallback for MT>=2 when
-// local memory is insufficient). Uses native SG=16 (Intel) or SG=32 (NVIDIA/AMD), 64-bit streaming weight loads
+// Unrotated i8 lm_head kernel. Uses native SG=16 (Intel) or SG=32 (NVIDIA/AMD), 64-bit streaming weight loads
 // (256 B/SG on SG32 covering two Group128 or one Group256 block; 128 B/SG on SG16), and exact FP32xI8 FMA.
+// For MT>=2, each subgroup tiles kNr consecutive vocabulary rows in registers (4 rows for MT<=4, 2 rows for MT=8),
+// cutting L0/L1 activation vector loads by 4x/2x without SLM barriers that would drain in-flight weight streams.
 template<int SC, int MT, int SG>
 struct LogitsI8Kernel {
     static_assert(SG == 16 || SG == 32, "logits_i8 sub-group width");
-    static constexpr int kWg = 256;
-    static constexpr int kRowsPerWg = kWg / SG;
+    static constexpr int kNr = (MT == 1) ? 1 : ((MT <= 4) ? 4 : 2);
+    static constexpr int kWg = (MT == 1) ? 256 : 128;
+    static constexpr int kSgPerWg = kWg / SG;
+    static constexpr int kRowsPerWg = kSgPerWg * kNr;
     DevCtx c;
     const float* x;
     int64_t ldx;
@@ -1832,129 +1835,171 @@ struct LogitsI8Kernel {
         const auto sg = it.get_sub_group();
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int sgid = static_cast<int>(sg.get_group_linear_id());
-        const uint32_t r = static_cast<uint32_t>(it.get_group(0)) * static_cast<uint32_t>(kRowsPerWg) +
-                           static_cast<uint32_t>(sgid);
-        if (r >= c.N) return;
-        const auto* w8 = reinterpret_cast<const int8_t*>(c.w_u32) + static_cast<size_t>(r) * static_cast<size_t>(c.K);
+        const uint32_t r_base = (static_cast<uint32_t>(it.get_group(0)) * static_cast<uint32_t>(kSgPerWg) +
+                                 static_cast<uint32_t>(sgid)) *
+                                static_cast<uint32_t>(kNr);
+        if (r_base >= c.N) return;
+        const bool full_rows = (r_base + static_cast<uint32_t>(kNr)) <= c.N;
+        const auto* w8_base =
+            reinterpret_cast<const int8_t*>(c.w_u32) + static_cast<size_t>(r_base) * static_cast<size_t>(c.K);
         constexpr bool kG256 = (SC == static_cast<int>(ScaleKind::U8Group256RowBf16));
         constexpr uint32_t kGrp = kG256 ? 256u : 128u;
         const uint32_t ngrp = c.K / kGrp;
-        const float r_s2 = kG256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r]) : 1.0f;
+        float r_s2[kNr];
+#pragma unroll
+        for (int nr = 0; nr < kNr; ++nr) {
+            const uint32_t r = r_base + static_cast<uint32_t>(nr);
+            r_s2[nr] = (kG256 && (kNr == 1 || full_rows || r < c.N))
+                           ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r])
+                           : 1.0f;
+        }
         const bool w_a8 = (reinterpret_cast<uintptr_t>(c.w_u32) & 7u) == 0;
         const bool x_a16 = ((ldx & 3) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
 
-        float acc[MT];
+        float acc[kNr][MT];
 #pragma unroll
-        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+        for (int nr = 0; nr < kNr; ++nr) {
+#pragma unroll
+            for (int m = 0; m < MT; ++m) acc[nr][m] = 0.0f;
+        }
 
         uint32_t k0 = 0;
         for (; k0 + 256u <= c.K; k0 += 256u) {
             if constexpr (SG == 32) {
                 const uint32_t k_off = k0 + static_cast<uint32_t>(lane) * 8u;
-                const uint64_t w64 = dev_load_w64_stream(w8 + k_off, w_a8);
-                const uint32_t w0 = static_cast<uint32_t>(w64);
-                const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
-                float ws = 1.0f;
-                if constexpr (!kG256) {
-                    const uint32_t g = (k0 >> 7) + (static_cast<uint32_t>(lane) >> 4);
-                    ws = dev_f32_from_bf16(
-                        static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
-                } else {
-                    const uint32_t g = k0 >> 8;
-                    ws = static_cast<float>(
-                             static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) +
-                                                                  g]) *
-                         r_s2;
-                }
-                float sub[MT];
-                const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
-                const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
-                const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
-                const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
+                sycl::float4 xa[MT];
+                sycl::float4 xb[MT];
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     if (MT == 1 || m < m_cnt) {
                         const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off;
-                        sub[m] = dev_i8x4_fma(fa0, fa1, fa2, fa3, dev_load_f4(xm, x_a16), 0.0f);
+                        xa[m] = dev_load_f4(xm, x_a16);
+                        xb[m] = dev_load_f4(xm + 4u, x_a16);
                     } else {
-                        sub[m] = 0.0f;
+                        xa[m] = sycl::float4(0.0f);
+                        xb[m] = sycl::float4(0.0f);
                     }
                 }
-                const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
-                const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
-                const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
-                const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
 #pragma unroll
-                for (int m = 0; m < MT; ++m) {
-                    if (MT == 1 || m < m_cnt) {
-                        const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off + 4u;
-                        sub[m] = dev_i8x4_fma(fb0, fb1, fb2, fb3, dev_load_f4(xm, x_a16), sub[m]);
-                        acc[m] = sycl::fma(sub[m], ws, acc[m]);
+                for (int nr = 0; nr < kNr; ++nr) {
+                    const uint32_t r = r_base + static_cast<uint32_t>(nr);
+                    if (kNr == 1 || full_rows || r < c.N) {
+                        const uint64_t w64 =
+                            dev_load_w64_stream(w8_base + static_cast<size_t>(nr) * static_cast<size_t>(c.K) + k_off,
+                                                w_a8);
+                        const uint32_t w0 = static_cast<uint32_t>(w64);
+                        const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
+                        float ws = 1.0f;
+                        if constexpr (!kG256) {
+                            const uint32_t g = (k0 >> 7) + (static_cast<uint32_t>(lane) >> 4);
+                            ws = dev_f32_from_bf16(static_cast<const uint16_t*>(
+                                c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+                        } else {
+                            const uint32_t g = k0 >> 8;
+                            ws = static_cast<float>(static_cast<const uint8_t*>(
+                                     c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]) *
+                                 r_s2[nr];
+                        }
+                        const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
+                        const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
+                        const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
+                        const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
+                        const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
+                        const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
+                        const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
+                        const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
+#pragma unroll
+                        for (int m = 0; m < MT; ++m) {
+                            if (MT == 1 || m < m_cnt) {
+                                float sub = dev_i8x4_fma(fa0, fa1, fa2, fa3, xa[m], 0.0f);
+                                sub = dev_i8x4_fma(fb0, fb1, fb2, fb3, xb[m], sub);
+                                acc[nr][m] = sycl::fma(sub, ws, acc[nr][m]);
+                            }
+                        }
                     }
                 }
             } else {
-                float sub_g256[MT];
+                float sub_g256[kNr][MT];
                 if constexpr (kG256) {
 #pragma unroll
-                    for (int m = 0; m < MT; ++m) sub_g256[m] = 0.0f;
+                    for (int nr = 0; nr < kNr; ++nr) {
+#pragma unroll
+                        for (int m = 0; m < MT; ++m) sub_g256[nr][m] = 0.0f;
+                    }
                 }
 #pragma unroll
                 for (uint32_t ch = 0; ch < 2u; ++ch) {
                     const uint32_t k_off = k0 + ch * 128u + static_cast<uint32_t>(lane) * 8u;
-                    const uint64_t w64 = dev_load_w64_stream(w8 + k_off, w_a8);
-                    const uint32_t w0 = static_cast<uint32_t>(w64);
-                    const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
-                    float sub[MT];
-                    const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
-                    const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
-                    const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
-                    const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
+                    sycl::float4 xa[MT];
+                    sycl::float4 xb[MT];
 #pragma unroll
                     for (int m = 0; m < MT; ++m) {
                         if (MT == 1 || m < m_cnt) {
                             const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off;
-                            sub[m] = dev_i8x4_fma(fa0, fa1, fa2, fa3, dev_load_f4(xm, x_a16), 0.0f);
+                            xa[m] = dev_load_f4(xm, x_a16);
+                            xb[m] = dev_load_f4(xm + 4u, x_a16);
                         } else {
-                            sub[m] = 0.0f;
+                            xa[m] = sycl::float4(0.0f);
+                            xb[m] = sycl::float4(0.0f);
                         }
                     }
-                    const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
-                    const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
-                    const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
-                    const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
 #pragma unroll
-                    for (int m = 0; m < MT; ++m) {
-                        if (MT == 1 || m < m_cnt) {
-                            const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off + 4u;
-                            sub[m] = dev_i8x4_fma(fb0, fb1, fb2, fb3, dev_load_f4(xm, x_a16), sub[m]);
-                        }
-                    }
-                    if constexpr (!kG256) {
-                        const uint32_t g = (k0 >> 7) + ch;
-                        const float ws = dev_f32_from_bf16(
-                            static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) +
-                                                                  g]);
+                    for (int nr = 0; nr < kNr; ++nr) {
+                        const uint32_t r = r_base + static_cast<uint32_t>(nr);
+                        if (kNr == 1 || full_rows || r < c.N) {
+                            const uint64_t w64 = dev_load_w64_stream(
+                                w8_base + static_cast<size_t>(nr) * static_cast<size_t>(c.K) + k_off, w_a8);
+                            const uint32_t w0 = static_cast<uint32_t>(w64);
+                            const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
+                            const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
+                            const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
+                            const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
+                            const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
+                            const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
+                            const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
+                            const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
+                            const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
+                            float sub[MT];
 #pragma unroll
-                        for (int m = 0; m < MT; ++m) {
-                            if (MT == 1 || m < m_cnt) acc[m] = sycl::fma(sub[m], ws, acc[m]);
-                        }
-                    } else {
+                            for (int m = 0; m < MT; ++m) {
+                                if (MT == 1 || m < m_cnt) {
+                                    sub[m] = dev_i8x4_fma(fa0, fa1, fa2, fa3, xa[m], 0.0f);
+                                    sub[m] = dev_i8x4_fma(fb0, fb1, fb2, fb3, xb[m], sub[m]);
+                                } else {
+                                    sub[m] = 0.0f;
+                                }
+                            }
+                            if constexpr (!kG256) {
+                                const uint32_t g = (k0 >> 7) + ch;
+                                const float ws = dev_f32_from_bf16(static_cast<const uint16_t*>(
+                                    c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
 #pragma unroll
-                        for (int m = 0; m < MT; ++m) {
-                            if (MT == 1 || m < m_cnt) sub_g256[m] += sub[m];
+                                for (int m = 0; m < MT; ++m) {
+                                    if (MT == 1 || m < m_cnt) acc[nr][m] = sycl::fma(sub[m], ws, acc[nr][m]);
+                                }
+                            } else {
+#pragma unroll
+                                for (int m = 0; m < MT; ++m) {
+                                    if (MT == 1 || m < m_cnt) sub_g256[nr][m] += sub[m];
+                                }
+                            }
                         }
                     }
                 }
                 if constexpr (kG256) {
                     const uint32_t g = k0 >> 8;
-                    const float ws =
-                        static_cast<float>(
-                            static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) +
-                                                                 g]) *
-                        r_s2;
 #pragma unroll
-                    for (int m = 0; m < MT; ++m) {
-                        if (MT == 1 || m < m_cnt) acc[m] = sycl::fma(sub_g256[m], ws, acc[m]);
+                    for (int nr = 0; nr < kNr; ++nr) {
+                        const uint32_t r = r_base + static_cast<uint32_t>(nr);
+                        if (kNr == 1 || full_rows || r < c.N) {
+                            const float ws = static_cast<float>(static_cast<const uint8_t*>(
+                                                 c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]) *
+                                             r_s2[nr];
+#pragma unroll
+                            for (int m = 0; m < MT; ++m) {
+                                if (MT == 1 || m < m_cnt) acc[nr][m] = sycl::fma(sub_g256[nr][m], ws, acc[nr][m]);
+                            }
+                        }
                     }
                 }
             }
@@ -1963,309 +2008,98 @@ struct LogitsI8Kernel {
         if constexpr (!kG256) {
             if (k0 < c.K) {
                 const uint32_t g = k0 >> 7;
-                const float ws = dev_f32_from_bf16(
-                    static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
                 if constexpr (SG == 32) {
                     const uint32_t k_off = k0 + static_cast<uint32_t>(lane) * 4u;
-                    const uint32_t w4 = xe::load_weight<true>(reinterpret_cast<const uint32_t*>(w8 + k_off));
-                    const float fw0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
-                    const float fw1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
-                    const float fw2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
-                    const float fw3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
+                    sycl::float4 xa[MT];
 #pragma unroll
                     for (int m = 0; m < MT; ++m) {
                         if (MT == 1 || m < m_cnt) {
                             const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off;
-                            const float sub = dev_i8x4_fma(fw0, fw1, fw2, fw3, dev_load_f4(xm, x_a16), 0.0f);
-                            acc[m] = sycl::fma(sub, ws, acc[m]);
+                            xa[m] = dev_load_f4(xm, x_a16);
+                        } else {
+                            xa[m] = sycl::float4(0.0f);
+                        }
+                    }
+#pragma unroll
+                    for (int nr = 0; nr < kNr; ++nr) {
+                        const uint32_t r = r_base + static_cast<uint32_t>(nr);
+                        if (kNr == 1 || full_rows || r < c.N) {
+                            const float ws = dev_f32_from_bf16(static_cast<const uint16_t*>(
+                                c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+                            const uint32_t w4 = xe::load_weight<true>(reinterpret_cast<const uint32_t*>(
+                                w8_base + static_cast<size_t>(nr) * static_cast<size_t>(c.K) + k_off));
+                            const float fw0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
+                            const float fw1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
+                            const float fw2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
+                            const float fw3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
+#pragma unroll
+                            for (int m = 0; m < MT; ++m) {
+                                if (MT == 1 || m < m_cnt) {
+                                    const float sub = dev_i8x4_fma(fw0, fw1, fw2, fw3, xa[m], 0.0f);
+                                    acc[nr][m] = sycl::fma(sub, ws, acc[nr][m]);
+                                }
+                            }
                         }
                     }
                 } else {
                     const uint32_t k_off = k0 + static_cast<uint32_t>(lane) * 8u;
-                    const uint64_t w64 = dev_load_w64_stream(w8 + k_off, w_a8);
-                    const uint32_t w0 = static_cast<uint32_t>(w64);
-                    const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
-                    const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
-                    const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
-                    const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
-                    const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
-                    const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
-                    const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
-                    const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
-                    const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
+                    sycl::float4 xa[MT];
+                    sycl::float4 xb[MT];
 #pragma unroll
                     for (int m = 0; m < MT; ++m) {
                         if (MT == 1 || m < m_cnt) {
                             const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off;
-                            float sub = dev_i8x4_fma(fa0, fa1, fa2, fa3, dev_load_f4(xm, x_a16), 0.0f);
-                            sub = dev_i8x4_fma(fb0, fb1, fb2, fb3, dev_load_f4(xm + 4u, x_a16), sub);
-                            acc[m] = sycl::fma(sub, ws, acc[m]);
-                        }
-                    }
-                }
-            }
-        }
-
-#pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            if (MT == 1 || m < m_cnt) {
-                const float sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                if (lane == 0) {
-                    logits[static_cast<size_t>(m0 + m) * static_cast<size_t>(ld_logits) + static_cast<size_t>(r)] = sum;
-                }
-            }
-        }
-        }
-    }
-};
-
-// Multi-token SLM activation-staged unrotated i8 lm_head kernel (MT in {2, 4, 8}): all kWg=256 work-items cooperatively
-// stage each 256-K tile of x[m_cnt, 256] into local memory once (2/4/8 KiB SLM) and share it across kRowsPerWg output
-// rows (8 rows on SG=32, 16 rows on SG=16), paired with 64-bit streaming weight loads and exact FP32xI8 FMA.
-template<int SC, int MT, int SG>
-struct LogitsI8SlmKernel {
-    static_assert(SG == 16 || SG == 32, "logits_i8_slm sub-group width");
-    static_assert(MT >= 2, "logits_i8_slm requires MT >= 2");
-    static constexpr int kWg = 256;
-    static constexpr int kRowsPerWg = kWg / SG;
-    static constexpr int kTileF4 = 64;   // 256 floats per token = 64 float4s
-    DevCtx c;
-    const float* x;
-    int64_t ldx;
-    int m0;
-    int m_cnt;
-    float* logits;
-    int64_t ld_logits;
-    sycl::local_accessor<sycl::float4, 1> x_slm;
-
-    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
-    void operator()(sycl::nd_item<1> it) const {
-        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
-            (void) it;
-            return;
-        } else {
-        const auto grp = it.get_group();
-        const auto sg = it.get_sub_group();
-        const int tid = static_cast<int>(it.get_local_id(0));
-        const int lane = static_cast<int>(sg.get_local_linear_id());
-        const int sgid = static_cast<int>(sg.get_group_linear_id());
-        const uint32_t r = static_cast<uint32_t>(it.get_group(0)) * static_cast<uint32_t>(kRowsPerWg) +
-                           static_cast<uint32_t>(sgid);
-        const bool active = r < c.N;
-        const auto* w8 = active ? (reinterpret_cast<const int8_t*>(c.w_u32) +
-                                   static_cast<size_t>(r) * static_cast<size_t>(c.K))
-                                : nullptr;
-        constexpr bool kG256 = (SC == static_cast<int>(ScaleKind::U8Group256RowBf16));
-        constexpr uint32_t kGrp = kG256 ? 256u : 128u;
-        const uint32_t ngrp = c.K / kGrp;
-        const float r_s2 = (active && kG256) ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r]) : 1.0f;
-        const bool w_a8 = (reinterpret_cast<uintptr_t>(c.w_u32) & 7u) == 0;
-        const bool x_a16 = ((ldx & 3) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
-
-        float acc[MT];
-#pragma unroll
-        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
-
-        uint32_t k0 = 0;
-        for (; k0 + 256u <= c.K; k0 += 256u) {
-            const int total_f4 = m_cnt * kTileF4;
-            for (int idx = tid; idx < total_f4; idx += kWg) {
-                const int m = idx >> 6;
-                const int f4 = idx & 63;
-                const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) +
-                                  static_cast<size_t>(k0) + static_cast<size_t>(f4) * 4u;
-                x_slm[static_cast<size_t>(m) * kTileF4 + static_cast<size_t>(f4)] = dev_load_f4(xm, x_a16);
-            }
-            sycl::group_barrier(grp);
-
-            if (active) {
-                if constexpr (SG == 32) {
-                    const uint32_t k_off = k0 + static_cast<uint32_t>(lane) * 8u;
-                    const uint64_t w64 = dev_load_w64_stream(w8 + k_off, w_a8);
-                    const uint32_t w0 = static_cast<uint32_t>(w64);
-                    const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
-                    float ws = 1.0f;
-                    if constexpr (!kG256) {
-                        const uint32_t g = (k0 >> 7) + (static_cast<uint32_t>(lane) >> 4);
-                        ws = dev_f32_from_bf16(
-                            static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) +
-                                                                  g]);
-                    } else {
-                        const uint32_t g = k0 >> 8;
-                        ws = static_cast<float>(
-                                 static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) *
-                                                                          static_cast<size_t>(ngrp) +
-                                                                      g]) *
-                             r_s2;
-                    }
-                    const size_t f4_off = static_cast<size_t>(lane) * 2u;
-                    float sub[MT];
-                    const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
-                    const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
-                    const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
-                    const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
-#pragma unroll
-                    for (int m = 0; m < MT; ++m) {
-                        if (m < m_cnt) {
-                            sub[m] = dev_i8x4_fma(fa0, fa1, fa2, fa3,
-                                                  x_slm[static_cast<size_t>(m) * kTileF4 + f4_off], 0.0f);
+                            xa[m] = dev_load_f4(xm, x_a16);
+                            xb[m] = dev_load_f4(xm + 4u, x_a16);
                         } else {
-                            sub[m] = 0.0f;
+                            xa[m] = sycl::float4(0.0f);
+                            xb[m] = sycl::float4(0.0f);
                         }
                     }
-                    const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
-                    const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
-                    const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
-                    const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
 #pragma unroll
-                    for (int m = 0; m < MT; ++m) {
-                        if (m < m_cnt) {
-                            sub[m] = dev_i8x4_fma(fb0, fb1, fb2, fb3,
-                                                  x_slm[static_cast<size_t>(m) * kTileF4 + f4_off + 1u], sub[m]);
-                            acc[m] = sycl::fma(sub[m], ws, acc[m]);
-                        }
-                    }
-                } else {
-                    float sub_g256[MT];
-                    if constexpr (kG256) {
-#pragma unroll
-                        for (int m = 0; m < MT; ++m) sub_g256[m] = 0.0f;
-                    }
-#pragma unroll
-                    for (uint32_t ch = 0; ch < 2u; ++ch) {
-                        const uint32_t k_off = k0 + ch * 128u + static_cast<uint32_t>(lane) * 8u;
-                        const uint64_t w64 = dev_load_w64_stream(w8 + k_off, w_a8);
-                        const uint32_t w0 = static_cast<uint32_t>(w64);
-                        const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
-                        const size_t f4_off = static_cast<size_t>(ch) * 32u + static_cast<size_t>(lane) * 2u;
-                        float sub[MT];
-                        const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
-                        const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
-                        const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
-                        const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
-#pragma unroll
-                        for (int m = 0; m < MT; ++m) {
-                            if (m < m_cnt) {
-                                sub[m] = dev_i8x4_fma(fa0, fa1, fa2, fa3,
-                                                      x_slm[static_cast<size_t>(m) * kTileF4 + f4_off], 0.0f);
-                            } else {
-                                sub[m] = 0.0f;
-                            }
-                        }
-                        const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
-                        const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
-                        const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
-                        const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
-#pragma unroll
-                        for (int m = 0; m < MT; ++m) {
-                            if (m < m_cnt) {
-                                sub[m] = dev_i8x4_fma(fb0, fb1, fb2, fb3,
-                                                      x_slm[static_cast<size_t>(m) * kTileF4 + f4_off + 1u], sub[m]);
-                            }
-                        }
-                        if constexpr (!kG256) {
-                            const uint32_t g = (k0 >> 7) + ch;
-                            const float ws = dev_f32_from_bf16(
-                                static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) *
-                                                                          static_cast<size_t>(ngrp) +
-                                                                      g]);
+                    for (int nr = 0; nr < kNr; ++nr) {
+                        const uint32_t r = r_base + static_cast<uint32_t>(nr);
+                        if (kNr == 1 || full_rows || r < c.N) {
+                            const float ws = dev_f32_from_bf16(static_cast<const uint16_t*>(
+                                c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+                            const uint64_t w64 = dev_load_w64_stream(
+                                w8_base + static_cast<size_t>(nr) * static_cast<size_t>(c.K) + k_off, w_a8);
+                            const uint32_t w0 = static_cast<uint32_t>(w64);
+                            const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
+                            const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
+                            const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
+                            const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
+                            const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
+                            const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
+                            const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
+                            const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
+                            const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
 #pragma unroll
                             for (int m = 0; m < MT; ++m) {
-                                if (m < m_cnt) acc[m] = sycl::fma(sub[m], ws, acc[m]);
+                                if (MT == 1 || m < m_cnt) {
+                                    float sub = dev_i8x4_fma(fa0, fa1, fa2, fa3, xa[m], 0.0f);
+                                    sub = dev_i8x4_fma(fb0, fb1, fb2, fb3, xb[m], sub);
+                                    acc[nr][m] = sycl::fma(sub, ws, acc[nr][m]);
+                                }
                             }
-                        } else {
-#pragma unroll
-                            for (int m = 0; m < MT; ++m) {
-                                if (m < m_cnt) sub_g256[m] += sub[m];
-                            }
-                        }
-                    }
-                    if constexpr (kG256) {
-                        const uint32_t g = k0 >> 8;
-                        const float ws =
-                            static_cast<float>(
-                                static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) *
-                                                                         static_cast<size_t>(ngrp) +
-                                                                     g]) *
-                            r_s2;
-#pragma unroll
-                        for (int m = 0; m < MT; ++m) {
-                            if (m < m_cnt) acc[m] = sycl::fma(sub_g256[m], ws, acc[m]);
                         }
                     }
                 }
             }
-            sycl::group_barrier(grp);
         }
 
-        if constexpr (!kG256) {
-            if (k0 < c.K) {
-                const int total_f4 = m_cnt * 32;
-                for (int idx = tid; idx < total_f4; idx += kWg) {
-                    const int m = idx >> 5;
-                    const int f4 = idx & 31;
-                    const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) +
-                                      static_cast<size_t>(k0) + static_cast<size_t>(f4) * 4u;
-                    x_slm[static_cast<size_t>(m) * kTileF4 + static_cast<size_t>(f4)] = dev_load_f4(xm, x_a16);
-                }
-                sycl::group_barrier(grp);
-                if (active) {
-                    const uint32_t g = k0 >> 7;
-                    const float ws = dev_f32_from_bf16(
-                        static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
-                    if constexpr (SG == 32) {
-                        const uint32_t w4 =
-                            xe::load_weight<true>(reinterpret_cast<const uint32_t*>(w8 + k0 + static_cast<uint32_t>(lane) * 4u));
-                        const float fw0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
-                        const float fw1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
-                        const float fw2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
-                        const float fw3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
 #pragma unroll
-                        for (int m = 0; m < MT; ++m) {
-                            if (m < m_cnt) {
-                                const float sub = dev_i8x4_fma(
-                                    fw0, fw1, fw2, fw3,
-                                    x_slm[static_cast<size_t>(m) * kTileF4 + static_cast<size_t>(lane)], 0.0f);
-                                acc[m] = sycl::fma(sub, ws, acc[m]);
-                            }
+        for (int nr = 0; nr < kNr; ++nr) {
+            const uint32_t r = r_base + static_cast<uint32_t>(nr);
+            if (kNr == 1 || full_rows || r < c.N) {
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT == 1 || m < m_cnt) {
+                        const float sum = sycl::reduce_over_group(sg, acc[nr][m], sycl::plus<float>());
+                        if (lane == 0) {
+                            logits[static_cast<size_t>(m0 + m) * static_cast<size_t>(ld_logits) +
+                                   static_cast<size_t>(r)] = sum;
                         }
-                    } else {
-                        const uint64_t w64 = dev_load_w64_stream(w8 + k0 + static_cast<uint32_t>(lane) * 8u, w_a8);
-                        const uint32_t w0 = static_cast<uint32_t>(w64);
-                        const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
-                        const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
-                        const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
-                        const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
-                        const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
-                        const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
-                        const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
-                        const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
-                        const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
-                        const size_t f4_off = static_cast<size_t>(lane) * 2u;
-#pragma unroll
-                        for (int m = 0; m < MT; ++m) {
-                            if (m < m_cnt) {
-                                float sub = dev_i8x4_fma(fa0, fa1, fa2, fa3,
-                                                         x_slm[static_cast<size_t>(m) * kTileF4 + f4_off], 0.0f);
-                                sub = dev_i8x4_fma(fb0, fb1, fb2, fb3,
-                                                   x_slm[static_cast<size_t>(m) * kTileF4 + f4_off + 1u], sub);
-                                acc[m] = sycl::fma(sub, ws, acc[m]);
-                            }
-                        }
-                    }
-                }
-                sycl::group_barrier(grp);
-            }
-        }
-
-        if (active) {
-#pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                if (m < m_cnt) {
-                    const float sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                    if (lane == 0) {
-                        logits[static_cast<size_t>(m0 + m) * static_cast<size_t>(ld_logits) + static_cast<size_t>(r)] =
-                            sum;
                     }
                 }
             }
@@ -3125,29 +2959,14 @@ void logits_i8(const WeightDev& head_i8, const float* x, int64_t ldx, int M, flo
     }
     auto& q = queue_for(stream);
     const DevCtx c = make_dev_ctx(head_i8);
-    const auto dev = q.get_device();
-    const int sg_w = xe::native_sg_16_or_32(dev);
-    const size_t lmem = dev.get_info<sycl::info::device::local_mem_size>();
+    const int sg_w = xe::native_sg_16_or_32(q.get_device());
     auto launch_sc_sg = [&](auto sc_tag, auto sg_tag) -> sycl::event {
         constexpr int SC_V = decltype(sc_tag)::value;
         constexpr int SG_V = decltype(sg_tag)::value;
-        constexpr int kRowsPerWg = 256 / SG_V;
-        const size_t groups = static_cast<size_t>((head_i8.rows + kRowsPerWg - 1) / kRowsPerWg);
         auto submit_mt = [&](auto mt_tag, int m0, int mc) -> sycl::event {
             constexpr int MT_V = decltype(mt_tag)::value;
-            if constexpr (MT_V >= 2) {
-                using Ks_t = LogitsI8SlmKernel<SC_V, MT_V, SG_V>;
-                const size_t need = static_cast<size_t>(MT_V) * Ks_t::kTileF4 * sizeof(sycl::float4);
-                if (lmem >= need) {
-                    return q.submit([&](sycl::handler& h) {
-                        sycl::local_accessor<sycl::float4, 1> x_slm(
-                            sycl::range<1>(static_cast<size_t>(MT_V) * Ks_t::kTileF4), h);
-                        h.parallel_for(sycl::nd_range<1>(groups * Ks_t::kWg, Ks_t::kWg),
-                                       Ks_t{c, x, ldx, m0, mc, logits, ld_logits, x_slm});
-                    });
-                }
-            }
             using K_t = LogitsI8Kernel<SC_V, MT_V, SG_V>;
+            const size_t groups = static_cast<size_t>((head_i8.rows + K_t::kRowsPerWg - 1) / K_t::kRowsPerWg);
             return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
                                   K_t{c, x, ldx, m0, mc, logits, ld_logits});
         };
