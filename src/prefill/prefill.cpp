@@ -4338,7 +4338,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                               strata::kernels::flash_loop::Target::QsaV, (int) T, m.cs);
                     }
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T_gemm, v.name("attn_q.weight"), err)) return false;
+                    const bool fused_i4r = st.kv_i4r != 0 && !prefill_fp32_ref_enabled();
+                    bool qf_is_bf16 = false;
+                    if (!kva_state_only) {
+                        if (!has_qsa_l && !prefill_fp32_ref_enabled() && !fused_i4r && QDIM == NH * 256 &&
+                            native_proj_bf16(m.gemm, wq, m.mixed_h, reinterpret_cast<uint16_t*>(m.Qf), T_gemm)) {
+                            qf_is_bf16 = true;
+                        } else if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T_gemm, v.name("attn_q.weight"), err)) {
+                            return false;
+                        }
+                    }
                     if (has_qsa_l && !kva_state_only)
                         strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.Qf, (int) (m.g->n_head * 2 * m.g->head_dim), pass, l,
                                                               strata::kernels::flash_loop::Target::QsaQ, (int) T, m.cs);
@@ -4363,7 +4372,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // the chunk's cells reach the host copy by DMA from the staging pool, not by the append kernel's stores
                     // over the link (core/kv_host_dma.hpp, XESTRATA_KV_HOST_DMA)
                     const bool host_by_dma = core::kv_host_dma_use(core::kv_host_dma(), staged, m.stage.present());
-                    const bool fused_i4r = st.kv_i4r != 0 && !prefill_fp32_ref_enabled();
                     if (!fused_i4r) {
                         if (!prefill_fp32_ref_enabled()) {
                             strata::kernels::rms_norm_rope_heads(m.Kc, 512, 256, (const float*) wkn->data, m.Kc, 512,
@@ -4453,7 +4461,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     if (!kva_state_only) {   // KVA: a state-only layer has no queries
                         if (!fused_i4r) {
-                            if (!prefill_fp32_ref_enabled() && QDIM == NH * 256) {
+                            if (qf_is_bf16) {
+                                strata::kernels::rms_norm_rope_heads_bf16(
+                                    reinterpret_cast<const uint16_t*>(m.Qf), NH * 512, 512, (const float*) wqn->data,
+                                    m.q, QDIM, T, NH, 256, 64, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                            } else if (!prefill_fp32_ref_enabled() && QDIM == NH * 256) {
                                 strata::kernels::rms_norm_rope_heads(m.Qf, NH * 512, 512, (const float*) wqn->data, m.q,
                                                                      QDIM, T, NH, 256, 64, EPS, p0,
                                                                      strata::kernels::rope_scaling(), m.cs);
@@ -4646,7 +4658,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && pools.k_i4r == nullptr &&
                         QDIM == NH * 256) {
                         epi.q_gate = m.Qf;
-                        epi.gate_bf16 = false;
+                        epi.gate_bf16 = qf_is_bf16;
                         if (wo_xq != nullptr && wo_xs != nullptr) {
                             epi.out_xq = wo_xq;
                             epi.out_xs = wo_xs;
@@ -4680,7 +4692,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     } else {
                         if (!epi_applied) {
-                            kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, m.cs, m.attn_h);
+                            kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, m.cs, m.attn_h,
+                                                           qf_is_bf16);
                         }
                         if (allow_bo_bf16 && !has_qsa_l &&
                             native_proj_bf16(m.gemm, wo, m.attn_h, reinterpret_cast<uint16_t*>(m.bo), T_gemm)) {
@@ -8039,7 +8052,14 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         pt.mark(kPfQsa, cs);
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                        const bool fused_i4r = st.kv_i4r != 0 && !prefill_fp32_ref_enabled();
+                        bool lm_qf_bf16 = false;
+                        if (!prefill_fp32_ref_enabled() && !fused_i4r && QDIM == NH * 256 &&
+                            native_proj_bf16(m.gemm, wq, m.mixed_h, reinterpret_cast<uint16_t*>(m.Qf), T)) {
+                            lm_qf_bf16 = true;
+                        } else if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) {
+                            return false;
+                        }
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         const bool staged = staged_kv(st);
@@ -8047,7 +8067,6 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         // the chunk's cells reach the host copy by DMA from the staging pool, not by the append kernel's stores
                         // over the link (core/kv_host_dma.hpp, XESTRATA_KV_HOST_DMA)
                         const bool host_by_dma = core::kv_host_dma_use(core::kv_host_dma(), staged, m.stage.present());
-                        const bool fused_i4r = st.kv_i4r != 0 && !prefill_fp32_ref_enabled();
                         if (!fused_i4r) {
                             kernels::rms_norm_rows(m.Kc, (const float*) wkn->data, 1, m.Kc, nullptr, 256, (int) (T * 2),
                                                    EPS, cs);
@@ -8125,10 +8144,16 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                                              b0, b1, st.n_slots, s, cs);
                         }
                         if (!fused_i4r) {
-                            split_q(m.Qf, m.q, T, cs, NH);
-                            kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256, (int) (T * NH),
-                                                   EPS, cs);
-                            rope(m.q, T, NH, 256, QDIM, p0, strata::kernels::rope_scaling(), cs);
+                            if (lm_qf_bf16) {
+                                strata::kernels::rms_norm_rope_heads_bf16(
+                                    reinterpret_cast<const uint16_t*>(m.Qf), NH * 512, 512, (const float*) wqn->data,
+                                    m.q, QDIM, T, NH, 256, 64, EPS, p0, strata::kernels::rope_scaling(), cs);
+                            } else {
+                                split_q(m.Qf, m.q, T, cs, NH);
+                                kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256,
+                                                       (int) (T * NH), EPS, cs);
+                                rope(m.q, T, NH, 256, QDIM, p0, strata::kernels::rope_scaling(), cs);
+                            }
                             if (st.kv_i4r != 0) strata::kernels::fwht_i4r(m.q, T * NH, (int) s.head_dim, false, cs);
                             else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * NH, cs);
                         }
@@ -8200,7 +8225,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         if (!prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && pools.k_i4r == nullptr &&
                             QDIM == NH * 256) {
                             lm_epi.q_gate = m.Qf;
-                            lm_epi.gate_bf16 = false;
+                            lm_epi.gate_bf16 = lm_qf_bf16;
                             if (lm_wo_xq != nullptr && lm_wo_xs != nullptr) {
                                 lm_epi.out_xq = lm_wo_xq;
                                 lm_epi.out_xs = lm_wo_xs;
@@ -8237,7 +8262,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             }
                         } else {
                             if (!lm_epi_applied) {
-                                kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, cs, m.attn_h);
+                                kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, cs, m.attn_h,
+                                                               lm_qf_bf16);
                             }
                             if (lm_allow_bo_bf16 &&
                                 native_proj_bf16(m.gemm, wo, m.attn_h, reinterpret_cast<uint16_t*>(m.bo), T_gemm)) {

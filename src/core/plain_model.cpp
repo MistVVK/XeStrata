@@ -3068,8 +3068,9 @@ bool PlainModel::load_qwen(std::string& err) {
             add_iq_pair(b.sh_gate, b.sh_up);
         }
         if (!warm_shapes.empty()) {
-            const std::vector<int64_t> ms =
-                opt_.prompt_chunk >= 4096 ? std::vector<int64_t>{2048, 8192} : std::vector<int64_t>{2048};
+            const std::vector<int64_t> ms = opt_.prompt_chunk >= 4096
+                                                ? std::vector<int64_t>{2048, 8192, 10240, 12288}
+                                                : std::vector<int64_t>{2048};
             k::onednn_i8_group_warm_async(warm_shapes, ms, cs_);
         }
     }

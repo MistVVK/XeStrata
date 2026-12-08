@@ -68,4 +68,9 @@ void rms_norm_rope_heads(const float* in, int64_t ld_in, int64_t head_stride_in,
                          int64_t ld_out, int64_t T, int64_t heads, int head_dim, int n_rot, float eps, int64_t pos0,
                          const RopeScaling& scaling, void* stream);
 
+/// Same as `rms_norm_rope_heads`, reading BF16 inputs (e.g. BF16 `Qf`) and writing FP32 outputs.
+void rms_norm_rope_heads_bf16(const uint16_t* in, int64_t ld_in, int64_t head_stride_in, const float* gamma, float* out,
+                              int64_t ld_out, int64_t T, int64_t heads, int head_dim, int n_rot, float eps,
+                              int64_t pos0, const RopeScaling& scaling, void* stream);
+
 }  // namespace strata::kernels

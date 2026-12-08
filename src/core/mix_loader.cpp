@@ -1066,8 +1066,12 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             if (dw.rows == n_vocab_) continue;  // lm_head uses LogitsI8Kernel, not prefill group-128 matmul
             const int64_t gk = (dw.form.scale == iqr::ScaleKind::U8Group256RowBf16) ? 256 : iqr::kBlockK;
             add_warm(0, dw.rows, dw.cols, gk);
-            if (dw.rows == g_.n_embd && dw.cols == g_.n_ff) {
-                add_warm(1, dw.rows, dw.cols, gk);  // BF16 shared-expert down projection
+            if (dw.rows == g_.n_embd &&
+                (dw.cols == g_.n_ff || dw.cols == g_.ssm_value_dim || dw.cols == g_.n_head * g_.head_dim)) {
+                add_warm(1, dw.rows, dw.cols, gk);  // BF16 shared-expert / GDN / QSA output projections
+            }
+            if (dw.rows == g_.n_head * 2 * g_.head_dim && dw.cols == g_.n_embd) {
+                add_warm(1, dw.rows, dw.cols, gk);  // BF16 QSA attn_q (query+gate) projection
             }
             if ((dw.rows == g_.ssm_conv_channels || dw.rows == g_.ssm_value_dim) && dw.cols == g_.n_embd) {
                 add_warm(1, dw.rows, dw.cols, gk);  // BF16 GDN qkv / z projections
@@ -1075,7 +1079,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             }
         }
         if (!warm_shapes.empty()) {
-            strata::kernels::onednn_i8_group_warm_async(warm_shapes, {2048, 8192}, nullptr);
+            strata::kernels::onednn_i8_group_warm_async(warm_shapes, {2048, 8192, 10240, 12288}, nullptr);
         }
     }
 
