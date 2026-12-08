@@ -2532,7 +2532,7 @@ template <int VL>
     return simd<uint16_t, VL>(u >> 16);
 }
 template <int VL>
-[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, VL> bf16_to_f32_v(simd<uint16_t, VL> v) {
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, VL> bf16_to_f32_v(const simd<uint16_t, VL>& v) {
     simd<uint32_t, VL> u = simd<uint32_t, VL>(v) << 16;
     return u.template bit_cast_view<float>();
 }
@@ -2585,7 +2585,7 @@ template <int COLS>
     }
 }
 template <int COLS>
-[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, COLS> hc_fma(simd<float, COLS> a, float b, simd<float, COLS> c) {
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, COLS> hc_fma(const simd<float, COLS>& a, float b, const simd<float, COLS>& c) {
 #pragma clang fp contract(fast)
     return a * b + c;
 }
@@ -3190,7 +3190,7 @@ struct HcWriteEsimd {
 #pragma unroll
                         for (int co = 0; co < HC; ++co) {
                             simd<uint16_t, 16> wc16 = block_load<uint16_t, 16>(
-                                a.w_inj_next + (size_t) co * Dt + (size_t) c * Nt + d0 + kb * 16);
+                                a.w_inj_next + (size_t) co * Dt + (size_t) c * Nt + d0 + static_cast<size_t>(kb) * 16u);
                             bw.template select<8, 16>(co) = wc16.template bit_cast_view<uint32_t>();
                         }
                         simd<uint32_t, 64> ax;

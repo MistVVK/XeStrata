@@ -2413,7 +2413,7 @@ struct RawUnitNoP {
     static constexpr int kN4 = B / 2;
     static constexpr int kOdd = B & 1;
     simd<uint32_t, 64> g4[kN4];
-    simd<uint32_t, 32> g2[kOdd > 0 ? 1 : 1];
+    simd<uint32_t, 32> g2[1];
 };
 
 template<int B>
@@ -2695,7 +2695,7 @@ SYCL_ESIMD_FUNCTION inline void decode_trellis_vec_to_sb(const RawUnitVec16<B>& 
         } else {
             const uint32_t lim = (col0 + 16u <= N) ? 16u : (N - col0);
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_bf16[off + l] = h[l];
+            for (uint32_t l = 0u; l < lim; ++l) y_bf16[off + l] = h[static_cast<int>(l)];
         }
     } else {
         if (aligned_y && col0 + 16u <= N) {
@@ -2703,7 +2703,7 @@ SYCL_ESIMD_FUNCTION inline void decode_trellis_vec_to_sb(const RawUnitVec16<B>& 
         } else {
             const uint32_t lim = (col0 + 16u <= N) ? 16u : (N - col0);
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_f32[off + l] = v[l];
+            for (uint32_t l = 0u; l < lim; ++l) y_f32[off + l] = v[static_cast<int>(l)];
         }
     }
 }
@@ -3489,7 +3489,7 @@ struct IqrMoeXmx128GuActEsimdKernel {
         if (re.expert == kTailExpert) {
             const simd<uint32_t, 32> z = 0u;
             for (uint32_t rr = static_cast<uint32_t>(t); rr < re.nrows; rr += static_cast<uint32_t>(kThreads)) {
-                const size_t row_abs = static_cast<size_t>(re.rs + rr);
+                const size_t row_abs = static_cast<size_t>(re.rs) + static_cast<size_t>(rr);
                 block_store<uint32_t, 32>(
                     reinterpret_cast<uint32_t*>(a.h_q + row_abs * static_cast<size_t>(a.inter) +
                                                 static_cast<size_t>(tn) * 128u),
@@ -3878,7 +3878,7 @@ struct IqrMoeXmx128GuActEsimdKernel {
                                               simd<float, 128>(-127.0f));
                     simd<int32_t, 128> qi32 = qf;
                     simd<int8_t, 128> q8 = qi32;
-                    const size_t row_abs = static_cast<size_t>(re.rs + rr);
+                    const size_t row_abs = static_cast<size_t>(re.rs) + static_cast<size_t>(rr);
                     block_store<uint32_t, 32>(
                         reinterpret_cast<uint32_t*>(a.h_q + row_abs * static_cast<size_t>(a.inter) +
                                                     static_cast<size_t>(tn) * 128u),
@@ -4381,7 +4381,8 @@ struct IqrMoeNvKernel {
         auto* base_u8 = lm.template get_multi_ptr<sycl::access::decorated::no>().get();
         auto* s_tok = reinterpret_cast<int32_t*>(base_u8);
         auto* s_xs = reinterpret_cast<float*>(base_u8 + kTokBytes);
-        auto* s_tr = reinterpret_cast<uint32_t*>(base_u8 + kTokBytes + kXsBytes) + static_cast<size_t>(n_sg) * (16u * kTrLd);
+        auto* s_tr = reinterpret_cast<uint32_t*>(base_u8 + kTokBytes + kXsBytes) +
+                     static_cast<size_t>(n_sg) * (size_t{16} * static_cast<size_t>(kTrLd));
         auto* s_xq_base = reinterpret_cast<int8_t*>(base_u8 + kTokBytes + kXsBytes + kTrBytes);
 
         load_run_tokens<BM, kLanes>(a, re, lid, s_tok);

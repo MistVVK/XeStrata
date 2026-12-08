@@ -1528,7 +1528,7 @@ struct RawUnitNoP {
     static constexpr int kN4 = B / 2;
     static constexpr int kOdd = B & 1;
     simd<uint32_t, 64> g4[kN4];
-    simd<uint32_t, 32> g2[kOdd > 0 ? 1 : 1];
+    simd<uint32_t, 32> g2[1];
 };
 
 template<int B>
@@ -1810,7 +1810,7 @@ SYCL_ESIMD_FUNCTION inline void decode_trellis_vec_to_sb(const RawUnitVec16<B>& 
         } else {
             const uint32_t lim = (col0 + 16u <= N) ? 16u : (N - col0);
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_f16[off + l] = h[l];
+            for (uint32_t l = 0u; l < lim; ++l) y_f16[off + l] = h[static_cast<int>(l)];
         }
     } else if (y_bf16 != nullptr) {
         simd<uint16_t, 16> h = bf16_from_f32_16(v);
@@ -1820,7 +1820,7 @@ SYCL_ESIMD_FUNCTION inline void decode_trellis_vec_to_sb(const RawUnitVec16<B>& 
         } else {
             const uint32_t lim = (col0 + 16u <= N) ? 16u : (N - col0);
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_bf16[off + l] = h[l];
+            for (uint32_t l = 0u; l < lim; ++l) y_bf16[off + l] = h[static_cast<int>(l)];
         }
     } else if (add) {
         if (aligned_y && col0 + 16u <= N) {
@@ -1829,7 +1829,7 @@ SYCL_ESIMD_FUNCTION inline void decode_trellis_vec_to_sb(const RawUnitVec16<B>& 
         } else {
             const uint32_t lim = (col0 + 16u <= N) ? 16u : (N - col0);
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_f32[off + l] += v[l];
+            for (uint32_t l = 0u; l < lim; ++l) y_f32[off + l] += v[static_cast<int>(l)];
         }
     } else {
         if (aligned_y && col0 + 16u <= N) {
@@ -1837,7 +1837,7 @@ SYCL_ESIMD_FUNCTION inline void decode_trellis_vec_to_sb(const RawUnitVec16<B>& 
         } else {
             const uint32_t lim = (col0 + 16u <= N) ? 16u : (N - col0);
 #pragma nounroll
-            for (uint32_t l = 0u; l < lim; ++l) y_f32[off + l] = v[l];
+            for (uint32_t l = 0u; l < lim; ++l) y_f32[off + l] = v[static_cast<int>(l)];
         }
     }
 }

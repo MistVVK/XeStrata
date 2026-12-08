@@ -257,15 +257,16 @@ struct RmsNormRopeSg16Kernel {
             xout[lane + 16] = ga * c - gb * s;
             xout[lane + 48] = ga * s + gb * c;
         }
+        const ptrdiff_t off4 = static_cast<ptrdiff_t>(lane) * 4;
         {
-            const sycl::float4 g0 = *reinterpret_cast<const sycl::float4*>(gamma + 64 + lane * 4);
-            *reinterpret_cast<sycl::float4*>(xout + 64 + lane * 4) = v0 * g0 * scale;
+            const sycl::float4 g0 = *reinterpret_cast<const sycl::float4*>(gamma + 64 + off4);
+            *reinterpret_cast<sycl::float4*>(xout + 64 + off4) = v0 * g0 * scale;
         }
         if (is_hd256) {
-            const sycl::float4 g1 = *reinterpret_cast<const sycl::float4*>(gamma + 128 + lane * 4);
-            const sycl::float4 g2 = *reinterpret_cast<const sycl::float4*>(gamma + 192 + lane * 4);
-            *reinterpret_cast<sycl::float4*>(xout + 128 + lane * 4) = v1 * g1 * scale;
-            *reinterpret_cast<sycl::float4*>(xout + 192 + lane * 4) = v2 * g2 * scale;
+            const sycl::float4 g1 = *reinterpret_cast<const sycl::float4*>(gamma + 128 + off4);
+            const sycl::float4 g2 = *reinterpret_cast<const sycl::float4*>(gamma + 192 + off4);
+            *reinterpret_cast<sycl::float4*>(xout + 128 + off4) = v1 * g1 * scale;
+            *reinterpret_cast<sycl::float4*>(xout + 192 + off4) = v2 * g2 * scale;
         }
 #else
         (void) it;
