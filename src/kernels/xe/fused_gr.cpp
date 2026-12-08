@@ -2386,20 +2386,20 @@ struct HcWriteXe1Args {
     int64_t T;
 };
 
-inline float sg_sum8(const sycl::sub_group& sg, float v) {
+[[maybe_unused]] inline float sg_sum8(const sycl::sub_group& sg, float v) {
     v += sycl::permute_group_by_xor(sg, v, 4);
     v += sycl::permute_group_by_xor(sg, v, 2);
     v += sycl::permute_group_by_xor(sg, v, 1);
     return v;
 }
 
-inline float4 load4_bf16_xe1(const uint16_t* p) {
+[[maybe_unused]] inline float4 load4_bf16_xe1(const uint16_t* p) {
     const sycl::uint2 u = *reinterpret_cast<const sycl::uint2*>(p);
     return float4(sycl::bit_cast<float>(u.x() << 16), sycl::bit_cast<float>(u.x() & 0xFFFF0000u),
                   sycl::bit_cast<float>(u.y() << 16), sycl::bit_cast<float>(u.y() & 0xFFFF0000u));
 }
 
-inline float4 store4_bf16_round_xe1(uint16_t* dst, float4 v) {
+[[maybe_unused]] inline float4 store4_bf16_round_xe1(uint16_t* dst, float4 v) {
     const uint16_t h0 = bf16_from_f32(v.x());
     const uint16_t h1 = bf16_from_f32(v.y());
     const uint16_t h2 = bf16_from_f32(v.z());
@@ -2410,7 +2410,7 @@ inline float4 store4_bf16_round_xe1(uint16_t* dst, float4 v) {
                   sycl::bit_cast<float>((uint32_t) h2 << 16), sycl::bit_cast<float>((uint32_t) h3 << 16));
 }
 
-inline float dot4_xe1(float4 a, float4 b) {
+[[maybe_unused]] inline float dot4_xe1(float4 a, float4 b) {
     return sycl::fma(a.w(), b.w(), sycl::fma(a.z(), b.z(), sycl::fma(a.y(), b.y(), a.x() * b.x())));
 }
 
