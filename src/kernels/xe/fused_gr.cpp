@@ -2238,7 +2238,7 @@ struct FusedGrDownSiluXe1Kernel {
 
     [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
     void operator()(sycl::nd_item<2> it) const {
-#if defined(__SYCL_DEVICE_ONLY__)
+#if defined(__SYCL_DEVICE_ONLY__) && !defined(__NVPTX__) && !defined(__AMDGCN__)
         if constexpr (!built_bf16_path(1)) {
             (void) it;
             return;

@@ -2774,12 +2774,12 @@ sycl::event launch_gqa_union_xe1(sycl::queue& q, const Args& a, int64_t groups) 
 // SLM = 26,112 B (25.5 KiB) <= 32 KiB, peak <= 80 GRFs (0 B spill).
 struct EsimdAttnFp16Xe1 {
     static constexpr int NTH_XE1 = 16;
-    static constexpr uint32_t Q_HI_OFF = 0u;        // [2 h_half][16 k16][128 half = 256 B] = 8192 B
-    static constexpr uint32_t Q_LO_OFF = 8192u;     // 8192 B
-    static constexpr uint32_t S_OFF_F16 = 16384u;   // [2 h_half][128 cells][8 heads] float = 8192 B
-    static constexpr uint32_t M_OFF_F16 = 24576u;   // 512 B
-    static constexpr uint32_t L_OFF_F16 = 25088u;   // 512 B
-    static constexpr uint32_t R_OFF_F16 = 25600u;   // 512 B
+    [[maybe_unused]] static constexpr uint32_t Q_HI_OFF = 0u;        // [2 h_half][16 k16][128 half = 256 B] = 8192 B
+    [[maybe_unused]] static constexpr uint32_t Q_LO_OFF = 8192u;     // 8192 B
+    [[maybe_unused]] static constexpr uint32_t S_OFF_F16 = 16384u;   // [2 h_half][128 cells][8 heads] float = 8192 B
+    [[maybe_unused]] static constexpr uint32_t M_OFF_F16 = 24576u;   // 512 B
+    [[maybe_unused]] static constexpr uint32_t L_OFF_F16 = 25088u;   // 512 B
+    [[maybe_unused]] static constexpr uint32_t R_OFF_F16 = 25600u;   // 512 B
     static constexpr uint32_t SLM_BYTES = 26112u;
     Args a;
 
