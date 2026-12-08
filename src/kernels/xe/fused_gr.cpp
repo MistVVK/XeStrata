@@ -19,6 +19,7 @@
 #include "amd_wmma.hpp"
 #include "device_caps.hpp"
 #include "device_target.hpp"
+#include "nv_mma.hpp"
 #include "qsa_prompt_attn_esimd.hpp"
 #include "cuda_intrinsics.hpp"
 #include "strata/kernels/q8_act.hpp"
@@ -1294,6 +1295,186 @@ inline int detect_bf16_path(const sycl::device& d) {
     return -1;
 }
 
+bool fused_gr_nv_mma_built(sycl::queue& q) {
+    static core::PerDevice<bool> per_device;
+    return per_device.get(q.get_device(), [&q] {
+        int* flag = sycl::malloc_device<int>(1, q);
+        if (flag == nullptr) return false;
+        int got = 0;
+        try {
+            q.single_task([=] { *flag = STRATA_NV_MMA; });
+            q.memcpy(&got, flag, sizeof(int)).wait();
+        } catch (const sycl::exception&) { got = 0; }
+        sycl::free(flag, q);
+        return got == 1;
+    });
+}
+
+// NVIDIA sm_80+ PTX BF16 MMA fused HC up+mix kernel (BM=64, BN=64, BK=32, 8 warps = 256 threads, 40 KiB SMEM):
+// 2-stage cp.async XOR-swizzled sA/sB, ldmatrix.x4 + mma.sync.m16n8k16 BF16, and 0-SMEM direct register epilogue
+// (each lane owns contiguous column pair (col0, col0+1) so xn16 loads and mixed/mixed16/mixed_h stores pack directly).
+template <int N, int LR>
+struct FusedGrUpMixNvKernel {
+    static constexpr int D = N * HC;
+    static constexpr int BM = 64;
+    static constexpr int BN = 64;
+    static constexpr int BK = 32;
+    static constexpr int WG = 256;
+    static constexpr int kRowBytes = BK * 2;                     // 64 B (4 x 16B chunks)
+    static constexpr int kSaBytes = BM * kRowBytes;              // 4096 B
+    static constexpr int kSbBytes = HC * BN * kRowBytes;         // 16384 B
+    static constexpr int kStageBytes = kSaBytes + kSbBytes;      // 20480 B
+    static constexpr size_t kSmemBytes = (size_t) (2 * kStageBytes);  // 40960 B (<= 48 KiB)
+    static constexpr size_t kSmemV4 = kSmemBytes / 16u;
+
+    static_assert(LR % BK == 0 && N % BN == 0, "FusedGrUpMixNvKernel requires LR % 32 == 0 and N % 64 == 0");
+
+    const uint16_t* lo16;
+    const uint16_t* w_up;
+    const uint16_t* xn16;
+    float* mixed;
+    uint16_t* mixed16;
+    uint16_t* mixed_h;
+    uint16_t* mixed16_lo;
+    int64_t T;
+    sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
+
+    [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<2> it) const {
+#if STRATA_NV_MMA
+        const auto grp = it.get_group();
+        const int64_t t0 = (int64_t) it.get_group(0) * BM;
+        const int64_t d0 = (int64_t) it.get_group(1) * BN;
+        const int lid = (int) it.get_local_id(1);
+        const int warp = lid >> 5;
+        const int lane = lid & 31;
+        const int wm = warp >> 2;   // 0..1 (32 tokens)
+        const int wn = warp & 3;    // 0..3 (16 cols)
+        const int l_row = lane & 15;
+        const int l_hi = lane >> 4;
+        const int gi = lane >> 2;
+        const int tig = lane & 3;
+
+        auto* base_u8 = reinterpret_cast<uint8_t*>(
+            smem.template get_multi_ptr<sycl::access::decorated::no>().get());
+
+        const int ld_r = lid >> 2;
+        const int ld_c16 = lid & 3;
+        const int ld_sw = ld_c16 ^ (ld_r & 3);
+        const int64_t ld_tok = t0 + ld_r;
+        const bool a_ok = ld_tok < T;
+
+        auto issue_stage = [&](int step, int stage) {
+            const int64_t k0 = (int64_t) step * BK + (int64_t) ld_c16 * 8;
+            uint8_t* st = base_u8 + (size_t) stage * kStageBytes;
+            uint8_t* sA = st;
+            uint8_t* sB = st + kSaBytes;
+            xe::nv::cp_async_cg(sA + (size_t) (ld_r * kRowBytes + ld_sw * 16),
+                                a_ok ? (lo16 + ld_tok * LR + k0) : lo16, a_ok);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                xe::nv::cp_async_cg(sB + (size_t) ((c * BN + ld_r) * kRowBytes + ld_sw * 16),
+                                    w_up + ((int64_t) c * N + d0 + ld_r) * LR + k0, true);
+            }
+            xe::nv::cp_async_commit();
+        };
+
+        float acc[HC][2][2][4] = {};
+        constexpr int kSteps = LR / BK;
+        issue_stage(0, 0);
+
+        for (int step = 0; step < kSteps; ++step) {
+            const int cur = step & 1;
+            const int nxt = cur ^ 1;
+            if (step + 1 < kSteps) {
+                issue_stage(step + 1, nxt);
+                xe::nv::cp_async_wait<1>();
+            } else {
+                xe::nv::cp_async_wait<0>();
+            }
+            sycl::group_barrier(grp);
+
+            const uint8_t* st = base_u8 + (size_t) cur * kStageBytes;
+            const uint8_t* sA = st;
+            const uint8_t* sB = st + kSaBytes;
+
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const int col_c = kk * 2 + l_hi;
+                uint32_t af[2][4];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int ar = wm * 32 + mt * 16 + l_row;
+                    const int sw = col_c ^ (ar & 3);
+                    xe::nv::ldsm4(af[mt], xe::nv::smem_addr(sA + (size_t) (ar * kRowBytes + sw * 16)));
+                }
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    const int br = c * BN + wn * 16 + l_row;
+                    const int sw = col_c ^ (br & 3);
+                    uint32_t bf[4];
+                    xe::nv::ldsm4(bf, xe::nv::smem_addr(sB + (size_t) (br * kRowBytes + sw * 16)));
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        xe::nv::mma_f16<true>(acc[c][mt][0], af[mt], bf[0], bf[2]);
+                        xe::nv::mma_f16<true>(acc[c][mt][1], af[mt], bf[1], bf[3]);
+                    }
+                }
+            }
+            if (step + 1 < kSteps) sycl::group_barrier(grp);
+        }
+
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int64_t r0 = t0 + wm * 32 + mt * 16 + gi;
+            const int64_t r1 = r0 + 8;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int64_t col0 = d0 + wn * 16 + nt * 8 + 2 * tig;
+                auto finish_row = [&](int64_t row, int off) {
+                    if (row >= T) return;
+                    float s0 = 0.0f, s1 = 0.0f;
+                    const uint16_t* xrow = xn16 + row * D + col0;
+#pragma unroll
+                    for (int c = 0; c < HC; ++c) {
+                        const uint32_t pair = *reinterpret_cast<const uint32_t*>(xrow + (int64_t) c * N);
+                        const float x0 = sycl::bit_cast<float>(pair << 16);
+                        const float x1 = sycl::bit_cast<float>(pair & 0xffff0000u);
+                        s0 = sycl::fma(x0, sigmoidf_(acc[c][mt][nt][off + 0]), s0);
+                        s1 = sycl::fma(x1, sigmoidf_(acc[c][mt][nt][off + 1]), s1);
+                    }
+                    const float v0 = s0 * (1.0f / (float) HC);
+                    const float v1 = s1 * (1.0f / (float) HC);
+                    const int64_t out_i = row * N + col0;
+                    if (mixed != nullptr) {
+                        *reinterpret_cast<sycl::float2*>(mixed + out_i) = sycl::float2(v0, v1);
+                    }
+                    if (mixed16 != nullptr) {
+                        const uint16_t h0 = bf16_from_f32(v0);
+                        const uint16_t h1 = bf16_from_f32(v1);
+                        *reinterpret_cast<uint32_t*>(mixed16 + out_i) = (uint32_t) h0 | ((uint32_t) h1 << 16);
+                        if (mixed16_lo != nullptr) {
+                            const uint16_t l0 = bf16_from_f32(v0 - sycl::bit_cast<float>((uint32_t) h0 << 16));
+                            const uint16_t l1 = bf16_from_f32(v1 - sycl::bit_cast<float>((uint32_t) h1 << 16));
+                            *reinterpret_cast<uint32_t*>(mixed16_lo + out_i) = (uint32_t) l0 | ((uint32_t) l1 << 16);
+                        }
+                    }
+                    if (mixed_h != nullptr) {
+                        const uint16_t h0 = f16_gpu::f16_from_f32(v0);
+                        const uint16_t h1 = f16_gpu::f16_from_f32(v1);
+                        *reinterpret_cast<uint32_t*>(mixed_h + out_i) = (uint32_t) h0 | ((uint32_t) h1 << 16);
+                    }
+                };
+                finish_row(r0, 0);
+                finish_row(r1, 2);
+            }
+        }
+#else
+        (void) it;
+#endif
+    }
+};
+
 template <int P, int N, int LR>
 struct FusedGrUpMixKernel {
     using Path = Bf16Path<P>;
@@ -1494,7 +1675,32 @@ bool dispatch_fused_gr_up_mix(sycl::queue& q, int p, const uint16_t* lo16, const
                               uint16_t* mixed16_lo) {
     if (p == 0) { launch_fused_gr_up_mix<0, N, LR>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo); return true; }
     if (p == 1) { launch_fused_gr_up_mix<1, N, LR>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo); return true; }
-    if (p == 2) { launch_fused_gr_up_mix<2, N, LR>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo); return true; }
+    if (p == 2) {
+        using KNv = FusedGrUpMixNvKernel<N, LR>;
+        const bool aligned = ((reinterpret_cast<uintptr_t>(lo16) | reinterpret_cast<uintptr_t>(w_up)) & 15u) == 0u &&
+                             (reinterpret_cast<uintptr_t>(xn16) & 3u) == 0u &&
+                             (mixed == nullptr || (reinterpret_cast<uintptr_t>(mixed) & 7u) == 0u) &&
+                             (mixed16 == nullptr || (reinterpret_cast<uintptr_t>(mixed16) & 3u) == 0u) &&
+                             (mixed_h == nullptr || (reinterpret_cast<uintptr_t>(mixed_h) & 3u) == 0u) &&
+                             (mixed16_lo == nullptr || (reinterpret_cast<uintptr_t>(mixed16_lo) & 3u) == 0u);
+        static const bool nv_ptx_on = strata::env_auto("GR_UP_PTX") != 0;
+        if (nv_ptx_on && aligned &&
+            q.get_device().get_info<sycl::info::device::local_mem_size>() >= KNv::kSmemBytes &&
+            fused_gr_nv_mma_built(q)) {
+            const size_t t_tiles = (size_t) ((T + KNv::BM - 1) / KNv::BM);
+            const size_t d_tiles = (size_t) (N / KNv::BN);
+            const auto ev = q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem(sycl::range<1>(KNv::kSmemV4), h);
+                h.parallel_for(sycl::nd_range<2>(sycl::range<2>(t_tiles, d_tiles * (size_t) KNv::WG),
+                                                 sycl::range<2>(1, (size_t) KNv::WG)),
+                               KNv{lo16, w_up, xn16, mixed, mixed16, mixed_h, mixed16_lo, T, smem});
+            });
+            if (!stream) core::Runtime::get().wait(ev, "fused_gr_up_mix_bf16");
+            return true;
+        }
+        launch_fused_gr_up_mix<2, N, LR>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        return true;
+    }
     if (p == 3) { launch_fused_gr_up_mix<3, N, LR>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo); return true; }
     return false;
 }
