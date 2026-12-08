@@ -2751,7 +2751,7 @@ def moss_edit_adapter(cfg: dict) -> dict:
     adapters = cfg.get("edit_adapters") or {}
     if not adapters:
         return {}
-    name = os.environ.get("XESTRATA_MOSS_EDIT") or cfg.get("edit_adapter") or MOSS_EDIT_DEFAULT
+    name = envvars.get("MOSS_EDIT") or cfg.get("edit_adapter") or MOSS_EDIT_DEFAULT
     if name not in adapters:
         raise ValueError(f"MOSS-Image's edit adapter {name!r} (XESTRATA_MOSS_EDIT or the config's \"edit_adapter\"): "
                          f"one of {', '.join(adapters)}")

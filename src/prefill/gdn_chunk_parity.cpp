@@ -9,6 +9,7 @@
 // the GPU takes no form of the scan.
 #include "gdn_chunk.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/platform/env.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "../kernels/parity_device.hpp"
 
@@ -161,7 +162,7 @@ Out run(const Inputs& in, int form) {
 
 int main() {
     // the scan is timed a device (kernels.cpp): the parity runs unless it is switched off (XESTRATA_GDN_CHUNKED=0)
-    const char* enabled = std::getenv("XESTRATA_GDN_CHUNKED");
+    const char* enabled = strata::env_get("GDN_CHUNKED");
     long scan = 1;
     if (enabled != nullptr) {
         char* end = nullptr;

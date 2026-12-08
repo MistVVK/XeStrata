@@ -22,7 +22,6 @@ import argparse
 import base64
 import io
 import json
-import os
 import re
 import sys
 import urllib.error
@@ -31,7 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from serve import skills as skills_api  # noqa: E402
+from serve import envvars, skills as skills_api  # noqa: E402
 
 EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")   # mf_pre.py's QI_EXTS
 SIDE = 1024          # the longest side sent (the server reads a picture smaller still)
@@ -101,7 +100,7 @@ def ask(server: str, system: str, user: str, image: str) -> str:
             # a caption is a line: a model that thinks first (Qwen3.8) spent the tokens on it and wrote none
             "max_tokens": 1024, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
     headers = {"Content-Type": "application/json"}
-    key = os.environ.get("XESTRATA_API_KEY")
+    key = envvars.get("API_KEY")
     if key:
         headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(server.rstrip("/") + "/v1/chat/completions", data=json.dumps(body).encode(),
