@@ -2942,6 +2942,53 @@ bool PlainModel::load_qwen(std::string& err) {
         if (s.single_mixer ? s.block_kind[(size_t) l] == BlockKind::Attention : !s.recurrent[(size_t) l])
             nkv_ = s.n_head_kv[(size_t) l];
     int64_t n_gdn = 0, n_attn = 0;
+    bool rad_warm_started = false;
+    bool rad_seen_rec = false, rad_seen_attn = false;
+    auto start_rad_onednn_warm = [&](int64_t l_end) {
+        if (rad_ == nullptr || rad_warm_started || opt_.dry) return;
+        std::set<std::tuple<int, int64_t, int64_t, int64_t, bool>> seen;
+        std::vector<k::I8GroupWarmShape> warm_shapes;
+        auto add_shape = [&](int out_kind, int64_t rows, int64_t cols, int64_t gk, bool acc) {
+            if (rows <= 0 || cols <= 0 || (cols % k::iqr::kBlockK) != 0) return;
+            if (seen.emplace(out_kind, rows, cols, gk, acc).second) {
+                warm_shapes.push_back({out_kind, rows, cols, gk, acc});
+            }
+        };
+        auto add_iq = [&](const W& w, bool also_acc = false) {
+            if (w.iq == nullptr) return;
+            const int64_t gk =
+                (w.iq->form.scale == k::iqr::ScaleKind::U8Group256RowBf16) ? 256 : k::iqr::kBlockK;
+            add_shape(0, w.iq->rows, w.iq->cols, gk, false);
+            if (also_acc) add_shape(0, w.iq->rows, w.iq->cols, gk, true);
+        };
+        auto add_iq_pair = [&](const W& w0, const W& w1) {
+            if (w0.iq == nullptr || w1.iq == nullptr || w0.iq->cols != w1.iq->cols ||
+                w0.iq->form.has_256_group() != w1.iq->form.has_256_group())
+                return;
+            const int64_t gk =
+                (w0.iq->form.scale == k::iqr::ScaleKind::U8Group256RowBf16) ? 256 : k::iqr::kBlockK;
+            add_shape(0, w0.iq->rows + w1.iq->rows, w0.iq->cols, gk, false);
+        };
+        for (int64_t li = lb_; li < l_end; ++li) {
+            const Block& blk = blocks_[(size_t) li];
+            for (const W* w : {&blk.qkv_all, &blk.qkv, &blk.z, &blk.q, &blk.k, &blk.v, &blk.gu_all, &blk.sh_gate,
+                               &blk.sh_up}) {
+                add_iq(*w);
+            }
+            add_iq(blk.ssm_out, true);
+            add_iq(blk.o, true);
+            add_iq(blk.sh_down, true);
+            add_iq_pair(blk.qkv, blk.z);
+            add_iq_pair(blk.k, blk.v);
+            add_iq_pair(blk.sh_gate, blk.sh_up);
+        }
+        if (!warm_shapes.empty()) {
+            std::vector<int64_t> ms{1024, 2048, 4096};
+            if (opt_.prompt_chunk >= 8192) ms.push_back(8192);
+            k::onednn_i8_group_warm_async(warm_shapes, ms, cs_);
+            rad_warm_started = true;
+        }
+    };
     for (int64_t l = 0; l < s.n_layer; ++l) {   // the indices count every block; this stage loads its own
         Block& b = blocks_[(size_t) l];
         b.kind = s.single_mixer ? s.block_kind[(size_t) l]
@@ -2974,6 +3021,11 @@ bool PlainModel::load_qwen(std::string& err) {
         }
         stream_into_ = nullptr;
         if (!ok) return false;
+        if (rad_ != nullptr && !rad_warm_started && l >= lb_ && l < le_) {
+            if (b.recurrent) rad_seen_rec = true;
+            else rad_seen_attn = true;
+            if (rad_seen_rec && rad_seen_attn) start_rad_onednn_warm(l + 1);
+        }
     }
     if (st_dir_ == nullptr) {
         if (!load_qsa_indexers(model_.get(), n_attn, err)) return false;
@@ -3033,45 +3085,28 @@ bool PlainModel::load_qwen(std::string& err) {
         return false;
     }
     if (rad_ != nullptr) {
-        // Pre-compile oneDNN group-scaled INT8 matmul kernels asynchronously on CPU threads so the first prompt
-        // avoids synchronous JIT stalls on Intel GPUs.
-        std::set<std::tuple<int, int64_t, int64_t, int64_t>> seen;
-        std::vector<k::I8GroupWarmShape> warm_shapes;
-        auto add_shape = [&](int out_kind, int64_t rows, int64_t cols, int64_t gk) {
-            if (rows <= 0 || cols <= 0 || (cols % k::iqr::kBlockK) != 0) return;
-            if (seen.emplace(out_kind, rows, cols, gk).second) {
-                warm_shapes.push_back({out_kind, rows, cols, gk, false});
+        // Fallback for single-type or short .rad models that did not trigger early async warm-up during block upload.
+        start_rad_onednn_warm(le_);
+    } else if (model_ != nullptr && !yskn_ && !opt_.encoder && !opt_.dry && k::onednn_dense_ok(cs_)) {
+        // Overlap oneDNN dense FP16 matmul JIT compilation for 1K/2K/4K prompt shapes with expert RAM/VRAM loading.
+        std::set<std::pair<int64_t, int64_t>> seen;
+        std::vector<k::DenseWarmShape> dnn_shapes;
+        auto add_dnn = [&](const W& w) {
+            if (!w.iq && !w.yk && w.data != nullptr && w.n_out > 0 && w.n_in > 0 &&
+                seen.emplace(w.n_out, w.n_in).second) {
+                dnn_shapes.push_back({false, w.n_out, w.n_in});
             }
-        };
-        auto add_iq = [&](const W& w) {
-            if (w.iq == nullptr) return;
-            const int64_t gk =
-                (w.iq->form.scale == k::iqr::ScaleKind::U8Group256RowBf16) ? 256 : k::iqr::kBlockK;
-            add_shape(0, w.iq->rows, w.iq->cols, gk);
-        };
-        auto add_iq_pair = [&](const W& w0, const W& w1) {
-            if (w0.iq == nullptr || w1.iq == nullptr || w0.iq->cols != w1.iq->cols ||
-                w0.iq->form.has_256_group() != w1.iq->form.has_256_group())
-                return;
-            const int64_t gk =
-                (w0.iq->form.scale == k::iqr::ScaleKind::U8Group256RowBf16) ? 256 : k::iqr::kBlockK;
-            add_shape(0, w0.iq->rows + w1.iq->rows, w0.iq->cols, gk);
         };
         for (int64_t l = lb_; l < le_; ++l) {
             const Block& b = blocks_[(size_t) l];
-            for (const W* w : {&b.qkv_all, &b.qkv, &b.z, &b.ssm_out, &b.q, &b.k, &b.v, &b.o,
-                               &b.gu_all, &b.sh_gate, &b.sh_up, &b.sh_down}) {
-                add_iq(*w);
+            for (const W* w : {&b.qkv, &b.z, &b.alpha, &b.beta, &b.ssm_in, &b.ssm_out, &b.q, &b.k, &b.v, &b.o,
+                               &b.sh_gate, &b.sh_up, &b.sh_down}) {
+                add_dnn(*w);
             }
-            add_iq_pair(b.qkv, b.z);
-            add_iq_pair(b.k, b.v);
-            add_iq_pair(b.sh_gate, b.sh_up);
         }
-        if (!warm_shapes.empty()) {
-            const std::vector<int64_t> ms = opt_.prompt_chunk >= 4096
-                                                ? std::vector<int64_t>{2048, 8192, 10240, 12288}
-                                                : std::vector<int64_t>{2048};
-            k::onednn_i8_group_warm_async(warm_shapes, ms, cs_);
+        if (has_mtp_) add_dnn(mtp_eh_);
+        if (!dnn_shapes.empty()) {
+            k::onednn_dense_warm_async(dnn_shapes, {1024, 2048, 4096}, cs_);
         }
     }
     if (!tune_uploaded(err) || !yskn_scratch(err) || !rad_scratch(err)) return false;
@@ -3804,6 +3839,11 @@ bool PlainModel::load_qwen(std::string& err) {
     }
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
+    if (k::onednn_dense_ok(cs_)) k::onednn_dense_warm_wait();
+    if (dense_ && !opt_.encoder && !opt_.dry && !prefill::prefill_fp32_ref_enabled() &&
+        opt_.prompt_chunk >= prefill::Gemm::kLlmW8a8Rows && opt_.max_cells >= prefill::Gemm::kLlmW8a8Rows) {
+        (void) prefill::Gemm::llm_w8a8_bf16(cs_, true);
+    }
     if (opt_.prompt_chunk > 0 && first() && last() && (dense_ || tier_whole_))
         dynamic_chunk_cap_ = prefill::dynamic_chunk_cap(dev_);
     init_exec_slots();
