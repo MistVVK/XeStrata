@@ -655,7 +655,7 @@ bool hip_kitchen::attn(sycl::queue& q, const uint16_t* q16, const uint16_t* k16,
 #endif
 
 bool i8_gemm_ok(void* stream) {
-    sycl::queue& q = core::Runtime::get().stream(stream);
+    [[maybe_unused]] sycl::queue& q = core::Runtime::get().stream(stream);
 #if STRATA_CUTLASS
     if (cutlass_of(q).any()) return true;
 #endif
@@ -668,10 +668,11 @@ bool i8_gemm_ok(void* stream) {
     return false;
 }
 
-bool i8_gemm_bf16(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, uint16_t* Y,
-                 int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream) {
+bool i8_gemm_bf16([[maybe_unused]] const int8_t* X, [[maybe_unused]] const float* sx, [[maybe_unused]] const int8_t* W,
+                  [[maybe_unused]] const float* sw, [[maybe_unused]] const float* bias, [[maybe_unused]] uint16_t* Y,
+                  int64_t T, int64_t N, [[maybe_unused]] int64_t K, int64_t ldy, void* stream) {
     if (T <= 0 || N <= 0) return true;
-    sycl::queue& q = core::Runtime::get().stream(stream);
+    [[maybe_unused]] sycl::queue& q = core::Runtime::get().stream(stream);
     if (ldy <= 0) ldy = N;
 #if STRATA_CUTLASS
     if (cutlass_gemm(q, cutlass_i8::Problem{X, W, sx, sw, bias, Y, T, N, K, ldy})) {
