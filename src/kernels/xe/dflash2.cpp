@@ -13,8 +13,12 @@
 #include "strata/core/runtime.hpp"
 #include "strata/core/timed_choice.hpp"
 #include "strata/kernels/device_arch_tag.hpp"
+#include "strata/kernels/matrix_report.hpp"
 #include "strata/platform/env.hpp"
+#include "amd_wmma.hpp"
 #include "cuda_intrinsics.hpp"
+#include "device_caps.hpp"
+#include "device_target.hpp"
 #include "nv_mma.hpp"
 
 #include <sycl/sycl.hpp>
@@ -865,14 +869,6 @@ void df2_attention_f32(const float* q, const float* kring, const float* vring, c
 // exact per-lane step order and butterfly reduction so outputs are bitwise identical across variants.
 namespace {
 
-// The paired form's sub-group is 16 wide.  NVIDIA's and AMD's device compiles take 32 only and warn of any other
-// number, and df2_gemm never picks a paired variant where the device does not report 16, so those compiles name 32.
-#if defined(__SYCL_DEVICE_ONLY__) && (defined(__NVPTX__) || defined(__AMDGCN__))
-#define DF2_GEMM_SG(PAIR) [[sycl::reqd_sub_group_size(32)]]
-#else
-#define DF2_GEMM_SG(PAIR) [[sycl::reqd_sub_group_size((PAIR) ? 16 : 32)]]
-#endif
-
 struct Df2Seg {
     const void* q;
     const uint16_t* d;
@@ -992,17 +988,28 @@ void gemm_sg32_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int 
     });
 }
 
-template <int PAIRS, int R, int NC>
-void gemm_pair16_q4_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
-                           const float* xd, int tiles) {
-    constexpr int SUBS = 8 / R;
-    const int nb = n_in / 32, steps = nb / 16;
-    const size_t total_pairs = (size_t) (total_rows / 8) * SUBS;
-    const size_t groups = (total_pairs + PAIRS - 1) / PAIRS;
-    qu.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> halves((size_t) PAIRS * R * NC * 16, h);
-        h.parallel_for(sycl::nd_range<1>(groups * (size_t) tiles * (size_t) PAIRS * WARP, (size_t) PAIRS * WARP),
-                       [=](nd_item<1> it) [[sycl::reqd_work_group_size(PAIRS * WARP)]] DF2_GEMM_SG(true) {
+template <int PAIRS, int R, int NC, bool Q4>
+struct Df2Pair16Kernel {
+    static constexpr int SUBS = 8 / R;
+    static constexpr int WG = PAIRS * WARP;
+
+    Df2Segs segs;
+    int total_rows;
+    int n_in;
+    const int8_t* xq;
+    const float* xd;
+    int tiles;
+    int nb;
+    int steps;
+    size_t groups;
+    sycl::local_accessor<float, 1> halves;
+
+    [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(16))]]
+    void operator()(nd_item<1> it) const {
+        if constexpr (STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
             const sycl::sub_group sg = it.get_sub_group();
             const int tid = (int) it.get_local_id(0);
             const int pair = tid >> 5, lane = tid & 31, half = lane >> 4, l16 = lane & 15;
@@ -1023,33 +1030,62 @@ void gemm_pair16_q4_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows,
                 row0 = row_g - sgm.row0;
                 const uint16_t* wd = sgm.d + (size_t) row0 * nb + static_cast<size_t>(sub * R * 16) + (lane >> 1);
                 const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq);
-                const sycl::uint2* wq =
-                    reinterpret_cast<const sycl::uint2*>(static_cast<const uint8_t*>(sgm.q) +
-                                                         (size_t) row0 * (n_in / 2)) +
-                    static_cast<size_t>(sub * R * 32) + lane;
-                for (int st = 0; st < steps; ++st) {
-                    int w[R][4];
-                    float dw[R];
-#pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        const sycl::uint2 raw = wq[(size_t) st * 256 + static_cast<size_t>(r * 32)];
-                        w[r][0] = (int) ((((raw.x() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                        w[r][1] = (int) (((((raw.x() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                        w[r][2] = (int) ((((raw.y() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                        w[r][3] = (int) (((((raw.y() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                        dw[r] = (float) sycl::bit_cast<sycl::half>(wd[(size_t) st * 128 + static_cast<size_t>(r * 16)]);
-                    }
-#pragma unroll
-                    for (int c = 0; c < NC; ++c) {
-                        const sycl::int4 x = xv[(col0 + (size_t) c) * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
-                        const float xs = xd[(col0 + (size_t) c) * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
+                if constexpr (Q4) {
+                    const sycl::uint2* wq =
+                        reinterpret_cast<const sycl::uint2*>(static_cast<const uint8_t*>(sgm.q) +
+                                                             (size_t) row0 * (n_in / 2)) +
+                        static_cast<size_t>(sub * R * 32) + lane;
+                    for (int st = 0; st < steps; ++st) {
+                        int w[R][4];
+                        float dw[R];
 #pragma unroll
                         for (int r = 0; r < R; ++r) {
-                            int isum = xe::dp4a(w[r][0], x.x(), 0);
-                            isum = xe::dp4a(w[r][1], x.y(), isum);
-                            isum = xe::dp4a(w[r][2], x.z(), isum);
-                            isum = xe::dp4a(w[r][3], x.w(), isum);
-                            acc[r][c] = sycl::fma(dw[r] * xs, (float) isum, acc[r][c]);
+                            const sycl::uint2 raw = wq[(size_t) st * 256 + static_cast<size_t>(r * 32)];
+                            w[r][0] = (int) ((((raw.x() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                            w[r][1] = (int) (((((raw.x() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                            w[r][2] = (int) ((((raw.y() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                            w[r][3] = (int) (((((raw.y() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                            dw[r] = (float) sycl::bit_cast<sycl::half>(wd[(size_t) st * 128 + static_cast<size_t>(r * 16)]);
+                        }
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            const sycl::int4 x = xv[(col0 + (size_t) c) * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
+                            const float xs = xd[(col0 + (size_t) c) * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
+#pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                int isum = xe::dp4a(w[r][0], x.x(), 0);
+                                isum = xe::dp4a(w[r][1], x.y(), isum);
+                                isum = xe::dp4a(w[r][2], x.z(), isum);
+                                isum = xe::dp4a(w[r][3], x.w(), isum);
+                                acc[r][c] = sycl::fma(dw[r] * xs, (float) isum, acc[r][c]);
+                            }
+                        }
+                    }
+                } else {
+                    const sycl::int4* wq =
+                        reinterpret_cast<const sycl::int4*>(static_cast<const uint8_t*>(sgm.q) +
+                                                            (size_t) row0 * n_in) +
+                        static_cast<size_t>(sub * R * 32) + lane;
+                    for (int st = 0; st < steps; ++st) {
+                        sycl::int4 w[R];
+                        float dw[R];
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            w[r] = wq[(size_t) st * 256 + static_cast<size_t>(r * 32)];
+                            dw[r] = (float) sycl::bit_cast<sycl::half>(wd[(size_t) st * 128 + static_cast<size_t>(r * 16)]);
+                        }
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            const sycl::int4 x = xv[(col0 + (size_t) c) * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
+                            const float xs = xd[(col0 + (size_t) c) * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
+#pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                int isum = xe::dp4a(w[r].x(), x.x(), 0);
+                                isum = xe::dp4a(w[r].y(), x.y(), isum);
+                                isum = xe::dp4a(w[r].z(), x.z(), isum);
+                                isum = xe::dp4a(w[r].w(), x.w(), isum);
+                                acc[r][c] = sycl::fma(dw[r] * xs, (float) isum, acc[r][c]);
+                            }
                         }
                     }
                 }
@@ -1071,7 +1107,21 @@ void gemm_pair16_q4_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows,
                         if (l16 == 0) sgm.y[(col0 + (size_t) c) * sgm.n_out + (size_t) row0 + (size_t) sub * R + r] = v;
                     }
             }
-        });
+        }
+    }
+};
+
+template <int PAIRS, int R, int NC, bool Q4>
+void gemm_pair16_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
+                        const float* xd, int tiles) {
+    using K = Df2Pair16Kernel<PAIRS, R, NC, Q4>;
+    const int nb = n_in / 32, steps = nb / 16;
+    const size_t total_pairs = (size_t) (total_rows / 8) * K::SUBS;
+    const size_t groups = (total_pairs + PAIRS - 1) / PAIRS;
+    qu.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> halves((size_t) PAIRS * R * NC * 16, h);
+        h.parallel_for(sycl::nd_range<1>(groups * (size_t) tiles * K::WG, K::WG),
+                       K{segs, total_rows, n_in, xq, xd, tiles, nb, steps, groups, halves});
     });
 }
 
@@ -1090,24 +1140,730 @@ void gemm_sg32_nc(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in
     }
 }
 
-template <int PAIRS, int R>
-void gemm_pair16_q4_nc(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
-                       const float* xd, int ncols, int tiles) {
+template <int PAIRS, int R, bool Q4>
+void gemm_pair16_nc(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
+                    const float* xd, int ncols, int tiles) {
     switch (ncols) {
-        case 1: gemm_pair16_q4_launch<PAIRS, R, 1>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
-        case 2: gemm_pair16_q4_launch<PAIRS, R, 2>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
-        case 3: gemm_pair16_q4_launch<PAIRS, R, 3>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
-        case 4: gemm_pair16_q4_launch<PAIRS, R, 4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
-        case 5: gemm_pair16_q4_launch<PAIRS, R, 5>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
-        case 6: gemm_pair16_q4_launch<PAIRS, R, 6>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
-        case 7: gemm_pair16_q4_launch<PAIRS, R, 7>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
-        default: gemm_pair16_q4_launch<PAIRS, R, 8>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 1: gemm_pair16_launch<PAIRS, R, 1, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 2: gemm_pair16_launch<PAIRS, R, 2, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 3: gemm_pair16_launch<PAIRS, R, 3, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 4: gemm_pair16_launch<PAIRS, R, 4, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 5: gemm_pair16_launch<PAIRS, R, 5, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 6: gemm_pair16_launch<PAIRS, R, 6, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 7: gemm_pair16_launch<PAIRS, R, 7, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        default: gemm_pair16_launch<PAIRS, R, 8, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
     }
 }
 
-// Warp row-split GEMM table:
-//   0: SG32 W1 R1   1: SG32 W2 R2   2: SG32 W4 R1   3: SG32 W4 R2
-//   4: PAIR16 P1 R1 5: PAIR16 P2 R1 6: PAIR16 P2 R2 (Q4 + SG16 devices only)
+// 4-vendor INT8 MMA kernel for Q8_0 (NC == 8, tiles >= 1):
+//   P = 0: Intel Xe2 (SG=16, 8x16x32 joint_matrix, VNNI B)
+//   P = 1: Intel Alchemist (SG=8, 8x8x32 joint_matrix, VNNI B)
+//   P = 2: NVIDIA sm_80+ (SG=32, mma.sync m16n8k32 s8/s8 -> s32)
+//   P = 3: AMD RDNA3/4 (SG=32, WMMA 16x16x16 iu8 x 2 per block)
+using df2_u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+using df2_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+
+template <int N>
+struct Df2IntelLayoutCheck {
+    sycl::local_accessor<int32_t, 1> pi;
+    int* out;
+
+    [[sycl::reqd_sub_group_size(STRATA_SUB_GROUP(N))]]
+    void operator()(nd_item<1> it) const {
+#if defined(__SYCL_DEVICE_ONLY__) && !defined(__NVPTX__) && !defined(__AMDGCN__)
+        namespace mx = sycl::ext::oneapi::experimental::matrix;
+        const auto sg = it.get_sub_group();
+        const int lid = (int) it.get_local_id(0);
+        for (int i = lid; i < 8 * N; i += N) pi[i] = i;
+        sycl::group_barrier(it.get_group());
+        mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 8, N> a;
+        mx::joint_matrix_load(sg, a, pi.template get_multi_ptr<sycl::access::decorated::no>(), N, mx::layout::row_major);
+        int bad = 0, i = 0;
+        mx::joint_matrix_apply(sg, a, [&](int32_t& v) {
+            bad |= v != i * N + lid;
+            ++i;
+        });
+        bad |= i != 8;
+        bad = sycl::reduce_over_group(sg, bad, sycl::bit_or<int>());
+        if (lid == 0) *out = bad ? 0 : 1;
+#else
+        (void) it;
+#endif
+    }
+};
+
+template <int P, int WGN_M, int RT, int KS_WG, bool USE_SLM_A = true>
+struct Df2Q8MmaKernel {
+    static constexpr int SG = (P == 0) ? 16 : (P == 1) ? 8 : 32;
+    static constexpr int TILE_ROWS = (P == 1) ? 8 : 16;
+    static constexpr int NSG = WGN_M * KS_WG;
+    static constexpr int WG = NSG * SG;
+    static constexpr int WG_ROWS = WGN_M * RT * TILE_ROWS;
+    static constexpr int kSaStride = 528;
+    static constexpr int kSaU32 = USE_SLM_A ? ((8 * kSaStride) / 4) : 0;   // 1056 or 0
+    static constexpr int kSdU32 = USE_SLM_A ? (16 * 8) : 0;                // 128 or 0
+    static constexpr int kSubB = (16 / KS_WG >= 4) ? 4 : 2;
+    static constexpr int kSbU32PerSg = (P == 0 || P == 1) ? (4 * 8 * SG)
+                                     : (P == 3)          ? (16 * kSubB * 32 / 4)
+                                                         : 0;
+    static constexpr int kMainSmemU32 = kSaU32 + kSdU32 + NSG * kSbU32PerSg;
+    static constexpr int kRedSmemU32 = (P == 3 && KS_WG > 1) ? (NSG * 16 * 8) : 0;
+    static constexpr int kSmemU32 = kMainSmemU32 > kRedSmemU32 ? kMainSmemU32 : kRedSmemU32;
+    static constexpr size_t kSmemBytes = (size_t) kSmemU32 * 4u;
+
+    Df2Segs segs;
+    int total_rows;
+    int n_in;
+    const int8_t* xq;
+    const float* xd;
+    int tiles;
+    int nb;
+    int steps;
+    size_t groups;
+    sycl::local_accessor<uint32_t, 1> smem;
+
+    [[maybe_unused]] void stage_step_a(const sycl::group<1>& grp, int tid, size_t col0, int st, int8_t* s_xq,
+                                       float* s_xd) const {
+        for (int idx = tid; idx < 256; idx += WG) {
+            const int c = idx >> 5, k16 = idx & 31;
+            const df2_u32x4 v = *reinterpret_cast<const df2_u32x4*>(
+                xq + (col0 + (size_t) c) * (size_t) n_in + (size_t) st * 512 + (size_t) k16 * 16);
+            *reinterpret_cast<df2_u32x4*>(s_xq + (size_t) c * kSaStride + (size_t) k16 * 16) = v;
+        }
+        for (int idx = tid; idx < 128; idx += WG) {
+            const int c = idx >> 4, bi = idx & 15;
+            s_xd[bi * 8 + c] = xd[(col0 + (size_t) c) * (size_t) nb + (size_t) st * 16 + bi];
+        }
+        sycl::group_barrier(grp);
+    }
+
+#if defined(__SYCL_DEVICE_ONLY__) && !defined(__NVPTX__) && !defined(__AMDGCN__)
+    void jm_body(nd_item<1> it) const {
+        namespace mx = sycl::ext::oneapi::experimental::matrix;
+        constexpr int TN = SG;
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int tid = (int) it.get_local_id(0);
+        const int sgid = (int) sg.get_group_linear_id();
+        const int lane = (int) sg.get_local_linear_id();
+        const size_t group_linear = it.get_group(0);
+        const size_t tile_idx = tiles > 1 ? group_linear / groups : 0;
+        const size_t g_idx = tiles > 1 ? group_linear % groups : group_linear;
+        const size_t col0 = tile_idx * 8;
+        const int row_sg0 = (int) g_idx * WG_ROWS + sgid * (RT * TILE_ROWS);
+
+        Df2Seg sgm[RT];
+        int row_in_seg[RT];
+        bool active[RT];
+        float acc[RT][8];
+#pragma unroll
+        for (int rt = 0; rt < RT; ++rt) {
+            const int row_g = row_sg0 + rt * TILE_ROWS;
+            active[rt] = row_g < total_rows;
+            sgm[rt] = active[rt] ? df2_pick(segs, row_g) : Df2Seg{};
+            row_in_seg[rt] = active[rt] ? (row_g - sgm[rt].row0) : 0;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) acc[rt][c] = 0.0f;
+        }
+
+        const auto sm_base = smem.template get_multi_ptr<sycl::access::decorated::no>();
+        const auto sm_void = sycl::multi_ptr<void, sycl::access::address_space::local_space,
+                                             sycl::access::decorated::no>(sm_base);
+        const auto ap_base = static_cast<sycl::multi_ptr<int8_t, sycl::access::address_space::local_space,
+                                                         sycl::access::decorated::no>>(sm_void);
+        int8_t* s_xq = reinterpret_cast<int8_t*>(sm_base.get());
+        float* s_xd = reinterpret_cast<float*>(sm_base.get() + kSaU32);
+        uint32_t* bw_sg = sm_base.get() + kSaU32 + kSdU32 + (size_t) sgid * kSbU32PerSg;
+        const auto bp_sg = ap_base + (ptrdiff_t) ((kSaU32 + kSdU32 + (size_t) sgid * kSbU32PerSg) * 4u);
+
+        const int half8 = lane >> 3, r8 = lane & 7;
+        for (int st = 0; st < steps; ++st) {
+            stage_step_a(grp, tid, col0, st, s_xq, s_xd);
+            uint32_t dw_pk[RT][8];
+#pragma unroll
+            for (int rt = 0; rt < RT; ++rt) {
+                if (active[rt]) {
+                    const uint16_t* dp = sgm[rt].d + (size_t) row_in_seg[rt] * (size_t) nb +
+                                         (size_t) half8 * 8 * (size_t) nb + (size_t) st * 128 + (size_t) r8 * 16;
+                    const df2_u32x4 d0 = *reinterpret_cast<const df2_u32x4*>(dp);
+                    const df2_u32x4 d1 = *reinterpret_cast<const df2_u32x4*>(dp + 8);
+                    dw_pk[rt][0] = d0[0];
+                    dw_pk[rt][1] = d0[1];
+                    dw_pk[rt][2] = d0[2];
+                    dw_pk[rt][3] = d0[3];
+                    dw_pk[rt][4] = d1[0];
+                    dw_pk[rt][5] = d1[1];
+                    dw_pk[rt][6] = d1[2];
+                    dw_pk[rt][7] = d1[3];
+                }
+            }
+            for (int bi0 = 0; bi0 < 16; bi0 += 4) {
+#pragma unroll
+                for (int rt = 0; rt < RT; ++rt) {
+                    if (!active[rt]) continue;
+                    const uint8_t* q_seg = static_cast<const uint8_t*>(sgm[rt].q) +
+                                           (size_t) row_in_seg[rt] * (size_t) n_in +
+                                           (size_t) st * 4096 + (size_t) bi0 * 32;
+                    for (int idx = lane; idx < TN * 8; idx += SG) {
+                        const int rr = idx >> 3;
+                        const int c16 = idx & 7;
+                        const int h8 = rr >> 3;
+                        const int rl = rr & 7;
+                        const df2_u32x4 v = *reinterpret_cast<const df2_u32x4*>(
+                            q_seg + (size_t) h8 * 8 * (size_t) n_in + (size_t) rl * 512 + (size_t) c16 * 16);
+                        const int vnni_row = c16 * 4;
+                        bw_sg[(vnni_row + 0) * TN + rr] = v[0];
+                        bw_sg[(vnni_row + 1) * TN + rr] = v[1];
+                        bw_sg[(vnni_row + 2) * TN + rr] = v[2];
+                        bw_sg[(vnni_row + 3) * TN + rr] = v[3];
+                    }
+                    sycl::group_barrier(sg);
+#pragma unroll
+                    for (int b_sub = 0; b_sub < 4; ++b_sub) {
+                        const int bi = bi0 + b_sub;
+                        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, 32, TN, mx::layout::ext_intel_packed> bm;
+                        mx::joint_matrix_load(sg, bm, bp_sg + (ptrdiff_t) b_sub * 8 * TN * 4, size_t{TN} * 4u);
+                        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, 8, 32, mx::layout::row_major> am;
+                        mx::joint_matrix_load(sg, am, ap_base + (ptrdiff_t) bi * 32, size_t{kSaStride});
+                        mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 8, TN> ci;
+                        mx::joint_matrix_fill(sg, ci, 0);
+                        mx::joint_matrix_mad(sg, ci, am, bm, ci);
+                        const uint32_t pk = dw_pk[rt][bi >> 1];
+                        const uint16_t dbits = (bi & 1) ? static_cast<uint16_t>(pk >> 16)
+                                                        : static_cast<uint16_t>(pk & 0xFFFFu);
+                        const float dw_v = static_cast<float>(sycl::bit_cast<sycl::half>(dbits));
+                        const float* xs_p = s_xd + static_cast<ptrdiff_t>(bi) * 8;
+                        int idx = 0;
+                        mx::joint_matrix_apply(sg, ci, [&](int32_t& v) {
+                            acc[rt][idx] = sycl::fma(dw_v * xs_p[idx], static_cast<float>(v), acc[rt][idx]);
+                            ++idx;
+                        });
+                    }
+                    sycl::group_barrier(sg);
+                }
+            }
+            if (st + 1 < steps) sycl::group_barrier(grp);
+        }
+
+#pragma unroll
+        for (int rt = 0; rt < RT; ++rt) {
+            if (!active[rt]) continue;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                sgm[rt].y[(col0 + (size_t) c) * (size_t) sgm[rt].n_out + (size_t) row_in_seg[rt] + (size_t) lane] =
+                    acc[rt][c];
+            }
+        }
+    }
+#endif
+
+#if STRATA_NV_MMA
+    void nv_body(nd_item<1> it) const {
+        const auto grp = it.get_group();
+        const int tid = (int) it.get_local_id(0);
+        const int sgid = tid >> 5;
+        const int lane = tid & 31;
+        const int gid = lane >> 2;
+        const int tig = lane & 3;
+        const size_t group_linear = it.get_group(0);
+        const size_t tile_idx = tiles > 1 ? group_linear / groups : 0;
+        const size_t g_idx = tiles > 1 ? group_linear % groups : group_linear;
+        const size_t col0 = tile_idx * 8;
+        const int row_sg0 = (int) g_idx * WG_ROWS + sgid * (RT * 16);
+
+        Df2Seg sgm[RT];
+        int row_in_seg[RT];
+        bool active[RT];
+        float acc[RT][4];
+#pragma unroll
+        for (int rt = 0; rt < RT; ++rt) {
+            const int row_g = row_sg0 + rt * 16;
+            active[rt] = row_g < total_rows;
+            sgm[rt] = active[rt] ? df2_pick(segs, row_g) : Df2Seg{};
+            row_in_seg[rt] = active[rt] ? (row_g - sgm[rt].row0) : 0;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[rt][e] = 0.0f;
+        }
+
+        const auto sm_base = smem.template get_multi_ptr<sycl::access::decorated::no>();
+        int8_t* s_xq = reinterpret_cast<int8_t*>(sm_base.get());
+        float* s_xd = reinterpret_cast<float*>(sm_base.get() + kSaU32);
+
+        for (int st = 0; st < steps; ++st) {
+            stage_step_a(grp, tid, col0, st, s_xq, s_xd);
+            uint32_t dw0_pk[RT][8], dw1_pk[RT][8];
+#pragma unroll
+            for (int rt = 0; rt < RT; ++rt) {
+                if (active[rt]) {
+                    const uint16_t* dp0 = sgm[rt].d + (size_t) row_in_seg[rt] * (size_t) nb + (size_t) st * 128 +
+                                          (size_t) gid * 16;
+                    const uint16_t* dp1 = dp0 + 8 * (size_t) nb;
+                    const df2_u32x4 a0 = *reinterpret_cast<const df2_u32x4*>(dp0);
+                    const df2_u32x4 a1 = *reinterpret_cast<const df2_u32x4*>(dp0 + 8);
+                    const df2_u32x4 b0 = *reinterpret_cast<const df2_u32x4*>(dp1);
+                    const df2_u32x4 b1 = *reinterpret_cast<const df2_u32x4*>(dp1 + 8);
+                    dw0_pk[rt][0] = a0[0]; dw0_pk[rt][1] = a0[1]; dw0_pk[rt][2] = a0[2]; dw0_pk[rt][3] = a0[3];
+                    dw0_pk[rt][4] = a1[0]; dw0_pk[rt][5] = a1[1]; dw0_pk[rt][6] = a1[2]; dw0_pk[rt][7] = a1[3];
+                    dw1_pk[rt][0] = b0[0]; dw1_pk[rt][1] = b0[1]; dw1_pk[rt][2] = b0[2]; dw1_pk[rt][3] = b0[3];
+                    dw1_pk[rt][4] = b1[0]; dw1_pk[rt][5] = b1[1]; dw1_pk[rt][6] = b1[2]; dw1_pk[rt][7] = b1[3];
+                }
+            }
+            for (int bi = 0; bi < 16; ++bi) {
+                const uint32_t* xp = reinterpret_cast<const uint32_t*>(s_xq + (size_t) gid * kSaStride +
+                                                                      (size_t) bi * 32);
+                const uint32_t b0 = xp[tig];
+                const uint32_t b1 = xp[4 + tig];
+                const float xs0 = s_xd[bi * 8 + 2 * tig];
+                const float xs1 = s_xd[bi * 8 + 2 * tig + 1];
+#pragma unroll
+                for (int rt = 0; rt < RT; ++rt) {
+                    if (!active[rt]) continue;
+                    const uint32_t* w0p = reinterpret_cast<const uint32_t*>(
+                        static_cast<const uint8_t*>(sgm[rt].q) + (size_t) row_in_seg[rt] * (size_t) n_in +
+                        (size_t) st * 4096 + (size_t) gid * 512 + (size_t) bi * 32);
+                    const uint32_t* w1p = w0p + 2 * (size_t) n_in;
+                    const uint32_t a[4] = {w0p[tig], w1p[tig], w0p[4 + tig], w1p[4 + tig]};
+                    int d[4] = {0, 0, 0, 0};
+                    xe::nv::mma_s8(d, a, b0, b1);
+                    const uint32_t pk0 = dw0_pk[rt][bi >> 1];
+                    const uint32_t pk1 = dw1_pk[rt][bi >> 1];
+                    const uint16_t db0 = (bi & 1) ? static_cast<uint16_t>(pk0 >> 16)
+                                                  : static_cast<uint16_t>(pk0 & 0xFFFFu);
+                    const uint16_t db1 = (bi & 1) ? static_cast<uint16_t>(pk1 >> 16)
+                                                  : static_cast<uint16_t>(pk1 & 0xFFFFu);
+                    const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(db0));
+                    const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(db1));
+                    acc[rt][0] = sycl::fma(dw0 * xs0, static_cast<float>(d[0]), acc[rt][0]);
+                    acc[rt][1] = sycl::fma(dw0 * xs1, static_cast<float>(d[1]), acc[rt][1]);
+                    acc[rt][2] = sycl::fma(dw1 * xs0, static_cast<float>(d[2]), acc[rt][2]);
+                    acc[rt][3] = sycl::fma(dw1 * xs1, static_cast<float>(d[3]), acc[rt][3]);
+                }
+            }
+            if (st + 1 < steps) sycl::group_barrier(grp);
+        }
+
+#pragma unroll
+        for (int rt = 0; rt < RT; ++rt) {
+            if (!active[rt]) continue;
+            float* yb = sgm[rt].y;
+            const size_t n_out = (size_t) sgm[rt].n_out;
+            const size_t r0 = (size_t) row_in_seg[rt] + (size_t) gid;
+            yb[(col0 + (size_t) (2 * tig + 0)) * n_out + r0] = acc[rt][0];
+            yb[(col0 + (size_t) (2 * tig + 1)) * n_out + r0] = acc[rt][1];
+            yb[(col0 + (size_t) (2 * tig + 0)) * n_out + r0 + 8] = acc[rt][2];
+            yb[(col0 + (size_t) (2 * tig + 1)) * n_out + r0 + 8] = acc[rt][3];
+        }
+    }
+#endif
+
+#if STRATA_AMD_WMMA
+    void wm_body(nd_item<1> it) const {
+        constexpr int kBlocksPerWk = 16 / KS_WG;
+        constexpr int kDwWords = kBlocksPerWk / 2;
+        constexpr int kRowStrideB = kSubB * 32;
+        constexpr int kC16Mask = kSubB * 2 - 1;
+        constexpr int kC16Shift = (kSubB == 4) ? 3 : 2;
+#if defined(__GFX12__)
+        constexpr int kAccPerLane = 8;
+#else
+        constexpr int kAccPerLane = 4;
+#endif
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int tid = (int) it.get_local_id(0);
+        const int sgid = tid >> 5;
+        const int lane = tid & 31;
+        const int lo = lane & 15;
+        const int hi = lane >> 4;
+        const int wm = sgid / KS_WG;
+        const int wk = sgid % KS_WG;
+        const int bi_beg = wk * kBlocksPerWk;
+        const int bi_end = bi_beg + kBlocksPerWk;
+        const size_t group_linear = it.get_group(0);
+        const size_t tile_idx = tiles > 1 ? group_linear / groups : 0;
+        const size_t g_idx = tiles > 1 ? group_linear % groups : group_linear;
+        const size_t col0 = tile_idx * 8;
+        const int row_sg0 = (int) g_idx * WG_ROWS + wm * (RT * 16);
+
+        Df2Seg sgm[RT];
+        int row_in_seg[RT];
+        bool active[RT];
+        float acc[RT][kAccPerLane];
+#pragma unroll
+        for (int rt = 0; rt < RT; ++rt) {
+            const int row_g = row_sg0 + rt * 16;
+            active[rt] = row_g < total_rows;
+            sgm[rt] = active[rt] ? df2_pick(segs, row_g) : Df2Seg{};
+            row_in_seg[rt] = active[rt] ? (row_g - sgm[rt].row0) : 0;
+#pragma unroll
+            for (int c = 0; c < kAccPerLane; ++c) acc[rt][c] = 0.0f;
+        }
+
+        const auto sm_base = smem.template get_multi_ptr<sycl::access::decorated::no>();
+        int8_t* s_xq = USE_SLM_A ? reinterpret_cast<int8_t*>(sm_base.get()) : nullptr;
+        float* s_xd = USE_SLM_A ? reinterpret_cast<float*>(sm_base.get() + kSaU32) : nullptr;
+        uint8_t* s_w_sg = reinterpret_cast<uint8_t*>(sm_base.get() + kSaU32 + kSdU32 + (size_t) sgid * kSbU32PerSg);
+
+        const int half8 = lo >> 3, r8 = lo & 7;
+        const int8_t* xq_lo = (!USE_SLM_A && lo < 8) ? (xq + (col0 + (size_t) lo) * (size_t) n_in) : nullptr;
+        for (int st = 0; st < steps; ++st) {
+            if constexpr (USE_SLM_A) {
+                stage_step_a(grp, tid, col0, st, s_xq, s_xd);
+            }
+
+            uint32_t dw_pk[RT][kDwWords];
+#if defined(__GFX12__)
+            const bool need_dw = (hi == 0);
+#else
+            const bool need_dw = true;
+#endif
+            if (need_dw) {
+#pragma unroll
+                for (int rt = 0; rt < RT; ++rt) {
+                    if (!active[rt]) continue;
+                    const uint16_t* dp = sgm[rt].d + (size_t) row_in_seg[rt] * (size_t) nb +
+                                         (size_t) half8 * 8 * (size_t) nb + (size_t) st * 128 +
+                                         (size_t) r8 * 16 + (size_t) bi_beg;
+                    if constexpr (kDwWords == 8) {
+                        const df2_u32x4 d0 = *reinterpret_cast<const df2_u32x4*>(dp);
+                        const df2_u32x4 d1 = *reinterpret_cast<const df2_u32x4*>(dp + 8);
+                        dw_pk[rt][0] = d0[0]; dw_pk[rt][1] = d0[1]; dw_pk[rt][2] = d0[2]; dw_pk[rt][3] = d0[3];
+                        dw_pk[rt][4] = d1[0]; dw_pk[rt][5] = d1[1]; dw_pk[rt][6] = d1[2]; dw_pk[rt][7] = d1[3];
+                    } else if constexpr (kDwWords == 4) {
+                        const df2_u32x4 d0 = *reinterpret_cast<const df2_u32x4*>(dp);
+                        dw_pk[rt][0] = d0[0]; dw_pk[rt][1] = d0[1]; dw_pk[rt][2] = d0[2]; dw_pk[rt][3] = d0[3];
+                    } else if constexpr (kDwWords == 2) {
+                        const df2_u32x2 d0 = *reinterpret_cast<const df2_u32x2*>(dp);
+                        dw_pk[rt][0] = d0[0]; dw_pk[rt][1] = d0[1];
+                    } else {
+                        dw_pk[rt][0] = *reinterpret_cast<const uint32_t*>(dp);
+                    }
+                }
+            }
+
+            for (int bi0 = bi_beg; bi0 < bi_end; bi0 += kSubB) {
+                xe::wmma::s8f a0_v[kSubB], a1_v[kSubB];
+                if constexpr (USE_SLM_A) {
+#pragma unroll
+                    for (int b_sub = 0; b_sub < kSubB; ++b_sub) {
+                        const int bi = bi0 + b_sub;
+#if defined(__GFX12__)
+                        a0_v[b_sub] = (lo < 8)
+                                          ? *reinterpret_cast<const xe::wmma::s8f*>(
+                                                s_xq + (size_t) lo * kSaStride + (size_t) bi * 32 + (size_t) hi * 8)
+                                          : xe::wmma::s8f{0, 0};
+                        a1_v[b_sub] = (lo < 8)
+                                          ? *reinterpret_cast<const xe::wmma::s8f*>(
+                                                s_xq + (size_t) lo * kSaStride + (size_t) bi * 32 + 16 + (size_t) hi * 8)
+                                          : xe::wmma::s8f{0, 0};
+#else
+                        a0_v[b_sub] = (lo < 8)
+                                          ? *reinterpret_cast<const xe::wmma::s8f*>(
+                                                s_xq + (size_t) lo * kSaStride + (size_t) bi * 32)
+                                          : xe::wmma::s8f{0, 0, 0, 0};
+                        a1_v[b_sub] = (lo < 8)
+                                          ? *reinterpret_cast<const xe::wmma::s8f*>(
+                                                s_xq + (size_t) lo * kSaStride + (size_t) bi * 32 + 16)
+                                          : xe::wmma::s8f{0, 0, 0, 0};
+#endif
+                    }
+                } else {
+#pragma unroll
+                    for (int b_sub = 0; b_sub < kSubB; ++b_sub) {
+                        const int bi = bi0 + b_sub;
+#if defined(__GFX12__)
+                        a0_v[b_sub] = xq_lo ? *reinterpret_cast<const xe::wmma::s8f*>(
+                                                  xq_lo + (size_t) st * 512 + (size_t) bi * 32 + (size_t) hi * 8)
+                                            : xe::wmma::s8f{0, 0};
+                        a1_v[b_sub] = xq_lo ? *reinterpret_cast<const xe::wmma::s8f*>(
+                                                  xq_lo + (size_t) st * 512 + (size_t) bi * 32 + 16 + (size_t) hi * 8)
+                                            : xe::wmma::s8f{0, 0};
+#else
+                        a0_v[b_sub] = xq_lo ? *reinterpret_cast<const xe::wmma::s8f*>(
+                                                  xq_lo + (size_t) st * 512 + (size_t) bi * 32)
+                                            : xe::wmma::s8f{0, 0, 0, 0};
+                        a1_v[b_sub] = xq_lo ? *reinterpret_cast<const xe::wmma::s8f*>(
+                                                  xq_lo + (size_t) st * 512 + (size_t) bi * 32 + 16)
+                                            : xe::wmma::s8f{0, 0, 0, 0};
+#endif
+                    }
+                }
+#pragma unroll
+                for (int rt = 0; rt < RT; ++rt) {
+                    if (!active[rt]) continue;
+                    const uint8_t* q_seg = static_cast<const uint8_t*>(sgm[rt].q) +
+                                           (size_t) row_in_seg[rt] * (size_t) n_in +
+                                           (size_t) st * 4096 + (size_t) bi0 * 32;
+#pragma unroll
+                    for (int rp = 0; rp < kSubB; ++rp) {
+                        const int idx = rp * 32 + lane;
+                        const int rr = idx >> kC16Shift;
+                        const int c16 = idx & kC16Mask;
+                        const int h8 = rr >> 3;
+                        const int rl = rr & 7;
+                        const df2_u32x4 v = *reinterpret_cast<const df2_u32x4*>(
+                            q_seg + (size_t) h8 * 8 * (size_t) n_in + (size_t) rl * 512 + (size_t) c16 * 16);
+#if defined(__GFX12__)
+                        const df2_u32x4 vw = (rr & 8) ? df2_u32x4{v[2], v[3], v[0], v[1]} : v;
+                        const int sw = (kSubB == 4) ? (c16 ^ (rr & 7)) : (c16 ^ ((rr >> 1) & 3));
+#else
+                        const df2_u32x4 vw = v;
+                        const int sw = c16 ^ (rr & kC16Mask);
+#endif
+                        *reinterpret_cast<df2_u32x4*>(s_w_sg + (size_t) rr * kRowStrideB + (size_t) sw * 16) = vw;
+                    }
+                    sycl::group_barrier(sg);
+#pragma unroll
+                    for (int b_sub = 0; b_sub < kSubB; ++b_sub) {
+                        const int bi = bi0 + b_sub;
+#if defined(__GFX12__)
+                        const int sw0 = (kSubB == 4) ? ((b_sub * 2) ^ (lo & 7)) : ((b_sub * 2) ^ ((lo >> 1) & 3));
+                        const int sw1 = (kSubB == 4) ? ((b_sub * 2 + 1) ^ (lo & 7))
+                                                     : ((b_sub * 2 + 1) ^ ((lo >> 1) & 3));
+                        const int kh = (hi ^ (lo >> 3)) * 8;
+                        const xe::wmma::s8f b0 = *reinterpret_cast<const xe::wmma::s8f*>(
+                            s_w_sg + (size_t) lo * kRowStrideB + (size_t) sw0 * 16 + (size_t) kh);
+                        const xe::wmma::s8f b1 = *reinterpret_cast<const xe::wmma::s8f*>(
+                            s_w_sg + (size_t) lo * kRowStrideB + (size_t) sw1 * 16 + (size_t) kh);
+#else
+                        const int sw0 = (b_sub * 2) ^ (lo & kC16Mask);
+                        const int sw1 = (b_sub * 2 + 1) ^ (lo & kC16Mask);
+                        const xe::wmma::s8f b0 = *reinterpret_cast<const xe::wmma::s8f*>(
+                            s_w_sg + (size_t) lo * kRowStrideB + (size_t) sw0 * 16);
+                        const xe::wmma::s8f b1 = *reinterpret_cast<const xe::wmma::s8f*>(
+                            s_w_sg + (size_t) lo * kRowStrideB + (size_t) sw1 * 16);
+#endif
+                        xe::wmma::iv8 cv{0, 0, 0, 0, 0, 0, 0, 0};
+                        cv = xe::wmma::mad_s8(a0_v[b_sub], b0, cv);
+                        cv = xe::wmma::mad_s8(a1_v[b_sub], b1, cv);
+                        if (need_dw) {
+                            const int di = bi - bi_beg;
+                            const uint32_t pk = dw_pk[rt][di >> 1];
+                            const uint16_t dbits = (di & 1) ? static_cast<uint16_t>(pk >> 16)
+                                                            : static_cast<uint16_t>(pk & 0xFFFFu);
+                            const float dw_v = static_cast<float>(sycl::bit_cast<sycl::half>(dbits));
+                            const size_t xd_off = (size_t) st * 16 + (size_t) bi;
+#if defined(__GFX12__)
+#pragma unroll
+                            for (int c = 0; c < 8; ++c) {
+                                const float xs_c = USE_SLM_A ? s_xd[bi * 8 + c]
+                                                             : xd[(col0 + (size_t) c) * (size_t) nb + xd_off];
+                                acc[rt][c] = sycl::fma(dw_v * xs_c, static_cast<float>(cv[c]), acc[rt][c]);
+                            }
+#else
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                const int c = 2 * e + hi;
+                                const float xs_c = USE_SLM_A ? s_xd[bi * 8 + c]
+                                                             : xd[(col0 + (size_t) c) * (size_t) nb + xd_off];
+                                acc[rt][e] = sycl::fma(dw_v * xs_c, static_cast<float>(cv[e]), acc[rt][e]);
+                            }
+#endif
+                        }
+                    }
+                    if constexpr (RT > 1) {
+                        sycl::group_barrier(sg);
+                    } else if (bi0 + kSubB < bi_end) {
+                        sycl::group_barrier(sg);
+                    }
+                }
+            }
+            if constexpr (USE_SLM_A) {
+                if (st + 1 < steps) sycl::group_barrier(grp);
+            }
+        }
+
+        if constexpr (KS_WG == 1) {
+#pragma unroll
+            for (int rt = 0; rt < RT; ++rt) {
+                if (!active[rt]) continue;
+#if defined(__GFX12__)
+                if (hi == 0) {
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        sgm[rt].y[(col0 + (size_t) c) * (size_t) sgm[rt].n_out + (size_t) row_in_seg[rt] + (size_t) lo] =
+                            acc[rt][c];
+                    }
+                }
+#else
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int c = 2 * e + hi;
+                    sgm[rt].y[(col0 + (size_t) c) * (size_t) sgm[rt].n_out + (size_t) row_in_seg[rt] + (size_t) lo] =
+                        acc[rt][e];
+                }
+#endif
+            }
+        } else {
+            if constexpr (USE_SLM_A) {
+                sycl::group_barrier(grp);
+            }
+            float* s_red = reinterpret_cast<float*>(sm_base.get());
+            for (int rt = 0; rt < RT; ++rt) {
+#if defined(__GFX12__)
+                if (hi == 0) {
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        s_red[((wm * KS_WG + wk) * 8 + c) * 16 + lo] = acc[rt][c];
+                    }
+                }
+#else
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int c = 2 * e + hi;
+                    s_red[((wm * KS_WG + wk) * 8 + c) * 16 + lo] = acc[rt][e];
+                }
+#endif
+                sycl::group_barrier(grp);
+                if (wk == 0 && active[rt]) {
+#if defined(__GFX12__)
+                    if (hi == 0) {
+#pragma unroll
+                        for (int c = 0; c < 8; ++c) {
+                            float v = 0.0f;
+#pragma unroll
+                            for (int k = 0; k < KS_WG; ++k) v += s_red[((wm * KS_WG + k) * 8 + c) * 16 + lo];
+                            sgm[rt].y[(col0 + (size_t) c) * (size_t) sgm[rt].n_out + (size_t) row_in_seg[rt] +
+                                      (size_t) lo] = v;
+                        }
+                    }
+#else
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int c = 2 * e + hi;
+                        float v = 0.0f;
+#pragma unroll
+                        for (int k = 0; k < KS_WG; ++k) v += s_red[((wm * KS_WG + k) * 8 + c) * 16 + lo];
+                        sgm[rt].y[(col0 + (size_t) c) * (size_t) sgm[rt].n_out + (size_t) row_in_seg[rt] +
+                                  (size_t) lo] = v;
+                    }
+#endif
+                }
+                if (rt + 1 < RT) sycl::group_barrier(grp);
+            }
+        }
+    }
+#endif
+
+    [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(nd_item<1> it) const {
+#if defined(__SYCL_DEVICE_ONLY__) && !defined(__NVPTX__) && !defined(__AMDGCN__)
+        if constexpr (P == 0 || P == 1) {
+            jm_body(it);
+            return;
+        }
+#elif STRATA_NV_MMA
+        if constexpr (P == 2) {
+            nv_body(it);
+            return;
+        }
+#elif STRATA_AMD_WMMA
+        if constexpr (P == 3) {
+            wm_body(it);
+            return;
+        }
+#endif
+        (void) it;
+    }
+};
+
+template <int P, int WGN_M, int RT, int KS_WG, bool USE_SLM_A = true>
+void gemm_mma_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq, const float* xd,
+                     int tiles) {
+    using K = Df2Q8MmaKernel<P, WGN_M, RT, KS_WG, USE_SLM_A>;
+    const int nb = n_in / 32, steps = nb / 16;
+    const size_t groups = ((size_t) total_rows + (size_t) K::WG_ROWS - 1) / (size_t) K::WG_ROWS;
+    qu.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> smem(sycl::range<1>(K::kSmemU32), h);
+        h.parallel_for(sycl::nd_range<1>(groups * (size_t) tiles * K::WG, K::WG),
+                       K{segs, total_rows, n_in, xq, xd, tiles, nb, steps, groups, smem});
+    });
+}
+
+template <class KT>
+bool df2_builds(sycl::queue& q) {
+    try {
+        (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {q.get_device()},
+                                                                       {sycl::get_kernel_id<KT>()});
+        return true;
+    } catch (const sycl::exception&) {
+        return false;
+    }
+}
+
+template <class KT>
+bool df2_mma_fits(const sycl::device& d) {
+    return d.get_info<sycl::info::device::local_mem_size>() >= KT::kSmemBytes &&
+           d.get_info<sycl::info::device::max_work_group_size>() >= KT::WG;
+}
+
+bool df2_reported_i8(const std::vector<sycl::ext::oneapi::experimental::matrix::combination>& combos, size_t m,
+                     size_t n, size_t k) {
+    namespace mx = sycl::ext::oneapi::experimental::matrix;
+    for (const auto& c : combos) {
+        const bool mm = c.msize == m || (c.msize == 0 && c.max_msize >= m);
+        const bool nn = c.nsize == n || (c.nsize == 0 && c.max_nsize >= n);
+        const bool kk = c.ksize == k || (c.ksize == 0 && c.max_ksize >= k);
+        if (c.atype == mx::matrix_type::sint8 && c.btype == mx::matrix_type::sint8 &&
+            c.ctype == mx::matrix_type::sint32 && c.dtype == mx::matrix_type::sint32 && mm && nn && kk)
+            return true;
+    }
+    return false;
+}
+
+template <int N>
+bool df2_intel_layout_ok(sycl::queue& q) {
+    int* out = sycl::malloc_device<int>(1, q);
+    if (out == nullptr) return false;
+    int res = 0;
+    try {
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<int32_t, 1> pi(sycl::range<1>((size_t) 8 * N), h);
+            h.parallel_for(sycl::nd_range<1>(N, N), Df2IntelLayoutCheck<N>{pi, out});
+        });
+        q.memcpy(&res, out, sizeof(int)).wait();
+    } catch (const sycl::exception&) {
+        res = 0;
+    }
+    sycl::free(out, q);
+    return res == 1;
+}
+
+int detect_df2_q8_mma_path(sycl::queue& qu) {
+    static core::PerDevice<int> cache;
+    return cache.get(qu.get_device(), [&qu] {
+        if (no_xmx()) return -1;
+        const sycl::device d = qu.get_device();
+        if (has_form(d, MatrixForm::wmma)) {
+            using K = Df2Q8MmaKernel<3, 2, 1, 2, false>;
+            if (xe::has_sub_group(d, 32) && df2_mma_fits<K>(d) && df2_builds<K>(qu)) return 3;
+            return -1;
+        }
+        if (has_form(d, MatrixForm::mma_s8)) {
+            using K = Df2Q8MmaKernel<2, 4, 1, 1, true>;
+            if (xe::has_sub_group(d, 32) && df2_mma_fits<K>(d) && df2_nv_attn_ok(qu) && df2_builds<K>(qu)) return 2;
+            return -1;
+        }
+        const auto combos = matrix_combinations(d);
+        if (xe::has_sub_group(d, 16) && df2_reported_i8(combos, 8, 16, 32)) {
+            using K = Df2Q8MmaKernel<0, 4, 1, 1, true>;
+            if (df2_mma_fits<K>(d) && df2_builds<K>(qu) && df2_intel_layout_ok<16>(qu)) return 0;
+        }
+        if (xe::has_sub_group(d, 8) && df2_reported_i8(combos, 8, 8, 32)) {
+            using K = Df2Q8MmaKernel<1, 8, 1, 1, true>;
+            if (df2_mma_fits<K>(d) && df2_builds<K>(qu) && df2_intel_layout_ok<8>(qu)) return 1;
+        }
+        return -1;
+    });
+}
+
+// Warp row-split & MMA GEMM table:
+//   0: SG32 W1 R1    1: SG32 W2 R2    2: SG32 W4 R1    3: SG32 W4 R2
+//   4: PAIR16 P1 R1  5: PAIR16 P2 R1  6: PAIR16 P2 R2  (SG16 devices)
+//   7..8:   Intel Xe2 XMX16 (w4r1, w4r2)               (Q8, NC==8)
+//   9..10:  Intel Alchemist XMX8 (w4r2, w8r1)          (Q8, NC==8)
+//   11..13: NVIDIA sm_80+ mma_s8 (w2r1, w4r1, w4r2)    (Q8, NC==8)
+//   14..21: AMD RDNA3/4 WMMA (w1r1, w2r1, w4r2, k2, k4, k8, k2 slm, k4 slm) (Q8, NC==8)
 const char* gemm_variant_name(int v) {
     switch (v) {
         case 0: return "sg32 w1r1";
@@ -1117,6 +1873,21 @@ const char* gemm_variant_name(int v) {
         case 4: return "pair16 p1r1";
         case 5: return "pair16 p2r1";
         case 6: return "pair16 p2r2";
+        case 7: return "xmx16 w4r1";
+        case 8: return "xmx16 w4r2";
+        case 9: return "xmx8 w4r2";
+        case 10: return "xmx8 w8r1";
+        case 11: return "nv mma w2r1";
+        case 12: return "nv mma w4r1";
+        case 13: return "nv mma w4r2";
+        case 14: return "wmma w1r1";
+        case 15: return "wmma w2r1";
+        case 16: return "wmma w4r2";
+        case 17: return "wmma k2";
+        case 18: return "wmma k4";
+        case 19: return "wmma k8";
+        case 20: return "wmma k2 slm";
+        case 21: return "wmma k4 slm";
         default: return "sg32";
     }
 }
@@ -1129,9 +1900,9 @@ void gemm_dispatch(int v, bool q4, sycl::queue& qu, const Df2Segs& segs, int tot
             case 1: gemm_sg32_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
             case 2: gemm_sg32_nc<4, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
             case 3: gemm_sg32_nc<4, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
-            case 4: gemm_pair16_q4_nc<1, 1>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
-            case 5: gemm_pair16_q4_nc<2, 1>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
-            case 6: gemm_pair16_q4_nc<2, 2>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 4: gemm_pair16_nc<1, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 5: gemm_pair16_nc<2, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 6: gemm_pair16_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
             default: gemm_sg32_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
         }
     } else {
@@ -1140,8 +1911,55 @@ void gemm_dispatch(int v, bool q4, sycl::queue& qu, const Df2Segs& segs, int tot
             case 1: gemm_sg32_nc<2, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
             case 2: gemm_sg32_nc<4, 1, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
             case 3: gemm_sg32_nc<4, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 4: gemm_pair16_nc<1, 1, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 5: gemm_pair16_nc<2, 1, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 6: gemm_pair16_nc<2, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 7: gemm_mma_launch<0, 4, 1, 1, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 8: gemm_mma_launch<0, 4, 2, 1, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 9: gemm_mma_launch<1, 4, 2, 1, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 10: gemm_mma_launch<1, 8, 1, 1, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 11: gemm_mma_launch<2, 2, 1, 1, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 12: gemm_mma_launch<2, 4, 1, 1, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 13: gemm_mma_launch<2, 4, 2, 1, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 14: gemm_mma_launch<3, 1, 1, 1, false>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 15: gemm_mma_launch<3, 2, 1, 1, false>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 16: gemm_mma_launch<3, 4, 2, 1, false>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 17: gemm_mma_launch<3, 2, 1, 2, false>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 18: gemm_mma_launch<3, 1, 1, 4, false>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 19: gemm_mma_launch<3, 1, 1, 8, false>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 20: gemm_mma_launch<3, 2, 1, 2, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 21: gemm_mma_launch<3, 1, 1, 4, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
             default: gemm_sg32_nc<2, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
         }
+    }
+}
+
+void gemm_append_mma_cands(const sycl::device& d, int mma_path, std::vector<int>& cands) {
+    switch (mma_path) {
+        case 0:
+            cands.push_back(7);
+            if (df2_mma_fits<Df2Q8MmaKernel<0, 4, 2, 1, true>>(d)) cands.push_back(8);
+            break;
+        case 1:
+            cands.push_back(10);
+            if (df2_mma_fits<Df2Q8MmaKernel<1, 4, 2, 1, true>>(d)) cands.push_back(9);
+            break;
+        case 2:
+            cands.push_back(12);
+            if (df2_mma_fits<Df2Q8MmaKernel<2, 2, 1, 1, true>>(d)) cands.push_back(11);
+            if (df2_mma_fits<Df2Q8MmaKernel<2, 4, 2, 1, true>>(d)) cands.push_back(13);
+            break;
+        case 3:
+            cands.push_back(17);
+            if (df2_mma_fits<Df2Q8MmaKernel<3, 1, 1, 1, false>>(d)) cands.push_back(14);
+            if (df2_mma_fits<Df2Q8MmaKernel<3, 2, 1, 1, false>>(d)) cands.push_back(15);
+            if (df2_mma_fits<Df2Q8MmaKernel<3, 4, 2, 1, false>>(d)) cands.push_back(16);
+            if (df2_mma_fits<Df2Q8MmaKernel<3, 1, 1, 4, false>>(d)) cands.push_back(18);
+            if (df2_mma_fits<Df2Q8MmaKernel<3, 1, 1, 8, false>>(d)) cands.push_back(19);
+            if (df2_mma_fits<Df2Q8MmaKernel<3, 2, 1, 2, true>>(d)) cands.push_back(20);
+            if (df2_mma_fits<Df2Q8MmaKernel<3, 1, 1, 4, true>>(d)) cands.push_back(21);
+            break;
+        default: break;
     }
 }
 
@@ -1154,27 +1972,49 @@ void gemm_run_group(sycl::queue& qu, const Df2Segs& segs, int total_rows, bool q
         else if (mode_env[0] == '0' && mode_env[1] == '\0') pair_mode = -1;
         else throw std::runtime_error("XESTRATA_DF2_GEMM_PAIR16 must be auto, 0 or 1");
     }
+    const char* mma_env = strata::env_get("DF2_GEMM_MMA");
+    int mma_mode = 0;    // 0 = auto, -1 = mma off, 1 = mma only (when !q4 && ncols == 8)
+    if (mma_env && *mma_env && std::string(mma_env) != "auto") {
+        if (mma_env[0] == '1' && mma_env[1] == '\0') mma_mode = 1;
+        else if (mma_env[0] == '0' && mma_env[1] == '\0') mma_mode = -1;
+        else throw std::runtime_error("XESTRATA_DF2_GEMM_MMA must be auto, 0 or 1");
+    }
     bool sg16 = false;
-    if (q4 && pair_mode >= 0) {
-        const auto sizes = qu.get_device().get_info<sycl::info::device::sub_group_sizes>();
-        sg16 = std::find(sizes.begin(), sizes.end(), 16) != sizes.end();
+    if (pair_mode >= 0) {
+        sg16 = xe::has_sub_group(qu.get_device(), 16);
         if (pair_mode == 1 && !sg16) throw std::runtime_error("XESTRATA_DF2_GEMM_PAIR16 needs subgroup size 16");
     }
-    const int eff_mode = q4 ? pair_mode : -1;
+    const bool mma_shape = !q4 && ncols == 8;
+    int mma_path = -1;
+    if (mma_shape && mma_mode >= 0) {
+        mma_path = detect_df2_q8_mma_path(qu);
+        if (mma_mode == 1 && mma_path < 0) throw std::runtime_error("XESTRATA_DF2_GEMM_MMA needs INT8 matrix support");
+    }
+    if (mma_shape && mma_mode == 1 && pair_mode == 1) {
+        throw std::runtime_error("XESTRATA_DF2_GEMM_MMA=1 and XESTRATA_DF2_GEMM_PAIR16=1 conflict");
+    }
+    const int eff_mma = (mma_shape && mma_path >= 0) ? mma_mode : -1;
+    const int eff_mode = (pair_mode + 1) * 4 + (eff_mma + 1);
     std::vector<int> cands;
-    if (eff_mode == 1) {
+    if (mma_shape && mma_mode == 1) {
+        gemm_append_mma_cands(qu.get_device(), mma_path, cands);
+    } else if (pair_mode == 1) {
         cands = {4, 5, 6};
-    } else if (eff_mode == -1 || !sg16) {
-        cands = {0, 1, 2, 3};
     } else {
-        cands = {0, 1, 2, 3, 4, 5, 6};
+        if (mma_shape && mma_mode == 0 && mma_path >= 0) gemm_append_mma_cands(qu.get_device(), mma_path, cands);
+        cands.insert(cands.end(), {0, 1, 2, 3});
+        if (pair_mode == 0 && sg16) cands.insert(cands.end(), {4, 5, 6});
     }
     using Key = std::tuple<int, int, int, bool, int>;
     static core::TimedCache<sycl::device, Key, int> choices;
     const Key key{total_rows, n_in, ncols, q4, eff_mode};
-    int pick = eff_mode == 1 ? (total_rows <= 1024 ? 5 : 6)
-             : (q4 && sg16 && eff_mode == 0) ? (total_rows <= 1024 ? 5 : 6)
-             : 1;
+    int pick = !cands.empty() ? cands[0] : 1;
+    if (mma_mode != 1) {
+        const bool mma_auto = mma_shape && mma_mode == 0 && mma_path >= 0;
+        if (pair_mode == 1 || (sg16 && pair_mode == 0 && !mma_auto)) pick = total_rows <= 1024 ? 5 : 6;
+        else if (mma_auto) pick = cands[0];
+        else pick = 1;
+    }
     if (const auto cached = choices.get(qu.get_device(), key)) {
         pick = *cached;
     } else if (core::timing_depth == 0 &&
@@ -1190,9 +2030,16 @@ void gemm_run_group(sycl::queue& qu, const Df2Segs& segs, int total_rows, bool q
         }
         const auto measured = core::timed_choice(trials, [&] { qu.wait_and_throw(); }, 5, 1.03, first ? 0.005 : 0.0);
         pick = choices.put(qu.get_device(), key, cands[(size_t) measured.pick]);
+        size_t base_idx = 0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i] == 0) {
+                base_idx = i;
+                break;
+            }
+        }
         std::fprintf(stderr, "xestrata: DFlash2 %s GEMM %s (%d x %d x %d; %.1f us vs %.1f us baseline)\n",
                      q4 ? "Q4" : "Q8", gemm_variant_name(pick), total_rows, n_in, ncols,
-                     measured.seconds[(size_t) measured.pick] * 1e6 / 4, measured.seconds[0] * 1e6 / 4);
+                     measured.seconds[(size_t) measured.pick] * 1e6 / 4, measured.seconds[base_idx] * 1e6 / 4);
     }
     gemm_dispatch(pick, q4, qu, segs, total_rows, n_in, xqp, xd, ncols, tiles);
 }
