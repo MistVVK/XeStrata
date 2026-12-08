@@ -73,6 +73,12 @@ inline bool has_sub_group(const sycl::device& d, size_t width) {
     return std::find(s.begin(), s.end(), width) != s.end();
 }
 
+/// Native vector-kernel sub-group width derived from device capabilities:
+/// 16 when the device supports 16-wide sub-groups (e.g. Intel Xe/Xe2 where 16 avoids SIMD32 GRF doubling), else 32.
+inline int native_sg_16_or_32(const sycl::device& d) {
+    return has_sub_group(d, 16) ? 16 : 32;
+}
+
 /// Whether `q`'s device runs FP64 kernels.
 inline bool has_fp64(const sycl::queue& q) { return q.get_device().has(sycl::aspect::fp64); }
 

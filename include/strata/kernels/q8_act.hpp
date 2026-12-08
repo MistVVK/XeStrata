@@ -257,6 +257,23 @@ inline void q8_1_block(const sycl::sub_group& sg, const float x, uint8_t* blk, c
     blk[4 + lane] = (uint8_t) l.q;
     if (lane == 0) *reinterpret_cast<sycl::half2*>(blk) = sycl::half2(sycl::half(l.d), sycl::half(finite(l.xsum)));
 }
+/// 16-lane sub-group equivalent of q8_1_block: lane l holds x0 (index l) and x1 (index l + 16), reproducing the exact
+/// same 32-lane XOR reduction tree (step 16 first, then 8, 4, 2, 1) and bitwise identical q8_1 bytes.
+template<class Rule = Ggml>
+inline void q8_1_block16(const sycl::sub_group& sg, const float x0, const float x1, uint8_t* blk, const int lane) {
+    float a = sycl::fmax(sycl::fabs(x0), sycl::fabs(x1));
+    float s = x0 + x1;
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) {
+        a = sycl::fmax(a, sycl::permute_group_by_xor(sg, a, o));
+        s += sycl::permute_group_by_xor(sg, s, o);
+    }
+    const float d = Rule::scale(a);
+    const float id = Rule::inv(d);
+    blk[4 + lane] = (uint8_t) Rule::value(x0, d, id, a);
+    blk[4 + lane + 16] = (uint8_t) Rule::value(x1, d, id, a);
+    if (lane == 0) *reinterpret_cast<sycl::half2*>(blk) = sycl::half2(sycl::half(d), sycl::half(finite(s)));
+}
 
 template<int V, class Rule, class Src, class Out>
 struct Blocks {
