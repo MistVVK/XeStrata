@@ -1859,6 +1859,7 @@ struct HcWriteWmKernel {
     sycl::local_accessor<int64_t, 1> sh_row;
     sycl::local_accessor<float, 1> sh_w;
     sycl::local_accessor<float, 1> sh_sg;
+    sycl::local_accessor<float, 1> sh_sc;
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
@@ -1873,20 +1874,17 @@ struct HcWriteWmKernel {
         if (live <= 0) return;
         const bool do_inj = (w_inj_next != nullptr && inj_next != nullptr);
 
-        // Read inj_prev before inj_next can be overwritten (callers may alias inj_prev == inj_next).
-        float sc[BM][HC];
+        // Read inj_prev into shared memory before inj_next can be overwritten (callers may alias inj_prev == inj_next).
         if constexpr (MODE != 0) {
-#pragma unroll
-            for (int m = 0; m < BM; ++m) {
-                if (m < live) {
-                    const float* ip = inj_prev + (size_t) (t0 + m) * (size_t) inj_ld;
-#pragma unroll
-                    for (int c = 0; c < HC; ++c) sc[m][c] = 2.0f * sigmoidf_(ip[c] * (1.0f / (float) HC));
-                } else {
-#pragma unroll
-                    for (int c = 0; c < HC; ++c) sc[m][c] = 0.0f;
-                }
+            if (tid < BM * HC) {
+                const int m = tid / HC;
+                const int c = tid - m * HC;
+                sh_sc[tid] = (m < live)
+                                 ? (2.0f * sigmoidf_(inj_prev[(size_t) (t0 + m) * (size_t) inj_ld + (size_t) c] *
+                                                     (1.0f / (float) HC)))
+                                 : 0.0f;
             }
+            if constexpr (MODE == 1 || MODE == 5) sycl::group_barrier(grp);
         }
 
         float4 bo4[BM];
@@ -2007,7 +2005,7 @@ struct HcWriteWmKernel {
                     if constexpr (MODE == 0) {
                         x4 = r4;
                     } else {
-                        const float scc = sc[m][c];
+                        const float scc = sh_sc[m * HC + c];
                         x4 = float4(sycl::fma(bo4[m].x(), scc, r4.x()), sycl::fma(bo4[m].y(), scc, r4.y()),
                                     sycl::fma(bo4[m].z(), scc, r4.z()), sycl::fma(bo4[m].w(), scc, r4.w()));
                         *reinterpret_cast<float4*>(r) = x4;
@@ -2037,21 +2035,16 @@ struct HcWriteWmKernel {
                 for (int w = 0; w < kWarps; ++w) tot += sh[m * kWarps + w];
                 rs[m] = sycl::rsqrt(tot / (float) Nt + eps);
             }
-            if (tid < live) rs_out[(t0 + tid) * HC + c] = rs[tid];
-
-            // Load w_inj_next once per stream c and reuse across all BM tokens.
-            float4 wi[HC];
-            if (do_inj) {
+            if (tid == 0) {
 #pragma unroll
-                for (int co = 0; co < HC; ++co) {
-                    const sycl::ushort4 wi4 = *reinterpret_cast<const sycl::ushort4*>(
-                        w_inj_next + (size_t) co * Dt + (size_t) c * Nt + (size_t) d);
-                    wi[co] = float4(sycl::bit_cast<float>((uint32_t) wi4.x() << 16),
-                                    sycl::bit_cast<float>((uint32_t) wi4.y() << 16),
-                                    sycl::bit_cast<float>((uint32_t) wi4.z() << 16),
-                                    sycl::bit_cast<float>((uint32_t) wi4.w() << 16));
+                for (int m = 0; m < BM; ++m) {
+                    if (m < live) rs_out[(t0 + m) * HC + c] = rs[m];
                 }
             }
+
+            // Write BF16 xn16 first so vx[BM] dies before streaming w_inj_next one output stream at a time,
+            // keeping live register count low enough for high SM occupancy at kWg = 512..640.
+            sycl::ushort4 xh[BM];
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
                 if (m < live) {
@@ -2060,18 +2053,28 @@ struct HcWriteWmKernel {
                     const sycl::ushort4 hi4(bf16_from_f32(v4.x()), bf16_from_f32(v4.y()),
                                             bf16_from_f32(v4.z()), bf16_from_f32(v4.w()));
                     *reinterpret_cast<sycl::ushort4*>(xn16 + (size_t) row * Nt + d) = hi4;
-                    if (do_inj) {
-                        const float x0 = sycl::bit_cast<float>((uint32_t) hi4.x() << 16);
-                        const float x1 = sycl::bit_cast<float>((uint32_t) hi4.y() << 16);
-                        const float x2 = sycl::bit_cast<float>((uint32_t) hi4.z() << 16);
-                        const float x3 = sycl::bit_cast<float>((uint32_t) hi4.w() << 16);
+                    xh[m] = hi4;
+                } else {
+                    xh[m] = sycl::ushort4(0u);
+                }
+            }
+            if (do_inj) {
 #pragma unroll
-                        for (int co = 0; co < HC; ++co) {
+                for (int co = 0; co < HC; ++co) {
+                    const sycl::ushort4 wi4 = *reinterpret_cast<const sycl::ushort4*>(
+                        w_inj_next + (size_t) co * Dt + (size_t) c * Nt + (size_t) d);
+                    const float w0 = sycl::bit_cast<float>((uint32_t) wi4.x() << 16);
+                    const float w1 = sycl::bit_cast<float>((uint32_t) wi4.y() << 16);
+                    const float w2 = sycl::bit_cast<float>((uint32_t) wi4.z() << 16);
+                    const float w3 = sycl::bit_cast<float>((uint32_t) wi4.w() << 16);
+#pragma unroll
+                    for (int m = 0; m < BM; ++m) {
+                        if (m < live) {
                             float acc = inj_acc[m][co];
-                            acc = sycl::fma(x0, wi[co].x(), acc);
-                            acc = sycl::fma(x1, wi[co].y(), acc);
-                            acc = sycl::fma(x2, wi[co].z(), acc);
-                            acc = sycl::fma(x3, wi[co].w(), acc);
+                            acc = sycl::fma(sycl::bit_cast<float>((uint32_t) xh[m].x() << 16), w0, acc);
+                            acc = sycl::fma(sycl::bit_cast<float>((uint32_t) xh[m].y() << 16), w1, acc);
+                            acc = sycl::fma(sycl::bit_cast<float>((uint32_t) xh[m].z() << 16), w2, acc);
+                            acc = sycl::fma(sycl::bit_cast<float>((uint32_t) xh[m].w() << 16), w3, acc);
                             inj_acc[m][co] = acc;
                         }
                     }
@@ -2112,10 +2115,23 @@ bool launch_hc_write_wm(sycl::queue& q, const void* Dm, const int32_t* slot, con
                         float* inj_next, int64_t T, void* stream) {
     using K = HcWriteWmKernel<Nt, MODE>;
     const sycl::device d = q.get_device();
-    if (!has_form(d, MatrixForm::wmma)) return false;
+    if (!has_form(d, MatrixForm::wmma) && !has_form(d, MatrixForm::mma_s8)) return false;
+    if (!xe::has_sub_group(d, 32)) return false;
     if (d.get_info<sycl::info::device::max_work_group_size>() < (size_t) K::kWg) return false;
-    if constexpr (MODE >= 2 && MODE <= 4) {
+    if (xe::kernel_work_group<K>(q) < (size_t) K::kWg) return false;
+    if (((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm_next)) & 15u) != 0u) return false;
+    if ((reinterpret_cast<uintptr_t>(xn16) & 7u) != 0u) return false;
+    if (w_inj_next != nullptr && (reinterpret_cast<uintptr_t>(w_inj_next) & 7u) != 0u) return false;
+    if constexpr (MODE == 1) {
+        if ((reinterpret_cast<uintptr_t>(bo) & 15u) != 0u) return false;
+    } else if constexpr (MODE == 5) {
+        if ((reinterpret_cast<uintptr_t>(bo) & 7u) != 0u) return false;
+    } else if constexpr (MODE >= 2 && MODE <= 4) {
         if (k <= 0 || k > K::kMaxK) return false;
+        constexpr uintptr_t kDmMask = (MODE == 2) ? 15u : 7u;
+        constexpr uintptr_t kShMask = (MODE == 4) ? 7u : 15u;
+        if ((reinterpret_cast<uintptr_t>(Dm) & kDmMask) != 0u) return false;
+        if (shared != nullptr && (reinterpret_cast<uintptr_t>(shared) & kShMask) != 0u) return false;
     }
     const size_t groups = (size_t) ((T + K::BM - 1) / K::BM);
     const auto ev = q.submit([&](sycl::handler& h) {
@@ -2123,9 +2139,10 @@ bool launch_hc_write_wm(sycl::queue& q, const void* Dm, const int32_t* slot, con
         sycl::local_accessor<int64_t, 1> sh_row(sycl::range<1>((size_t) K::BM * K::kMaxK), h);
         sycl::local_accessor<float, 1> sh_w(sycl::range<1>((size_t) K::BM * K::kMaxK), h);
         sycl::local_accessor<float, 1> sh_sg(sycl::range<1>((size_t) K::BM), h);
+        sycl::local_accessor<float, 1> sh_sc(sycl::range<1>((size_t) K::BM * HC), h);
         h.parallel_for(sycl::nd_range<1>(groups * (size_t) K::kWg, (size_t) K::kWg),
                        K{Dm, slot, w_exp, shared, sg_ptr, k, R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps,
-                         rs_out, xn16, inj_next, T, sh, sh_row, sh_w, sh_sg});
+                         rs_out, xn16, inj_next, T, sh, sh_row, sh_w, sh_sg, sh_sc});
     });
     if (!stream) core::Runtime::get().wait(ev, "hc_write_wm");
     return true;
