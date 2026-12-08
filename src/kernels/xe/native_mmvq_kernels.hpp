@@ -40,6 +40,8 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/xe/streaming_load.hpp"
 #include "cuda_intrinsics.hpp"
+#include "device_caps.hpp"
+#include "device_target.hpp"
 #include "iq_bits.hpp"
 
 #include <sycl/sycl.hpp>
@@ -773,23 +775,40 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
     });
 }
 
-// The Xe layout: one sub-group a row, RPG rows a work-group.  The sub-group walks the row's blocks (WARP / T at a
+template<int SG>
+inline float mmvq_sg_sum(sycl::sub_group sg, float v) {
+    static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
+    if constexpr (SG == 32) v += sycl::permute_group_by_xor(sg, v, 16u);
+    v += sycl::permute_group_by_xor(sg, v, 8u);
+    v += sycl::permute_group_by_xor(sg, v, 4u);
+    v += sycl::permute_group_by_xor(sg, v, 2u);
+    v += sycl::permute_group_by_xor(sg, v, 1u);
+    return v;
+}
+
+// The Xe layout: one sub-group a row, RPG rows a work-group.  The sub-group walks the row's blocks (SG / T at a
 // time, T lanes a block, as the traits split one), applies each loaded block to every column, and reduces by xor
-// within the sub-group: no local memory and no barrier.  The CUDA layout above gives a row a whole work-group of 128
-// lanes, most of them idle on the model's 2560- and 6144-wide rows, then waits on a barrier for the partial sums.
+// within the sub-group: no local memory and no barrier.  SG=16 on Intel GPUs (native SIMD16), SG=32 on NVIDIA/AMD.
 // A column's arithmetic does not depend on NCOLS, so every column is bitwise its single-column call.
 // With `weights2` (a second matrix of the same type and shape, upstream b08cf3e1's pair), rows n_out .. 2 n_out - 1
 // are its rows, written to y2: two products of the same activations in one launch, each row's arithmetic unchanged.
-template<typename F, int NCOLS, int RPG>
+template<typename F, int NCOLS, int RPG, int SG = WARP>
 sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                        const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
-    static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
+    static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
+    static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
     const int rows_all = n_out + m2;
     const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
-    return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
+                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
         int row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
@@ -809,7 +828,7 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
         const int kqs = F::kqs(lane);
         constexpr bool kStreamW = (NCOLS == 1);
         float tmp[NCOLS] = {};
-        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += SG / F::T) {
             typename F::W wv;
             if constexpr (requires { F::template load_row<kStreamW>; })
                 wv = F::template load_row<kStreamW>(static_cast<const uint8_t*>(wsrc), row, kbx, blocks_per_row, kqs);
@@ -825,25 +844,131 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
         }
         #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
-            const float s = warp_sum(sg, tmp[j]);
+            const float s = mmvq_sg_sum<SG>(sg, tmp[j]);
             if (lane == 0) ydst[std::size_t(j) * y_stride + row] = s;
         }
+        }
+    });
+}
+
+// Multi-column SLM activation-staged row kernel (NCOLS >= 4): all RPG sub-groups in the work-group cooperatively stage
+// each K-tile of Q8_1 blocks (SG / F::T * F::KBY blocks x NCOLS columns) into local memory once via coalesced 32-bit
+// loads, sharing them across all RPG output rows. Every lane visits the exact same block sequence and XOR reduction as
+// launch_row<F, NCOLS, RPG, SG> (bit-for-bit identical to NCOLS=1).
+template<typename F, int NCOLS, int RPG, int SG = WARP>
+constexpr std::size_t mmvq_row_slm_bytes() {
+    return std::size_t(NCOLS) * std::size_t((SG / F::T) * F::KBY) * sizeof(Q81Block);
+}
+
+template<typename F, int NCOLS, int RPG, int SG = WARP>
+sycl::event launch_row_slm(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                           const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
+    static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
+    static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
+    static_assert(sizeof(Q81Block) == 36, "Q81Block must be 9 x uint32_t");
+    constexpr int kBlocksPerStep = SG / F::T;
+    constexpr int kTileQ8 = kBlocksPerStep * F::KBY;
+    constexpr int kQ8Words = sizeof(Q81Block) / sizeof(uint32_t);
+    constexpr int kTileWords = kTileQ8 * kQ8Words;
+    constexpr int kWgThreads = RPG * SG;
+    const auto* x_u32 = static_cast<const uint32_t*>(x_q8_1);
+    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
+    const int rows_all = n_out + m2;
+    const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> x_slm_u32(sycl::range<1>(std::size_t(NCOLS) * std::size_t(kTileWords)), h);
+        h.parallel_for(
+            sycl::nd_range<1>(groups * kWgThreads, kWgThreads),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kWgThreads),
+                                       sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+            if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+                (void) it;
+                return;
+            } else {
+            const auto grp = it.get_group();
+            const sycl::sub_group sg = it.get_sub_group();
+            const int tid = (int) it.get_local_id(0);
+            const int lane = (int) sg.get_local_linear_id();
+            int row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
+            const bool active = row < rows_all;
+            const void* wsrc = weights;
+            float* ydst = y;
+            int y_stride = n_out;
+            if (active && row >= n_out) {
+                row -= n_out;
+                wsrc = weights2;
+                ydst = y2;
+                y_stride = m2;
+            }
+            const auto* w = static_cast<const typename F::Block*>(wsrc);
+            const int blocks_per_row = n_in / F::DIV;
+            const int x_stride_words = (n_in / Q8K) * kQ8Words;
+            const int kqs = F::kqs(lane);
+            const int lane_blk = lane / F::T;
+            const int lane_q8 = lane_blk * F::KBY;
+            auto* sm_u32 = x_slm_u32.template get_multi_ptr<sycl::access::decorated::no>().get();
+            const auto* x_slm = reinterpret_cast<const Q81Block*>(sm_u32);
+            float tmp[NCOLS] = {};
+            for (int kbx0 = 0; kbx0 < blocks_per_row; kbx0 += kBlocksPerStep) {
+                const int rem_blocks = sycl::min<int>(kBlocksPerStep, blocks_per_row - kbx0);
+                const int rem_words = rem_blocks * F::KBY * kQ8Words;
+                const int total_words = NCOLS * rem_words;
+                const std::size_t base_words = std::size_t(kbx0) * F::KBY * kQ8Words;
+                for (int idx = tid; idx < total_words; idx += kWgThreads) {
+                    const int j = idx / rem_words;
+                    const int off = idx - j * rem_words;
+                    sm_u32[j * kTileWords + off] = x_u32[std::size_t(j) * std::size_t(x_stride_words) + base_words + std::size_t(off)];
+                }
+                sycl::group_barrier(grp);
+                const int kbx = kbx0 + lane_blk;
+                if (active && kbx < blocks_per_row) {
+                    typename F::W wv;
+                    if constexpr (requires { F::template load_row<false>; })
+                        wv = F::template load_row<false>(static_cast<const uint8_t*>(wsrc), row, kbx, blocks_per_row, kqs);
+                    else
+                        wv = F::template load<false>(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+                    #pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) {
+                        if constexpr (requires { F::template apply<false>; })
+                            tmp[j] += F::template apply<false>(wv, x_slm + std::size_t(j) * kTileQ8 + lane_q8, kqs);
+                        else
+                            tmp[j] += F::apply(wv, x_slm + std::size_t(j) * kTileQ8 + lane_q8, kqs);
+                    }
+                }
+                sycl::group_barrier(grp);
+            }
+            if (active) {
+                #pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const float s = mmvq_sg_sum<SG>(sg, tmp[j]);
+                    if (lane == 0) ydst[std::size_t(j) * y_stride + row] = s;
+                }
+            }
+            }
+        });
     });
 }
 
 // Heterogeneous-format pair row kernel: rows [0, n_out1) run F1 on w1 -> y1, rows [n_out1, n_out1 + m2) run F2 on
 // w2 -> y2 in one launch sharing x_q8_1.  The branch is uniform per sub-group (zero intra-warp divergence) and every
 // row's arithmetic is bitwise identical to launch_row.
-template<typename F1, typename F2, int NCOLS, int RPG>
+template<typename F1, typename F2, int NCOLS, int RPG, int SG = WARP>
 sycl::event launch_row_pair2(sycl::queue& q, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                              int n_in, int n_out1, int n_out2) {
-    static_assert(WARP % F1::T == 0 && WARP % F2::T == 0, "a block's lanes must divide the sub-group");
+    static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
+    static_assert(SG % F1::T == 0 && SG % F2::T == 0, "a block's lanes must divide the sub-group");
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const int m2 = n_out2 > 0 ? n_out2 : n_out1;
     const int rows_all = n_out1 + m2;
     const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
-    return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
+                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
         const int row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
@@ -856,7 +981,7 @@ sycl::event launch_row_pair2(sycl::queue& q, const void* w1, const void* w2, con
             const int blocks_per_row = n_in / F::DIV;
             const int kqs = F::kqs(lane);
             float tmp[NCOLS] = {};
-            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += SG / F::T) {
                 typename F::W wv;
                 if constexpr (requires { F::template load_row<kStreamW>; })
                     wv = F::template load_row<kStreamW>(static_cast<const uint8_t*>(wsrc), r, kbx, blocks_per_row, kqs);
@@ -872,25 +997,33 @@ sycl::event launch_row_pair2(sycl::queue& q, const void* w1, const void* w2, con
             }
             #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
-                const float s = warp_sum(sg, tmp[j]);
+                const float s = mmvq_sg_sum<SG>(sg, tmp[j]);
                 if (lane == 0) ydst[std::size_t(j) * y_stride + r] = s;
             }
         };
         if (row < n_out1) run_one(std::type_identity<F1>{}, w1, y1, row, n_out1);
         else run_one(std::type_identity<F2>{}, w2, y2, row - n_out1, m2);
+        }
     });
 }
 
 // Single-column indexed row MMVQ: reads candidate rows directly from the full weight table via `cand` (and optional
 // `vocab_map`), eliminating the intermediate `gather_rows` copy for 2-stage exact sketch LM heads.
-template<typename F, int RPG>
+template<typename F, int RPG, int SG = WARP>
 sycl::event launch_row_indexed(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_cand,
                                const int32_t* cand, const int32_t* vocab_map) {
-    static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
+    static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
+    static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const std::size_t groups = (std::size_t(n_cand) + RPG - 1) / RPG;
-    return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
+                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
         const int out_row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
@@ -906,7 +1039,7 @@ sycl::event launch_row_indexed(sycl::queue& q, const void* weights, const void* 
         const int kqs = F::kqs(lane);
         constexpr bool kStreamW = true;
         float tmp = 0.0f;
-        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += SG / F::T) {
             typename F::W wv;
             if constexpr (requires { F::template load_row<kStreamW>; })
                 wv = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), src_row, kbx, blocks_per_row, kqs);
@@ -917,25 +1050,33 @@ sycl::event launch_row_indexed(sycl::queue& q, const void* weights, const void* 
             else
                 tmp += F::apply(wv, x + std::size_t(kbx) * F::KBY, kqs);
         }
-        const float s = warp_sum(sg, tmp);
+        const float s = mmvq_sg_sum<SG>(sg, tmp);
         if (lane == 0) y[out_row] = s;
+        }
     });
 }
 
 // Interleaved 2-row per sub-group layout (G1): each sub-group computes two consecutive output rows in a single K
 // pass, loading the activation x (and Q4_K/Q5_K min-term sum s2) once per block and sharing it across both rows.
 // Each row accumulates the exact same block sequence and xor reduction as launch_row (bit-exact with 1-row/SG).
-template<typename F, int NCOLS, int RPG>
+template<typename F, int NCOLS, int RPG, int SG = WARP>
 sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                         const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
-    static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
+    static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
+    static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
     const int sg1 = (n_out + 1) / 2;
     const int sg_total = sg1 + (weights2 ? (m2 + 1) / 2 : 0);
     const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
-    return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
+                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
         int sg_idx = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
@@ -958,7 +1099,7 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
         constexpr bool kStreamW = (NCOLS == 1);
         float tmp0[NCOLS] = {};
         float tmp1[NCOLS] = {};
-        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += SG / F::T) {
             typename F::W w0{}, w1{};
             if constexpr (requires { F::template load_row<kStreamW>; }) {
                 w0 = F::template load_row<kStreamW>(static_cast<const uint8_t*>(wsrc), row0, kbx, blocks_per_row, kqs);
@@ -985,12 +1126,13 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
         }
         #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
-            const float s0 = warp_sum(sg, tmp0[j]);
-            const float s1 = warp_sum(sg, tmp1[j]);
+            const float s0 = mmvq_sg_sum<SG>(sg, tmp0[j]);
+            const float s1 = mmvq_sg_sum<SG>(sg, tmp1[j]);
             if (lane == 0) {
                 ydst[std::size_t(j) * m_lim + row0] = s0;
                 if (has1) ydst[std::size_t(j) * m_lim + row0 + 1] = s1;
             }
+        }
         }
     });
 }
@@ -998,16 +1140,23 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
 // Multi-row sub-group layout (kept distinct from launch_row so the 1-row/SG hot loop retains zero extra live state):
 // each sub-group processes `rows_per_sg` consecutive output rows with identical per-row arithmetic (bitwise equal to
 // launch_row), reducing tail-wave underutilization on large GPUs when selected by the out-of-cache autotuner.
-template<typename F, int NCOLS, int RPG>
+template<typename F, int NCOLS, int RPG, int SG = WARP>
 sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                              int rows_per_sg) {
-    static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
+    static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
+    static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const int sg_total = (n_out + rows_per_sg - 1) / rows_per_sg;
     const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
-    return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * SG),
+                                   sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]] {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
         const int row_base = ((int) it.get_group(0) * RPG + (int) sg.get_group_linear_id()) * rows_per_sg;
@@ -1019,7 +1168,7 @@ sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_
         constexpr bool kStreamW = (NCOLS == 1);
         for (int row = row_base; row < row_end; ++row) {
             float tmp[NCOLS] = {};
-            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += SG / F::T) {
                 typename F::W wv;
                 if constexpr (requires { F::template load_row<kStreamW>; })
                     wv = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), row, kbx, blocks_per_row, kqs);
@@ -1035,9 +1184,10 @@ sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_
             }
             #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
-                const float s = warp_sum(sg, tmp[j]);
+                const float s = mmvq_sg_sum<SG>(sg, tmp[j]);
                 if (lane == 0) y[std::size_t(j) * n_out + row] = s;
             }
+        }
         }
     });
 }

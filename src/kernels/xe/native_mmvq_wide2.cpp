@@ -18,8 +18,12 @@ void launch_wide(sycl::queue& q, const void* weights, const void* x_q8_1, float*
         launch_kernel<F, NCOLS, 2, 2>(q, weights, x_q8_1, y, n_in, n_out, (std::size_t(n_out) + 1) / 2);
         return;
     }
-    if (row) launch_row<F, NCOLS, 8>(q, weights, x_q8_1, y, n_in, n_out);
-    else launch_group<F, NCOLS>(q, weights, x_q8_1, y, n_in, n_out);
+    if (row) {
+        if (xe::native_sg_16_or_32(q.get_device()) == 16) launch_row<F, NCOLS, 8, 16>(q, weights, x_q8_1, y, n_in, n_out);
+        else launch_row<F, NCOLS, 8, 32>(q, weights, x_q8_1, y, n_in, n_out);
+    } else {
+        launch_group<F, NCOLS>(q, weights, x_q8_1, y, n_in, n_out);
+    }
 }
 
 template <typename F>
