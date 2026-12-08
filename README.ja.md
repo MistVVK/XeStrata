@@ -106,7 +106,7 @@ AMD GPU の prefill 密行列積は ROCm の rocBLAS / hipBLASLt を使うため
 - **GPU が見つからない**: `xestrata --setup` で不足ドライバー・`render` グループを確認してください。NVIDIA GPU には `contrib-llvm` 版が必要です。
 - **Ubuntu 26.04 カーネル 7.0.0 ABI 40 以降（Intel Arc）**: `drm/pagemap` 不具合により SVM が壊れることがあります。HWE カーネル（`linux-hwe-7.3`）、Fedora 44 / 45、または 7.0.0-38 以前を使ってください（コンテナでは回避できません）。
 - **IGC 2.27〜2.30 / 古い compute-runtime（Intel GPU）**: `xestrata --setup` の案内に従い、Fedora 44 / 45・Podman・または HWE カーネル + Intel graphics PPA を使ってください。
-- **さらに調べる**: [トラブルシューティング網羅表](docs/DETAILS.ja.md#困ったとき)・[画像のトラブル](docs/IMAGE.ja.md#困ったとき)・[LLM エージェント向け診断手順](docs/DIAGNOSE.ja.md)を参照してください。
+- **さらに調べる**: [トラブルシューティング網羅表](docs/DETAILS.ja.md#困ったとき)・[画像のトラブル](docs/IMAGE.ja.md#困ったとき)を参照してください。
 
 ## しくみ
 
@@ -118,7 +118,7 @@ XeStrata は **GPU・RAM・CPU・SSD で計算と記憶を分担** し、125B �
 - **投機デコード（MTP / DFlash 2 / DSpark）**: 小さな助手が複数トークンを下書きし、本体が一括検証して品質を保ったまま高速化。
 - **共通計算エンジン**: 2 つの LLM エンジン（Qwen3.8-Flash-Next 系・plain エンジン）と画像 DiT / VAE / 拡大モデルが、行列積・注意（XeFlash）・Walsh-Hadamard 変換・KV 圧縮・VRAM 予算管理を共有しています。
 
-詳しくは [docs/DETAILS.ja.md](docs/DETAILS.ja.md) と [docs/XE.ja.md](docs/XE.ja.md) を参照してください。
+詳しくは [docs/DETAILS.ja.md](docs/DETAILS.ja.md) を参照してください。
 
 ## ドキュメント一覧
 
@@ -127,7 +127,7 @@ XeStrata は **GPU・RAM・CPU・SSD で計算と記憶を分担** し、125B �
 | 導入・モデル | [INSTALL](docs/INSTALL.ja.md) · [MODELS](docs/MODELS.ja.md) | 3 系統インストール手順、全モデル一覧とスペック |
 | 機能ガイド | [IMAGE](docs/IMAGE.ja.md) · [LORA_TRAIN](docs/LORA_TRAIN.ja.md) · [TRANSLATE](docs/TRANSLATE.ja.md) · [LLAMA_SWAP](docs/LLAMA_SWAP.ja.md) | 画像・動画・SVG、LoRA 学習、翻訳、llama-swap 連携 |
 | 高度な運用 | [MULTIGPU](docs/MULTIGPU.ja.md) · [BATCHING](docs/BATCHING.ja.md) · [KVA](docs/KVA.ja.md) · [DETAILS](docs/DETAILS.ja.md) | 複数 GPU、同時処理、長文近似、API・オプション・トラブル網羅 |
-| 開発・計測 | [BUILD](docs/BUILD.ja.md) · [DEVTOOLS](docs/DEVTOOLS.ja.md) · [BENCH](docs/BENCH.ja.md) · [DIAGNOSE](docs/DIAGNOSE.ja.md) · [XE](docs/XE.ja.md) | ビルド・OBS/Podman パッケージ、開発ツール、ベンチマーク、診断、SYCL 実装詳細 |
+| 開発・計測 | [BUILD](docs/BUILD.ja.md) · [BENCH](docs/BENCH.ja.md) | ビルド・OBS/Podman パッケージ、ベンチマーク |
 | 貢献 | [CONTRIBUTING](CONTRIBUTING.ja.md) · [AGENTS.md](AGENTS.md) | 報告方法、プルリクエスト要件、開発規約 |
 
 ## ライセンスとクレジット

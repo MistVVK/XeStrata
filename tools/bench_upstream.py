@@ -267,7 +267,7 @@ def amd(tag: str, src: Path, data: Path, gpu: dict, say: Callable) -> dict:
 def intel(tag: str, src: Path, data: Path, gpu: dict, say: Callable) -> dict:
     if shutil.which("podman") is None or subprocess.run(["podman", "info"], capture_output=True).returncode != 0:
         raise UpstreamError("upstream's Intel engine (its sycl/ port) is built and run in a container, and podman does "
-                            "not run here: install podman (rootless, docs/DEVTOOLS.md)")
+                            "not run here: install podman (rootless, docs/INSTALL.md#podman)")
     sycl = sycl_dir(src)
     stamp = src / "build-sycl" / "XESTRATA-TAG"
     if not (src / "build-sycl" / "strata").exists() or (stamp.read_text().strip() if stamp.exists() else "") != tag:

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # tools/package/windows.sh - the inside of `tools/package/build.sh windows cuda12.4`: run as root in a fresh Ubuntu 26.04
 # container, with the commit's files in /src, /out for the 7z and /cache for the downloads kept between builds (xwin's
-# and NuGet's).  Everything is built here, on Linux, for Windows (docs/DEVTOOLS.md#windows-cross-build): intel/llvm's
+# and NuGet's).  Everything is built here, on Linux, for Windows (cmake/toolchain-windows-msvc.cmake): intel/llvm's
 # contrib toolchain (whose tools the next step runs), intel/llvm's SYCL runtime for Windows, the engine (the
 # contrib-llvm mode: Intel's GPUs through Level Zero, NVIDIA's through CUDA, AMD's through HIP; oneMath with its oneMKL,
 # cuBLAS and rocBLAS backends, which run where the user installed oneMKL, cuBLAS and rocBLAS), the

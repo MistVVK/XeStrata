@@ -24,7 +24,7 @@ contrib-llvm では NVIDIA と AMD の GPU でも動きます。そのため、�
 - **小さい構成でも確かめる。** 例: `XESTRATA_VRAM_LIMIT_MIB=8192 XESTRATA_MAX_ALLOC_MIB=4096 XESTRATA_NO_XMX=1` と少ない CPU スレッド。
   確かめていない構成は、プルリクエストに `unverified` と書きます。
 
-このルールを守らない変更は、速くても入れません（[AGENTS.md](AGENTS.md#hardware-independence-the-first-rule)）。
+このルールを守らない変更は、速くても入れません（[AGENTS.md](AGENTS.md)）。
 
 ## ライセンス
 
@@ -49,7 +49,7 @@ XeStrata のために書いたコードは LGPL 3 以降（LGPL-3.0-or-later）�
 - 他のプロジェクトの素材は `third_party/` に、プロジェクトごとのフォルダーとライセンスの文書を付けて置きます。
   自由ソフトウェアでないものは `third_party/nonfree/` に置き、それがなくてもビルドと試験が通るようにします。
 
-詳しくは [AGENTS.md](AGENTS.md#licenses) と `NOTICE` にあります。
+詳しくは [AGENTS.md](AGENTS.md) と `NOTICE` にあります。
 
 ## GPL 第 7 条の追加の許可
 
@@ -79,7 +79,7 @@ XeStrata に入る変更は、この追加の許可を含めた条件で入り�
 
 1. **intel/llvm で、free と contrib-llvm の両方式でビルドと試験をした**こと。
    ほかのコンパイラー（Intel oneAPI の icpx など）だけでビルドしたものや、ビルドしていないものは入れません。
-   ビルドの方法は [docs/BUILD.ja.md](docs/BUILD.ja.md) と [docs/DEVTOOLS.ja.md](docs/DEVTOOLS.ja.md) にあります。
+   ビルドの方法は [docs/BUILD.ja.md](docs/BUILD.ja.md) にあります。
 1. **[型番に依存しない](#いちばん大切なルール-型番に依存しない)**こと。
    free の方式で、自由ソフトウェアでないものに頼りません。
 
@@ -91,7 +91,7 @@ XeStrata に入る変更は、この追加の許可を含めた条件で入り�
 - 動かした GPU と CPU
 - 確かめていないことには `unverified`
 
-コミットの前に `tools/lint/run.sh` を通し、変更が関わる既存のテストを動かしてください（[AGENTS.md](AGENTS.md#lints)）。
+コミットの前に `tools/lint/run.sh` を通し、変更が関わる既存のテストを動かしてください（[AGENTS.md](AGENTS.md)）。
 
 ## 報告の仕方
 
@@ -101,9 +101,7 @@ XeStrata に入る変更は、この追加の許可を含めた条件で入り�
 
 ### 不具合
 
-- 端末を操作できる LLM エージェントがあれば、[復旧と原因調査の指示書](docs/DIAGNOSE.ja.md)と症状を渡し、
-  その[報告の形式](docs/DIAGNOSE.ja.md#報告の形式)の報告を添えてください。
-- なければ、起きたこと、そのときのコマンドと設定、エンジンのログの終わりを添えてください。
+- 起きたこと、そのときのコマンドと設定、エンジンのログの終わりを添えてください。
   ログの場所は、使っているモデルの設定の `log` にあります。
 
 ### 速さ

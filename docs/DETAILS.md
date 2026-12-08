@@ -96,7 +96,7 @@ For supported non-abliterated models (Qwen3.8-Flash-Next, Edge0, Qwen3.8-27B, In
 
 | Symptom / log | Cause and fix |
 | --- | --- |
-| `IGC's GEP simplification is off` | Works around an Intel Graphics Compiler (IGC) 2.27-2.30 miscompile on Xe2+ GPUs (5-10% slower 1K decode). For full speed, use Fedora 44 / 45, Podman ([INSTALL](INSTALL.md#podman)), or Ubuntu HWE kernel + Intel graphics PPA ([DEVTOOLS](DEVTOOLS.md#intel-graphics-compiler-igc-the-gep-simplification-of-227-to-230)) |
+| `IGC's GEP simplification is off` | Works around an Intel Graphics Compiler (IGC) 2.27-2.30 miscompile on Xe2+ GPUs (5-10% slower 1K decode). For full speed, use Fedora 44 / 45, Podman ([INSTALL](INSTALL.md#podman)), or Ubuntu HWE kernel + Intel graphics PPA |
 | `lacks the fix of the xe driver's CVE-2026-68264` | Running kernel's `xe` driver lacks the CVE-2026-68264 fix; update the host kernel and reboot |
 | Crash or leak on Ubuntu 26.04 kernel 7.0.0 ABI 40+ | Kernel `drm/pagemap` bug; switch to Ubuntu HWE (`linux-hwe-7.3`), Fedora 44 / 45, or kernel 7.0.0-38 or earlier |
 | Intel GPU refuses VRAM allocation | `compute-runtime` older than 26.22 (Ubuntu 26.04 ships 26.05); engine retries in pieces, but a reboot or driver update (Fedora 44 / 45, Podman, HWE + PPA) may be needed |
@@ -114,7 +114,7 @@ For supported non-abliterated models (Qwen3.8-Flash-Next, Edge0, Qwen3.8-27B, In
 - **Adaptive expert cache:** hot experts stay in VRAM while misses run on CPU (AVX2 / AVX-512) or stream over PCIe;
   learned placement profiles carry across restarts.
 - **Hardware independence:** execution paths and tile sizes are derived at run time from CPUID and SYCL device queries
-  rather than vendor or product names (see [XE.md](XE.md) for SYCL internals).
+  rather than vendor or product names.
 
 ## Credits and licenses
 

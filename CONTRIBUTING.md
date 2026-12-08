@@ -25,11 +25,13 @@ GPUs included), any x86-64 CPU with AVX2, and in the contrib-llvm mode on NVIDIA
 - **Check a smaller configuration as well**, for example `XESTRATA_VRAM_LIMIT_MIB=8192 XESTRATA_MAX_ALLOC_MIB=4096
   XESTRATA_NO_XMX=1` with fewer CPU threads. Mark what was not checked `unverified` in the pull request.
 
-A change that breaks this rule does not go in, however fast it is ([AGENTS.md](AGENTS.md#hardware-independence-the-first-rule)).
+A change that breaks this rule does not go in, however fast it is ([AGENTS.md](AGENTS.md)).
 
 ## Licenses
 
-XeStrata's own code is under the LGPL, version 3 or later (LGPL-3.0-or-later; `COPYING.LESSER`, `COPYING`), and XeStrata as a combined work is distributed under it; the code from other projects keeps its own license, file by file as below.
+XeStrata's own code is under the LGPL, version 3 or later (LGPL-3.0-or-later; `COPYING.LESSER`, `COPYING`), and
+XeStrata as a combined work is distributed under it; the code from other projects keeps its own license, file by file
+as below.
 The original Strata is under MIT; XeStrata has been under the LGPL since xe0.1.39.
 
 Each file carries the license of the code in it, by where that code comes from.
@@ -50,7 +52,7 @@ Each file carries the license of the code in it, by where that code comes from.
 - Material from other projects goes into `third_party/`, one folder per project with its license text.
   What is not free software goes into `third_party/nonfree/`, and the build and the tests pass without it.
 
-The details are in [AGENTS.md](AGENTS.md#licenses) and `NOTICE`.
+The details are in [AGENTS.md](AGENTS.md) and `NOTICE`.
 
 ## The additional permission under GPL section 7
 
@@ -80,7 +82,7 @@ Whoever wrote it (the maintainer, a pull request, a port from upstream), a chang
 
 1. **It was built and tested with intel/llvm, in both the free and contrib-llvm modes.**
    A change built only with another compiler (Intel oneAPI's icpx, for example), or not built, does not go in.
-   How to build: [docs/BUILD.md](docs/BUILD.md) and [docs/DEVTOOLS.md](docs/DEVTOOLS.md).
+   How to build: [docs/BUILD.md](docs/BUILD.md).
 1. **It keeps [the first rule](#the-first-rule-no-dependence-on-the-model-number)**: no dependence on the model number.
    The free mode relies on nothing that is not free software.
 
@@ -92,20 +94,19 @@ A pull request says:
 - on which GPUs and CPUs it ran;
 - what was not checked, marked `unverified`.
 
-Before committing, run `tools/lint/run.sh` and the existing tests the change can affect ([AGENTS.md](AGENTS.md#lints)).
+Before committing, run `tools/lint/run.sh` and the existing tests the change can affect ([AGENTS.md](AGENTS.md)).
 
 ## Reports
 
 Open an [issue](https://github.com/MistVVK/XeStrata/issues).
-Every report names the XeStrata version, how it was installed (from source, an OBS or GitHub Releases package, Podman, or the Windows 7z), the build mode,
+Every report names the XeStrata version, how it was installed (from source, an OBS or GitHub Releases package, Podman,
+or the Windows 7z), the build mode,
 and the GPUs and CPU.
 Remove user names, personal paths, host names, IP addresses and keys before pasting anything.
 
 ### A bug
 
-- If you have an LLM agent that can work in a terminal, give it the [recovery and diagnosis instructions](docs/DIAGNOSE.md)
-  and the symptom, and attach its report in the [report format](docs/DIAGNOSE.md#report-format).
-- Otherwise, attach what happened, the command and settings, and the end of the engine's log.
+- Attach what happened, the command and settings, and the end of the engine's log.
   The log's path is the `log` in the settings of the model in use.
 
 ### The speed

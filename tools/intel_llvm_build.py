@@ -516,7 +516,7 @@ def build(tag: str, keep_build: bool, contrib: bool, jobs: int | None = None,
 
 
 # ---- the SYCL runtime for Windows (--windows): cross-built here with clang-cl and lld-link, against the MSVC CRT and
-# the Windows SDK from xwin (docs/DEVTOOLS.md#windows-cross-build).  The device libraries are made with the host
+# the Windows SDK from xwin (tools/package/windows.sh).  The device libraries are made with the host
 # toolchain's tools (contrib or free), of the same tag and patches (LIBCLC_CUSTOM_LLVM_TOOLS_BINARY_DIR; its build
 # copies in what it does not install), so no compiler is built for Windows or for this machine: only the parts a Windows
 # engine links and runs with (no Debug libraries, no clang.exe).
@@ -740,7 +740,7 @@ def build_windows(tag: str, xwin: Path, keep_build: bool, jobs: int | None,
         fail(f"the {kind} toolchain's clang lacks the x86-64 target (--windows builds for x86_64-pc-windows-msvc)",
              f"build it again: tools/intel_llvm_build.py{flag} --rebuild --tag {tag}")
     if not (xwin / "crt" / "include").is_dir():
-        fail(f"no MSVC CRT and Windows SDK in {xwin}", "xwin's splat: docs/DEVTOOLS.md#windows-cross-build, or --xwin")
+        fail(f"no MSVC CRT and Windows SDK in {xwin}", "xwin's splat: pass --xwin to fetch or point to the SDK")
     prepare_source(tag)
     cuda = fetch_win_cuda(OUT / "cuda") if use_contrib else None
     hip = win_hip(OUT / "hip") if "hip" in rec.get("backends", []) else None

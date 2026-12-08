@@ -18,7 +18,7 @@ What the first run does (each step is skipped when it is already done):
      disk space
   2. asks the questions
   3. installs the Python packages it needs into .venv (numpy, jinja2, ...)
-  4. compiles the Strata engine for the GPU with a SYCL compiler (see docs/XE.md) with its image generator and its
+  4. compiles the Strata engine for the GPU with a SYCL compiler (see docs/BUILD.md) with its image generator and its
      vision encoder (the picture reader, on the GPU or the CPU)
   5. downloads the model from Hugging Face (resumable), and the vision encoder if you want images
   6. prepares the model for Strata and fetches the MTP draft layer (~5 GB, from the original Qwen checkpoint)
@@ -7868,8 +7868,8 @@ def contrib_compiler(a, st: dict) -> tuple:
 
 
 def choose_compiler(a, gpu: dict) -> dict:
-    """The SYCL compiler the engine is built with, for the build mode (--license; the order in docs/XE.md, "The SYCL
-    compiler").  The mode, --intel-llvm DIR and an accepted build without XMX are kept in the settings for the next
+    """The SYCL compiler the engine is built with, for the build mode (--license; see docs/BUILD.md).
+    The mode, --intel-llvm DIR and an accepted build without XMX are kept in the settings for the next
     runs."""
     st = load_settings()
     mode = license_mode(a)
@@ -7973,7 +7973,7 @@ def check_build_tools(comp: dict) -> None:
     if shutil.which("g++") is None:
         missing.append(tool_pkg("g++"))
     if missing:
-        fail("missing: " + ", ".join(missing), "install them, then run it again (docs/XE.md lists the packages)")
+        fail("missing: " + ", ".join(missing), "install them, then run it again (docs/BUILD.md#packages)")
 
 
 def cmake_build(src, bdir, target, defs, env=None):

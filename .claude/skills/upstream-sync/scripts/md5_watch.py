@@ -25,8 +25,8 @@ to run is one the watch cannot read alone), LOGITS (1: keep the dumps, 32 MB a c
 the cells with their answers fixed (XESTRATA_NO_BLAS=1 and XESTRATA_EXACT=1 in every cell; Qwen3.8 also --spec-window
 min-p --spec-min-p 0 --suffix-draft 0):
 the dense products' own/library choice and the verify windows' sizes are measured per start and move the answer's last
-bits, and so does the prompt's CPU share where the experts' rows are not in the fixed-point sums (docs/XE.md, "Why
-outputs change from run to run").  --dry-run: print the commands and the image configs instead
+bits, and so does the prompt's CPU share where the experts' rows are not in the fixed-point sums.  --dry-run: print the
+commands and the image configs instead
 of running them.
 
 OUT/md5.json (the rows), OUT/md5.txt (a cell a line), OUT/meta.json (the commit, the engines, the runs' arguments) and

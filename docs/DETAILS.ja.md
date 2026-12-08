@@ -76,7 +76,7 @@ API・Web 検索・MCP・画像入力・拒否除去・手元 GGUF・省 RAM・�
 
 | 症状・ログ | 原因と対処 |
 | --- | --- |
-| `IGC's GEP simplification is off` | Intel Graphics Compiler（IGC）2.27〜2.30（Ubuntu 26.04 の 2.28.4 等）で Xe2 以降 GPU の誤コンパイルを回避するため最適化を自動無効化しています（1K decode が 5〜10% 低下）。本来の速度で使うには Fedora 44 / 45、Podman（[INSTALL](INSTALL.ja.md#podman)）、または Ubuntu HWE カーネル + Intel graphics PPA を使ってください（詳細: [DEVTOOLS](DEVTOOLS.ja.md#intel-graphics-compilerigcの-gep-の簡約227230)） |
+| `IGC's GEP simplification is off` | Intel Graphics Compiler（IGC）2.27〜2.30（Ubuntu 26.04 の 2.28.4 等）で Xe2 以降 GPU の誤コンパイルを回避するため最適化を自動無効化しています（1K decode が 5〜10% 低下）。本来の速度で使うには Fedora 44 / 45、Podman（[INSTALL](INSTALL.ja.md#podman)）、または Ubuntu HWE カーネル + Intel graphics PPA を使ってください |
 | `lacks the fix of the xe driver's CVE-2026-68264` | 稼働カーネルの `xe` ドライバーに CVE-2026-68264 修正がありません。カーネルを更新して再起動してください（コンテナはホストカーネルを使うためホスト側を更新） |
 | Ubuntu 26.04 カーネル 7.0.0 ABI 40+ でクラッシュ / メモリリーク | `drm/pagemap` の不具合です。Ubuntu HWE カーネル（`linux-hwe-7.3`）、Fedora 44 / 45、または 7.0.0-38 以前を使ってください |
 | Intel GPU で VRAM 確保が拒否される | `compute-runtime` 26.22 未満（Ubuntu 26.04 既定 26.05）の不具合です。エンジンは小分け確保で自動再試行しますが、再起動が必要な場合があります。26.22 以降（Fedora 44 / 45、Podman、HWE + PPA）へ更新してください |
@@ -89,7 +89,7 @@ API・Web 検索・MCP・画像入力・拒否除去・手元 GGUF・省 RAM・�
 
 - **2 つのテキストエンジン＋共通部品**: Qwen3.8-Flash-Next 系は `src/program/generate.cpp`、その他 LLM は plain エンジン（`src/program/plain_generate.cpp` / `src/core/plain_model.cpp`）で動きますが、注意（XeFlash 共有 KV 復号）・行列積（`prefill::Gemm` / `iq_mmq` / `i8_gemm`）・行演算・QK norm / RoPE・Walsh-Hadamard 変換・KV 圧縮・VRAM 予算管理・GPU フェイルセーフは画像エンジンを含め共通です。
 - **適応型エキスパートキャッシュ**: ホットエキスパートを VRAM に常駐させ、未配置分を CPU（AVX2 / AVX-512）または PCIe 経由で処理します。学習した配置はプロファイルとして再起動後も再利用されます。
-- **ハードウェア独立性**: ベンダー名や製品名ではなく、CPUID・SYCL 行列拡張・sub-group・ローカルメモリ・VRAM 容量など実行時のデバイス報告から最適経路とタイルサイズを自動決定します（SYCL 実装詳細は [XE.ja.md](XE.ja.md)）。
+- **ハードウェア独立性**: ベンダー名や製品名ではなく、CPUID・SYCL 行列拡張・sub-group・ローカルメモリ・VRAM 容量など実行時のデバイス報告から最適経路とタイルサイズを自動決定します。
 
 ## クレジットとライセンス
 

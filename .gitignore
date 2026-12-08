@@ -44,9 +44,9 @@ launcher/.nuget/
 /third_party/main/*.zip
 /third_party/main/_unpack/
 
-# lint tools that are not in the distribution's packages (see AGENTS.md, Lints)
+# lint tools that are not in the distribution's packages (tools/lint/run.sh)
 /.lint
-# developer tools built from source (docs/DEVTOOLS.md)
+# developer tools built from source (tools/intel_llvm_build.py)
 /.tools
 .mypy_cache/
 .ruff_cache/

@@ -142,9 +142,8 @@ Building and installing from source with `./setup.sh` is in [docs/BUILD.md](docs
   avoid it).
 - **IGC 2.27-2.30 or old compute-runtime (Intel GPU):** follow `xestrata --setup` to use Fedora 44 / 45, Podman, or the
   HWE kernel with Intel's graphics PPA.
-- **More help:** see the [troubleshooting table](docs/DETAILS.md#when-something-goes-wrong),
-  [image troubleshooting](docs/IMAGE.md#when-something-goes-wrong), or the
-  [LLM-agent diagnosis guide](docs/DIAGNOSE.md).
+- **More help:** see the [troubleshooting table](docs/DETAILS.md#when-something-goes-wrong) or
+  [image troubleshooting](docs/IMAGE.md#when-something-goes-wrong).
 
 ## How it works
 
@@ -158,7 +157,7 @@ XeStrata **splits memory and compute across GPU, RAM, CPU, and SSD** so a 125B M
 - **Shared computing engine:** both text engines (Qwen3.8-Flash-Next and plain) and the image DiTs, VAEs, and upscalers
   share matrix products, attention (XeFlash), Walsh-Hadamard transforms, compressed KV, and VRAM budgeting.
 
-See [docs/DETAILS.md](docs/DETAILS.md) and [docs/XE.md](docs/XE.md) for details.
+See [docs/DETAILS.md](docs/DETAILS.md) for details.
 
 ## Documentation
 
@@ -167,7 +166,7 @@ See [docs/DETAILS.md](docs/DETAILS.md) and [docs/XE.md](docs/XE.md) for details.
 | Install & models | [INSTALL](docs/INSTALL.md) · [MODELS](docs/MODELS.md) | Three-way install guide, full model catalog |
 | Feature guides | [IMAGE](docs/IMAGE.md) · [LORA_TRAIN](docs/LORA_TRAIN.md) · [TRANSLATE](docs/TRANSLATE.md) · [LLAMA_SWAP](docs/LLAMA_SWAP.md) | Images/video/SVG, LoRA training, translation, llama-swap |
 | Advanced usage | [MULTIGPU](docs/MULTIGPU.md) · [BATCHING](docs/BATCHING.md) · [KVA](docs/KVA.md) · [DETAILS](docs/DETAILS.md) | Multi-GPU, batch slots, KVA, full API & troubleshooting reference |
-| Build & internals | [BUILD](docs/BUILD.md) · [DEVTOOLS](docs/DEVTOOLS.md) · [BENCH](docs/BENCH.md) · [DIAGNOSE](docs/DIAGNOSE.md) · [XE](docs/XE.md) | Source/OBS/Podman builds, dev tools, benchmarks, diagnosis, SYCL engine |
+| Build & internals | [BUILD](docs/BUILD.md) · [BENCH](docs/BENCH.md) | Source/OBS/Podman builds, benchmarks |
 | Contributing | [CONTRIBUTING](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) | Bug/speed reports, PR requirements, coding rules |
 
 ## License and credits
