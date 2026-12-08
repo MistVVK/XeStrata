@@ -85,4 +85,11 @@ bool onednn_dense_ex(bool bf16, bool x_t, bool w_nk, const uint16_t* X, const ui
                      int64_t N, int64_t K, int64_t batch, int64_t sx, int64_t sw, int64_t sy, int64_t ldx, int64_t ldw,
                      int64_t ldy, float beta, void* stream);
 
+/// Y [T][N] (BF16, row-major) = eltwise(scale * (X [T][K] . W [N][K]^T)), X and W BF16 row-major, through oneDNN
+/// matmul with fused post-op (`eltwise`: 0=none, 1=SiLU/swish, 2=sigmoid/logistic).  Halves output bandwidth vs
+/// FP32 Y and eliminates a separate activation pass on hyper-connection down+SiLU and up+sigmoid projections.
+/// Returns false (nothing written) where oneDNN does not take the GPU or the shape.
+bool onednn_dense_bf16_out(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+                           int eltwise, float scale, void* stream);
+
 }  // namespace strata::kernels

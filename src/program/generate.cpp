@@ -3515,6 +3515,7 @@ int main(int argc, char** argv) {
     // what binds after its cache is sized (stage_room).  A flat 1 GiB was withheld from every later stage before: B70 +
     // RTX 4070 at 10 GiB, Q2_0, the 4070 kept 1,393 MiB free after everything had loaded and its windows were captured
     const int64_t kWindowMib = 96;
+    const bool prefill_auto_req = o.prefill_auto;
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         o.prefill_chunk = 2048;
@@ -4979,6 +4980,25 @@ int main(int argc, char** argv) {
     bool kv_res_decided = false;
     strata::core::WeightTable wt;
     strata::core::MixLoader mix_loader;
+    {
+        // Pre-warm oneDNN's jit:gemm:any kernel cache on background CPU threads during model / MIX1 / expert-arena
+        // loading (no VRAM allocation or GPU execution), eliminating synchronous first-prompt compilation and
+        // preventing background JIT threads from contending with Layer 0 prefill on Intel GPUs.
+        const int64_t N = g.n_embd, D = g.hc_dim(), LR = g.hc_lr;
+        const int64_t QKV = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads;
+        const int64_t QW = g.n_head * 2 * g.head_dim, KVW = g.n_head_kv * g.head_dim;
+        const int64_t IDX_Q = g.idx_q_heads * g.idx_key_dim, IDX_K = g.idx_key_dim;
+        std::vector<strata::kernels::DenseWarmShape> shapes = {
+            {true,  LR, D},    {true,  D, LR},    {true,  g.hc, D},
+            {true,  g.n_expert, N}, {true, IDX_Q, N}, {true, IDX_K, N}, {true, IDX_Q + IDX_K, N},
+            {true,  HV, N},    {true,  2 * HV, N}, {true,  1, N},
+            {true,  D, N},     {true,  N, N},
+            {false, QKV, N},   {false, ZV, N},    {false, N, ZV},
+            {false, QW, N},    {false, KVW, N},   {false, g.n_ff, N}, {false, N, g.n_ff},
+            {false, N, N},
+        };
+        strata::kernels::onednn_dense_warm_async(shapes, {64, 512, 640, 960, 1024, 2048, 3072, 4096, 8192, 16384});
+    }
     if (is_mix) {
         size_t free_b = 0, total_b = 0;
         strata::gpu::mem_info(&free_b, &total_b);
@@ -5192,23 +5212,6 @@ int main(int argc, char** argv) {
         strata::kernels::mrope_table_set(d_mrope);
     }
     const int64_t K_model = K;
-    {
-        // Pre-warm oneDNN's jit:gemm:any kernel cache on background CPU threads during model / expert-arena loading
-        // (no VRAM allocation or GPU execution), eliminating ~180 ms of synchronous first-prompt compilation.
-        const int64_t N = g.n_embd, D = g.hc_dim(), LR = g.hc_lr;
-        const int64_t QKV = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads;
-        const int64_t QW = g.n_head * 2 * g.head_dim, KVW = g.n_head_kv * g.head_dim;
-        const int64_t IDX_Q = g.idx_q_heads * g.idx_key_dim, IDX_K = g.idx_key_dim;
-        std::vector<strata::kernels::DenseWarmShape> shapes = {
-            {true,  LR, D},    {true,  D, LR},    {true,  g.hc, D},
-            {true,  g.n_expert, N}, {true, IDX_Q, N}, {true, IDX_K, N}, {true, HV, N},
-            {true,  D, N},     {true,  N, N},
-            {false, QKV, N},   {false, ZV, N},    {false, N, ZV},
-            {false, QW, N},    {false, KVW, N},   {false, g.n_ff, N}, {false, N, g.n_ff},
-            {false, N, N},
-        };
-        strata::kernels::onednn_dense_warm_async(shapes, {64, 512, 640, 960, 1024, 2048, 3072, 4096, 16384});
-    }
     if (o.moe_top_k_core > 0) {
         std::fprintf(stderr, "xestrata generate: --moe-top-k-core %d: this model has no looped core (ignored)\n",
                      o.moe_top_k_core);
@@ -9441,13 +9444,46 @@ int main(int argc, char** argv) {
             if (borrow == nullptr && o.prefill_chunk > 256) {
                 size_t fb = 0, tb = 0;
                 if (strata::gpu::mem_info(&fb, &tb)) {
+                    const size_t eff_fb = (size_t) strata::core::counted_free(fb, start_free_b, o.vram_free_mib);
                     int64_t ch = o.prefill_chunk;
+                    if (prefill_auto_req) {
+                        const char* lm_env = strata::env_get("PREFILL_LAYER_MAJOR");
+                        const bool lm_off =
+                            lm_env != nullptr && (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
+                                                  (std::strcmp(lm_env, "auto") != 0 && std::strcmp(lm_env, "on") != 0 &&
+                                                   lm_env[0] != '\0' && std::strtol(lm_env, nullptr, 10) == 0));
+                        const bool mix_lm_overflow =
+                            !mix_loader.all_gpu_resident() &&
+                            (mix_loader.moe_cpu_bytes() >= (128ull << 20) ||
+                             (mix_loader.total_expert_count() > 0 &&
+                              (double) mix_loader.gpu_expert_count() / (double) mix_loader.total_expert_count() < 0.98));
+                        // When MIX1 overflows experts to CPU/PCIe, keep serve's chunk at 2048 so lm_prepare has VRAM
+                        // headroom to run layer-major over multi-chunk prompts (single DMA per layer per super-chunk).
+                        if (!mix_lm_overflow || lm_off) {
+                            const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
+                                                   : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                                                                            : 0ull;
+                            const uint64_t keep_auto =
+                                draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
+                            const int64_t max_ch = std::min<int64_t>(16384, std::max<int64_t>(2048, o.max_context));
+                            for (const int64_t cand : {16384, 12288, 8192, 4096, 2048}) {
+                                if (cand > max_ch || cand <= ch) continue;
+                                const uint64_t need =
+                                    strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
+                                if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
+                                    need <= eff_fb - keep_auto) {
+                                    ch = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     const uint64_t keep = 96ull << 20;
                     while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch, /*mix_mode=*/true) + keep > fb)
                         ch /= 2;
                     if (ch != o.prefill_chunk) {
                         std::fprintf(stderr,
-                                     "xestrata serve: MIX1 prefill chunk %lld -> %lld to fit free VRAM (%llu MiB)\n",
+                                     "xestrata serve: MIX1 prefill chunk %lld -> %lld (free VRAM %llu MiB)\n",
                                      (long long) o.prefill_chunk, (long long) ch, (unsigned long long) (fb >> 20));
                         o.prefill_chunk = ch;
                     }
@@ -17543,13 +17579,50 @@ int main(int argc, char** argv) {
             if (borrow == nullptr && o.prefill_chunk > 256) {
                 size_t fb = 0, tb = 0;
                 if (strata::gpu::mem_info(&fb, &tb)) {
+                    const size_t eff_fb = (size_t) strata::core::counted_free(fb, start_free_b, o.vram_free_mib);
                     int64_t ch = o.prefill_chunk;
+                    if (prefill_auto_req) {
+                        const char* lm_env = strata::env_get("PREFILL_LAYER_MAJOR");
+                        const bool lm_off =
+                            lm_env != nullptr && (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
+                                                  (std::strcmp(lm_env, "auto") != 0 && std::strcmp(lm_env, "on") != 0 &&
+                                                   lm_env[0] != '\0' && std::strtol(lm_env, nullptr, 10) == 0));
+                        const bool mix_lm_overflow =
+                            !mix_loader.all_gpu_resident() &&
+                            (mix_loader.moe_cpu_bytes() >= (128ull << 20) ||
+                             (mix_loader.total_expert_count() > 0 &&
+                              (double) mix_loader.gpu_expert_count() / (double) mix_loader.total_expert_count() < 0.98));
+                        // When MIX1 overflows experts to CPU/PCIe, only expand chunk above 2048 if the whole prompt
+                        // fits in one chunk (1 PCIe pass); otherwise keep ch=2048 to preserve VRAM for layer-major.
+                        const bool prefer_lm_headroom = mix_lm_overflow && !lm_off;
+                        const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
+                                               : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                                                                        : 0ull;
+                        const uint64_t keep_auto =
+                            draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
+                        int64_t want_ch = 2048;
+                        for (const int64_t step : {2048, 4096, 8192, 12288, 16384}) {
+                            want_ch = step;
+                            if (want_ch >= (int64_t) o.tokens.size()) break;
+                        }
+                        const int64_t max_ch = std::min<int64_t>(want_ch, std::max<int64_t>(2048, o.max_context));
+                        for (const int64_t cand : {16384, 12288, 8192, 4096, 2048}) {
+                            if (cand > max_ch || cand <= ch) continue;
+                            if (prefer_lm_headroom && cand < (int64_t) o.tokens.size()) continue;
+                            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
+                            if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
+                                need <= eff_fb - keep_auto) {
+                                ch = cand;
+                                break;
+                            }
+                        }
+                    }
                     const uint64_t keep = 96ull << 20;
                     while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch, /*mix_mode=*/true) + keep > fb)
                         ch /= 2;
                     if (ch != o.prefill_chunk) {
                         std::fprintf(stderr,
-                                     "xestrata generate: MIX1 prefill chunk %lld -> %lld to fit free VRAM (%llu MiB)\n",
+                                     "xestrata generate: MIX1 prefill chunk %lld -> %lld (free VRAM %llu MiB)\n",
                                      (long long) o.prefill_chunk, (long long) ch, (unsigned long long) (fb >> 20));
                         o.prefill_chunk = ch;
                     }

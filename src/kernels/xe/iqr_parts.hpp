@@ -34,6 +34,10 @@ struct DevCtx {
     uint32_t state_bits = 16;          ///< L
     uint32_t scale_kind = 0;           ///< static_cast<uint32_t>(ScaleKind)
     uint32_t kind = 0;                 ///< static_cast<uint32_t>(Kind)
+
+    /// Direct per-(output column `col`, group `g_idx`) weight scale (`g_idx` = 256-K group for U8Group256RowBf16,
+    /// else 128-K group `kb`), including any per-row factor so no epilogue rescale is required.
+    inline float row_scale(uint32_t col, uint32_t g_idx) const noexcept;
 };
 
 inline DevCtx make_dev_ctx(const WeightDev& w) noexcept {
@@ -206,6 +210,42 @@ inline float eval_row_scale(const DevCtx& c, uint32_t r) noexcept {
     }
 }
 
+inline float DevCtx::row_scale(uint32_t col, uint32_t g_idx) const noexcept {
+    switch (static_cast<ScaleKind>(scale_kind)) {
+        case ScaleKind::RowF32: {
+            const float rs = static_cast<const float*>(scale)[col];
+            const float cf = scale2 != nullptr ? static_cast<const float*>(scale2)[g_idx] : 1.0f;
+            return rs * cf;
+        }
+        case ScaleKind::Bf16Group128: {
+            const size_t idx =
+                (kind == static_cast<uint32_t>(Kind::SignedI8))
+                    ? (static_cast<size_t>(col) * static_cast<size_t>(nkb) + static_cast<size_t>(g_idx))
+                    : ((static_cast<size_t>(col >> 4) * static_cast<size_t>(nkb) + static_cast<size_t>(g_idx)) * 16u +
+                       static_cast<size_t>(col & 15u));
+            return dev_f32_from_bf16(static_cast<const uint16_t*>(scale)[idx]);
+        }
+        case ScaleKind::E4m3Group128TensorF32:
+        case ScaleKind::E4m3Group128RowF32: {
+            const size_t idx =
+                (static_cast<size_t>(col >> 4) * static_cast<size_t>(nkb) + static_cast<size_t>(g_idx)) * 16u +
+                static_cast<size_t>(col & 15u);
+            const uint8_t e = static_cast<const uint8_t*>(scale)[idx];
+            const float s2 = static_cast<const float*>(
+                scale2)[scale_kind == static_cast<uint32_t>(ScaleKind::E4m3Group128RowF32) ? col : 0u];
+            return dev_f32_from_bf16(dev_bf16_from_f32(s2 * dev_f32_from_e4m3(e)));
+        }
+        default: {
+            const uint32_t nkb256 = nkb >> 1;
+            const uint8_t s1 =
+                static_cast<const uint8_t*>(scale)[static_cast<size_t>(col) * static_cast<size_t>(nkb256) +
+                                                   static_cast<size_t>(g_idx)];
+            const float s2 = dev_f32_from_bf16(static_cast<const uint16_t*>(scale2)[col]);
+            return static_cast<float>(s1) * s2;
+        }
+    }
+}
+
 /// Coalesced load of one 16-row x 128-K unit for virtual lane `lane` (0..31).
 /// Reads `B / 2` coalesced 16-byte u32x4 loads + `(B & 1)` coalesced 8-byte u32x2 load.
 /// If `IS_TRELLIS`, also fetches the 4 continuation dwords `p[0..3]` from the unit above (`rp`).
@@ -255,10 +295,46 @@ inline RawUnit<B, IS_TRELLIS> fetch_unit(const uint32_t* w_u32, uint32_t nkb, ui
             const uint32_t* up =
                 w_u32 + (static_cast<size_t>(rp) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
                             static_cast<size_t>(kUdw);
+            if constexpr (B == 2) {
+                const u32x4 pv = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv[0];
+                r.p[1] = pv[1];
+                r.p[2] = pv[2];
+                r.p[3] = pv[3];
+            } else if constexpr (B == 3) {
+                const u32x4 pv = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv[0];
+                r.p[1] = pv[1];
+                r.p[2] = pv[3];
+                r.p[3] = up[128u + static_cast<size_t>(lane) * 2u];
+            } else if constexpr (B == 4) {
+                const u32x4 pv0 = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                const u32x4 pv1 = *reinterpret_cast<const u32x4*>(up + 128u + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv0[0];
+                r.p[1] = pv0[2];
+                r.p[2] = pv1[0];
+                r.p[3] = pv1[2];
+            } else if constexpr (B == 5) {
+                const u32x4 pv0 = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                const u32x4 pv1 = *reinterpret_cast<const u32x4*>(up + 128u + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv0[0];
+                r.p[1] = pv0[2];
+                r.p[2] = pv1[1];
+                r.p[3] = pv1[3];
+            } else if constexpr (B == 6) {
+                const u32x4 pv0 = *reinterpret_cast<const u32x4*>(up + static_cast<size_t>(lane) * 4u);
+                const u32x4 pv1 = *reinterpret_cast<const u32x4*>(up + 128u + static_cast<size_t>(lane) * 4u);
+                const u32x4 pv2 = *reinterpret_cast<const u32x4*>(up + 256u + static_cast<size_t>(lane) * 4u);
+                r.p[0] = pv0[0];
+                r.p[1] = pv0[3];
+                r.p[2] = pv1[2];
+                r.p[3] = pv2[1];
+            } else {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int pdw = (e * 16 * B) >> 5;
-                r.p[e] = up[unit_dword_index(B, static_cast<int>(lane), pdw)];
+                for (int e = 0; e < 4; ++e) {
+                    const int pdw = (e * 16 * B) >> 5;
+                    r.p[e] = up[unit_dword_index(B, static_cast<int>(lane), pdw)];
+                }
             }
         }
     }
@@ -399,6 +475,10 @@ inline void decode_scalar_unit_i8(const RawUnit<B, false>& r, const DevCtx& c, c
 /// Returns true and fills `ev` if a matrix-engine kernel handled the call, false to fall back to DP4a.
 bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y,
                   uint16_t* y_bf16, uint16_t* y_f16, int64_t ldy, bool add, void* stream, sycl::event& ev);
+
+bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs,
+                       int M, void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1,
+                       void* stream, sycl::event& ev);
 
 bool iqr_mma_logits_vocab(sycl::queue& q, const VheadDev& head, const int8_t* xh, const int8_t* xl, const float* xs,
                           int M, float* logits, int64_t ld_logits, sycl::event& ev);

@@ -6,12 +6,14 @@
 #include "strata/core/prefix_cache.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/matrix_report.hpp"
+#include "strata/platform/downgrade.hpp"
 #include "strata/platform/env.hpp"
 #include "strata/platform/replace.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -70,18 +72,45 @@ std::string escape(std::string_view s) {
     return r;
 }
 
-fs::path cache_dir() {
-    if (const char* p = env_get("TUNE_CACHE_DIR"); p && *p) return fs::path(std::u8string(p, p + std::strlen(p)));
-    if (const char* p = env_get("CACHE_DIR"); p && *p) return fs::path(std::u8string(p, p + std::strlen(p))) / "tune";
+struct CacheDirCandidate {
+    fs::path path;
+    bool is_tmp = false;
+};
+
+std::vector<CacheDirCandidate> cache_dir_candidates() {
+    if (const char* p = env_get("TUNE_CACHE_DIR"); p && *p) {
+        return {{fs::path(std::u8string(p, p + std::strlen(p))), false}};
+    }
+    if (const char* p = env_get("CACHE_DIR"); p && *p) {
+        return {{fs::path(std::u8string(p, p + std::strlen(p))) / "tune", false}};
+    }
+    std::vector<CacheDirCandidate> out;
 #if defined(_WIN32)
-    if (const char* p = std::getenv("LOCALAPPDATA"); p && *p) return fs::path(p) / "xestrata/cache/tune";
-    if (const char* p = std::getenv("USERPROFILE"); p && *p) return fs::path(p) / ".cache/xestrata/tune";
-    return fs::temp_directory_path() / "xestrata/cache/tune";
+    if (const char* p = std::getenv("LOCALAPPDATA"); p && *p) {
+        out.push_back({fs::path(p) / "xestrata/cache/tune", false});
+    } else if (const char* p = std::getenv("USERPROFILE"); p && *p) {
+        out.push_back({fs::path(p) / ".cache/xestrata/tune", false});
+    }
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path(ec);
+    if (!ec && !tmp.empty()) {
+        const fs::path fb = tmp / "xestrata/cache/tune";
+        if (out.empty() || out.back().path != fb) out.push_back({fb, true});
+    }
 #else
-    if (const char* p = std::getenv("XDG_CACHE_HOME"); p && *p) return fs::path(p) / "xestrata/tune";
-    if (const char* p = std::getenv("HOME"); p && *p) return fs::path(p) / ".cache/xestrata/tune";
-    return fs::path("/tmp") / ("xestrata-" + std::to_string(getuid())) / "cache/tune";
+    if (const char* p = std::getenv("XDG_CACHE_HOME"); p && *p) {
+        out.push_back({fs::path(p) / "xestrata/tune", false});
+    } else if (const char* p = std::getenv("HOME"); p && *p) {
+        out.push_back({fs::path(p) / ".cache/xestrata/tune", false});
+    }
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec);
+    if (ec || tmp.empty()) tmp = "/tmp";
+    // Private per-UID fallback when $HOME/.cache is read-only or root-owned (e.g. inside containers).
+    const fs::path fb = tmp / ("xestrata-" + std::to_string(geteuid())) / "cache/tune";
+    if (out.empty() || out.back().path != fb) out.push_back({fb, true});
 #endif
+    return out;
 }
 
 // Observe the loaded modules, not the first file a new library search would find. Installations can have several
@@ -402,11 +431,16 @@ bool write_entries(const fs::path& tmp, const fs::path& dst, std::string_view en
 }
 
 void warn_once() noexcept {
-    static const bool warned = [] {
-        std::fputs("xestrata: tuning cache unavailable; continuing with online choices\n", stderr);
-        return true;
-    }();
-    (void) warned;
+    try {
+        platform::downgrade("tune_cache.unavailable", "tuning cache unavailable; continuing with online choices");
+    } catch (...) {
+        static const bool warned = [] {
+            std::fputs("xestrata: downgrade tune_cache.unavailable: tuning cache unavailable; continuing with online choices\n",
+                       stderr);
+            return true;
+        }();
+        (void) warned;
+    }
 }
 
 }  // namespace
@@ -478,21 +512,37 @@ TuneCache::TuneCache(sycl::queue& q, uint64_t scratch_mib, uint64_t ws_mib) noex
         const auto env = fingerprint(q, scratch_mib, ws_mib);
         if (env.size() + 4 > kMaxLine) return;
         const auto leaf = "tune-v" + std::to_string(kFormatVersion) + "-" + hex64(fnv(env)) + ".cache";
-        const auto dir = cache_dir();
-        const auto path = dir / leaf;
+        const auto candidates = cache_dir_candidates();
         static std::mutex mu;
         static std::map<std::pair<fs::path, std::string>, std::shared_ptr<Store>> stores;
         std::lock_guard<std::mutex> guard(mu);
-        const auto key = std::make_pair(path, env);
-        if (const auto it = stores.find(key); it != stores.end()) { store_ = it->second; return; }
-        std::string error;
-        if (!ensure_secure_cache_dir(dir, error) && !ensure_secure_cache_dir(dir, error)) { warn_once(); return; }
+        fs::path dir;
+        bool used_tmp = false;
+        for (const auto& cand : candidates) {
+            const auto key = std::make_pair(cand.path / leaf, env);
+            if (const auto it = stores.find(key); it != stores.end()) { store_ = it->second; return; }
+            std::string error;
+            if (!ensure_secure_cache_dir(cand.path, error) && !ensure_secure_cache_dir(cand.path, error)) continue;
 #if !defined(_WIN32)
-        struct stat st{};
-        if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077)) {
-            warn_once(); return;
-        }
+            struct stat st{};
+            if (lstat(cand.path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+                (st.st_mode & 0077)) {
+                continue;
+            }
 #endif
+            dir = cand.path;
+            used_tmp = cand.is_tmp;
+            break;
+        }
+        if (dir.empty()) { warn_once(); return; }
+        if (used_tmp) {
+            platform::downgrade("tune_cache.tmp_fallback",
+                                "tuning cache fell back to temporary directory " + utf8_path(dir) +
+                                    " (may use RAM/tmpfs); make the default cache directory writable or set "
+                                    "XESTRATA_TUNE_CACHE_DIR to a disk path");
+        }
+        const auto path = dir / leaf;
+        const auto key = std::make_pair(path, env);
         auto store = std::make_shared<Store>();
         store->path = path;
         store->env = env;

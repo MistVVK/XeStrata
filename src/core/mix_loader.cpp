@@ -855,7 +855,6 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                 }
                 if (du.aux_bytes > 0) {
                     du.aux_off = off;
-                    off += align_up(du.aux_bytes);
                 }
                 continue;
             }
@@ -956,7 +955,11 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                                 hbase + du.scale_off, du.scale_bytes,
                                 du.scale2_bytes ? (hbase + du.scale2_off) : nullptr, du.scale2_bytes,
                                 du.aux_bytes ? (hbase + du.aux_off) : nullptr, du.aux_bytes, &rerr)) {
-            err = path + ": repack " + du.dst_name + ": " + rerr;
+            err = path;
+            err += ": repack ";
+            err += du.dst_name;
+            err += ": ";
+            err += rerr;
             release_all();
             return false;
         }
@@ -986,7 +989,12 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                                     sbase + du.scale_off, du.scale_bytes,
                                     du.scale2_bytes ? (sbase + du.scale2_off) : nullptr, du.scale2_bytes,
                                     du.aux_bytes ? (sbase + du.aux_off) : nullptr, du.aux_bytes, &rerr)) {
-                record_err(path + ": repack " + du.dst_name + ": " + rerr);
+                std::string msg = path;
+                msg += ": repack ";
+                msg += du.dst_name;
+                msg += ": ";
+                msg += rerr;
+                record_err(msg);
                 return false;
             }
             return true;
@@ -1050,6 +1058,39 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         return false;
     }
 
+    // Pre-compile oneDNN group-scaled INT8 matmul kernels on background CPU threads (zero VRAM / GPU exec)
+    // during the MoE expert unpack/upload phase so the very first prompt avoids synchronous JIT stalls and
+    // driver-lock contention on Intel GPUs.
+    {
+        std::set<std::tuple<int, int64_t, int64_t, int64_t>> seen;
+        std::vector<strata::kernels::I8GroupWarmShape> warm_shapes;
+        auto add_warm = [&](int out_kind, int64_t n, int64_t k, int64_t gk) {
+            if (seen.emplace(out_kind, n, k, gk).second) {
+                warm_shapes.push_back({out_kind, n, k, gk, false});
+            }
+        };
+        for (const auto& dw : dense_weights_) {
+            if (dw.rows <= 0 || dw.cols <= 0 || (dw.cols % iqr::kBlockK) != 0) continue;
+            if (dw.rows == n_vocab_) continue;  // lm_head uses LogitsI8Kernel, not prefill group-128 matmul
+            const int64_t gk = (dw.form.scale == iqr::ScaleKind::U8Group256RowBf16) ? 256 : iqr::kBlockK;
+            add_warm(0, dw.rows, dw.cols, gk);
+            if (dw.rows == g_.n_embd &&
+                (dw.cols == g_.n_ff || dw.cols == g_.ssm_value_dim || dw.cols == g_.n_head * g_.head_dim)) {
+                add_warm(1, dw.rows, dw.cols, gk);  // BF16 shared-expert / GDN / QSA output projections
+            }
+            if (dw.rows == g_.n_head * 2 * g_.head_dim && dw.cols == g_.n_embd) {
+                add_warm(1, dw.rows, dw.cols, gk);  // BF16 QSA attn_q (query+gate) projection
+            }
+            if ((dw.rows == g_.ssm_conv_channels || dw.rows == g_.ssm_value_dim) && dw.cols == g_.n_embd) {
+                add_warm(1, dw.rows, dw.cols, gk);  // BF16 GDN qkv / z projections
+                add_warm(1, g_.ssm_conv_channels + g_.ssm_value_dim, g_.n_embd, gk);
+            }
+        }
+        if (!warm_shapes.empty()) {
+            strata::kernels::onednn_i8_group_warm_async(warm_shapes, {2048, 8192, 10240, 12288}, nullptr);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // 3. Plan MoE expert residency (profile-ordered VRAM + automatic CPU overflow).
     // -------------------------------------------------------------------------
@@ -1091,12 +1132,24 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             int gr = 0, gc = 0, dr = 0, dc = 0;
             std::string perr;
             if (!iqr::extract_canonical_planes(rd, ge, gf, gr, gc, em.gu_planes, &perr)) {
-                err = path + ": L" + std::to_string(l) + " E" + std::to_string(e) + " GU: " + perr;
+                err = path;
+                err += ": L";
+                err += std::to_string(l);
+                err += " E";
+                err += std::to_string(e);
+                err += " GU: ";
+                err += perr;
                 release_all();
                 return false;
             }
             if (!iqr::extract_canonical_planes(rd, de, df, dr, dc, em.dn_planes, &perr)) {
-                err = path + ": L" + std::to_string(l) + " E" + std::to_string(e) + " DN: " + perr;
+                err = path;
+                err += ": L";
+                err += std::to_string(l);
+                err += " E";
+                err += std::to_string(e);
+                err += " DN: ";
+                err += perr;
                 release_all();
                 return false;
             }
@@ -1205,7 +1258,6 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             const uint64_t slab_need = align_up(max_layer_cpu_bytes);
             if (gpu_total + slab_need <= moe_budget_total) break;
             if (slab_need >= moe_budget_total) {
-                gpu_cap = 0;
                 plan_placement(0);
                 break;
             }
@@ -1280,8 +1332,14 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                                         &rerr) ||
                 !iqr::repack_expert_mat(em.dn_lay, em.dn_planes, moe_cpu_base + em.dn_off, em.dn_lay.total_bytes,
                                         &rerr)) {
-                record_err(path + ": CPU repack L" + std::to_string(em.layer) + " E" + std::to_string(em.expert) +
-                           ": " + rerr);
+                std::string msg = path;
+                msg += ": CPU repack L";
+                msg += std::to_string(em.layer);
+                msg += " E";
+                msg += std::to_string(em.expert);
+                msg += ": ";
+                msg += rerr;
+                record_err(msg);
                 return false;
             }
             return true;
@@ -1351,8 +1409,14 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                                             em.gu_lay.total_bytes, &rerr) ||
                     !iqr::repack_expert_mat(em.dn_lay, em.dn_planes, stage_base + (em.dn_off - s0),
                                             em.dn_lay.total_bytes, &rerr)) {
-                    record_err(path + ": GPU repack L" + std::to_string(em.layer) + " E" + std::to_string(em.expert) +
-                               ": " + rerr);
+                    std::string msg = path;
+                    msg += ": GPU repack L";
+                    msg += std::to_string(em.layer);
+                    msg += " E";
+                    msg += std::to_string(em.expert);
+                    msg += ": ";
+                    msg += rerr;
+                    record_err(msg);
                     return false;
                 }
                 return true;
@@ -1621,23 +1685,6 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     // unlike GGUF's tiled modulo pairing.
     strata::kernels::gdn_set_grouped_heads(true);
 
-    // Pre-compile oneDNN group-scaled INT8 matmul kernels on background CPU threads (zero VRAM / GPU exec)
-    // so the very first prompt avoids synchronous JIT stalls on Intel GPUs.
-    {
-        std::set<std::tuple<int64_t, int64_t, int64_t>> seen;
-        std::vector<strata::kernels::I8GroupWarmShape> warm_shapes;
-        for (const auto& dw : dense_weights_) {
-            if (dw.rows <= 0 || dw.cols <= 0 || (dw.cols % iqr::kBlockK) != 0) continue;
-            if (dw.rows == n_vocab_) continue;  // lm_head uses LogitsI8Kernel, not prefill group-128 matmul
-            const int64_t gk = (dw.form.scale == iqr::ScaleKind::U8Group256RowBf16) ? 256 : iqr::kBlockK;
-            if (seen.emplace(dw.rows, dw.cols, gk).second) {
-                warm_shapes.push_back({0, dw.rows, dw.cols, gk, false});
-            }
-        }
-        if (!warm_shapes.empty()) {
-            strata::kernels::onednn_i8_group_warm_async(warm_shapes, {2048}, nullptr);
-        }
-    }
     loaded_ = true;
     return true;
 }
@@ -1724,7 +1771,7 @@ bool MixLoader::ensure_decode_host_pin(size_t n_slots, size_t x_elems, size_t T)
         decode_host_pin_ = nullptr;
         decode_host_pin_bytes_ = 0;
     }
-    const size_t alloc_sz = std::max<size_t>(need, 512u * 1024u);
+    const size_t alloc_sz = std::max<size_t>(need, size_t{512} * 1024u);
     if (!strata::gpu::alloc_host(&decode_host_pin_, alloc_sz)) {
         decode_host_pin_ = nullptr;
         decode_host_pin_bytes_ = 0;
@@ -1768,7 +1815,9 @@ void MixLoader::reset_prefetch(void* compute_stream) noexcept {
 bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_dev, const float* weights_dev, int64_t T,
                         int64_t top_k, float* out_f32, const float* shared_f32, const float* shared_gate_f32,
                         void* stream, std::string& err, void* ext_scratch, size_t ext_scratch_bytes,
-                        const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256) {
+                        const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256,
+                        strata::kernels::iqr::MoeDeferredCombine* deferred_out, bool add_to_out) {
+    if (deferred_out != nullptr) *deferred_out = {};
     if (!loaded_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size()) {
         err = "mix loader: invalid layer for run_moe";
         return false;
@@ -1846,18 +1895,21 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                     }
                     if (!pf_scratch && (!lay.has_cpu || slab != nullptr)) {
                         if (ext_scratch != nullptr && ext_scratch_bytes > 0) {
-                            while (step > 64) {
-                                const size_t sub_need = iqr::moe_ffn_scratch_bytes(
-                                    static_cast<int>(step), static_cast<int>(top_k), static_cast<int>(g_.n_expert),
-                                    static_cast<int>(g_.n_embd), static_cast<int>(g_.n_ff), /*has_gate=*/true,
-                                    /*bf16_io=*/false, iqr::ActScaleMode::Group128);
-                                if (sub_need <= ext_scratch_bytes) break;
-                                step /= 2;
-                            }
-                            if (iqr::moe_ffn_scratch_bytes(static_cast<int>(step), static_cast<int>(top_k),
-                                                           static_cast<int>(g_.n_expert), static_cast<int>(g_.n_embd),
-                                                           static_cast<int>(g_.n_ff), true, false,
-                                                           iqr::ActScaleMode::Group128) <= ext_scratch_bytes) {
+                            const auto need_for = [&](int64_t s) {
+                                return iqr::moe_ffn_scratch_bytes(static_cast<int>(s), static_cast<int>(top_k),
+                                                                  static_cast<int>(g_.n_expert),
+                                                                  static_cast<int>(g_.n_embd),
+                                                                  static_cast<int>(g_.n_ff), /*has_gate=*/true,
+                                                                  /*bf16_io=*/false, iqr::ActScaleMode::Group128);
+                            };
+                            if (need_for(64) <= ext_scratch_bytes) {
+                                int64_t lo = 64, hi = T;
+                                while (lo < hi) {
+                                    const int64_t mid = lo + (hi - lo + 1) / 2;
+                                    if (need_for(mid) <= ext_scratch_bytes) lo = mid;
+                                    else hi = mid - 1;
+                                }
+                                step = (lo >= 128 && lo < T) ? (lo & ~int64_t{63}) : lo;
                                 pf_scratch = ext_scratch;
                             }
                         }
@@ -1932,6 +1984,11 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                     (lay.gpu_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) ==
                         (lay.stream_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16);
 
+                iqr::MoeDeferredCombine* const def_ptr =
+                    (deferred_out != nullptr && !add_to_out && !want_stream && lay.has_gpu && !lay.has_cpu && step >= T)
+                        ? deferred_out
+                        : nullptr;
+                const bool stream_add = lay.has_gpu || add_to_out;
                 for (int64_t t0 = 0; t0 < T; t0 += step) {
                     const int64_t tc = std::min(step, T - t0);
                     const float* x_sub = x_f32 + t0 * N;
@@ -1946,13 +2003,13 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                                 lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
                                 static_cast<int>(lay.gpu_dn.size()), pre_xq + t0 * N, pre_xs + t0 * pre_ngrp, ids_sub,
                                 w_sub, static_cast<int>(tc), static_cast<int>(top_k), act, out_sub, N, pf_scratch,
-                                stream, sh_sub, sg_sub, /*add_out=*/false, gpu_live, nullptr);
+                                stream, sh_sub, sg_sub, /*add_out=*/add_to_out, gpu_live, nullptr, def_ptr);
                         } else {
                             iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()),
                                                lay.gpu_dn.data(), static_cast<int>(lay.gpu_dn.size()), x_sub, N,
                                                ids_sub, w_sub, static_cast<int>(tc), static_cast<int>(top_k), act,
-                                               out_sub, N, pf_scratch, stream, sh_sub, sg_sub, /*add_out=*/false,
-                                               gpu_live, nullptr);
+                                               out_sub, N, pf_scratch, stream, sh_sub, sg_sub, /*add_out=*/add_to_out,
+                                               gpu_live, nullptr, def_ptr);
                         }
                     }
                     if (want_stream) {
@@ -1966,7 +2023,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                                 static_cast<int>(lay.stream_dn.size()), pre_xq + t0 * N, pre_xs + t0 * pre_ngrp,
                                 ids_sub, w_sub, static_cast<int>(tc), static_cast<int>(top_k), act, out_sub, N,
                                 pf_scratch, stream, lay.has_gpu ? nullptr : sh_sub, lay.has_gpu ? nullptr : sg_sub,
-                                /*add_out=*/lay.has_gpu, lay.stream_live_res_slot, nullptr);
+                                /*add_out=*/stream_add, lay.stream_live_res_slot, nullptr);
                         } else if (share_xq) {
                             const auto* xq_cached = static_cast<const int8_t*>(pf_scratch);
                             const auto* xs_cached = reinterpret_cast<const float*>(
@@ -1982,7 +2039,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                                                lay.stream_dn.data(), static_cast<int>(lay.stream_dn.size()), x_sub, N,
                                                ids_sub, w_sub, static_cast<int>(tc), static_cast<int>(top_k), act,
                                                out_sub, N, pf_scratch, stream, lay.has_gpu ? nullptr : sh_sub,
-                                               lay.has_gpu ? nullptr : sg_sub, /*add_out=*/lay.has_gpu,
+                                               lay.has_gpu ? nullptr : sg_sub, /*add_out=*/stream_add,
                                                lay.stream_live_res_slot, nullptr);
                         }
                     }
@@ -2017,7 +2074,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
         const float* cpu_shared_gate = nullptr;
 
         if (lay.has_cpu) {
-            if (ensure_decode_host_pin(n_slots, x_elems, static_cast<size_t>(T))) {
+            if (ensure_decode_host_pin(n_slots, x_elems, static_cast<size_t>(T)) && decode_host_pin_ != nullptr) {
                 const size_t slot_bytes = align_up(n_slots * sizeof(int32_t)) + align_up(n_slots * sizeof(float)) +
                                           align_up(x_elems * sizeof(float)) + align_up(x_elems * sizeof(float)) +
                                           align_up(static_cast<size_t>(T) * sizeof(float)) +
@@ -2083,7 +2140,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
             iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
                                static_cast<int>(lay.gpu_dn.size()), x_f32, N, ids_dev, weights_dev,
                                static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_, stream,
-                               shared_f32, shared_gate_f32, /*add_out=*/false, gpu_live, nullptr);
+                               shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live, nullptr);
         }
 
         if (lay.has_cpu) {
@@ -2096,8 +2153,8 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                 err = std::string("mix loader: sync CPU overflow stream failed: ") + strata::gpu::last_error();
                 return false;
             }
-            bool any_cpu = !lay.has_gpu;
-            if (!any_cpu) {
+            bool any_cpu = !lay.has_gpu && (!add_to_out || shared_f32 != nullptr);
+            if (!any_cpu && p_ids != nullptr) {
                 for (size_t s = 0; s < n_slots; ++s) {
                     const int32_t eid = p_ids[s];
                     if (eid >= 0 && eid < g_.n_expert && !lay.is_gpu_res[static_cast<size_t>(eid)]) {
@@ -2106,13 +2163,13 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                     }
                 }
             }
-            if (any_cpu) {
+            if (any_cpu && p_cpu_out != nullptr) {
                 std::memset(p_cpu_out, 0, x_elems * sizeof(float));
                 iqr::cpu::moe_ffn_multi(lay.cpu_gu.data(), static_cast<int>(lay.cpu_gu.size()), lay.cpu_dn.data(),
                                         static_cast<int>(lay.cpu_dn.size()), p_x, N, p_ids, p_w, static_cast<int>(T),
                                         static_cast<int>(top_k), act, p_cpu_out, N, cpu_shared, cpu_shared_gate,
                                         /*add_out=*/false, lay.cpu_live_res_slot.data(), nullptr);
-                if (!lay.has_gpu) {
+                if (!lay.has_gpu && !add_to_out) {
                     if (!strata::gpu::copy_async(out_f32, p_cpu_out, x_elems * sizeof(float), stream)) {
                         err = std::string("mix loader: upload CPU-only MoE output failed: ") +
                               strata::gpu::last_error();

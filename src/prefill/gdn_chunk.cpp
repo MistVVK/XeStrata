@@ -102,7 +102,25 @@ template<typename T, typename U>
 #if STRATA_NV_MMA
 namespace nv = kernels::xe::nv;
 
-// Four 8 x 8 tiles of 16-bit values loaded transposed out of shared memory (for K[CK][KP] -> B col-major of K^T)
+// Pack two FP32 values into packed f16x2 (lo in bits 15:0, hi in bits 31:16) with a single PTX cvt
+inline uint32_t pack_h2_f32(float lo, float hi) {
+    uint32_t r;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(lo), "f"(hi));
+    return r;
+}
+
+inline void split_pack_h2_nv(float v0, float v1, uint32_t& hi, uint32_t* lo) {
+    hi = pack_h2_f32(v0, v1);
+    if (lo != nullptr) {
+        const auto h2 = sycl::bit_cast<sycl::vec<half, 2>>(hi);
+        *lo = pack_h2_f32(v0 - (float) h2[0], v1 - (float) h2[1]);
+    }
+}
+
+// XOR-swizzled index into a [CK_TC][S] half shared-memory buffer (16B-aligned 8-half chunks, zero bank conflicts)
+inline size_t nv_k_idx(int t, int r) { return (size_t) t * S + (size_t) (r ^ ((t & 7) << 3)); }
+
+// Four 8 x 8 tiles of 16-bit values loaded transposed out of shared memory (for K[CK][S] -> B col-major of K^T)
 inline void ldsm4_trans(uint32_t (&r)[4], uint32_t addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
@@ -112,10 +130,10 @@ inline void ldsm4_trans(uint32_t (&r)[4], uint32_t addr) {
 // (hi, optional lo) in registers: mma.sync's C (16 x 16) and A (16 x 16) share identical per-lane coordinates.
 template<typename F>
 inline void acc_to_nv_a(const float (&c)[2][4], uint32_t (&ahi)[4], uint32_t* a_lo, F&& f) {
-    split_pack_h2(f(c[0][0], 0, 0), f(c[0][1], 0, 1), ahi[0], a_lo ? &a_lo[0] : nullptr);
-    split_pack_h2(f(c[0][2], 0, 2), f(c[0][3], 0, 3), ahi[1], a_lo ? &a_lo[1] : nullptr);
-    split_pack_h2(f(c[1][0], 1, 0), f(c[1][1], 1, 1), ahi[2], a_lo ? &a_lo[2] : nullptr);
-    split_pack_h2(f(c[1][2], 1, 2), f(c[1][3], 1, 3), ahi[3], a_lo ? &a_lo[3] : nullptr);
+    split_pack_h2_nv(f(c[0][0], 0, 0), f(c[0][1], 0, 1), ahi[0], a_lo ? &a_lo[0] : nullptr);
+    split_pack_h2_nv(f(c[0][2], 0, 2), f(c[0][3], 0, 3), ahi[1], a_lo ? &a_lo[1] : nullptr);
+    split_pack_h2_nv(f(c[1][0], 1, 0), f(c[1][1], 1, 1), ahi[2], a_lo ? &a_lo[2] : nullptr);
+    split_pack_h2_nv(f(c[1][2], 1, 2), f(c[1][3], 1, 3), ahi[3], a_lo ? &a_lo[3] : nullptr);
 }
 
 // A (16 x 16) * B (16 x 16, passed as two 16 x 8 col-major B tiles in b[0..1] and b[2..3]) -> acc[2][4]
@@ -310,7 +328,8 @@ struct GdnChunkPrep {
                 tc[t] = v;
                 const half hi = half(v);
                 tv[t * CK + c] = hi;
-                tv[CK * CK + t * CK + c] = half(v - (float) hi);   // the lo of the state update's pair
+                tv[CK * CK + t * CK + c] =
+                    half(v - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(hi)));   // the lo of the state update's pair
             }
         }
     }
@@ -473,6 +492,7 @@ struct GdnChunkScan {
     float* y;
     uint16_t* y16;
     const float* z;
+    const uint16_t* z_bf16;
     int64_t z_ld_elems;
     const float* gamma;
     float eps;
@@ -524,7 +544,9 @@ struct GdnChunkScan {
             }
             pre.q[n] = xq.template convert<half>();
             pre.k[n] = xk.template convert<half>();
-            pre.klo[n] = (xk - pre.k[n].template convert<float>()).template convert<half>();
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                pre.klo[n][e] = half(xk[e] - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(pre.k[n][e])));
         }
 #pragma unroll
         for (int n = 0; n < NV; ++n) {
@@ -602,7 +624,10 @@ struct GdnChunkScan {
             }
             const auto qh4 = xq.template convert<half>();
             const auto kh4 = xk.template convert<half>();
-            const auto kl4 = (xk - kh4.template convert<float>()).template convert<half>();
+            sycl::vec<half, 4> kl4;
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                kl4[e] = half(xk[e] - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(kh4[e])));
             qh4.store(0, at(lh, O_SQ + (size_t) (t * KP + r)));
             kh4.store(0, at(lh, O_SK + (size_t) (t * KP + r)));
 #pragma unroll
@@ -674,7 +699,9 @@ struct GdnChunkScan {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int t = 8 * hi + e;
-                    zv[e] = t < n ? z[(size_t) (tb + t) * z_ld_elems + (size_t) vh * S + (size_t) col] : 0.0f;
+                    const size_t zidx = (size_t) (tb + t) * z_ld_elems + (size_t) vh * S + (size_t) col;
+                    zv[e] = t < n ? (z_bf16 != nullptr ? sycl::bit_cast<float>((uint32_t) z_bf16[zidx] << 16) : z[zidx])
+                                  : 0.0f;
                 }
             }
             // (a) X = K S0 and Q S0, the state as FP16 hi/lo B tiles
@@ -828,7 +855,8 @@ struct GdnChunkScan {
                             const half hi = half(v);
                             const int rr = jj * TM + cr_of(i), cc = cc_of(i);
                             lh[o_s + (size_t) (rr * SP + cc)] = hi;
-                            lh[o_s + (size_t) (TK * SP) + (size_t) (rr * SP + cc)] = half(v - (float) hi);
+                            lh[o_s + (size_t) (TK * SP) + (size_t) (rr * SP + cc)] =
+                                half(v - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(hi)));
                         });
                     sycl::group_barrier(sg);
                     Ops::load(sg, bhi, at(lh, o_s), SP);
@@ -853,7 +881,8 @@ struct GdnChunkScan {
                                          (lf[O_SV + (size_t) (t * VP + g * TN + cc)] - lf[O_SE + (size_t) t] * v);
                         const half hi = half(yv);
                         lh[o_y0 + (size_t) (t * SP + cc)] = hi;
-                        lh[o_y1 + (size_t) (t * SP + cc)] = half(yv - (float) hi);
+                        lh[o_y1 + (size_t) (t * SP + cc)] =
+                            half(yv - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(hi)));
                     });
             }
             sycl::group_barrier(sg);
@@ -909,7 +938,8 @@ struct GdnChunkScan {
                     const float fd = v * lf[O_SF + (size_t) t];
                     const half hi = half(fd);
                     lh[o_y0 + (size_t) (t * SP + cc)] = hi;
-                    lh[o_y1 + (size_t) (t * SP + cc)] = half(fd - (float) hi);
+                    lh[o_y1 + (size_t) (t * SP + cc)] =
+                        half(fd - kernels::f32_from_f16(sycl::bit_cast<uint16_t>(hi)));
                 });
             sycl::group_barrier(sg);   // f D written; D hi's loads done
             // (g) S = e_L S + K^T (f D) = e_L S + K hi^T f D hi + K hi^T f D lo + K lo^T f D hi
@@ -945,7 +975,9 @@ struct GdnChunkScan {
 #pragma unroll
                     for (int k = 0; k < S / SG; ++k) {
                         const int col = lane + k * SG;
-                        const float zv = z[(size_t) (tb + t) * z_ld_elems + (size_t) vh * S + col];
+                        const size_t zidx = (size_t) (tb + t) * z_ld_elems + (size_t) vh * S + col;
+                        const float zv =
+                            z_bf16 != nullptr ? sycl::bit_cast<float>((uint32_t) z_bf16[zidx] << 16) : z[zidx];
                         const float zg = silu ? zv * sigm(zv) : sigm(zv);
                         y16[row + (size_t) col] = kernels::f16_gpu::f16_from_f32(o[k] * rs * gamma[col] * zg);
                     }
@@ -971,9 +1003,12 @@ struct GdnChunkScan {
 // 2x2 blocks of CK_TC=32, followed by a full-warp 32-lane prefix sum and 32-column forward substitution for T.
 template<int HK, int HV>
 struct GdnChunkPrepNv {
-    static constexpr int C = 2 * HK * S + HV * S, VPK = HV / HK, NT = 32 * VPK;
-    static constexpr size_t O_A = 0, O_G = (size_t) VPK * CK_TC * CK_TC, O_B = O_G + (size_t) VPK * CK_TC,
-                            LOCAL = O_B + (size_t) VPK * CK_TC;   // floats (~13 KiB for VPK=3)
+    static constexpr int C = 2 * HK * S + HV * S, VPK = HV / HK, NT = 32 * VPK, T_STRIDE = CK_TC + 1;
+    // O_RED (VPK * 48 * 32 floats) aliases O_A + O_T before forward substitution (disjoint from O_G / O_B).
+    static constexpr size_t O_A = 0, O_T = (size_t) VPK * CK_TC * CK_TC,
+                            O_G = O_T + (size_t) VPK * CK_TC * T_STRIDE, O_B = O_G + (size_t) VPK * CK_TC,
+                            LOCAL = O_B + (size_t) VPK * CK_TC;   // floats (~17 KiB VPK=2, ~26 KiB VPK=3)
+    static_assert(O_G >= (size_t) VPK * 48 * 32, "Gram reduction buffer fits in O_A + O_T");
     const float* h;
     const float* gate;
     const float* beta;
@@ -1014,25 +1049,27 @@ struct GdnChunkPrepNv {
                                         : sycl::float2(0.0f);
             const sycl::float2 k11 = o1 ? *reinterpret_cast<const sycl::float2*>(p1 + (size_t) HK * S + k1)
                                         : sycl::float2(0.0f);
-            split_pack_h2(k00.x(), k00.y(), kh[0], &kl[0]);
-            split_pack_h2(k01.x(), k01.y(), kh[1], &kl[1]);
-            split_pack_h2(k10.x(), k10.y(), kh[2], &kl[2]);
-            split_pack_h2(k11.x(), k11.y(), kh[3], &kl[3]);
+            split_pack_h2_nv(k00.x(), k00.y(), kh[0], &kl[0]);
+            split_pack_h2_nv(k01.x(), k01.y(), kh[1], &kl[1]);
+            split_pack_h2_nv(k10.x(), k10.y(), kh[2], &kl[2]);
+            split_pack_h2_nv(k11.x(), k11.y(), kh[3], &kl[3]);
             const sycl::float2 q00 = o0 ? *reinterpret_cast<const sycl::float2*>(p0 + k0) : sycl::float2(0.0f);
             const sycl::float2 q01 = o1 ? *reinterpret_cast<const sycl::float2*>(p1 + k0) : sycl::float2(0.0f);
             const sycl::float2 q10 = o0 ? *reinterpret_cast<const sycl::float2*>(p0 + k1) : sycl::float2(0.0f);
             const sycl::float2 q11 = o1 ? *reinterpret_cast<const sycl::float2*>(p1 + k1) : sycl::float2(0.0f);
-            qh_f[0] = pack_h2(half(q00.x()), half(q00.y()));
-            qh_f[1] = pack_h2(half(q01.x()), half(q01.y()));
-            qh_f[2] = pack_h2(half(q10.x()), half(q10.y()));
-            qh_f[3] = pack_h2(half(q11.x()), half(q11.y()));
+            qh_f[0] = pack_h2_f32(q00.x(), q00.y());
+            qh_f[1] = pack_h2_f32(q01.x(), q01.y());
+            qh_f[2] = pack_h2_f32(q10.x(), q10.y());
+            qh_f[3] = pack_h2_f32(q11.x(), q11.y());
         };
         auto mma_sym = [&](float (&acc)[2][4], const uint32_t (&a)[4], const uint32_t (&b_as_a)[4]) {
             nv::mma_f16<false>(acc[0], a, b_as_a[0], b_as_a[2]);
             nv::mma_f16<false>(acc[1], a, b_as_a[1], b_as_a[3]);
         };
-#pragma unroll
-        for (int kk = 0; kk < S / 16; ++kk) {
+        // Cooperative split across VPK warps eliminates redundant K/Q loads & Gram MMAs for HV > HK.
+        const int kk_beg = (VPK > 1) ? (w * (S / 16)) / VPK : 0;
+        const int kk_end = (VPK > 1) ? ((w + 1) * (S / 16)) / VPK : (S / 16);
+        for (int kk = kk_beg; kk < kk_end; ++kk) {
             uint32_t kh0[4], kl0[4], qh0[4], kh1[4], kl1[4], qh1[4];
             load_frag(h00, ok00, h01, ok01, kk * 16, kh0, kl0, qh0);
             load_frag(h10, ok10, h11, ok11, kk * 16, kh1, kl1, qh1);
@@ -1066,22 +1103,62 @@ struct GdnChunkPrepNv {
             s[CK_TC + lane] = sycl::exp(gl - g);
             s[2 * CK_TC + lane] = bv;
         }
-        sycl::group_barrier(sg);
+        if constexpr (VPK > 1) {
+            auto store_red = [&](int blk, const float (&m)[2][4]) {
+#pragma unroll
+                for (int hn = 0; hn < 2; ++hn)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        lm[(size_t) ((w * 48 + blk * 8 + hn * 4 + e) * 32 + lane)] = m[hn][e];
+            };
+            store_red(0, kk00);
+            store_red(1, kk10);
+            store_red(2, kk11);
+            store_red(3, qk00);
+            store_red(4, qk10);
+            store_red(5, qk11);
+            sycl::group_barrier(it.get_group());
+            auto load_sum = [&](int blk, float (&dst)[2][4]) {
+#pragma unroll
+                for (int hn = 0; hn < 2; ++hn)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        float acc = 0.0f;
+#pragma unroll
+                        for (int pw = 0; pw < VPK; ++pw)
+                            acc += lm[(size_t) ((pw * 48 + blk * 8 + hn * 4 + e) * 32 + lane)];
+                        dst[hn][e] = acc;
+                    }
+            };
+            load_sum(0, kk00);
+            load_sum(1, kk10);
+            load_sum(2, kk11);
+            load_sum(3, qk00);
+            load_sum(4, qk10);
+            load_sum(5, qk11);
+            sycl::group_barrier(it.get_group());
+        } else {
+            sycl::group_barrier(sg);
+        }
         half* tv = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC * CK_TC);
         half* pv = tv + size_t{2} * CK_TC * CK_TC;
         auto write_blk = [&](int t_off, int i_off, const float (&kk_b)[2][4], const float (&qk_b)[2][4]) {
 #pragma unroll
             for (int hn = 0; hn < 2; ++hn) {
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const int t = t_off + gid + (e >> 1) * 8;
-                    const int i = i_off + hn * 8 + 2 * tig + (e & 1);
-                    const float egt =
-                        i <= t ? sycl::exp(lm[O_G + (size_t) (w * CK_TC + t)] - lm[O_G + (size_t) (w * CK_TC + i)])
-                               : 0.0f;
-                    lm[O_A + (size_t) ((w * CK_TC + t) * CK_TC + i)] =
-                        i < t ? lm[O_B + (size_t) (w * CK_TC + t)] * egt * kk_b[hn][e] : 0.0f;
-                    pv[t * CK_TC + i] = half(i <= t ? egt * qk_b[hn][e] : 0.0f);
+                for (int rh = 0; rh < 2; ++rh) {
+                    const int t = t_off + gid + rh * 8;
+                    const int i0 = i_off + hn * 8 + 2 * tig;
+                    const int i1 = i0 + 1;
+                    const float gt = lm[O_G + (size_t) (w * CK_TC + t)];
+                    const float bt = lm[O_B + (size_t) (w * CK_TC + t)];
+                    const float egt0 = i0 <= t ? sycl::exp(gt - lm[O_G + (size_t) (w * CK_TC + i0)]) : 0.0f;
+                    const float egt1 = i1 <= t ? sycl::exp(gt - lm[O_G + (size_t) (w * CK_TC + i1)]) : 0.0f;
+                    lm[O_A + (size_t) ((w * CK_TC + t) * CK_TC + i0)] = i0 < t ? bt * egt0 * kk_b[hn][rh * 2] : 0.0f;
+                    lm[O_A + (size_t) ((w * CK_TC + t) * CK_TC + i1)] =
+                        i1 < t ? bt * egt1 * kk_b[hn][rh * 2 + 1] : 0.0f;
+                    *reinterpret_cast<uint32_t*>(pv + t * CK_TC + i0) = pack_h2_f32(
+                        i0 <= t ? egt0 * qk_b[hn][rh * 2] : 0.0f, i1 <= t ? egt1 * qk_b[hn][rh * 2 + 1] : 0.0f);
                 }
             }
         };
@@ -1092,36 +1169,32 @@ struct GdnChunkPrepNv {
 #pragma unroll
         for (int hn = 0; hn < 2; ++hn) {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int t = gid + (e >> 1) * 8;
-                const int i = 16 + hn * 8 + 2 * tig + (e & 1);
-                lm[O_A + (size_t) ((w * CK_TC + t) * CK_TC + i)] = 0.0f;
-                pv[t * CK_TC + i] = half(0.0f);
+            for (int rh = 0; rh < 2; ++rh) {
+                const int t = gid + rh * 8;
+                const int i0 = 16 + hn * 8 + 2 * tig;
+                lm[O_A + (size_t) ((w * CK_TC + t) * CK_TC + i0)] = 0.0f;
+                lm[O_A + (size_t) ((w * CK_TC + t) * CK_TC + i0 + 1)] = 0.0f;
+                *reinterpret_cast<uint32_t*>(pv + t * CK_TC + i0) = 0u;
             }
         }
         sycl::group_barrier(sg);
-        // Full 32-lane parallel forward substitution: column c = lane of unit lower-triangular T = (I + A)^-1
+        // Full 32-lane parallel forward substitution: T stored in bank-conflict-free SMEM O_T (zero stack spill),
+        // A row broadcast via warp shuffle (zero SMEM reads of A in inner loop).
         {
             const int c = lane;
-            float tc[CK_TC];
+            const size_t t_base = O_T + (size_t) (w * CK_TC) * T_STRIDE;
             for (int t = 0; t < CK_TC; ++t) {
-                if (t < c) {
-                    tc[t] = 0.0f;
-                    tv[t * CK_TC + c] = half(0.0f);
-                    tv[CK_TC * CK_TC + t * CK_TC + c] = half(0.0f);
-                } else if (t == c) {
-                    tc[t] = 1.0f;
-                    tv[t * CK_TC + c] = half(1.0f);
-                    tv[CK_TC * CK_TC + t * CK_TC + c] = half(0.0f);
-                } else {
-                    float v = 0.0f;
-                    for (int m = c; m < t; ++m)
-                        v = sycl::fma(-lm[O_A + (size_t) ((w * CK_TC + t) * CK_TC + m)], tc[m], v);
-                    tc[t] = v;
-                    const half hval = half(v);
-                    tv[t * CK_TC + c] = hval;
-                    tv[CK_TC * CK_TC + t * CK_TC + c] = half(v - (float) hval);
+                const float a_row = lm[O_A + (size_t) ((w * CK_TC + t) * CK_TC + c)];
+                float v = 0.0f;
+                for (int m = 0; m < t; ++m) {
+                    const float a_tm = sycl::select_from_group(sg, a_row, (uint32_t) m);
+                    v = sycl::fma(-a_tm, lm[t_base + (size_t) (m * T_STRIDE + c)], v);
                 }
+                const float tv_val = (t < c) ? 0.0f : (t == c) ? 1.0f : v;
+                lm[t_base + (size_t) (t * T_STRIDE + c)] = tv_val;
+                const half hval = half(tv_val);
+                tv[t * CK_TC + c] = hval;
+                tv[CK_TC * CK_TC + t * CK_TC + c] = half(tv_val - (float) hval);
             }
         }
 #else
@@ -1132,24 +1205,27 @@ struct GdnChunkPrepNv {
 
 // Fast CK_TC=32 NVIDIA Tensor Core (sm_80+ PTX) scan: holds transposed state S^T (16 cols x 128 keys) in FP32
 // mma.sync accumulators so every intermediate (S^T, Y^T, D^T, (f D)^T) converts directly into mma.sync A fragments
-// in registers (zero per-warp shared memory round-trips and zero sub-group barriers). K, Q, T, P load via ldmatrix
-// (ldmatrix.trans for step (g) eliminates O_SKT/O_SKTL), V loads straight from global L1 (eliminates O_SV), and NORM
-// uses a 1 KiB partial sum-of-squares table O_SN (eliminates O_SO). Total shared memory stays ~33 KiB (< 48 KiB).
+// in registers. K/Q use zero-padding XOR-swizzled SMEM (saving 1.5 KiB), tp/sc/V stage via cp.async.cg overlapped
+// with K/Q FP16 conversion, and O_SV is reused for coalesced float4 y (NWI=1) or uint2 y16 (NORM) writes.
 template<int HK, int HV, int NWI, bool NORM>
 struct GdnChunkScanNv {
     static constexpr int TN = 16, SG = 32;
     static constexpr int NW = (S / TN) >> NWI, NT = NW * SG, CPW = NW * TN, NG = S / CPW;
     static constexpr int C = 2 * HK * S + HV * S, KT = S / 16, RT = S / 16, MT = CK_TC / 16;
     static constexpr int KTP_T = CK_TC;
+    static constexpr bool STAGE_V = (NWI <= 1);
+    static constexpr int SV_STRIDE = (NWI == 0) ? CPW : (CPW + 4);
     static constexpr size_t RS = (size_t) HV * S;
-    static constexpr size_t O_SK = 0, O_SKL = O_SK + (size_t) CK_TC * KP, O_SQ = O_SKL + (size_t) CK_TC * KP,
-                            O_ST = O_SQ + (size_t) CK_TC * KP, O_STL = O_ST + (size_t) CK_TC * KTP_T,
+    static constexpr size_t O_SK = 0, O_SKL = O_SK + (size_t) CK_TC * S, O_SQ = O_SKL + (size_t) CK_TC * S,
+                            O_ST = O_SQ + (size_t) CK_TC * S, O_STL = O_ST + (size_t) CK_TC * KTP_T,
                             O_SP = O_STL + (size_t) CK_TC * KTP_T, H_ALL = O_SP + (size_t) CK_TC * KTP_T;
     static constexpr size_t O_SE = 0, O_SF = O_SE + CK_TC, O_SB = O_SF + CK_TC, O_SN = O_SB + CK_TC,
-                            F_ALL = O_SN + (NORM ? (size_t) CK_TC * NW : 0);
+                            O_SV = O_SN + (NORM ? (size_t) CK_TC * NW : 0),
+                            F_ALL = O_SV + (STAGE_V ? (size_t) CK_TC * SV_STRIDE : 0);
     static constexpr size_t BYTES = H_ALL * sizeof(half) + F_ALL * sizeof(float);
-    static constexpr int K4 = CK_TC * S / 4, TP4 = 3 * CK_TC * CK_TC / 4;
+    static constexpr int K4 = CK_TC * S / 4, TP8 = 3 * CK_TC * CK_TC / 8, V4 = CK_TC * CPW / 4, SC4 = 3 * CK_TC / 4;
     static_assert(!NORM || NWI == 0, "the norm over all columns");
+    static_assert(BYTES <= 49152, "GdnChunkScanNv stays within 48 KiB default CUDA shared memory");
 
     float* state;
     const float* h;
@@ -1158,6 +1234,7 @@ struct GdnChunkScanNv {
     float* y;
     uint16_t* y16;
     const float* z;
+    const uint16_t* z_bf16;
     int64_t z_ld_elems;
     const float* gamma;
     float eps;
@@ -1182,7 +1259,8 @@ struct GdnChunkScanNv {
         const int col0 = c0 + gid, col1 = c0 + gid + 8;
         const int b_row = (lane >> 4) * 8 + (lane & 7), b_col = ((lane >> 3) & 1) * 8;
         const int tr_t = ((lane >> 3) & 1) * 8 + (lane & 7), tr_r = (lane >> 4) * 8;
-        const half* lhp = at(lh, 0).get();
+        half* lhp = at(lh, 0).get();
+        float* lfp = at(lf, 0).get();
 
         // Load S^T: st[j][hn][e] = state[r = j*16 + hn*8 + 2*tig + (e&1)][vh][col = c0 + gid + (e>>1)*8]
         float* scol = state + (size_t) vh * S + (size_t) c0;
@@ -1199,14 +1277,41 @@ struct GdnChunkScanNv {
                 }
 
         const float osc = sycl::rsqrt((float) S);
-        [[maybe_unused]] const float g_col0 = NORM ? gamma[col0] : 0.0f;
-        [[maybe_unused]] const float g_col1 = NORM ? gamma[col1] : 0.0f;
+        [[maybe_unused]] const int c4_lane = (lane & 3) * 4;
+        [[maybe_unused]] sycl::float4 g_v4(0.0f);
+        [[maybe_unused]] bool z_vec_ok = false;
+        if constexpr (NORM) {
+            g_v4 = *reinterpret_cast<const sycl::float4*>(gamma + c0 + c4_lane);
+            const uintptr_t zp = reinterpret_cast<uintptr_t>(z_bf16 != nullptr ? (const void*) z_bf16 : (const void*) z);
+            z_vec_ok = ((zp & 15u) == 0u) && ((z_ld_elems & 3) == 0);
+        }
 
         for (int ch = 0; ch < nch; ++ch) {
             const int64_t tb = t0 + (int64_t) ch * CK_TC;
             const int n = (int) sycl::min((int64_t) CK_TC, T - tb);
 
-            // Stage K_hi, K_lo, Q_hi (row-major, zero scalar transpose), T_hi, T_lo, P, and scalars
+            // Issue asynchronous 16B copies for tp, sc, and V before converting K/Q so global latency overlaps ALU.
+            const half* tpc = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC * CK_TC);
+            for (int p = tid; p < TP8; p += NT) {
+                nv::cp_async_cg(nv::smem_addr(lhp + O_ST + (size_t) p * 8), tpc + (size_t) p * 8);
+            }
+            const float* scc = sc + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC);
+            for (int p = tid; p < SC4; p += NT) {
+                nv::cp_async_cg(nv::smem_addr(lfp + O_SE + (size_t) p * 4), scc + (size_t) p * 4);
+            }
+            if constexpr (STAGE_V) {
+                for (int p = tid; p < V4; p += NT) {
+                    const int t = p / (CPW / 4), c_loc = (p % (CPW / 4)) * 4;
+                    const int64_t tok = tb + t;
+                    const int dst_c = (NWI == 0) ? (c_loc ^ (((t >> 1) & 3) << 3)) : c_loc;
+                    const float* vsrc =
+                        h + (size_t) (tok < T ? tok : 0) * C + (size_t) (2 * HK * S + vh * S + cg * CPW + c_loc);
+                    nv::cp_async_cg(lfp + O_SV + (size_t) t * SV_STRIDE + (size_t) dst_c, vsrc, tok < T);
+                }
+            }
+            nv::cp_async_commit();
+
+            // Stage K_hi, K_lo, Q_hi into XOR-swizzled SMEM with PTX cvt.rn.f16x2.f32
             for (int p = tid; p < K4; p += NT) {
                 const int t = p / (S / 4), r = (p % (S / 4)) * 4;
                 const int64_t tok = tb + t;
@@ -1216,22 +1321,16 @@ struct GdnChunkScanNv {
                     xq = *reinterpret_cast<const sycl::float4*>(ht);
                     xk = *reinterpret_cast<const sycl::float4*>(ht + (size_t) HK * S);
                 }
-                const auto qh4 = xq.template convert<half>();
-                const auto kh4 = xk.template convert<half>();
-                const auto kl4 = (xk - kh4.template convert<float>()).template convert<half>();
-                qh4.store(0, at(lh, O_SQ + (size_t) (t * KP + r)));
-                kh4.store(0, at(lh, O_SK + (size_t) (t * KP + r)));
-                kl4.store(0, at(lh, O_SKL + (size_t) (t * KP + r)));
+                const size_t idx = nv_k_idx(t, r);
+                const sycl::uint2 qh2(pack_h2_f32(xq.x(), xq.y()), pack_h2_f32(xq.z(), xq.w()));
+                uint32_t kh0, kh1, kl0, kl1;
+                split_pack_h2_nv(xk.x(), xk.y(), kh0, &kl0);
+                split_pack_h2_nv(xk.z(), xk.w(), kh1, &kl1);
+                *reinterpret_cast<sycl::uint2*>(lhp + O_SQ + idx) = qh2;
+                *reinterpret_cast<sycl::uint2*>(lhp + O_SK + idx) = sycl::uint2(kh0, kh1);
+                *reinterpret_cast<sycl::uint2*>(lhp + O_SKL + idx) = sycl::uint2(kl0, kl1);
             }
-            const half* tpc = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC * CK_TC);
-            for (int p = tid; p < TP4; p += NT) {
-                const int m = p / (CK_TC * CK_TC / 4), w = p % (CK_TC * CK_TC / 4);
-                const int t = w / (CK_TC / 4), i = (w % (CK_TC / 4)) * 4;
-                const auto v4 = *reinterpret_cast<const sycl::vec<half, 4>*>(tpc + (size_t) p * 4);
-                v4.store(0, at(lh, (m == 0 ? O_ST : m == 1 ? O_STL : O_SP) + (size_t) (t * KTP_T + i)));
-            }
-            for (int p = tid; p < 3 * CK_TC; p += NT)
-                lf[O_SE + (size_t) p] = sc[((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC) + (size_t) p];
+            nv::cp_async_wait<0>();
             sycl::group_barrier(it.get_group());   // (1) chunk staged
 
             // (a) X^T = S0^T K^T and (Q S0)^T = S0^T Q^T
@@ -1243,10 +1342,11 @@ struct GdnChunkScanNv {
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
                     uint32_t bk[4], bq[4];
-                    nv::ldsm4(bk, nv::smem_addr(lhp + O_SK + (size_t) ((mt * 16 + b_row) * KP + kk * 16 + b_col)));
+                    const size_t kidx = nv_k_idx(mt * 16 + b_row, kk * 16 + b_col);
+                    nv::ldsm4(bk, nv::smem_addr(lhp + O_SK + kidx));
                     nv_mma16(xt[mt], ahi, bk);
                     nv_mma16(xt[mt], a_lo, bk);
-                    nv::ldsm4(bq, nv::smem_addr(lhp + O_SQ + (size_t) ((mt * 16 + b_row) * KP + kk * 16 + b_col)));
+                    nv::ldsm4(bq, nv::smem_addr(lhp + O_SQ + kidx));
                     nv_mma16(qst[mt], ahi, bq);
                 }
             }
@@ -1257,10 +1357,16 @@ struct GdnChunkScanNv {
             for (int mt = 0; mt < MT; ++mt) {
                 acc_to_nv_a(xt[mt], yh[mt], yl[mt], [&](float xv, int hn, int e) {
                     const int tok = mt * 16 + hn * 8 + 2 * tig + (e & 1);
-                    const int col = (e & 2) ? col1 : col0;
-                    const float vv =
-                        tok < n ? h[(size_t) (tb + tok) * C + (size_t) (2 * HK * S + vh * S + col)] : 0.0f;
-                    return lf[O_SB + (size_t) tok] * (vv - lf[O_SE + (size_t) tok] * xv);
+                    float vv;
+                    if constexpr (STAGE_V) {
+                        const int cl = g * TN + gid + ((e & 2) ? 8 : 0);
+                        const int sc_col = (NWI == 0) ? (cl ^ (((tok >> 1) & 3) << 3)) : cl;
+                        vv = lfp[O_SV + (size_t) tok * SV_STRIDE + (size_t) sc_col];
+                    } else {
+                        const int col = (e & 2) ? col1 : col0;
+                        vv = tok < n ? h[(size_t) (tb + tok) * C + (size_t) (2 * HK * S + vh * S + col)] : 0.0f;
+                    }
+                    return lfp[O_SB + (size_t) tok] * (vv - lfp[O_SE + (size_t) tok] * xv);
                 });
             }
 
@@ -1288,7 +1394,7 @@ struct GdnChunkScanNv {
                 for (int hn = 0; hn < 2; ++hn)
 #pragma unroll
                     for (int e = 0; e < 4; ++e)
-                        qst[mt][hn][e] *= lf[O_SE + (size_t) (mt * 16 + hn * 8 + 2 * tig + (e & 1))];
+                        qst[mt][hn][e] *= lfp[O_SE + (size_t) (mt * 16 + hn * 8 + 2 * tig + (e & 1))];
             {
                 uint32_t ad[MT][4];
 #pragma unroll
@@ -1326,9 +1432,15 @@ struct GdnChunkScanNv {
                             p1 += sycl::permute_group_by_xor(sg, p1, (uint32_t) m);
                         }
                         if (gid == 0) {
-                            lf[O_SN + (size_t) (tok0 * NW + g)] = p0;
-                            lf[O_SN + (size_t) (tok1 * NW + g)] = p1;
+                            lfp[O_SN + (size_t) (tok0 * NW + g)] = p0;
+                            lfp[O_SN + (size_t) (tok1 * NW + g)] = p1;
                         }
+                    } else if constexpr (NWI == 1) {
+                        // Reuse this warp's own disjoint slice of O_SV (dead after step (b)) for coalesced float4 stores.
+                        lfp[O_SV + (size_t) tok0 * SV_STRIDE + (size_t) (g * TN + gid)] = o0;
+                        lfp[O_SV + (size_t) tok0 * SV_STRIDE + (size_t) (g * TN + gid + 8)] = o2;
+                        lfp[O_SV + (size_t) tok1 * SV_STRIDE + (size_t) (g * TN + gid)] = o1;
+                        lfp[O_SV + (size_t) tok1 * SV_STRIDE + (size_t) (g * TN + gid + 8)] = o3;
                     } else {
                         if (tok0 < n) {
                             y[(size_t) (tb + tok0) * RS + (size_t) vh * S + (size_t) col0] = o0;
@@ -1341,6 +1453,19 @@ struct GdnChunkScanNv {
                     }
                 }
             }
+            if constexpr (!NORM && NWI == 1) {
+                sycl::group_barrier(sg);
+#pragma unroll
+                for (int ri = 0; ri < 4; ++ri) {
+                    const int t = ri * 8 + (lane >> 2);
+                    if (t < n) {
+                        const auto v4 = *reinterpret_cast<const sycl::float4*>(
+                            lfp + O_SV + (size_t) t * SV_STRIDE + (size_t) (g * TN + c4_lane));
+                        *reinterpret_cast<sycl::float4*>(
+                            y + (size_t) (tb + t) * RS + (size_t) vh * S + (size_t) (c0 + c4_lane)) = v4;
+                    }
+                }
+            }
 
             // (f)-(g) S^T = e_L S^T + (f D)^T K via transposed ldmatrix on O_SK / O_SKL (3-product hi/lo)
             {
@@ -1349,10 +1474,10 @@ struct GdnChunkScanNv {
                 for (int mt = 0; mt < MT; ++mt) {
                     acc_to_nv_a(dt[mt], fdh[mt], fdl[mt], [&](float v, int hn, int e) {
                         const int tok = mt * 16 + hn * 8 + 2 * tig + (e & 1);
-                        return v * lf[O_SF + (size_t) tok];
+                        return v * lfp[O_SF + (size_t) tok];
                     });
                 }
-                const float el = lf[O_SE + CK_TC - 1];
+                const float el = lfp[O_SE + CK_TC - 1];
 #pragma unroll
                 for (int j = 0; j < RT; ++j) {
 #pragma unroll
@@ -1362,10 +1487,9 @@ struct GdnChunkScanNv {
 #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) {
                         uint32_t kb_hi[4], kb_lo[4];
-                        ldsm4_trans(kb_hi,
-                                    nv::smem_addr(lhp + O_SK + (size_t) ((mt * 16 + tr_t) * KP + j * 16 + tr_r)));
-                        ldsm4_trans(kb_lo,
-                                    nv::smem_addr(lhp + O_SKL + (size_t) ((mt * 16 + tr_t) * KP + j * 16 + tr_r)));
+                        const size_t kidx = nv_k_idx(mt * 16 + tr_t, j * 16 + tr_r);
+                        ldsm4_trans(kb_hi, nv::smem_addr(lhp + O_SK + kidx));
+                        ldsm4_trans(kb_lo, nv::smem_addr(lhp + O_SKL + kidx));
                         nv_mma16(st[j], fdh[mt], kb_hi);
                         nv_mma16(st[j], fdh[mt], kb_lo);
                         nv_mma16(st[j], fdl[mt], kb_hi);
@@ -1375,40 +1499,63 @@ struct GdnChunkScanNv {
             sycl::group_barrier(it.get_group());   // (2) shared memory reads done and O_SN visible
 
             if constexpr (NORM) {
+                // Compute rs once per token across the 32 lanes (1 rsqrt/lane vs 16) and transpose ov via O_SV
+                // (dead after barrier 2) for coalesced z loads and uint2 (4xFP16) y16 stores.
+                float ss_lane = 0.0f;
+#pragma unroll
+                for (int w = 0; w < NW; ++w) ss_lane += lfp[O_SN + (size_t) (lane * NW + w)];
+                const float rs_lane = sycl::rsqrt(ss_lane * (1.0f / (float) S) + eps);
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
                     for (int hn = 0; hn < 2; ++hn) {
                         const int tok0 = mt * 16 + hn * 8 + 2 * tig;
                         const int tok1 = tok0 + 1;
-                        if (tok0 < n) {
-                            float ss = 0.0f;
-#pragma unroll
-                            for (int w = 0; w < NW; ++w) ss += lf[O_SN + (size_t) (tok0 * NW + w)];
-                            const float rs = sycl::rsqrt(ss * (1.0f / (float) S) + eps);
-                            const size_t zrow = (size_t) (tb + tok0) * z_ld_elems + (size_t) vh * S;
-                            const size_t yrow = (size_t) (tb + tok0) * RS + (size_t) vh * S;
-                            const float z0 = z[zrow + (size_t) col0], z2 = z[zrow + (size_t) col1];
-                            const float zg0 = silu ? z0 * sigm(z0) : sigm(z0);
-                            const float zg2 = silu ? z2 * sigm(z2) : sigm(z2);
-                            y16[yrow + (size_t) col0] = kernels::f16_gpu::f16_from_f32(ov[mt][hn][0] * rs * g_col0 * zg0);
-                            y16[yrow + (size_t) col1] = kernels::f16_gpu::f16_from_f32(ov[mt][hn][2] * rs * g_col1 * zg2);
-                        }
-                        if (tok1 < n) {
-                            float ss = 0.0f;
-#pragma unroll
-                            for (int w = 0; w < NW; ++w) ss += lf[O_SN + (size_t) (tok1 * NW + w)];
-                            const float rs = sycl::rsqrt(ss * (1.0f / (float) S) + eps);
-                            const size_t zrow = (size_t) (tb + tok1) * z_ld_elems + (size_t) vh * S;
-                            const size_t yrow = (size_t) (tb + tok1) * RS + (size_t) vh * S;
-                            const float z1 = z[zrow + (size_t) col0], z3 = z[zrow + (size_t) col1];
-                            const float zg1 = silu ? z1 * sigm(z1) : sigm(z1);
-                            const float zg3 = silu ? z3 * sigm(z3) : sigm(z3);
-                            y16[yrow + (size_t) col0] = kernels::f16_gpu::f16_from_f32(ov[mt][hn][1] * rs * g_col0 * zg1);
-                            y16[yrow + (size_t) col1] = kernels::f16_gpu::f16_from_f32(ov[mt][hn][3] * rs * g_col1 * zg3);
-                        }
+                        lfp[O_SV + (size_t) tok0 * SV_STRIDE + (size_t) (g * TN + gid)] = ov[mt][hn][0];
+                        lfp[O_SV + (size_t) tok0 * SV_STRIDE + (size_t) (g * TN + gid + 8)] = ov[mt][hn][2];
+                        lfp[O_SV + (size_t) tok1 * SV_STRIDE + (size_t) (g * TN + gid)] = ov[mt][hn][1];
+                        lfp[O_SV + (size_t) tok1 * SV_STRIDE + (size_t) (g * TN + gid + 8)] = ov[mt][hn][3];
                     }
                 }
+                sycl::group_barrier(sg);
+                auto eval_zg = [&](float zv) { return silu ? zv * sigm(zv) : sigm(zv); };
+#pragma unroll
+                for (int ri = 0; ri < 4; ++ri) {
+                    const int t = ri * 8 + (lane >> 2);
+                    const float rs = sycl::select_from_group(sg, rs_lane, (uint32_t) t);
+                    if (t < n) {
+                        const auto ov4 = *reinterpret_cast<const sycl::float4*>(
+                            lfp + O_SV + (size_t) t * SV_STRIDE + (size_t) (g * TN + c4_lane));
+                        const size_t zidx = (size_t) (tb + t) * z_ld_elems + (size_t) vh * S + (size_t) (c0 + c4_lane);
+                        const size_t yidx = (size_t) (tb + t) * RS + (size_t) vh * S + (size_t) (c0 + c4_lane);
+                        sycl::float4 zv4;
+                        if (z_bf16 != nullptr) {
+                            if (z_vec_ok) {
+                                const auto zb = *reinterpret_cast<const sycl::uint2*>(z_bf16 + zidx);
+                                zv4 = sycl::float4(sycl::bit_cast<float>((zb.x() & 0xffffu) << 16),
+                                                   sycl::bit_cast<float>(zb.x() & 0xffff0000u),
+                                                   sycl::bit_cast<float>((zb.y() & 0xffffu) << 16),
+                                                   sycl::bit_cast<float>(zb.y() & 0xffff0000u));
+                            } else {
+                                zv4 = sycl::float4(sycl::bit_cast<float>((uint32_t) z_bf16[zidx + 0] << 16),
+                                                   sycl::bit_cast<float>((uint32_t) z_bf16[zidx + 1] << 16),
+                                                   sycl::bit_cast<float>((uint32_t) z_bf16[zidx + 2] << 16),
+                                                   sycl::bit_cast<float>((uint32_t) z_bf16[zidx + 3] << 16));
+                            }
+                        } else if (z_vec_ok) {
+                            zv4 = *reinterpret_cast<const sycl::float4*>(z + zidx);
+                        } else {
+                            zv4 = sycl::float4(z[zidx + 0], z[zidx + 1], z[zidx + 2], z[zidx + 3]);
+                        }
+                        const float y0 = ov4.x() * rs * g_v4.x() * eval_zg(zv4.x());
+                        const float y1 = ov4.y() * rs * g_v4.y() * eval_zg(zv4.y());
+                        const float y2 = ov4.z() * rs * g_v4.z() * eval_zg(zv4.z());
+                        const float y3 = ov4.w() * rs * g_v4.w() * eval_zg(zv4.w());
+                        *reinterpret_cast<sycl::uint2*>(y16 + yidx) =
+                            sycl::uint2(pack_h2_f32(y0, y1), pack_h2_f32(y2, y3));
+                    }
+                }
+                sycl::group_barrier(it.get_group());
             }
         }
 
@@ -1694,6 +1841,7 @@ void launch_scan_generic(sycl::queue& q, const ChunkDev& dv, half* tp, float* sc
     q.submit([&](sycl::handler& hd) {
         hd.parallel_for(sycl::nd_range<1>((size_t) HV * K::NG * K::NT, (size_t) K::NT),
                         K{state, h, tp, sc, y, NORM ? nm->y16 : nullptr, NORM ? nm->z : nullptr,
+                          NORM ? nm->z_bf16 : nullptr,
                           NORM && nm->z_ld_elems > 0 ? nm->z_ld_elems : 128ll * HV,
                           NORM ? nm->gamma : nullptr, NORM ? nm->eps : 0.0f, NORM && nm->silu, grouped, dv.coord, t0,
                           nch, T, sycl::local_accessor<half, 1>(sycl::range<1>(K::H_ALL), hd),
@@ -1708,6 +1856,7 @@ void launch_scan_nv(sycl::queue& q, half* tp, float* sc, float* state, const flo
     q.submit([&](sycl::handler& hd) {
         hd.parallel_for(sycl::nd_range<1>((size_t) HV * K::NG * K::NT, (size_t) K::NT),
                         K{state, h, tp, sc, y, NORM ? nm->y16 : nullptr, NORM ? nm->z : nullptr,
+                          NORM ? nm->z_bf16 : nullptr,
                           NORM && nm->z_ld_elems > 0 ? nm->z_ld_elems : 128ll * HV,
                           NORM ? nm->gamma : nullptr, NORM ? nm->eps : 0.0f, NORM && nm->silu, grouped, t0, nch, T,
                           sycl::local_accessor<half, 1>(sycl::range<1>(K::H_ALL), hd),

@@ -240,11 +240,13 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
 
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
-                                     const RopeScaling& scaling, void* stream, const float* block_gamma, bool bf16_table) {
+                                     const RopeScaling& scaling, void* stream, const float* block_gamma,
+                                     bool bf16_table, int64_t raw_stride) {
     if (n <= 0) return;
+    const int64_t rld = raw_stride > 0 ? raw_stride : D;
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || p0 < 0 || p0 + n > max_cells ||
         max_cells > INT32_MAX || pos_base < 0 || pos_base % R || int64_t(pos_base) + max_cells > INT32_MAX ||
-        !std::isfinite(epsilon) || epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
+        rld < D || !std::isfinite(epsilon) || epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer (batch): bad geometry, positions or parameters");
     auto& q = queue_for(stream);
     const float theta_scale = std::pow((float) scaling.freq_base, -2.0f / ROT);
@@ -258,7 +260,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     float* pooled = b.pooled;
     int32_t* block_pos = b.block_pos;
     if (block_gamma) {
-        const Span spans[] = {{raw, std::size_t(n) * D * 4}, {gamma, std::size_t(D) * 4},
+        const Span spans[] = {{raw, (std::size_t(n - 1) * std::size_t(rld) + D) * 4}, {gamma, std::size_t(D) * 4},
             {block_gamma, std::size_t(D) * 4}, {tail, std::size_t(R - 1) * D * 4}, {dead, std::size_t(D) * 4},
             {pooled, std::size_t(max_cells / R + 1) * D * 4}, {block_pos, 4}};
         for (const auto& span : spans) validate(span);
@@ -314,7 +316,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                     const int64_t cell = bl * R + j;
                     float kj = 0.0f;
                     if (cell >= p0) {
-                        if (d < D) kj = raw[(cell - p0) * D + d];
+                        if (d < D) kj = raw[std::size_t(cell - p0) * std::size_t(rld) + std::size_t(d)];
                         if (block_gamma) {
                             const float sq = norm_square_sum(it, kj, &partials[0]);
                             const float sc = sycl::rsqrt(sq / D + epsilon);
@@ -353,7 +355,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                 const int64_t last = p0 + n - 1;
                 const int64_t cell = last - ((last % R) - sl + R) % R;
                 if (cell < p0) return;
-                const float v = d < D ? raw[(cell - p0) * D + d] : 0.0f;
+                const float v = d < D ? raw[std::size_t(cell - p0) * std::size_t(rld) + std::size_t(d)] : 0.0f;
                 const float sq = norm_square_sum(it, v, &partials[0]);
                 const float sc = sycl::rsqrt(sq / D + epsilon);
                 if (d < D) tail[sl * D + d] = v * sc * gamma[d];
@@ -365,7 +367,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
             const int64_t last = p0 + n - 1;
             const int64_t cell = last - ((last % R) - sl + R) % R;
             if (cell < p0) return;
-            tail[sl * D + d] = through_f16(raw[(cell - p0) * D + d]);
+            tail[sl * D + d] = through_f16(raw[std::size_t(cell - p0) * std::size_t(rld) + std::size_t(d)]);
         });
     }
 }

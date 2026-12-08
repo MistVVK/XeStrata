@@ -115,6 +115,49 @@ inline void hadamard_sub_group_block(const sycl::sub_group& sg, int lane,
     }
 }
 
+/// Register-resident Sylvester Walsh-Hadamard transform of size `BLOCK` in a sub-group of width `SG` with
+/// 4 contiguous elements per lane per outer chunk: `v[g * 4 + c]` holds element `(g * SG + lane) * 4 + c`
+/// for `g = 0 .. (BLOCK / (4 * SG)) - 1`, `c = 0..3`. Enables 64-bit coalesced BF16/FP16 loads and 32-bit
+/// coalesced int8x4 stores while executing stages in exact `len = 1, 2, ..., BLOCK / 2` order (bitwise equal
+/// to `hadamard_sub_group_block`). Requires `BLOCK >= 4 * SG`.
+template<int BLOCK, int SG>
+inline void hadamard_sub_group_block_vec4(const sycl::sub_group& sg, int lane, float (&v)[BLOCK / SG]) {
+    static_assert(BLOCK >= 4 * SG && (BLOCK & (BLOCK - 1)) == 0 && (SG & (SG - 1)) == 0,
+                  "hadamard_sub_group_block_vec4 requires power-of-two BLOCK >= 4 * SG");
+    constexpr int NV = BLOCK / SG;
+    constexpr int NG = NV / 4;
+    // Stages 1, 2 within each contiguous 4-element group
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+        const float x0 = v[g * 4 + 0], x1 = v[g * 4 + 1], x2 = v[g * 4 + 2], x3 = v[g * 4 + 3];
+        const float a0 = x0 + x1, a1 = x0 - x1, a2 = x2 + x3, a3 = x2 - x3;
+        v[g * 4 + 0] = a0 + a2;
+        v[g * 4 + 1] = a1 + a3;
+        v[g * 4 + 2] = a0 - a2;
+        v[g * 4 + 3] = a1 - a3;
+    }
+    // Stages 4 .. 4*(SG/2) across lanes
+    hadamard_lanes<SG, NV>(sg, lane, v);
+    // Outer stages across NG contiguous 4-element groups
+    if constexpr (NG > 1) {
+#pragma unroll
+        for (int h = 1; h < NG; h <<= 1) {
+#pragma unroll
+            for (int g = 0; g < NG; ++g) {
+                if ((g & h) == 0) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const float a = v[g * 4 + c];
+                        const float b = v[(g + h) * 4 + c];
+                        v[g * 4 + c] = a + b;
+                        v[(g + h) * 4 + c] = a - b;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `buf[0..block)` transformed in place: `n` work-items of the group `g`, work-item `lid`.  The caller loads buf
 /// before (the first stage's barrier covers the load) and reads it after a barrier following this.  No scale here:
 /// the caller multiplies by 1 / sqrt(block), the float the CPU's hadamard_rotate computes (hadamard_rows does too).

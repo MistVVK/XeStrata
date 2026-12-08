@@ -9,6 +9,8 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "device_caps.hpp"
+#include "device_target.hpp"
 #include "kv_q4_parts.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_kv_q8
@@ -35,6 +37,130 @@ void validate(const QsaShapes& s, const char* what) {
         throw core::DeviceError(std::string("kv_q8: ") + what + ": head_dim " + std::to_string(s.head_dim) +
                                 " must be a multiple of " + std::to_string(KV_Q8_GROUP));
 }
+
+struct KvAppendQ8Sg16Kernel {
+    static constexpr int kGrpsPerWg = 8;
+    KvAppend p;
+    KvHostPools host;
+    KvHostPools stage;
+    int64_t total_grps;
+    int64_t cur_stride;
+    int planes;
+    int groups;
+    int kv_heads;
+    int head_dim;
+    int page_size;
+
+    [[sycl::reqd_sub_group_size(STRATA_SUB_GROUP(16))]] void operator()(sycl::nd_item<1> it) const {
+#if !STRATA_DEVICE_NOT_INTEL
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) sg.get_local_linear_id();
+        const int64_t wg = (int64_t) it.get_group(0) * kGrpsPerWg + (int64_t) sg.get_group_linear_id();
+        if (wg >= total_grps) return;
+        const int64_t jp = wg / ((int64_t) groups * kv_heads);
+        const int64_t j = jp / planes;
+        const long long pos =
+            p.step ? (long long) p.step[j * p.step_stride + kStepPos] : (long long) (p.pos0 + j);
+        if (pos < 0) return;
+        const int h = (int) (wg % kv_heads), g = (int) ((wg / kv_heads) % groups);
+        const bool is_v = (jp % planes) == 1;
+        const int d = g * KV_Q8_GROUP + lane * 4;
+        const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(
+            (is_v ? p.v : p.k) + j * cur_stride + (int64_t) h * head_dim + d);
+        const float am = sycl::fmax(sycl::fmax(sycl::fabs(xv.x()), sycl::fabs(xv.y())),
+                                    sycl::fmax(sycl::fabs(xv.z()), sycl::fabs(xv.w())));
+        const float amax = sycl::reduce_over_group(sg, am, sycl::maximum<float>());
+        const uint16_t sbits = f16_from_f32(amax / 127.0f);
+        const float sf = f32_from_f16(sbits);
+        auto q1 = [sf](float v) -> uint32_t {
+            if (sf <= 0.0f) return 0u;
+            int qi = (int) sycl::rint(v / sf);
+            qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+            return (uint32_t) (uint8_t) (int8_t) qi;
+        };
+        const uint32_t pk = q1(xv.x()) | (q1(xv.y()) << 8) | (q1(xv.z()) << 16) | (q1(xv.w()) << 24);
+        const long long page = (long long) p.page_table[pos / page_size];
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        if (page >= 0) {
+            *reinterpret_cast<uint32_t*>((is_v ? p.v_q : p.k_q) + row * head_dim + d) = pk;
+            if (lane == 0) (is_v ? p.v_scale : p.k_scale)[row * groups + g] = sbits;
+        }
+        if (host.k_q != nullptr) {
+            *reinterpret_cast<uint32_t*>((is_v ? host.v_q : host.k_q) + row_id * head_dim + d) = pk;
+            if (lane == 0) (is_v ? host.v_scale : host.k_scale)[row_id * groups + g] = sbits;
+        }
+        if (stage.k_q != nullptr) {
+            *reinterpret_cast<uint32_t*>((is_v ? stage.v_q : stage.k_q) + row_id * head_dim + d) = pk;
+            if (lane == 0) (is_v ? stage.v_scale : stage.k_scale)[row_id * groups + g] = sbits;
+        }
+#else
+        (void) it;
+#endif
+    }
+};
+
+struct KvAppendQ8Sg32Kernel {
+    static constexpr int kGrpsPerWg = 4;
+    KvAppend p;
+    KvHostPools host;
+    KvHostPools stage;
+    int64_t total_grps;
+    int64_t cur_stride;
+    int planes;
+    int groups;
+    int kv_heads;
+    int head_dim;
+    int page_size;
+
+    [[sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]] void operator()(sycl::nd_item<1> it) const {
+#if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__) && defined(__AMDGCN_WAVEFRONT_SIZE__) && \
+    (__AMDGCN_WAVEFRONT_SIZE__ == 64)
+        (void) it;
+#else
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) sg.get_local_linear_id();
+        const int64_t wg = (int64_t) it.get_group(0) * kGrpsPerWg + (int64_t) sg.get_group_linear_id();
+        if (wg >= total_grps) return;
+        const int64_t jp = wg / ((int64_t) groups * kv_heads);
+        const int64_t j = jp / planes;
+        const long long pos =
+            p.step ? (long long) p.step[j * p.step_stride + kStepPos] : (long long) (p.pos0 + j);
+        if (pos < 0) return;
+        const int h = (int) (wg % kv_heads), g = (int) ((wg / kv_heads) % groups);
+        const bool is_v = (jp % planes) == 1;
+        const int d = g * KV_Q8_GROUP + lane * 2;
+        const sycl::float2 xv = *reinterpret_cast<const sycl::float2*>(
+            (is_v ? p.v : p.k) + j * cur_stride + (int64_t) h * head_dim + d);
+        const float am = sycl::fmax(sycl::fabs(xv.x()), sycl::fabs(xv.y()));
+        const float amax = sycl::reduce_over_group(sg, am, sycl::maximum<float>());
+        const uint16_t sbits = f16_from_f32(amax / 127.0f);
+        const float sf = f32_from_f16(sbits);
+        auto q1 = [sf](float v) -> uint32_t {
+            if (sf <= 0.0f) return 0u;
+            int qi = (int) sycl::rint(v / sf);
+            qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+            return (uint32_t) (uint8_t) (int8_t) qi;
+        };
+        const uint32_t pk2 = q1(xv.x()) | (q1(xv.y()) << 8u);
+        const uint32_t hi2 = sycl::permute_group_by_xor(sg, pk2, 1u);
+        const long long page = (long long) p.page_table[pos / page_size];
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        if ((lane & 1) == 0) {
+            const uint32_t pk4 = pk2 | (hi2 << 16u);
+            if (page >= 0) *reinterpret_cast<uint32_t*>((is_v ? p.v_q : p.k_q) + row * head_dim + d) = pk4;
+            if (host.k_q != nullptr) *reinterpret_cast<uint32_t*>((is_v ? host.v_q : host.k_q) + row_id * head_dim + d) = pk4;
+            if (stage.k_q != nullptr) *reinterpret_cast<uint32_t*>((is_v ? stage.v_q : stage.k_q) + row_id * head_dim + d) = pk4;
+        }
+        if (lane == 0) {
+            if (page >= 0) (is_v ? p.v_scale : p.k_scale)[row * groups + g] = sbits;
+            if (host.k_q != nullptr) (is_v ? host.v_scale : host.k_scale)[row_id * groups + g] = sbits;
+            if (stage.k_q != nullptr) (is_v ? stage.v_scale : stage.k_scale)[row_id * groups + g] = sbits;
+        }
+#endif
+    }
+};
 
 }  // namespace
 
@@ -121,6 +247,46 @@ void kv_append_cells(const KvAppend& a, const QsaShapes& s, void* stream) {
                 if (stage.v_pool != nullptr) *reinterpret_cast<uint64_t*>(stage.v_pool + id_off) = pv;
             }
         });
+        if (!stream) core::Runtime::get().wait(e, "kv_append_cells");
+        return;
+    }
+    // Batched vectorized INT8 append on 16-wide sub-group GPUs: 1 sub-group (16 lanes x float4 = 64 elems) per
+    // KV_Q8_GROUP, 8 groups per 128-thread WG, 0 barriers, 0 SLM, 128-bit loads and 32-bit (64 B/SG) coalesced stores
+    // (bitwise identical to the scalar/SLM path below).
+    if (!f16 && !q4 && p.n_tok >= 8 && (cur_stride & 3) == 0 && xe::has_sub_group(queue_for(stream).get_device(), 16) &&
+        aligned(p.k, 16) && aligned(p.v, 16) &&
+        aligned(p.k_q, 4) && aligned(p.v_q, 4) &&
+        aligned(host.k_q, 4) && aligned(host.v_q, 4) &&
+        aligned(stage.k_q, 4) && aligned(stage.v_q, 4)) {
+        constexpr int kSg = 16;
+        constexpr int kWg = kSg * KvAppendQ8Sg16Kernel::kGrpsPerWg;
+        const int64_t total_grps = (int64_t) p.n_tok * planes * groups * kv_heads;
+        const size_t n_wg =
+            (size_t) ((total_grps + KvAppendQ8Sg16Kernel::kGrpsPerWg - 1) / KvAppendQ8Sg16Kernel::kGrpsPerWg);
+        const KvAppendQ8Sg16Kernel kern{p, host, stage, total_grps, cur_stride, planes, groups, kv_heads, head_dim,
+                                        page_size};
+        const auto e =
+            queue_for(stream).parallel_for(sycl::nd_range<1>(n_wg * (size_t) kWg, (size_t) kWg), kern);
+        if (!stream) core::Runtime::get().wait(e, "kv_append_cells");
+        return;
+    }
+    // Batched vectorized INT8 append on 32-wide sub-group GPUs: 1 warp (32 lanes x float2 = 64 elems) per
+    // KV_Q8_GROUP, 4 groups per 128-thread WG, 0 barriers, 0 SLM, 64-bit loads and XOR-packed 32-bit (64 B/warp)
+    // coalesced stores (bitwise identical to the scalar/SLM path below).
+    if (!f16 && !q4 && p.n_tok >= 8 && (cur_stride & 1) == 0 && xe::has_sub_group(queue_for(stream).get_device(), 32) &&
+        aligned(p.k, 8) && aligned(p.v, 8) &&
+        aligned(p.k_q, 4) && aligned(p.v_q, 4) &&
+        aligned(host.k_q, 4) && aligned(host.v_q, 4) &&
+        aligned(stage.k_q, 4) && aligned(stage.v_q, 4)) {
+        constexpr int kSg = 32;
+        constexpr int kWg = kSg * KvAppendQ8Sg32Kernel::kGrpsPerWg;
+        const int64_t total_grps = (int64_t) p.n_tok * planes * groups * kv_heads;
+        const size_t n_wg =
+            (size_t) ((total_grps + KvAppendQ8Sg32Kernel::kGrpsPerWg - 1) / KvAppendQ8Sg32Kernel::kGrpsPerWg);
+        const KvAppendQ8Sg32Kernel kern{p, host, stage, total_grps, cur_stride, planes, groups, kv_heads, head_dim,
+                                        page_size};
+        const auto e =
+            queue_for(stream).parallel_for(sycl::nd_range<1>(n_wg * (size_t) kWg, (size_t) kWg), kern);
         if (!stream) core::Runtime::get().wait(e, "kv_append_cells");
         return;
     }

@@ -52,6 +52,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/prompt_attn.hpp"
 #include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/rope.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -2573,6 +2574,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         proj_iqr_f16(b.qkv, x16, P.qkv);
                         if (lr) add_lora(lr->gdn_qkv, P.hn, N, P.qkv, gdn_c, N, gdn_c);
                         proj_iqr_f16(b.z, x16, P.z);
+                    } else if (gdn_fast && b.qkv.iq != nullptr && b.z.iq != nullptr) {
+                        k::iqr::gemm_pair_ex(*b.qkv.iq, *b.z.iq, P.iqr_xq, P.iqr_xs, (int) T, P.qkv, gdn_c, 0, P.z,
+                                             s.ssm_d_inner, 0, cs);
                     } else {
                         proj_hn(b.qkv, P.qkv);
                         if (lr) add_lora(lr->gdn_qkv, P.hn, N, P.qkv, gdn_c, N, gdn_c);
@@ -2724,8 +2728,13 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             });
                         } else {
                             proj_hn(b.q, P.qfull);
-                            proj_hn(b.k, P.kraw);
-                            proj_hn(b.v, P.vcur);
+                            if (!fp32_ref && !hooked && lr == nullptr && b.k.iq != nullptr && b.v.iq != nullptr) {
+                                k::iqr::gemm_pair_ex(*b.k.iq, *b.v.iq, P.iqr_xq, P.iqr_xs, (int) T, P.kraw, NKV * HD, 0,
+                                                     P.vcur, NKV * HD, 0, cs);
+                            } else {
+                                proj_hn(b.k, P.kraw);
+                                proj_hn(b.v, P.vcur);
+                            }
                         }
                     }
                     if (lr) {
@@ -2742,9 +2751,19 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                            (s.rope_dims == 0 || s.rope_dims == 64 || s.rope_dims == HD) &&
                                            !strata::prefill::prefill_fp32_ref_enabled();
                     if (!fused_i4r) {
-                        // the norm and RoPE take at most 65535 rows a launch: the chunk's heads in token slices
+                        // Use the 3-GPU fused rms_norm_rope_heads kernel for contiguous 1D positions; fall back to
+                        // the 65535-row sliced native kernel for short-prefill graph capture, M-RoPE, or no gamma.
                         auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* out,
                                              int64_t heads, const int32_t* pos) {
+                            const bool can_fused = !fp32_ref && !for_graph && mrope_ == nullptr && gamma != nullptr &&
+                                                   (HD == 128 || HD == 256) &&
+                                                   (s.rope_dims == 64 || s.rope_dims == 128 || s.rope_dims == 256) &&
+                                                   s.rope_dims <= HD && in_row >= HD;
+                            if (can_fused) {
+                                k::rms_norm_rope_heads(in, heads * in_row, in_row, gamma, out, heads * HD, T, heads,
+                                                       (int) HD, (int) s.rope_dims, eps, p0, rope_of(b), cs);
+                                return;
+                            }
                             const int64_t per = 65535 / heads;
                             for (int64_t t0 = 0; t0 < T; t0 += per) {
                                 const int n_rows = (int) (std::min(per, T - t0) * heads);
@@ -3126,34 +3145,26 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                              eps, 0.0f, P.iqr_xq, P.iqr_xs, lr ? P.hn : nullptr,
                                                              iqr_mode, cs);
                             }
-                            const bool iqr_bf16_act = !fp32_ref && !(lr != nullptr && lr->mlp_up.a != nullptr) && !has_down_lora;
-                            if (iqr_bf16_act) {
-                                if (b.gu_all.iq != nullptr) {
-                                    auto* gu_bf16 = reinterpret_cast<uint16_t*>(P.sh_gate);
-                                    k::iqr::gemm_bf16(*b.gu_all.iq, P.iqr_xq, P.iqr_xs, (int) T, gu_bf16, 2 * df, cs);
-                                    k::iqr::gated_had_quant_i8_bf16(gu_bf16, nullptr, (int) T, (int) df,
-                                                                    k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs, nullptr,
-                                                                    iqr_mode, cs);
-                                } else {
-                                    auto* g_bf16 = reinterpret_cast<uint16_t*>(P.sh_gate);
-                                    auto* u_bf16 = reinterpret_cast<uint16_t*>(P.sh_up);
-                                    k::iqr::gemm_bf16(*b.sh_gate.iq, P.iqr_xq, P.iqr_xs, (int) T, g_bf16, df, cs);
-                                    k::iqr::gemm_bf16(*b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T, u_bf16, df, cs);
-                                    k::iqr::gated_had_quant_i8_bf16(g_bf16, u_bf16, (int) T, (int) df,
-                                                                    k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs, nullptr,
-                                                                    iqr_mode, cs);
-                                }
-                            } else if (b.gu_all.iq != nullptr) {
+                            // Keep FFN gate/up outputs in FP32 before SiLU + FWHT + INT8 quantization to avoid BF16
+                            // double-rounding (matching prefill.cpp's shared-expert precision contract).
+                            if (b.gu_all.iq != nullptr) {
                                 k::iqr::gemm(*b.gu_all.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, 2 * df, cs);
                                 if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_gate + df, 2 * df, N, df);
                                 k::iqr::gated_had_quant_i8(P.sh_gate, nullptr, (int) T, (int) df, k::iqr::ActMode::SiLU,
-                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode, cs);
+                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode,
+                                                           cs, b.sh_down.iq->form.rotated);
                             } else {
-                                k::iqr::gemm(*b.sh_gate.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, df, cs);
-                                k::iqr::gemm(*b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_up, df, cs);
-                                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
+                                if (!fp32_ref && !(lr != nullptr && lr->mlp_up.a != nullptr)) {
+                                    k::iqr::gemm_pair_ex(*b.sh_gate.iq, *b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T,
+                                                         P.sh_gate, df, 0, P.sh_up, df, 0, cs);
+                                } else {
+                                    k::iqr::gemm(*b.sh_gate.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, df, cs);
+                                    k::iqr::gemm(*b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_up, df, cs);
+                                    if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
+                                }
                                 k::iqr::gated_had_quant_i8(P.sh_gate, P.sh_up, (int) T, (int) df, k::iqr::ActMode::SiLU,
-                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode, cs);
+                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode,
+                                                           cs, b.sh_down.iq->form.rotated);
                             }
                             k::iqr::gemm(*b.sh_down.iq, P.iqr_xq, P.iqr_xs, (int) T, fused_add ? P.x : P.moe_out, N, cs,
                                          fused_add);
@@ -3297,8 +3308,11 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 f16(P.hn, T, N);
                 const bool gated_sh = has_shared_ && s.shared_expert_gated;
                 if (has_shared_) {
-                    proj_hn(b.sh_gate, P.sh_gate);
-                    proj_hn(b.sh_up, P.sh_up);
+                    if (!(!fp32_ref && !hooked && lr == nullptr && b.sh_gate.iq != nullptr && b.sh_up.iq != nullptr &&
+                          gm.iqr_pair(P.x16, *b.sh_gate.iq, *b.sh_up.iq, P.sh_gate, FS, 0, P.sh_up, FS, 0, T))) {
+                        proj_hn(b.sh_gate, P.sh_gate);
+                        proj_hn(b.sh_up, P.sh_up);
+                    }
                     if (gated_sh) k::f32_gemm_rows(P.hn, N, b.sh_gate_inp, P.sh_g, 1, N, 1, T, cs);
                 }
                 // the routed experts grouped by expert (prompt_routed), into parts in routing order
@@ -4237,6 +4251,15 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         if (!fused_i4r) {
                             auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* dst,
                                                  int64_t heads, const int32_t* pos_d) {
+                                const bool can_fused = !fp32_ref && mrope_ == nullptr && gamma != nullptr &&
+                                                       (HD == 128 || HD == 256) &&
+                                                       (s.rope_dims == 64 || s.rope_dims == 128 || s.rope_dims == 256) &&
+                                                       s.rope_dims <= HD && in_row >= HD;
+                                if (can_fused) {
+                                    k::rms_norm_rope_heads(in, heads * in_row, in_row, gamma, dst, heads * HD, T, heads,
+                                                           (int) HD, (int) s.rope_dims, eps, p0, rope_of(b), cs);
+                                    return;
+                                }
                                 const int64_t per = 65535 / heads;
                                 for (int64_t rt = 0; rt < T; rt += per)
                                     k::native_qsa_rms_norm_rope(in + rt * heads * in_row, (int) in_row, gamma,
@@ -4459,8 +4482,11 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                     (int) moe_ced_native_k_eff(), 0.0f);
                     if (has_shared_) {
                         f16(P.hn, T, N);
-                        proj_hn(b.sh_gate, P.sh_gate);
-                        proj_hn(b.sh_up, P.sh_up);
+                        if (!(!fp32_ref && b.sh_gate.iq != nullptr && b.sh_up.iq != nullptr &&
+                              gm.iqr_pair(P.x16, *b.sh_gate.iq, *b.sh_up.iq, P.sh_gate, FS, 0, P.sh_up, FS, 0, T))) {
+                            proj_hn(b.sh_gate, P.sh_gate);
+                            proj_hn(b.sh_up, P.sh_up);
+                        }
                         k::f32_gemm_rows(P.hn, N, b.sh_gate_inp, P.sh_g, 1, N, 1, T, cs);
                         prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, FS);
                         yskn_in_x = nullptr;

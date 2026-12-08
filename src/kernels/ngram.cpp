@@ -92,8 +92,88 @@ uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     return mixed;
 }
 
+namespace {
+#if defined(__SIZEOF_INT128__) && !defined(_MSC_VER)
+/// Exact unsigned 64-bit modulo via Granlund-Montgomery reciprocal (Hacker's Delight Fig. 10-18).
+/// Covers all divisors d in [1, 2^63); falls back to hardware `%` otherwise.
+struct FastMod64 {
+    uint64_t d = 1;
+    uint64_t m_prime = 0;
+    uint32_t sh2 = 0;
+    uint8_t kind = 0;   // 0 = fallback %, 1 = d==1, 2 = power-of-two, 3 = general multiply-shift
+
+    void init(uint64_t divisor) {
+        d = divisor;
+        m_prime = 0;
+        sh2 = 0;
+        if (divisor == 0) {
+            kind = 0;
+            return;
+        }
+        if (divisor == 1) {
+            kind = 1;
+            return;
+        }
+        if ((divisor & (divisor - 1)) == 0) {
+            kind = 2;
+            return;
+        }
+        if (divisor >= (1ull << 63)) {
+            kind = 0;
+            return;
+        }
+        unsigned l = 0;
+        uint64_t v = divisor - 1;
+        while (v > 0) {
+            v >>= 1;
+            ++l;
+        }
+        // 2^(l-1) < d < 2^l and 64 + l <= 127, so (1 << (64 + l)) fits in unsigned __int128.
+        using u128 = unsigned __int128;
+        const u128 num = (u128{1} << (64u + l)) + (divisor - 1);
+        const u128 m = num / divisor;
+        m_prime = (uint64_t) (m - (u128{1} << 64));
+        sh2 = l - 1;
+        kind = 3;
+    }
+
+    uint64_t rem(uint64_t x) const {
+        if (kind == 3) {
+            const uint64_t t1 = (uint64_t) (((unsigned __int128) m_prime * x) >> 64);
+            const uint64_t q = (t1 + ((x - t1) >> 1)) >> sh2;
+            return x - q * d;
+        }
+        if (kind == 2) return x & (d - 1);
+        if (kind == 1) return 0;
+        return x % d;
+    }
+};
+
+struct FastModCache {
+    uint64_t vocab[PLE_N_HEADS] = {};
+    FastMod64 mod[PLE_N_HEADS] = {};
+    bool valid = false;
+
+    const FastMod64* get(const uint64_t* v) {
+        if (!valid || std::memcmp(vocab, v, sizeof vocab) != 0) {
+            for (int h = 0; h < PLE_N_HEADS; ++h) {
+                vocab[h] = v[h];
+                mod[h].init(v[h]);
+            }
+            valid = true;
+        }
+        return mod;
+    }
+};
+#endif
+}  // namespace
+
 void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out) {
     const int n_prev = NGRAM_SIZE - 1;
+#if defined(__SIZEOF_INT128__) && !defined(_MSC_VER)
+    thread_local FastModCache mod_cache;
+    const FastMod64* mods = mod_cache.get(c.vocab);
+#endif
     for (int i = 0; i < n_tokens; ++i) {
         int64_t ctx[NGRAM_SIZE];
         ctx[0] = tokens[i];
@@ -114,7 +194,11 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
             const int base = (n - 2) * HEADS_PER_NGRAM;
             for (int g = 0; g < HEADS_PER_NGRAM; ++g) {
                 const int h = base + g;
+#if defined(__SIZEOF_INT128__) && !defined(_MSC_VER)
+                out[i * PLE_N_HEADS + h] = (uint32_t) (mods[h].rem(mixed) + c.offset[h]);
+#else
                 out[i * PLE_N_HEADS + h] = (uint32_t) (mixed % c.vocab[h] + c.offset[h]);
+#endif
             }
         }
     }
@@ -299,6 +383,8 @@ struct PleTable::Impl {
     float scale = 1.0f;               // the FP8 table's one scale
     int hd = PLE_HEAD_DIM;            // values per head row (160 for Flash-Next, 128 for Qwen4-35B-A3B)
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
+    std::vector<uint8_t> batch_raw;   // reusable staging buffer for Direct gather_batch
+    std::vector<std::pair<const void*, uint64_t>> hint_ranges;  // reusable coalesced prefetch ranges for Mmap
     void decode(const uint8_t* row, float* out) const { ple_dequant_row_n(fmt->id, row, scale, out, hd); }
 };
 
@@ -529,6 +615,8 @@ void PleTable::close() {
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
     impl_->scale = 1.0f;
     impl_->bytes_read = 0;
+    impl_->batch_raw.clear();
+    impl_->hint_ranges.clear();
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
@@ -633,10 +721,30 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             }
         }
         wait_prefetches();
-        std::vector<uint8_t> raw(n * impl_->rb);
-        const auto ticket = impl_->reader.issue(rows, n, raw.data());
+        impl_->batch_raw.resize(n * impl_->rb);
+        const auto ticket = impl_->reader.issue(rows, n, impl_->batch_raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * hd);
+        const uint8_t* raw = impl_->batch_raw.data();
+        const uint32_t rb = impl_->rb;
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        if (n >= 4096 && hw > 1) {
+            const unsigned n_thr = std::min<unsigned>(hw, 8u);
+            std::vector<std::thread> workers;
+            workers.reserve(n_thr - 1);
+            const size_t step = (n + n_thr - 1) / n_thr;
+            auto work = [&](size_t a, size_t b) {
+                for (size_t i = a; i < b; ++i) impl_->decode(raw + i * rb, out + i * hd);
+            };
+            for (unsigned t = 1; t < n_thr; ++t) {
+                const size_t a = (size_t) t * step;
+                if (a >= n) break;
+                workers.emplace_back(work, a, std::min(n, a + step));
+            }
+            work(0, std::min(n, step));
+            for (std::thread& w : workers) w.join();
+        } else {
+            for (size_t i = 0; i < n; ++i) impl_->decode(raw + i * rb, out + i * hd);
+        }
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
@@ -649,25 +757,15 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr) return;
-#if defined(_WIN32)
-        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
-        ULONG_PTR k = 0;
+        if (impl_->data == nullptr || impl_->locked) return;
+        impl_->hint_ranges.clear();
+        impl_->hint_ranges.reserve(b - a);
         for (size_t i = a; i < b; ++i) {
             if (rows[i] >= impl_->n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
-            ranges[k].NumberOfBytes = impl_->rb;
-            ++k;
+            impl_->hint_ranges.emplace_back(impl_->data + (size_t) rows[i] * impl_->rb, (uint64_t) impl_->rb);
         }
-        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
-#else
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
-#endif
+        if (!impl_->hint_ranges.empty())
+            strata::platform::advise_willneed_ranges(impl_->hint_ranges.data(), impl_->hint_ranges.size());
     };
     hint(0, std::min(n, kWin));
     for (size_t w = 0; w < n; w += kWin) {
@@ -767,25 +865,15 @@ bool PleTable::gather_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out, s
     wait_prefetches();
     constexpr size_t kWin = 4096;
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr) return;
-#if defined(_WIN32)
-        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
-        ULONG_PTR k = 0;
+        if (impl_->data == nullptr || impl_->locked) return;
+        impl_->hint_ranges.clear();
+        impl_->hint_ranges.reserve(b - a);
         for (size_t i = a; i < b; ++i) {
             if (rows[i] >= impl_->n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * rb);
-            ranges[k].NumberOfBytes = rb;
-            ++k;
+            impl_->hint_ranges.emplace_back(impl_->data + (size_t) rows[i] * rb, (uint64_t) rb);
         }
-        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
-#else
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
-        }
-#endif
+        if (!impl_->hint_ranges.empty())
+            strata::platform::advise_willneed_ranges(impl_->hint_ranges.data(), impl_->hint_ranges.size());
     };
     hint(0, std::min(n, kWin));
     for (size_t w = 0; w < n; w += kWin) {

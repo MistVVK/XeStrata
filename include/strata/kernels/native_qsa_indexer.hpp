@@ -37,7 +37,8 @@ namespace strata::kernels {
 // Host-side positions (not for a captured graph).
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
-                                     const RopeScaling& scaling, void* stream, const float* block_gamma = nullptr, bool bf16_table = false);
+                                     const RopeScaling& scaling, void* stream, const float* block_gamma = nullptr,
+                                     bool bf16_table = false, int64_t raw_stride = 0);
 
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device,
                                int32_t pos_base, const float* gamma, float epsilon,

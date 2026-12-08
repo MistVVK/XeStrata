@@ -61,4 +61,16 @@ void build_rope_table(int n_rot, const RopeScaling& scaling, int max_pos, float*
 void rope_rows(const float* x, float* out, int64_t T, int64_t heads, int head_dim, int64_t ld_in, int64_t ld_out,
                int n_rot, const RopeScaling& scaling, const int* positions, int64_t pos0, void* stream);
 
+/// Fused strided head read (e.g. `split_q` from `[T, heads, 2*head_dim]` or `[T, ld_in]`) + per-head RMSNorm + NEOX
+/// partial RoPE into `out[T, ld_out]`, matching `rms_norm_rows` + `rope_rows` bit-for-bit on both 16-wide and 32-wide
+/// sub-group GPUs (`in == out` allowed when `ld_in == ld_out && head_stride_in == head_dim`).
+void rms_norm_rope_heads(const float* in, int64_t ld_in, int64_t head_stride_in, const float* gamma, float* out,
+                         int64_t ld_out, int64_t T, int64_t heads, int head_dim, int n_rot, float eps, int64_t pos0,
+                         const RopeScaling& scaling, void* stream);
+
+/// Same as `rms_norm_rope_heads`, reading BF16 inputs (e.g. BF16 `Qf`) and writing FP32 outputs.
+void rms_norm_rope_heads_bf16(const uint16_t* in, int64_t ld_in, int64_t head_stride_in, const float* gamma, float* out,
+                              int64_t ld_out, int64_t T, int64_t heads, int head_dim, int n_rot, float eps,
+                              int64_t pos0, const RopeScaling& scaling, void* stream);
+
 }  // namespace strata::kernels

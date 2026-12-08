@@ -20,7 +20,8 @@ struct GdnChunkNorm {
     float eps;
     bool silu;
     uint16_t* y16;
-    int64_t z_ld_elems = 0;   ///< 0: tightly packed value-head width
+    int64_t z_ld_elems = 0;          ///< 0: tightly packed value-head width
+    const uint16_t* z_bf16 = nullptr; ///< optional BF16 z gate (replaces FP32 `z` when non-null)
 };
 
 /// Whether the XMX / CUDA Tensor Core fast chunked GDN path is enabled (default true; disabled by

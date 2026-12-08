@@ -258,14 +258,17 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
 }
 
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
-                           int n_head, int head_dim, void* stream, uint16_t* out16) {
+                           int n_head, int head_dim, void* stream, uint16_t* out16, bool gate_bf16) {
     const auto count = elements(head_dim, n_head);
-    if (out16 == nullptr) buffers(attn, count * 4, q_full, count * 8, output, stream);
+    if (out16 == nullptr && !gate_bf16) buffers(attn, count * 4, q_full, count * 8, output, stream);
+    const auto* q_bf16 = reinterpret_cast<const uint16_t*>(q_full);
     // one dimension: the heads of a prompt (T x 24 of Qwen3.8-Flash-Next) pass the 65,535 a GPU's first dimension
     // takes (a range of two failed to launch on the RX 9060 XT at 32K)
     queue_for(stream).parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
         const std::size_t i = id[0], head = i / head_dim, channel = i % head_dim;
-        const float raw = q_full[head * 2 * head_dim + head_dim + channel];
+        const std::size_t g_idx = head * 2 * head_dim + head_dim + channel;
+        const float raw =
+            gate_bf16 ? sycl::bit_cast<float>(static_cast<uint32_t>(q_bf16[g_idx]) << 16u) : q_full[g_idx];
         const float sigmoid = 1.0f / (1.0f + sycl::exp(-raw));
         if (out16 != nullptr) out16[i] = f16_gpu::f16_from_f32(attn[i] * sigmoid);
         else output[i] = attn[i] * sigmoid;
