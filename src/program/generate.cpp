@@ -4978,6 +4978,25 @@ int main(int argc, char** argv) {
     bool kv_res_decided = false;
     strata::core::WeightTable wt;
     strata::core::MixLoader mix_loader;
+    {
+        // Pre-warm oneDNN's jit:gemm:any kernel cache on background CPU threads during model / MIX1 / expert-arena
+        // loading (no VRAM allocation or GPU execution), eliminating synchronous first-prompt compilation and
+        // preventing background JIT threads from contending with Layer 0 prefill on Intel GPUs.
+        const int64_t N = g.n_embd, D = g.hc_dim(), LR = g.hc_lr;
+        const int64_t QKV = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads;
+        const int64_t QW = g.n_head * 2 * g.head_dim, KVW = g.n_head_kv * g.head_dim;
+        const int64_t IDX_Q = g.idx_q_heads * g.idx_key_dim, IDX_K = g.idx_key_dim;
+        std::vector<strata::kernels::DenseWarmShape> shapes = {
+            {true,  LR, D},    {true,  D, LR},    {true,  g.hc, D},
+            {true,  g.n_expert, N}, {true, IDX_Q, N}, {true, IDX_K, N}, {true, IDX_Q + IDX_K, N},
+            {true,  HV, N},    {true,  2 * HV, N}, {true,  1, N},
+            {true,  D, N},     {true,  N, N},
+            {false, QKV, N},   {false, ZV, N},    {false, N, ZV},
+            {false, QW, N},    {false, KVW, N},   {false, g.n_ff, N}, {false, N, g.n_ff},
+            {false, N, N},
+        };
+        strata::kernels::onednn_dense_warm_async(shapes, {64, 512, 640, 960, 1024, 2048, 3072, 4096, 8192, 16384});
+    }
     if (is_mix) {
         size_t free_b = 0, total_b = 0;
         strata::gpu::mem_info(&free_b, &total_b);
@@ -5191,23 +5210,6 @@ int main(int argc, char** argv) {
         strata::kernels::mrope_table_set(d_mrope);
     }
     const int64_t K_model = K;
-    {
-        // Pre-warm oneDNN's jit:gemm:any kernel cache on background CPU threads during model / expert-arena loading
-        // (no VRAM allocation or GPU execution), eliminating ~180 ms of synchronous first-prompt compilation.
-        const int64_t N = g.n_embd, D = g.hc_dim(), LR = g.hc_lr;
-        const int64_t QKV = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads;
-        const int64_t QW = g.n_head * 2 * g.head_dim, KVW = g.n_head_kv * g.head_dim;
-        const int64_t IDX_Q = g.idx_q_heads * g.idx_key_dim, IDX_K = g.idx_key_dim;
-        std::vector<strata::kernels::DenseWarmShape> shapes = {
-            {true,  LR, D},    {true,  D, LR},    {true,  g.hc, D},
-            {true,  g.n_expert, N}, {true, IDX_Q, N}, {true, IDX_K, N}, {true, HV, N},
-            {true,  D, N},     {true,  N, N},
-            {false, QKV, N},   {false, ZV, N},    {false, N, ZV},
-            {false, QW, N},    {false, KVW, N},   {false, g.n_ff, N}, {false, N, g.n_ff},
-            {false, N, N},
-        };
-        strata::kernels::onednn_dense_warm_async(shapes, {64, 512, 640, 960, 1024, 2048, 3072, 4096, 8192, 16384});
-    }
     if (o.moe_top_k_core > 0) {
         std::fprintf(stderr, "xestrata generate: --moe-top-k-core %d: this model has no looped core (ignored)\n",
                      o.moe_top_k_core);
