@@ -1069,6 +1069,10 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             if (dw.rows == g_.n_embd && dw.cols == g_.n_ff) {
                 add_warm(1, dw.rows, dw.cols, gk);  // BF16 shared-expert down projection
             }
+            if ((dw.rows == g_.ssm_conv_channels || dw.rows == g_.ssm_value_dim) && dw.cols == g_.n_embd) {
+                add_warm(1, dw.rows, dw.cols, gk);  // BF16 GDN qkv / z projections
+                add_warm(1, g_.ssm_conv_channels + g_.ssm_value_dim, g_.n_embd, gk);
+            }
         }
         if (!warm_shapes.empty()) {
             strata::kernels::onednn_i8_group_warm_async(warm_shapes, {2048, 8192}, nullptr);

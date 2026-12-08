@@ -825,21 +825,45 @@ struct Gdn {
                         }
                         for (int64_t tb = t0; tb < t1; tb += kSub) {
                             const int nsub = (int) (tb + kSub < t1 ? kSub : (t1 - tb));
-                            float val[kSub];
-                            for (int k = 0; k < nsub; ++k) {
-                                const float x = read_qkv((tb + k) * ld_elems + c);
-                                const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-                                const float v = s / (1.0f + sycl::exp(-s));
-                                val[k] = v;
-                                const float sq = warp_sum(sg, v * v);
-                                if ((tid & 31) == 0) part[k * 4 + (tid >> 5)] = sq;
-                                v0 = v1; v1 = v2; v2 = x;
-                            }
-                            sycl::group_barrier(it.get_group());
-                            for (int k = 0; k < nsub; ++k) {
-                                const size_t p4 = static_cast<size_t>(k) * 4u;
-                                const float ss = part[p4] + part[p4 + 1] + part[p4 + 2] + part[p4 + 3];
-                                h[(tb + k) * C + c] = val[k] * sycl::rsqrt(ss + eps);
+                            if (nsub == kSub) {
+                                // Compile-time unrolled full sub-tile promotes val[kSub] into GRFs (0 B private memory
+                                // spill instead of 2 KiB per subgroup) while preserving bit-identical reduction order.
+                                float val[kSub];
+#pragma unroll
+                                for (int k = 0; k < kSub; ++k) {
+                                    const float x = read_qkv((tb + k) * ld_elems + c);
+                                    const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+                                    const float v = s / (1.0f + sycl::exp(-s));
+                                    val[k] = v;
+                                    const float sq = warp_sum(sg, v * v);
+                                    if ((tid & 31) == 0) part[k * 4 + (tid >> 5)] = sq;
+                                    v0 = v1; v1 = v2; v2 = x;
+                                }
+                                sycl::group_barrier(it.get_group());
+#pragma unroll
+                                for (int k = 0; k < kSub; ++k) {
+                                    const size_t p4 = static_cast<size_t>(k) * 4u;
+                                    const float ss = part[p4] + part[p4 + 1] + part[p4 + 2] + part[p4 + 3];
+                                    h[(tb + k) * C + c] = val[k] * sycl::rsqrt(ss + eps);
+                                }
+                            } else {
+                                // Tail sub-tile (< kSub tokens): use SLM staging instead of a dynamically-indexed
+                                // local array so the kernel stays at 0 B private memory.
+                                for (int k = 0; k < nsub; ++k) {
+                                    const float x = read_qkv((tb + k) * ld_elems + c);
+                                    const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+                                    const float v = s / (1.0f + sycl::exp(-s));
+                                    h[(tb + k) * C + c] = v;
+                                    const float sq = warp_sum(sg, v * v);
+                                    if ((tid & 31) == 0) part[k * 4 + (tid >> 5)] = sq;
+                                    v0 = v1; v1 = v2; v2 = x;
+                                }
+                                sycl::group_barrier(it.get_group());
+                                for (int k = 0; k < nsub; ++k) {
+                                    const size_t p4 = static_cast<size_t>(k) * 4u;
+                                    const float ss = part[p4] + part[p4 + 1] + part[p4 + 2] + part[p4 + 3];
+                                    h[(tb + k) * C + c] *= sycl::rsqrt(ss + eps);
+                                }
                             }
                             if (tb + kSub < t1) sycl::group_barrier(it.get_group());
                         }

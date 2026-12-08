@@ -4129,8 +4129,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         return e != nullptr && (int) std::strtol(e, nullptr, 10) != 0;
                     }();
                     const bool want_gdn_z = (!kva_state_only || kva_gdn_norm);
-                    const bool use_iqr_bf16_gdn =
-                        !has_gdn_l && !prefill_fp32_ref_enabled() && !strata::kernels::onednn_dense_ok(m.cs);
+                    const bool use_iqr_bf16_gdn = !has_gdn_l && !prefill_fp32_ref_enabled();
                     bool qkv_bf16 = false;
                     bool z_bf16 = false;
                     const bool qkv_z_paired =
