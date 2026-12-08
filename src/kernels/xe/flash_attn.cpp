@@ -2995,23 +2995,42 @@ sycl::event launch_mma(sycl::queue& q, const float* qv, QsaAttnPools p, const in
     });
 }
 
-// RDNA3 and RDNA4 (the WMMA instructions, amd_wmma.hpp), INT8 K and V: upstream's gfx12 kernel (qsa_prompt_attn.cu,
-// prompt_attn_wmma_kernel) in the scheme above.  PromptAttnMma's portable form gathered a chunk's whole K and V rows
-// into local memory as FP16, took its output through local memory a tile at a time, and passed 8 barriers each 32
-// cells; it ran the RX 9060 XT's 32K prompt's attention 3.2 times as long as upstream's (QSAGDN-STAGEA).  Here:
-//   * 32 cells a chunk (two 16-cell tiles), a lane a cell for the selection and page-table reads; sub-group g owns
-//     dims [64g, 64g + 64) (int8 scale group g) for q.k and p.v;
-//   * K goes from the pool straight into the B fragments (a lane its column's KN codes, exact as FP16), never through
-//     local memory; V goes to local memory as int8, each sub-group its own 64 bytes of a row;
-//   * the output stays in the accumulators, whose rows amd_wmma.hpp's row_of gives: each chunk's p.v starts from
-//     zero, and the output is scaled by the softmax's correction and the chunk's unit as it adds it;
-//   * the next chunk's rows, codes and scales are read before this chunk computes; 2 barriers a chunk;
-//   * the padding rows 12-15 never reach local memory (18 KB a work-group).
-// The arithmetic is PromptAttnMma's: q and p' as FP16 hi + lo, the four groups' q.k partials times their K scales in
-// a fixed order, the lazy softmax reference (TAU), p' relative to the chunk's largest V scale.
+// RDNA3 and RDNA4 (the WMMA instructions, amd_wmma.hpp), INT8 K and V: native INT8 WMMA (wmma_i32_16x16x16_iu8)
+// with exact 3-plane quantization (signed hi, signed lo, unsigned mid = 24 bits) for Q and P*vscale, zero vector-ALU
+// byte-to-FP16 conversion on K/V, and bank-conflict-free transposed V staging in LDS.
 namespace pw {
-constexpr int SG = 32, NSG = NG, WG = NSG * SG, CH = 32, PR = CH + 1, VR = 72 / 4;   // VR: words a staged V row
+constexpr int SG = 32, NSG = NG, WG = NSG * SG, CH = 32, PR = CH + 1, VR = 72 / 4;   // VR=18: 8*18=144=16 mod 32 -> 0 bank conflicts
+#if STRATA_AMD_WMMA
+inline xe::wmma::iv8 mad_u8s8(const xe::wmma::s8f& a, const xe::wmma::s8f& b, const xe::wmma::iv8& c) {
+#if defined(__GFX12__)
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a, true, b, c, false);
+#else
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a, true, b, c, false);
+#endif
 }
+inline void split3(float x, int& h, int& l, int& m) {
+    const int X = (int) sycl::rint(x * 65536.0f);
+    h = (X + 32768) >> 16;
+    const int r = X - (h << 16);
+    l = r >> 8;
+    m = r & 255;
+}
+inline uint32_t pack4(int a, int b, int c, int d) {
+    return (uint32_t) (a & 0xff) | ((uint32_t) (b & 0xff) << 8) | ((uint32_t) (c & 0xff) << 16) |
+           ((uint32_t) (d & 0xff) << 24);
+}
+inline float join3(int h, int l, int m) {
+    return (float) h + (float) (l * 256 + m) * (1.0f / 65536.0f);
+}
+inline void tr4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t* o) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        o[k] = ((w0 >> (8 * k)) & 0xffu) | (((w1 >> (8 * k)) & 0xffu) << 8) | (((w2 >> (8 * k)) & 0xffu) << 16) |
+               (((w3 >> (8 * k)) & 0xffu) << 24);
+    }
+}
+#endif
+}  // namespace pw
 template<int I4R_BITS = 0, int GH = G, int QG = 1, int EPI = 0>
 struct PromptAttnWmma {
     static_assert(GH * QG <= 16, "PromptAttnWmma rows must fit one 16-row WMMA tile");
@@ -3034,7 +3053,7 @@ struct PromptAttnWmma {
     sycl::local_accessor<float, 1> pr;      // [NR][PR]: p
     sycl::local_accessor<float, 1> vs;      // [NG][CH]: V's scales
     sycl::local_accessor<int, 1> valid;     // [CH]: bitmask (QG>1) or 0/1 validity (QG==1)
-    sycl::local_accessor<uint32_t, 1> vq;   // [NG][CH][VR]: a sub-group's V codes of its group, a row a cell
+    sycl::local_accessor<uint32_t, 1> vq;   // [NG][CH][VR]: V packed as {j=0..3} bytes per d_loc=0..15
     sycl::local_accessor<float, 1> mrow, lsum, alpha;
 
     [[sycl::reqd_work_group_size(1, pw::WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(pw::SG))]]
@@ -3045,8 +3064,6 @@ struct PromptAttnWmma {
         namespace W = xe::wmma;
         using W::KN;
         using W::KOFF;
-        using MA = W::A<half>;
-        using MB = W::Bc<half>;
         using pw::CH;
         using pw::PR;
         const auto grp = it.get_group();
@@ -3062,32 +3079,43 @@ struct PromptAttnWmma {
             if constexpr (QG == 1) return (int64_t) r * HD;
             else return (int64_t) (r / GH) * n_head * HD + (int64_t) (r % GH) * HD;
         };
-        // FP16 hi + lo and the FP16 scales through the conversion instructions: PromptAttn::split's integer round
-        // trip (for Intel's compiler, which took x - half(x) for zero) and f32_from_f16 were branches and loops here
-        // (qsa_prompt_attn_parity sees a lo that came out zero: the products would keep FP16's 11 bits)
-        const auto split = [](float x, MA& hi, MA& lo, int e) {
-            const _Float16 h = (_Float16) x;
-            hi.v[e] = h;
-            lo.v[e] = (_Float16) (x - (float) h);
-        };
         const auto h2f = [](uint16_t b) { return (float) sycl::bit_cast<_Float16>(b); };
         const float* qp = qv + qi * n_head * HD + kvh * GH * HD;
         float* out = attn ? (attn + qi * n_head * HD + kvh * GH * HD) : nullptr;
         const int32_t* sel = ids + gq * cap;
         const int n = (QG == 1) ? steps[qi * kStepCount + kStepWidth] : steps[gq];
 
-        float qm = 0.0f;
-        for (int i = t; i < nr * HD; i += pw::WG) qm = sycl::fmax(qm, sycl::fabs(qp[row_off(i / HD) + i % HD]));
-        qm = sycl::reduce_over_group(grp, qm, sycl::maximum<float>());
-        const int qe = qm > 0.0f ? (int) ((sycl::bit_cast<uint32_t>(qm) >> 23) & 0xFF) - 126 : 0;
-        const float qup = sycl::ldexp(1.0f, 14 - qe), qdown = sycl::ldexp(scale_log2, qe - 14);
-        // q's A fragments of this sub-group's 64 dims: row col (rows >= nr zero), its KN dims of each 16
-        MA qa[4], qb[4];
-        for (int kk = 0; kk < 4; ++kk)
+        // Per-(row, 64-dim group) 3-plane INT8 quantization of Q for native INT8 WMMA.
+        float qbuf[4][KN];
+        float qmx = 0.0f;
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+#pragma unroll
             for (int e = 0; e < KN; ++e) {
-                const float x = col < nr ? qp[row_off(col) + dim0 + kk * 16 + hf * KOFF + e] * qup : 0.0f;
-                split(x, qa[kk], qb[kk], e);
+                const float x = col < nr ? qp[row_off(col) + dim0 + kk * 16 + hf * KOFF + e] : 0.0f;
+                qbuf[kk][e] = x;
+                qmx = sycl::fmax(qmx, sycl::fabs(x));
             }
+        }
+        if constexpr (KN == 8) qmx = sycl::fmax(qmx, sycl::permute_group_by_xor(sg, qmx, 16));
+        const float qup = qmx > 0.0f ? 127.0f / qmx : 0.0f;
+        const float qinv_col = qmx * (1.0f / 127.0f);
+        float qinv_e[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) qinv_e[e] = sycl::select_from_group(sg, qinv_col, W::row_of(hf, e));
+        W::s8f qa_h[4], qa_l[4], qa_m[4];
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+#pragma unroll
+            for (int w = 0; w < KN / 4; ++w) {
+                int hh[4], ll[4], mm[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) pw::split3(qbuf[kk][w * 4 + i] * qup, hh[i], ll[i], mm[i]);
+                qa_h[kk][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
+                qa_l[kk][w] = (int) pw::pack4(ll[0], ll[1], ll[2], ll[3]);
+                qa_m[kk][w] = (int) pw::pack4(mm[0], mm[1], mm[2], mm[3]);
+            }
+        }
         if (t < NR) { mrow[t] = NEG_INF; lsum[t] = 0.0f; }
         W::C acc[4];
         for (int j = 0; j < 4; ++j) W::fill(sg, acc[j], 0.0f);
@@ -3106,8 +3134,7 @@ struct PromptAttnWmma {
             if constexpr (QG == 1) return (c0 + lane < n) ? 1 : 0;
             else return (c0 + lane < n) ? (int) masks[gq * cap + c0 + lane] : 0;
         };
-        // a chunk's reads: this sub-group's V slice of the lane's row and its scale; for each 16-cell tile, the K codes
-        // of the lane's column (KN a 16 dims) and its K scale
+        // a chunk's reads: K first (consumed immediately by Q*K^T), then V (overlaps with Q*K^T before staging)
         struct Reads {
             long long row;
             int msk;
@@ -3115,22 +3142,12 @@ struct PromptAttnWmma {
             float vsc, ksc[2];
             uint32_t kx[2][4][KN / 4];
         };
-        // without branches: a cell without a row reads the pool's row 0 and takes a zero scale (and no weight: its
-        // score is -inf), so its codes, finite, add nothing
         const auto fetch = [&](long long row, int msk, Reads& d) {
             d.row = row;
             d.msk = row >= 0 ? msk : 0;
             const long long rv = row >= 0 ? row : 0;
             if constexpr (I4R_BITS > 0) {
                 constexpr int RB = HD * I4R_BITS / 8 + 4;
-                const uint8_t* vptr = p.v_i4r + (size_t) rv * (size_t) RB;
-                for (int i = 0; i < 4; ++i) {
-                    uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
-                    i4r::unpack_s8_8<HD, I4R_BITS>(vptr, dim0 + i * 16, w0, w1);
-                    i4r::unpack_s8_8<HD, I4R_BITS>(vptr, dim0 + i * 16 + 8, w2, w3);
-                    d.v[i] = u32x4{w0, w1, w2, w3};
-                }
-                d.vsc = row >= 0 ? i4r::row_half_scale<HD, I4R_BITS>(vptr) : 0.0f;
                 for (int nt = 0; nt < 2; ++nt) {
                     const long long rr = sycl::select_from_group(sg, row, nt * 16 + col), rk = rr >= 0 ? rr : 0;
                     const uint8_t* kptr = p.k_i4r + (size_t) rk * (size_t) RB;
@@ -3142,10 +3159,15 @@ struct PromptAttnWmma {
                             i4r::unpack_s8_8<HD, I4R_BITS>(kptr, dd + 8, d.kx[nt][kk][2], d.kx[nt][kk][3]);
                     }
                 }
+                const uint8_t* vptr = p.v_i4r + (size_t) rv * (size_t) RB;
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+                    i4r::unpack_s8_8<HD, I4R_BITS>(vptr, dim0 + i * 16, w0, w1);
+                    i4r::unpack_s8_8<HD, I4R_BITS>(vptr, dim0 + i * 16 + 8, w2, w3);
+                    d.v[i] = u32x4{w0, w1, w2, w3};
+                }
+                d.vsc = row >= 0 ? i4r::row_half_scale<HD, I4R_BITS>(vptr) : 0.0f;
             } else {
-                const u32x4* src = reinterpret_cast<const u32x4*>(p.v_q + rv * HD + dim0);
-                for (int i = 0; i < 4; ++i) d.v[i] = src[i];
-                d.vsc = row >= 0 ? h2f(p.v_scale[rv * (HD / KV_Q8_GROUP) + g]) : 0.0f;
                 for (int nt = 0; nt < 2; ++nt) {
                     const long long rr = sycl::select_from_group(sg, row, nt * 16 + col), rk = rr >= 0 ? rr : 0;
                     d.ksc[nt] = rr >= 0 ? h2f(p.k_scale[rk * (HD / KV_Q8_GROUP) + g]) : 0.0f;
@@ -3161,33 +3183,50 @@ struct PromptAttnWmma {
                         }
                     }
                 }
+                const u32x4* src = reinterpret_cast<const u32x4*>(p.v_q + rv * HD + dim0);
+                for (int i = 0; i < 4; ++i) d.v[i] = src[i];
+                d.vsc = row >= 0 ? h2f(p.v_scale[rv * (HD / KV_Q8_GROUP) + g]) : 0.0f;
             }
         };
-        const auto code = [](uint32_t w, int i) { return (_Float16) (int) (int8_t) (w >> (8 * i)); };   // exact
         const auto compute = [&](const Reads& d) {
-            // stage this sub-group's V slice and scales (its own: no other sub-group reads them)
-            uint32_t* vrow = &vq[((size_t) g * CH + lane) * pw::VR];
-            for (int i = 0; i < 4; ++i)
-                for (int k = 0; k < 4; ++k) vrow[4 * i + k] = d.v[i][k];
-            vs[g * CH + lane] = d.vsc;
-            if (g == 0) valid[lane] = d.msk;
-            // q.k of the NR rows and this sub-group's 64 dims for both tiles, times the cell's K scale
+            // 1. Q * K^T via native 3-plane INT8 WMMA (zero FP16 conversion on K)
+#pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-                W::C s;
-                W::fill(sg, s, 0.0f);
+                W::iv8 sh{0, 0, 0, 0, 0, 0, 0, 0};
+                W::iv8 sl{0, 0, 0, 0, 0, 0, 0, 0};
+                W::iv8 sm{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
                 for (int kk = 0; kk < 4; ++kk) {
-                    MB b;
-                    for (int e = 0; e < KN; ++e) b.v[e] = code(d.kx[nt][kk][e / 4], e % 4);
-                    W::mad(sg, s, qa[kk], b, s);
-                    W::mad(sg, s, qb[kk], b, s);
+                    W::s8f bk;
+#pragma unroll
+                    for (int w = 0; w < KN / 4; ++w) bk[w] = (int) d.kx[nt][kk][w];
+                    sh = W::mad_s8(qa_h[kk], bk, sh);
+                    sl = W::mad_s8(qa_l[kk], bk, sl);
+                    sm = pw::mad_u8s8(qa_m[kk], bk, sm);
                 }
+                const float ksc = d.ksc[nt];
+#pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int r = W::row_of(hf, e);
-                    if (r < NR) part[((size_t) g * NR + r) * PR + nt * 16 + col] = s.v[e] * d.ksc[nt];
+                    if (r < NR) {
+                        part[((size_t) g * NR + r) * PR + nt * 16 + col] =
+                            pw::join3(sh[e], sl[e], sm[e]) * qinv_e[e] * ksc;
+                    }
                 }
             }
+            // 2. Stage V transposed across the 4 dim-tiles j=0..3 so each word holds {d_loc, d_loc+16, d_loc+32, d_loc+48}
+            uint32_t* vrow = &vq[((size_t) g * CH + lane) * pw::VR];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t tr[4];
+                pw::tr4x4(d.v[0][k], d.v[1][k], d.v[2][k], d.v[3][k], tr);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) vrow[k * 4 + m] = tr[m];
+            }
+            vs[g * CH + lane] = d.vsc;
+            if (g == 0) valid[lane] = d.msk;
             sycl::group_barrier(grp);
-            // online softmax as PromptAttnMma's: row t / 8, 4 cells each, 8 neighbouring lanes a row
+            // 3. Online softmax: row t / 8, 4 cells each, 8 neighbouring lanes a row
             if (t < NR * 8) {
                 constexpr int PER = CH / 8;
                 const int r = t / 8, sub = t % 8;
@@ -3197,7 +3236,7 @@ struct PromptAttnWmma {
                     const int c = sub * PER + j;
                     const auto pt = [&](int gg) { return part[((size_t) gg * NR + r) * PR + c]; };
                     const float sc = ((pt(0) + pt(1)) + pt(2)) + pt(3);
-                    x[j] = (r < nr && (valid[c] & q_bit) != 0) ? sc * qdown : NEG_INF;
+                    x[j] = (r < nr && (valid[c] & q_bit) != 0) ? sc * scale_log2 : NEG_INF;
                     mxv = sycl::fmax(mxv, x[j]);
                 }
                 for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
@@ -3218,34 +3257,75 @@ struct PromptAttnWmma {
                 }
             }
             sycl::group_barrier(grp);
-            // p.v of the NR rows and this sub-group's 64 dims: p' = p * vscale / unit as hi + lo, the chunk's unit its
-            // largest V scale of the group / PSCALE; two k-steps of 16 cells, four tiles of 16 dims
-            const float vm = sycl::reduce_over_group(sg, sycl::fabs(d.vsc), sycl::maximum<float>());
-            const float unit = vm * (1.0f / PSCALE), vup = vm > 0.0f ? PSCALE / vm : 0.0f;
-            W::C tmp[4];
-            for (int j = 0; j < 4; ++j) W::fill(sg, tmp[j], 0.0f);
-            const int8_t* vb = reinterpret_cast<const int8_t*>(&vq[(size_t) g * CH * pw::VR]);
+            // 4. P * V via native 3-plane INT8 WMMA with 0-bank-conflict 32-bit V loads + in-register 4x4 transpose
+            float pbuf[2][KN];
+            float pmx = 0.0f;
+#pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
-                const int cb = ks * 16 + hf * KOFF;   // this lane's KN cells
-                MA ph, pl;
+                const int cb = ks * 16 + hf * KOFF;
+#pragma unroll
                 for (int e = 0; e < KN; ++e) {
-                    const float w = col < nr ? pr[(size_t) col * PR + cb + e] * (vs[g * CH + cb + e] * vup) : 0.0f;
-                    split(w, ph, pl, e);
-                }
-                for (int j = 0; j < 4; ++j) {
-                    MB b;   // V's column j * 16 + col, cells cb onwards
-                    for (int e = 0; e < KN; ++e) b.v[e] = (_Float16) (int) vb[(size_t) (cb + e) * (pw::VR * 4) + j * 16 + col];
-                    W::mad(sg, tmp[j], ph, b, tmp[j]);
-                    W::mad(sg, tmp[j], pl, b, tmp[j]);
+                    const float w = col < nr ? pr[(size_t) col * PR + cb + e] * vs[g * CH + cb + e] : 0.0f;
+                    pbuf[ks][e] = w;
+                    pmx = sycl::fmax(pmx, sycl::fabs(w));
                 }
             }
-            float a[8];
+            if constexpr (KN == 8) pmx = sycl::fmax(pmx, sycl::permute_group_by_xor(sg, pmx, 16));
+            const float pup = pmx > 0.0f ? 127.0f / pmx : 0.0f;
+            const float pinv_col = pmx * (1.0f / 127.0f);
+            float pinv_e[8], a[8];
+#pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int r = W::row_of(hf, e);
+                pinv_e[e] = sycl::select_from_group(sg, pinv_col, r);
                 a[e] = r < nr ? alpha[r] : 0.0f;
             }
-            for (int j = 0; j < 4; ++j)
-                for (int e = 0; e < 8; ++e) acc[j].v[e] = sycl::fma(acc[j].v[e], a[e], tmp[j].v[e] * unit);
+            W::s8f pa_h[2], pa_l[2], pa_m[2];
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+                for (int w = 0; w < KN / 4; ++w) {
+                    int hh[4], ll[4], mm[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) pw::split3(pbuf[ks][w * 4 + i] * pup, hh[i], ll[i], mm[i]);
+                    pa_h[ks][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
+                    pa_l[ks][w] = (int) pw::pack4(ll[0], ll[1], ll[2], ll[3]);
+                    pa_m[ks][w] = (int) pw::pack4(mm[0], mm[1], mm[2], mm[3]);
+                }
+            }
+            const uint32_t* vq_g = &vq[(size_t) g * CH * pw::VR];
+            W::s8f bv[2][4];
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int cb = ks * 16 + hf * KOFF;
+#pragma unroll
+                for (int w = 0; w < KN / 4; ++w) {
+                    const uint32_t w0 = vq_g[(size_t) (cb + w * 4 + 0) * pw::VR + col];
+                    const uint32_t w1 = vq_g[(size_t) (cb + w * 4 + 1) * pw::VR + col];
+                    const uint32_t w2 = vq_g[(size_t) (cb + w * 4 + 2) * pw::VR + col];
+                    const uint32_t w3 = vq_g[(size_t) (cb + w * 4 + 3) * pw::VR + col];
+                    uint32_t tr[4];
+                    pw::tr4x4(w0, w1, w2, w3, tr);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) bv[ks][j][w] = (int) tr[j];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                W::iv8 th{0, 0, 0, 0, 0, 0, 0, 0};
+                W::iv8 tl{0, 0, 0, 0, 0, 0, 0, 0};
+                W::iv8 tm{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    th = W::mad_s8(pa_h[ks], bv[ks][j], th);
+                    tl = W::mad_s8(pa_l[ks], bv[ks][j], tl);
+                    tm = pw::mad_u8s8(pa_m[ks], bv[ks][j], tm);
+                }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    acc[j].v[e] = sycl::fma(acc[j].v[e], a[e], pw::join3(th[e], tl[e], tm[e]) * pinv_e[e]);
+                }
+            }
             // no barrier: vq and vs are this sub-group's own, and part, pr, alpha and valid change only after the next
             // chunk's first barrier, which every sub-group reaches after this p.v
         };
