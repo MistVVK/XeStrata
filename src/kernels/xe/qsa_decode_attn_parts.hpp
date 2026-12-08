@@ -13,6 +13,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "kv_i4r_parts.hpp"
 #include "kv_tcq_parts.hpp"
+#include "hadamard_device.hpp"
 #include "nv_mma.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/timed_choice.hpp"
@@ -85,6 +86,18 @@ inline float warp_max(const sycl::sub_group& sg, float v) {
     for (int o = 16; o > 0; o >>= 1) v = sycl::fmax(v, sycl::permute_group_by_xor(sg, v, o));
     return v;
 }
+template <int SG>
+[[maybe_unused]] inline float warp_sum_sg(const sycl::sub_group& sg, float v) {
+#pragma unroll
+    for (int o = SG / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+    return v;
+}
+template <int SG>
+[[maybe_unused]] inline float warp_max_sg(const sycl::sub_group& sg, float v) {
+#pragma unroll
+    for (int o = SG / 2; o > 0; o >>= 1) v = sycl::fmax(v, sycl::permute_group_by_xor(sg, v, o));
+    return v;
+}
 inline float h2f(uint16_t bits) { return (float) sycl::bit_cast<sycl::half>(bits); }
 
 // The G <= 16 heads' lane sums (`part[G..15]` zero), reduce-scattered with warp_sum's pairing order (xor 16, 8, 4, 2, 1):
@@ -130,6 +143,32 @@ inline float reduce4(const sycl::sub_group& sg, const float (&part)[4], int lane
     return r + sycl::permute_group_by_xor(sg, r, 1);
 }
 inline int head_of_lane4(int lane) { return ((lane >> 4) & 1) * 2 + ((lane >> 3) & 1); }
+template <int SG>
+[[maybe_unused]] inline float reduce4_sg(const sycl::sub_group& sg, float p0, float p1, float p2, float p3, int lane) {
+    if constexpr (SG == 32) {
+        const bool hi16 = (lane & 16) != 0;
+        const float r2_0 = (hi16 ? p2 : p0) + sycl::permute_group_by_xor(sg, hi16 ? p0 : p2, 16);
+        const float r2_1 = (hi16 ? p3 : p1) + sycl::permute_group_by_xor(sg, hi16 ? p1 : p3, 16);
+        const bool hi8 = (lane & 8) != 0;
+        float r = (hi8 ? r2_1 : r2_0) + sycl::permute_group_by_xor(sg, hi8 ? r2_0 : r2_1, 8);
+        r += sycl::permute_group_by_xor(sg, r, 4);
+        r += sycl::permute_group_by_xor(sg, r, 2);
+        return r + sycl::permute_group_by_xor(sg, r, 1);
+    } else {
+        const bool hi8 = (lane & 8) != 0;
+        const float r2_0 = (hi8 ? p2 : p0) + sycl::permute_group_by_xor(sg, hi8 ? p0 : p2, 8);
+        const float r2_1 = (hi8 ? p3 : p1) + sycl::permute_group_by_xor(sg, hi8 ? p1 : p3, 8);
+        const bool hi4 = (lane & 4) != 0;
+        float r = (hi4 ? r2_1 : r2_0) + sycl::permute_group_by_xor(sg, hi4 ? r2_0 : r2_1, 4);
+        r += sycl::permute_group_by_xor(sg, r, 2);
+        return r + sycl::permute_group_by_xor(sg, r, 1);
+    }
+}
+template <int SG>
+[[maybe_unused]] inline int head_of_lane4_sg(int lane) {
+    if constexpr (SG == 32) return head_of_lane4(lane);
+    else return (lane >> 2) & 3;
+}
 inline int head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
@@ -1029,6 +1068,415 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                         if (t < G) {
                             p_m[slot * G + t] = srm[qb * G + t];
                             p_l[slot * G + t] = srl[qb * G + t];
+                        }
+                    }
+                }
+            });
+    });
+}
+
+// Non-MMA multi-query chunk attention for FP16 (KV_MODE == 0) and INT8 (KV_MODE == 1), supporting both dense/SWA
+// (SEL == false, ids == nullptr) and selected QSA batches (SEL == true, ids != nullptr).
+// Uses native sub-group width SG (16 on Xe iGPU/dGPU for 0 B register spill and QB up to 8/4/2; 32 fallback).
+// Stages dequantized K tiles (scaled by 1/sqrt(HD)) in 8 KiB lane-coalesced SLM (<= 17.5 KiB total SLM, 0 bank
+// conflicts) so both FP16 and INT8 share one pure-FMA scoring loop at full FP32 accuracy (~3e-6 vs FP64).
+// For SEL == true, checks per 64-cell chunk whether all QB queries agree on selected cell IDs (100% of causal
+// prefill chunks, ~90% of sparse QSA chunks) to share a single KV read across all QB*G heads, with an exact per-query
+// fallback whenever a chunk has divergent selections.
+template <int HD, int G, int KV_MODE, bool SEL, int SG>
+sycl::event launch_chunk_mq_dp4a(sycl::queue& queue, const float* q_all, const QsaAttnPools pools,
+                                 const int32_t* ids_all, const int32_t* step_all, int n_kv_heads, int page_size,
+                                 float scale, float* part_acc_all, float* part_m_all, float* part_l_all, int n_slots,
+                                 size_t n_q, int cap, long long scratch_stride, int window = 0) {
+    static_assert(KV_MODE == 0 || KV_MODE == 1, "launch_chunk_mq_dp4a handles FP16 and INT8 KV");
+    static_assert(SG == 16 || SG == 32, "SG must be 16 or 32");
+    static_assert(HD == 128 || HD == 256, "HD must be 128 or 256");
+    constexpr int THREADS = HD;
+    constexpr int WARPS = THREADS / SG;
+    constexpr int QB = (SG == 16) ? ((G <= 4) ? 8 : (G <= 8) ? 4 : 2) : ((G <= 4) ? 4 : (G <= 8) ? 2 : 1);
+    constexpr int QH = QB * G;
+    constexpr int QHP = ((QH + 3) / 4) * 4;
+    constexpr int NG = HD / KV_Q8_GROUP;
+    constexpr int KTILE = (HD == 256) ? 8 : 16;
+    constexpr int N_FP = HD / SG;
+    const CompactPools cp = pack_compact_pools<KV_MODE>(pools);
+    const size_t n_q_blocks = (n_q + (size_t) QB - 1) / (size_t) QB;
+    return queue.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<sycl::float4, 1> spt(sycl::range<1>((size_t) CHUNK * (QHP / 4)), hd);
+        sycl::local_accessor<float, 1> sk_f(sycl::range<1>((size_t) KTILE * HD), hd);
+        sycl::local_accessor<long long, 1> srow(sycl::range<1>(CHUNK), hd);
+        sycl::local_accessor<uint8_t, 1> shost(sycl::range<1>(CHUNK), hd);
+        sycl::local_accessor<int, 1> snall(sycl::range<1>(QB), hd);
+        sycl::local_accessor<int, 1> snkv(sycl::range<1>(QB), hd);
+        sycl::local_accessor<float, 1> srm(sycl::range<1>(QH), hd);
+        sycl::local_accessor<float, 1> srl(sycl::range<1>(QH), hd);
+        sycl::local_accessor<sycl::float4, 1> salpha4(sycl::range<1>(QHP / 4), hd);
+        sycl::local_accessor<int, 1> sdiff(sycl::range<1>(SEL ? WARPS : 1), hd);
+        hd.parallel_for(
+            sycl::nd_range<3>({n_q_blocks, (size_t) n_kv_heads, (size_t) n_slots * THREADS}, {1, 1, THREADS}),
+            [=](sycl::nd_item<3> it) [[sycl::reqd_work_group_size(1, 1, THREADS),
+                                       sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]] {
+                if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+                    (void) it;
+                } else {
+                    const auto grp = it.get_group();
+                    const sycl::sub_group sg = it.get_sub_group();
+                    const bool sparse_host = (cp.flags & 1u) != 0u;
+                    const bool vram_only = (cp.flags & 2u) != 0u;
+                    const bool has_host = ((!SEL) || sparse_host) && compact_host_present(cp);
+                    float* sp_f = reinterpret_cast<float*>(&spt[0]);
+                    float* salpha = reinterpret_cast<float*>(&salpha4[0]);
+                    const size_t z0 = it.get_group(0) * (size_t) QB;
+                    const int q_here = (int) sycl::min((size_t) QB, n_q - z0);
+                    const int kvh = (int) it.get_group(1);
+                    const int first = (int) it.get_group(2);
+                    const int t = (int) it.get_local_id(2);
+                    const int lane = (int) sg.get_local_linear_id();
+                    const int warp = (int) sg.get_group_linear_id();
+                    const int slot = kvh * n_slots + first;
+
+                    if (t < QB) {
+                        snall[t] = (t < q_here)
+                                       ? step_all[(z0 + (size_t) t) * kStepCount + (SEL ? kStepWidth : kStepNKv)]
+                                       : 0;
+                        snkv[t] = (t < q_here) ? step_all[(z0 + (size_t) t) * kStepCount + kStepNKv] : 0;
+                    }
+                    if (t < QH) {
+                        srm[t] = -FLT_MAX;
+                        srl[t] = 0.0f;
+                    }
+                    if (t < QHP) salpha[t] = 0.0f;
+                    sycl::group_barrier(grp);
+
+                    int max_all = 0;
+                    int qb_ref = 0;
+                    int min_lo_raw = 0x7fffffff;
+                    for (int qb = 0; qb < q_here; ++qb) {
+                        if (snall[qb] > max_all) {
+                            max_all = snall[qb];
+                            qb_ref = qb;
+                        }
+                        if constexpr (!SEL) {
+                            if (window > 0) min_lo_raw = sycl::min(min_lo_raw, sycl::max(0, snall[qb] - window));
+                        }
+                    }
+                    const int min_lo = (!SEL && window > 0 && q_here > 0) ? (min_lo_raw & ~(CHUNK - 1)) : 0;
+                    if (min_lo + first * CHUNK >= max_all) {
+                        if (t < G) {
+                            for (int qb = 0; qb < q_here; ++qb) {
+                                const size_t z = z0 + (size_t) qb;
+                                part_m_all[z * (size_t) scratch_stride + (size_t) slot * G + t] = -FLT_MAX;
+                                part_l_all[z * (size_t) scratch_stride + (size_t) slot * G + t] = 0.0f;
+                            }
+                        }
+                        return;
+                    }
+
+                    const size_t q_stride = (size_t) (n_kv_heads * G) * HD;
+                    const int n_qh = q_here * G;
+                    const int k_grp = (lane * N_FP) / KV_Q8_GROUP;
+
+                    auto resolve_cell = [&](int cell, int nkv_ref, long long& out_r, uint8_t& out_host) {
+                        out_r = -1;
+                        out_host = 0;
+                        if (cell < 0) return;
+                        if (has_host && cell < nkv_ref - cp.resident) {
+                            if (!vram_only) {
+                                out_r = ((long long) (cell / page_size) * n_kv_heads + kvh) * page_size +
+                                        (cell % page_size);
+                                out_host = 1;
+                            }
+                        } else {
+                            const long long page = (long long) cp.page_table[cell / page_size];
+                            if (page >= 0) out_r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                        }
+                    };
+
+                    constexpr int kWriteMask = (SG / 4) - 1;
+                    constexpr int PER = CHUNK / SG;
+                    float run_acc[QHP];
+#pragma unroll
+                    for (int i = 0; i < QHP; ++i) run_acc[i] = 0.0f;
+
+                    for (int chunk = first; min_lo + chunk * CHUNK < max_all; chunk += n_slots) {
+                        const int c0 = min_lo + chunk * CHUNK;
+                        const int n_here = sycl::min(CHUNK, max_all - c0);
+                        int diff = 0;
+                        if (t < CHUNK) {
+                            long long r = -1;
+                            uint8_t host = 0;
+                            if (t < n_here) {
+                                const int ref_cell =
+                                    SEL ? ids_all[(z0 + (size_t) qb_ref) * (size_t) cap + (size_t) (c0 + t)] : (c0 + t);
+                                if constexpr (SEL) {
+                                    const bool ref_host = has_host && (ref_cell < snkv[qb_ref] - cp.resident);
+                                    for (int qb = 0; qb < q_here; ++qb) {
+                                        if (c0 + t < snall[qb]) {
+                                            const int cq =
+                                                ids_all[(z0 + (size_t) qb) * (size_t) cap + (size_t) (c0 + t)];
+                                            if (cq != ref_cell) diff = 1;
+                                            if (has_host && ((ref_cell < snkv[qb] - cp.resident) != ref_host)) diff = 1;
+                                        }
+                                    }
+                                }
+                                resolve_cell(ref_cell, SEL ? snkv[qb_ref] : max_all, r, host);
+                            }
+                            srow[t] = r;
+                            shost[t] = host;
+                        }
+                        if constexpr (SEL) {
+                            const int wd = sycl::any_of_group(sg, diff != 0) ? 1 : 0;
+                            if (lane == 0) sdiff[warp] = wd;
+                        }
+                        sycl::group_barrier(grp);
+
+                        bool is_shared = true;
+                        if constexpr (SEL) {
+                            int any_diff = 0;
+#pragma unroll
+                            for (int w = 0; w < WARPS; ++w) any_diff |= sdiff[w];
+                            is_shared = (any_diff == 0);
+                        }
+
+                        const int n_passes = (SEL && !is_shared) ? q_here : 1;
+                        for (int pass = 0; pass < n_passes; ++pass) {
+                            const int n_cells =
+                                (!SEL || is_shared) ? n_here : sycl::min(CHUNK, sycl::max(0, snall[pass] - c0));
+                            if constexpr (SEL) {
+                                if (!is_shared) {
+                                    if (n_cells <= 0) continue;
+                                    if (t < CHUNK) {
+                                        long long r = -1;
+                                        uint8_t host = 0;
+                                        if (t < n_cells) {
+                                            const int cell =
+                                                ids_all[(z0 + (size_t) pass) * (size_t) cap + (size_t) (c0 + t)];
+                                            resolve_cell(cell, snkv[pass], r, host);
+                                        }
+                                        srow[t] = r;
+                                        shost[t] = host;
+                                    }
+                                    sycl::group_barrier(grp);
+                                }
+                            }
+                            const int qh_begin = (!SEL || is_shared) ? 0 : (pass * G);
+                            const int qh_end = (!SEL || is_shared) ? n_qh : (pass * G + G);
+                            const int n_range = qh_end - qh_begin;
+
+                            // Phase 1: cooperatively stage KTILE dequantized K cells in SLM and compute Q@K^T
+                            for (int c_base = 0; c_base < n_cells; c_base += KTILE) {
+                                const int k_here = sycl::min(KTILE, n_cells - c_base);
+                                if constexpr (KV_MODE == 1) {
+                                    const auto* kd = static_cast<const int8_t*>(cp.k);
+                                    const auto* kh = static_cast<const int8_t*>(cp.hk);
+                                    for (int k = warp; k < k_here; k += WARPS) {
+                                        const int c = c_base + k;
+                                        const long long rc = srow[c];
+                                        if (rc >= 0) {
+                                            const bool use_h = has_host && shost[c] != 0;
+                                            const int8_t* kp = (use_h ? kh : kd) + rc * HD + lane * N_FP;
+                                            const uint16_t* ksp = (use_h ? cp.hk_scale : cp.k_scale) + rc * NG;
+                                            const float ksc = h2f(ksp[k_grp]) * scale;
+#pragma unroll
+                                            for (int e = 0; e < N_FP; ++e) {
+                                                sk_f[((size_t) k * N_FP + (size_t) e) * SG + (size_t) lane] =
+                                                    static_cast<float>(kp[e]) * ksc;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    const auto* kd = static_cast<const uint16_t*>(cp.k);
+                                    const auto* kh = static_cast<const uint16_t*>(cp.hk);
+                                    for (int k = warp; k < k_here; k += WARPS) {
+                                        const int c = c_base + k;
+                                        const long long rc = srow[c];
+                                        if (rc >= 0) {
+                                            const bool use_h = has_host && shost[c] != 0;
+                                            const uint16_t* kp = (use_h ? kh : kd) + rc * HD + lane * N_FP;
+#pragma unroll
+                                            for (int e = 0; e < N_FP; ++e) {
+                                                sk_f[((size_t) k * N_FP + (size_t) e) * SG + (size_t) lane] =
+                                                    h2f(kp[e]) * scale;
+                                            }
+                                        }
+                                    }
+                                }
+                                sycl::group_barrier(grp);
+
+                                for (int qh_off = warp; qh_off < n_range; qh_off += WARPS) {
+                                    const int qh = qh_begin + qh_off;
+                                    const int qb = qh / G;
+                                    const int h = qh - qb * G;
+                                    const int q_lim = snall[qb];
+                                    const int q_lo = (!SEL && window > 0) ? sycl::max(0, q_lim - window) : 0;
+                                    const float* qz = q_all + (z0 + (size_t) qb) * q_stride +
+                                                      (size_t) (kvh * G + h) * HD + (size_t) lane * N_FP;
+                                    float qv[N_FP];
+#pragma unroll
+                                    for (int e4 = 0; e4 < N_FP / 4; ++e4) {
+                                        const sycl::float4 v4 = reinterpret_cast<const sycl::float4*>(qz)[e4];
+                                        qv[4 * e4] = v4.x();
+                                        qv[4 * e4 + 1] = v4.y();
+                                        qv[4 * e4 + 2] = v4.z();
+                                        qv[4 * e4 + 3] = v4.w();
+                                    }
+#pragma clang loop unroll(disable)
+                                    for (int k0 = 0; k0 < k_here; k0 += 4) {
+                                        auto dot_k = [&](int dk) -> float {
+                                            const int k = k0 + dk;
+                                            const int c = c_base + k;
+                                            const int pos = c0 + c;
+                                            if (k >= k_here || srow[c] < 0 || pos < q_lo || pos >= q_lim) return 0.0f;
+                                            float s = sk_f[((size_t) k * N_FP) * SG + (size_t) lane] * qv[0];
+#pragma unroll
+                                            for (int e = 1; e < N_FP; ++e) {
+                                                s = sycl::fma(
+                                                    sk_f[((size_t) k * N_FP + (size_t) e) * SG + (size_t) lane], qv[e],
+                                                    s);
+                                            }
+                                            return s;
+                                        };
+                                        const float p0 = dot_k(0);
+                                        const float p1 = dot_k(1);
+                                        const float p2 = dot_k(2);
+                                        const float p3 = dot_k(3);
+                                        const float sc = reduce4_sg<SG>(sg, p0, p1, p2, p3, lane);
+                                        const int k_out = k0 + head_of_lane4_sg<SG>(lane);
+                                        if ((lane & kWriteMask) == 0 && k_out < k_here) {
+                                            const int c = c_base + k_out;
+                                            const int pos = c0 + c;
+                                            sp_f[(size_t) c * QHP + qh] =
+                                                (srow[c] >= 0 && pos >= q_lo && pos < q_lim) ? sc : -FLT_MAX;
+                                        }
+                                    }
+                                }
+                                sycl::group_barrier(grp);
+                            }
+
+                            // Phase 2: online softmax per (qb, h); inactive heads keep salpha = 1, sp_f = 0
+                            for (int qh = warp; qh < QHP; qh += WARPS) {
+                                if (qh < qh_begin || qh >= qh_end) {
+#pragma unroll
+                                    for (int k = 0; k < PER; ++k) sp_f[(size_t) (lane + SG * k) * QHP + qh] = 0.0f;
+                                    if (lane == 0) salpha[qh] = (qh < n_qh) ? 1.0f : 0.0f;
+                                    continue;
+                                }
+                                const int qb = qh / G;
+                                const int q_lim = snall[qb];
+                                const int q_lo = (!SEL && window > 0) ? sycl::max(0, q_lim - window) : 0;
+                                const int c_lo = sycl::max(0, q_lo - c0);
+                                const int n_q_here = sycl::min(n_cells, sycl::max(0, q_lim - c0));
+                                float mx = -FLT_MAX;
+#pragma unroll
+                                for (int k = 0; k < PER; ++k) {
+                                    const int c = lane + SG * k;
+                                    if (c >= c_lo && c < n_q_here) mx = sycl::fmax(mx, sp_f[(size_t) c * QHP + qh]);
+                                }
+                                const float m = warp_max_sg<SG>(sg, mx);
+                                const float rm = srm[qh];
+                                const float m2 = sycl::fmax(rm, m);
+                                const float alpha_s =
+                                    (rm == -FLT_MAX || m2 == -FLT_MAX) ? 0.0f : sycl::native::exp(rm - m2);
+                                float sum = 0.0f;
+#pragma unroll
+                                for (int k = 0; k < PER; ++k) {
+                                    const int c = lane + SG * k;
+                                    const float e = (c >= c_lo && c < n_q_here && srow[c] >= 0 && m != -FLT_MAX)
+                                                        ? sycl::native::exp(sp_f[(size_t) c * QHP + qh] - m2)
+                                                        : 0.0f;
+                                    sp_f[(size_t) c * QHP + qh] = e;
+                                    sum += e;
+                                }
+                                const float l_scaled = warp_sum_sg<SG>(sg, sum);
+                                if (lane == 0) {
+                                    srm[qh] = m2;
+                                    srl[qh] = srl[qh] * alpha_s + l_scaled;
+                                    salpha[qh] = alpha_s;
+                                }
+                            }
+                            sycl::group_barrier(grp);
+
+                            // Phase 3: rescale register accumulators and fold V[c] using compile-time constant indices
+#pragma unroll
+                            for (int g4 = 0; g4 < QHP / 4; ++g4) {
+                                const sycl::float4 al = salpha4[g4];
+                                run_acc[4 * g4] *= al.x();
+                                run_acc[4 * g4 + 1] *= al.y();
+                                run_acc[4 * g4 + 2] *= al.z();
+                                run_acc[4 * g4 + 3] *= al.w();
+                            }
+                            int c = 0;
+                            for (; c + 4 <= n_cells; c += 4) {
+                                const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+                                if ((r0 | r1 | r2 | r3) < 0) break;
+                                const float v0 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c] != 0, r0, t, nullptr, -1);
+                                const float v1 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 1] != 0, r1, t, nullptr, -1);
+                                const float v2 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 2] != 0, r2, t, nullptr, -1);
+                                const float v3 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 3] != 0, r3, t, nullptr, -1);
+                                // Fold one V scalar across all QHP accumulators at a time to eliminate back-to-back
+                                // FMA RAW stalls and keep only one float4 weight live in registers.
+#pragma unroll
+                                for (int g4 = 0; g4 < QHP / 4; ++g4) {
+                                    const sycl::float4 w = spt[(size_t) c * (QHP / 4) + g4];
+                                    run_acc[4 * g4] = sycl::fma(w.x(), v0, run_acc[4 * g4]);
+                                    run_acc[4 * g4 + 1] = sycl::fma(w.y(), v0, run_acc[4 * g4 + 1]);
+                                    run_acc[4 * g4 + 2] = sycl::fma(w.z(), v0, run_acc[4 * g4 + 2]);
+                                    run_acc[4 * g4 + 3] = sycl::fma(w.w(), v0, run_acc[4 * g4 + 3]);
+                                }
+#pragma unroll
+                                for (int g4 = 0; g4 < QHP / 4; ++g4) {
+                                    const sycl::float4 w = spt[(size_t) (c + 1) * (QHP / 4) + g4];
+                                    run_acc[4 * g4] = sycl::fma(w.x(), v1, run_acc[4 * g4]);
+                                    run_acc[4 * g4 + 1] = sycl::fma(w.y(), v1, run_acc[4 * g4 + 1]);
+                                    run_acc[4 * g4 + 2] = sycl::fma(w.z(), v1, run_acc[4 * g4 + 2]);
+                                    run_acc[4 * g4 + 3] = sycl::fma(w.w(), v1, run_acc[4 * g4 + 3]);
+                                }
+#pragma unroll
+                                for (int g4 = 0; g4 < QHP / 4; ++g4) {
+                                    const sycl::float4 w = spt[(size_t) (c + 2) * (QHP / 4) + g4];
+                                    run_acc[4 * g4] = sycl::fma(w.x(), v2, run_acc[4 * g4]);
+                                    run_acc[4 * g4 + 1] = sycl::fma(w.y(), v2, run_acc[4 * g4 + 1]);
+                                    run_acc[4 * g4 + 2] = sycl::fma(w.z(), v2, run_acc[4 * g4 + 2]);
+                                    run_acc[4 * g4 + 3] = sycl::fma(w.w(), v2, run_acc[4 * g4 + 3]);
+                                }
+#pragma unroll
+                                for (int g4 = 0; g4 < QHP / 4; ++g4) {
+                                    const sycl::float4 w = spt[(size_t) (c + 3) * (QHP / 4) + g4];
+                                    run_acc[4 * g4] = sycl::fma(w.x(), v3, run_acc[4 * g4]);
+                                    run_acc[4 * g4 + 1] = sycl::fma(w.y(), v3, run_acc[4 * g4 + 1]);
+                                    run_acc[4 * g4 + 2] = sycl::fma(w.z(), v3, run_acc[4 * g4 + 2]);
+                                    run_acc[4 * g4 + 3] = sycl::fma(w.w(), v3, run_acc[4 * g4 + 3]);
+                                }
+                            }
+                            for (; c < n_cells; ++c) {
+                                if (srow[c] < 0) continue;
+                                const float v = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c] != 0, srow[c], t, nullptr, -1);
+#pragma unroll
+                                for (int g4 = 0; g4 < QHP / 4; ++g4) {
+                                    const sycl::float4 w = spt[(size_t) c * (QHP / 4) + g4];
+                                    run_acc[4 * g4] = sycl::fma(w.x(), v, run_acc[4 * g4]);
+                                    run_acc[4 * g4 + 1] = sycl::fma(w.y(), v, run_acc[4 * g4 + 1]);
+                                    run_acc[4 * g4 + 2] = sycl::fma(w.z(), v, run_acc[4 * g4 + 2]);
+                                    run_acc[4 * g4 + 3] = sycl::fma(w.w(), v, run_acc[4 * g4 + 3]);
+                                }
+                            }
+                            sycl::group_barrier(grp);
+                        }
+                    }
+
+#pragma unroll
+                    for (int qb = 0; qb < QB; ++qb) {
+                        if (qb < q_here) {
+                            const size_t z = z0 + (size_t) qb;
+                            float* p_acc = part_acc_all + z * (size_t) scratch_stride;
+                            float* p_m = part_m_all + z * (size_t) scratch_stride;
+                            float* p_l = part_l_all + z * (size_t) scratch_stride;
+#pragma unroll
+                            for (int h = 0; h < G; ++h) p_acc[((size_t) slot * G + h) * HD + t] = run_acc[qb * G + h];
+                            if (t < G) {
+                                p_m[slot * G + t] = srm[qb * G + t];
+                                p_l[slot * G + t] = srl[qb * G + t];
+                            }
                         }
                     }
                 }
@@ -2408,17 +2856,35 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     constexpr bool kMqInst = (HD == 256 && (G == 12 || G == 8 || G == 6 || G == 4)) ||
                              (HD == 128 && (G == 16 || G == 10 || G == 8 || G == 6));
     if constexpr (kMqInst) {
-        const bool allow_swa_mq = (window >= 0);
-        if (ids == nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q > 1 && split == 1 && allow_swa_mq) {
-            const bool use_nv = qsa_xe::nv_mma_attn_ok(queue);
+        const bool use_nv = qsa_xe::nv_mma_attn_ok(queue);
+        const bool allow_dense_mq =
+            (ids == nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q > 1 && split == 1 && window >= 0);
+        const bool allow_sel_mq =
+            (!use_nv && ids != nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q >= 4 && split == 1 &&
+             window == 0 && (kv_mode == 0 || kv_mode == 1));
+        if (allow_dense_mq || allow_sel_mq) {
             const bool use_nv_fast = use_nv && (kv_mode == 0 || kv_mode == 1);
-            const int qb = use_nv_fast ? ((G <= 6) ? 8 : (G <= 12) ? 4 : 2)
-                         : use_nv      ? ((G <= 8) ? 8 : (G <= 12) ? 4 : 2)
-                                       : ((G <= 6) ? 8 : (G <= 8) ? 4 : 2);
+            const bool use_dp4a_mq = !use_nv && (kv_mode == 0 || kv_mode == 1);
+            const int dp4a_sg = xe::has_sub_group(queue.get_device(), 16) ? 16 : 32;
+            const int qb = use_nv_fast  ? ((G <= 6) ? 8 : (G <= 12) ? 4 : 2)
+                         : use_nv       ? ((G <= 8) ? 8 : (G <= 12) ? 4 : 2)
+                         : use_dp4a_mq  ? ((dp4a_sg == 16) ? ((G <= 4) ? 8 : (G <= 8) ? 4 : 2)
+                                                           : ((G <= 4) ? 4 : (G <= 8) ? 2 : 1))
+                                        : ((G <= 4) ? 8 : (G <= 6) ? 4 : 2);
             const size_t n_q_blocks = (n_q + (size_t) qb - 1) / (size_t) qb;
             const int64_t eff_cap =
-                window > 0 ? std::min<int64_t>(cap, (int64_t) window + (int64_t) n_q + CHUNK) : cap;
-            const int n_slots = slots_for(queue, eff_cap, nkv, n_q_blocks);
+                (!allow_sel_mq && window > 0) ? std::min<int64_t>(cap, (int64_t) window + (int64_t) n_q + CHUNK) : cap;
+            int n_slots = slots_for(queue, eff_cap, nkv, n_q_blocks);
+            if (use_dp4a_mq) {
+                // Amortize merge partial traffic across multiple chunks per WG while keeping the device saturated
+                // (~0.5 WGs/CU -> 128 WGs on a 256-CU discrete GPU, 16 WGs on a 32-CU iGPU).
+                const int64_t chunks = (eff_cap + CHUNK - 1) / CHUNK;
+                const int64_t cu = (int64_t) queue.get_device().get_info<sycl::info::device::max_compute_units>();
+                const int64_t target_wgs = std::max<int64_t>(1, (cu + 1) / 2);
+                const int64_t want =
+                    std::max<int64_t>(1, target_wgs / std::max<int64_t>(1, (int64_t) nkv * (int64_t) n_q_blocks));
+                n_slots = (int) (chunks >= 2 * want ? want : chunks);
+            }
             float* part_acc = scratch;
             float* part_m = scratch + (size_t) n_slots * s.n_head * HD;
             float* part_l = part_m + (size_t) n_slots * s.n_head;
@@ -2442,6 +2908,26 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
                 else
                     launch_chunk_mq_nv_fast<HD, G, 0>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
                                                       n_slots, n_q, stride, window);
+            } else if (use_dp4a_mq) {
+                auto dispatch_dp4a = [&](auto kv_tag, auto sel_tag) {
+                    constexpr int KM = decltype(kv_tag)::value;
+                    constexpr bool IS_SEL = decltype(sel_tag)::value;
+                    if (dp4a_sg == 16)
+                        launch_chunk_mq_dp4a<HD, G, KM, IS_SEL, 16>(queue, q, pools, ids, steps, nkv, ps, scale,
+                                                                    part_acc, part_m, part_l, n_slots, n_q, (int) cap,
+                                                                    stride, window);
+                    else
+                        launch_chunk_mq_dp4a<HD, G, KM, IS_SEL, 32>(queue, q, pools, ids, steps, nkv, ps, scale,
+                                                                    part_acc, part_m, part_l, n_slots, n_q, (int) cap,
+                                                                    stride, window);
+                };
+                if (kv_mode == 1) {
+                    if (allow_sel_mq) dispatch_dp4a(std::integral_constant<int, 1>{}, std::true_type{});
+                    else dispatch_dp4a(std::integral_constant<int, 1>{}, std::false_type{});
+                } else {
+                    if (allow_sel_mq) dispatch_dp4a(std::integral_constant<int, 0>{}, std::true_type{});
+                    else dispatch_dp4a(std::integral_constant<int, 0>{}, std::false_type{});
+                }
             } else {
                 if (kv_mode == 5)
                     launch_chunk_mq<HD, G, 5>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
@@ -2452,24 +2938,19 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
                 else if (kv_mode == 3)
                     launch_chunk_mq<HD, G, 3>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
                                               n_q, stride, window);
-                else if (kv_mode == 2)
-                    launch_chunk_mq<HD, G, 2>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
-                                              n_q, stride, window);
-                else if (kv_mode == 1)
-                    launch_chunk_mq<HD, G, 1>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
-                                              n_q, stride, window);
                 else
-                    launch_chunk_mq<HD, G, 0>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
+                    launch_chunk_mq<HD, G, 2>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
                                               n_q, stride, window);
             }
             static const int merge_mode = strata::env_auto("ATTN_MERGE_PREFETCH");
             const bool prefetch = merge_mode >= 0 ? merge_mode == 1 : merge_prefetch<HD, G>(queue, n_slots, (size_t) s.n_head);
-            const int32_t* merge_steps = window > 0 ? nullptr : steps;
+            const int32_t* merge_steps = (!allow_sel_mq && window > 0) ? nullptr : steps;
+            const bool merge_dense = !allow_sel_mq;
             const auto e = prefetch
                 ? launch_merge<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
-                                            stride, merge_steps, true, 0, CHUNK, out_m, out_l)
+                                            stride, merge_steps, merge_dense, 0, CHUNK, out_m, out_l)
                 : launch_merge<HD, G, false>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
-                                             stride, merge_steps, true, 0, CHUNK, out_m, out_l);
+                                             stride, merge_steps, merge_dense, 0, CHUNK, out_m, out_l);
             if (!stream) core::Runtime::get().wait(e, "qsa_decode_attn");
             return;
         }

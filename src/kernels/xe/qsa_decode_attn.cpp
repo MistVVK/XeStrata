@@ -45,10 +45,18 @@ void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
               const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window,
               const QsaAttnPoolsRows& rows = {}, float* out_m = nullptr, float* out_l = nullptr) {
     const Form f = form_of<HD, G>(queue_for(stream));
-    // Multi-query dense windows (n_q > 1, no selection, single pool) share KV reads across queries in launch_chunk_mq
-    // without splitting a KV head across work-groups (splitting multiplies KV DRAM traffic when queries already fill
-    // the device).  Keep an explicit XESTRATA_QSA_SPLIT override for A/B tests.
-    const int eff_split = (n_q > 1 && ids == nullptr && rows.n == 0 && strata::env_get("QSA_SPLIT") == nullptr)
+    // Multi-query dense windows (n_q > 1, no selection, single pool) and non-MMA FP16/INT8 QSA selection batches
+    // (n_q >= 4, no tree mask, single pool) share KV reads across queries in launch_chunk_mq* without splitting a KV
+    // head across work-groups (splitting multiplies KV DRAM traffic when queries already fill the device).  Keep an
+    // explicit XESTRATA_QSA_SPLIT override for A/B tests.
+    constexpr bool kMqShape = (HD == 256 && (G == 12 || G == 8 || G == 6 || G == 4)) ||
+                              (HD == 128 && (G == 16 || G == 10 || G == 8 || G == 6));
+    const int kv_mode = kv_mode_of(pools);
+    const bool use_mq_sel = kMqShape && n_q >= 4 && ids != nullptr && rows.n == 0 && pools.tree_mask == nullptr &&
+                            window == 0 && (kv_mode == 0 || kv_mode == 1) &&
+                            !qsa_xe::nv_mma_attn_ok(queue_for(stream));
+    const int eff_split = (((n_q > 1 && ids == nullptr && rows.n == 0) || use_mq_sel) &&
+                           strata::env_get("QSA_SPLIT") == nullptr)
                               ? 1 : f.split;
     // streamed dense attention reads the host copy with the SAME form as a resident layer (the split, the cells a
     // step, the chunk size): the chunk distribution sets the online-softmax folding order, so a different form would
