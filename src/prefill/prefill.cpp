@@ -3186,6 +3186,21 @@ bool hc_up_fuse_pick(Gemm& gm, const core::WeightRef* wuv, const uint16_t* lo16,
     return pick != 0;
 }
 
+// Choose the token strip width for L2-resident HC write -> down+silu -> up+mix ring execution from reported device L2
+// cache capacity (0 disables stripping; XESTRATA_HC_STRIP_B overrides).
+int64_t hc_strip_tokens(strata::gpu::Stream cs, int64_t n_embd) {
+    const char* env = strata::env_get("HC_STRIP_B");
+    if (env != nullptr) {
+        const long v = std::strtol(env, nullptr, 10);
+        return v > 0 ? (int64_t) v : 0;
+    }
+    const uint64_t l2 =
+        core::Runtime::get().stream(cs).get_device().get_info<sycl::info::device::global_mem_cache_size>();
+    if (l2 >= 22ull * 1024ull * 1024ull) return n_embd <= 2048 ? 2048 : 1536;
+    if (l2 >= 12ull * 1024ull * 1024ull) return 1024;
+    return 0;
+}
+
 }  // namespace
 
 std::string experts_path() {
@@ -3873,8 +3888,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         };
         host_setup_ms += ms_since(tsetup);
         const bool hc_fuse = hc_prefill_fuse_enabled() && !prefill_fp32_ref_enabled() && !bf16x2_hc();
-        bool normed = false;      // F-2: the previous half's write already normed R for this half (rs, xn16)
-        bool inj_ready = false;   // E4: the previous write or norm already computed m.inj for this half
+        const int64_t hc_strip_b = hc_fuse ? hc_strip_tokens(m.cs, N) : 0;
+        bool normed = false;          // F-2: the previous half's write already normed R for this half (rs, xn16)
+        bool inj_ready = false;       // E4: the previous write or norm already computed m.inj for this half
+        bool hc_mixed_ready = false;  // L2 ring strip: previous write already ran down+silu+up+mix for this half
+        auto hc_need_mixed_f32 = [&](int h_idx, int64_t l_idx, int p_idx, const core::LayerView& lv,
+                                     int64_t t_gemm_v) -> bool {
+            bool mix_skips = false;
+            if (h_idx != 0 && m.mix_moe != nullptr && m.mix_moe_scratch != nullptr && T >= 16 && !loop_on &&
+                !prefill_fp32_ref_enabled()) {
+                const core::WeightRef* wsg_chk = lv.get("ffn_gate_shexp.weight");
+                if (wsg_chk != nullptr && wsg_chk->iq != nullptr &&
+                    ((wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad &&
+                      wsg_chk->iq->form.bits >= 2 && wsg_chk->iq->form.bits <= 7) ||
+                     wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&
+                    strata::kernels::iqr::mma_usable(m.cs)) {
+                    const bool r_sh = wsg_chk->iq->form.rotated;
+                    const bool g2_sh = (wsg_chk->iq->form.scale == strata::kernels::iqr::ScaleKind::U8Group256RowBf16);
+                    const size_t xq_b = (static_cast<size_t>(T) * static_cast<size_t>(N) + 255u) & ~size_t{255u};
+                    const size_t ngrp = static_cast<size_t>(N / (g2_sh ? 256 : strata::kernels::iqr::kBlockK));
+                    const size_t xs_b = (static_cast<size_t>(T) * ngrp * sizeof(float) + 255u) & ~size_t{255u};
+                    mix_skips = m.mix_moe->can_reuse_pre_xq(l_idx, r_sh, g2_sh) &&
+                                m.gemm.can_cache_iqr(t_gemm_v, N, g2_sh) && (xq_b + xs_b <= m.mix_moe_scratch_bytes);
+                }
+            }
+            return ((h_idx != 0) && !mix_skips) ||
+                   (loop_on && (la.has_lora(p_idx, l_idx, strata::kernels::flash_loop::Target::Attn) ||
+                                (!core::is_qsa_layer(g, l_idx)
+                                     ? la.has_gdn_lora(p_idx, l_idx)
+                                     : (la.has_lora(p_idx, l_idx, strata::kernels::flash_loop::Target::QsaQ) ||
+                                        la.has_lora(p_idx, l_idx, strata::kernels::flash_loop::Target::QsaK) ||
+                                        la.has_lora(p_idx, l_idx, strata::kernels::flash_loop::Target::QsaV) ||
+                                        la.has_lora(p_idx, l_idx, strata::kernels::flash_loop::Target::QsaO)))));
+        };
         if (m.mix_moe != nullptr && T >= 16) {
             m.mix_moe->reset_prefetch(m.cs);
             for (const auto& stp0 : loop_plan) {
@@ -3971,6 +4017,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!kva_oracle.read(l, m.R, T, p0, D, cs)) { err = kva_oracle.err; return false; }
                 normed = false;   // the previous half's norm of R is stale once the input is replaced
                 inj_ready = false;
+                hc_mixed_ready = false;
             }
             // the core's anchor / previous-pass checkpoints and the pass's entry & mixer, before this step's read
             if (stp.save_anchor_before)
@@ -3979,11 +4026,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 strata::kernels::flash_loop::workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
                 normed = false;
                 inj_ready = false;
+                hc_mixed_ready = false;
             }
             if (stp.run_cross_pass_mixer) {
                 strata::kernels::flash_loop::cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
                 normed = false;
                 inj_ready = false;
+                hc_mixed_ready = false;
             }
             for (int half = 0; half < 2; ++half) {
                 bool combine_deferred = false;
@@ -3994,6 +4043,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // FFN weights, which nothing reads now); this layer's MoE half has no consumer left
                     normed = false;
                     inj_ready = false;
+                    hc_mixed_ready = false;
                     if (stream_all) {   // the stream holds no entry of this layer: what came before is given back
                         consumed = std::max(consumed, seq_start[sidx + 1]);
                         give_back(consumed);
@@ -4002,6 +4052,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 // ---- the hyper-connection read of this half
                 const int64_t T_gemm = dense_gemm_rows(T, m.T, m.cs);
+                if (hc_mixed_ready) {
+                    hc_mixed_ready = false;
+                    normed = false;
+                    inj_ready = false;
+                    m.gemm.invalidate_iqr_cache();
+                } else {
                 const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
                 const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
                                   su = std::string(pre) + "up.weight", si = std::string(pre) + "inject.weight";
@@ -4015,6 +4071,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (wu->data == nullptr) wuv.data = core::hc_bf16_view(wu, 1, m.cs);
                 if (hc_fuse) {
                     const bool wi_ok = (wi->kind == core::WeightKind::Bf16InF32 && wi->data != nullptr);
+                    const bool need_mixed_f32 = hc_need_mixed_f32(half, l, pass, v, T_gemm);
+                    float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
+                    const bool ring_ok =
+                        !normed && wi_ok && hc_strip_b > 0 && T > hc_strip_b && m.mixed_bf_lo == nullptr &&
+                        wdv.kind == core::WeightKind::Bf16InF32 && wdv.data != nullptr &&
+                        wuv.kind == core::WeightKind::Bf16InF32 && wuv.data != nullptr &&
+                        hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, mixed_out, m.mixed_bf, m.mixed_h,
+                                        m.mixed_bf_lo, T, T_gemm, N, LR, m.cs);
+                    if (ring_ok) {
+                        pt.mark(kPfHc, cs);
+                        for (int64_t t0 = 0; t0 < T;) {
+                            const int64_t rem = T - t0;
+                            const int64_t bt = (rem <= hc_strip_b + 64) ? rem : hc_strip_b;
+                            gr_norm_rs_inj(m.R + t0 * D, (const float*) wn->data, (const uint16_t*) wi->data, EPS,
+                                           m.xn + t0 * HC, m.xn16, m.inj + t0 * HC, bt, m.cs, (int) N);
+                            if (!strata::kernels::fused_gr_down_silu_bf16(m.xn16, (const uint16_t*) wdv.data, m.lo16,
+                                                                          bt, m.cs, (int) N, (int) LR)) {
+                                if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, bt, sd, err, 0, nullptr)) return false;
+                                gr_silu(m.lo, m.lo16, bt, m.cs, nullptr, (int) LR);
+                            }
+                            if (!strata::kernels::fused_gr_up_mix_bf16(
+                                    m.lo16, (const uint16_t*) wuv.data, m.xn16, mixed_out ? mixed_out + t0 * N : nullptr,
+                                    m.mixed_bf + t0 * N, bt, m.cs, m.mixed_h + t0 * N, nullptr, (int) N, (int) LR)) {
+                                if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, bt, su, err, 0, nullptr)) return false;
+                                gr_mix_xn16(m.xn16, m.gated, mixed_out ? mixed_out + t0 * N : nullptr,
+                                            m.mixed_bf + t0 * N, bt, m.cs, m.mixed_h + t0 * N, nullptr, (int) N);
+                            }
+                            t0 += bt;
+                        }
+                        normed = false;
+                        inj_ready = false;
+                        m.gemm.invalidate_iqr_cache();
+                    } else {
                     if (!normed) {
                         gr_norm_rs_inj(m.R, (const float*) wn->data, wi_ok ? (const uint16_t*) wi->data : nullptr, EPS,
                                        m.xn, m.xn16, wi_ok ? m.inj : nullptr, T, m.cs, (int) N);
@@ -4034,39 +4123,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     inj_ready = false;
                     pt.mark(kPfHcUp, cs);
-                    // Attention half (half == 0) reads only mixed_h / mixed_bf unless LoRA is active on this layer.
-                    // Fully GPU-resident MIX1 MoE half (half == 1, T >= 16) also skips FP32 mixed when shared-expert
-                    // Gate/Up pre-quantizes mixed_h with the exact same INT8 contract.
-                    bool mix_skips_mixed_f32 = false;
-                    if (half != 0 && m.mix_moe != nullptr && m.mix_moe_scratch != nullptr && T >= 16 && !loop_on &&
-                        !prefill_fp32_ref_enabled()) {
-                        const core::WeightRef* wsg_chk = v.get("ffn_gate_shexp.weight");
-                        if (wsg_chk != nullptr && wsg_chk->iq != nullptr &&
-                            ((wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad &&
-                              wsg_chk->iq->form.bits >= 2 && wsg_chk->iq->form.bits <= 7) ||
-                             wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&
-                            strata::kernels::iqr::mma_usable(m.cs)) {
-                            const bool r_sh = wsg_chk->iq->form.rotated;
-                            const bool g2_sh =
-                                (wsg_chk->iq->form.scale == strata::kernels::iqr::ScaleKind::U8Group256RowBf16);
-                            const size_t xq_b = (static_cast<size_t>(T) * static_cast<size_t>(N) + 255u) & ~size_t{255u};
-                            const size_t ngrp = static_cast<size_t>(N / (g2_sh ? 256 : strata::kernels::iqr::kBlockK));
-                            const size_t xs_b = (static_cast<size_t>(T) * ngrp * sizeof(float) + 255u) & ~size_t{255u};
-                            mix_skips_mixed_f32 = m.mix_moe->can_reuse_pre_xq(l, r_sh, g2_sh) &&
-                                                  m.gemm.can_cache_iqr(T_gemm, N, g2_sh) &&
-                                                  (xq_b + xs_b <= m.mix_moe_scratch_bytes);
-                        }
-                    }
-                    const bool need_mixed_f32 =
-                        ((half != 0) && !mix_skips_mixed_f32) ||
-                        (loop_on && (la.has_lora(pass, l, strata::kernels::flash_loop::Target::Attn) ||
-                                     (!core::is_qsa_layer(g, l)
-                                          ? la.has_gdn_lora(pass, l)
-                                          : (la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaQ) ||
-                                             la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaK) ||
-                                             la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaV) ||
-                                             la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaO)))));
-                    float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                     const bool up_fused =
                         hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, mixed_out, m.mixed_bf, m.mixed_h,
                                         m.mixed_bf_lo, T, T_gemm, N, LR, m.cs) &&
@@ -4090,6 +4146,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                     m.gemm.invalidate_iqr_cache();
+                    }
                 } else {
                     // F-1: the row scales into the start of xn (the FP32 normalized rows are not written; gr_mix_r
                     // recomputes them from R)
@@ -4107,6 +4164,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_mix_r(m.R, m.xn, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo, (int) N);
                     m.gemm.invalidate_iqr_cache();
+                }
                 }
 
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -6234,7 +6292,110 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
                     if (!wnn) return false;
                 }
-                if (combine_deferred && wnn && !steered) {
+                bool ring_done = false;
+                // Ring strip reuses m.xn16[0..bt*D) and places lo16 in the unused upper tail of m.xn16 so it never
+                // aliases m.region (where deferred MoE dm_bf16 / slot_map / shared / w live).
+                const int64_t ring_xn_elems = (hc_strip_b + 64) * D;
+                const int64_t ring_lo_elems = (hc_strip_b + 64) * LR;
+                const bool ring_lo_fits =
+                    m.xn16 != nullptr && (!combine_deferred || m.xn16_disjoint) &&
+                    (ring_xn_elems + ring_lo_elems <= T * D);
+                if (wnn && !steered && hc_fuse && hc_strip_b > 0 && T > hc_strip_b && m.mixed_bf_lo == nullptr &&
+                    ring_lo_fits) {
+                    uint16_t* const lo16_ring = combine_deferred ? (m.xn16 + ring_xn_elems) : m.lo16;
+                    const int next_half = 1 - half;
+                    const bool next_skipped = (half == 0 && kva_moe_only);
+                    bool next_overwrites_r = false;
+                    int next_pass = pass;
+                    if (half == 1 && sidx + 1 < loop_plan.size()) {
+                        const auto& stp_n = loop_plan[sidx + 1];
+                        next_pass = stp_n.pass;
+                        next_overwrites_r = stp_n.run_workspace_entry || stp_n.run_cross_pass_mixer ||
+                                            (kva_layer(nl) && kva.mode == KvaConfig::Mode::Oracle);
+                    }
+                    if (!next_skipped && !next_overwrites_r) {
+                        const core::LayerView vn(*m.wt, nl);
+                        const char* pre_n = next_half == 0 ? "hc_attn_" : "hc_ffn_";
+                        const core::WeightRef* win = vn.get((std::string(pre_n) + "inject.weight").c_str());
+                        const core::WeightRef* wd_n = vn.get((std::string(pre_n) + "down.weight").c_str());
+                        const core::WeightRef* wu_n = vn.get((std::string(pre_n) + "up.weight").c_str());
+                        const bool win_ok =
+                            (win != nullptr && win->kind == core::WeightKind::Bf16InF32 && win->data != nullptr);
+                        if (win_ok && wd_n != nullptr && wu_n != nullptr) {
+                            core::WeightRef wdv_n = *wd_n, wuv_n = *wu_n;
+                            if (wd_n->data == nullptr) wdv_n.data = core::hc_bf16_view(wd_n, 0, m.cs);
+                            if (wu_n->data == nullptr) wuv_n.data = core::hc_bf16_view(wu_n, 1, m.cs);
+                            const bool next_need_f32 = hc_need_mixed_f32(next_half, nl, next_pass, vn, T_gemm);
+                            float* const next_mixed_out = next_need_f32 ? m.mixed : nullptr;
+                            if (wdv_n.kind == core::WeightKind::Bf16InF32 && wdv_n.data != nullptr &&
+                                wuv_n.kind == core::WeightKind::Bf16InF32 && wuv_n.data != nullptr &&
+                                hc_up_fuse_pick(m.gemm, &wuv_n, m.lo16, m.xn16, m.gated, next_mixed_out, m.mixed_bf,
+                                                m.mixed_h, m.mixed_bf_lo, T, T_gemm, N, LR, m.cs)) {
+                                pt.mark(kPfHcWrite, cs);
+                                for (int64_t t0 = 0; t0 < T;) {
+                                    const int64_t rem = T - t0;
+                                    const int64_t bt = (rem <= hc_strip_b + 64) ? rem : hc_strip_b;
+                                    if (combine_deferred) {
+                                        if (mix_deferred.dm_bf16 != nullptr) {
+                                            const float* sh_p =
+                                                m.shared == nullptr ? nullptr
+                                                : shared_is_bf16
+                                                    ? reinterpret_cast<const float*>(
+                                                          reinterpret_cast<const uint16_t*>(m.shared) + t0 * N)
+                                                    : (m.shared + t0 * N);
+                                            const uint16_t* dm_p = mix_deferred.slot_map
+                                                                       ? mix_deferred.dm_bf16
+                                                                       : (mix_deferred.dm_bf16 + t0 * K * N);
+                                            moe_combine_bf16_gr_write_norm_rs_inj(
+                                                dm_p,
+                                                mix_deferred.slot_map ? mix_deferred.slot_map + t0 * K : nullptr,
+                                                m.w + t0 * K, sh_p, m.sg ? m.sg + t0 : nullptr, (int) K,
+                                                m.R + t0 * D, m.inj + t0 * HC, HC, (const float*) wnn->data,
+                                                (const uint16_t*) win->data, EPS, m.xn + t0 * HC, m.xn16,
+                                                m.inj + t0 * HC, bt, m.cs, (int) N, shared_is_bf16);
+                                        } else {
+                                            const float* dm_p = m.slot_dev ? m.Dm : (m.Dm + t0 * K * N);
+                                            moe_combine_gr_write_norm_rs_inj(
+                                                dm_p, m.slot_dev ? m.slot_dev + t0 * K : nullptr, m.w + t0 * K,
+                                                m.shared ? m.shared + t0 * N : nullptr, m.sg ? m.sg + t0 : nullptr,
+                                                (int) K, m.R + t0 * D, m.inj + t0 * HC, HC, (const float*) wnn->data,
+                                                (const uint16_t*) win->data, EPS, m.xn + t0 * HC, m.xn16,
+                                                m.inj + t0 * HC, bt, m.cs, (int) N);
+                                        }
+                                    } else {
+                                        gr_write_norm_rs_inj(m.R + t0 * D, m.bo + t0 * N, m.inj + t0 * HC, HC,
+                                                             (const float*) wnn->data, (const uint16_t*) win->data, EPS,
+                                                             m.xn + t0 * HC, m.xn16, m.inj + t0 * HC, bt, m.cs,
+                                                             (int) N);
+                                    }
+                                    if (!strata::kernels::fused_gr_down_silu_bf16(
+                                            m.xn16, (const uint16_t*) wdv_n.data, lo16_ring, bt, m.cs, (int) N, (int) LR)) {
+                                        if (!bf16_proj(m.gemm, &wdv_n, m.xn16, m.lo, bt, "hc_down", err, 0, nullptr))
+                                            return false;
+                                        gr_silu(m.lo, lo16_ring, bt, m.cs, nullptr, (int) LR);
+                                    }
+                                    if (!strata::kernels::fused_gr_up_mix_bf16(
+                                            lo16_ring, (const uint16_t*) wuv_n.data, m.xn16,
+                                            next_mixed_out ? next_mixed_out + t0 * N : nullptr, m.mixed_bf + t0 * N, bt,
+                                            m.cs, m.mixed_h + t0 * N, nullptr, (int) N, (int) LR)) {
+                                        if (!bf16_proj(m.gemm, &wuv_n, lo16_ring, m.gated, bt, "hc_up", err, 0, nullptr))
+                                            return false;
+                                        gr_mix_xn16(m.xn16, m.gated, next_mixed_out ? next_mixed_out + t0 * N : nullptr,
+                                                    m.mixed_bf + t0 * N, bt, m.cs, m.mixed_h + t0 * N, nullptr,
+                                                    (int) N);
+                                    }
+                                    t0 += bt;
+                                }
+                                normed = false;
+                                inj_ready = false;
+                                hc_mixed_ready = true;
+                                ring_done = true;
+                            }
+                        }
+                    }
+                }
+                if (ring_done) {
+                } else if (combine_deferred && wnn && !steered) {
                     const core::LayerView vn(*m.wt, nl);
                     const core::WeightRef* win = vn.get("hc_attn_inject.weight");
                     const bool win_ok =
