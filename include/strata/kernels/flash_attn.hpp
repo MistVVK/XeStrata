@@ -163,8 +163,24 @@ bool flash_attn_i8_prefixed(const uint16_t* q16, const uint16_t* k16, const uint
 /// `scratch`, 4 neighbouring queries a work-group over the union of their selections, the K and V rows read and
 /// unpacked once for the four (prompt_attn_esimd_union; XESTRATA_QSA_UNION=0: each query on its own), as many groups
 /// a pass as the scratch holds (5 * 4 * cap + 4 bytes a group).
+/// Optional fused post-attention epilogue for `flash_attn_select` (supported by the ESIMD GQA union kernel when no
+/// post-attention KV un-rotation is needed): applies the QSA output sigmoid gate from `q_gate` (`[n_q, n_head, 2, 256]`,
+/// gate slice in `[256..511]`) and writes either FP16 `out_f16` (`[n_q, n_head * 256]`) or group-128 FWHT128 + INT8
+/// quantized `(out_xq, out_xs)` directly, skipping the FP32 `attn` buffer round-trip and separate gate/had_quant passes.
+/// When the active kernel applies the epilogue, `*applied` (if non-null) is set to true; otherwise `attn` is written
+/// normally and `*applied` is set to false so the caller runs the standard fallback.
+struct QsaAttnEpilogue {
+    const void* q_gate = nullptr;  ///< FP32 (when !gate_bf16) or BF16 (when gate_bf16) [n_q, n_head, 2, 256]
+    bool gate_bf16 = false;
+    uint16_t* out_f16 = nullptr;   ///< non-null -> write gated FP16 output [n_q, n_head * 256]
+    int8_t* out_xq = nullptr;      ///< non-null (with out_xs) -> write gated (+optional FWHT128) INT8 [n_q, n_head * 256]
+    float* out_xs = nullptr;       ///< [n_q, n_head * 2] group-128 scales
+    bool rotated = false;          ///< apply Sylvester FWHT128 before INT8 quantization
+    bool* applied = nullptr;       ///< output: set to true iff the fused epilogue ran
+};
+
 bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                        const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* scratch = nullptr,
-                       size_t scratch_bytes = 0);
+                       size_t scratch_bytes = 0, const QsaAttnEpilogue* epilogue = nullptr);
 
 }  // namespace strata::kernels

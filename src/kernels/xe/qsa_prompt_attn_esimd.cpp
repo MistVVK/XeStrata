@@ -136,7 +136,79 @@ struct Args {
     const uint8_t* masks;   // the union kernel's (EsimdUnionAttn): ids, masks [group][cap] and ucnt [group]
     const int32_t* ucnt;
     int nq;
+    const void* q_gate = nullptr;   // optional QSA output gate [nq, nkv*GH, 2, 256] (FP32 or BF16)
+    uint16_t* out_f16 = nullptr;    // optional gated FP16 output [nq, nkv*GH*256]
+    int8_t* out_xq = nullptr;       // optional gated (+FWHT128) INT8 output [nq, nkv*GH*256]
+    float* out_xs = nullptr;        // optional group-128 scales [nq, nkv*GH*2]
+    int epi_flags = 0;              // bit 0: gate_bf16, bit 1: rotated (FWHT128)
 };
+
+// Exact in-register Sylvester FWHT128 (len = 1, 2, 4, 8, 16, 32, 64 order; bitwise equal to hadamard_sub_group_block).
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void fwht128_inplace(simd<float, 128>& v) {
+    {
+        simd<float, 64> a = v.template select<64, 2>(0);
+        simd<float, 64> b = v.template select<64, 2>(1);
+        v.template select<64, 2>(0) = a + b;
+        v.template select<64, 2>(1) = a - b;
+    }
+    {
+        simd<float, 32> a0 = v.template select<32, 4>(0), b0 = v.template select<32, 4>(2);
+        simd<float, 32> a1 = v.template select<32, 4>(1), b1 = v.template select<32, 4>(3);
+        v.template select<32, 4>(0) = a0 + b0;
+        v.template select<32, 4>(2) = a0 - b0;
+        v.template select<32, 4>(1) = a1 + b1;
+        v.template select<32, 4>(3) = a1 - b1;
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        simd<float, 16> a = v.template select<16, 8>(c);
+        simd<float, 16> b = v.template select<16, 8>(c + 4);
+        v.template select<16, 8>(c) = a + b;
+        v.template select<16, 8>(c + 4) = a - b;
+    }
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        simd<float, 8> a = v.template select<8, 1>(g * 16);
+        simd<float, 8> b = v.template select<8, 1>(g * 16 + 8);
+        v.template select<8, 1>(g * 16) = a + b;
+        v.template select<8, 1>(g * 16 + 8) = a - b;
+    }
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        simd<float, 16> a = v.template select<16, 1>(g * 32);
+        simd<float, 16> b = v.template select<16, 1>(g * 32 + 16);
+        v.template select<16, 1>(g * 32) = a + b;
+        v.template select<16, 1>(g * 32 + 16) = a - b;
+    }
+    {
+        simd<float, 32> a0 = v.template select<32, 1>(0), b0 = v.template select<32, 1>(32);
+        simd<float, 32> a1 = v.template select<32, 1>(64), b1 = v.template select<32, 1>(96);
+        v.template select<32, 1>(0) = a0 + b0;
+        v.template select<32, 1>(32) = a0 - b0;
+        v.template select<32, 1>(64) = a1 + b1;
+        v.template select<32, 1>(96) = a1 - b1;
+    }
+    {
+        simd<float, 64> a = v.template select<64, 1>(0);
+        simd<float, 64> b = v.template select<64, 1>(64);
+        v.template select<64, 1>(0) = a + b;
+        v.template select<64, 1>(64) = a - b;
+    }
+}
+
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, 64> load_qsa_gate64(const void* q_gate, size_t head_idx, int t,
+                                                                            bool gate_bf16) {
+    const size_t off = head_idx * 512u + 256u + static_cast<size_t>(t) * 64u;
+    if (gate_bf16) {
+        const auto* gp = static_cast<const uint16_t*>(q_gate) + off;
+        simd<uint32_t, 32> raw = block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(gp), properties{alignment<16>});
+        simd<uint16_t, 64> g16 = raw.template bit_cast_view<uint16_t>();
+        simd<uint32_t, 64> g32 = simd<uint32_t, 64>(g16) << 16u;
+        return g32.template bit_cast_view<float>();
+    }
+    const auto* gp = static_cast<const float*>(q_gate) + off;
+    return block_load<float, 64>(gp, properties{alignment<16>});
+}
 
 // Unpack 64 elements from pre-loaded low-nibble bytes `lb` (32 B) and (for BITS==6) high-2-bit bytes `hb` (16 B)
 // into signed odd int8 codes q = 2 * c + 1 (exact in [-15..15] / [-63..63]; pair with row scale 0.5 * f16_scale).
@@ -549,6 +621,11 @@ struct Args {
     const uint8_t* masks;   // the union kernel's (EsimdUnionAttn): ids, masks [group][cap] and ucnt [group]
     const int32_t* ucnt;
     int nq;
+    const void* q_gate = nullptr;
+    uint16_t* out_f16 = nullptr;
+    int8_t* out_xq = nullptr;
+    float* out_xs = nullptr;
+    int epi_flags = 0;
 };
 #endif
 
@@ -1006,7 +1083,7 @@ sycl::event launch_union(sycl::queue& q, const Args& a, int64_t groups) {
 //      one 16-lane DPAS tile: <4, 4> = 16 rows for SenseNova-Loop-9B QSA, <6, 2> = 12 rows for Qwen3.8-27B QSA):
 //      4 hardware threads per (group, KV head), same 20 KiB SLM footprint as EsimdAttn, reading and unpacking each
 //      union K/V cell once for all QG queries (i4r / i6r / INT8 pools).
-template <int QL, int PL, int I4R_BITS, int GH, int QG>
+template <int QL, int PL, int I4R_BITS, int GH, int QG, int EPI = 0>
 struct EsimdGqaUnionAttn {
     static_assert(GH * QG <= 16, "packed query*head rows fit one 16-lane DPAS tile");
     static constexpr int ACTIVE = GH * QG;
@@ -1111,15 +1188,6 @@ struct EsimdGqaUnionAttn {
             simd_mask<32> okK;
             simd<int, 32> rowsK =
                 union_rows<32>(idsb, a.pt, c0 + 32 * t, U, kvh, a.nkv, a.pshift, a.pmask, fallback, okK);
-            simd<uint32_t, 32> rpack = rowsK.template bit_cast_view<uint32_t>();
-            rpack.merge(rpack | 0x80000000u, !okK);
-            if constexpr (I4R_BITS == 0) {
-                bool fv = true;
-#pragma unroll
-                for (int g4 = 0; g4 < 8; ++g4) fv = fv && contig4(rowsK, 4 * g4);
-                if (fv) rpack[0] = rpack[0] | 0x40000000u;
-            }
-            slm_block_store<uint32_t, 32>(R_OFF + (uint32_t) t * 128u, rpack);
 
             simd<uint8_t, 32> mb_vec = 0;
             {
@@ -1134,6 +1202,17 @@ struct EsimdGqaUnionAttn {
                 }
                 mb_vec.merge(uint8_t(0), !okK);
             }
+            // Mark both out-of-range cells and mask==0 4-block padding cells invalid in R_OFF so the PV phase
+            // forces vf=0.0f (preventing 0.0f * NaN/Inf on unwritten tail KV slots while preserving contig4 fastv).
+            simd<uint32_t, 32> rpack = rowsK.template bit_cast_view<uint32_t>();
+            rpack.merge(rpack | 0x80000000u, (!okK) | (mb_vec == uint8_t(0)));
+            if constexpr (I4R_BITS == 0) {
+                bool fv = true;
+#pragma unroll
+                for (int g4 = 0; g4 < 8; ++g4) fv = fv && contig4(rowsK, 4 * g4);
+                if (fv) rpack[0] = rpack[0] | 0x40000000u;
+            }
+            slm_block_store<uint32_t, 32>(R_OFF + (uint32_t) t * 128u, rpack);
 
             simd<float, 16> mx_loc = -INFINITY;
             simd<float, 128> sacc_reg[FAST_2P ? 4 : 1];
@@ -1426,22 +1505,100 @@ struct EsimdGqaUnionAttn {
             barrier();
         }
         // ---- store outputs for live queries in this QG-query group
+        if constexpr (EPI == 0) {
 #pragma unroll
-        for (int q_off = 0; q_off < QG; ++q_off) {
-            const int qi = gq * QG + q_off;
-            if (qi >= a.nq) break;
-            float* outp = a.attn + ((size_t) qi * n_head + (size_t) kvh * GH) * HD + (ptrdiff_t) t * 64;
+            for (int q_off = 0; q_off < QG; ++q_off) {
+                const int qi = gq * QG + q_off;
+                if (qi >= a.nq) break;
+                float* outp = a.attn + ((size_t) qi * n_head + (size_t) kvh * GH) * HD + (ptrdiff_t) t * 64;
 #pragma unroll
-            for (int h_off = 0; h_off < GH; ++h_off) {
-                const int hh = q_off * GH + h_off;
-                const float lv = l[hh];
-                const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
+                for (int h_off = 0; h_off < GH; ++h_off) {
+                    const int hh = q_off * GH + h_off;
+                    const float lv = l[hh];
+                    const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
 #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    simd<float, 16> v = O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
-                    esimd_exp::lsc_block_store<float, 16, esimd_exp::lsc_data_size::default_size,
-                                               esimd_exp::cache_hint::streaming, esimd_exp::cache_hint::uncached>(
-                        outp + (size_t) h_off * HD + (ptrdiff_t) nt * 16, v);
+                    for (int nt = 0; nt < 4; ++nt) {
+                        simd<float, 16> v = O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
+                        esimd_exp::lsc_block_store<float, 16, esimd_exp::lsc_data_size::default_size,
+                                                   esimd_exp::cache_hint::streaming, esimd_exp::cache_hint::uncached>(
+                            outp + (size_t) h_off * HD + (ptrdiff_t) nt * 16, v);
+                    }
+                }
+            }
+        } else if constexpr (EPI == 1) {
+            const bool g_bf16 = (a.epi_flags & 1) != 0;
+#pragma unroll
+            for (int q_off = 0; q_off < QG; ++q_off) {
+                const int qi = gq * QG + q_off;
+                if (qi >= a.nq) break;
+#pragma unroll
+                for (int h_off = 0; h_off < GH; ++h_off) {
+                    const int hh = q_off * GH + h_off;
+                    const float lv = l[hh];
+                    const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
+                    const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
+                    simd<float, 64> v64;
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        v64.template select<16, 1>(nt * 16) =
+                            O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
+                    }
+                    const simd<float, 64> g64 = load_qsa_gate64(a.q_gate, head_idx, t, g_bf16);
+                    const simd<float, 64> gated = v64 / (1.0f + exp(-g64));
+                    simd<sycl::half, 64> h64 = gated;
+                    uint16_t* dst16 = a.out_f16 + head_idx * HD + (size_t) t * 64u;
+                    block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(dst16),
+                                              h64.template bit_cast_view<uint32_t>(), properties{alignment<16>});
+                }
+            }
+        } else {
+            static_assert((GH & 1) == 0, "EPI==2 pairs adjacent query heads across 4 threads");
+            const bool g_bf16 = (a.epi_flags & 1) != 0;
+            const bool rot = (a.epi_flags & 2) != 0;
+            // Reuse S_OFF (4 KiB in FAST_2P) as a 2-head x 256-float (2 KiB) staging buffer so all 4 threads
+            // transform and quantize one 128-element block each in parallel.
+#pragma unroll
+            for (int q_off = 0; q_off < QG; ++q_off) {
+                const int qi = gq * QG + q_off;
+                if (qi >= a.nq) break;
+#pragma unroll
+                for (int hp = 0; hp < GH; hp += 2) {
+#pragma unroll
+                    for (int p = 0; p < 2; ++p) {
+                        const int h_off = hp + p;
+                        const int hh = q_off * GH + h_off;
+                        const float lv = l[hh];
+                        const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
+                        const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
+                        simd<float, 64> v64;
+#pragma unroll
+                        for (int nt = 0; nt < 4; ++nt) {
+                            v64.template select<16, 1>(nt * 16) =
+                                O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
+                        }
+                        const simd<float, 64> g64 = load_qsa_gate64(a.q_gate, head_idx, t, g_bf16);
+                        const simd<sycl::half, 64> h64 = v64 / (1.0f + exp(-g64));
+                        const simd<float, 64> vf = h64;
+                        slm_block_store<float, 64>(S_OFF + static_cast<uint32_t>(p * 256 + t * 64) * 4u, vf);
+                    }
+                    barrier();
+                    simd<float, 128> blk = slm_block_load<float, 128>(S_OFF + static_cast<uint32_t>(t) * 512u);
+                    if (rot) fwht128_inplace(blk);
+                    const float amax = hmax<float>(abs(blk));
+                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                    const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                    simd<float, 128> qf = max(min(rnde<float>(blk * inv), simd<float, 128>(127.0f)),
+                                              simd<float, 128>(-127.0f));
+                    simd<int32_t, 128> qi32 = qf;
+                    simd<int8_t, 128> q8 = qi32;
+                    const int my_h = hp + (t >> 1);
+                    const int my_blk = t & 1;
+                    const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) my_h;
+                    int8_t* dst_q = a.out_xq + head_idx * HD + static_cast<size_t>(my_blk) * 128u;
+                    block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(dst_q),
+                                              q8.template bit_cast_view<uint32_t>(), properties{alignment<32>});
+                    a.out_xs[head_idx * 2u + static_cast<size_t>(my_blk)] = sc;
+                    barrier();
                 }
             }
         }
@@ -1452,9 +1609,9 @@ struct EsimdGqaUnionAttn {
     }
 };
 
-template <int QL, int PL, int I4R_BITS, int GH, int QG>
+template <int QL, int PL, int I4R_BITS, int GH, int QG, int EPI = 0>
 sycl::event launch_gqa_union(sycl::queue& q, const Args& a, int64_t groups) {
-    using K = EsimdGqaUnionAttn<QL, PL, I4R_BITS, GH, QG>;
+    using K = EsimdGqaUnionAttn<QL, PL, I4R_BITS, GH, QG, EPI>;
     return q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) a.nkv, (size_t) groups, (size_t) NTH),
                                          sycl::range<3>(1, 1, NTH)),
@@ -3356,7 +3513,9 @@ size_t prompt_attn_esimd_gqa_union_slm() { return EsimdGqaUnionAttn<2, 2, 0, 4, 
 
 bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* uids,
                                  const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
-                                 int g_heads, int64_t page_size, float* attn, int64_t n_q, sycl::event& e) {
+                                 int g_heads, int64_t page_size, float* attn, int64_t n_q, sycl::event& e,
+                                 const QsaAttnEpilogue* epilogue) {
+    if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
     static const int gqa_pl = [] {
         const char* v = strata::env_get("QSA_GQA_PL");
         return (v != nullptr && std::strtol(v, nullptr, 10) == 3) ? 3 : 2;
@@ -3379,6 +3538,19 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
                pools.v_q4 != nullptr) {
         return false;
     }
+    int epi_mode = 0;
+    int epi_flags = 0;
+    if (epilogue != nullptr && fast_2p && i4r_bits == 0 && epilogue->q_gate != nullptr &&
+        ((reinterpret_cast<uintptr_t>(epilogue->q_gate) & 15u) == 0u)) {
+        if (epilogue->out_xq != nullptr && epilogue->out_xs != nullptr &&
+            ((reinterpret_cast<uintptr_t>(epilogue->out_xq) & 31u) == 0u)) {
+            epi_mode = 2;
+            epi_flags = (epilogue->gate_bf16 ? 1 : 0) | (epilogue->rotated ? 2 : 0);
+        } else if (epilogue->out_f16 != nullptr && ((reinterpret_cast<uintptr_t>(epilogue->out_f16) & 15u) == 0u)) {
+            epi_mode = 1;
+            epi_flags = epilogue->gate_bf16 ? 1 : 0;
+        }
+    }
     int sh = 0;
     while ((1 << sh) < page_size) ++sh;
     auto dispatch = [&](auto gh_tag, auto qg_tag) {
@@ -3387,15 +3559,28 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
         const int64_t groups = (n_q + QG - 1) / QG;
         for (int64_t g0 = 0; g0 < groups; g0 += 65535) {
             const int64_t ng = groups - g0 < 65535 ? groups - g0 : 65535;
-            const Args a{qv + g0 * QG * n_kv * GH * HD, pools.k_q, pools.k_scale, pools.v_q, pools.v_scale,
+            const int64_t q_off_tok = g0 * QG;
+            const int64_t head_off = q_off_tok * n_kv * GH;
+            const void* qg_ptr = nullptr;
+            if (epi_mode != 0) {
+                const size_t gate_elem_b = (epi_flags & 1) ? sizeof(uint16_t) : sizeof(float);
+                qg_ptr = static_cast<const uint8_t*>(epilogue->q_gate) +
+                         static_cast<size_t>(head_off) * 512u * gate_elem_b;
+            }
+            const Args a{qv + head_off * HD, pools.k_q, pools.k_scale, pools.v_q, pools.v_scale,
                          pools.k_i4r, pools.v_i4r, pools.page_table, uids + g0 * ucap, nullptr,
-                         attn + g0 * QG * n_kv * GH * HD, (int) n_kv, (int) ucap, sh, (int) (page_size - 1),
+                         attn ? (attn + head_off * HD) : nullptr, (int) n_kv, (int) ucap, sh, (int) (page_size - 1),
                          1.4426950408889634f / std::sqrt((float) HD), 0, umasks + g0 * ucap, ucount + g0,
-                         (int) (n_q - g0 * QG)};
+                         (int) (n_q - q_off_tok), qg_ptr,
+                         epi_mode == 1 ? (epilogue->out_f16 + head_off * HD) : nullptr,
+                         epi_mode == 2 ? (epilogue->out_xq + head_off * HD) : nullptr,
+                         epi_mode == 2 ? (epilogue->out_xs + head_off * 2) : nullptr, epi_flags};
             if (fast_2p) {
-                e = i4r_bits == 6 ? launch_gqa_union<2, 2, 6, GH, QG>(q, a, ng)
-                  : i4r_bits == 4 ? launch_gqa_union<2, 2, 4, GH, QG>(q, a, ng)
-                                  : launch_gqa_union<2, 2, 0, GH, QG>(q, a, ng);
+                if (epi_mode == 2) e = launch_gqa_union<2, 2, 0, GH, QG, 2>(q, a, ng);
+                else if (epi_mode == 1) e = launch_gqa_union<2, 2, 0, GH, QG, 1>(q, a, ng);
+                else e = i4r_bits == 6 ? launch_gqa_union<2, 2, 6, GH, QG, 0>(q, a, ng)
+                       : i4r_bits == 4 ? launch_gqa_union<2, 2, 4, GH, QG, 0>(q, a, ng)
+                                       : launch_gqa_union<2, 2, 0, GH, QG, 0>(q, a, ng);
             } else if (gqa_pl == 2) {
                 e = i4r_bits == 6 ? launch_gqa_union<3, 2, 6, GH, QG>(q, a, ng)
                   : i4r_bits == 4 ? launch_gqa_union<3, 2, 4, GH, QG>(q, a, ng)
@@ -3410,6 +3595,7 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
     if (g_heads == 4) dispatch(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
     else if (g_heads == 6) dispatch(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
     else dispatch(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
+    if (epi_mode != 0 && epilogue->applied != nullptr) *epilogue->applied = true;
     return true;
 }
 

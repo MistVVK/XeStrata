@@ -3274,16 +3274,189 @@ sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const i
 // cells ascending in uids [gq, ucap], bit j of umasks [gq, ucap] set where query gq * QG + j selected the cell, the
 // count in ucount [gq].  A work-group a group: a cell is its first list's (no earlier list has it), and its place in
 // the union is the sum over the lists of their own cells below it (a scan of each list's own flags)
-template<int QG>
+template<int QG, bool Pad4 = false>
 sycl::event union_lists(sycl::queue& q, const int32_t* ids, const int32_t* steps, int64_t cap, int64_t n_q,
                         int32_t* uids, uint8_t* umasks, int32_t* ucount, int64_t ucap) {
     constexpr int WG = 256;
     const int64_t groups = (n_q + QG - 1) / QG, cl = cap + 1;
     // Fast SLM-staged path for QG == 2: reads each id list from global memory once, runs all binary searches
     // in SLM, skips the trivial all-ones scan of list 0, and reuses list 1's cached lower_bound into list 0.
+    // When Pad4 is true (ESIMD GQA union with page_size % 4 == 0), merges by 4-cell blocks (b = cell >> 2)
+    // and pads partial blocks with mask=0 whenever 4 * n_blocks <= ucap, restoring 100% 4-cell alignment for
+    // 2D block loads (fastk4/fastv) while falling back seamlessly to exact cell-level union on sparse inputs.
     if constexpr (QG == 2) {
+        const size_t slm_cap = q.get_device().get_info<sycl::info::device::local_mem_size>();
+        if constexpr (Pad4) {
+            const size_t need_slm_pad = (size_t) (5 * cap + cl) * sizeof(int32_t);
+            if (cap > 0 && (ucap & 3) == 0 && need_slm_pad <= slm_cap) {
+                return q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<int32_t, 1> s0(sycl::range<1>((size_t) cap), h);
+                    sycl::local_accessor<int32_t, 1> s1(sycl::range<1>((size_t) cap), h);
+                    sycl::local_accessor<int32_t, 1> sp0(sycl::range<1>((size_t) cap), h);
+                    sycl::local_accessor<int32_t, 1> sc1(sycl::range<1>((size_t) cl), h);
+                    sycl::local_accessor<int32_t, 1> b0(sycl::range<1>((size_t) cap), h);
+                    sycl::local_accessor<int32_t, 1> b1(sycl::range<1>((size_t) cap), h);
+                    h.parallel_for(sycl::nd_range<1>((size_t) groups * WG, WG), [=](sycl::nd_item<1> it) {
+                        const auto grp = it.get_group();
+                        const int64_t gq = (int64_t) it.get_group(0);
+                        const int t = (int) it.get_local_id(0);
+                        const int64_t q0 = gq * 2, q1 = q0 + 1;
+                        const int n0 = q0 < n_q ? steps[q0 * kStepCount + kStepWidth] : 0;
+                        const int n1 = q1 < n_q ? steps[q1 * kStepCount + kStepWidth] : 0;
+                        const int32_t* l0 = ids + q0 * cap;
+                        const int32_t* l1 = ids + q1 * cap;
+                        for (int i = t; i < n0; i += WG) s0[i] = l0[i];
+                        for (int i = t; i < n1; i += WG) s1[i] = l1[i];
+                        sycl::group_barrier(grp);
+                        auto scan_slm = [&](int len) {
+                            const int per = (len + WG - 1) / WG;
+                            const int i0 = sycl::min(t * per, len), i1 = sycl::min(i0 + per, len);
+                            int sum = 0;
+                            for (int i = i0; i < i1; ++i) sum += sc1[i];
+                            int run = sycl::exclusive_scan_over_group(grp, sum, sycl::plus<int>());
+                            sycl::group_barrier(grp);
+                            for (int i = i0; i < i1; ++i) {
+                                const int f = sc1[i];
+                                sc1[i] = run;
+                                run += f;
+                            }
+                            if (t == WG - 1) sc1[len] = run;
+                            sycl::group_barrier(grp);
+                        };
+                        auto lower_b = [](const auto& arr, int len, int32_t key_b) {
+                            int lo = 0, hi = len;
+                            while (lo < hi) {
+                                const int mid = (lo + hi) >> 1;
+                                if ((arr[mid] >> 4) < key_b) lo = mid + 1; else hi = mid;
+                            }
+                            return lo;
+                        };
+                        const bool ok_pad = (n0 == 0 || (s0[0] >= 0 && s0[n0 - 1] < (1 << 29))) &&
+                                            (n1 == 0 || (s1[0] >= 0 && s1[n1 - 1] < (1 << 29)));
+                        if (ok_pad) {
+                            for (int i = t; i < n0; i += WG)
+                                sc1[i] = (i == 0 || (s0[i] >> 2) != (s0[i - 1] >> 2)) ? 1 : 0;
+                            sycl::group_barrier(grp);
+                            scan_slm(n0);
+                            const int nb0 = sc1[n0];
+                            for (int i = t; i < n0; i += WG) {
+                                if (sc1[i + 1] != sc1[i]) {
+                                    const int32_t b = s0[i] >> 2;
+                                    uint32_t m4 = 1u << (s0[i] & 3);
+                                    for (int k = 1; k < 4 && i + k < n0 && (s0[i + k] >> 2) == b; ++k)
+                                        m4 |= 1u << (s0[i + k] & 3);
+                                    b0[sc1[i]] = (b << 4) | (int32_t) m4;
+                                }
+                            }
+                            sycl::group_barrier(grp);
+                            for (int i = t; i < n1; i += WG)
+                                sc1[i] = (i == 0 || (s1[i] >> 2) != (s1[i - 1] >> 2)) ? 1 : 0;
+                            sycl::group_barrier(grp);
+                            scan_slm(n1);
+                            const int nb1 = sc1[n1];
+                            for (int i = t; i < n1; i += WG) {
+                                if (sc1[i + 1] != sc1[i]) {
+                                    const int32_t b = s1[i] >> 2;
+                                    uint32_t m4 = 1u << (s1[i] & 3);
+                                    for (int k = 1; k < 4 && i + k < n1 && (s1[i + k] >> 2) == b; ++k)
+                                        m4 |= 1u << (s1[i + k] & 3);
+                                    b1[sc1[i]] = (b << 4) | (int32_t) m4;
+                                }
+                            }
+                            sycl::group_barrier(grp);
+                            for (int j = t; j < nb1; j += WG) {
+                                const int32_t b = b1[j] >> 4;
+                                const int p0 = lower_b(b0, nb0, b);
+                                sp0[j] = p0;
+                                sc1[j] = (p0 < nb0 && (b0[p0] >> 4) == b) ? 0 : 1;
+                            }
+                            sycl::group_barrier(grp);
+                            scan_slm(nb1);
+                            const int nb_u = nb0 + sc1[nb1];
+                            if ((int64_t) nb_u * 4 <= ucap) {
+                                int32_t* u = uids + gq * ucap;
+                                uint8_t* m = umasks + gq * ucap;
+                                for (int i = t; i < nb0; i += WG) {
+                                    const int32_t pk0 = b0[i];
+                                    const int32_t b = pk0 >> 4;
+                                    const uint32_t m4_0 = (uint32_t) (pk0 & 15);
+                                    const int p1 = lower_b(b1, nb1, b);
+                                    const uint32_t m4_1 =
+                                        (p1 < nb1 && (b1[p1] >> 4) == b) ? (uint32_t) (b1[p1] & 15) : 0u;
+                                    const int at = (i + sc1[p1]) * 4;
+                                    const int32_t base_c = b << 2;
+                                    u[at + 0] = base_c + 0;
+                                    u[at + 1] = base_c + 1;
+                                    u[at + 2] = base_c + 2;
+                                    u[at + 3] = base_c + 3;
+                                    const uint32_t mw =
+                                        (((m4_0 >> 0) & 1u) | (((m4_1 >> 0) & 1u) << 1)) |
+                                        ((((m4_0 >> 1) & 1u) | (((m4_1 >> 1) & 1u) << 1)) << 8) |
+                                        ((((m4_0 >> 2) & 1u) | (((m4_1 >> 2) & 1u) << 1)) << 16) |
+                                        ((((m4_0 >> 3) & 1u) | (((m4_1 >> 3) & 1u) << 1)) << 24);
+                                    *reinterpret_cast<uint32_t*>(m + at) = mw;
+                                }
+                                for (int j = t; j < nb1; j += WG) {
+                                    if (sc1[j + 1] == sc1[j]) continue;
+                                    const int32_t pk1 = b1[j];
+                                    const int32_t b = pk1 >> 4;
+                                    const uint32_t m4_1 = (uint32_t) (pk1 & 15);
+                                    const int at = (sp0[j] + sc1[j]) * 4;
+                                    const int32_t base_c = b << 2;
+                                    u[at + 0] = base_c + 0;
+                                    u[at + 1] = base_c + 1;
+                                    u[at + 2] = base_c + 2;
+                                    u[at + 3] = base_c + 3;
+                                    const uint32_t mw =
+                                        (((m4_1 >> 0) & 1u) << 1) |
+                                        ((((m4_1 >> 1) & 1u) << 1) << 8) |
+                                        ((((m4_1 >> 2) & 1u) << 1) << 16) |
+                                        ((((m4_1 >> 3) & 1u) << 1) << 24);
+                                    *reinterpret_cast<uint32_t*>(m + at) = mw;
+                                }
+                                if (t == 0) ucount[gq] = nb_u * 4;
+                                return;
+                            }
+                            sycl::group_barrier(grp);
+                        }
+                        auto lower_slm = [](const auto& arr, int len, int32_t v) {
+                            int lo = 0, hi = len;
+                            while (lo < hi) {
+                                const int mid = (lo + hi) >> 1;
+                                if (arr[mid] < v) lo = mid + 1; else hi = mid;
+                            }
+                            return lo;
+                        };
+                        for (int i = t; i < n1; i += WG) {
+                            const int32_t v = s1[i];
+                            const int p0 = lower_slm(s0, n0, v);
+                            sp0[i] = p0;
+                            sc1[i] = (p0 < n0 && s0[p0] == v) ? 0 : 1;
+                        }
+                        sycl::group_barrier(grp);
+                        scan_slm(n1);
+                        int32_t* u = uids + gq * ucap;
+                        uint8_t* m = umasks + gq * ucap;
+                        for (int i = t; i < n0; i += WG) {
+                            const int32_t v = s0[i];
+                            const int p1 = lower_slm(s1, n1, v);
+                            const int at = i + sc1[p1];
+                            u[at] = v;
+                            m[at] = (uint8_t) (1u | ((p1 < n1 && s1[p1] == v) ? 2u : 0u));
+                        }
+                        for (int i = t; i < n1; i += WG) {
+                            if (sc1[i + 1] == sc1[i]) continue;
+                            const int at = sp0[i] + sc1[i];
+                            u[at] = s1[i];
+                            m[at] = (uint8_t) 2u;
+                        }
+                        if (t == 0) ucount[gq] = n0 + sc1[n1];
+                    });
+                });
+            }
+        }
         const size_t need_slm = (size_t) (3 * cap + cl) * sizeof(int32_t);
-        if (cap > 0 && need_slm <= q.get_device().get_info<sycl::info::device::local_mem_size>()) {
+        if (cap > 0 && need_slm <= slm_cap) {
             return q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<int32_t, 1> s0(sycl::range<1>((size_t) cap), h);
                 sycl::local_accessor<int32_t, 1> s1(sycl::range<1>((size_t) cap), h);
@@ -4205,7 +4378,7 @@ bool esimd_union(sycl::queue& queue, const float* q, const QsaAttnPools& pools, 
 template<int GH, int QG>
 bool esimd_gqa_union(sycl::queue& queue, const float* q, const QsaAttnPools& pools, const int32_t* ids,
                      const int32_t* steps, int64_t cap, int64_t nkv, int64_t ps, float* attn, int64_t n_q,
-                     void* scratch, size_t scratch_bytes, sycl::event& e) {
+                     void* scratch, size_t scratch_bytes, sycl::event& e, const QsaAttnEpilogue* epilogue = nullptr) {
     static const bool on = strata::env_auto("QSA_UNION") != 0;
     static const bool esimd_on = [] {
         const char* v = strata::env_get("PROMPT_ATTN_ESIMD");
@@ -4215,21 +4388,45 @@ bool esimd_gqa_union(sycl::queue& queue, const float* q, const QsaAttnPools& poo
     const bool d16 = dpas16.get(queue.get_device(), [&queue] { return xe::int8_dpas16(queue.get_device()); });
     if (!on || !esimd_on || !d16 || n_q < MIN_Q_I8 || scratch == nullptr) return false;
     if (pools.k_i4r == nullptr && (pools.k_q == nullptr || pools.v_q4 != nullptr)) return false;
-    const int64_t ucap = QG * cap;
+    // Keep ucap 4-byte aligned (so umasks[gq * ucap] always hits the vectorized 32-byte block_load in
+    // EsimdGqaUnionAttn) with +16 cells of headroom for 4-block alignment padding when page_size % 4 == 0.
+    const bool pad4 = (QG == 2) && (ps >= 4) && ((ps & 3) == 0);
+    const int64_t ucap = pad4 ? (((QG * cap + 3) & ~int64_t{3}) + 16) : ((QG * cap + 3) & ~int64_t{3});
     const int64_t gmax = (int64_t) (scratch_bytes / ((size_t) ucap * 5 + 4));
     if (gmax < 1 ||
         queue.get_device().get_info<sycl::info::device::local_mem_size>() < xe::prompt_attn_esimd_gqa_union_slm())
         return false;
+    bool any_epi_applied = false;
     for (int64_t q0 = 0; q0 < n_q; q0 += gmax * QG) {
         const int64_t nq = std::min(gmax * QG, n_q - q0), groups = (nq + QG - 1) / QG;
         auto* uids = static_cast<int32_t*>(scratch);
         auto* ucount = uids + groups * ucap;
         auto* umasks = reinterpret_cast<uint8_t*>(ucount + groups);
-        union_lists<QG>(queue, ids + q0 * cap, steps + q0 * kStepCount, cap, nq, uids, umasks, ucount, ucap);
+        if (pad4) union_lists<QG, true>(queue, ids + q0 * cap, steps + q0 * kStepCount, cap, nq, uids, umasks, ucount, ucap);
+        else union_lists<QG, false>(queue, ids + q0 * cap, steps + q0 * kStepCount, cap, nq, uids, umasks, ucount, ucap);
+        QsaAttnEpilogue sub_epi{};
+        const QsaAttnEpilogue* pass_epi = nullptr;
+        bool pass_applied = false;
+        if (epilogue != nullptr) {
+            sub_epi = *epilogue;
+            const int64_t head_off = q0 * nkv * GH;
+            const size_t gate_elem_b = epilogue->gate_bf16 ? sizeof(uint16_t) : sizeof(float);
+            if (sub_epi.q_gate != nullptr) {
+                sub_epi.q_gate = static_cast<const uint8_t*>(epilogue->q_gate) +
+                                 static_cast<size_t>(head_off) * 512u * gate_elem_b;
+            }
+            if (sub_epi.out_f16 != nullptr) sub_epi.out_f16 = epilogue->out_f16 + head_off * HD;
+            if (sub_epi.out_xq != nullptr) sub_epi.out_xq = epilogue->out_xq + head_off * HD;
+            if (sub_epi.out_xs != nullptr) sub_epi.out_xs = epilogue->out_xs + head_off * 2;
+            sub_epi.applied = &pass_applied;
+            pass_epi = &sub_epi;
+        }
         if (!xe::prompt_attn_esimd_gqa_union(queue, q + q0 * nkv * GH * HD, pools, uids, umasks, ucount, ucap, nkv, GH,
-                                             ps, attn + q0 * nkv * GH * HD, nq, e))
+                                             ps, attn ? (attn + q0 * nkv * GH * HD) : nullptr, nq, e, pass_epi))
             return false;
+        any_epi_applied = pass_applied;
     }
+    if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = any_epi_applied;
     return true;
 }
 
@@ -4288,7 +4485,8 @@ bool batch_gqa_fast(const float* q, const QsaAttnPools& pools, const int32_t* id
 
 template<int GH, int QG>
 bool batch_gqa_xmx(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                   const QsaShapes& s, float* attn, int64_t n_q, void* scratch, size_t scratch_bytes, void* stream) {
+                   const QsaShapes& s, float* attn, int64_t n_q, void* scratch, size_t scratch_bytes, void* stream,
+                   const QsaAttnEpilogue* epilogue = nullptr) {
     if (n_q <= 0) return true;
     auto& queue = core::Runtime::get().stream(stream);
     if (!has_form(queue.get_device(), MatrixForm::xmx_f16)) return false;
@@ -4297,7 +4495,7 @@ bool batch_gqa_xmx(const float* q, const QsaAttnPools& pools, const int32_t* ids
         return false;
     sycl::event e;
     if (esimd_gqa_union<GH, QG>(queue, q, pools, ids, steps, cap, s.n_head_kv, s.page_size, attn, n_q, scratch,
-                                scratch_bytes, e)) {
+                                scratch_bytes, e, epilogue)) {
         if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
         return true;
     }
@@ -4526,7 +4724,8 @@ bool flash_attn_tuned(const FlashAttnArgs& a, void* stream) {
 
 bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                        const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* scratch,
-                       size_t scratch_bytes) {
+                       size_t scratch_bytes, const QsaAttnEpilogue* epilogue) {
+    if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
     if (n_q <= 0) return true;
     // STRATA_PROMPT_ATTN_SELECT=0: none of these kernels, the caller's FP32 one (qsa_decode_attn_batch; A/B and the
     // reference arm of the prompt attention's KL)
@@ -4536,13 +4735,16 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
     }();
     if (!select_on) return false;
     if (s.n_head == 4 * s.n_head_kv)
-        return sel::batch_gqa_xmx<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream) ||
+        return sel::batch_gqa_xmx<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream,
+                                        epilogue) ||
                sel::batch_gqa<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     if (s.n_head == 6 * s.n_head_kv)
-        return sel::batch_gqa_xmx<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream) ||
+        return sel::batch_gqa_xmx<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream,
+                                        epilogue) ||
                sel::batch_gqa<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     if (s.n_head == 8 * s.n_head_kv)
-        return sel::batch_gqa_xmx<8, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream) ||
+        return sel::batch_gqa_xmx<8, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream,
+                                        epilogue) ||
                sel::batch_gqa_fast<8>(q, pools, ids, steps, cap, s, attn, n_q, stream) ||
                sel::batch_gqa<8, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     return sel::batch(q, pools, ids, steps, cap, s, attn, n_q, stream, scratch, scratch_bytes);

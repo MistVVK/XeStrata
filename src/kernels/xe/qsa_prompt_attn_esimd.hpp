@@ -3,6 +3,7 @@
 // src/kernels/xe/qsa_prompt_attn_esimd.hpp - the QSA prompt attention on Xe2's int8 DPAS (qsa_prompt_attn_esimd.cpp).
 #pragma once
 
+#include "strata/kernels/flash_attn.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <sycl/sycl.hpp>
@@ -39,9 +40,11 @@ size_t prompt_attn_esimd_union_slm();
 
 /// GQA-4 (g_heads=4, 4 queries x 4 heads = 16 rows) and GQA-6 (g_heads=6, 2 queries x 6 heads = 12 rows) int8 DPAS
 /// over the union of neighbouring queries' selections (i4r / i6r / INT8 pools, 256 dims).
+/// Optional `epilogue` fuses sigmoid output gating (and optional group-128 FWHT128 + INT8 quantization) in registers/SLM.
 bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* uids,
                                  const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
-                                 int g_heads, int64_t page_size, float* attn, int64_t n_q, sycl::event& e);
+                                 int g_heads, int64_t page_size, float* attn, int64_t n_q, sycl::event& e,
+                                 const QsaAttnEpilogue* epilogue = nullptr);
 size_t prompt_attn_esimd_gqa_union_slm();
 
 /// Clean-room Xe2 native s4 DPAS grouped GEMM on raw Q4_0 weights and q8_1 activations (iq_mmq_grouped's arguments).

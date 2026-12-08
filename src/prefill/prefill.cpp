@@ -1206,13 +1206,19 @@ bool staged_kv(const core::QsaState& st) {
 void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
                    const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& shapes,
                    float* scratch, float* out, int64_t n, int64_t batch, bool rotate, gpu::Stream stream,
-                   size_t scratch_bytes_override = 0) {
+                   size_t scratch_bytes_override = 0,
+                   const strata::kernels::QsaAttnEpilogue* epilogue = nullptr) {
     // the decode kernel's scratch serves the prompt kernel's union lists too (flash_attn_select)
     const size_t min_scratch_bytes = (size_t) batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, shapes) * 4;
     const size_t scratch_bytes =
         scratch_bytes_override >= min_scratch_bytes ? scratch_bytes_override : min_scratch_bytes;
     const int64_t q_width = shapes.n_head * shapes.head_dim;
-    if (!strata::kernels::flash_attn_select(q, pools, ids, steps, cap, shapes, out, n, stream, scratch, scratch_bytes))
+    const strata::kernels::QsaAttnEpilogue* active_epi =
+        (pools.k_i4r == nullptr && !rotate) ? epilogue : nullptr;
+    if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
+    if (!strata::kernels::flash_attn_select(q, pools, ids, steps, cap, shapes, out, n, stream, scratch, scratch_bytes,
+                                            active_epi)) {
+        if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
         for (int64_t t = 0; t < n; t += batch) {
             const int64_t nb = std::min(batch, n - t);
             if (!strata::kernels::flash_attn_select(q + t * q_width, pools, ids + t * cap,
@@ -1222,6 +1228,7 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
                                                        steps + t * strata::kernels::kStepCount, cap,
                                                        shapes, scratch, out + t * q_width, nb, stream);
         }
+    }
     if (pools.k_i4r != nullptr) strata::kernels::fwht_i4r(out, n * shapes.n_head, (int) shapes.head_dim, true, stream);
     else if (rotate) strata::kernels::fwht256_inplace_cuda(out, n * shapes.n_head, stream);
 }
@@ -4611,17 +4618,76 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                       pools, s, m.cs);
                     }
                     pt.mark(kPfQsaAttn, cs);
+                    const bool wo_iqr_fuse =
+                        !prefill_fp32_ref_enabled() && !has_qsa_l && !st.kv_rot && !st.kv_hybrid &&
+                        pools.k_i4r == nullptr && wo->iq != nullptr && wo->iq->cols == QDIM &&
+                        ((wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad && wo->iq->form.bits >= 2 &&
+                          wo->iq->form.bits <= 7) ||
+                         wo->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&
+                        !wo->iq->form.has_256_group() && T_gemm >= 2 && strata::kernels::iqr::mma_usable(m.cs);
+                    int8_t* wo_xq = nullptr;
+                    float* wo_xs = nullptr;
+                    if (wo_iqr_fuse && m.gemm.scratch() != nullptr) {
+                        const size_t scr_b = static_cast<size_t>(m.gemm.scratch_elems()) * sizeof(uint16_t);
+                        const size_t xq_b =
+                            strata::kernels::iqr::align256(static_cast<size_t>(T_gemm) * static_cast<size_t>(QDIM));
+                        const size_t xs_b = strata::kernels::iqr::align256(
+                            static_cast<size_t>(T_gemm) * static_cast<size_t>(QDIM / strata::kernels::iqr::kBlockK) *
+                            sizeof(float));
+                        if (xq_b + xs_b <= scr_b) {
+                            auto* sb = reinterpret_cast<uint8_t*>(m.gemm.scratch());
+                            wo_xq = reinterpret_cast<int8_t*>(sb);
+                            wo_xs = reinterpret_cast<float*>(sb + xq_b);
+                        }
+                    }
+                    bool epi_applied = false;
+                    strata::kernels::QsaAttnEpilogue epi{};
+                    const strata::kernels::QsaAttnEpilogue* epi_ptr = nullptr;
+                    if (!prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && pools.k_i4r == nullptr &&
+                        QDIM == NH * 256) {
+                        epi.q_gate = m.Qf;
+                        epi.gate_bf16 = false;
+                        if (wo_xq != nullptr && wo_xs != nullptr) {
+                            epi.out_xq = wo_xq;
+                            epi.out_xs = wo_xs;
+                            epi.rotated = wo->iq->form.rotated;
+                        } else {
+                            epi.out_f16 = m.attn_h;
+                        }
+                        epi.applied = &epi_applied;
+                        epi_ptr = &epi;
+                    }
                     qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                   m.attn_union_scratch ? m.attn_union_scratch : m.attn_scratch, m.attn, T, m.attn_batch,
-                                  st.kv_rot || st.kv_hybrid, m.cs, m.attn_union_scratch_bytes);
+                                  st.kv_rot || st.kv_hybrid, m.cs, m.attn_union_scratch_bytes, epi_ptr);
                     pt.mark(kPfQsa, cs);
-                    kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, m.cs, m.attn_h);
                     m.gemm.invalidate_iqr_cache();
-                    if (allow_bo_bf16 && !has_qsa_l &&
-                        native_proj_bf16(m.gemm, wo, m.attn_h, reinterpret_cast<uint16_t*>(m.bo), T_gemm)) {
-                        bo_is_bf16 = true;
-                    } else if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) {
-                        return false;
+                    if (epi_applied && epi.out_xq != nullptr) {
+                        if (T_gemm > T) {
+                            const size_t pad_xs =
+                                static_cast<size_t>(T_gemm - T) *
+                                static_cast<size_t>(QDIM / strata::kernels::iqr::kBlockK) * sizeof(float);
+                            strata::gpu::memset_async(
+                                wo_xs + static_cast<size_t>(T) * static_cast<size_t>(QDIM / strata::kernels::iqr::kBlockK),
+                                0, pad_xs, m.cs);
+                        }
+                        if (allow_bo_bf16) {
+                            strata::kernels::iqr::gemm_bf16(*wo->iq, wo_xq, wo_xs, static_cast<int>(T_gemm),
+                                                            reinterpret_cast<uint16_t*>(m.bo), N, m.cs);
+                            bo_is_bf16 = true;
+                        } else {
+                            strata::kernels::iqr::gemm(*wo->iq, wo_xq, wo_xs, static_cast<int>(T_gemm), m.bo, N, m.cs);
+                        }
+                    } else {
+                        if (!epi_applied) {
+                            kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, m.cs, m.attn_h);
+                        }
+                        if (allow_bo_bf16 && !has_qsa_l &&
+                            native_proj_bf16(m.gemm, wo, m.attn_h, reinterpret_cast<uint16_t*>(m.bo), T_gemm)) {
+                            bo_is_bf16 = true;
+                        } else if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) {
+                            return false;
+                        }
                     }
                     if (has_qsa_l) strata::kernels::flash_loop::lora_add_f16(m.attn_h, (int) QDIM, m.bo, (int) N,
                                                                               pass, l, strata::kernels::flash_loop::Target::QsaO, (int) T, m.cs);
@@ -8106,17 +8172,80 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(*kv_plane, m.ident_table)
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
+                        const bool lm_wo_iqr_fuse =
+                            !prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && pools.k_i4r == nullptr &&
+                            wo->iq != nullptr && wo->iq->cols == QDIM &&
+                            ((wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad && wo->iq->form.bits >= 2 &&
+                              wo->iq->form.bits <= 7) ||
+                             wo->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&
+                            !wo->iq->form.has_256_group() && T_gemm >= 2 && strata::kernels::iqr::mma_usable(cs);
+                        int8_t* lm_wo_xq = nullptr;
+                        float* lm_wo_xs = nullptr;
+                        if (lm_wo_iqr_fuse && m.gemm.scratch() != nullptr) {
+                            const size_t scr_b = static_cast<size_t>(m.gemm.scratch_elems()) * sizeof(uint16_t);
+                            const size_t xq_b =
+                                strata::kernels::iqr::align256(static_cast<size_t>(T_gemm) * static_cast<size_t>(QDIM));
+                            const size_t xs_b = strata::kernels::iqr::align256(
+                                static_cast<size_t>(T_gemm) * static_cast<size_t>(QDIM / strata::kernels::iqr::kBlockK) *
+                                sizeof(float));
+                            if (xq_b + xs_b <= scr_b) {
+                                auto* sb = reinterpret_cast<uint8_t*>(m.gemm.scratch());
+                                lm_wo_xq = reinterpret_cast<int8_t*>(sb);
+                                lm_wo_xs = reinterpret_cast<float*>(sb + xq_b);
+                            }
+                        }
+                        bool lm_epi_applied = false;
+                        strata::kernels::QsaAttnEpilogue lm_epi{};
+                        const strata::kernels::QsaAttnEpilogue* lm_epi_ptr = nullptr;
+                        if (!prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && pools.k_i4r == nullptr &&
+                            QDIM == NH * 256) {
+                            lm_epi.q_gate = m.Qf;
+                            lm_epi.gate_bf16 = false;
+                            if (lm_wo_xq != nullptr && lm_wo_xs != nullptr) {
+                                lm_epi.out_xq = lm_wo_xq;
+                                lm_epi.out_xs = lm_wo_xs;
+                                lm_epi.rotated = wo->iq->form.rotated;
+                            } else {
+                                lm_epi.out_f16 = m.attn_h;
+                            }
+                            lm_epi.applied = &lm_epi_applied;
+                            lm_epi_ptr = &lm_epi;
+                        }
                         qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                       m.attn_union_scratch ? m.attn_union_scratch : m.attn_scratch, m.attn, T,
-                                      m.attn_batch, st.kv_rot || st.kv_hybrid, cs, m.attn_union_scratch_bytes);
+                                      m.attn_batch, st.kv_rot || st.kv_hybrid, cs, m.attn_union_scratch_bytes,
+                                      lm_epi_ptr);
                         pt.mark(kPfQsa, cs);
-                        kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, cs, m.attn_h);
                         m.gemm.invalidate_iqr_cache();
-                        if (lm_allow_bo_bf16 &&
-                            native_proj_bf16(m.gemm, wo, m.attn_h, reinterpret_cast<uint16_t*>(m.bo), T_gemm)) {
-                            lm_bo_bf16 = true;
-                        } else if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) {
-                            return false;
+                        if (lm_epi_applied && lm_epi.out_xq != nullptr) {
+                            if (T_gemm > T) {
+                                const size_t pad_xs =
+                                    static_cast<size_t>(T_gemm - T) *
+                                    static_cast<size_t>(QDIM / strata::kernels::iqr::kBlockK) * sizeof(float);
+                                strata::gpu::memset_async(
+                                    lm_wo_xs +
+                                        static_cast<size_t>(T) * static_cast<size_t>(QDIM / strata::kernels::iqr::kBlockK),
+                                    0, pad_xs, cs);
+                            }
+                            if (lm_allow_bo_bf16) {
+                                strata::kernels::iqr::gemm_bf16(*wo->iq, lm_wo_xq, lm_wo_xs, static_cast<int>(T_gemm),
+                                                                reinterpret_cast<uint16_t*>(m.bo), N, cs);
+                                lm_bo_bf16 = true;
+                            } else {
+                                strata::kernels::iqr::gemm(*wo->iq, lm_wo_xq, lm_wo_xs, static_cast<int>(T_gemm), m.bo,
+                                                           N, cs);
+                            }
+                        } else {
+                            if (!lm_epi_applied) {
+                                kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * NH), 256, cs, m.attn_h);
+                            }
+                            if (lm_allow_bo_bf16 &&
+                                native_proj_bf16(m.gemm, wo, m.attn_h, reinterpret_cast<uint16_t*>(m.bo), T_gemm)) {
+                                lm_bo_bf16 = true;
+                            } else if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"),
+                                                    err)) {
+                                return false;
+                            }
                         }
                         ++qsa_index;
                     } else {
