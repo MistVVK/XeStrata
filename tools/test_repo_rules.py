@@ -56,21 +56,35 @@ class RepoRulesTests(unittest.TestCase):
     def test_env_hardware_platform_hygiene_and_docs_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             r = Path(td)
-            for sub in ("src/core", "serve", "docs"):
+            for sub in ("src/core", "include/strata/program", "serve", "docs"):
                 (r / sub).mkdir(parents=True)
             (r / "src/core/bad.cpp").write_text(
                 '#ifdef WIN32\n#endif\n'
                 'void f() {\n'
                 '  auto e = std::getenv("XESTRATA_FOO");\n'
+                '  setenv("XESTRATA_FOO", "1", 1);\n'
                 '  if (dev_name == "RTX 4070") {}\n'
                 '}\n'
             )
+            (r / "include/strata/program/bad.hpp").write_text(
+                'inline void g() { _putenv_s("XESTRATA_PREFILL_AUTO_MAX", "0"); }\n'
+            )
             (r / "serve/bad.py").write_text('import os\nx = os.environ.get("XESTRATA_BAR")\n# hy3 model\n')
             (r / "docs/FOO.ja.md").write_text("# 見出し\n\n## 節A\n\n未検証の記述\n")
-            (r / "docs/FOO.md").write_text("# Title\n")
-            files = ["src/core/bad.cpp", "serve/bad.py", "docs/FOO.ja.md", "docs/FOO.md"]
+            long_prose = "- " + ("word " * 32).strip()
+            long_table = "| " + ("cell | " * 30)
+            (r / "docs/FOO.md").write_text(f"# Title\n\n{long_prose}\n\n{long_table}\n")
+            files = [
+                "src/core/bad.cpp",
+                "include/strata/program/bad.hpp",
+                "serve/bad.py",
+                "docs/FOO.ja.md",
+                "docs/FOO.md",
+            ]
 
-            self.assertEqual(len(repo_rules.check_env_access(r, files)), 2)
+            env_errs = repo_rules.check_env_access(r, files)
+            self.assertEqual(len(env_errs), 4, env_errs)
+            self.assertEqual(sum("setenv/_putenv_s" in e for e in env_errs), 2, env_errs)
             self.assertEqual(len(repo_rules.check_hardware_independence(r, files)), 1)
             self.assertTrue(any("_WIN32" in e for e in repo_rules.check_platform_and_cmake(r, files)))
             self.assertTrue(any("hy3" in e for e in repo_rules.check_repo_hygiene(r, files)))
@@ -78,6 +92,7 @@ class RepoRulesTests(unittest.TestCase):
             self.assertTrue(any("heading structure mismatch" in e for e in doc_errs), doc_errs)
             self.assertTrue(any("same commit" in e for e in doc_errs), doc_errs)
             self.assertTrue(any("unverified" in e for e in doc_errs), doc_errs)
+            self.assertEqual(sum("wrap English Markdown prose" in e for e in doc_errs), 1, doc_errs)
 
     def test_release_notes_skeleton_and_validator(self) -> None:
         prelim = release_notes_check.skeleton("0.2.24-1", "preliminary")

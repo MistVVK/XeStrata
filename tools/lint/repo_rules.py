@@ -8,7 +8,8 @@ Enforces XeStrata's structural rules in tools/lint/run.sh:
      src/program/plain_generate.cpp (or include/strata/program/shared_options.hpp) or listed in
      src/program/option_scope.cpp's kQwen38Only, with no stale or duplicate entries.
   2. Environment variable access: XESTRATA_* / STRATA_* variables are read through strata::env_get (C++),
-     serve.envvars.get (Python), or launcher/Core/Platform.fs (F#), never raw getenv / os.environ.
+     serve.envvars.get (Python), or launcher/Core/Platform.fs (F#), never raw getenv / os.environ, and
+     production C++ options do not mutate XESTRATA_* via setenv / _putenv_s side channels.
   3. Hardware independence: compute, prefill, image, and core code never branches on GPU/CPU product
      names, vendor strings, or device IDs.
   4. IGC 2.27-2.30 GEP miscompile guard: SYCL device kernels do not index one pointer at ptr[N] and
@@ -18,7 +19,7 @@ Enforces XeStrata's structural rules in tools/lint/run.sh:
   6. Repository hygiene: no machine-local paths/hosts/IPs outside LOCAL.md, no bundled weight/vector
      artifacts or private benchmark logs, no hy3 model abbreviation, no agent self-attribution.
   7. Bilingual documentation parity: .ja.md and .md pairs exist together with matching heading levels,
-     are updated together in git diffs, and contain no unverified / 未検証 claims.
+     are updated together in git diffs, wrap English prose lines cleanly, and contain no unverified / 未検証 claims.
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ ARTIFACT_EXTS = (".gguf", ".safetensors", ".twx", ".yskn", ".pt", ".pth", ".onnx
 FLAG_RE = re.compile(r'"(--[a-z0-9][a-z0-9-]*)"')
 _ENV_PFX = r"(?:XE" + "STRATA_|" + "STRATA_)"  # upstream STRATA_* and XESTRATA_*
 CPP_ENV_RE = re.compile(rf'\b(?:std::)?getenv\s*\(\s*"{_ENV_PFX}[A-Z0-9_]*"')
+CPP_ENV_SET_RE = re.compile(rf'\b(?:std::|::)?(?:setenv|unsetenv|_putenv_s|putenv)\s*\(\s*"{_ENV_PFX}([A-Z0-9_]*)[="]')
 PY_ENV_READ_RE = re.compile(
     rf'\bos\.(?:getenv\s*\(\s*|environ(?:\.get\s*\(\s*|\s*\[\s*))["\']{_ENV_PFX}[A-Z0-9_]*["\']'
 )
@@ -164,6 +166,7 @@ def check_env_access(root: Path, files: list[str]) -> list[str]:
         if not p.is_file():
             continue
         if rel.endswith((".cpp", ".hpp", ".h")) and rel.startswith(("src/", "include/")):
+            is_harness = Path(rel).name.endswith(("_test.cpp", "_parity.cpp", "_probe.cpp", "_bench.cpp"))
             if Path(rel).name.endswith("_test.cpp"):
                 continue
             text = p.read_text(encoding="utf-8", errors="replace")
@@ -171,6 +174,12 @@ def check_env_access(root: Path, files: list[str]) -> list[str]:
                 code = line.split("//", 1)[0]
                 if CPP_ENV_RE.search(code):
                     problems.append(f"{rel}:{idx}: use strata::env_get instead of direct getenv for XESTRATA_*")
+                if not is_harness:
+                    m_set = CPP_ENV_SET_RE.search(code)
+                    if m_set and not (rel == "src/program/generate.cpp" and m_set.group(1) == "GPU_PCI"):
+                        problems.append(
+                            f"{rel}:{idx}: pass option values via typed C++ APIs instead of setenv/_putenv_s on XESTRATA_*"
+                        )
         elif rel.endswith(".py") and not _is_py_test(rel):
             text = p.read_text(encoding="utf-8", errors="replace")
             for idx, line in enumerate(text.splitlines(), 1):
@@ -341,12 +350,8 @@ def check_repo_hygiene(root: Path, files: list[str], check_head_commit: bool = F
             continue
         for idx, line in enumerate(text.splitlines(), 1):
             if rel not in ("tools/lint/repo_rules.py", "tools/test_repo_rules.py"):
-                m_leak = LOCAL_LEAK_RE.search(line)
-                if m_leak and rel != "LOCAL.md":
-                    if not (
-                        and rel in ("AGENTS.md", ".claude/skills/release/SKILL.md")
-                    ):
-                        problems.append(f"{rel}:{idx}: machine-local path/host/IP belongs in LOCAL.md only")
+                if LOCAL_LEAK_RE.search(line) and rel != "LOCAL.md":
+                    problems.append(f"{rel}:{idx}: machine-local path/host/IP belongs in LOCAL.md only")
                 if SELF_ATTR_RE.search(line) and rel != "AGENTS.md":
                     problems.append(f"{rel}:{idx}: agent/model self-attribution is forbidden")
                 if HY3_ABBREV_RE.search(line) and rel != "AGENTS.md":
@@ -410,14 +415,33 @@ def check_docs_parity(root: Path, files: list[str], diff_files: set[str] | None 
             problems.append(f"{ja} / {en}: update Japanese and English documentation together in the same commit")
 
     for rel in sorted(doc_candidates):
-        if rel.startswith(("CONTRIBUTING", "docs/DIAGNOSE")):
-            continue
         p = root / rel
         if not p.is_file():
             continue
-        for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if DOC_UNVERIFIED_RE.search(line):
-                problems.append(f"{rel}:{idx}: do not write 'unverified' / '未検証' in documentation")
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        if not rel.startswith("CONTRIBUTING"):
+            for idx, line in enumerate(lines, 1):
+                if DOC_UNVERIFIED_RE.search(line):
+                    problems.append(f"{rel}:{idx}: do not write 'unverified' / '未検証' in documentation")
+        if not rel.endswith(".ja.md"):
+            in_fence = False
+            for idx, line in enumerate(lines, 1):
+                stripped = line.lstrip()
+                if stripped.startswith(("```", "~~~")):
+                    in_fence = not in_fence
+                    continue
+                if (
+                    in_fence
+                    or len(line) <= 140
+                    or stripped.startswith(("|", "<!--", "#"))
+                    or "http://" in line
+                    or "https://" in line
+                    or "](" in line
+                ):
+                    continue
+                problems.append(
+                    f"{rel}:{idx}: wrap English Markdown prose lines at <= 120 characters (found {len(line)} > 140)"
+                )
     return problems
 
 
