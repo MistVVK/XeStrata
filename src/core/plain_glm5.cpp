@@ -745,7 +745,7 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
     } else {
         record_dsa(b, T, cs);
     }
-    if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(mix_, l, T, N, cs);
+    if (k::cvec().covers_block_out(l, 0)) k::cvec_apply_block_out(mix_, l, T, N, cs, 0);
     if (g_hc_ > 1) {
         k::glm5_hc_post(mix_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs);
     } else if (g_pre_post_) {
@@ -775,7 +775,7 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
         if (!record_moe(b, s.moe_index(l), T, ring, segs, cs, err)) return false;
         ffn_out = moe_out_;
     }
-    if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(ffn_out, l, T, N, cs);
+    if (k::cvec().covers_block_out(l, 1)) k::cvec_apply_block_out(ffn_out, l, T, N, cs, 1);
     if (g_hc_ > 1) {
         k::glm5_hc_post(ffn_out, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs);
         tap_rows(l, g_hs_, kHC, T, 0, true, cs);   // DFlash2's taps: the mean of the four streams

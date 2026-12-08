@@ -7322,7 +7322,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             k::mamba2_step(mamba2_params(), m2_proj_, b.conv, b.conv_bias, b.dt, b.a, b.ssm_d, b.ssm_norm,
                            gdn_conv_[(size_t) b.gdn], gdn_state_[(size_t) b.gdn], hc_, y_, nullptr, y_, nullptr, T, cs);
             proj(b.ssm_out, y_, mix_, T, true);
-            steer_block_out(b, T, mix_, cs);
+            steer_block_out(b, T, mix_, cs, 0);
             k::add_inplace(x_, mix_, (int64_t) T * N, cs);
         } else if (b.kind == BlockKind::Attention) {
             const int64_t a = b.attn;
@@ -7339,7 +7339,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                         cs, window_of(b));
             }
             proj(b.o, attn_, mix_, T, true);
-            steer_block_out(b, T, mix_, cs);
+            steer_block_out(b, T, mix_, cs, 0);
             k::add_inplace(x_, mix_, (int64_t) T * N, cs);
         } else {
             k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
@@ -7360,7 +7360,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             }
             if (!moe_experts(ml, T, ring, segs, cs, err)) return false;
             win_.combine(0, 0, T, w_, has_shared_ ? shared_ : nullptr, moe_out_, nullptr, cs, res_rec_);
-            steer_block_out(b, T, moe_out_, cs);
+            steer_block_out(b, T, moe_out_, cs, 1);
             k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
         }
         steer(b, T, x_, cs);
@@ -7768,7 +7768,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     }
     const int ffn_t = tail_cut ? 1 : T;
     float* const ffn_x = tail_cut ? x_ + (size_t) (T - 1) * N : x_;
-    steer_block_out(b, ffn_t, mix_, cs);
+    steer_block_out(b, ffn_t, mix_, cs, 0);
     bool ffn_add_pending = false;
     if (mhc) {
         k::glm5_hc_post(mix_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
@@ -7924,7 +7924,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, ffn_t, cs);
             }
         }
-        steer_block_out(b, ffn_t, moe_out_, cs);
+        steer_block_out(b, ffn_t, moe_out_, cs, 1);
         if (mhc) {
             k::glm5_hc_post(moe_out_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
             if (s.physical_layer(visit) == s.mhc_end - 1) k::glm5_hc_mean(g_hs_, x_, N, T, cs, 2);
@@ -7975,7 +7975,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, ffn_x, gated_sh ? sh_g_ : nullptr, cs, true, true);
     } else {
         win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, moe_out_, gated_sh ? sh_g_ : nullptr, cs, res_rec_);
-        steer_block_out(b, ffn_t, moe_out_, cs);
+        steer_block_out(b, ffn_t, moe_out_, cs, 1);
         k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
     }
     steer(b, ffn_t, ffn_x, cs);
@@ -8411,11 +8411,11 @@ void PlainModel::steer(const Block& b, int64_t T, float* x, strata::gpu::Stream 
     if (l >= 0 && block_hook_ != nullptr && enc_out_ != nullptr) block_hook_->after(l, x, enc_row0_, T, cs);
 }
 
-void PlainModel::steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs) const {
+void PlainModel::steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs, int subblock) const {
     const int64_t l = &b >= blocks_.data() && &b < blocks_.data() + blocks_.size() ? &b - blocks_.data() : -1;
     if (l < 0) return;
     const int64_t cl = phys_layer_of(l);
-    if (k::cvec().covers_block_out(cl)) k::cvec_apply_block_out(bo, cl, T, spec_.n_embd, cs);
+    if (k::cvec().covers_block_out(cl, subblock)) k::cvec_apply_block_out(bo, cl, T, spec_.n_embd, cs, subblock);
 }
 
 bool PlainModel::replicate_cvec(std::string& err) {

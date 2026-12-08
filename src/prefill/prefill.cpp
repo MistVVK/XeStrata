@@ -5982,9 +5982,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                   : strata::kernels::flash_loop::Target::Mlp,
                         (int) T, m.cs, m.cd_omega);
                 }
-                if (strata::kernels::cvec().covers_block_out(l)) {
+                if (strata::kernels::cvec().covers_block_out(l, half)) {
                     try {
-                        strata::kernels::cvec_apply_block_out(m.bo, l, T, N, m.cs);
+                        strata::kernels::cvec_apply_block_out(m.bo, l, T, N, m.cs, half);
                     } catch (const std::exception& e) {
                         err = std::string("prefill: ") + e.what();
                         return false;
@@ -6001,7 +6001,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
                 const bool steered = half == 1 && strata::kernels::cvec().covers(l);
-                const bool fuse = next_exists && !(half == 1 && nl == 1 && ple_on) && (!steered || cvec_fuse) && !loop_mat;
+                const bool fuse_cvec_ok =
+                    cvec_fuse && strata::kernels::cvec().rank == 1 && strata::kernels::cvec().subblocks == 1;
+                const bool fuse = next_exists && !(half == 1 && nl == 1 && ple_on) && (!steered || fuse_cvec_ok) && !loop_mat;
                 const core::WeightRef* wnn = nullptr;
                 if (fuse) {
                     const core::LayerView vn(*m.wt, nl);
@@ -7274,9 +7276,9 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
                     pt.mark(kPfHcWrite, cs);
-                    if (strata::kernels::cvec().covers_block_out(l - 1)) {
+                    if (strata::kernels::cvec().covers_block_out(l - 1, 1)) {
                         try {
-                            strata::kernels::cvec_apply_block_out(acc, l - 1, T, N, cs);
+                            strata::kernels::cvec_apply_block_out(acc, l - 1, T, N, cs, 1);
                         } catch (const std::exception& e) {
                             err = std::string("prefill (layer-major): ") + e.what();
                             return false;
@@ -7671,9 +7673,9 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     const core::WeightRef* wnn = need(v, "hc_ffn_norm.weight", err);
                     if (!wnn) return false;
                     pt.mark(kPfHcWrite, cs);
-                    if (strata::kernels::cvec().covers_block_out(l)) {
+                    if (strata::kernels::cvec().covers_block_out(l, 0)) {
                         try {
-                            strata::kernels::cvec_apply_block_out(m.bo, l, T, N, cs);
+                            strata::kernels::cvec_apply_block_out(m.bo, l, T, N, cs, 0);
                         } catch (const std::exception& e) {
                             err = std::string("prefill (layer-major): ") + e.what();
                             return false;

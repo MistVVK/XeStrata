@@ -487,7 +487,8 @@ void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t 
     if (ne <= 0 || ne > MAX_PER * 256) throw core::DeviceError("gr_write_cvec_norm_rs: unsupported n_embd");
     const kernels::Cvec& cv = kernels::cvec();
     const kernels::CvecTables tb = kernels::cvec_tables();
-    if (tb.dir == nullptr || cv.n_embd != ne || cv.hc != HC) throw core::DeviceError("gr_write_cvec_norm_rs: no control vector");
+    if (tb.dir == nullptr || cv.n_embd != ne || cv.hc != HC || cv.rank != 1 || cv.subblocks != 1)
+        throw core::DeviceError("gr_write_cvec_norm_rs: incompatible control vector");
     const float* dir = tb.dir + layer * ne;
     const float* s_l = tb.s;
     const int* on = tb.on;

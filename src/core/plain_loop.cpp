@@ -5243,7 +5243,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             // and the projection must come before the short convolution, which mixes each channel over time with its
             // own taps and so does not commute with it.  Its output keeps the fused paths below; a vector switched off
             // for the request leaves b_wo_raw untouched.
-            if (k::cvec().covers_block_out(ip)) k::cvec_apply_block_out(L.b_wo_raw, ip, M, D, cs);
+            if (k::cvec().covers_block_out(ip, 0)) k::cvec_apply_block_out(L.b_wo_raw, ip, M, D, cs, 0);
             if (!ops_ref && !sp_pad && M == 1 && n_active_slots == 1 && !save_ring) {
                 k::sconv4_m1_res_or_block(L.b_wo_raw, sc_layer + L.sconv_attn_off, L.sc_hist_attn[(size_t) visit],
                                           d_slot_ids, L.b_cur,

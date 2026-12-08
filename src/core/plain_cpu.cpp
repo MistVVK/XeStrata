@@ -793,32 +793,54 @@ void PlainCpu::Impl::blocks(int T, int64_t pos) {
     };
     const k::Cvec& cv = k::cvec();
     const bool cv_on = k::cvec_enabled() && cv.host_dir != nullptr && cv.host_s != nullptr && cv.n_embd == N;
-    // block-project on attention/GDN and FFN outputs before post-norm and residual add (matches GPU steer_block_out)
-    auto steer_block_out = [&](int64_t cl) {
-        if (!cv_on || !cv.covers_block_out(cl)) return;
-        const float sv = cv.host_s[(size_t) cl];
-        if (sv == 0.0f) return;
-        const float* v = cv.host_dir + (size_t) cl * (size_t) N;
+    // block-project on attention/GDN (subblock 0) and FFN (subblock 1) outputs before post-norm and residual add
+    auto steer_block_out = [&](int64_t cl, int subblock) {
+        if (!cv_on || !cv.covers_block_out(cl, subblock)) return;
+        const int rank = cv.rank;
+        const int64_t sl = cv.slot(cl, subblock);
+        const float* s_slot = cv.host_s + (size_t) (sl * rank);
+        const float* v_slot = cv.host_dir + (size_t) (sl * rank) * (size_t) N;
         pool->run(T, [&](int t) {
             float* b = mix.data() + (size_t) t * (size_t) N;
-            const float c = dot(b, v, (int) N) * sv;
-            for (int64_t i = 0; i < N; ++i) b[i] = std::fmaf(-c, v[i], b[i]);
+            float dots[k::kCvecMaxRank];
+            for (int r = 0; r < rank; ++r) {
+                const float sv = s_slot[r];
+                dots[r] = sv != 0.0f ? dot(b, v_slot + (size_t) r * (size_t) N, (int) N) * sv : 0.0f;
+            }
+            for (int r = 0; r < rank; ++r) {
+                if (dots[r] == 0.0f) continue;
+                const float* v = v_slot + (size_t) r * (size_t) N;
+                for (int64_t i = 0; i < N; ++i) b[i] = std::fmaf(-dots[r], v[i], b[i]);
+            }
         });
     };
     // project / add on residual stream after FFN write (matches GPU steer)
     auto steer = [&](int64_t cl) {
         if (!cv_on || !cv.covers(cl)) return;
-        const float sv = cv.host_s[(size_t) cl];
-        if (sv == 0.0f) return;
-        const float* v = cv.host_dir + (size_t) cl * (size_t) N;
+        const int rank = cv.rank;
+        const int64_t sl = cv.slot(cl, 0);
+        const float* s_slot = cv.host_s + (size_t) (sl * rank);
+        const float* v_slot = cv.host_dir + (size_t) (sl * rank) * (size_t) N;
         const int mode = cv.mode;
         pool->run(T, [&](int t) {
             float* r = x.data() + (size_t) t * (size_t) N;
             if (mode == 0) {
-                const float c = dot(r, v, (int) N) * sv;
-                for (int64_t i = 0; i < N; ++i) r[i] = std::fmaf(-c, v[i], r[i]);
+                float dots[k::kCvecMaxRank];
+                for (int ri = 0; ri < rank; ++ri) {
+                    const float sv = s_slot[ri];
+                    dots[ri] = sv != 0.0f ? dot(r, v_slot + (size_t) ri * (size_t) N, (int) N) * sv : 0.0f;
+                }
+                for (int ri = 0; ri < rank; ++ri) {
+                    if (dots[ri] == 0.0f) continue;
+                    const float* v = v_slot + (size_t) ri * (size_t) N;
+                    for (int64_t i = 0; i < N; ++i) r[i] = std::fmaf(-dots[ri], v[i], r[i]);
+                }
             } else {
-                for (int64_t i = 0; i < N; ++i) r[i] += v[i];
+                for (int ri = 0; ri < rank; ++ri) {
+                    if (s_slot[ri] == 0.0f) continue;
+                    const float* v = v_slot + (size_t) ri * (size_t) N;
+                    for (int64_t i = 0; i < N; ++i) r[i] += v[i];
+                }
             }
         });
     };
@@ -828,11 +850,11 @@ void PlainCpu::Impl::blocks(int T, int64_t pos) {
         norm(L.attn_norm);
         if (L.rec) block_gdn(L, T);
         else block_attn(L, T, pos);
-        steer_block_out(cl);
+        steer_block_out(cl, 0);
         add(L.attn_post);
         norm(L.post_norm);
         ffn(L, T);
-        steer_block_out(cl);
+        steer_block_out(cl, 1);
         add(L.ffn_post);
         steer(cl);
     }

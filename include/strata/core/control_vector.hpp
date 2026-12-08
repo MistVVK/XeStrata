@@ -16,9 +16,10 @@
 namespace strata::core {
 
 struct ControlVectorLoad {
-    std::vector<float> dir, scale;   // [layers][n_embd] and [layers], as cvec_upload takes them
+    std::vector<float> dir, scale;   // [layers * subblocks * rank][n_embd] and [layers * subblocks * rank]
     int first = 1, last = 0, single = -1, steered = 0;
-    std::string summary;             // what INFO reports: mode:first-last[:singleL]
+    int rank = 1, subblocks = 1;
+    std::string summary;             // what INFO reports: mode:first-last[:singleL][:rK][:split]
 };
 
 /// `files`: (path, scale) pairs.  `hint_expected`: the architecture the files should name (a mismatch is a warning,

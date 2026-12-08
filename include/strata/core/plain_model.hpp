@@ -1245,7 +1245,7 @@ private:
     bool record_window(int T, strata::gpu::Stream cs, std::string& err, std::vector<strata::gpu::Graph*>* segs = nullptr);
     /// The control vector after block b's FFN write, on T rows of x (kernels/cvec.hpp), where it covers the layer
     void steer(const Block& b, int64_t T, float* x, strata::gpu::Stream cs) const;
-    void steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs) const;
+    void steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs, int subblock = 0) const;
     void tap_block(const Block& b, int T, strata::gpu::Stream cs);
     /// set_taps' layers on this stage and the window's tap staging (both loads: load_qwen's and load_glm5's)
     bool setup_taps(std::string& err);

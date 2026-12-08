@@ -731,11 +731,13 @@ bool load_control_vectors(ControlVectors& cv, int64_t L, int64_t N, const std::s
                                             "xestrata (" + arch + ")", false, t, err))
         return false;
     cv.digest = fnv1a(t.dir.data(), t.dir.size() * sizeof(float),
-                      fnv1a(t.scale.data(), t.scale.size() * sizeof(float))) | (uint64_t) cv.mode;
+                      fnv1a(t.scale.data(), t.scale.size() * sizeof(float))) |
+                ((uint64_t) t.rank << 8) | ((uint64_t) t.subblocks << 16) | (uint64_t) cv.mode;
     cv.summary = t.summary;
     const char* mname = cv.mode == 0 ? "project" : cv.mode == 2 ? "block-project" : "add";
-    std::fprintf(stderr, "xestrata (%s): control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n", arch.c_str(),
-                 mname, t.single >= 0 ? "single" : "per-layer", t.first, t.last, t.steered);
+    std::fprintf(stderr, "xestrata (%s): control vector mode = %s, dir = %s, layers %d..%d (%d steered, rank = %d%s)\n",
+                 arch.c_str(), mname, t.single >= 0 ? "single" : "per-layer", t.first, t.last, t.steered, t.rank,
+                 t.subblocks > 1 ? ", split attn/ffn" : "");
     return true;
 }
 

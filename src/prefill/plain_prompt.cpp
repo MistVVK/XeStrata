@@ -2426,7 +2426,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (!dense(b.ssm_out, P.y, s.ssm_d_inner, P.mix, T))
                             gm.native(P.y16, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in,
                                       0, eff_half_sums);
-                        steer_block_out(b, T, P.mix, cs);
+                        steer_block_out(b, T, P.mix, cs, 0);
                         k::add_inplace(P.x, P.mix, T * N, cs);
                         mark(0, t_mark);
                     } else if (b.kind == BlockKind::Attention) {
@@ -2511,7 +2511,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             f16(P.attn, T, NH * HD);
                             proj(b.o, P.mix, T, 0, eff_half_sums);
                         }
-                        steer_block_out(b, T, P.mix, cs);
+                        steer_block_out(b, T, P.mix, cs, 0);
                         k::add_inplace(P.x, P.mix, T * N, cs);
                         mark(4, t_mark);
                     } else {
@@ -2538,7 +2538,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         }
                         k::native_moe_combine_multi(P.parts, P.w, has_shared_ ? P.shared : nullptr, P.moe_out, N, K,
                                                     (int) T, cs, nullptr);
-                        steer_block_out(b, T, P.moe_out, cs);
+                        steer_block_out(b, T, P.moe_out, cs, 1);
                         k::add_inplace(P.x, P.moe_out, T * N, cs);
                         mark(3, t_mark);
                     }
@@ -3013,7 +3013,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     k::add_inplace(P.x, P.moe_out, T * N, cs);
                 };
                 bool mhc_ffn_normed = false;
-                if (!mix_is_16 && !mix_fused_add) steer_block_out(b, T, P.mix, cs);
+                if (!mix_is_16 && !mix_fused_add) steer_block_out(b, T, P.mix, cs, 0);
                 if (mix_fused_add) {
                     // Residual add already fused into `iqr::gemm(..., P.x, N, cs, true)`.
                 } else if (mhc) {
@@ -3166,7 +3166,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                 prefill::ActSlot{P.moe_out, 0}.bind(ffn_out_dt, T, N), cs);
                             } else {
                                 if (has_down_lora) add_lora(lr->mlp_down, P.gu, df, P.moe_out, N, df, N);
-                                steer_block_out(b, T, P.moe_out, cs);
+                                steer_block_out(b, T, P.moe_out, cs, 1);
                                 if (mhc) {
                                     k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                                     if (s.physical_layer(l) == s.mhc_end - 1) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
@@ -3269,7 +3269,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (lr && lr->mlp_down.a) add_lora(lr->mlp_down, P.sh_gate, df, P.moe_out, N, df, N);
                         hook(ProductHook::kDown, b.sh_down, P.x16, P.moe_out);
                     }
-                    steer_block_out(b, T, P.moe_out, cs);
+                    steer_block_out(b, T, P.moe_out, cs, 1);
                     if (mhc) {
                         k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                         if (s.physical_layer(l) == s.mhc_end - 1) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
@@ -3317,7 +3317,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 }
                 k::native_moe_combine_multi(P.parts, P.w, has_shared_ ? P.shared : nullptr, P.moe_out, N, K, (int) T,
                                             cs, gated_sh ? P.sh_g : nullptr);
-                steer_block_out(b, T, P.moe_out, cs);
+                steer_block_out(b, T, P.moe_out, cs, 1);
                 add_ffn_out();
                 steer(b, T, P.x, cs);
                 tap_rows(l, P.x, 1, T, p0, false, cs);
@@ -4052,7 +4052,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             return false;
                         }
                         const Block& prev_b = blocks_[(size_t) (l - 1)];
-                        steer_block_out(prev_b, T, lm_acc + t0 * N, cs);
+                        steer_block_out(prev_b, T, lm_acc + t0 * N, cs, 1);
                         k::add_inplace(P.x, lm_acc + t0 * N, T * N, cs);
                         steer(prev_b, T, P.x, cs);
                     }
@@ -4429,7 +4429,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                     }
 
                     const bool mix_is_16 = mix_dt == prefill::ActDtype::FP16 || mix_dt == prefill::ActDtype::BF16;
-                    if (!mix_is_16) steer_block_out(b, T, P.mix, cs);
+                    if (!mix_is_16) steer_block_out(b, T, P.mix, cs, 0);
                     if (mix_is_16) {
                         prefill::add_16(prefill::ActSlot{P.x, 0}.bind(prefill::ActDtype::FP32, T, N),
                                         prefill::ActSlot{P.mix, 0}.bind(mix_dt, T, N), cs);

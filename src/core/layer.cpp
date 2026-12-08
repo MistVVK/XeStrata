@@ -1451,9 +1451,9 @@ st_begin(layer, 0, stream);
     st_end(layer, 0, stream);    dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);        }
     if (run1) {
     st_begin(layer, 1, stream);    if (qsa) {        if (!qsa_layer(tables, g, layer, pos, pos_base, qst, qb, bb.mixed, bb.block_out, stream, err,                            bb.dump))            return false;    } else {        if (!gdn_layer(tables, g, layer, gb, bb.mixed, bb.block_out, stream, err)) return false;    }
-    if (strata::kernels::cvec().covers_block_out(layer)) {
+    if (strata::kernels::cvec().covers_block_out(layer, 0)) {
         try {
-            strata::kernels::cvec_apply_block_out(bb.block_out, layer, 1, g.n_embd, stream);
+            strata::kernels::cvec_apply_block_out(bb.block_out, layer, 1, g.n_embd, stream, 0);
         } catch (const std::exception& e) {
             err = std::string("block_layer_pre: ") + e.what();
             return false;
@@ -1529,9 +1529,9 @@ st_begin(layer, 5, stream);
         if (g_shared_early ? !moe_combine_parts(g, layer, k, mb, parts, bb.block_out, stream, err)
                            : !moe_finish(tables, g, layer, k, mb, bb.mixed, parts, bb.block_out, stream, err)) return false;
     }
-    if (strata::kernels::cvec().covers_block_out(layer)) {
+    if (strata::kernels::cvec().covers_block_out(layer, 1)) {
         try {
-            strata::kernels::cvec_apply_block_out(bb.block_out, layer, 1, g.n_embd, stream);
+            strata::kernels::cvec_apply_block_out(bb.block_out, layer, 1, g.n_embd, stream, 1);
         } catch (const std::exception& e) {
             err = std::string("block_layer_post: ") + e.what();
             return false;

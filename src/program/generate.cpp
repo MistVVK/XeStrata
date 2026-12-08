@@ -1743,6 +1743,8 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
         b.i64("first", cv.first);
         b.i64("last", cv.last);
         b.i64("single", cv.single);
+        b.i64("rank", cv.rank);
+        b.i64("subblocks", cv.subblocks);
         b.bytes("dir", cv.dir.data(), cv.dir.size() * sizeof(float));
         b.bytes("scale", cv.scale.data(), cv.scale.size() * sizeof(float));
         digest = b.digest();
@@ -1751,9 +1753,9 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
     summary = cv.summary;
     const char* mode_name = o.cvec_mode == 0 ? "project" : o.cvec_mode == 2 ? "block-project" : "add";
     // the line llama.cpp's patched build prints, so a log shows the same thing
-    std::fprintf(stderr, "xestrata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+    std::fprintf(stderr, "xestrata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered, rank = %d%s)\n",
                  mode_name, cv.single >= 0 ? "single" : "per-layer", cv.first, cv.last,
-                 cv.steered);
+                 cv.steered, cv.rank, cv.subblocks > 1 ? ", split attn/ffn" : "");
     return true;
 }
 

@@ -1776,8 +1776,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 strata::kernels::flash_loop::lora_add_gated(xm, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                                             strata::kernels::flash_loop::Target::Attn, n, cs,
                                                             cd_omega_ + tb);
-            if (cvec().covers_block_out(l))
-                cvec_apply_block_out(bo_ + tb * N, l, n, N, cs);
+            if (cvec().covers_block_out(l, 0))
+                cvec_apply_block_out(bo_ + tb * N, l, n, N, cs, 0);
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
             return false;
@@ -1988,9 +1988,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 return false;
             }
         }
-        if (cvec().covers_block_out(l)) {
+        if (cvec().covers_block_out(l, 1)) {
             try {
-                cvec_apply_block_out(bo_ + tb * N, l, n, N, cs);
+                cvec_apply_block_out(bo_ + tb * N, l, n, N, cs, 1);
             } catch (const std::exception& e) {
                 err = "verify layer " + std::to_string(l) + ": " + e.what();
                 return false;

@@ -426,7 +426,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     dense(b.o, P.g_vo, P.mix, T);
                     mark(1);
                 }
-                if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(P.mix, l, T, N, cs);
+                if (k::cvec().covers_block_out(l, 0)) k::cvec_apply_block_out(P.mix, l, T, N, cs, 0);
                 if (HC > 1) {
                     k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
                 } else if (g_pre_post_) {
@@ -459,7 +459,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     ffn_out = P.moe_out;
                     mark(4);
                 }
-                if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(ffn_out, l, T, N, cs);
+                if (k::cvec().covers_block_out(l, 1)) k::cvec_apply_block_out(ffn_out, l, T, N, cs, 1);
                 if (HC > 1) {
                     k::glm5_hc_post(ffn_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
                     tap_rows(l, P.g_hs, (int) HC, T, p0, false, cs);   // DFlash2's prompt taps: the streams' mean
