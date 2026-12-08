@@ -2832,6 +2832,16 @@ struct IqrNvI8GemmKernel {
         float acc[2][4][4] = {};
         int d[2][4][4] = {};
         const uint32_t n_steps = a.c.nkb * 2u;
+        const bool row_only_scale =
+            (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32) && a.c.scale2 == nullptr);
+        const bool g256 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16)) &&
+                          ((a.c.nkb & 1u) == 0u) && (a.c.scale2 != nullptr);
+        const bool bf16_g128_i8 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128)) &&
+                                  (a.c.kind == static_cast<uint32_t>(Kind::SignedI8));
+        const uint32_t nkb256 = a.c.nkb >> 1;
+        const uint32_t flush_mask = g256 ? 3u : 1u;
+        const auto* s1_u8 = static_cast<const uint8_t*>(a.c.scale);
+        const auto* s_bf16 = static_cast<const uint16_t*>(a.c.scale);
         issue_stage(0u, 0);
         if (n_steps > 1u) issue_stage(1u, 1);
 
@@ -2870,9 +2880,9 @@ struct IqrNvI8GemmKernel {
                 }
             }
 
-            if ((step & 1u) == 1u) {
+            if ((step & flush_mask) == flush_mask) {
                 const uint32_t kb = step >> 1;
-                if (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32) && a.c.scale2 == nullptr) {
+                if (row_only_scale) {
 #pragma unroll
                     for (int mr = 0; mr < 4; ++mr) {
                         const int t0 = t_base + wm * 32 + mr * 8 + 2 * tig;
@@ -2892,19 +2902,38 @@ struct IqrNvI8GemmKernel {
                     }
                 } else {
                     float ws0[2], ws1[2];
+                    const uint32_t g256_i = kb >> 1;
 #pragma unroll
                     for (int nr = 0; nr < 2; ++nr) {
                         const uint32_t r0 = static_cast<uint32_t>(n_base + wn * 32 + nr * 16 + gi);
                         const uint32_t r1 = r0 + 8u;
-                        ws0[nr] = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
-                        ws1[nr] = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
+                        if (g256) {
+                            ws0[nr] = (r0 < a.c.N)
+                                          ? static_cast<float>(s1_u8[static_cast<size_t>(r0) * nkb256 + g256_i])
+                                          : 0.0f;
+                            ws1[nr] = (r1 < a.c.N)
+                                          ? static_cast<float>(s1_u8[static_cast<size_t>(r1) * nkb256 + g256_i])
+                                          : 0.0f;
+                        } else if (bf16_g128_i8) {
+                            ws0[nr] = (r0 < a.c.N)
+                                          ? dev_f32_from_bf16(s_bf16[static_cast<size_t>(r0) * a.c.nkb + kb])
+                                          : 0.0f;
+                            ws1[nr] = (r1 < a.c.N)
+                                          ? dev_f32_from_bf16(s_bf16[static_cast<size_t>(r1) * a.c.nkb + kb])
+                                          : 0.0f;
+                        } else {
+                            ws0[nr] = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
+                            ws1[nr] = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
+                        }
                     }
+                    const size_t xs_stride = static_cast<size_t>(g256 ? nkb256 : a.c.nkb);
+                    const uint32_t xs_col = g256 ? g256_i : kb;
 #pragma unroll
                     for (int mr = 0; mr < 4; ++mr) {
                         const int t0 = t_base + wm * 32 + mr * 8 + 2 * tig;
                         const int t1 = t0 + 1;
-                        const float as0 = (t0 < a.M) ? eval_act_scale(a, t0, kb) : 0.0f;
-                        const float as1 = (t1 < a.M) ? eval_act_scale(a, t1, kb) : 0.0f;
+                        const float as0 = (t0 < a.M) ? a.xs[static_cast<size_t>(t0) * xs_stride + xs_col] : 0.0f;
+                        const float as1 = (t1 < a.M) ? a.xs[static_cast<size_t>(t1) * xs_stride + xs_col] : 0.0f;
 #pragma unroll
                         for (int nr = 0; nr < 2; ++nr) {
                             acc[nr][mr][0] = sycl::fma(nv_exact_float(d[nr][mr][0]), ws0[nr] * as0, acc[nr][mr][0]);
@@ -2924,14 +2953,18 @@ struct IqrNvI8GemmKernel {
         for (int nr = 0; nr < 2; ++nr) {
             const uint32_t r0 = static_cast<uint32_t>(n_base + wn * 32 + nr * 16 + gi);
             const uint32_t r1 = r0 + 8u;
+            const float rsc0 =
+                (g256 && r0 < a.c.N) ? dev_f32_from_bf16(static_cast<const uint16_t*>(a.c.scale2)[r0]) : 1.0f;
+            const float rsc1 =
+                (g256 && r1 < a.c.N) ? dev_f32_from_bf16(static_cast<const uint16_t*>(a.c.scale2)[r1]) : 1.0f;
 #pragma unroll
             for (int mr = 0; mr < 4; ++mr) {
                 const int t0 = t_base + wm * 32 + mr * 8 + 2 * tig;
                 const int t1 = t0 + 1;
-                store_out(a, t0, r0, acc[nr][mr][0]);
-                store_out(a, t0, r1, acc[nr][mr][2]);
-                store_out(a, t1, r0, acc[nr][mr][1]);
-                store_out(a, t1, r1, acc[nr][mr][3]);
+                store_out(a, t0, r0, acc[nr][mr][0] * rsc0);
+                store_out(a, t0, r1, acc[nr][mr][2] * rsc1);
+                store_out(a, t1, r0, acc[nr][mr][1] * rsc0);
+                store_out(a, t1, r1, acc[nr][mr][3] * rsc1);
             }
         }
 #else
