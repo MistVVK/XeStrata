@@ -106,8 +106,35 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                 iqr::logits_i8(w, in_x, nin, n_tok, y, nout, stream);
             }
         };
-        run_iqr_proj(*nw.iqr_gate, x, n_embd, gate, n_ff, true);
-        run_iqr_proj(*nw.iqr_up, x, n_embd, up, n_ff, true);
+        static const bool pair_on = [] {
+            const char* v = strata::env_get("LFUSE_PAIR");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        const bool can_pair_gu = pair_on && nw.iqr_gate->form.rotated && nw.iqr_up->form.rotated &&
+                                 nw.iqr_gate->cols == nw.iqr_up->cols &&
+                                 nw.iqr_gate->form.has_256_group() == nw.iqr_up->form.has_256_group();
+        if (can_pair_gu) {
+            const bool g256 = nw.iqr_gate->form.has_256_group();
+            const int8_t* xq_use = nullptr;
+            const float* xs_use = nullptr;
+            if (have_pre && g256 == nw.iqr_in_g256) {
+                xq_use = nw.iqr_in_xq;
+                xs_use = nw.iqr_in_xs;
+            } else {
+                iqr::had_quant_act_i8(x, n_embd, n_tok, (int) n_embd, nw.iqr_xq, nw.iqr_xs, act_mode(*nw.iqr_gate),
+                                      stream);
+                xq_use = nw.iqr_xq;
+                xs_use = nw.iqr_xs;
+            }
+            if ((nw.iqr_gate->rows % 128) != 0 && (nw.iqr_up->rows % 128) == 0) {
+                iqr::gemm_pair_ex(*nw.iqr_up, *nw.iqr_gate, xq_use, xs_use, n_tok, up, n_ff, 0, gate, n_ff, 0, stream);
+            } else {
+                iqr::gemm_pair_ex(*nw.iqr_gate, *nw.iqr_up, xq_use, xs_use, n_tok, gate, n_ff, 0, up, n_ff, 0, stream);
+            }
+        } else {
+            run_iqr_proj(*nw.iqr_gate, x, n_embd, gate, n_ff, true);
+            run_iqr_proj(*nw.iqr_up, x, n_embd, up, n_ff, true);
+        }
         if (has_sh_lora) {
             fl::lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, fl::Target::ShGate, n_tok, stream);
             fl::lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, fl::Target::ShUp, n_tok, stream);
