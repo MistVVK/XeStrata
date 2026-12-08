@@ -57,6 +57,7 @@ mapfile -t md < <(pick '\.md$')
 mapfile -t css < <(pick '\.css$')
 mapfile -t js < <(code '\.js$')
 mapfile -t html < <(pick '\.html$')
+mapfile -t launcher_sync < <(pick '^setup\.py$|^tools/image/install\.py$|^launcher/')
 mapfile -t text < <(pick '\.(py|sh|cpp|hpp|cu|h|inc|cmake|md|css|js|html|jinja|txt|toml|ini|yaml|rb|mjs)$|CMakeLists\.txt$')
 
 if [ ${#patches[@]} -gt 0 ]; then
@@ -137,6 +138,16 @@ done
 if [ ${#files[@]} -gt 0 ]; then
   echo "== upstream's name"
   python3 "$C/upstream_name.py" "${files[@]}" || status=1
+  echo "== repository rules"
+  if [ $# -eq 0 ]; then
+    python3 "$C/repo_rules.py" --git-diff "${files[@]}" || status=1
+  else
+    python3 "$C/repo_rules.py" "${files[@]}" || status=1
+  fi
+  if [ ${#launcher_sync[@]} -gt 0 ]; then
+    echo "== launcher i18n"
+    python3 tools/launcher_i18n.py || status=1
+  fi
   # Each file's SPDX header against where its code comes from (AGENTS.md, Licenses).
   echo "== license classes"
   python3 tools/license_class.py "${files[@]}" || status=1
