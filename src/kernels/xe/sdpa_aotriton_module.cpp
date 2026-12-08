@@ -101,7 +101,8 @@ bool aotriton(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const ui
     p.window_right = !causal ? 0 : square ? ao::v3::flash::WindowValue::TopLeftAligned : (int32_t) (keys - rows);
     p.Max_seqlen_q = (int32_t) rows;
     p.Max_seqlen_k = (int32_t) keys;
-    q.memset(d.counter, 0, sizeof(int32_t));
+    int32_t* ctr = d.counter;
+    q.parallel_for(sycl::range<1>(1), [=](sycl::id<1>) { *ctr = 0; });
     if (recording) {
         // called on the queue's stream straight, the kernel would run once, at the recording, and not at the replays:
         // a native command whose stream is taken into the graph's HIP graph, as oneMath's backends do (HIP 6.2)
@@ -198,12 +199,13 @@ bool aotriton_train(sycl::queue& q, bool bwd, const uint16_t* q16, const uint16_
         p.window_left = p.window_right = 0;
         p.Max_seqlen_q = (int32_t) rows;
         p.Max_seqlen_k = (int32_t) keys;
-        q.memset(d.counter, 0, sizeof(int32_t));
+        int32_t* ctr = d.counter;
+        q.parallel_for(sycl::range<1>(1), [=](sycl::id<1>) { *ctr = 0; });
         e = ao::v3::flash::attn_fwd(p, ao::v3::flash::attn_fwd_params::kVersion, ao::Stream(hs));
     } else {
         float* dsum = ws;                       // D [heads][rows]
         float* dqacc = ws + heads * rows;       // dQ's FP32 sums
-        q.memset(dqacc, 0, (size_t) (rows * heads * hd) * 4);
+        q.fill(dqacc, 0.0f, static_cast<size_t>(rows * heads * hd));
         ao::v3::flash::attn_bwd_params p;
         p.Q = view(q16, rows, ao::kFloat16);
         p.K = view(k16, keys, ao::kFloat16);

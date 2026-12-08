@@ -390,7 +390,8 @@ void mmvq_tune(const void* weights, int n_in, int n_out, void* stream, const Reg
             if (y != nullptr) sycl::free(y, q);
             return steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
         }
-        q.memset(x, 0, native_q8_1_bytes(n_in, 1)).wait_and_throw();
+        strata::gpu::memset_async(x, 0, native_q8_1_bytes(n_in, 1), stream);
+        q.wait_and_throw();
         const char lay = time_layout<F>(q, weights, x, y, n_in, n_out, regions);
         sycl::free(x, q);
         sycl::free(y, q);
@@ -498,7 +499,8 @@ void iq_tune(const void* weights, int n_in, int n_out, void* stream) {
         void* x = sycl::malloc_device(native_q8_1_bytes(n_in, 1), q);
         float* y = sycl::malloc_device<float>((size_t) n_out, q);
         if (x != nullptr && y != nullptr) {
-            q.memset(x, 0, native_q8_1_bytes(n_in, 1)).wait_and_throw();
+            strata::gpu::memset_async(x, 0, native_q8_1_bytes(n_in, 1), stream);
+        q.wait_and_throw();
             iq_gemv<TY>(weights, x, y, n_in, n_out, 1, stream);
             q.wait_and_throw();
         }

@@ -1716,8 +1716,14 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison) : capacity_(b
         // in 1 GiB pieces: a single memset past 4 GiB never completes on the B70 (see gpu.cpp)
         if (poison) {
             sycl::event e;
-            for (uint64_t o = 0; o < bytes; o += 1ull << 30)
-                e = runtime.compute().memset((uint8_t*) base_ + o, 0xff, std::min<uint64_t>(1ull << 30, bytes - o));
+            for (uint64_t o = 0; o < bytes; o += 1ull << 30) {
+                const size_t piece = static_cast<size_t>(std::min<uint64_t>(1ull << 30, bytes - o));
+                auto* p = static_cast<uint8_t*>(base_) + o;
+                if ((piece & 15u) == 0u)
+                    e = runtime.compute().fill<uint32_t>(reinterpret_cast<uint32_t*>(p), 0xffffffffu, piece / 4u);
+                else
+                    e = runtime.compute().memset(p, 0xff, piece);
+            }
             runtime.wait(e, "arena poison fill");
         }
     } catch (...) { runtime.free(raw_); raw_ = base_ = nullptr; throw; }

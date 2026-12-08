@@ -255,6 +255,15 @@ sycl::event submit_ordered_scatter(sycl::queue& q, const int32_t* idx, const flo
     });
 }
 
+sycl::event zero_i32(sycl::queue& q, int32_t* dst, size_t count) {
+    constexpr size_t kWg = 256u;
+    const size_t groups = (count + kWg - 1u) / kWg;
+    return q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i < count) dst[i] = 0;
+    });
+}
+
 }  // namespace moe_route_detail
 
 bool moe_route_gpu_enabled() noexcept {
@@ -266,7 +275,7 @@ void moe_route_histogram(const int32_t* idx, int64_t n, int64_t E, int32_t* coun
                          int32_t* routed_acc) {
     if (E <= 0 || counts == nullptr) return;
     sycl::queue& q = moe_route_detail::queue_for(stream);
-    sycl::event e = q.memset(counts, 0, static_cast<size_t>(E + 1) * sizeof(int32_t));
+    sycl::event e = moe_route_detail::zero_i32(q, counts, static_cast<size_t>(E + 1));
     if (n > 0) {
         e = moe_route_detail::submit_histogram(q, idx, n, E, counts, counts + E, allow_neg1);
         if (routed_acc != nullptr) {
@@ -301,7 +310,7 @@ void moe_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, 
     if (T <= 0 || K <= 0 || E <= 0) {
         if (E > 0 && bounds != nullptr) {
             sycl::queue& q = moe_route_detail::queue_for(stream);
-            const auto e = q.memset(bounds, 0, static_cast<size_t>(E + 1) * sizeof(int32_t));
+            const auto e = moe_route_detail::zero_i32(q, bounds, static_cast<size_t>(E + 1));
             moe_route_detail::finish(stream, e, "moe_route_lists");
         }
         return;
@@ -314,7 +323,7 @@ void moe_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, 
     if (blk != nullptr) {
         moe_route_detail::submit_block_counts(q, idx, n, E, chunk, blocks, blk, bounds + 1);
     } else {
-        q.memset(bounds, 0, static_cast<size_t>(E + 1) * sizeof(int32_t));
+        moe_route_detail::zero_i32(q, bounds, static_cast<size_t>(E + 1));
         moe_route_detail::submit_histogram(q, idx, n, E, bounds + 1, nullptr, true);
     }
     // 2. Work-group parallel prefix sum over E experts into bounds[0..E] (and cursor[0..E) for submit_scatter),

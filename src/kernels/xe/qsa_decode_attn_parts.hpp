@@ -2804,10 +2804,10 @@ bool percell_pick(sycl::queue& queue, int kv_mode, int64_t cap, const QsaShapes&
         auto* vs = static_cast<uint16_t*>(take(rows * (HD / KV_Q8_GROUP) * 2));
         ok = kq && vq && ks && vs;
         if (ok) {
-            probe.fill(kq, (int8_t) 16, rows * HD);
-            probe.fill(vq, (int8_t) 16, rows * HD);
-            probe.fill(ks, (uint16_t) 0x1c00, rows * (HD / KV_Q8_GROUP));   // 2^-8: 16 codes are 0.0625
-            probe.fill(vs, (uint16_t) 0x1c00, rows * (HD / KV_Q8_GROUP));
+            probe.fill(reinterpret_cast<uint32_t*>(kq), 0x10101010u, (rows * HD) / 4u);
+            probe.fill(reinterpret_cast<uint32_t*>(vq), 0x10101010u, (rows * HD) / 4u);
+            probe.fill(reinterpret_cast<uint32_t*>(ks), 0x1c001c00u, (rows * (HD / KV_Q8_GROUP)) / 2u);   // 2^-8: 16 codes are 0.0625
+            probe.fill(reinterpret_cast<uint32_t*>(vs), 0x1c001c00u, (rows * (HD / KV_Q8_GROUP)) / 2u);
         }
         pools.k_q = kq; pools.v_q = vq; pools.k_scale = ks; pools.v_scale = vs;
     } else {
