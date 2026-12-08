@@ -937,6 +937,11 @@
     "src/kernels/xe/fused_gr.cpp:74"
    ]
   },
+  "GR_READ_DP4A": {
+   "reads": [
+    "src/kernels/xe/fused_gr.cpp:843"
+   ]
+  },
   "GR_UP_DP4A": {
    "reads": [
     "src/kernels/xe/fused_gr.cpp:460"
@@ -1693,6 +1698,12 @@
     "src/prefill/prefill.cpp:1678"
    ]
   },
+  "MMVF_MMA": {
+   "reads": [
+    "src/kernels/xe/bf16_gemv.cpp:855",
+    "src/kernels/xe/bf16_gemv.cpp:1053"
+   ]
+  },
   "MMVF_MULTI_VEC": {
    "reads": [
     "src/kernels/xe/bf16_gemv.cpp:445"
@@ -1706,6 +1717,11 @@
   "MMVF_T1": {
    "reads": [
     "src/kernels/xe/bf16_gemv.cpp:608"
+   ]
+  },
+  "MMVQ_SLM": {
+   "reads": [
+    "src/kernels/xe/native_mmvq.cpp:315"
    ]
   },
   "MMVQ_TUNE": {
