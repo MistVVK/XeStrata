@@ -5037,9 +5037,13 @@ bool esimd_gqa_union(sycl::queue& queue, const float* q, const QsaAttnPools& poo
         const char* v = strata::env_get("PROMPT_ATTN_ESIMD");
         return v == nullptr || v[0] != '0';
     }();
-    static core::PerDevice<bool> dpas16;
-    const bool d16 = dpas16.get(queue.get_device(), [&queue] { return xe::int8_dpas16(queue.get_device()); });
-    if (!on || !esimd_on || !d16 || n_q < MIN_Q_I8 || scratch == nullptr) return false;
+    static core::PerDevice<int> dpas_kind;
+    const int dkind = dpas_kind.get(queue.get_device(), [&queue] {
+        const auto d = queue.get_device();
+        return xe::int8_dpas16(d) ? 16 : xe::int8_dpas8(d) ? 8 : 0;
+    });
+    const int64_t min_q = dkind == 8 ? 8 : MIN_Q_I8;
+    if (!on || !esimd_on || dkind == 0 || n_q < min_q || scratch == nullptr) return false;
     if (pools.k_i4r == nullptr && (pools.k_q == nullptr || pools.v_q4 != nullptr)) return false;
     // Keep ucap 4-byte aligned (so umasks[gq * ucap] always hits the vectorized 32-byte block_load in
     // EsimdGqaUnionAttn) with +16 cells of headroom for 4-block alignment padding when page_size % 4 == 0.
@@ -5300,7 +5304,9 @@ bool batch_gqa_xmx(const float* q, const QsaAttnPools& pools, const int32_t* ids
                    const QsaAttnEpilogue* epilogue = nullptr) {
     if (n_q <= 0) return true;
     auto& queue = core::Runtime::get().stream(stream);
-    if (!has_form(queue.get_device(), MatrixForm::xmx_f16)) return false;
+    const auto dev = queue.get_device();
+    const bool has_xmx16 = has_form(dev, MatrixForm::xmx_f16);
+    if (!has_xmx16 && !xe::int8_dpas8(dev)) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) GH * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
         pools.k_tc != nullptr)
         return false;
@@ -5310,6 +5316,7 @@ bool batch_gqa_xmx(const float* q, const QsaAttnPools& pools, const int32_t* ids
         if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
         return true;
     }
+    if (!has_xmx16) return false;
     // Single-query 8-row XMX regressed i6r on B70 (13.97 s vs 10.34 s scalar at 32K); keep i4r/i6r on the scalar
     // fallback when ESIMD union is unavailable, while keeping XMX single-query for FP16/Q4_0/INT8 (FP16: 8.20 s).
     if (pools.k_i4r != nullptr) return false;
@@ -5330,6 +5337,33 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
         return false;
     const bool q4_on = prompt_attn_q4_on();
     if (!has_form(queue.get_device(), MatrixForm::xmx_f16)) {
+        const auto dev = queue.get_device();
+        static const bool esimd_on = [] {
+            const char* v = strata::env_get("PROMPT_ATTN_ESIMD");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (esimd_on) {
+            const int64_t nkv = s.n_head_kv, ps = s.page_size;
+            sycl::event e;
+            if (pools.k_i4r != nullptr) {
+                if (pools.v_i4r && kv_i4r_bits_ok(pools.i4r_bits) && xe::int8_dpas8(dev) &&
+                    xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e)) {
+                    if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+                    return true;
+                }
+            } else if (pools.k_q != nullptr) {
+                if (pools.v_q4 == nullptr && pools.v_q && pools.k_scale && pools.v_scale && xe::int8_dpas8(dev) &&
+                    xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e)) {
+                    if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+                    return true;
+                }
+            } else if (pools.k_q4 == nullptr && pools.k_pool != nullptr && pools.v_pool != nullptr &&
+                       xe::fp16_dpas8(dev) &&
+                       xe::prompt_attn_esimd_fp16(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e)) {
+                if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+                return true;
+            }
+        }
         // the portable kernel: FP16, INT8, K8V4, Q4_0 and i4r/i6r pools
         static core::PerDevice<bool> per_device;
         const bool mma = per_device.get(queue.get_device(), [&queue, slm] {

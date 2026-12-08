@@ -15,6 +15,17 @@ namespace strata::kernels::xe {
 /// Whether device `d`'s matrix engines take int8 8 x 16 x 32 tiles on 16 lanes (Xe2's DPAS), the ESIMD kernel's form.
 bool int8_dpas16(const sycl::device& d);
 
+/// Whether device `d` supports SIMD8 int8 8 x 8 x 32 ESIMD DPAS (Xe1) without 16-lane int8 DPAS.
+bool int8_dpas8(const sycl::device& d);
+
+/// Whether device `d` supports SIMD8 fp16 8 x 8 x 16 ESIMD DPAS (Xe1) without 16-lane fp16 DPAS.
+bool fp16_dpas8(const sycl::device& d);
+
+/// FP16 KV pool selection attention on SIMD8 fp16 8 x 8 x 16 ESIMD DPAS (12 query heads/KV head, 256 dims, 128 GRF).
+bool prompt_attn_esimd_fp16(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* ids,
+                            const int32_t* steps, int64_t cap, int64_t n_kv, int64_t page_size, float* attn,
+                            int64_t n_q, sycl::event& e);
+
 /// Whether queue `q`'s device supports Xe2 ESIMD native s4 x s8 and s4 x u8 8 x 16 x 32 DPAS (checked once per device
 /// via capability query + 1-tile self-check; false on non-SPIR-V backends or under XESTRATA_NO_XMX=1).
 bool s4_dpas16(sycl::queue& q);
