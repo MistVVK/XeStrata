@@ -275,6 +275,107 @@ struct RmsNormRopeSg16Kernel {
 };
 
 template<bool IN_BF16>
+struct RmsNormRopeSg32Kernel {
+    static constexpr int kHeadsPerWg = 4;
+    const float* in_f32;
+    const uint16_t* in_bf16;
+    const float* gamma;
+    float* out;
+    size_t total_rows;
+    size_t u_heads;
+    size_t u_ld_in;
+    size_t u_hs_in;
+    size_t u_ld_out;
+    size_t u_hd;
+    int head_dim;
+    float eps;
+    bool is_hd256;
+    qk::Rope ang;
+
+    static float load_one(const float* fp, const uint16_t* bp, int idx) {
+        if constexpr (IN_BF16) {
+            return sycl::bit_cast<float>(static_cast<uint32_t>(bp[idx]) << 16u);
+        } else {
+            return fp[idx];
+        }
+    }
+
+    static sycl::float2 load_vec2(const float* fp, const uint16_t* bp, int idx) {
+        if constexpr (IN_BF16) {
+            const uint32_t raw = *reinterpret_cast<const uint32_t*>(bp + idx);
+            return sycl::float2(sycl::bit_cast<float>((raw & 0xFFFFu) << 16u),
+                                sycl::bit_cast<float>(raw & 0xFFFF0000u));
+        } else {
+            return *reinterpret_cast<const sycl::float2*>(fp + idx);
+        }
+    }
+
+    static sycl::float4 load_vec4(const float* fp, const uint16_t* bp, int idx) {
+        if constexpr (IN_BF16) {
+            const sycl::uint2 raw = *reinterpret_cast<const sycl::uint2*>(bp + idx);
+            return sycl::float4(sycl::bit_cast<float>((raw.x() & 0xFFFFu) << 16u),
+                                sycl::bit_cast<float>(raw.x() & 0xFFFF0000u),
+                                sycl::bit_cast<float>((raw.y() & 0xFFFFu) << 16u),
+                                sycl::bit_cast<float>(raw.y() & 0xFFFF0000u));
+        } else {
+            return *reinterpret_cast<const sycl::float4*>(fp + idx);
+        }
+    }
+
+    [[sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]] void operator()(sycl::nd_item<1> it) const {
+#if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__) && defined(__AMDGCN_WAVEFRONT_SIZE__) && \
+    (__AMDGCN_WAVEFRONT_SIZE__ == 64)
+        (void) it;
+#else
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const size_t row = it.get_group(0) * static_cast<size_t>(kHeadsPerWg) +
+                           static_cast<size_t>(sg.get_group_linear_id());
+        if (row >= total_rows) return;
+        const size_t t = row / u_heads;
+        const size_t h = row - t * u_heads;
+        const size_t in_off = t * u_ld_in + h * u_hs_in;
+        const float* xfp = in_f32 + in_off;
+        const uint16_t* xbp = in_bf16 + in_off;
+        float* xout = out + t * u_ld_out + h * u_hd;
+
+        // Rotary slice [0..63]: 32 lanes hold pairs (lane, lane+32) with zero reloads and 1 trig call/lane.
+        const float a0 = load_one(xfp, xbp, lane);
+        const float b0 = load_one(xfp, xbp, lane + 32);
+        float ss = a0 * a0 + b0 * b0;
+
+        const sycl::float2 v0 = load_vec2(xfp, xbp, 64 + lane * 2);
+        ss += v0.x() * v0.x() + v0.y() * v0.y();
+        sycl::float4 v1{0.0f, 0.0f, 0.0f, 0.0f};
+        if (is_hd256) {
+            v1 = load_vec4(xfp, xbp, 128 + lane * 4);
+            ss += v1.x() * v1.x() + v1.y() * v1.y() + v1.z() * v1.z() + v1.w() * v1.w();
+        }
+        const float total_ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        const float scale = sycl::rsqrt(total_ss / static_cast<float>(head_dim) + eps);
+
+        const auto row_ang = ang.row(static_cast<int64_t>(t));
+        {
+            const float ga = scale * a0 * gamma[lane];
+            const float gb = scale * b0 * gamma[lane + 32];
+            float c = 1.0f, s = 0.0f;
+            row_ang(lane, c, s);
+            xout[lane] = ga * c - gb * s;
+            xout[lane + 32] = ga * s + gb * c;
+        }
+        {
+            const sycl::float2 g0 = *reinterpret_cast<const sycl::float2*>(gamma + 64 + lane * 2);
+            *reinterpret_cast<sycl::float2*>(xout + 64 + lane * 2) = v0 * g0 * scale;
+        }
+        if (is_hd256) {
+            const sycl::float4 g1 = *reinterpret_cast<const sycl::float4*>(gamma + 128 + lane * 4);
+            *reinterpret_cast<sycl::float4*>(xout + 128 + lane * 4) = v1 * g1 * scale;
+        }
+#endif
+    }
+};
+
+template<bool IN_BF16>
 void rms_norm_rope_heads_impl(const void* in_ptr, int64_t ld_in, int64_t head_stride_in, const float* gamma, float* out,
                               int64_t ld_out, int64_t T, int64_t heads, int head_dim, int n_rot, float eps,
                               int64_t pos0, const RopeScaling& scaling, void* stream) {
@@ -364,6 +465,29 @@ void rms_norm_rope_heads_impl(const void* in_ptr, int64_t ld_in, int64_t head_st
             });
         if (!stream) ev.wait();
         return;
+    }
+
+    if (row_stats::subgroup_width(q.get_device()) == 32) {
+        const size_t in_align = IN_BF16 ? 8u : 16u;
+        const bool fast_sg32 =
+            (n_rot == 64) && ((head_dim == 256) || (head_dim == 128)) &&
+            ((ld_in & 3) == 0) && ((head_stride_in & 3) == 0) && ((ld_out & 3) == 0) &&
+            ((reinterpret_cast<uintptr_t>(in_ptr) & (in_align - 1u)) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(gamma) & 15u) == 0u);
+        if (fast_sg32) {
+            // 1 sub-group (32 lanes) per head, 4 heads per 128-thread WG: 0 barriers, 0 SLM, vectorized coalesced tail I/O.
+            constexpr int kSg = 32;
+            constexpr int kHeadsPerWg = RmsNormRopeSg32Kernel<IN_BF16>::kHeadsPerWg;
+            constexpr int kWg = kSg * kHeadsPerWg;
+            const size_t n_wg = (total_rows + static_cast<size_t>(kHeadsPerWg) - 1u) / static_cast<size_t>(kHeadsPerWg);
+            const RmsNormRopeSg32Kernel<IN_BF16> kern{in_f32, in_bf16, gamma, out, total_rows, u_heads, u_ld_in,
+                                                      u_hs_in, u_ld_out, u_hd, head_dim, eps, head_dim == 256, ang};
+            sycl::event ev = q.parallel_for(
+                sycl::nd_range<1>(n_wg * static_cast<size_t>(kWg), static_cast<size_t>(kWg)), kern);
+            if (!stream) ev.wait();
+            return;
+        }
     }
 
     constexpr int kBlock = 256;

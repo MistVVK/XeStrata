@@ -30,7 +30,9 @@
 #include "strata/core/timed_choice.hpp"
 #include "strata/core/tune_cache.hpp"
 #include "attn_parts.hpp"
+#include "hadamard_device.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_tcq.hpp"
@@ -3876,13 +3878,30 @@ struct PromptAttnPtx {
 namespace pv3 {
 constexpr int CH = 32;
 struct Smem {
-    int8_t kv[4][2][CH][64];   // warp, K/V, cell, 64 dims in 16-byte pieces XOR-swizzled by the cell (pv2::swz)
+    alignas(16) int8_t kv[4][2][CH][64];  // warp, K/V, cell, 64 dims in 16-byte pieces XOR-swizzled by the cell (pv2::swz)
     float sc[4][2][CH];        // warp, K/V scale of the cell for the warp's group
     float part[4][G][CH + 1];  // q.k per dim group, the 12 head rows
     float p[G][CH + 1];
     float alpha[16];
     float lsum[16];
     float mrow[16];
+};
+struct SmemU {
+    alignas(16) int8_t kv[4][2][CH][64];  // 16 KiB: also stages up to 16 gated output heads in EPI != 0
+    float sc[4][2][CH];
+    float part[4][16][CH + 1];
+    float p[16][CH + 1];
+    uint8_t mask[CH];
+    float alpha[16];
+    float lsum[16];
+    float mrow[16];
+};
+struct PtxEpiArgs {
+    const void* q_gate = nullptr;
+    uint16_t* out_f16 = nullptr;
+    int8_t* out_xq = nullptr;
+    float* out_xs = nullptr;
+    int flags = 0;  // bit 0: gate_bf16, bit 1: rotated (FWHT128)
 };
 // x (|x| <= 127) as X = rint(x * 65536) = h * 65536 + l * 256 + m exactly: h and l signed bytes, m an unsigned one
 [[maybe_unused]] inline void split3(float x, int& h, int& l, int& m) {
@@ -3907,9 +3926,10 @@ struct Smem {
 }
 }  // namespace pv3
 
-template<int I4R_BITS = 0, int GH = G>
+template<int I4R_BITS = 0, int GH = G, int EPI = 0>
 struct PromptAttnPtx3 {
     [[maybe_unused]] static constexpr int CH = pv3::CH, THREADS = pm::WG;
+    static_assert(GH <= G && GH <= 16, "PromptAttnPtx3 supports up to 12 query heads per KV head");
     const float* q;
     QsaAttnPools p;
     const int32_t* ids;
@@ -3917,6 +3937,7 @@ struct PromptAttnPtx3 {
     int64_t cap, n_kv, page_size;
     float scale_log2;
     float* attn;
+    pv3::PtxEpiArgs epi;
     sycl::local_accessor<uint8_t, 1> smem;   // pv3::Smem
 
     // three work-groups an SM, as upstream's __launch_bounds__(128, 3): registers to 168 (one work-group an SM ran
@@ -3938,7 +3959,7 @@ struct PromptAttnPtx3 {
         const int kvh = (int) it.get_group(0), qi = (int) it.get_group(1);
         const int n_head = (int) n_kv * GH;
         const float* qp = q + (size_t) qi * n_head * HD + (size_t) kvh * GH * HD;
-        float* out = attn + (size_t) qi * n_head * HD + (size_t) kvh * GH * HD;
+        float* out = attn ? (attn + (size_t) qi * n_head * HD + (size_t) kvh * GH * HD) : nullptr;
         const int32_t* sel = ids + (size_t) qi * cap;
         const int n = steps[(size_t) qi * kStepCount + kStepWidth];
         const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
@@ -4181,17 +4202,485 @@ struct PromptAttnPtx3 {
             r_nxt = row_of(cell_nn);
             cell_nn = cell_of((ci + 3) * CH + lane);
         }
+        if constexpr (EPI == 0) {
+            sycl::group_barrier(grp);
+            const float l0 = S.lsum[gid], l1 = gid + 8 < GH ? S.lsum[gid + 8] : 0.0f;
+            const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {   // column 2 tig is dim 16 tig + j, column 2 tig + 1 dim 16 tig + 8 + j
+                const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+                out[(size_t) gid * HD + d0] = acc[j][0] * i0;
+                out[(size_t) gid * HD + d1] = acc[j][1] * i0;
+                if (gid + 8 < GH) {
+                    out[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
+                    out[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+                }
+            }
+        } else {
+            if constexpr (I4R_BITS == 0) pv2::nv::cp_async_wait<0>();
+            sycl::group_barrier(grp);
+            const float l0 = S.lsum[gid], l1 = gid + 8 < GH ? S.lsum[gid + 8] : 0.0f;
+            const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+            auto* stage = reinterpret_cast<__attribute__((opencl_local)) float*>(&S.kv[0][0][0][0]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+                if (gid < GH) {
+                    stage[(size_t) gid * HD + d0] = acc[j][0] * i0;
+                    stage[(size_t) gid * HD + d1] = acc[j][1] * i0;
+                }
+                if (gid + 8 < GH) {
+                    stage[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
+                    stage[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+                }
+            }
+            sycl::group_barrier(grp);
+            const bool gate_bf16 = (epi.flags & 1) != 0;
+            const bool rotated = (epi.flags & 2) != 0;
+            for (int b = warp; b < GH * 2; b += 4) {
+                const int row = b >> 1;
+                const int blk = b & 1;
+                const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) row;
+                const int d_base = blk * 128 + lane * 4;
+                const sycl::float4 av = *reinterpret_cast<const __attribute__((opencl_local)) sycl::float4*>(
+                    stage + (size_t) row * HD + d_base);
+                float gv[4];
+                const size_t g_off = head_idx * 512u + 256u + (size_t) d_base;
+                if (gate_bf16) {
+                    const sycl::vec<uint16_t, 4> raw16 = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(
+                        static_cast<const uint16_t*>(epi.q_gate) + g_off);
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) gv[c] = sycl::bit_cast<float>(static_cast<uint32_t>(raw16[c]) << 16u);
+                } else {
+                    const sycl::float4 raw32 =
+                        *reinterpret_cast<const sycl::float4*>(static_cast<const float*>(epi.q_gate) + g_off);
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) gv[c] = raw32[c];
+                }
+                if constexpr (EPI == 1) {
+                    sycl::vec<uint16_t, 4> h4;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const float sig = 1.0f / (1.0f + sycl::exp(-gv[c]));
+                        h4[c] = f16_gpu::f16_from_f32(av[c] * sig);
+                    }
+                    *reinterpret_cast<sycl::vec<uint16_t, 4>*>(epi.out_f16 + head_idx * HD + d_base) = h4;
+                } else {
+                    float v[4];
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const float sig = 1.0f / (1.0f + sycl::exp(-gv[c]));
+                        v[c] = f32_from_f16(f16_gpu::f16_from_f32(av[c] * sig));
+                    }
+                    if (rotated) xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v);
+                    float amax = sycl::fmax(sycl::fmax(sycl::fabs(v[0]), sycl::fabs(v[1])),
+                                            sycl::fmax(sycl::fabs(v[2]), sycl::fabs(v[3])));
+                    #pragma unroll
+                    for (int o = 1; o < 32; o <<= 1)
+                        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, (size_t) o));
+                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                    const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                    int q4[4];
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                        q4[c] = static_cast<int>(sycl::fmin(sycl::fmax(sycl::rint(v[c] * inv), -127.0f), 127.0f));
+                    reinterpret_cast<uint32_t*>(epi.out_xq + head_idx * HD + (size_t) blk * 128u)[lane] =
+                        pack4(q4[0], q4[1], q4[2], q4[3]);
+                    if (lane == 0) epi.out_xs[head_idx * 2u + (size_t) blk] = sc;
+                }
+            }
+        }
+#endif
+    }
+};
+
+// Multi-query union form of PromptAttnPtx3: packs QG adjacent queries of GH query heads into one 16-row m16n8k32
+// tile (ROWS = GH * QG <= 16), sharing K/V cp.async loads and tr4x4 transposes across the union of their selected
+// cells (e.g. GH=8, QG=2 fills all 16 rows and cuts K/V + MMA work by ~44% at ~88% adjacent-query overlap).
+template<int I4R_BITS, int GH, int QG, int EPI = 0>
+struct PromptAttnPtx3Union {
+    [[maybe_unused]] static constexpr int CH = pv3::CH, THREADS = pm::WG, ROWS = GH * QG;
+    static_assert(ROWS <= 16 && QG >= 2 && QG <= 4, "PromptAttnPtx3Union requires 2 <= QG <= 4 and GH * QG <= 16");
+    const float* q;
+    QsaAttnPools p;
+    const int32_t* uids;
+    const uint8_t* umasks;
+    const int32_t* ucount;
+    int64_t ucap, n_kv, page_size, n_q;
+    float scale_log2;
+    float* attn;
+    pv3::PtxEpiArgs epi;
+    sycl::local_accessor<uint8_t, 1> smem;   // pv3::SmemU
+
+    [[sycl::reqd_work_group_size(1, pm::WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(pm::SG))]]
+    STRATA_PA_MINWG(3)
+    void operator()(sycl::nd_item<2> it) const {
+#if !STRATA_PA_PTX
+        (void) it;
+#else
+        using pv2::swz;
+        using pv3::join3;
+        using pv3::pack4;
+        using pv3::split3;
+        using LocalSmem = __attribute__((opencl_local)) pv3::SmemU;
+        LocalSmem& S = *reinterpret_cast<LocalSmem*>(
+            smem.template get_multi_ptr<sycl::access::decorated::yes>().get_decorated());
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int kvh = (int) it.get_group(0), gq = (int) it.get_group(1);
+        const int n_head = (int) n_kv * GH;
+        const int32_t* sel = uids + (size_t) gq * (size_t) ucap;
+        const uint8_t* um = umasks + (size_t) gq * (size_t) ucap;
+        const int n = ucount[gq];
+        const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
+        const int gid = lane >> 2, tig = lane & 3;
+        const int dim0 = warp * 64;
+        if (t < 16) { S.mrow[t] = NEG_INF; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
+
+        uint32_t qa[3][2][4];
+        float qinv[2];
+        {
+            float x[2][2][2][4];
+            float mx[2] = {0.0f, 0.0f};
+            #pragma unroll
+            for (int rh = 0; rh < 2; ++rh) {
+                const int row = gid + rh * 8;
+                const int q_off = row / GH;
+                const int h_off = row - q_off * GH;
+                const int qi = gq * QG + q_off;
+                const bool valid = (row < ROWS) && (qi < n_q);
+                const float* qrow =
+                    valid ? (q + ((size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off) * HD) : nullptr;
+                #pragma unroll
+                for (int ks = 0; ks < 2; ++ks)
+                    #pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        sycl::float4 v(0.0f);
+                        if (valid)
+                            v = *reinterpret_cast<const sycl::float4*>(qrow + dim0 + (size_t) ks * 32 +
+                                                                       (size_t) kh * 16 + (size_t) tig * 4);
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            x[rh][ks][kh][e] = v[e];
+                            mx[rh] = sycl::fmax(mx[rh], sycl::fabs(v[e]));
+                        }
+                    }
+                #pragma unroll
+                for (int o = 1; o < 4; o <<= 1) mx[rh] = sycl::fmax(mx[rh], sycl::permute_group_by_xor(sg, mx[rh], o));
+            }
+            float up[2];
+            #pragma unroll
+            for (int rh = 0; rh < 2; ++rh) {
+                up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
+                qinv[rh] = mx[rh] * (1.0f / 127.0f);
+            }
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int rh = r & 1, kh = r >> 1;
+                    int hh[4], ll[4], mm[4];
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
+                    qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                    qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                    qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                }
+        }
+
+        const int n_chunks = (n + CH - 1) / CH;
+        auto cell_of = [&](int c) -> int { return c < n ? sel[c] : -1; };
+        auto row_of = [&](int cell) -> long long {
+            if (cell < 0) return -1;
+            const long long page = (long long) p.page_table[cell / page_size];
+            return (page * n_kv + kvh) * page_size + (cell % page_size);
+        };
+        auto issue = [&](long long r, int kv) {
+            if constexpr (I4R_BITS > 0) {
+                constexpr int RB = HD * I4R_BITS / 8 + 4;
+                const uint8_t* pool = kv == 0 ? p.k_i4r : p.v_i4r;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
+                    const long long rr = sycl::select_from_group(sg, r, cell);
+                    uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+                    if (rr >= 0) {
+                        const uint8_t* rp = pool + (size_t) rr * (size_t) RB;
+                        const int dd = dim0 + pc * 16;
+                        i4r::unpack_s8_8<HD, I4R_BITS>(rp, dd, w0, w1);
+                        i4r::unpack_s8_8<HD, I4R_BITS>(rp, dd + 8, w2, w3);
+                    }
+                    const u32x4 packed = {w0, w1, w2, w3};
+                    *reinterpret_cast<__attribute__((opencl_local)) u32x4*>(
+                        &S.kv[warp][kv][0][0] + swz(cell, pc * 16)) = packed;
+                }
+                S.sc[warp][kv][lane] = r >= 0 ? i4r::row_half_scale<HD, I4R_BITS>(pool + (size_t) r * (size_t) RB)
+                                              : 0.0f;
+            } else {
+                const int8_t* pool = kv == 0 ? p.k_q : p.v_q;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
+                    const long long rr = sycl::select_from_group(sg, r, cell);
+                    const bool ok = rr >= 0;
+                    const size_t off = ok ? (size_t) rr * HD + (size_t) dim0 + (size_t) pc * 16 : 0;
+                    pv2::cp_async_cg((int8_t*) &S.kv[warp][kv][0][0] + swz(cell, pc * 16), pool + off, ok);
+                }
+                const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
+                S.sc[warp][kv][lane] = r >= 0 ? f32_from_f16(sc[r * (HD / KV_Q8_GROUP) + warp]) : 0.0f;
+            }
+        };
+        long long r_nxt = row_of(cell_of(lane));
+        issue(r_nxt, 0);
+        if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
+        issue(r_nxt, 1);
+        if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
+        r_nxt = row_of(cell_of(CH + lane));
+        int cell_nn = cell_of(2 * CH + lane);
         sycl::group_barrier(grp);
-        const float l0 = S.lsum[gid], l1 = gid + 8 < GH ? S.lsum[gid + 8] : 0.0f;
-        const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+
+        float acc[8][4];
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {   // column 2 tig is dim 16 tig + j, column 2 tig + 1 dim 16 tig + 8 + j
-            const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
-            out[(size_t) gid * HD + d0] = acc[j][0] * i0;
-            out[(size_t) gid * HD + d1] = acc[j][1] * i0;
-            if (gid + 8 < GH) {
-                out[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
-                out[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+        for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+        const __attribute__((opencl_local)) int8_t* K = &S.kv[warp][0][0][0];
+        const __attribute__((opencl_local)) int8_t* V = &S.kv[warp][1][0][0];
+
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            const int c0 = ci * CH;
+            const bool more = ci + 1 < n_chunks;
+            if (t < CH) S.mask[t] = (c0 + t < n) ? um[c0 + t] : uint8_t{0};
+            if constexpr (I4R_BITS == 0) pv2::nv::cp_async_wait<1>();
+            sycl::group_barrier(sg);
+            #pragma unroll
+            for (int nt = 0; nt < CH / 8; ++nt) {
+                int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
+                const int cell = nt * 8 + gid;
+                #pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const uint32_t b0 = *reinterpret_cast<const __attribute__((opencl_local)) uint32_t*>(
+                        K + swz(cell, ks * 32 + tig * 4));
+                    const uint32_t b1 = *reinterpret_cast<const __attribute__((opencl_local)) uint32_t*>(
+                        K + swz(cell, ks * 32 + 16 + tig * 4));
+                    pv2::nv::mma_s8(ch, qa[0][ks], b0, b1);
+                    pv2::nv::mma_s8(cl, qa[1][ks], b0, b1);
+                    pv2::nv::mma_u8s8(cm, qa[2][ks], b0, b1);
+                }
+                const int c = nt * 8 + 2 * tig;
+                const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
+                S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
+                S.part[warp][gid][c + 1] = join3(ch[1], cl[1], cm[1]) * qinv[0] * s1;
+                if (gid + 8 < ROWS) {
+                    S.part[warp][gid + 8][c] = join3(ch[2], cl[2], cm[2]) * qinv[1] * s0;
+                    S.part[warp][gid + 8][c + 1] = join3(ch[3], cl[3], cm[3]) * qinv[1] * s1;
+                }
+            }
+            sycl::group_barrier(sg);
+            if (more) issue(r_nxt, 0);
+            if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
+            sycl::group_barrier(grp);
+            if (t < ROWS * 8) {
+                const int r = t >> 3, sub = t & 7;
+                const uint8_t qbit = static_cast<uint8_t>(1u << (r / GH));
+                float x[4], mxv = NEG_INF;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c = sub * 4 + j;
+                    const bool keep = (c0 + c < n) && ((S.mask[c] & qbit) != 0);
+                    x[j] = keep ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) *
+                                      scale_log2
+                                : NEG_INF;
+                    mxv = sycl::fmax(mxv, x[j]);
+                }
+                #pragma unroll
+                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
+                const float m_old = S.mrow[r];
+                const float m_new = sycl::fmax(m_old, mxv);
+                float sum = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float e = x[j] == NEG_INF ? 0.0f : sycl::exp2(x[j] - m_new);
+                    S.p[r][sub * 4 + j] = e;
+                    sum += e;
+                }
+                #pragma unroll
+                for (int o = 1; o < 8; o <<= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                if (sub == 0) {
+                    const float a = m_old == NEG_INF ? 0.0f : sycl::exp2(m_old - m_new);
+                    S.alpha[r] = a;
+                    S.lsum[r] = sycl::fma(S.lsum[r], a, sum);
+                    S.mrow[r] = m_new;
+                }
+            }
+            sycl::group_barrier(grp);
+            if constexpr (I4R_BITS == 0) pv2::nv::cp_async_wait<1>();
+            sycl::group_barrier(sg);
+            {
+                uint32_t pa[3][4];
+                float pinv[2];
+                {
+                    float a[4][4], mx[2] = {0.0f, 0.0f};
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int row = gid + (r & 1) * 8, cb = (r >> 1) * 16 + tig * 4;
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            a[r][e] = row < ROWS ? S.p[row][cb + e] * S.sc[warp][1][cb + e] : 0.0f;
+                            mx[r & 1] = sycl::fmax(mx[r & 1], a[r][e]);
+                        }
+                    }
+                    float up[2];
+                    #pragma unroll
+                    for (int rh = 0; rh < 2; ++rh) {
+                        #pragma unroll
+                        for (int o = 1; o < 4; o <<= 1)
+                            mx[rh] = sycl::fmax(mx[rh], sycl::permute_group_by_xor(sg, mx[rh], o));
+                        up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
+                        pinv[rh] = mx[rh] * (1.0f / 127.0f);
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        int hh[4], ll[4], mm[4];
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
+                        pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                        pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    }
+                }
+                uint32_t bv[2][8];
+                #pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    uint32_t lo[4], hi[4];
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const u32x2 w = *reinterpret_cast<const __attribute__((opencl_local)) u32x2*>(
+                            V + swz(kh * 16 + tig * 4 + e, gid * 8));
+                        lo[e] = w[0];
+                        hi[e] = w[1];
+                    }
+                    pv3::tr4x4(lo[0], lo[1], lo[2], lo[3], &bv[kh][0]);
+                    pv3::tr4x4(hi[0], hi[1], hi[2], hi[3], &bv[kh][4]);
+                }
+                sycl::group_barrier(sg);
+                if (more) issue(r_nxt, 1);
+                if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
+                const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
+                    pv2::nv::mma_s8(ch, pa[0], bv[0][j], bv[1][j]);
+                    pv2::nv::mma_s8(cl, pa[1], bv[0][j], bv[1][j]);
+                    pv2::nv::mma_u8s8(cm, pa[2], bv[0][j], bv[1][j]);
+                    acc[j][0] = sycl::fma(acc[j][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
+                    acc[j][1] = sycl::fma(acc[j][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
+                    acc[j][2] = sycl::fma(acc[j][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
+                    acc[j][3] = sycl::fma(acc[j][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                }
+            }
+            r_nxt = row_of(cell_nn);
+            cell_nn = cell_of((ci + 3) * CH + lane);
+        }
+        if constexpr (EPI == 0) {
+            sycl::group_barrier(grp);
+            const float l0 = S.lsum[gid], l1 = gid + 8 < ROWS ? S.lsum[gid + 8] : 0.0f;
+            const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+            const int q0_off = gid / GH, h0_off = gid - q0_off * GH, qi0 = gq * QG + q0_off;
+            const int r1 = gid + 8;
+            const int q1_off = r1 / GH, h1_off = r1 - q1_off * GH, qi1 = gq * QG + q1_off;
+            const bool v0 = (gid < ROWS) && (qi0 < n_q);
+            const bool v1 = (r1 < ROWS) && (qi1 < n_q);
+            float* out0 = v0 ? (attn + ((size_t) qi0 * (size_t) n_head + (size_t) kvh * GH + (size_t) h0_off) * HD)
+                             : nullptr;
+            float* out1 = v1 ? (attn + ((size_t) qi1 * (size_t) n_head + (size_t) kvh * GH + (size_t) h1_off) * HD)
+                             : nullptr;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+                if (v0) {
+                    out0[d0] = acc[j][0] * i0;
+                    out0[d1] = acc[j][1] * i0;
+                }
+                if (v1) {
+                    out1[d0] = acc[j][2] * i1;
+                    out1[d1] = acc[j][3] * i1;
+                }
+            }
+        } else {
+            if constexpr (I4R_BITS == 0) pv2::nv::cp_async_wait<0>();
+            sycl::group_barrier(grp);
+            const float l0 = S.lsum[gid], l1 = gid + 8 < ROWS ? S.lsum[gid + 8] : 0.0f;
+            const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+            auto* stage = reinterpret_cast<__attribute__((opencl_local)) float*>(&S.kv[0][0][0][0]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+                if (gid < ROWS) {
+                    stage[(size_t) gid * HD + d0] = acc[j][0] * i0;
+                    stage[(size_t) gid * HD + d1] = acc[j][1] * i0;
+                }
+                if (gid + 8 < ROWS) {
+                    stage[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
+                    stage[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+                }
+            }
+            sycl::group_barrier(grp);
+            const bool gate_bf16 = (epi.flags & 1) != 0;
+            const bool rotated = (epi.flags & 2) != 0;
+            for (int b = warp; b < ROWS * 2; b += 4) {
+                const int row = b >> 1;
+                const int blk = b & 1;
+                const int q_off = row / GH;
+                const int h_off = row - q_off * GH;
+                const int qi = gq * QG + q_off;
+                if (qi >= n_q) continue;
+                const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
+                const int d_base = blk * 128 + lane * 4;
+                const sycl::float4 av = *reinterpret_cast<const __attribute__((opencl_local)) sycl::float4*>(
+                    stage + (size_t) row * HD + d_base);
+                float gv[4];
+                const size_t g_off = head_idx * 512u + 256u + (size_t) d_base;
+                if (gate_bf16) {
+                    const sycl::vec<uint16_t, 4> raw16 = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(
+                        static_cast<const uint16_t*>(epi.q_gate) + g_off);
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) gv[c] = sycl::bit_cast<float>(static_cast<uint32_t>(raw16[c]) << 16u);
+                } else {
+                    const sycl::float4 raw32 =
+                        *reinterpret_cast<const sycl::float4*>(static_cast<const float*>(epi.q_gate) + g_off);
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) gv[c] = raw32[c];
+                }
+                if constexpr (EPI == 1) {
+                    sycl::vec<uint16_t, 4> h4;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const float sig = 1.0f / (1.0f + sycl::exp(-gv[c]));
+                        h4[c] = f16_gpu::f16_from_f32(av[c] * sig);
+                    }
+                    *reinterpret_cast<sycl::vec<uint16_t, 4>*>(epi.out_f16 + head_idx * HD + d_base) = h4;
+                } else {
+                    float v[4];
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const float sig = 1.0f / (1.0f + sycl::exp(-gv[c]));
+                        v[c] = f32_from_f16(f16_gpu::f16_from_f32(av[c] * sig));
+                    }
+                    if (rotated) xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v);
+                    float amax = sycl::fmax(sycl::fmax(sycl::fabs(v[0]), sycl::fabs(v[1])),
+                                            sycl::fmax(sycl::fabs(v[2]), sycl::fabs(v[3])));
+                    #pragma unroll
+                    for (int o = 1; o < 32; o <<= 1)
+                        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, (size_t) o));
+                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                    const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                    int q4[4];
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                        q4[c] = static_cast<int>(sycl::fmin(sycl::fmax(sycl::rint(v[c] * inv), -127.0f), 127.0f));
+                    reinterpret_cast<uint32_t*>(epi.out_xq + head_idx * HD + (size_t) blk * 128u)[lane] =
+                        pack4(q4[0], q4[1], q4[2], q4[3]);
+                    if (lane == 0) epi.out_xs[head_idx * 2u + (size_t) blk] = sc;
+                }
             }
         }
 #endif
@@ -4222,6 +4711,53 @@ sycl::event launch_ptx(sycl::queue& q, const float* qv, QsaAttnPools p, const in
         K k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
             sycl::local_accessor<uint8_t, 1>(sycl::range<1>(sizeof(Smem)), h)};
         h.parallel_for(sycl::nd_range<2>({(size_t) n_kv, (size_t) n_q * pm::WG}, {1, pm::WG}), k);
+    });
+}
+
+inline int ptx_epi_setup(const QsaAttnEpilogue* epilogue, int i4r_bits, pv3::PtxEpiArgs& out) {
+    out = pv3::PtxEpiArgs{};
+    if (epilogue == nullptr || i4r_bits != 0 || epilogue->q_gate == nullptr ||
+        ((reinterpret_cast<uintptr_t>(epilogue->q_gate) & 15u) != 0u))
+        return 0;
+    if (epilogue->out_xq != nullptr && epilogue->out_xs != nullptr &&
+        ((reinterpret_cast<uintptr_t>(epilogue->out_xq) & 15u) == 0u)) {
+        out.q_gate = epilogue->q_gate;
+        out.out_xq = epilogue->out_xq;
+        out.out_xs = epilogue->out_xs;
+        out.flags = (epilogue->gate_bf16 ? 1 : 0) | (epilogue->rotated ? 2 : 0);
+        return 2;
+    }
+    if (epilogue->out_f16 != nullptr && ((reinterpret_cast<uintptr_t>(epilogue->out_f16) & 15u) == 0u)) {
+        out.q_gate = epilogue->q_gate;
+        out.out_f16 = epilogue->out_f16;
+        out.flags = epilogue->gate_bf16 ? 1 : 0;
+        return 1;
+    }
+    return 0;
+}
+
+template<int I4R_BITS, int GH, int EPI = 0>
+sycl::event launch_ptx3(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
+                        int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q,
+                        pv3::PtxEpiArgs epi = {}) {
+    const float scale_log2 = 1.4426950408889634f / std::sqrt((float) HD);
+    return q.submit([&](sycl::handler& h) {
+        PromptAttnPtx3<I4R_BITS, GH, EPI> k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn, epi,
+                                            sycl::local_accessor<uint8_t, 1>(sycl::range<1>(sizeof(pv3::Smem)), h)};
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_kv, (size_t) n_q * pm::WG}, {1, pm::WG}), k);
+    });
+}
+
+template<int I4R_BITS, int GH, int QG, int EPI = 0>
+sycl::event launch_ptx3_union(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* uids,
+                              const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
+                              int64_t page_size, float* attn, int64_t n_q, int64_t groups, pv3::PtxEpiArgs epi = {}) {
+    const float scale_log2 = 1.4426950408889634f / std::sqrt((float) HD);
+    return q.submit([&](sycl::handler& h) {
+        PromptAttnPtx3Union<I4R_BITS, GH, QG, EPI> k{
+            qv, p, uids, umasks, ucount, ucap, n_kv, page_size, n_q, scale_log2, attn, epi,
+            sycl::local_accessor<uint8_t, 1>(sycl::range<1>(sizeof(pv3::SmemU)), h)};
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_kv, (size_t) groups * pm::WG}, {1, pm::WG}), k);
     });
 }
 
@@ -4430,11 +4966,100 @@ bool esimd_gqa_union(sycl::queue& queue, const float* q, const QsaAttnPools& poo
     return true;
 }
 
-// Single-query int8-TC (NVIDIA PTX sm_80+) / WMMA (AMD RDNA3/4) QSA prompt attention for non-G=12 GQA shapes
-// (e.g. GH=8 for Qwen4-35B-A3B): avoids the 2-query union + FP16 MMA overhead that regressed RTX 4070 (378 vs 184 ms).
+template<int GH, int QG>
+bool ptx_gqa_union(sycl::queue& queue, const float* q, const QsaAttnPools& pools, const int32_t* ids,
+                   const int32_t* steps, int64_t cap, int64_t nkv, int64_t ps, float* attn, int64_t n_q, void* scratch,
+                   size_t scratch_bytes, sycl::event& e, const QsaAttnEpilogue* epilogue = nullptr) {
+    static const bool union_on = strata::env_auto("QSA_UNION") != 0;
+    static const bool ptx_on = [] {
+        const char* v = strata::env_get("PROMPT_ATTN_PTX");
+        return v == nullptr || v[0] != '0';
+    }();
+    static const bool imma_on = [] {
+        const char* v = strata::env_get("PROMPT_ATTN_IMMA");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (!union_on || !ptx_on || !imma_on || n_q < MIN_Q_I8 || scratch == nullptr) return false;
+    if (queue.get_device().get_info<sycl::info::device::local_mem_size>() < sizeof(pv3::SmemU) ||
+        !ptx_attn_built(queue))
+        return false;
+    int i4r_bits = 0;
+    if (pools.k_i4r != nullptr) {
+        if (!pools.v_i4r || !kv_i4r_bits_ok(pools.i4r_bits)) return false;
+        i4r_bits = pools.i4r_bits;
+    } else if (pools.k_q == nullptr || pools.v_q4 != nullptr || pools.v_q == nullptr || pools.k_scale == nullptr ||
+               pools.v_scale == nullptr) {
+        return false;
+    }
+    pv3::PtxEpiArgs base_epi{};
+    const int epi_mode = ptx_epi_setup(epilogue, i4r_bits, base_epi);
+    if (epi_mode == 0 && attn == nullptr) return false;
+    const int64_t ucap = (QG * cap + 3) & ~int64_t{3};
+    const int64_t gmax = (int64_t) (scratch_bytes / ((size_t) ucap * 5 + 4));
+    if (gmax < 1) return false;
+    for (int64_t q0 = 0; q0 < n_q; q0 += gmax * QG) {
+        const int64_t nq = std::min(gmax * QG, n_q - q0), groups = (nq + QG - 1) / QG;
+        auto* uids = static_cast<int32_t*>(scratch);
+        auto* ucount = uids + groups * ucap;
+        auto* umasks = reinterpret_cast<uint8_t*>(ucount + groups);
+        union_lists<QG, false>(queue, ids + q0 * cap, steps + q0 * kStepCount, cap, nq, uids, umasks, ucount, ucap);
+        const int64_t head_off = q0 * nkv * GH;
+        pv3::PtxEpiArgs pass_epi = base_epi;
+        if (epi_mode != 0) {
+            const size_t gate_elem_b = (base_epi.flags & 1) ? sizeof(uint16_t) : sizeof(float);
+            pass_epi.q_gate =
+                static_cast<const uint8_t*>(base_epi.q_gate) + static_cast<size_t>(head_off) * 512u * gate_elem_b;
+            if (epi_mode == 1) pass_epi.out_f16 = base_epi.out_f16 + head_off * HD;
+            else {
+                pass_epi.out_xq = base_epi.out_xq + head_off * HD;
+                pass_epi.out_xs = base_epi.out_xs + head_off * 2;
+            }
+        }
+        float* pass_attn = attn ? (attn + head_off * HD) : nullptr;
+        if (i4r_bits == 6)
+            e = launch_ptx3_union<6, GH, QG, 0>(queue, q + head_off * HD, pools, uids, umasks, ucount, ucap, nkv, ps,
+                                                pass_attn, nq, groups);
+        else if (i4r_bits == 4)
+            e = launch_ptx3_union<4, GH, QG, 0>(queue, q + head_off * HD, pools, uids, umasks, ucount, ucap, nkv, ps,
+                                                pass_attn, nq, groups);
+        else if (epi_mode == 2)
+            e = launch_ptx3_union<0, GH, QG, 2>(queue, q + head_off * HD, pools, uids, umasks, ucount, ucap, nkv, ps,
+                                                pass_attn, nq, groups, pass_epi);
+        else if (epi_mode == 1)
+            e = launch_ptx3_union<0, GH, QG, 1>(queue, q + head_off * HD, pools, uids, umasks, ucount, ucap, nkv, ps,
+                                                pass_attn, nq, groups, pass_epi);
+        else
+            e = launch_ptx3_union<0, GH, QG, 0>(queue, q + head_off * HD, pools, uids, umasks, ucount, ucap, nkv, ps,
+                                                pass_attn, nq, groups);
+    }
+    if (epi_mode != 0 && epilogue->applied != nullptr) *epilogue->applied = true;
+    return true;
+}
+
+template<int GH, int QG>
+bool batch_gqa_ptx_union(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                         int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* scratch, size_t scratch_bytes,
+                         void* stream, const QsaAttnEpilogue* epilogue = nullptr) {
+    if (n_q < MIN_Q_I8 || scratch == nullptr) return false;
+    auto& queue = core::Runtime::get().stream(stream);
+    if (has_form(queue.get_device(), MatrixForm::xmx_f16)) return false;
+    if (s.head_dim != HD || s.n_head != (int64_t) GH * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+        pools.k_tc != nullptr)
+        return false;
+    sycl::event e;
+    if (!ptx_gqa_union<GH, QG>(queue, q, pools, ids, steps, cap, s.n_head_kv, s.page_size, attn, n_q, scratch,
+                               scratch_bytes, e, epilogue))
+        return false;
+    if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+    return true;
+}
+
+// Single-query / 2-query-union int8-TC (NVIDIA PTX sm_80+) / WMMA (AMD RDNA3/4) QSA prompt attention for non-G=12
+// GQA shapes (e.g. GH=8 for Qwen4-35B-A3B).
 template<int GH>
 bool batch_gqa_fast(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                    const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+                    const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* scratch = nullptr,
+                    size_t scratch_bytes = 0, const QsaAttnEpilogue* epilogue = nullptr) {
     static_assert(GH >= 8 && GH <= 16, "PromptAttnPtx3 / PromptAttnWmma require 8 <= GH <= 16");
     if (n_q < MIN_Q_I8) return false;
     auto& queue = core::Runtime::get().stream(stream);
@@ -4457,12 +5082,18 @@ bool batch_gqa_fast(const float* q, const QsaAttnPools& pools, const int32_t* id
     }();
     const int64_t nkv = s.n_head_kv, ps = s.page_size;
     sycl::event e;
+    if constexpr (GH == 8) {
+        if (ptx_gqa_union<8, 2>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, scratch, scratch_bytes, e,
+                                epilogue)) {
+            if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+            return true;
+        }
+    }
     if (pools.k_i4r != nullptr) {
         if (!pools.v_i4r || !kv_i4r_bits_ok(pools.i4r_bits)) return false;
         if (ptx_on && imma_on && slm >= sizeof(pv3::Smem) && ptx_attn_built(queue))
-            e = pools.i4r_bits == 6
-                    ? launch_ptx<PromptAttnPtx3<6, GH>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
-                    : launch_ptx<PromptAttnPtx3<4, GH>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+            e = pools.i4r_bits == 6 ? launch_ptx3<6, GH, 0>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
+                                    : launch_ptx3<4, GH, 0>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
         else if (wmma_on && has_form(queue.get_device(), MatrixForm::wmma) && slm >= wmma_local_bytes<GH>())
             e = pools.i4r_bits == 6 ? launch_wmma<6, GH>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
                                     : launch_wmma<4, GH>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
@@ -4470,12 +5101,22 @@ bool batch_gqa_fast(const float* q, const QsaAttnPools& pools, const int32_t* id
             return false;
     } else if (pools.k_q != nullptr && pools.v_q4 == nullptr && pools.v_q != nullptr && pools.k_scale != nullptr &&
                pools.v_scale != nullptr) {
-        if (ptx_on && imma_on && slm >= sizeof(pv3::Smem) && ptx_attn_built(queue))
-            e = launch_ptx<PromptAttnPtx3<0, GH>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
-        else if (wmma_on && has_form(queue.get_device(), MatrixForm::wmma) && slm >= wmma_local_bytes<GH>())
+        if (ptx_on && imma_on && slm >= sizeof(pv3::Smem) && ptx_attn_built(queue)) {
+            pv3::PtxEpiArgs ptx_epi{};
+            const int epi_mode = ptx_epi_setup(epilogue, 0, ptx_epi);
+            if (epi_mode == 0 && attn == nullptr) return false;
+            if (epi_mode == 2)
+                e = launch_ptx3<0, GH, 2>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, ptx_epi);
+            else if (epi_mode == 1)
+                e = launch_ptx3<0, GH, 1>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, ptx_epi);
+            else
+                e = launch_ptx3<0, GH, 0>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+            if (epi_mode != 0 && epilogue->applied != nullptr) *epilogue->applied = true;
+        } else if (wmma_on && has_form(queue.get_device(), MatrixForm::wmma) && slm >= wmma_local_bytes<GH>()) {
             e = launch_wmma<0, GH>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
-        else
+        } else {
             return false;
+        }
     } else {
         return false;
     }
@@ -4507,7 +5148,8 @@ bool batch_gqa_xmx(const float* q, const QsaAttnPools& pools, const int32_t* ids
 
 bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream,
-                           void* scratch = nullptr, size_t scratch_bytes = 0) {
+                           void* scratch = nullptr, size_t scratch_bytes = 0,
+                           const QsaAttnEpilogue* epilogue = nullptr) {
     if (n_q <= 0) return true;
     // the matrix engines and the work-group's local memory (26 KiB, 34 KiB with Q4_0 K and V); without them the
     // caller keeps the FP32 kernel
@@ -4544,8 +5186,8 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
             if (!pools.v_i4r || !kv_i4r_bits_ok(pools.i4r_bits)) return false;
             if (ptx_on && imma_on && n_q >= MIN_Q_I8 && slm >= sizeof(pv3::Smem) && ptx_attn_built(queue))
                 e = pools.i4r_bits == 6
-                        ? launch_ptx<PromptAttnPtx3<6>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
-                        : launch_ptx<PromptAttnPtx3<4>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+                        ? launch_ptx3<6, G, 0>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
+                        : launch_ptx3<4, G, 0>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (wmma_on && n_q >= MIN_Q_I8 && has_form(queue.get_device(), MatrixForm::wmma) &&
                      slm >= wmma_local_bytes())
                 e = pools.i4r_bits == 6 ? launch_wmma<6>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
@@ -4560,9 +5202,18 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
             if (pools.v_q4 != nullptr)
                 e = launch_mma<kI8, kQ4>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale && ptx_on && imma_on && n_q >= MIN_Q_I8 && slm >= sizeof(pv3::Smem) &&
-                     ptx_attn_built(queue))
-                e = launch_ptx<PromptAttnPtx3<0>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
-            else if (pools.v_q && pools.v_scale && ptx_on && slm >= sizeof(pv2::Smem) && ptx_attn_built(queue))
+                     ptx_attn_built(queue)) {
+                pv3::PtxEpiArgs ptx_epi{};
+                const int epi_mode = ptx_epi_setup(epilogue, 0, ptx_epi);
+                if (epi_mode == 0 && attn == nullptr) return false;
+                if (epi_mode == 2)
+                    e = launch_ptx3<0, G, 2>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, ptx_epi);
+                else if (epi_mode == 1)
+                    e = launch_ptx3<0, G, 1>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, ptx_epi);
+                else
+                    e = launch_ptx3<0, G, 0>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+                if (epi_mode != 0 && epilogue->applied != nullptr) *epilogue->applied = true;
+            } else if (pools.v_q && pools.v_scale && ptx_on && slm >= sizeof(pv2::Smem) && ptx_attn_built(queue))
                 e = launch_ptx<PromptAttnPtx, pv2::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale && wmma_on && n_q >= MIN_Q_I8 && has_form(queue.get_device(), MatrixForm::wmma) &&
                      slm >= wmma_local_bytes())
@@ -4737,17 +5388,22 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
     if (s.n_head == 4 * s.n_head_kv)
         return sel::batch_gqa_xmx<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream,
                                         epilogue) ||
+               sel::batch_gqa_ptx_union<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream,
+                                              epilogue) ||
                sel::batch_gqa<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     if (s.n_head == 6 * s.n_head_kv)
         return sel::batch_gqa_xmx<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream,
                                         epilogue) ||
+               sel::batch_gqa_ptx_union<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream,
+                                              epilogue) ||
                sel::batch_gqa<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     if (s.n_head == 8 * s.n_head_kv)
         return sel::batch_gqa_xmx<8, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream,
                                         epilogue) ||
-               sel::batch_gqa_fast<8>(q, pools, ids, steps, cap, s, attn, n_q, stream) ||
+               sel::batch_gqa_fast<8>(q, pools, ids, steps, cap, s, attn, n_q, stream, scratch, scratch_bytes,
+                                      epilogue) ||
                sel::batch_gqa<8, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
-    return sel::batch(q, pools, ids, steps, cap, s, attn, n_q, stream, scratch, scratch_bytes);
+    return sel::batch(q, pools, ids, steps, cap, s, attn, n_q, stream, scratch, scratch_bytes, epilogue);
 }
 
 }  // namespace strata::kernels
