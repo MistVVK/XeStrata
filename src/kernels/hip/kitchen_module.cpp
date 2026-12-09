@@ -49,14 +49,28 @@ extern "C" void launch_sage_int8_attn(const void* q, const void* k, const void* 
 #define STRATA_KITCHEN_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
+namespace {
+
+bool bind_stream_device(hipStream_t s) {
+    int dev = 0;
+    if (hipStreamGetDevice(s, &dev) != hipSuccess) return false;
+    thread_local int tl_dev = -1;
+    if (tl_dev != dev) {
+        if (hipSetDevice(dev) != hipSuccess) return false;
+        tl_dev = dev;
+    }
+    return true;
+}
+
+}  // namespace
+
 // Y [T][N] (BF16, row stride ldy) = (X [T][K] . W [N][K]^T) * sx[t] * sw[n] + bias[n] (FP32; null: none) on `stream`
 // (a hipStream_t); 0 where it was launched.  comfy-kitchen's codes: kF32 0 (the bias), kBF16 2 (the output).
 STRATA_KITCHEN_EXPORT int strata_kitchen_i8_gemm(const int8_t* x, const int8_t* w, uint16_t* y, const float* sx,
                                                  const float* sw, const float* bias, int64_t T, int64_t N,
                                                  int64_t K, int64_t ldy, void* stream) {
     const auto s = static_cast<hipStream_t>(stream);
-    int dev = 0;   // its launchers ask the current device's architecture: the stream's
-    if (hipStreamGetDevice(s, &dev) != hipSuccess || hipSetDevice(dev) != hipSuccess) return 1;
+    if (!bind_stream_device(s)) return 1;
     (void) hipGetLastError();   // an error an earlier call on the thread left (another module's), not this launch's
     try {
         launch_int8_gemm_kernel(x, w, y, sx, sw, 1, bias, 0, (int) T, (int) N, (int) K, (int) ldy, 2, s);
@@ -67,21 +81,28 @@ STRATA_KITCHEN_EXPORT int strata_kitchen_i8_gemm(const int8_t* x, const int8_t* 
 }
 
 // The same with X in comfy-kitchen's tiles: [T / 128 rounded up][K / 128][128 rows][128 bytes], the last tile's rows
-// past T zero (K a multiple of 128): its schedule tuned for RDNA4.
-STRATA_KITCHEN_EXPORT int strata_kitchen_i8_gemm_tiled(const int8_t* x, const int8_t* w, uint16_t* y, const float* sx,
-                                                       const float* sw, const float* bias, int64_t T, int64_t N,
-                                                       int64_t K, int64_t ldy, void* stream) {
+// past T zero (K a multiple of 128), and optional packed B (`b_tiled != 0`: PackedInt8B [N/256][K/64][256][64],
+// requiring N a multiple of 256): its schedule tuned for RDNA4.
+STRATA_KITCHEN_EXPORT int strata_kitchen_i8_gemm_tiled_ex(const int8_t* x, const int8_t* w, uint16_t* y,
+                                                          const float* sx, const float* sw, const float* bias,
+                                                          int64_t T, int64_t N, int64_t K, int64_t ldy, int b_tiled,
+                                                          void* stream) {
     const auto s = static_cast<hipStream_t>(stream);
-    int dev = 0;
-    if (K % 128 != 0 || hipStreamGetDevice(s, &dev) != hipSuccess || hipSetDevice(dev) != hipSuccess) return 1;
+    if (K % 128 != 0 || (b_tiled != 0 && N % 256 != 0) || !bind_stream_device(s)) return 1;
     (void) hipGetLastError();
     try {
         launch_int8_gemm_a_tiled128_kernel(x, w, y, sx, sw, 1, bias, 0, (int) T, (int) N, (int) K, (int) ldy, 2,
-                                           0 /* b_tiled: W is row-major */, s);
+                                           b_tiled != 0 ? 1 : 0, s);
     } catch (...) {
         return 1;
     }
     return hipGetLastError() == hipSuccess ? 0 : 1;
+}
+
+STRATA_KITCHEN_EXPORT int strata_kitchen_i8_gemm_tiled(const int8_t* x, const int8_t* w, uint16_t* y, const float* sx,
+                                                       const float* sw, const float* bias, int64_t T, int64_t N,
+                                                       int64_t K, int64_t ldy, void* stream) {
+    return strata_kitchen_i8_gemm_tiled_ex(x, w, y, sx, sw, bias, T, N, K, ldy, 0, stream);
 }
 
 namespace {

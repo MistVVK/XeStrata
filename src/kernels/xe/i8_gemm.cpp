@@ -105,13 +105,11 @@ const Driver* driver() {
 
 struct Cutlass {
     CUcontext ctx = nullptr;
+    int sm_count = 0;
+    unsigned avail_mask = 0;
     CUfunction fn[cutlass_i8::kKernels] = {};   // null: the GPU takes none of the code built, or not that kernel
     int smem[cutlass_i8::kKernels] = {};        // the dynamic local memory each function was allowed
-    bool any() const {
-        for (CUfunction f : fn)
-            if (f != nullptr) return true;
-        return false;
-    }
+    bool any() const { return avail_mask != 0u; }
 };
 
 // The kernels' code for `dev`: the cubin of the highest architecture of its major version it runs (an sm_80 cubin runs
@@ -125,9 +123,11 @@ const Cutlass& cutlass_of(sycl::queue& q) {
         const Driver* d = driver();
         if (d == nullptr || q.get_device().get_backend() != sycl::backend::ext_oneapi_cuda) return c;
         const CUdevice dev = sycl::get_native<sycl::backend::ext_oneapi_cuda>(q.get_device());
-        int major = 0, minor = 0, optin = 0;
-        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, _MINOR, MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
+        int major = 0, minor = 0, optin = 0, sm_count = 0;
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR (75), _MINOR (76), MAX_SHARED_MEMORY_PER_BLOCK_OPTIN (97),
+        // MULTIPROCESSOR_COUNT (16)
         if (d->attr(&major, 75, dev) || d->attr(&minor, 76, dev) || d->attr(&optin, 97, dev)) return c;
+        if (d->attr(&sm_count, 16, dev) == 0 && sm_count > 0) c.sm_count = sm_count;
         const int cc = major * 10 + minor;
         int pick = -1;
         for (int i = 0; i < cutlass_i8::count; ++i) {
@@ -159,6 +159,7 @@ const Cutlass& cutlass_of(sycl::queue& q) {
                     !d->function(&f, m, name.c_str()) && !d->fn_attr(f, 8, (int) smem)) {
                     c.fn[k] = f;
                     c.smem[k] = (int) smem;
+                    c.avail_mask |= (1u << k);
                 }
             }
         }
@@ -170,10 +171,12 @@ const Cutlass& cutlass_of(sycl::queue& q) {
 }
 
 // Y through CUTLASS's kernel on q's CUDA stream; false (nothing launched) where it takes no such product.
-bool cutlass_gemm(sycl::queue& q, const cutlass_i8::Problem& p) {
+bool cutlass_gemm(sycl::queue& q, cutlass_i8::Problem p) {
     const Cutlass& c = cutlass_of(q);
+    if (!c.any()) return false;
+    p.sm_count = c.sm_count;
     cutlass_i8::Launch l;
-    if (!cutlass_i8::params(p, l) || c.fn[l.kernel] == nullptr) return false;
+    if (!cutlass_i8::params(p, l, c.avail_mask) || c.fn[l.kernel] == nullptr) return false;
     const Driver* d = driver();
     if (d->push(c.ctx)) return false;
     void* args[] = {l.params};
@@ -192,8 +195,11 @@ bool cutlass_gemm(sycl::queue& q, const cutlass_i8::Problem& p) {
 // said once.
 using KitchenFn = int (*)(const int8_t*, const int8_t*, uint16_t*, const float*, const float*, const float*, int64_t,
                           int64_t, int64_t, int64_t, void*);
+using KitchenTiledExFn = int (*)(const int8_t*, const int8_t*, uint16_t*, const float*, const float*, const float*,
+                                 int64_t, int64_t, int64_t, int64_t, int, void*);
 
-KitchenFn kitchen_tiled = nullptr;   // the entry taking X in its tiles (strata_kitchen_i8_gemm_tiled)
+KitchenFn kitchen_tiled = nullptr;          // the entry taking X in its tiles (strata_kitchen_i8_gemm_tiled)
+KitchenTiledExFn kitchen_tiled_ex = nullptr;   // tiled X + optional PackedInt8B (strata_kitchen_i8_gemm_tiled_ex)
 using KitchenAttnFn = int (*)(const uint16_t*, const uint16_t*, const uint16_t*, int64_t, int64_t, int64_t, int64_t,
                               int64_t, uint16_t*, void*);
 KitchenAttnFn kitchen_attn = nullptr;   // its int8 attention (strata_kitchen_attn)
@@ -201,6 +207,7 @@ KitchenAttnFn kitchen_attn = nullptr;   // its int8 attention (strata_kitchen_at
 KitchenFn kitchen_module() {
     static KitchenFn fn = nullptr;
     KitchenFn& tiled = kitchen_tiled;
+    KitchenTiledExFn& tiled_ex = kitchen_tiled_ex;
     static std::once_flag once;
     std::call_once(once, [] {
         namespace fs = std::filesystem;
@@ -218,6 +225,7 @@ KitchenFn kitchen_module() {
             }
             fn = reinterpret_cast<KitchenFn>(dlsym(h, "strata_kitchen_i8_gemm"));
             tiled = reinterpret_cast<KitchenFn>(dlsym(h, "strata_kitchen_i8_gemm_tiled"));
+            tiled_ex = reinterpret_cast<KitchenTiledExFn>(dlsym(h, "strata_kitchen_i8_gemm_tiled_ex"));
             kitchen_attn = reinterpret_cast<KitchenAttnFn>(dlsym(h, "strata_kitchen_attn"));
             if (fn != nullptr && tiled != nullptr) return;
             fn = nullptr;
@@ -259,46 +267,107 @@ bool kitchen_ok(sycl::queue& q) {
     }) == 1;
 }
 
-// X [T][K] into comfy-kitchen's tiles ([T / 128 rounded up][K / 128][128][128], the rows past T zero) in a buffer of
-// the GPU's own, grown as needed: its tiled product's schedule, tuned for RDNA4, takes X so.  On the RX 9060 XT
-// (2026-11-06) 4115 x 3072 x 16384 took 4.17 ms that way against 7.06 with X's rows as they are (hipBLASLt's int8
-// product 7.89), 4115 x 16384 x 3072 3.75 against 4.29 (4.02), 4115 x 3072 x 3072 0.75 against 0.80 (0.66); the copy
-// is a pass over X.
-const int8_t* kitchen_tiles(sycl::queue& q, const int8_t* X, int64_t T, int64_t K) {
-    struct Buf {
-        int8_t* p = nullptr;
-        size_t bytes = 0;
-    };
-    static std::mutex mu;
-    static std::unordered_map<sycl::device, Buf> bufs;
+// Tile X [T][K] into comfy-kitchen's [ceil(T/128)][K/128][128][128] layout (rows past T zeroed).
+void kitchen_tile_x_into(sycl::queue& q, const int8_t* X, int8_t* dst, int64_t T, int64_t K) {
     const int64_t Tp = (T + 127) / 128 * 128;
-    const size_t need = (size_t) (Tp * K);
-    int8_t* d = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        Buf& b = bufs[q.get_device()];
-        if (b.bytes < need) {
-            if (q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return nullptr;
-            q.wait();   // the products that read the old buffer
-            if (b.p != nullptr) {
-                core::graph_epoch_bump();
-                sycl::free(b.p, q);
-            }
-            b.p = sycl::malloc_device<int8_t>(need, q);
-            b.bytes = b.p != nullptr ? need : 0;
-        }
-        d = b.p;
-    }
-    if (d == nullptr) return nullptr;
-    const int64_t kt = K / 128, chunks = Tp * K / 16;   // 16 bytes a work-item
+    const int64_t kt = K / 128, chunks = Tp * K / 16;   // 16 bytes per work-item
     q.parallel_for(sycl::range<1>((size_t) chunks), [=](sycl::id<1> i) {
-        const int64_t c = (int64_t) i[0], tile = c / 1024, in = c % 1024;   // 1024 chunks a tile
+        const int64_t c = (int64_t) i[0], tile = c / 1024, in = c % 1024;   // 1024 chunks per 128x128 tile
         const int64_t rt = tile / kt, ct = tile % kt, r = rt * 128 + in / 8, col = ct * 128 + in % 8 * 16;
         sycl::uint4 v{0, 0, 0, 0};
         if (r < T) v = *reinterpret_cast<const sycl::uint4*>(X + r * K + col);
-        *reinterpret_cast<sycl::uint4*>(d + c * 16) = v;
+        *reinterpret_cast<sycl::uint4*>(dst + c * 16) = v;
     });
-    return d;
+}
+
+// Pack W [N][K] (N % 256 == 0, K % 64 == 0) into comfy-kitchen's PackedInt8B layout:
+// [N / 256][K / 64][256][64] (exact N * K bytes).  Measured on RX 9060 XT (2026-12-09): up to -43% on long-K
+// (4115x3072x16384: 4.784 -> 2.719 ms) and -55% on small T (64x3072x3072: 0.051 -> 0.023 ms), bit-exact vs row-major.
+void kitchen_pack_w_into(sycl::queue& q, const int8_t* W, int8_t* dst, int64_t N, int64_t K) {
+    const int64_t chunks = (N * K) / 16;
+    const int64_t k64 = K / 64;
+    q.parallel_for(sycl::range<1>((size_t) chunks), [=](sycl::id<1> i) {
+        const int64_t c = (int64_t) i[0];
+        const int64_t byte_pos = c * 16;
+        const int64_t row = byte_pos / K;
+        const int64_t kbyte = byte_pos - row * K;
+        const int64_t off = ((row / 256) * k64 + (kbyte / 64)) * int64_t{16384} + (row % 256) * 64 + (kbyte % 64);
+        *reinterpret_cast<sycl::uint4*>(dst + off) = *reinterpret_cast<const sycl::uint4*>(W + byte_pos);
+    });
+}
+
+// Per-queue scratch buffer holding comfy-kitchen's tiled X (owned by Runtime::queue_item, freed before the queue).
+struct KitchenTiledX {
+    sycl::queue q;
+    int8_t* p = nullptr;
+    size_t bytes = 0;
+    const int8_t* last_src = nullptr;
+    int64_t last_T = 0, last_K = 0;
+    explicit KitchenTiledX(sycl::queue& queue) : q(queue) {}
+    ~KitchenTiledX() {
+        if (p != nullptr) sycl::free(p, q);
+    }
+    KitchenTiledX(const KitchenTiledX&) = delete;
+    KitchenTiledX& operator=(const KitchenTiledX&) = delete;
+};
+
+const int8_t* kitchen_tiles(sycl::queue& q, const int8_t* X, int64_t T, int64_t K, bool reuse = false) {
+    KitchenTiledX& b = core::Runtime::of_queue(q).queue_item<KitchenTiledX>(q);
+    const int64_t Tp = (T + 127) / 128 * 128;
+    const size_t need = (size_t) (Tp * K);
+    if (reuse && b.p != nullptr && b.bytes >= need && b.last_src == X && b.last_T == T && b.last_K == K) return b.p;
+    if (b.bytes < need) {
+        if (q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return nullptr;
+        q.wait();   // wait for any earlier products reading the old buffer
+        if (b.p != nullptr) {
+            core::graph_epoch_bump();
+            sycl::free(b.p, q);
+        }
+        b.p = sycl::malloc_device<int8_t>(need, q);
+        b.bytes = b.p != nullptr ? need : 0;
+        b.last_src = nullptr;
+    }
+    if (b.p == nullptr) return nullptr;
+    kitchen_tile_x_into(q, X, b.p, T, K);
+    b.last_src = X;
+    b.last_T = T;
+    b.last_K = K;
+    return b.p;
+}
+
+// Per-queue scratch buffer holding on-the-fly PackedInt8B for long-K row-major W when `w_prepared == false`.
+// Measured on RX 9060 XT (2026-12-09): for K >= 12288 and T >= 3072, packB + b_tiled=1 beats b_tiled=0 by
+// 13%..29% (4115x3072x12288: 2.287 vs 2.625 ms; 4115x3072x16384: 3.065 vs 4.125 ms; 8230x3072x16384: 5.544 vs 7.832 ms).
+struct KitchenPackedW {
+    sycl::queue q;
+    int8_t* p = nullptr;
+    size_t bytes = 0;
+    explicit KitchenPackedW(sycl::queue& queue) : q(queue) {}
+    ~KitchenPackedW() {
+        if (p != nullptr) sycl::free(p, q);
+    }
+    KitchenPackedW(const KitchenPackedW&) = delete;
+    KitchenPackedW& operator=(const KitchenPackedW&) = delete;
+};
+
+const int8_t* kitchen_pack_w_scratch(sycl::queue& q, const int8_t* W, int64_t N, int64_t K) {
+    constexpr size_t kMaxAutoPackBytes = 64u * 1024u * 1024u;
+    const size_t need = (size_t) N * (size_t) K;
+    if (need == 0 || need > kMaxAutoPackBytes) return nullptr;
+    KitchenPackedW& b = core::Runtime::of_queue(q).queue_item<KitchenPackedW>(q);
+    if (b.bytes < need) {
+        if (q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return nullptr;
+        q.wait();
+        if (b.p != nullptr) {
+            core::graph_epoch_bump();
+            sycl::free(b.p, q);
+        }
+        b.p = sycl::malloc_device<int8_t>(need, q);
+        b.bytes = b.p != nullptr ? need : 0;
+    }
+    if (b.p == nullptr) return nullptr;
+    kitchen_pack_w_into(q, W, b.p, N, K);
+    return b.p;
 }
 #endif
 
@@ -311,8 +380,24 @@ const int8_t* kitchen_tiles(sycl::queue& q, const int8_t* X, int64_t T, int64_t 
 struct Dnnl {
     std::optional<dnnl::engine> eng;
     bool failed = false;
-    std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, bool>, dnnl::matmul> prims;
-    std::map<std::tuple<int64_t, int64_t, int64_t, int64_t>, dnnl::matmul> prims_s32;   // int32 out, no scales
+    struct I8Entry {
+        dnnl::matmul prim;
+        dnnl::memory::desc a_md;
+        dnnl::memory::desc w_md;
+        dnnl::memory::desc b_md;
+        dnnl::memory::desc y_md;
+        dnnl::memory::desc sx_md;
+        dnnl::memory::desc sw_md;
+        bool has_bias = false;
+    };
+    struct I8S32Entry {
+        dnnl::matmul prim;
+        dnnl::memory::desc a_md;
+        dnnl::memory::desc w_md;
+        dnnl::memory::desc y_md;
+    };
+    std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, bool>, std::optional<I8Entry>> prims;
+    std::map<std::tuple<int64_t, int64_t, int64_t, int64_t>, std::optional<I8S32Entry>> prims_s32;   // int32 out
     struct DenseEntry {
         dnnl::matmul prim;
         dnnl::memory::desc a_md;
@@ -384,41 +469,76 @@ bool onednn_gemm(sycl::queue& q, const int8_t* X, const float* sx, const int8_t*
                  const float* bias, uint16_t* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
     using namespace dnnl;
     if (!onednn_ok(q)) return false;
-    std::lock_guard<std::mutex> lock(g_dnnl_mu);
-    Dnnl& d = g_dnnl[q.get_device()];
-    try {
-        const memory::desc a_md({T, K}, memory::data_type::s8, memory::format_tag::ab);
-        const memory::desc w_md({K, N}, memory::data_type::s8, memory::format_tag::ba);   // W [N][K] row-major
-        const memory::desc b_md({1, N}, memory::data_type::f32, memory::format_tag::ab);
-        const memory::desc y_md({T, N}, memory::data_type::bf16, memory::dims{ldy, 1});
-        const auto key = std::make_tuple(T, N, K, ldy, bias != nullptr);
-        auto it = d.prims.find(key);
-        if (it == d.prims.end()) {
-            primitive_attr attr;
-            attr.set_deterministic(true);
-            attr.set_scales(DNNL_ARG_SRC, 3, {1, K}, memory::data_type::f32);
-            attr.set_scales_mask(DNNL_ARG_WEIGHTS, 1 << 1);
-            const auto pd = bias != nullptr ? matmul::primitive_desc(*d.eng, a_md, w_md, b_md, y_md, attr)
-                                            : matmul::primitive_desc(*d.eng, a_md, w_md, y_md, attr);
-            it = d.prims.emplace(key, matmul(pd)).first;
-        }
+    const auto key = std::make_tuple(T, N, K, ldy, bias != nullptr);
+    const sycl::device dev = q.get_device();
+    auto exec_entry = [&](const Dnnl::I8Entry& e, const engine& eng) -> bool {
         DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
-        if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+        if (!ds.s) ds.s = sycl_interop::make_stream(eng, q);
         const auto usm = sycl_interop::memory_kind::usm;
         auto mem = [&](const memory::desc& md, const void* p) {
-            return sycl_interop::make_memory(md, *d.eng, usm, const_cast<void*>(p));
+            return sycl_interop::make_memory(md, eng, usm, const_cast<void*>(p));
         };
         std::unordered_map<int, memory> args = {
-            {DNNL_ARG_SRC, mem(a_md, X)}, {DNNL_ARG_WEIGHTS, mem(w_md, W)}, {DNNL_ARG_DST, mem(y_md, Y)},
-            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC,
-             mem(memory::desc({T, 1}, memory::data_type::f32, memory::format_tag::ab), sx)},
-            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS,
-             mem(memory::desc({N}, memory::data_type::f32, memory::format_tag::a), sw)}};
-        if (bias != nullptr) args.emplace(DNNL_ARG_BIAS, mem(b_md, bias));
-        it->second.execute(*ds.s, args);
+            {DNNL_ARG_SRC, mem(e.a_md, X)},
+            {DNNL_ARG_WEIGHTS, mem(e.w_md, W)},
+            {DNNL_ARG_DST, mem(e.y_md, Y)},
+            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, mem(e.sx_md, sx)},
+            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, mem(e.sw_md, sw)},
+        };
+        if (e.has_bias) args.emplace(DNNL_ARG_BIAS, mem(e.b_md, bias));
+        e.prim.execute(*ds.s, args);
         return true;
+    };
+    std::optional<engine> eng_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_dnnl_mu);
+        Dnnl& d = g_dnnl[dev];
+        auto it = d.prims.find(key);
+        if (it != d.prims.end()) {
+            if (!it->second) return false;
+            try {
+                return exec_entry(*it->second, *d.eng);
+            } catch (const std::exception&) {
+                it->second.reset();
+                return false;
+            }
+        }
+        eng_copy = d.eng;
+    }
+    if (!eng_copy) return false;
+    namespace sx_exp = sycl::ext::oneapi::experimental;
+    if (q.ext_oneapi_get_state() == sx_exp::queue_state::recording) return false;
+    // Build primitive_desc + matmul outside g_dnnl_mu so background warm-up threads never block callers.
+    const memory::desc a_md({T, K}, memory::data_type::s8, memory::format_tag::ab);
+    const memory::desc w_md({K, N}, memory::data_type::s8, memory::format_tag::ba);   // W [N][K] row-major
+    const memory::desc b_md({1, N}, memory::data_type::f32, memory::format_tag::ab);
+    const memory::desc y_md({T, N}, memory::data_type::bf16, memory::dims{ldy, 1});
+    const memory::desc sx_md({T, 1}, memory::data_type::f32, memory::format_tag::ab);
+    const memory::desc sw_md({N}, memory::data_type::f32, memory::format_tag::a);
+    std::optional<Dnnl::I8Entry> built;
+    try {
+        primitive_attr attr;
+        attr.set_deterministic(true);
+        attr.set_scales(DNNL_ARG_SRC, 3, {1, K}, memory::data_type::f32);
+        attr.set_scales_mask(DNNL_ARG_WEIGHTS, 1 << 1);
+        const auto pd = bias != nullptr ? matmul::primitive_desc(*eng_copy, a_md, w_md, b_md, y_md, attr)
+                                        : matmul::primitive_desc(*eng_copy, a_md, w_md, y_md, attr);
+        if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) {
+            built.emplace(Dnnl::I8Entry{matmul(pd), a_md, w_md, b_md, y_md, sx_md, sw_md, bias != nullptr});
+        }
     } catch (const std::exception&) {
-        d.failed = true;   // the product refused: the library's from here on
+        built.reset();
+    }
+    std::lock_guard<std::mutex> lock(g_dnnl_mu);
+    Dnnl& d = g_dnnl[dev];
+    if (d.prims.size() >= 512) d.prims.clear();
+    auto [it, inserted] = d.prims.try_emplace(key, std::move(built));
+    (void) inserted;
+    if (!it->second) return false;
+    try {
+        return exec_entry(*it->second, *d.eng);
+    } catch (const std::exception&) {
+        it->second.reset();
         return false;
     }
 }
@@ -428,30 +548,63 @@ bool onednn_gemm_s32(sycl::queue& q, const int8_t* X, const int8_t* W, int32_t* 
                      int64_t ldy) {
     using namespace dnnl;
     if (!onednn_ok(q)) return false;
-    std::lock_guard<std::mutex> lock(g_dnnl_mu);
-    Dnnl& d = g_dnnl[q.get_device()];
-    try {
-        const memory::desc a_md({T, K}, memory::data_type::s8, memory::format_tag::ab);
-        const memory::desc w_md({K, N}, memory::data_type::s8, memory::format_tag::ba);
-        const memory::desc y_md({T, N}, memory::data_type::s32, memory::dims{ldy, 1});
-        const auto key = std::make_tuple(T, N, K, ldy);
-        auto it = d.prims_s32.find(key);
-        if (it == d.prims_s32.end()) {
-            primitive_attr attr;
-            attr.set_deterministic(true);
-            it = d.prims_s32.emplace(key, matmul(matmul::primitive_desc(*d.eng, a_md, w_md, y_md, attr))).first;
-        }
+    const auto key = std::make_tuple(T, N, K, ldy);
+    const sycl::device dev = q.get_device();
+    auto exec_entry = [&](const Dnnl::I8S32Entry& e, const engine& eng) -> bool {
         DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
-        if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+        if (!ds.s) ds.s = sycl_interop::make_stream(eng, q);
         const auto usm = sycl_interop::memory_kind::usm;
         auto mem = [&](const memory::desc& md, const void* p) {
-            return sycl_interop::make_memory(md, *d.eng, usm, const_cast<void*>(p));
+            return sycl_interop::make_memory(md, eng, usm, const_cast<void*>(p));
         };
-        it->second.execute(*ds.s, {{DNNL_ARG_SRC, mem(a_md, X)}, {DNNL_ARG_WEIGHTS, mem(w_md, W)},
-                                   {DNNL_ARG_DST, mem(y_md, Y)}});
+        e.prim.execute(*ds.s, {{DNNL_ARG_SRC, mem(e.a_md, X)},
+                               {DNNL_ARG_WEIGHTS, mem(e.w_md, W)},
+                               {DNNL_ARG_DST, mem(e.y_md, Y)}});
         return true;
+    };
+    std::optional<engine> eng_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_dnnl_mu);
+        Dnnl& d = g_dnnl[dev];
+        auto it = d.prims_s32.find(key);
+        if (it != d.prims_s32.end()) {
+            if (!it->second) return false;
+            try {
+                return exec_entry(*it->second, *d.eng);
+            } catch (const std::exception&) {
+                it->second.reset();
+                return false;
+            }
+        }
+        eng_copy = d.eng;
+    }
+    if (!eng_copy) return false;
+    namespace sx_exp = sycl::ext::oneapi::experimental;
+    if (q.ext_oneapi_get_state() == sx_exp::queue_state::recording) return false;
+    const memory::desc a_md({T, K}, memory::data_type::s8, memory::format_tag::ab);
+    const memory::desc w_md({K, N}, memory::data_type::s8, memory::format_tag::ba);
+    const memory::desc y_md({T, N}, memory::data_type::s32, memory::dims{ldy, 1});
+    std::optional<Dnnl::I8S32Entry> built;
+    try {
+        primitive_attr attr;
+        attr.set_deterministic(true);
+        const matmul::primitive_desc pd(*eng_copy, a_md, w_md, y_md, attr);
+        if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) {
+            built.emplace(Dnnl::I8S32Entry{matmul(pd), a_md, w_md, y_md});
+        }
     } catch (const std::exception&) {
-        d.failed = true;
+        built.reset();
+    }
+    std::lock_guard<std::mutex> lock(g_dnnl_mu);
+    Dnnl& d = g_dnnl[dev];
+    if (d.prims_s32.size() >= 512) d.prims_s32.clear();
+    auto [it, inserted] = d.prims_s32.try_emplace(key, std::move(built));
+    (void) inserted;
+    if (!it->second) return false;
+    try {
+        return exec_entry(*it->second, *d.eng);
+    } catch (const std::exception&) {
+        it->second.reset();
         return false;
     }
 }
@@ -654,51 +807,262 @@ bool hip_kitchen::attn(sycl::queue& q, const uint16_t* q16, const uint16_t* k16,
 }
 #endif
 
-bool i8_gemm_ok(void* stream) {
+I8GemmCaps i8_gemm_caps(void* stream) {
+    I8GemmCaps c;
     [[maybe_unused]] sycl::queue& q = core::Runtime::get().stream(stream);
 #if STRATA_CUTLASS
-    if (cutlass_of(q).any()) return true;
+    if (cutlass_of(q).any()) {
+        c.ok = true;
+        c.min_rows = cutlass_i8::kMinRows;
+        c.align_k = cutlass_i8::kAlignK;
+        c.align_n = cutlass_i8::kAlignN;
+        return c;
+    }
 #endif
 #if STRATA_ONEDNN_I8
-    if (onednn_ok(q)) return true;
+    if (onednn_ok(q)) {
+        c.ok = true;
+        c.min_rows = 1;
+        c.align_k = 1;
+        c.align_n = 1;
+        return c;
+    }
 #endif
 #if STRATA_HIP_KITCHEN
-    if (kitchen_ok(q)) return true;
+    if (kitchen_ok(q)) {
+        c.ok = true;
+        c.min_rows = 1;
+        c.align_k = 16;
+        c.align_n = 1;
+        c.a_tile_m = 128;
+        c.a_tile_k = 128;
+        if (kitchen_tiled_ex != nullptr) {
+            c.b_tile_n = 256;
+            c.b_tile_k = 64;
+        }
+        return c;
+    }
+#endif
+    return c;
+}
+
+bool i8_gemm_ok(void* stream) { return i8_gemm_caps(stream).ok; }
+
+bool i8_gemm_takes(int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream) {
+    if (T <= 0 || N <= 0) return true;
+    if (ldy <= 0) ldy = N;
+    const I8GemmCaps c = i8_gemm_caps(stream);
+    if (!c.ok || K <= 0 || ldy < N) return false;
+    return T >= c.min_rows && (K % c.align_k) == 0 && (N % c.align_n) == 0 && (ldy % c.align_n) == 0;
+}
+
+size_t i8_gemm_prepare_x_bytes(int64_t T, int64_t K, void* stream) {
+    const I8GemmCaps c = i8_gemm_caps(stream);
+    if (!c.ok || c.a_tile_m <= 0 || c.a_tile_k <= 0 || T <= 0 || K <= 0 || (K % c.a_tile_k) != 0) return 0;
+    const int64_t Tp = (T + c.a_tile_m - 1) / c.a_tile_m * c.a_tile_m;
+    return (size_t) (Tp * K);
+}
+
+const int8_t* i8_gemm_prepare_x(const int8_t* X, [[maybe_unused]] int8_t* dst, size_t dst_bytes, int64_t T, int64_t K,
+                                void* stream) {
+    const size_t need = i8_gemm_prepare_x_bytes(T, K, stream);
+    if (need == 0) return X;
+    if (dst == nullptr || dst_bytes < need) return nullptr;
+#if STRATA_HIP_KITCHEN
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    if (kitchen_ok(q)) {
+        kitchen_tile_x_into(q, X, dst, T, K);
+        if (!stream) q.wait();
+        return dst;
+    }
+#endif
+    return X;
+}
+
+const int8_t* i8_gemm_prepare_x_scratch(const int8_t* X, int64_t T, int64_t K, [[maybe_unused]] bool reuse,
+                                        bool& x_prepared, void* stream) {
+    x_prepared = false;
+    if (i8_gemm_prepare_x_bytes(T, K, stream) == 0) return X;
+#if STRATA_HIP_KITCHEN
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    if (kitchen_ok(q)) {
+        const int8_t* xt = kitchen_tiles(q, X, T, K, reuse);
+        if (xt != nullptr) {
+            if (!stream) q.wait();
+            x_prepared = true;
+            return xt;
+        }
+    }
+#endif
+    return X;
+}
+
+bool i8_gemm_can_pack_w(int64_t N, int64_t K, void* stream) {
+    const I8GemmCaps c = i8_gemm_caps(stream);
+    if (!c.ok || c.b_tile_n <= 0 || c.b_tile_k <= 0 || N <= 0 || K <= 0) return false;
+    const int64_t req_k = c.a_tile_k > c.b_tile_k ? c.a_tile_k : c.b_tile_k;
+    return (N % c.b_tile_n) == 0 && (K % req_k) == 0;
+}
+
+bool i8_gemm_pack_w([[maybe_unused]] const int8_t* W, [[maybe_unused]] int8_t* dst, int64_t N, int64_t K,
+                    void* stream) {
+    if (W == nullptr || dst == nullptr || W == dst || !i8_gemm_can_pack_w(N, K, stream)) return false;
+#if STRATA_HIP_KITCHEN
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    if (kitchen_ok(q)) {
+        kitchen_pack_w_into(q, W, dst, N, K);
+        if (!stream) q.wait();
+        return true;
+    }
 #endif
     return false;
 }
 
-bool i8_gemm_bf16([[maybe_unused]] const int8_t* X, [[maybe_unused]] const float* sx, [[maybe_unused]] const int8_t* W,
-                  [[maybe_unused]] const float* sw, [[maybe_unused]] const float* bias, [[maybe_unused]] uint16_t* Y,
-                  int64_t T, int64_t N, [[maybe_unused]] int64_t K, int64_t ldy, void* stream) {
+bool i8_gemm_bf16_ex([[maybe_unused]] const int8_t* X, [[maybe_unused]] const float* sx,
+                     [[maybe_unused]] const int8_t* W, [[maybe_unused]] const float* sw,
+                     [[maybe_unused]] const float* bias, [[maybe_unused]] uint16_t* Y, int64_t T, int64_t N,
+                     [[maybe_unused]] int64_t K, int64_t ldy, [[maybe_unused]] bool x_prepared,
+                     [[maybe_unused]] bool w_prepared, void* stream) {
     if (T <= 0 || N <= 0) return true;
     [[maybe_unused]] sycl::queue& q = core::Runtime::get().stream(stream);
     if (ldy <= 0) ldy = N;
 #if STRATA_CUTLASS
-    if (cutlass_gemm(q, cutlass_i8::Problem{X, W, sx, sw, bias, Y, T, N, K, ldy})) {
+    if (!x_prepared && !w_prepared && cutlass_gemm(q, cutlass_i8::Problem{X, W, sx, sw, bias, Y, T, N, K, ldy, 0})) {
         if (!stream) q.wait();
         return true;
     }
 #endif
 #if STRATA_ONEDNN_I8
-    if (onednn_gemm(q, X, sx, W, sw, bias, Y, T, N, K, ldy)) {
+    if (!x_prepared && !w_prepared && onednn_gemm(q, X, sx, W, sw, bias, Y, T, N, K, ldy)) {
         if (!stream) q.wait();
         return true;
     }
 #endif
 #if STRATA_HIP_KITCHEN
-    // its kernels read rows 16 bytes at a time; X in its tiles where K takes them
+    // its kernels read rows 16 bytes at a time; X in its tiles where K takes them, optional PackedInt8B where W is packed
     if (K % 16 == 0 && kitchen_ok(q)) {
         void* s = sycl::get_native<sycl::backend::ext_oneapi_hip>(q);
-        const int8_t* xt = K % 128 == 0 ? kitchen_tiles(q, X, T, K) : nullptr;
-        if (xt != nullptr ? kitchen_tiled(xt, W, Y, sx, sw, bias, T, N, K, ldy, s) == 0
-                          : kitchen_module()(X, W, Y, sx, sw, bias, T, N, K, ldy, s) == 0) {
+        if (w_prepared) {
+            if (kitchen_tiled_ex == nullptr || K % 128 != 0 || N % 256 != 0) return false;
+            const int8_t* xt = x_prepared ? X : kitchen_tiles(q, X, T, K, false);
+            if (xt == nullptr) return false;
+            if (kitchen_tiled_ex(xt, W, Y, sx, sw, bias, T, N, K, ldy, 1, s) == 0) {
+                if (!stream) q.wait();
+                return true;
+            }
+            return false;
+        }
+        if (x_prepared) {
+            if (K % 128 != 0) return false;
+            const int8_t* wp = nullptr;
+            if (kitchen_tiled_ex != nullptr && T >= 3072 && K >= 12288 && (N % 256) == 0)
+                wp = kitchen_pack_w_scratch(q, W, N, K);
+            const int rc = wp != nullptr ? kitchen_tiled_ex(X, wp, Y, sx, sw, bias, T, N, K, ldy, 1, s)
+                                         : (kitchen_tiled_ex != nullptr
+                                                ? kitchen_tiled_ex(X, W, Y, sx, sw, bias, T, N, K, ldy, 0, s)
+                                                : kitchen_tiled(X, W, Y, sx, sw, bias, T, N, K, ldy, s));
+            if (rc == 0) {
+                if (!stream) q.wait();
+                return true;
+            }
+            return false;
+        }
+        const int8_t* xt = K % 128 == 0 ? kitchen_tiles(q, X, T, K, false) : nullptr;
+        const int8_t* wp = (xt != nullptr && kitchen_tiled_ex != nullptr && T >= 3072 && K >= 12288 && (N % 256) == 0)
+                               ? kitchen_pack_w_scratch(q, W, N, K)
+                               : nullptr;
+        const int rc = wp != nullptr ? kitchen_tiled_ex(xt, wp, Y, sx, sw, bias, T, N, K, ldy, 1, s)
+                                     : (xt != nullptr
+                                            ? (kitchen_tiled_ex != nullptr
+                                                   ? kitchen_tiled_ex(xt, W, Y, sx, sw, bias, T, N, K, ldy, 0, s)
+                                                   : kitchen_tiled(xt, W, Y, sx, sw, bias, T, N, K, ldy, s))
+                                            : kitchen_module()(X, W, Y, sx, sw, bias, T, N, K, ldy, s));
+        if (rc == 0) {
             if (!stream) q.wait();
             return true;
         }
     }
 #endif
     return false;
+}
+
+bool i8_gemm_bf16(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, uint16_t* Y,
+                  int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream) {
+    return i8_gemm_bf16_ex(X, sx, W, sw, bias, Y, T, N, K, ldy, false, false, stream);
+}
+
+void onednn_i8_warm_async([[maybe_unused]] const std::vector<I8WarmShape>& shapes,
+                          [[maybe_unused]] const std::vector<int64_t>& rows, [[maybe_unused]] void* stream) {
+#if STRATA_ONEDNN_I8
+    if (shapes.empty() || rows.empty()) return;
+    if (!onednn_dense_ok(stream)) return;
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    std::optional<dnnl::engine> eng_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_dnnl_mu);
+        eng_copy = g_dnnl[q.get_device()].eng;
+    }
+    if (!eng_copy) return;
+    struct Job {
+        int64_t T, N, K;
+        bool bias;
+    };
+    std::vector<Job> jobs;
+    jobs.reserve(shapes.size() * rows.size());
+    for (const I8WarmShape& s : shapes) {
+        if (s.N <= 0 || s.K <= 0) continue;
+        for (int64_t T : rows) {
+            if (T <= 0) continue;
+            jobs.push_back({T, s.N, s.K, s.bias});
+        }
+    }
+    if (jobs.empty()) return;
+    dnnl::engine eng = *eng_copy;
+    std::lock_guard<std::mutex> lk(g_dnnl_warm.mu);
+    g_dnnl_warm.threads.emplace_back([eng = std::move(eng), jobs = std::move(jobs)]() mutable {
+        using namespace dnnl;
+        auto build_one = [&](const Job& j) {
+            try {
+                const memory::desc a_md({j.T, j.K}, memory::data_type::s8, memory::format_tag::ab);
+                const memory::desc w_md({j.K, j.N}, memory::data_type::s8, memory::format_tag::ba);
+                const memory::desc b_md({1, j.N}, memory::data_type::f32, memory::format_tag::ab);
+                const memory::desc y_md({j.T, j.N}, memory::data_type::bf16, memory::dims{j.N, 1});
+                primitive_attr attr;
+                attr.set_deterministic(true);
+                attr.set_scales(DNNL_ARG_SRC, 3, {1, j.K}, memory::data_type::f32);
+                attr.set_scales_mask(DNNL_ARG_WEIGHTS, 1 << 1);
+                const auto pd = j.bias ? matmul::primitive_desc(eng, a_md, w_md, b_md, y_md, attr)
+                                       : matmul::primitive_desc(eng, a_md, w_md, y_md, attr);
+                if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) {
+                    const matmul prim(pd);
+                    (void) prim;
+                }
+            } catch (const std::exception& e) {
+                (void) e;
+            }
+        };
+        build_one(jobs[0]);
+        if (jobs.size() <= 1) return;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n_threads = std::min<size_t>(std::max<size_t>(1, std::min<unsigned>(hw > 0 ? hw : 1, 4u)),
+                                                  jobs.size() - 1);
+        std::atomic<size_t> next{1};
+        std::vector<std::thread> helpers;
+        helpers.reserve(n_threads > 0 ? n_threads - 1 : 0);
+        auto worker = [&] {
+            for (;;) {
+                const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= jobs.size()) break;
+                build_one(jobs[i]);
+            }
+        };
+        for (size_t t = 1; t < n_threads; ++t) helpers.emplace_back(worker);
+        worker();
+        for (std::thread& h : helpers) {
+            if (h.joinable()) h.join();
+        }
+    });
+#endif
 }
 
 bool i8_gemm_s32_ok([[maybe_unused]] void* stream) {

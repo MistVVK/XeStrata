@@ -14,14 +14,18 @@ struct Problem {
     const float *sx, *sw, *bias;
     uint16_t* y;
     int64_t T, N, K, ldy;
+    int sm_count = 0;   // runtime CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT (0: conservative fallback)
 };
 
-/// The fewest rows a product takes the kernels at (see params): below, cuBLAS (RTX 4070, 2026-11-06: 300 x 3072 x 3072
-/// in 0.077 ms against its 0.051 with the larger tiles; 1024 rows in 0.109 against 0.152 with the smaller).
-constexpr int64_t kMinRows = 1024;
-/// The kernels: strata_i8_gemm_bf16_<k> for k below this, and strata_i8_gemm_sizes, which writes each one's local
-/// memory and parameters' sizes as the device compile has them (2 k and 2 k + 1).
-constexpr int kKernels = 2;
+/// Smallest row count accepted by the CUTLASS kernels (`Tiny` 64x128x64 tile covers 64..1023 rows without falling
+/// back to cuBLAS int32 + separate scale kernel).
+constexpr int64_t kMinRows = 64;
+/// Required alignments for K (`kAlignA/B = 16`) and N / ldy (`kAlignC = 8` BF16 elements = 16 bytes).
+constexpr int64_t kAlignK = 16;
+constexpr int64_t kAlignN = 8;
+/// The kernels: strata_i8_gemm_bf16_<k> for k below this (0: Large 128x256, 1: Small 128x128, 2: Tiny 64x128), and
+/// strata_i8_gemm_sizes, which writes each one's local memory and parameters' sizes as the device compile has them.
+constexpr int kKernels = 3;
 
 struct Launch {
     int kernel;                        // which of the kernels
@@ -30,9 +34,9 @@ struct Launch {
     alignas(16) unsigned char params[1024];
 };
 
-/// The launch for `p` (Y = (X . W^T) * sx[t] * sw[n] + bias[n], BF16): the kernel for its shape and its parameters;
-/// false where no kernel takes the shape (T at least kMinRows, K a multiple of 16, N and ldy of 8).
-bool params(const Problem& p, Launch& out);
+/// The launch for `p` (Y = (X . W^T) * sx[t] * sw[n] + bias[n], BF16): chooses among loaded kernels (`avail_mask`,
+/// bit k = kernel k available) using `p.sm_count`; false where no loaded kernel takes the shape.
+bool params(const Problem& p, Launch& out, unsigned avail_mask = (1u << kKernels) - 1u);
 /// What strata_i8_gemm_sizes writes, as the host compile has it.
 void sizes(unsigned* out);
 

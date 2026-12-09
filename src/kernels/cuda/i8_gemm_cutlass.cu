@@ -33,21 +33,19 @@ namespace {
 using namespace cute;
 namespace tb = cutlass::epilogue::threadblock;
 
-// The shapes, by the product's rows: 128 x 256 tiles, three stages (72 KiB of local memory a work-group) for most;
-// 128 x 128 tiles, four stages (64 KiB) below 2048 rows, where the larger tiles leave more of the GPU idle.  Warps of
-// 64 x 64, K 64 a step; sm_80 on give a work-group 99 KiB or more.  On the RTX 4070 (2026-11-06), against cuBLAS's
-// int8 product (int32 sums out, twice the bytes for the readers): 4115 x 3072 x 3072 in 0.388 ms (0.41), x 16384 x
-// 3072 in 1.92 (1.99), x 3072 x 16384 in 1.80 (1.84), 8230 x 3072 x 16384 in 3.44 (3.70); 1024 x 3072 x 3072 with the
-// smaller tiles in 0.109 (0.152; 0.119 with the larger).  256 x 128 tiles were as fast or slower.  The work-groups go
-// eight tiles of rows at a time across the columns (the swizzle), so that neighbours share W's tiles in the L2 cache:
-// in X's order 8230 x 3072 x 16384 took 6.0 ms against cuBLAS's 3.6.
-using Warp = cutlass::gemm::GemmShape<64, 64, 64>;
+// Three tile shapes selected from runtime SM count (`Problem::sm_count`):
+// - Large (kernel 0): 128x256x64, 3 stages (72 KiB smem), Warp 64x64x64 — high throughput when grid fills >= 4 waves.
+// - Small (kernel 1): 128x128x64, 4 stages (64 KiB smem), Warp 64x64x64 — medium grids (T >= 512, >= 2 waves).
+// - Tiny  (kernel 2):  64x128x64, 4 stages (48 KiB smem), Warp 32x64x64 — small/medium T (64..1023) and narrow grids,
+//   avoiding fallback to cuBLAS int32 + separate scale kernel while keeping 2+ CTAs/SM occupancy on sm_80+.
+// Measured on RTX 4070 (sm_89, 46 SMs) in Phase 0 (2026-12-09): Large reaches ~233 TOPS on 4115x16384x3072 (1.778 ms),
+// while Small at T=1024 reaches ~198 TOPS and T<1024 previously fell back to cuBLAS int32 + scale (+31.6% at 512x12288).
 using Mma = cutlass::gemm::GemmShape<16, 8, 32>;
 constexpr int kAlignC = 8;   // 16 bytes of BF16
-constexpr int kSmallRows = 2048;
 
-template <int TM, int TN, int Stages> struct Shape {
+template <int TM, int TN, int WM, int WN, int Stages> struct Shape {
     using Tile = cutlass::gemm::GemmShape<TM, TN, 64>;
+    using Warp = cutlass::gemm::GemmShape<WM, WN, 64>;
     using Map = tb::OutputTileThreadLayout<Tile, Warp, cutlass::bfloat16_t, kAlignC, 1>;
     using Accum = tb::VisitorAccFetch;
     using RowScale = tb::VisitorColBroadcast<Map, float, Stride<_1, _0, int32_t>>;   // sx[t]: one a row of Y
@@ -67,8 +65,9 @@ template <int TM, int TN, int Stages> struct Shape {
         cutlass::arch::Sm80, Tile, Warp, Mma, Evt, cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>,
         Stages, cutlass::arch::OpMultiplyAddSaturate, 1>::GemmKernel;
 };
-using Large = Shape<128, 256, 3>;   // kernel 0
-using Small = Shape<128, 128, 4>;   // kernel 1
+using Large = Shape<128, 256, 64, 64, 3>;   // kernel 0
+using Small = Shape<128, 128, 64, 64, 4>;   // kernel 1
+using Tiny = Shape<64, 128, 32, 64, 4>;     // kernel 2
 
 }  // namespace
 
@@ -90,6 +89,8 @@ extern "C" __global__ void strata_i8_gemm_sizes(unsigned* out) {
     out[1] = (unsigned) sizeof(typename Large::Kernel::Params);
     out[2] = (unsigned) sizeof(typename Small::Kernel::SharedStorage);
     out[3] = (unsigned) sizeof(typename Small::Kernel::Params);
+    out[4] = (unsigned) sizeof(typename Tiny::Kernel::SharedStorage);
+    out[5] = (unsigned) sizeof(typename Tiny::Kernel::Params);
 }
 
 extern "C" __global__ void __launch_bounds__(Large::Kernel::kThreadCount)
@@ -100,6 +101,11 @@ strata_i8_gemm_bf16_0(typename Large::Kernel::Params params) {
 extern "C" __global__ void __launch_bounds__(Small::Kernel::kThreadCount)
 strata_i8_gemm_bf16_1(typename Small::Kernel::Params params) {
     run<typename Small::Kernel>(params);
+}
+
+extern "C" __global__ void __launch_bounds__(Tiny::Kernel::kThreadCount)
+strata_i8_gemm_bf16_2(typename Tiny::Kernel::Params params) {
+    run<typename Tiny::Kernel>(params);
 }
 
 #else
@@ -139,13 +145,36 @@ template <class S> bool fill(const Problem& p, Launch& out) {
     __builtin_memcpy(out.params, &kp, sizeof kp);
     return true;
 }
+
+bool fill_by_id(int id, const Problem& p, Launch& out) {
+    out.kernel = id;
+    if (id == 0) return fill<Large>(p, out);
+    if (id == 1) return fill<Small>(p, out);
+    return fill<Tiny>(p, out);
+}
 }  // namespace
 
-bool params(const Problem& p, Launch& out) {
-    // fewer rows than a few tiles' leave much of the GPU idle, where cuBLAS's smaller tiles do better
-    if (p.T < kMinRows || p.K % 16 != 0 || p.N % kAlignC != 0 || p.ldy % kAlignC != 0) return false;
-    out.kernel = p.T < kSmallRows ? 1 : 0;
-    return out.kernel == 1 ? fill<Small>(p, out) : fill<Large>(p, out);
+bool params(const Problem& p, Launch& out, unsigned avail_mask) {
+    if (p.T < kMinRows || p.K % kAlignK != 0 || p.N % kAlignN != 0 || p.ldy % kAlignN != 0 || avail_mask == 0u)
+        return false;
+    const int64_t sm = p.sm_count > 0 ? (int64_t) p.sm_count : 32;
+    const int64_t large_ctas = ((p.T + 127) / 128) * ((p.N + 255) / 256);
+    const int64_t small_ctas = ((p.T + 127) / 128) * ((p.N + 127) / 128);
+    // Choose preferred kernel from runtime SM count, falling back to smaller-smem tiles if a kernel was not loaded.
+    int order[3] = {2, 1, 0};
+    if (p.T >= 1024 && large_ctas >= 4 * sm) {
+        order[0] = 0;
+        order[1] = 1;
+        order[2] = 2;
+    } else if (p.T >= 512 && small_ctas >= 2 * sm) {
+        order[0] = 1;
+        order[1] = 2;
+        order[2] = 0;
+    }
+    for (int id : order) {
+        if ((avail_mask & (1u << id)) != 0u && fill_by_id(id, p, out)) return true;
+    }
+    return false;
 }
 
 void sizes(unsigned* out) {
@@ -153,6 +182,8 @@ void sizes(unsigned* out) {
     out[1] = (unsigned) sizeof(typename Large::Kernel::Params);
     out[2] = (unsigned) sizeof(typename Small::Kernel::SharedStorage);
     out[3] = (unsigned) sizeof(typename Small::Kernel::Params);
+    out[4] = (unsigned) sizeof(typename Tiny::Kernel::SharedStorage);
+    out[5] = (unsigned) sizeof(typename Tiny::Kernel::Params);
 }
 
 }  // namespace strata::kernels::cutlass_i8

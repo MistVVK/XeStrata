@@ -11,19 +11,79 @@
 // row kernel (1024 x 1024, 8 steps), so the dense int8 path uses W8A8 instead.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace strata::kernels {
 
+/// Runtime capabilities of `stream`'s fused int8->BF16 GEMM backend.
+/// Zero tile fields mean the backend consumes row-major operands directly without a layout transform.
+struct I8GemmCaps {
+    bool ok = false;        // i8_gemm_bf16 has a kernel on this device
+    int64_t min_rows = 1;   // smallest T accepted by the fused kernel
+    int64_t align_k = 1;    // required K alignment
+    int64_t align_n = 1;    // required N and ldy alignment
+    int64_t a_tile_m = 0;   // prepared A tile rows (e.g. 128 on tiled-A backends; 0 = row-major)
+    int64_t a_tile_k = 0;   // prepared A tile cols (e.g. 128; 0 = row-major)
+    int64_t b_tile_n = 0;   // prepared B tile rows (e.g. 256 for PackedInt8B; 0 = row-major)
+    int64_t b_tile_k = 0;   // prepared B tile cols (e.g. 64 for PackedInt8B; 0 = row-major)
+};
+
+/// Runtime capability report for `stream`'s fused int8->BF16 GEMM backend.
+I8GemmCaps i8_gemm_caps(void* stream);
+
 /// Whether `stream`'s GPU has a kernel for it (NVIDIA's from sm_80 on, where the build carries CUTLASS's).
 bool i8_gemm_ok(void* stream);
 
+/// Whether `i8_gemm_bf16` accepts `(T, N, K, ldy)` on `stream` without launching the kernel.
+bool i8_gemm_takes(int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream);
+
+/// Byte size of a device buffer holding prepared A (`X [T][K]`) on `stream` (0 when no transform is used or K is
+/// unaligned to `a_tile_k`).
+size_t i8_gemm_prepare_x_bytes(int64_t T, int64_t K, void* stream);
+
+/// Prepares `X [T][K]` (int8 row-major) into `dst` (at least `i8_gemm_prepare_x_bytes(T, K, stream)` bytes) for reuse
+/// across multiple `i8_gemm_bf16_ex(..., x_prepared=true, ...)` calls on `stream`.
+/// Returns `dst` if transformed, `X` if no transform applies, or nullptr if `dst` is too small.
+const int8_t* i8_gemm_prepare_x(const int8_t* X, int8_t* dst, size_t dst_bytes, int64_t T, int64_t K, void* stream);
+
+/// Prepares `X [T][K]` into a per-queue internal scratch buffer and returns the prepared pointer (`x_prepared` set to
+/// true), or returns `X` (`x_prepared` false) when no transform applies or scratch cannot be grown (e.g. graph
+/// recording).  When `reuse` is true and the queue's last prepared buffer already matches `(X, T, K)`, skips the copy
+/// and returns that buffer directly.
+const int8_t* i8_gemm_prepare_x_scratch(const int8_t* X, int64_t T, int64_t K, bool reuse, bool& x_prepared,
+                                        void* stream);
+
+/// Whether `W [N][K]` can be packed into `stream`'s prepared B layout (`b_tile_n / b_tile_k`, exact `N * K` bytes).
+bool i8_gemm_can_pack_w(int64_t N, int64_t K, void* stream);
+
+/// Packs `W [N][K]` (int8 row-major) into `dst` (`N * K` bytes, must not alias `W`) in `stream`'s prepared B layout
+/// (`[N/b_tile_n][K/b_tile_k][b_tile_n][b_tile_k]`).  Returns false (nothing written) when unsupported or unaligned.
+bool i8_gemm_pack_w(const int8_t* W, int8_t* dst, int64_t N, int64_t K, void* stream);
+
 /// Y [T][N] (BF16, row stride ldy, 0: N) = (X [T][K] . W [N][K]^T) * sx[t] * sw[n] + bias[n] (null: none), X and W
-/// int8 row-major; false (nothing written) where no kernel takes the product (i8_gemm_ok, or its shape: CUTLASS's
-/// takes at least 1024 rows, K a multiple of 16 and N and ldy of 8), for the caller's library product.
+/// int8 row-major; false (nothing written) where no kernel takes the product, for the caller's library product.
 bool i8_gemm_bf16(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, uint16_t* Y,
                  int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream);
+
+/// Extended form of `i8_gemm_bf16` accepting pre-prepared `X` (`x_prepared`) and/or `W` (`w_prepared`).
+/// Returns false (nothing written) if the device or shape does not support the requested layout.
+bool i8_gemm_bf16_ex(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias,
+                     uint16_t* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, bool x_prepared, bool w_prepared,
+                     void* stream);
+
+/// One row-scaled INT8->BF16 GEMM shape to pre-compile on backends with runtime JIT (oneDNN).
+struct I8WarmShape {
+    int64_t N = 0;
+    int64_t K = 0;
+    bool bias = false;
+};
+
+/// Pre-compiles row-scaled INT8->BF16 kernels for `shapes` x `rows` on background CPU threads (zero VRAM / GPU exec)
+/// so first-use shapes avoid synchronous JIT stalls.  No-op on backends without runtime JIT.
+void onednn_i8_warm_async(const std::vector<I8WarmShape>& shapes, const std::vector<int64_t>& rows,
+                          void* stream = nullptr);
 
 /// Y [T][N] (int32 sums, row stride ldy, 0: N) = X [T][K] . W [N][K]^T through oneDNN, where its GPU engine takes
 /// `stream`'s GPU (Intel's): the int8 product prefill::Gemm::i8 takes where oneMath has none (the free mode); false
