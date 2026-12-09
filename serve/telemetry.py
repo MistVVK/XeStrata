@@ -9,7 +9,9 @@ A background thread samples once a second and keeps the last 60 readings of each
   package is needed.  An NVIDIA GPU (the contrib build): NVIDIA's NVML library (libnvidia-ml.so.1, nvml.dll on
   Windows, installed with the driver) through ctypes: load, VRAM, temperature, power, PCIe link and throughput.
   Windows has no sysfs: any other GPU there is read as Task Manager reads it, load and VRAM in use from the
-  performance counters, name, address, VRAM and temperature from the kernel's graphics interface (_WinGpu).
+  performance counters, name, address, VRAM and temperature from the kernel's graphics interface (_WinGpu); an Intel
+  card's power, PCIe link and VRAM size from Level Zero's sysman (ze_loader.dll, _ZesWin).
+`python -m serve.telemetry` prints what each source gives on this machine (a report when a reading is missing).
 - CPU, RAM, disk: `psutil` when it is installed (setup installs it); without it the CPU and RAM readings fall back to
   Linux /proc and the disk rate is absent.
 Anything that cannot be read is None; nothing here can stop the server.
@@ -588,6 +590,12 @@ class _KmtRegistry(ctypes.Structure):             # D3DKMT_ADAPTERREGISTRYINFO
                 ("DacType", ctypes.c_wchar * 260), ("ChipType", ctypes.c_wchar * 260)]
 
 
+class _KmtDeviceIds(ctypes.Structure):            # D3DKMT_QUERY_DEVICE_IDS (D3DKMT_DEVICE_IDS inside)
+    _fields_ = [("PhysicalAdapterIndex", ctypes.c_uint32), ("VendorID", ctypes.c_uint32), ("DeviceID", ctypes.c_uint32),
+                ("SubVendorID", ctypes.c_uint32), ("SubSystemID", ctypes.c_uint32), ("RevisionID", ctypes.c_uint32),
+                ("BusType", ctypes.c_uint32)]
+
+
 class _KmtPerf(ctypes.Structure):                 # D3DKMT_ADAPTER_PERFDATA
     _fields_ = [("PhysicalAdapterIndex", ctypes.c_uint32), ("MemoryFrequency", ctypes.c_uint64),
                 ("MaxMemoryFrequency", ctypes.c_uint64), ("MaxMemoryFrequencyOC", ctypes.c_uint64),
@@ -596,7 +604,7 @@ class _KmtPerf(ctypes.Structure):                 # D3DKMT_ADAPTER_PERFDATA
 
 
 # KMTQUERYADAPTERINFOTYPE (d3dkmthk.h)
-KMT_SEGMENT_SIZE, KMT_ADDRESS, KMT_REGISTRY, KMT_PERF, KMT_WDDM_2_7_CAPS = 3, 6, 8, 62, 70
+KMT_SEGMENT_SIZE, KMT_ADDRESS, KMT_REGISTRY, KMT_DEVICE_IDS, KMT_PERF, KMT_WDDM_2_7_CAPS = 3, 6, 8, 31, 62, 70
 # D3DKMT_WDDM_2_7_CAPS (d3dkmdt.h), one UINT of bits
 HWSCH_SUPPORTED, HWSCH_ENABLED, HWSCH_ENABLED_BY_DEFAULT = 1, 2, 4
 
@@ -633,10 +641,292 @@ def _kmt_adapters():
             continue
         _kmt_query(gdi, a.hAdapter, KMT_SEGMENT_SIZE, seg)
         _kmt_query(gdi, a.hAdapter, KMT_REGISTRY, reg)
+        ids = _KmtDeviceIds()                       # WDDM 2.4 and later; 0 where the query is not there
+        if not _kmt_query(gdi, a.hAdapter, KMT_DEVICE_IDS, ids):
+            ids = _KmtDeviceIds()
         found.append({"handle": a.hAdapter, "luid": luid, "name": reg.AdapterString.strip() or None,
                       "pci": f"0000:{addr.BusNumber:02x}:{addr.DeviceNumber:02x}.{addr.FunctionNumber:x}",
+                      "bus": (addr.BusNumber, addr.DeviceNumber, addr.FunctionNumber),
+                      "vendor": ids.VendorID or None, "device": ids.DeviceID or None,
                       "vram": seg.DedicatedVideoMemorySize, "gdi": gdi})
     return found
+
+
+# ------------------------------------------------------------------------------------------------ Intel on Windows
+class _ZeCoreProps(ctypes.Structure):             # ze_device_properties_t
+    _fields_ = [("stype", ctypes.c_uint32), ("pnext", ctypes.c_void_p), ("type", ctypes.c_int32),
+                ("vendorId", ctypes.c_uint32), ("deviceId", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                ("subdeviceId", ctypes.c_uint32), ("coreClockRate", ctypes.c_uint32),
+                ("maxMemAllocSize", ctypes.c_uint64), ("maxHardwareContexts", ctypes.c_uint32),
+                ("maxCommandQueuePriority", ctypes.c_uint32), ("numThreadsPerEU", ctypes.c_uint32),
+                ("physicalEUSimdWidth", ctypes.c_uint32), ("numEUsPerSubslice", ctypes.c_uint32),
+                ("numSubslicesPerSlice", ctypes.c_uint32), ("numSlices", ctypes.c_uint32),
+                ("timerResolution", ctypes.c_uint64), ("timestampValidBits", ctypes.c_uint32),
+                ("kernelTimestampValidBits", ctypes.c_uint32), ("uuid", ctypes.c_uint8 * 16),
+                ("name", ctypes.c_char * 256)]
+
+
+class _ZesDeviceProps(ctypes.Structure):          # zes_device_properties_t
+    _fields_ = [("stype", ctypes.c_uint32), ("pnext", ctypes.c_void_p), ("core", _ZeCoreProps),
+                ("numSubdevices", ctypes.c_uint32), ("serialNumber", ctypes.c_char * 64),
+                ("boardNumber", ctypes.c_char * 64), ("brandName", ctypes.c_char * 64),
+                ("modelName", ctypes.c_char * 64), ("vendorName", ctypes.c_char * 64),
+                ("driverVersion", ctypes.c_char * 64)]
+
+
+class _ZesMemProps(ctypes.Structure):             # zes_mem_properties_t
+    _fields_ = [("stype", ctypes.c_uint32), ("pnext", ctypes.c_void_p), ("type", ctypes.c_int32),
+                ("onSubdevice", ctypes.c_uint8), ("subdeviceId", ctypes.c_uint32), ("location", ctypes.c_int32),
+                ("physicalSize", ctypes.c_uint64), ("busWidth", ctypes.c_int32), ("numChannels", ctypes.c_int32)]
+
+
+class _ZesPciState(ctypes.Structure):             # zes_pci_state_t
+    _fields_ = [("stype", ctypes.c_uint32), ("pnext", ctypes.c_void_p), ("status", ctypes.c_int32),
+                ("qualityIssues", ctypes.c_uint32), ("stabilityIssues", ctypes.c_uint32), ("speed", _ZesPciSpeed)]
+
+
+class _ZesPowerProps(ctypes.Structure):           # zes_power_properties_t
+    _fields_ = [("stype", ctypes.c_uint32), ("pnext", ctypes.c_void_p), ("onSubdevice", ctypes.c_uint8),
+                ("subdeviceId", ctypes.c_uint32), ("canControl", ctypes.c_uint8),
+                ("isEnergyThresholdSupported", ctypes.c_uint8), ("defaultLimit", ctypes.c_int32),
+                ("minLimit", ctypes.c_int32), ("maxLimit", ctypes.c_int32)]
+
+
+class _ZesEnergy(ctypes.Structure):               # zes_power_energy_counter_t
+    _fields_ = [("energy", ctypes.c_uint64), ("timestamp", ctypes.c_uint64)]
+
+
+class _ZesSustained(ctypes.Structure):            # zes_power_sustained_limit_t
+    _fields_ = [("enabled", ctypes.c_uint8), ("power", ctypes.c_int32), ("interval", ctypes.c_int32)]
+
+
+class _ZesTempProps(ctypes.Structure):            # zes_temp_properties_t
+    _fields_ = [("stype", ctypes.c_uint32), ("pnext", ctypes.c_void_p), ("type", ctypes.c_int32),
+                ("onSubdevice", ctypes.c_uint8), ("subdeviceId", ctypes.c_uint32), ("maxTemperature", ctypes.c_double),
+                ("isCriticalTempSupported", ctypes.c_uint8), ("isThreshold1Supported", ctypes.c_uint8),
+                ("isThreshold2Supported", ctypes.c_uint8)]
+
+
+class _ZesWin:
+    """Intel GPUs on Windows through Level Zero's management API (sysman, ze_loader.dll, which Intel's driver puts in
+    System32), through ctypes: what Windows' graphics kernel and counters do not give, the card's power (its energy
+    counter), PCIe link and VRAM size.  One per process (_ZesWin.get()), its calls under one lock.
+
+    Windows' sysman reports the address of the root port above a card with memory of its own, not the card's
+    (compute-runtime's WddmPciImp::getPciBdf asks the driver for PciRootPort), and the link it reports is that port's:
+    a card is matched to its graphics-kernel adapter by its PCI device ID and, among cards with the same ID, by the
+    order of their bus numbers.  zesInit first; where it fails (an older loader, or a GPU beside the Arc that is not
+    the driver's), zeInit with ZES_ENABLE_SYSMAN=1, whose device handles sysman takes too."""
+    STYPE_DEVICE, STYPE_CORE, STYPE_PCI, STYPE_MEM, STYPE_POWER, STYPE_TEMP, STYPE_PCI_STATE, STYPE_MEM_STATE = \
+        0x1, 0x3, 0x2, 0xB, 0xD, 0x14, 0x17, 0x1E
+    MEM_LOC_DEVICE = 1
+    TEMP_GLOBAL, TEMP_GPU, TEMP_MEMORY = 0, 1, 2
+    _one = None
+    _one_lock = threading.Lock()
+
+    @classmethod
+    def get(cls):
+        with cls._one_lock:
+            if cls._one is None:
+                cls._one = cls()
+            return cls._one
+
+    def __init__(self, lib=None):
+        self.lock = threading.Lock()
+        self.devices: list[dict] = []
+        self.how: str | None = None         # "zesInit", "zeInit" or None: for the diagnosis's output
+        self.lib = lib
+        try:
+            if self.lib is None:
+                self.lib = ctypes.CDLL("ze_loader.dll")
+            handles = self._init()
+            self.devices = [d for d in (self._describe(h) for h in handles) if d]
+        except (OSError, AttributeError):
+            self.devices = []
+
+    def _drivers_devices(self, driver_get, device_get):
+        n = ctypes.c_uint32(0)
+        if driver_get(ctypes.byref(n), None) != 0 or not n.value:
+            return []
+        drivers = (ctypes.c_void_p * n.value)()
+        if driver_get(ctypes.byref(n), drivers) != 0:
+            return []
+        out = []
+        for drv in drivers[:n.value]:
+            m = ctypes.c_uint32(0)
+            if device_get(ctypes.c_void_p(drv), ctypes.byref(m), None) != 0 or not m.value:
+                continue
+            devs = (ctypes.c_void_p * m.value)()
+            if device_get(ctypes.c_void_p(drv), ctypes.byref(m), devs) == 0:
+                out += [d for d in devs[:m.value] if d]
+        return out
+
+    def _init(self):
+        try:
+            if self.lib.zesInit(ctypes.c_uint32(0)) == 0:
+                found = self._drivers_devices(self.lib.zesDriverGet, self.lib.zesDeviceGet)
+                if found:
+                    self.how = "zesInit"
+                    return found
+        except AttributeError:
+            pass                            # a loader older than Level Zero 1.5 has no zesInit
+        # sysman through the core API's handles: the variable must be set before the driver is loaded
+        # (Intel's driver's variable, not XeStrata's: envvars does not apply; this process only, not the engine's)
+        os.environ.setdefault("ZES_ENABLE_SYSMAN", "1")
+        if self.lib.zeInit(ctypes.c_uint32(0)) != 0:
+            return []
+        found = self._drivers_devices(self.lib.zeDriverGet, self.lib.zeDeviceGet)
+        self.how = "zeInit" if found else None
+        return found
+
+    def _handles(self, fn, dev):
+        n = ctypes.c_uint32(0)
+        try:
+            if fn is None or fn(ctypes.c_void_p(dev), ctypes.byref(n), None) != 0 or not n.value:
+                return []
+            hs = (ctypes.c_void_p * n.value)()
+            if fn(ctypes.c_void_p(dev), ctypes.byref(n), hs) != 0:
+                return []
+        except (OSError, AttributeError):
+            return []
+        return [h for h in hs[:n.value] if h]
+
+    def _describe(self, dev):
+        lib = self.lib
+        props = _ZesDeviceProps(stype=self.STYPE_DEVICE)
+        props.core.stype = self.STYPE_CORE
+        try:
+            if lib.zesDeviceGetProperties(ctypes.c_void_p(dev), ctypes.byref(props)) != 0:
+                return None
+        except (OSError, AttributeError):
+            return None
+        d: dict = {"handle": dev, "vendor": props.core.vendorId or None, "device": props.core.deviceId or None,
+                   "model": props.modelName.decode(errors="replace").strip() or None, "bus": None, "gen_max": None,
+                   "mems": [], "vram": 0, "power": None, "temps": {}}
+        pci = _ZesPciProps(stype=self.STYPE_PCI)
+        try:
+            if lib.zesDevicePciGetProperties(ctypes.c_void_p(dev), ctypes.byref(pci)) == 0:
+                a = pci.address
+                d["bus"] = (a.bus, a.device, a.function)
+                d["gen_max"] = pci.max_speed.gen if pci.max_speed.gen > 0 else None
+        except (OSError, AttributeError):
+            pass
+        for mod in self._handles(getattr(lib, "zesDeviceEnumMemoryModules", None), dev):
+            mp = _ZesMemProps(stype=self.STYPE_MEM)
+            if lib.zesMemoryGetProperties(ctypes.c_void_p(mod), ctypes.byref(mp)) == 0 and \
+                    mp.location == self.MEM_LOC_DEVICE:
+                d["mems"].append(mod)
+                d["vram"] += mp.physicalSize
+        d["power"] = self._power_domain(dev)
+        for t in self._handles(getattr(lib, "zesDeviceEnumTemperatureSensors", None), dev):
+            tp = _ZesTempProps(stype=self.STYPE_TEMP)
+            try:
+                if lib.zesTemperatureGetProperties(ctypes.c_void_p(t), ctypes.byref(tp)) == 0 and not tp.onSubdevice:
+                    d["temps"].setdefault(tp.type, t)
+            except (OSError, AttributeError):
+                continue
+        return d
+
+    def _power_domain(self, dev):
+        """The card's power domain (whole board), else the first device-wide domain whose energy counter reads."""
+        lib = self.lib
+        h = ctypes.c_void_p()
+        try:
+            if lib.zesDeviceGetCardPowerDomain(ctypes.c_void_p(dev), ctypes.byref(h)) == 0 and h.value and \
+                    lib.zesPowerGetEnergyCounter(h, ctypes.byref(_ZesEnergy())) == 0:
+                return h.value
+        except (OSError, AttributeError):
+            pass
+        for p in self._handles(getattr(lib, "zesDeviceEnumPowerDomains", None), dev):
+            pp = _ZesPowerProps(stype=self.STYPE_POWER)
+            try:
+                if lib.zesPowerGetProperties(ctypes.c_void_p(p), ctypes.byref(pp)) == 0 and not pp.onSubdevice and \
+                        lib.zesPowerGetEnergyCounter(ctypes.c_void_p(p), ctypes.byref(_ZesEnergy())) == 0:
+                    return p
+            except (OSError, AttributeError):
+                continue
+        return None
+
+    def match(self, adapter, adapters):
+        """The sysman device of the graphics-kernel adapter `adapter` (one of _kmt_adapters()), or None."""
+        if not self.devices:
+            return None
+        for d in self.devices:                          # a driver that reports the card's own address
+            if d["bus"] is not None and d["bus"] == adapter.get("bus"):
+                return d
+        if adapter.get("device"):
+            same = sorted((d for d in self.devices if d["device"] == adapter["device"]),
+                          key=lambda d: d["bus"] or (0, 0, 0))
+            peers = sorted((a for a in adapters if a.get("device") == adapter["device"] and
+                            a.get("vendor") == adapter.get("vendor")), key=lambda a: a.get("bus") or (0, 0, 0))
+            if same and len(same) == len(peers):
+                return same[[a["luid"] for a in peers].index(adapter["luid"])]
+            return same[0] if len(same) == 1 and len(peers) == 1 else None
+        # no device IDs from the graphics kernel (before WDDM 2.4): the one card with VRAM, the largest adapter
+        cards = [d for d in self.devices if d["mems"]]
+        biggest = max(adapters, key=lambda a: a["vram"], default=None)
+        return cards[0] if len(cards) == 1 and biggest is adapter else None
+
+    def read(self, d, prev_energy):
+        """Readings of device `d`: a dict for _WinGpu.read, and the energy counter (uJ, us) for the next call."""
+        lib, dev, out, energy = self.lib, ctypes.c_void_p(d["handle"]), {}, None
+        with self.lock:
+            free = size = 0
+            ok = bool(d["mems"])
+            for mod in d["mems"]:
+                st = _ZesMemState(stype=self.STYPE_MEM_STATE)
+                try:
+                    if lib.zesMemoryGetState(ctypes.c_void_p(mod), ctypes.byref(st)) != 0:
+                        ok = False
+                        break
+                except (OSError, AttributeError):
+                    ok = False
+                    break
+                free, size = free + st.free, size + st.size
+            if ok and size:
+                out["mem_total"] = size
+                # Windows' sysman takes the used figure from the same counter as _Pdh; without that counter it
+                # leaves `free` as it was given (0), which is no reading
+                out["mem_used"] = size - free if 0 < free <= size else None
+            elif d["vram"]:
+                out["mem_total"] = d["vram"]
+            state = _ZesPciState(stype=self.STYPE_PCI_STATE)
+            try:
+                if lib.zesDevicePciGetState(dev, ctypes.byref(state)) == 0:
+                    out["pcie_gen"] = state.speed.gen if state.speed.gen > 0 else None
+                    out["pcie_width"] = state.speed.width if state.speed.width > 0 else None
+            except (OSError, AttributeError):
+                pass
+            out["pcie_gen_max"] = d["gen_max"]
+            if d["power"]:
+                e = _ZesEnergy()
+                try:
+                    if lib.zesPowerGetEnergyCounter(ctypes.c_void_p(d["power"]), ctypes.byref(e)) == 0:
+                        energy = (e.energy, e.timestamp or int(time.time() * 1e6))
+                        if prev_energy and energy[1] > prev_energy[1] and energy[0] >= prev_energy[0]:
+                            out["power"] = (energy[0] - prev_energy[0]) / (energy[1] - prev_energy[1])  # uJ/us = W
+                    lim = _ZesSustained()
+                    if lib.zesPowerGetLimits(ctypes.c_void_p(d["power"]), ctypes.byref(lim), None, None) == 0 and \
+                            lim.enabled and lim.power > 0:
+                        out["power_limit"] = lim.power / 1000.0
+                    else:
+                        pp = _ZesPowerProps(stype=self.STYPE_POWER)
+                        if lib.zesPowerGetProperties(ctypes.c_void_p(d["power"]), ctypes.byref(pp)) == 0 and \
+                                pp.defaultLimit > 0:
+                            out["power_limit"] = pp.defaultLimit / 1000.0
+                except (OSError, AttributeError):
+                    pass
+            for kind, key in ((self.TEMP_GPU, "temp"), (self.TEMP_GLOBAL, "temp"), (self.TEMP_MEMORY, "mem_temp")):
+                h = d["temps"].get(kind)
+                if h is None or out.get(key) is not None:
+                    continue
+                v = ctypes.c_double()
+                try:
+                    if lib.zesTemperatureGetState(ctypes.c_void_p(h), ctypes.byref(v)) == 0 and 0 < v.value < 150:
+                        out[key] = v.value
+                except (OSError, AttributeError):
+                    pass
+        return out, energy
 
 
 def _hw_sch_mode():
@@ -769,23 +1059,29 @@ class _WinGpu:
     """A GPU on Windows of any maker, with _XeGpu's interface: its name, address, VRAM and temperature from the
     graphics kernel (D3DKMT, gdi32), its load and VRAM in use from the performance counters (_Pdh).  The temperature
     is there where the driver reports it (WDDM 2.4's adapter performance data); power is not (Windows gives it as a
-    share of the card's limit only).  `pci` is the card's address as the engine writes it ("0000:01:00.0"); without
-    one, the first card with memory of its own."""
+    share of the card's limit only).  An Intel card adds Level Zero's sysman (_ZesWin): its power and power limit,
+    its PCIe link, its VRAM's size, and the temperatures the graphics kernel does not give.  `pci` is the card's
+    address as the engine writes it ("0000:01:00.0"); without one, the card with the most memory of its own."""
     adapters: list | None = None
     pdh: _Pdh | None = None
+    INTEL = 0x8086
 
     def __init__(self, pci=None):
         self.a = None
+        self.zes = None             # an Intel card's sysman device (_ZesWin), for power, PCIe and VRAM
+        self._energy = None
         if _WinGpu.adapters is None:
             _WinGpu.adapters = _kmt_adapters() if WIN else []
-        for a in _WinGpu.adapters:
-            if (a["pci"] == str(pci).lower()) if pci else a["vram"] > 0:
-                self.a = a
-                break
+        if pci:
+            self.a = next((a for a in _WinGpu.adapters if a["pci"] == str(pci).lower()), None)
+        else:                       # the card with the most memory of its own: not the processor's graphics before it
+            self.a = max((a for a in _WinGpu.adapters if a["vram"] > 0), key=lambda a: a["vram"], default=None)
         if self.a is not None:
             self.pci = self.a["pci"]
             if _WinGpu.pdh is None:
                 _WinGpu.pdh = _Pdh()
+            if self.a.get("vendor") in (self.INTEL, None) and WIN:
+                self.zes = _ZesWin.get().match(self.a, _WinGpu.adapters)
 
     def ok(self):
         return self.a is not None
@@ -800,6 +1096,17 @@ class _WinGpu:
         perf = _KmtPerf()
         if _kmt_query(self.a["gdi"], self.a["handle"], KMT_PERF, perf) and perf.Temperature:
             out["temp"] = perf.Temperature / 10.0
+        if self.zes is not None:
+            z, self._energy = _ZesWin.get().read(self.zes, self._energy)
+            if z.get("mem_total"):
+                out["mem_total"] = z["mem_total"]
+            if out["mem_used"] is None:
+                out["mem_used"] = z.get("mem_used")
+            for k in ("temp", "mem_temp"):
+                if out.get(k) is None and z.get(k) is not None:
+                    out[k] = z[k]
+            for k in ("power", "power_limit", "pcie_gen", "pcie_width", "pcie_gen_max"):
+                out[k] = z.get(k)
         out["pcie_rx_mb"] = out["pcie_tx_mb"] = None   # no counters for the link's traffic
         return out
 
@@ -831,7 +1138,7 @@ def _gpu(pci=None):
     """The card the engine runs on: the Intel GPU at `pci` (or the first on the xe driver), else the AMD one (amdgpu),
     else the NVIDIA one, else (without `pci`) the first on the i915 driver.  Without `pci` an i915 card comes last:
     it is most often the processor's graphics beside the card the engine runs on.  On Windows: the NVIDIA one through
-    NVML, else any maker's through _WinGpu."""
+    NVML, else any maker's through _WinGpu (with sysman for an Intel one)."""
     if WIN:
         n = _NvGpu(pci)
         return n if n.ok() else _WinGpu(pci)
@@ -1051,3 +1358,28 @@ class Telemetry:
             if self.now.get("gpus"):
                 history["gpus"] = [{k: list(v) for k, v in h.items()} for h in self.card_hist]
             return {"now": dict(self.now), "history": history, "static": dict(self.static)}
+
+
+def _diagnose():
+    """`python -m serve.telemetry`: what each source reads for the cards _gpu picks, as JSON, for a report."""
+    import json
+    report: dict = {"platform": sys.platform}
+    if WIN:
+        report["adapters"] = [{k: v for k, v in a.items() if k not in ("gdi", "handle")}
+                              for a in (_WinGpu.adapters if _WinGpu.adapters is not None else _kmt_adapters())]
+        z = _ZesWin.get()
+        report["sysman"] = {"init": z.how, "devices": [
+            {k: (v if k not in ("handle", "power", "mems", "temps") else bool(v)) for k, v in d.items()}
+            for d in z.devices]}
+    g = _gpu(sys.argv[1] if len(sys.argv) > 1 else None)
+    report["gpu"] = {"ok": g.ok(), "class": type(g).__name__, "name": g.name() if g.ok() else None,
+                     "sysman_matched": getattr(g, "zes", None) is not None}
+    if g.ok():
+        g.read()
+        time.sleep(1.0)                     # the power is a rate: two readings
+        report["read"] = g.read()
+    print(json.dumps(report, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    _diagnose()
