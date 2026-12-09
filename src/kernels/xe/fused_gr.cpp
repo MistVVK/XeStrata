@@ -1719,11 +1719,12 @@ struct FusedGrUpMixNvKernel {
 
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
-            const int64_t r0 = t0 + wm * 32 + mt * 16 + gi;
+            const int64_t r0 = t0 + static_cast<int64_t>(wm) * 32 + static_cast<int64_t>(mt) * 16 + gi;
             const int64_t r1 = r0 + 8;
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-                const int64_t col0 = d0 + wn * 16 + nt * 8 + 2 * tig;
+                const int64_t col0 =
+                    d0 + static_cast<int64_t>(wn) * 16 + static_cast<int64_t>(nt) * 8 + static_cast<int64_t>(tig) * 2;
                 auto finish_row = [&](int64_t row, int off) {
                     if (row >= T) return;
                     float s0 = 0.0f, s1 = 0.0f;

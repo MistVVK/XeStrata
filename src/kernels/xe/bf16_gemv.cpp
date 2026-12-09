@@ -769,8 +769,8 @@ struct MmvfSmallMmaKernel {
 
         const auto sm_base = smem.template get_multi_ptr<sycl::access::decorated::no>();
         const auto s_a_hi = mmvf_local_as<uint16_t>(sm_base);
-        const auto s_a_lo = s_a_hi + (size_t) TM * LD;
-        const auto s_b = s_a_lo + (size_t) TM * LD;
+        const auto s_a_lo = s_a_hi + (ptrdiff_t) TM * LD;
+        const auto s_b = s_a_lo + (ptrdiff_t) TM * LD;
 
         typename Ops::C acc;
         Ops::zero(sg, acc);
@@ -784,7 +784,7 @@ struct MmvfSmallMmaKernel {
             for (int idx = tid; idx < TM * kBk4; idx += WG) {
                 const int r = idx / kBk4;
                 const int c4 = idx - r * kBk4;
-                const size_t off = (size_t) r * LD + (size_t) c4 * 4u;
+                const ptrdiff_t off = (ptrdiff_t) r * LD + (ptrdiff_t) c4 * 4;
                 if (r < n_tok) {
                     const sycl::float4 f = xv[(size_t) r * (size_t) ldx4 + (size_t) (k0 / 4 + c4)];
                     const float vals[4] = {f.x(), f.y(), f.z(), f.w()};
@@ -792,14 +792,14 @@ struct MmvfSmallMmaKernel {
                     for (int e = 0; e < 4; ++e) {
                         const uint16_t hi = bf16_from_f32(vals[e]);
                         const uint16_t lo = bf16_from_f32(vals[e] - f32_from_bf16(hi));
-                        s_a_hi[off + (size_t) e] = hi;
-                        s_a_lo[off + (size_t) e] = lo;
+                        s_a_hi[off + (ptrdiff_t) e] = hi;
+                        s_a_lo[off + (ptrdiff_t) e] = lo;
                     }
                 } else {
                     #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        s_a_hi[off + (size_t) e] = 0u;
-                        s_a_lo[off + (size_t) e] = 0u;
+                        s_a_hi[off + (ptrdiff_t) e] = 0u;
+                        s_a_lo[off + (ptrdiff_t) e] = 0u;
                     }
                 }
             }
@@ -816,10 +816,11 @@ struct MmvfSmallMmaKernel {
                     #pragma unroll
                     for (int p = 0; p < 4; ++p) {
                         const int kp = c8 * 4 + p;
-                        s_b32[(size_t) kp * BN + (size_t) r] = (uint32_t) v[2 * p] | ((uint32_t) v[2 * p + 1] << 16);
+                        s_b32[(ptrdiff_t) kp * BN + (ptrdiff_t) r] =
+                            (uint32_t) v[2 * p] | ((uint32_t) v[2 * p + 1] << 16);
                     }
                 } else {
-                    *mmvf_local_as<sycl::vec<uint16_t, 8>>(s_b + (size_t) r * LD + (size_t) c8 * 8u) = v;
+                    *mmvf_local_as<sycl::vec<uint16_t, 8>>(s_b + (ptrdiff_t) r * LD + (ptrdiff_t) c8 * 8) = v;
                 }
             }
             sycl::group_barrier(grp);
@@ -828,13 +829,14 @@ struct MmvfSmallMmaKernel {
             for (int kk = 0; kk < BK / TK; ++kk) {
                 typename Ops::A a_hi, a_lo;
                 typename Ops::Bc bf;
-                Ops::load_a(sg, a_hi, s_a_hi + (size_t) (kk * TK), LD);
-                Ops::load_a(sg, a_lo, s_a_lo + (size_t) (kk * TK), LD);
+                Ops::load_a(sg, a_hi, s_a_hi + (ptrdiff_t) kk * TK, LD);
+                Ops::load_a(sg, a_lo, s_a_lo + (ptrdiff_t) kk * TK, LD);
                 if constexpr (Ops::PACKED) {
-                    Ops::load_b(sg, bf, s_b + (size_t) (kk * TK / 2) * (size_t) (2 * BN) + (size_t) (sg_n * TN) * 2u,
+                    Ops::load_b(sg, bf, s_b + ((ptrdiff_t) kk * TK / 2) * (ptrdiff_t) (2 * BN) +
+                                            (ptrdiff_t) sg_n * TN * 2,
                                 2 * BN);
                 } else {
-                    Ops::load_b(sg, bf, s_b + (size_t) (sg_n * TN) * LD + (size_t) (kk * TK), LD);
+                    Ops::load_b(sg, bf, s_b + (ptrdiff_t) sg_n * TN * LD + (ptrdiff_t) kk * TK, LD);
                 }
                 Ops::mad(sg, acc, a_hi, bf);
                 Ops::mad(sg, acc, a_lo, bf);
@@ -843,7 +845,7 @@ struct MmvfSmallMmaKernel {
         }
 
         constexpr int kSgElems = TM * TN;
-        const auto s_out = mmvf_local_as<float>(sm_base) + (size_t) sg_n * kSgElems;
+        const auto s_out = mmvf_local_as<float>(sm_base) + (ptrdiff_t) sg_n * kSgElems;
         Ops::store(sg, acc, s_out, TN);
         sycl::group_barrier(grp);
         const int64_t col_base = n0 + (int64_t) (sg_n * TN);
