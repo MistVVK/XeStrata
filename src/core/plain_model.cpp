@@ -10663,7 +10663,7 @@ bool PlainModel::spec_step_tree(const strata::spec::SpecTree& tree, const std::v
                                 std::string& err, bool ext_only, const strata::spec::DraftDist* node_states) {
     n_emit = 0;
     walk_out = strata::spec::SpecTree::WalkResult{};
-    if (cur_ < 0) { err = "plain model: spec_step_tree before spec_start"; return false; }
+    // The linear fallback goes through spec_step, which checks cur_ on the stage that holds it (a split's tail).
     if (!tree.has_branches() || !tree_verify_supported() || window_masks_) {
         // Fall back to standard linear spec_step over the trunk when there are no branches or tree verify is unsupported.
         const int nd = std::max(0, tree.trunk_len - 1);
@@ -10682,6 +10682,7 @@ bool PlainModel::spec_step_tree(const strata::spec::SpecTree& tree, const std::v
         }
         return true;
     }
+    if (cur_ < 0) { err = "plain model: spec_step_tree before spec_start"; return false; }
 
     const bool use_trav = !sampler_.greedy && sampler_.temperature > 0.0f && node_states != nullptr &&
                           strata::core::draft_verify_traversal_active();
@@ -10751,11 +10752,11 @@ bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector
     if (ernie_ || loop_) {
         return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, 8, ext_only);
     }
-    if (cur_ < 0) { err = "plain model: spec_step_wide before spec_start"; return false; }
-    if (!next_.empty()) {
+    if (!next_.empty()) {   // a split: spec_start set the last stage's cur_, not this one's (as spec_step, #100)
         const OnDevice on(tail().dev_);
         return tail().spec_step_wide(ext, n_ext, stop, limit, emitted, n_emit, err, ext_only);
     }
+    if (cur_ < 0) { err = "plain model: spec_step_wide before spec_start"; return false; }
     if (n_ext <= window_drafts()) {
         return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, 8, ext_only);
     }
