@@ -13,6 +13,7 @@
 #include "strata/image/qi_sdpa_ex.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/qk_norm_rope.hpp"
 #include "strata/platform/env.hpp"
 
@@ -20,7 +21,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -54,6 +58,15 @@ constexpr float kDefaultLatentsStd[24] = {
 };
 
 constexpr double kPi = 3.14159265358979323846;
+
+inline int64_t perm_qkv_row(int64_t dst) {
+    // dst = (qkv * 32 + h) * 64 + d  <-  src = (h * 3 + qkv) * 64 + d
+    const int64_t d = dst % PH3ImageVae::kDecHeadDim;
+    const int64_t qh = dst / PH3ImageVae::kDecHeadDim;
+    const int64_t qkv = qh / PH3ImageVae::kDecHeads;
+    const int64_t h = qh % PH3ImageVae::kDecHeads;
+    return (h * 3 + qkv) * PH3ImageVae::kDecHeadDim + d;
+}
 
 void regular256_host(float* v, int64_t K) {
     float tmp[256];
@@ -496,6 +509,15 @@ PH3ImageVae::~PH3ImageVae() { close(); }
 
 void PH3ImageVae::close() {
     drop_all();
+    if (copy_s_ != nullptr) {
+        gpu::stream_sync(copy_s_);
+        gpu::stream_destroy(copy_s_);
+        copy_s_ = nullptr;
+    }
+    dec_meta_.clear();
+    dec_small_host_.clear();
+    dec_max_blk_w8_ = 0;
+    dec_meta_ready_ = false;
     file_.reset();
     gemm_ok_ = false;
 }
@@ -529,6 +551,7 @@ bool PH3ImageVae::open(const std::string& path, void* stream, std::string& err, 
 
         // Estimate decoder & encoder VRAM sizes
         dec_weight_bytes_ = w8_ok ? (2314ull << 20) : (4615ull << 20);
+        dec_stream_weight_bytes_ = w8_ok ? (160ull << 20) : dec_weight_bytes_;
         enc_weight_bytes_ = 360ull << 20;   // kt=2 FP16 slice (1/3 of 688 MiB F32 -> ~115 MiB weights + scratch)
 
         if (!dry_ && !gemm_.init(stream, 0, err)) return false;
@@ -544,12 +567,16 @@ void PH3ImageVae::drop_decoder() {
     vit_.drop_scratch();
     if (!dec_allocs_.empty()) {
         if (s_ != nullptr) gpu::stream_sync(s_);
+        if (copy_s_ != nullptr) gpu::stream_sync(copy_s_);
         for (void* p : dec_allocs_) gpu::free(p);
         dec_allocs_.clear();
     }
     dec_blocks_.clear();
     dec_held_bytes_ = 0;
     dec_loaded_ = false;
+    dec_small_loaded_ = false;
+    dec_small_d_ = nullptr;
+    dec_stream_slots_[0] = dec_stream_slots_[1] = nullptr;
     x_emb_w16_ = proj_out_w16_ = nullptr;
     x_emb_b_ = reg_tok_ = norm_out_w_ = norm_out_b_ = proj_out_b_ = dec_ones_hd_ = rope_cos_ = rope_sin_ = nullptr;
     rope_th_ = rope_tw_ = 0;
@@ -569,8 +596,105 @@ void PH3ImageVae::drop_encoder() {
         quant_conv_b_ = nullptr;
 }
 
-bool PH3ImageVae::load_decoder(std::string& err) {
-    if (dec_loaded_ || dry_) return true;
+bool PH3ImageVae::ensure_dec_meta(std::string& err) {
+    if (dec_meta_ready_) return true;
+    try {
+        dec_meta_.assign(kDecLayers, DecLayerMeta{});
+        dec_small_host_.clear();
+        dec_small_host_.reserve(static_cast<size_t>(kDecLayers) * 70000u);
+        std::vector<float> v;
+        auto push_f32 = [&](const float* src, size_t n) -> size_t {
+            const size_t off = dec_small_host_.size();
+            dec_small_host_.insert(dec_small_host_.end(), src, src + n);
+            return off;
+        };
+        auto push_vec = [&](const std::string& tname) -> size_t {
+            read_f32_vec(*file_, tname, v);
+            return push_f32(v.data(), v.size());
+        };
+        size_t max_blk_w8 = 0;
+        for (int i = 0; i < kDecLayers; ++i) {
+            const std::string p = "decoder.transformer_blocks." + std::to_string(i) + ".";
+            DecLayerMeta& m = dec_meta_[static_cast<size_t>(i)];
+            m.n1 = push_vec(p + "norm1.weight");
+            m.n2 = push_vec(p + "norm2.weight");
+            m.ls1 = push_vec(p + "scale1");
+            m.ls2 = push_vec(p + "scale2");
+
+            auto inspect_q = [&](const std::string& base, bool perm, ComfyQuantMatrix& qm, size_t& b_off,
+                                 size_t& s_off) {
+                read_f32_vec(*file_, base + ".bias", v);
+                if (perm) {
+                    std::vector<float> pb(v.size());
+                    for (int64_t r = 0; r < static_cast<int64_t>(v.size()); ++r)
+                        pb[static_cast<size_t>(r)] = v[static_cast<size_t>(perm_qkv_row(r))];
+                    v = std::move(pb);
+                }
+                b_off = push_f32(v.data(), v.size());
+                if (!file_->matrix(base + ".weight", qm, err)) throw std::runtime_error(err);
+                if (perm) {
+                    std::vector<float> ps(static_cast<size_t>(qm.n));
+                    for (int64_t r = 0; r < qm.n; ++r) ps[static_cast<size_t>(r)] = qm.row_scale[perm_qkv_row(r)];
+                    s_off = push_f32(ps.data(), ps.size());
+                } else {
+                    s_off = push_f32(qm.row_scale, static_cast<size_t>(qm.n));
+                }
+            };
+            inspect_q(p + "attn.to_qkv", true, m.qkv, m.qkv_b, m.qkv_s);
+            inspect_q(p + "attn.to_out", false, m.o, m.o_b, m.o_s);
+            inspect_q(p + "ff.w1", false, m.fc1, m.fc1_b, m.fc1_s);
+            inspect_q(p + "ff.w2", false, m.fc2, m.fc2_b, m.fc2_s);
+            m.n_qkv = static_cast<size_t>(m.qkv.n * m.qkv.k);
+            m.n_o = static_cast<size_t>(m.o.n * m.o.k);
+            m.n_fc1 = static_cast<size_t>(m.fc1.n * m.fc1.k);
+            m.n_fc2 = static_cast<size_t>(m.fc2.n * m.fc2.k);
+            m.blk_bytes = m.n_qkv + m.n_o + m.n_fc1 + m.n_fc2;
+            max_blk_w8 = std::max(max_blk_w8, m.blk_bytes);
+        }
+        dec_max_blk_w8_ = max_blk_w8;
+        dec_meta_ready_ = true;
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        dec_meta_.clear();
+        dec_small_host_.clear();
+        dec_max_blk_w8_ = 0;
+        dec_meta_ready_ = false;
+        return false;
+    }
+}
+
+void PH3ImageVae::pack_dec_block(int layer_idx, int8_t* dst, int nt) const {
+    const DecLayerMeta& m = dec_meta_[static_cast<size_t>(layer_idx)];
+    auto pack = [&](int tid) {
+        const int64_t qrows = m.qkv.n, qk = m.qkv.k;
+        const int64_t r0 = (qrows * tid) / nt, r1 = (qrows * (tid + 1)) / nt;
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t sr = perm_qkv_row(r);
+            std::memcpy(dst + static_cast<size_t>(r * qk), m.qkv.weight + sr * qk, static_cast<size_t>(qk));
+        }
+        auto copy_part = [&](int8_t* out_p, const int8_t* in_p, size_t len) {
+            const size_t lo = (len * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
+            const size_t hi = (len * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
+            if (hi > lo) std::memcpy(out_p + lo, in_p + lo, hi - lo);
+        };
+        copy_part(dst + m.n_qkv, m.o.weight, m.n_o);
+        copy_part(dst + m.n_qkv + m.n_o, m.fc1.weight, m.n_fc1);
+        copy_part(dst + m.n_qkv + m.n_o + m.n_fc1, m.fc2.weight, m.n_fc2);
+    };
+    if (nt <= 1) {
+        pack(0);
+    } else {
+        std::vector<std::thread> th;
+        th.reserve(static_cast<size_t>(nt - 1));
+        for (int ti = 1; ti < nt; ++ti) th.emplace_back(pack, ti);
+        pack(0);
+        for (std::thread& x : th) x.join();
+    }
+}
+
+bool PH3ImageVae::load_decoder_common(std::string& err) {
+    if (dec_small_loaded_ || dry_) return true;
     try {
         const char* what = "image engine (P-H3-Image VAE dec)";
         ImageVitConfig cfg;
@@ -608,86 +732,57 @@ bool PH3ImageVae::load_decoder(std::string& err) {
         std::vector<float> ones_hd(static_cast<size_t>(kDecHeadDim), 1.f);
         dec_ones_hd_ = up_f32(ones_hd, dec_allocs_, dec_held_bytes_, what);
 
+        if (use_w8_ && dec_is_int8_) {
+            if (!ensure_dec_meta(err)) return false;
+            dec_small_d_ = up_f32(dec_small_host_, dec_allocs_, dec_held_bytes_, what);
+        }
+        dec_small_loaded_ = true;
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        drop_decoder();
+        return false;
+    }
+}
+
+bool PH3ImageVae::load_decoder_stream(std::string& err) {
+    if (dry_) return true;
+    if (dec_small_loaded_ && dec_stream_slots_[0] != nullptr && dec_stream_slots_[1] != nullptr) return true;
+    try {
+        if (!load_decoder_common(err)) return false;
+        const char* what = "image engine (P-H3-Image VAE stream)";
+        for (int k = 0; k < 2; ++k) {
+            if (dec_stream_slots_[k] == nullptr) {
+                dec_stream_slots_[k] = alloc<int8_t>(dec_allocs_, static_cast<int64_t>(dec_max_blk_w8_), what);
+                dec_held_bytes_ += dec_max_blk_w8_;
+            }
+        }
+        if (copy_s_ == nullptr) copy_s_ = gpu::stream_create_copy();
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        drop_decoder();
+        return false;
+    }
+}
+
+bool PH3ImageVae::load_decoder(std::string& err) {
+    if (dec_loaded_ || dry_) return true;
+    try {
+        if (dec_stream_slots_[0] != nullptr || dec_stream_slots_[1] != nullptr) drop_decoder();
+        const char* what = "image engine (P-H3-Image VAE dec)";
+        if (!load_decoder_common(err)) return false;
+
+        std::vector<float> v;
         dec_blocks_.clear();
         dec_blocks_.reserve(kDecLayers);
-        auto perm_qkv_row = [](int64_t dst) -> int64_t {
-            // dst = (qkv * 32 + h) * 64 + d  <-  src = (h * 3 + qkv) * 64 + d
-            const int64_t d = dst % kDecHeadDim;
-            const int64_t qh = dst / kDecHeadDim;
-            const int64_t qkv = qh / kDecHeads;
-            const int64_t h = qh % kDecHeads;
-            return (h * 3 + qkv) * kDecHeadDim + d;
-        };
 
         if (use_w8_ && dec_is_int8_) {
-            // Fast pipelined W8A8 loader: pack all small F32 vectors (norms, layer-scales, biases, row_scales) into
-            // one contiguous upload and stream each block's 64 MiB int8 weights via double-buffered page-locked
-            // staging with multithreaded QKV row permutation overlapped with async H2D DMA.
-            struct LayerMats {
-                ComfyQuantMatrix qkv, o, fc1, fc2;
-            };
-            std::vector<LayerMats> lmats(kDecLayers);
-            std::vector<float> small_f32;
-            small_f32.reserve(static_cast<size_t>(kDecLayers) * 70000u);
-            auto push_f32 = [&](const float* src, size_t n) -> size_t {
-                const size_t off = small_f32.size();
-                small_f32.insert(small_f32.end(), src, src + n);
-                return off;
-            };
-            auto push_vec = [&](const std::string& tname) -> size_t {
-                read_f32_vec(*file_, tname, v);
-                return push_f32(v.data(), v.size());
-            };
-            struct BlockOffs {
-                size_t n1, n2, ls1, ls2;
-                size_t qkv_b, qkv_s, o_b, o_s, fc1_b, fc1_s, fc2_b, fc2_s;
-            };
-            std::vector<BlockOffs> boffs(kDecLayers);
-            size_t max_blk_w8 = 0;
-            for (int i = 0; i < kDecLayers; ++i) {
-                const std::string p = "decoder.transformer_blocks." + std::to_string(i) + ".";
-                BlockOffs& bo = boffs[static_cast<size_t>(i)];
-                LayerMats& lm = lmats[static_cast<size_t>(i)];
-                bo.n1 = push_vec(p + "norm1.weight");
-                bo.n2 = push_vec(p + "norm2.weight");
-                bo.ls1 = push_vec(p + "scale1");
-                bo.ls2 = push_vec(p + "scale2");
-
-                auto inspect_q = [&](const std::string& base, bool perm, ComfyQuantMatrix& qm, size_t& b_off,
-                                     size_t& s_off) {
-                    read_f32_vec(*file_, base + ".bias", v);
-                    if (perm) {
-                        std::vector<float> pb(v.size());
-                        for (int64_t r = 0; r < static_cast<int64_t>(v.size()); ++r)
-                            pb[static_cast<size_t>(r)] = v[static_cast<size_t>(perm_qkv_row(r))];
-                        v = std::move(pb);
-                    }
-                    b_off = push_f32(v.data(), v.size());
-                    if (!file_->matrix(base + ".weight", qm, err)) throw std::runtime_error(err);
-                    if (perm) {
-                        std::vector<float> ps(static_cast<size_t>(qm.n));
-                        for (int64_t r = 0; r < qm.n; ++r) ps[static_cast<size_t>(r)] = qm.row_scale[perm_qkv_row(r)];
-                        s_off = push_f32(ps.data(), ps.size());
-                    } else {
-                        s_off = push_f32(qm.row_scale, static_cast<size_t>(qm.n));
-                    }
-                };
-                inspect_q(p + "attn.to_qkv", true, lm.qkv, bo.qkv_b, bo.qkv_s);
-                inspect_q(p + "attn.to_out", false, lm.o, bo.o_b, bo.o_s);
-                inspect_q(p + "ff.w1", false, lm.fc1, bo.fc1_b, bo.fc1_s);
-                inspect_q(p + "ff.w2", false, lm.fc2, bo.fc2_b, bo.fc2_s);
-                const size_t bw = static_cast<size_t>(lm.qkv.n * lm.qkv.k + lm.o.n * lm.o.k + lm.fc1.n * lm.fc1.k +
-                                                      lm.fc2.n * lm.fc2.k);
-                max_blk_w8 = std::max(max_blk_w8, bw);
-            }
-
-            float* small_d = up_f32(small_f32, dec_allocs_, dec_held_bytes_, what);
-
             // Double-buffered page-locked host staging (2 x 64 MiB); gracefully falls back to single heap buffer.
             int8_t* stage[2] = {nullptr, nullptr};
             gpu::Event* ev[2] = {nullptr, nullptr};
-            bool stage_pinned = gpu::alloc_host(reinterpret_cast<void**>(&stage[0]), max_blk_w8) &&
-                                gpu::alloc_host(reinterpret_cast<void**>(&stage[1]), max_blk_w8) &&
+            bool stage_pinned = gpu::alloc_host(reinterpret_cast<void**>(&stage[0]), dec_max_blk_w8_) &&
+                                gpu::alloc_host(reinterpret_cast<void**>(&stage[1]), dec_max_blk_w8_) &&
                                 gpu::event_create(&ev[0]) && gpu::event_create(&ev[1]);
             auto free_stage = [&] {
                 if (s_ != nullptr) gpu::stream_sync(s_);
@@ -700,74 +795,42 @@ bool PH3ImageVae::load_decoder(std::string& err) {
             };
             if (!stage_pinned) free_stage();
             std::vector<int8_t> stage_heap;
-            if (!stage_pinned) stage_heap.resize(max_blk_w8);
+            if (!stage_pinned) stage_heap.resize(dec_max_blk_w8_);
 
             const int nt = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
             bool ev_used[2] = {false, false};
             try {
                 for (int i = 0; i < kDecLayers; ++i) {
-                    const LayerMats& lm = lmats[static_cast<size_t>(i)];
-                    const BlockOffs& bo = boffs[static_cast<size_t>(i)];
-                    const size_t n_qkv = static_cast<size_t>(lm.qkv.n * lm.qkv.k);
-                    const size_t n_o = static_cast<size_t>(lm.o.n * lm.o.k);
-                    const size_t n_fc1 = static_cast<size_t>(lm.fc1.n * lm.fc1.k);
-                    const size_t n_fc2 = static_cast<size_t>(lm.fc2.n * lm.fc2.k);
-                    const size_t blk_bytes = n_qkv + n_o + n_fc1 + n_fc2;
-                    int8_t* w8_d = alloc<int8_t>(dec_allocs_, static_cast<int64_t>(blk_bytes), what);
-                    dec_held_bytes_ += blk_bytes;
+                    const DecLayerMeta& m = dec_meta_[static_cast<size_t>(i)];
+                    int8_t* w8_d = alloc<int8_t>(dec_allocs_, static_cast<int64_t>(m.blk_bytes), what);
+                    dec_held_bytes_ += m.blk_bytes;
 
                     const int slot = i & 1;
                     if (stage_pinned && ev_used[slot]) gpu::event_sync(ev[slot]);
                     int8_t* dst = stage_pinned ? stage[slot] : stage_heap.data();
-
-                    // Pack QKV (permuted), O, FC1, FC2 in parallel across CPU threads.
-                    auto pack = [&](int tid) {
-                        const int64_t qrows = lm.qkv.n, qk = lm.qkv.k;
-                        const int64_t r0 = (qrows * tid) / nt, r1 = (qrows * (tid + 1)) / nt;
-                        for (int64_t r = r0; r < r1; ++r) {
-                            const int64_t sr = perm_qkv_row(r);
-                            std::memcpy(dst + static_cast<size_t>(r * qk), lm.qkv.weight + sr * qk,
-                                        static_cast<size_t>(qk));
-                        }
-                        auto copy_part = [&](int8_t* out_p, const int8_t* in_p, size_t len) {
-                            const size_t lo = (len * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
-                            const size_t hi = (len * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
-                            if (hi > lo) std::memcpy(out_p + lo, in_p + lo, hi - lo);
-                        };
-                        copy_part(dst + n_qkv, lm.o.weight, n_o);
-                        copy_part(dst + n_qkv + n_o, lm.fc1.weight, n_fc1);
-                        copy_part(dst + n_qkv + n_o + n_fc1, lm.fc2.weight, n_fc2);
-                    };
-                    if (nt <= 1) {
-                        pack(0);
-                    } else {
-                        std::vector<std::thread> th;
-                        th.reserve(static_cast<size_t>(nt - 1));
-                        for (int ti = 1; ti < nt; ++ti) th.emplace_back(pack, ti);
-                        pack(0);
-                        for (std::thread& x : th) x.join();
-                    }
+                    pack_dec_block(i, dst, nt);
 
                     if (stage_pinned) {
-                        if (!gpu::copy_async(w8_d, dst, blk_bytes, s_, "VAE dec", i))
+                        if (!gpu::copy_async(w8_d, dst, m.blk_bytes, s_, "VAE dec", i))
                             throw std::runtime_error(std::string(what) + ": upload failed: " + gpu::last_error());
                         gpu::event_record(ev[slot], s_);
                         ev_used[slot] = true;
                     } else {
-                        if (!gpu::copy(w8_d, dst, blk_bytes))
+                        if (!gpu::copy(w8_d, dst, m.blk_bytes))
                             throw std::runtime_error(std::string(what) + ": upload failed: " + gpu::last_error());
                     }
 
                     ImageVitBlock blk{};
-                    blk.norm1.w = small_d + bo.n1;
-                    blk.norm2.w = small_d + bo.n2;
-                    blk.ls1 = small_d + bo.ls1;
-                    blk.ls2 = small_d + bo.ls2;
-                    blk.qkv = {nullptr, w8_d, small_d + bo.qkv_s, small_d + bo.qkv_b, lm.qkv.k, lm.qkv.n};
-                    blk.o = {nullptr, w8_d + n_qkv, small_d + bo.o_s, small_d + bo.o_b, lm.o.k, lm.o.n};
-                    blk.fc1 = {nullptr, w8_d + n_qkv + n_o, small_d + bo.fc1_s, small_d + bo.fc1_b, lm.fc1.k, lm.fc1.n};
-                    blk.fc2 = {nullptr, w8_d + n_qkv + n_o + n_fc1, small_d + bo.fc2_s, small_d + bo.fc2_b, lm.fc2.k,
-                               lm.fc2.n};
+                    blk.norm1.w = dec_small_d_ + m.n1;
+                    blk.norm2.w = dec_small_d_ + m.n2;
+                    blk.ls1 = dec_small_d_ + m.ls1;
+                    blk.ls2 = dec_small_d_ + m.ls2;
+                    blk.qkv = {nullptr, w8_d, dec_small_d_ + m.qkv_s, dec_small_d_ + m.qkv_b, m.qkv.k, m.qkv.n};
+                    blk.o = {nullptr, w8_d + m.n_qkv, dec_small_d_ + m.o_s, dec_small_d_ + m.o_b, m.o.k, m.o.n};
+                    blk.fc1 = {nullptr, w8_d + m.n_qkv + m.n_o, dec_small_d_ + m.fc1_s, dec_small_d_ + m.fc1_b,
+                               m.fc1.k, m.fc1.n};
+                    blk.fc2 = {nullptr, w8_d + m.n_qkv + m.n_o + m.n_fc1, dec_small_d_ + m.fc2_s,
+                               dec_small_d_ + m.fc2_b, m.fc2.k, m.fc2.n};
                     dec_blocks_.push_back(blk);
                 }
                 free_stage();
@@ -981,15 +1044,25 @@ struct PH3ImageVae::DecBatchScratch {
     std::vector<void*> allocs;
     int64_t cap_B = 0;
     int64_t cap_N = 0;
+    bool y_f32 = false;
     uint16_t* z16 = nullptr;       // [B * N, 24]
-    float* emb32 = nullptr;        // [B * N, 2048]
+    float* emb32 = nullptr;        // [B * N, 2048] (aliases y32; live only in embed step)
     float* x32 = nullptr;          // [B * T_tile, 2048]
-    uint16_t* h16 = nullptr;       // [B * N, 2048]
-    float* out32 = nullptr;        // [B * N, 768]
+    uint16_t* h16 = nullptr;       // [B * N, 2048] (aliases q16; live only in output step)
+    float* out32 = nullptr;        // [B * N, 768]  (aliases y32; live only in output step)
     uint16_t *q16 = nullptr, *k16 = nullptr, *v16 = nullptr, *att16 = nullptr;   // [B * T_tile, 2048]
-    float* y32 = nullptr;          // [B * T_tile, 2 * 8192]
+    float* y32 = nullptr;          // [B * T_tile, 2 * 8192] (BF16 when y_f32=false, F32/I32 when y_f32=true)
     int8_t* x8 = nullptr;          // [B * T_tile, 8192]
     float* sx = nullptr;           // [2 * B * T_tile]
+
+    static uint64_t per_tile_bytes(int64_t N, bool y_bf16) {
+        const uint64_t n = static_cast<uint64_t>(N);
+        const uint64_t t = static_cast<uint64_t>(N + kDecRegTokens + 1);
+        const uint64_t y_elem = y_bf16 ? 2u : 4u;
+        return n * (static_cast<uint64_t>(kLatCh) * 2u) +
+               t * (static_cast<uint64_t>(kDecDim) * 4u + 4u * static_cast<uint64_t>(kDecDim) * 2u +
+                    2u * static_cast<uint64_t>(kDecInter) * y_elem + static_cast<uint64_t>(kDecInter) + 8u);
+    }
 
     void release(void* s) {
         if (!allocs.empty()) {
@@ -998,36 +1071,96 @@ struct PH3ImageVae::DecBatchScratch {
             allocs.clear();
         }
         cap_B = cap_N = 0;
+        y_f32 = false;
         z16 = h16 = q16 = k16 = v16 = att16 = nullptr;
         emb32 = x32 = out32 = y32 = sx = nullptr;
         x8 = nullptr;
     }
 
-    void ensure(int64_t B, int64_t N, void* s) {
-        if (B <= cap_B && N <= cap_N && x32 != nullptr) return;
+    void ensure(int64_t B, int64_t N, void* s, bool want_y_bf16) {
+        if (B <= cap_B && N <= cap_N && x32 != nullptr && (y_f32 || want_y_bf16)) return;
         release(s);
         const int64_t T_tile = N + kDecRegTokens + 1;
         const int64_t M = B * T_tile;
         const char* what = "image engine (P-H3-Image VAE batch)";
         z16 = alloc<uint16_t>(allocs, B * N * kLatCh, what);
-        emb32 = alloc<float>(allocs, B * N * kDecDim, what);
         x32 = alloc<float>(allocs, M * kDecDim, what);
-        h16 = alloc<uint16_t>(allocs, B * N * kDecDim, what);
-        out32 = alloc<float>(allocs, B * N * 768, what);
         q16 = alloc<uint16_t>(allocs, M * kDecDim, what);
         k16 = alloc<uint16_t>(allocs, M * kDecDim, what);
         v16 = alloc<uint16_t>(allocs, M * kDecDim, what);
         att16 = alloc<uint16_t>(allocs, M * kDecDim, what);
-        y32 = alloc<float>(allocs, M * 2 * kDecInter, what);
+        const int64_t y_u16 = want_y_bf16 ? (M * 2 * kDecInter) : (M * 4 * kDecInter);
+        y32 = reinterpret_cast<float*>(alloc<uint16_t>(allocs, y_u16, what));
         x8 = alloc<int8_t>(allocs, M * kDecInter, what);
         sx = alloc<float>(allocs, 2 * M, what);
+        emb32 = y32;
+        h16 = q16;
+        out32 = y32;
+        y_f32 = !want_y_bf16;
         cap_B = B;
         cap_N = N;
+    }
+
+    void grow_y_f32(void* s) {
+        if (y_f32) return;
+        if (s != nullptr) gpu::stream_sync(s);
+        strata::image::release(allocs, y32);
+        const int64_t M = cap_B * (cap_N + kDecRegTokens + 1);
+        const char* what = "image engine (P-H3-Image VAE batch)";
+        y32 = alloc<float>(allocs, M * 2 * kDecInter, what);
+        emb32 = y32;
+        out32 = y32;
+        y_f32 = true;
+    }
+};
+
+struct PH3ImageVae::DecStreamBuffers {
+    int8_t* stage[2] = {nullptr, nullptr};
+    std::vector<int8_t> stage_heap[2];
+    gpu::Event* slot_ready[2] = {nullptr, nullptr};
+    gpu::Event* slot_used[2] = {nullptr, nullptr};
+    gpu::Event* stage_free[2] = {nullptr, nullptr};
+    bool stage_pinned = false;
+
+    void init(size_t max_blk_w8) {
+        for (int k = 0; k < 2; ++k) {
+            if (!gpu::event_create(&slot_ready[k]) || !gpu::event_create(&slot_used[k]) ||
+                !gpu::event_create(&stage_free[k])) {
+                release(nullptr, nullptr);
+                throw std::runtime_error("image engine (P-H3-Image VAE stream): event_create failed: " +
+                                         std::string(gpu::last_error()));
+            }
+        }
+        stage_pinned = gpu::alloc_host(reinterpret_cast<void**>(&stage[0]), max_blk_w8) &&
+                       gpu::alloc_host(reinterpret_cast<void**>(&stage[1]), max_blk_w8);
+        if (!stage_pinned) {
+            for (int k = 0; k < 2; ++k) {
+                if (stage[k] != nullptr) gpu::free(stage[k]);
+                stage[k] = nullptr;
+                stage_heap[k].resize(max_blk_w8);
+            }
+        }
+    }
+
+    void release(void* s, void* copy_s) {
+        if (s != nullptr) gpu::stream_sync(s);
+        if (copy_s != nullptr) gpu::stream_sync(copy_s);
+        for (int k = 0; k < 2; ++k) {
+            if (slot_ready[k] != nullptr) gpu::event_destroy(slot_ready[k]);
+            if (slot_used[k] != nullptr) gpu::event_destroy(slot_used[k]);
+            if (stage_free[k] != nullptr) gpu::event_destroy(stage_free[k]);
+            if (stage[k] != nullptr) gpu::free(stage[k]);
+            slot_ready[k] = slot_used[k] = stage_free[k] = nullptr;
+            stage[k] = nullptr;
+            stage_heap[k].clear();
+        }
+        stage_pinned = false;
     }
 };
 
 void PH3ImageVae::decode_tiles_batch(const std::vector<const float*>& z_tiles, int64_t th, int64_t tw,
-                                     DecBatchScratch& sc, std::vector<std::vector<float>>& rgb_outs) {
+                                     DecBatchScratch& sc, std::vector<std::vector<float>>& rgb_outs,
+                                     DecStreamBuffers* stream_bufs) {
     const int64_t B = static_cast<int64_t>(z_tiles.size());
     if (B <= 0) return;
     const int64_t N = th * tw;
@@ -1052,7 +1185,12 @@ void PH3ImageVae::decode_tiles_batch(const std::vector<const float*>& z_tiles, i
     }
 
     ensure_tile_rope(th, tw);
-    sc.ensure(B, N, s_);
+    const char* wf = strata::env_get("W8_FUSED");
+    const bool wf_off = wf != nullptr && std::strtol(wf, nullptr, 10) == 0;
+    const bool want_y_bf16 = !wf_off && use_w8_ && kernels::i8_gemm_takes(M, 2 * F, C, 2 * F, s_) &&
+                             kernels::i8_gemm_takes(M, 3 * C, C, 3 * C, s_) &&
+                             kernels::i8_gemm_takes(M, C, C, C, s_) && kernels::i8_gemm_takes(M, C, F, C, s_);
+    sc.ensure(B, N, s_, want_y_bf16);
     gpu::copy(sc.z16, z16_h.data(), z16_h.size() * sizeof(uint16_t));
 
     // 2) Batched x_embedder + scatter register/cls tokens
@@ -1065,26 +1203,38 @@ void PH3ImageVae::decode_tiles_batch(const std::vector<const float*>& z_tiles, i
         sx_slot ^= 1;
         return sc.sx + static_cast<int64_t>(sx_slot) * M;
     };
-    auto run_w8_deferred = [&](const ImageVitLinear& l, const int8_t* x8_in, const float* sx_in, float* y_buf) -> DitOut {
+    bool fused_ok = want_y_bf16;
+    auto run_w8_deferred = [&](const ImageVitLinear& l, const int8_t* x8_in, const float* sx_in) -> DitOut {
         DitOut out;
         out.C = l.out;
-        if (prefill::Gemm::w8a8(x8_in, sx_in, l.w8, l.sw, l.bias, y_buf, M, l.out, l.in, l.out, /*bf16_out=*/true,
+        if (!sc.y_f32 && l.out > F) {
+            if (fused_ok &&
+                kernels::i8_gemm_bf16(x8_in, sx_in, l.w8, l.sw, l.bias, reinterpret_cast<uint16_t*>(sc.y32), M,
+                                      l.out, l.in, l.out, s_)) {
+                out.bf = reinterpret_cast<const uint16_t*>(sc.y32);
+                return out;
+            }
+            sc.grow_y_f32(s_);
+        }
+        if (prefill::Gemm::w8a8(x8_in, sx_in, l.w8, l.sw, l.bias, sc.y32, M, l.out, l.in, l.out, /*bf16_out=*/true,
                                 s_)) {
-            out.bf = reinterpret_cast<const uint16_t*>(y_buf);
+            out.bf = reinterpret_cast<const uint16_t*>(sc.y32);
+            fused_ok = true;
         } else {
-            out.i = reinterpret_cast<const int32_t*>(y_buf);
+            out.i = reinterpret_cast<const int32_t*>(sc.y32);
             out.sx = sx_in;
             out.sw = l.sw;
             out.b = l.bias;
+            fused_ok = false;
         }
         return out;
     };
 
-    for (const ImageVitBlock& blk : dec_blocks_) {
+    auto run_block = [&](const ImageVitBlock& blk) {
         // Attention: RMSNorm + Regular256 -> QKV GEMM -> QK-norm + periodic RoPE -> batched SDPA -> O GEMM + LS1
         float* sx1 = next_sx();
         kernels::rows_i8_of(VaeRmsI8Reg{sc.x32, blk.norm1.w, C, 1e-5f}, M, C, sc.x8, sx1, s_);
-        const DitOut qkv_out = run_w8_deferred(blk.qkv, sc.x8, sx1, sc.y32);
+        const DitOut qkv_out = run_w8_deferred(blk.qkv, sc.x8, sx1);
         {
             kernels::qk::Shape sh{M, kDecHeads, kDecHeads, kDecHeadDim};
             sh.wq = dec_ones_hd_;
@@ -1115,17 +1265,123 @@ void PH3ImageVae::decode_tiles_batch(const std::vector<const float*>& z_tiles, i
         }
         float* sx_o = next_sx();
         kernels::rows_i8(sc.att16, false, M, C, sc.x8, sx_o, nullptr, s_, true);
-        const DitOut o_out = run_w8_deferred(blk.o, sc.x8, sx_o, sc.y32);
+        const DitOut o_out = run_w8_deferred(blk.o, sc.x8, sx_o);
         ls_add_f32_out(sc.x32, o_out, blk.ls1, M, C, s_);
 
         // SwiGLU MLP: RMSNorm + Regular256 -> FC1 GEMM -> SwiGLU + Regular256 -> FC2 GEMM + LS2
         float* sx_m1 = next_sx();
         kernels::rows_i8_of(VaeRmsI8Reg{sc.x32, blk.norm2.w, C, 1e-5f}, M, C, sc.x8, sx_m1, s_);
-        const DitOut fc1_out = run_w8_deferred(blk.fc1, sc.x8, sx_m1, sc.y32);
+        const DitOut fc1_out = run_w8_deferred(blk.fc1, sc.x8, sx_m1);
         float* sx_m2 = next_sx();
         kernels::rows_i8_of(VaeSwiGluI8Vec{fc1_out, F}, M, F, sc.x8, sx_m2, s_);
-        const DitOut fc2_out = run_w8_deferred(blk.fc2, sc.x8, sx_m2, sc.y32);
+        const DitOut fc2_out = run_w8_deferred(blk.fc2, sc.x8, sx_m2);
         ls_add_f32_out(sc.x32, fc2_out, blk.ls2, M, C, s_);
+    };
+
+    if (stream_bufs == nullptr) {
+        for (const ImageVitBlock& blk : dec_blocks_) run_block(blk);
+    } else {
+        // 2-slot async streaming decode: a background packer thread packs block i+2 into pinned staging and submits
+        // async H2D for block i+1 on copy_s_ while compute runs block i on s_.
+        std::mutex mu;
+        std::condition_variable cv;
+        int slot_released_for[2] = {0, 1};
+        int slot_issued_for[2] = {-1, -1};
+        bool abort_worker = false;
+        std::string worker_err;
+        const int nt = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
+
+        std::thread worker([&] {
+            try {
+                for (int i = 0; i < kDecLayers; ++i) {
+                    const int k = i & 1;
+                    if (stream_bufs->stage_pinned && i >= 2) gpu::event_sync(stream_bufs->stage_free[k]);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (abort_worker) return;
+                    }
+                    int8_t* dst = stream_bufs->stage_pinned ? stream_bufs->stage[k] : stream_bufs->stage_heap[k].data();
+                    pack_dec_block(i, dst, nt);
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&] { return abort_worker || slot_released_for[k] == i; });
+                        if (abort_worker) return;
+                    }
+                    if (i >= 2 && !gpu::stream_wait_event(copy_s_, stream_bufs->slot_used[k]))
+                        throw std::runtime_error("image engine (P-H3-Image VAE stream): wait failed: " +
+                                                 std::string(gpu::last_error()));
+                    const size_t blk_bytes = dec_meta_[static_cast<size_t>(i)].blk_bytes;
+                    if (!gpu::copy_async(dec_stream_slots_[k], dst, blk_bytes, copy_s_, "VAE dec", i))
+                        throw std::runtime_error("image engine (P-H3-Image VAE stream): copy failed: " +
+                                                 std::string(gpu::last_error()));
+                    if (stream_bufs->stage_pinned && !gpu::event_record(stream_bufs->stage_free[k], copy_s_))
+                        throw std::runtime_error("image engine (P-H3-Image VAE stream): event failed: " +
+                                                 std::string(gpu::last_error()));
+                    if (!gpu::event_record(stream_bufs->slot_ready[k], copy_s_))
+                        throw std::runtime_error("image engine (P-H3-Image VAE stream): event failed: " +
+                                                 std::string(gpu::last_error()));
+                    if (!stream_bufs->stage_pinned) gpu::event_sync(stream_bufs->slot_ready[k]);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        slot_issued_for[k] = i;
+                    }
+                    cv.notify_all();
+                }
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(mu);
+                worker_err = e.what();
+                cv.notify_all();
+            }
+        });
+
+        try {
+            for (int i = 0; i < kDecLayers; ++i) {
+                const int k = i & 1;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return !worker_err.empty() || slot_issued_for[k] == i; });
+                    if (!worker_err.empty()) throw std::runtime_error(worker_err);
+                }
+                if (!gpu::stream_wait_event(s_, stream_bufs->slot_ready[k]))
+                    throw std::runtime_error("image engine (P-H3-Image VAE stream): compute wait failed: " +
+                                             std::string(gpu::last_error()));
+                const DecLayerMeta& m = dec_meta_[static_cast<size_t>(i)];
+                int8_t* w8_d = dec_stream_slots_[k];
+                ImageVitBlock blk{};
+                blk.norm1.w = dec_small_d_ + m.n1;
+                blk.norm2.w = dec_small_d_ + m.n2;
+                blk.ls1 = dec_small_d_ + m.ls1;
+                blk.ls2 = dec_small_d_ + m.ls2;
+                blk.qkv = {nullptr, w8_d, dec_small_d_ + m.qkv_s, dec_small_d_ + m.qkv_b, m.qkv.k, m.qkv.n};
+                blk.o = {nullptr, w8_d + m.n_qkv, dec_small_d_ + m.o_s, dec_small_d_ + m.o_b, m.o.k, m.o.n};
+                blk.fc1 = {nullptr, w8_d + m.n_qkv + m.n_o, dec_small_d_ + m.fc1_s, dec_small_d_ + m.fc1_b,
+                           m.fc1.k, m.fc1.n};
+                blk.fc2 = {nullptr, w8_d + m.n_qkv + m.n_o + m.n_fc1, dec_small_d_ + m.fc2_s, dec_small_d_ + m.fc2_b,
+                           m.fc2.k, m.fc2.n};
+                run_block(blk);
+                if (!gpu::event_record(stream_bufs->slot_used[k], s_))
+                    throw std::runtime_error("image engine (P-H3-Image VAE stream): used event failed: " +
+                                             std::string(gpu::last_error()));
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    slot_released_for[k] = i + 2;
+                }
+                cv.notify_all();
+            }
+            worker.join();
+            if (!worker_err.empty()) throw std::runtime_error(worker_err);
+            gpu::stream_sync(copy_s_);
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                abort_worker = true;
+            }
+            cv.notify_all();
+            if (worker.joinable()) worker.join();
+            gpu::stream_sync(s_);
+            gpu::stream_sync(copy_s_);
+            throw;
+        }
     }
 
     // 4) Gather first N tokens of each tile -> LayerNorm16 -> proj_out [768, 2048]
@@ -1159,12 +1415,17 @@ void PH3ImageVae::decode_tiles_batch(const std::vector<const float*>& z_tiles, i
 }
 
 void PH3ImageVae::decode(const float* latent, int64_t lat_h, int64_t lat_w, std::vector<uint8_t>& out_rgba,
-                         bool tiled) {
+                         bool tiled, bool stream_weights) {
     const int64_t H = lat_h * kVaeRatio, W = lat_w * kVaeRatio;
     out_rgba.assign(static_cast<size_t>(H * W * 4), 255);
     if (dry_) return;
     std::string err;
-    if (!load_decoder(err)) throw std::runtime_error(err);
+    const bool use_stream = stream_weights && !dec_loaded_ && use_w8_ && dec_is_int8_;
+    if (use_stream) {
+        if (!load_decoder_stream(err)) throw std::runtime_error(err);
+    } else {
+        if (!load_decoder(err)) throw std::runtime_error(err);
+    }
 
     // Un-normalize latent: z = z * latents_std + latents_mean
     std::vector<float> z(static_cast<size_t>(kLatCh * lat_h * lat_w));
@@ -1178,7 +1439,24 @@ void PH3ImageVae::decode(const float* latent, int64_t lat_h, int64_t lat_w, std:
 
     std::vector<float> canvas(static_cast<size_t>(3 * H * W), 0.f);
     if (!tiled || (H <= kTileSize && W <= kTileSize)) {
-        decode_tile(z.data(), lat_h, lat_w, canvas);
+        if (use_stream) {
+            DecBatchScratch sc;
+            DecStreamBuffers sbufs;
+            try {
+                sbufs.init(dec_max_blk_w8_);
+                std::vector<std::vector<float>> outs;
+                decode_tiles_batch({z.data()}, lat_h, lat_w, sc, outs, &sbufs);
+                canvas = std::move(outs[0]);
+                sbufs.release(s_, copy_s_);
+                sc.release(s_);
+            } catch (...) {
+                sbufs.release(s_, copy_s_);
+                sc.release(s_);
+                throw;
+            }
+        } else {
+            decode_tile(z.data(), lat_h, lat_w, canvas);
+        }
     } else {
         const TilePlan yp = split_tiles(H, kTileSize, kTileOverlapMin, kVaeRatio);
         const TilePlan xp = split_tiles(W, kTileSize, kTileOverlapMin, kVaeRatio);
@@ -1186,11 +1464,14 @@ void PH3ImageVae::decode(const float* latent, int64_t lat_h, int64_t lat_w, std:
         const size_t n_tiles = ny * nx;
         const int64_t zth = yp.len[0] / kVaeRatio;
         const int64_t ztw = xp.len[0] / kVaeRatio;
-        bool uniform_tiles = use_w8_ && !dec_blocks_.empty() && dec_blocks_[0].qkv.is_w8();
+        bool uniform_tiles = use_w8_ && (use_stream || (!dec_blocks_.empty() && dec_blocks_[0].qkv.is_w8()));
         for (size_t i = 0; uniform_tiles && i < ny; ++i)
             if (yp.len[i] / kVaeRatio != zth) uniform_tiles = false;
         for (size_t j = 0; uniform_tiles && j < nx; ++j)
             if (xp.len[j] / kVaeRatio != ztw) uniform_tiles = false;
+        if (!uniform_tiles && use_stream) {
+            if (!load_decoder(err)) throw std::runtime_error(err);
+        }
 
         std::vector<std::vector<float>> decoded_tiles(n_tiles);
         if (uniform_tiles) {
@@ -1210,19 +1491,30 @@ void PH3ImageVae::decode(const float* latent, int64_t lat_h, int64_t lat_w, std:
             }
             size_t free_b = 0, total_b = 0;
             gpu::mem_info(&free_b, &total_b);
-            const size_t batch_cap = free_b >= (1500ull << 20) ? 16u : (free_b >= (600ull << 20) ? 4u : 1u);
+            const char* wf = strata::env_get("W8_FUSED");
+            const bool wf_off = wf != nullptr && std::strtol(wf, nullptr, 10) == 0;
+            const bool y_bf16_est = !wf_off && kernels::i8_gemm_ok(s_);
+            const uint64_t per_tile = DecBatchScratch::per_tile_bytes(zth * ztw, y_bf16_est);
+            const uint64_t headroom = 192ull << 20;
+            const uint64_t usable = free_b > headroom ? free_b - headroom : 0;
+            const size_t batch_cap = std::clamp<size_t>(
+                static_cast<size_t>(usable / std::max<uint64_t>(per_tile, 1u)), 1u, std::min<size_t>(n_tiles, 64u));
             DecBatchScratch sc;
+            DecStreamBuffers sbufs;
             try {
+                if (use_stream) sbufs.init(dec_max_blk_w8_);
                 for (size_t off = 0; off < n_tiles; off += batch_cap) {
                     const size_t cnt = std::min(batch_cap, n_tiles - off);
                     std::vector<const float*> ptrs(cnt);
                     for (size_t k = 0; k < cnt; ++k) ptrs[k] = z_tiles[off + k].data();
                     std::vector<std::vector<float>> outs;
-                    decode_tiles_batch(ptrs, zth, ztw, sc, outs);
+                    decode_tiles_batch(ptrs, zth, ztw, sc, outs, use_stream ? &sbufs : nullptr);
                     for (size_t k = 0; k < cnt; ++k) decoded_tiles[off + k] = std::move(outs[k]);
                 }
+                if (use_stream) sbufs.release(s_, copy_s_);
                 sc.release(s_);
             } catch (...) {
+                if (use_stream) sbufs.release(s_, copy_s_);
                 sc.release(s_);
                 throw;
             }

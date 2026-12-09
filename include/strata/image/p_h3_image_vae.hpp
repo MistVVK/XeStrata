@@ -56,12 +56,16 @@ public:
     }
 
     uint64_t decoder_bytes() const { return dec_weight_bytes_; }
+    uint64_t decoder_stream_bytes() const { return dec_stream_weight_bytes_; }
+    bool decoder_loaded() const { return dec_loaded_; }
     uint64_t encoder_bytes() const { return enc_weight_bytes_; }
     uint64_t held_bytes() const { return dec_held_bytes_ + enc_held_bytes_ + vit_.held_bytes(); }
 
     /// Decode normalized latent `[24][lat_h][lat_w]` -> RGBA8 `[lat_h*16][lat_w*16][4]` (default tiled 256 px).
+    /// When `stream_weights` is true and W8A8 int8 weights are active (and not already resident), streams the 36
+    /// transformer blocks through two device slots overlapped with compute on a dedicated copy stream.
     void decode(const float* latent, int64_t lat_h, int64_t lat_w, std::vector<uint8_t>& out_rgba,
-                bool tiled = true);
+                bool tiled = true, bool stream_weights = false);
 
     /// Encode RGBA8 `[height][width][4]` (multiples of 16) -> normalized latent `[24][height/16][width/16]`
     /// using the 3D Causal CNN Encoder (reduced to `kt=2` 2D slices for T=1) + posterior sample (`seed = 42`
@@ -75,11 +79,23 @@ public:
 
 private:
     struct DecBatchScratch;
+    struct DecStreamBuffers;
     struct EncScratch;
+    struct DecLayerMeta {
+        ComfyQuantMatrix qkv, o, fc1, fc2;
+        size_t n1 = 0, n2 = 0, ls1 = 0, ls2 = 0;
+        size_t qkv_b = 0, qkv_s = 0, o_b = 0, o_s = 0, fc1_b = 0, fc1_s = 0, fc2_b = 0, fc2_s = 0;
+        size_t n_qkv = 0, n_o = 0, n_fc1 = 0, n_fc2 = 0, blk_bytes = 0;
+    };
+    bool ensure_dec_meta(std::string& err);
+    bool load_decoder_common(std::string& err);
+    bool load_decoder_stream(std::string& err);
     bool load_decoder(std::string& err);
+    void pack_dec_block(int layer_idx, int8_t* dst, int nt) const;
     void decode_tile(const float* z_tile, int64_t th, int64_t tw, std::vector<float>& rgb_out);
     void decode_tiles_batch(const std::vector<const float*>& z_tiles, int64_t th, int64_t tw,
-                            DecBatchScratch& sc, std::vector<std::vector<float>>& rgb_outs);
+                            DecBatchScratch& sc, std::vector<std::vector<float>>& rgb_outs,
+                            DecStreamBuffers* stream_bufs = nullptr);
     void ensure_tile_rope(int64_t th, int64_t tw);
 
     struct EncBlock {
@@ -99,6 +115,7 @@ private:
 
     std::unique_ptr<ComfyQuantFile> file_;
     void* s_ = nullptr;
+    void* copy_s_ = nullptr;
     bool dry_ = false;
     bool dec_is_int8_ = false;
     bool use_w8_ = false;
@@ -107,13 +124,22 @@ private:
     ImageVitRunner vit_;
 
     std::vector<float> latents_mean_, latents_std_;
-    uint64_t dec_weight_bytes_ = 0, enc_weight_bytes_ = 0;
+    uint64_t dec_weight_bytes_ = 0, dec_stream_weight_bytes_ = 0, enc_weight_bytes_ = 0;
+
+    // Cached host metadata for W8A8 int8 decoder blocks (persists across drop_decoder, cleared in close)
+    bool dec_meta_ready_ = false;
+    std::vector<DecLayerMeta> dec_meta_;
+    std::vector<float> dec_small_host_;
+    size_t dec_max_blk_w8_ = 0;
 
     // Decoder GPU state
+    bool dec_small_loaded_ = false;
     bool dec_loaded_ = false;
     std::vector<void*> dec_allocs_;
     uint64_t dec_held_bytes_ = 0;
     std::vector<ImageVitBlock> dec_blocks_;
+    float* dec_small_d_ = nullptr;
+    int8_t* dec_stream_slots_[2] = {nullptr, nullptr};
     std::vector<float> post_quant_w_, post_quant_b_;       // [24*24], [24] F32 on host (tiny)
     uint16_t* x_emb_w16_ = nullptr;                        // [2048, 24] FP16
     float* x_emb_b_ = nullptr;                             // [2048] F32
