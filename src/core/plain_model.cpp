@@ -5221,10 +5221,13 @@ void PlainModel::finish_experts() {
             cap = mib > 0 ? (uint64_t) mib << 20 : 0;
         } else if (!integrated_gpu(Runtime::get().device())) {
             detail::HostMemory hm;
-            uint64_t headroom = 8ull << 30;
+            uint64_t auto_headroom = 8ull << 30;
             for (PlainModel* st : chain())
-                if (st->level_zero_) headroom += st->total_b_ / 2;
-            headroom = detail::ram_headroom(headroom);
+                if (st->level_zero_) auto_headroom += st->total_b_ / 2;
+            const uint64_t headroom = detail::ram_headroom(auto_headroom);
+            if (headroom != auto_headroom)
+                std::fprintf(stderr, "xestrata plain: RAM headroom %.2f GiB (auto %.2f GiB)\n",
+                             (double) headroom / 1073741824.0, (double) auto_headroom / 1073741824.0);
             if (detail::host_available_memory(hm)) {
                 const uint64_t cma = strata::platform::cma_free_bytes();
                 const uint64_t avail = std::min(hm.available - std::min(hm.available, cma), hm.cgroup_limit);
@@ -5294,7 +5297,11 @@ void PlainModel::finish_experts() {
         // with 8 GiB left is not known: dropping the files' cache before and during the copy changed nothing.
         if (!level_zero_)
             headroom += std::min<uint64_t>(strata::platform::total_physical_memory() / 5, 16ull << 30);
-        headroom = detail::ram_headroom(headroom);   // the RAM the user asked to leave free (--ram-reserve-mib)
+        const uint64_t auto_headroom = headroom;
+        headroom = detail::ram_headroom(headroom);   // --ram-reserve-mib / XESTRATA_RAM_HEADROOM_MIB
+        if (headroom != auto_headroom)
+            std::fprintf(stderr, "xestrata plain: RAM headroom %.2f GiB (auto %.2f GiB)\n",
+                         (double) headroom / 1073741824.0, (double) auto_headroom / 1073741824.0);
         // the order the RAM takes them in: the profile's, else each layer's experts in turn
         std::vector<std::pair<int32_t, int32_t>> order = prior_;
         if (order.empty())

@@ -107,8 +107,10 @@ uint64_t ram_reserve_bytes();
 void set_ram_reserve_bytes(uint64_t bytes);
 
 /// A headroom kept free beside a RAM copy or cache, raised to the RAM reserve: the copy (an engine's experts, the
-/// image engine's streamed layers) takes less, so the reserve stays free.
-inline uint64_t ram_headroom(uint64_t headroom) { return std::max(headroom, ram_reserve_bytes()); }
+/// image engine's streamed layers) takes less, so the reserve stays free.  When XESTRATA_RAM_HEADROOM_MIB /
+/// STRATA_RAM_HEADROOM_MIB is set to a positive MiB value, it replaces the automatic headroom (while still keeping at
+/// least ram_reserve_bytes(), #104).
+uint64_t ram_headroom(uint64_t headroom);
 
 /// #4051 (upstream 07d5ecfac): wait for the RAM an arena needs to come back.  An engine that was still exiting (or a
 /// program that was ending) holds memory a few seconds longer than its process; loading into that shortfall sent a 60 GiB

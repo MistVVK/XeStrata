@@ -522,6 +522,15 @@ uint64_t ram_reserve_bytes() {
 
 void set_ram_reserve_bytes(uint64_t bytes) { g_ram_reserve.store((int64_t) bytes); }
 
+uint64_t ram_headroom(uint64_t headroom) {
+    const char* ov = strata::env_get("RAM_HEADROOM_MIB");
+    if (ov != nullptr && ov[0] != '\0') {
+        const long long mib = std::strtoll(ov, nullptr, 10);
+        if (mib > 0) headroom = (uint64_t) mib << 20;
+    }
+    return std::max(headroom, ram_reserve_bytes());
+}
+
 std::string page_cache_hint(const std::string& meminfo_text) {
     const auto kib = [&](const char* key) -> uint64_t {
         std::istringstream in(meminfo_text);
