@@ -239,8 +239,8 @@
   "BLAS": {
    "reads": [
     "src/image/train_control.cpp:139",
-    "src/kernels/xe/i8_gemm.cpp:765",
-    "src/kernels/xe/i8_gemm.cpp:973",
+    "src/kernels/xe/i8_gemm.cpp:1129",
+    "src/kernels/xe/i8_gemm.cpp:1337",
     "src/prefill/gemm.cpp:309",
     "src/prefill/gemm.cpp:417"
    ]
@@ -1095,7 +1095,7 @@
   },
   "IMAGE_STREAM_SOURCE": {
    "reads": [
-    "src/image/qi_stream.cpp:412"
+    "src/image/qi_stream.cpp:431"
    ]
   },
   "IMAGE_URL_PRIVATE": {
@@ -1914,8 +1914,8 @@
     "src/core/plain_model.cpp:4631",
     "src/core/plain_model.cpp:4872",
     "src/image/train_control.cpp:139",
-    "src/kernels/xe/i8_gemm.cpp:765",
-    "src/kernels/xe/i8_gemm.cpp:973",
+    "src/kernels/xe/i8_gemm.cpp:1129",
+    "src/kernels/xe/i8_gemm.cpp:1337",
     "src/prefill/gemm.cpp:255",
     "src/prefill/gemm.cpp:97"
    ]
@@ -1993,7 +1993,7 @@
     "src/image/mf_dit.cpp:123",
     "src/image/moss_dit.cpp:213",
     "src/image/p_h3_image_dit.cpp:583",
-    "src/image/p_h3_image_vae.cpp:516"
+    "src/image/p_h3_image_vae.cpp:538"
    ]
   },
   "NO_XMX": {
@@ -2765,7 +2765,7 @@
    "reads": [
     "src/core/plain_model.cpp:5305",
     "src/core/plain_model_ernie.cpp:5021",
-    "src/image/qi_stream.cpp:518",
+    "src/image/qi_stream.cpp:548",
     "src/program/generate.cpp:9199"
    ]
   },
@@ -3467,6 +3467,8 @@
   },
   "W8_FUSED": {
    "reads": [
+    "src/image/p_h3_image_vae.cpp:1188",
+    "src/image/p_h3_image_vae.cpp:1494",
     "src/prefill/gemm.cpp:1263"
    ]
   },
