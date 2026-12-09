@@ -297,8 +297,6 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                 if (!iqr_rot_ready || iqr_rot_g256 != g256) {
                     iqr::had_quant_act_i8(x_f32, n_embd, 1, (int) n_embd, native->iqr_xq, native->iqr_xs,
                                           act_mode(*native->iqr_up), s);
-                    iqr_rot_ready = true;
-                    iqr_rot_g256 = g256;
                 }
                 iqr::gemm(*native->iqr_up, native->iqr_xq, native->iqr_xs, 1, up, n_ff, s);
             }
