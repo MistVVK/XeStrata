@@ -9868,7 +9868,11 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
         const size_t dedup_need_b =
             dedup_hdr +
             align256(static_cast<size_t>(n_pack_buckets) * static_cast<size_t>(n_slots) * sizeof(MoeDedupEntry));
-        const bool use_dedup = (T >= 2) && (n_slots <= 128) && any_dedup_mad && (dedup_need_1 <= dedup_avail);
+        // Multi-slot weight dedup keeps vgpr=120 at high wave occupancy on AMD RDNA/HIP (-12% MoE graph time), whereas
+        // on CUDA (168 regs/thread vs 70-79 on single-slot) and Intel 128-GRF Xe GPUs single-slot L2 hits run faster.
+        const bool is_hip = (dev.get_backend() == sycl::backend::ext_oneapi_hip);
+        const bool use_dedup =
+            is_hip && (T >= 2) && (n_slots <= 128) && any_dedup_mad && (dedup_need_1 <= dedup_avail);
         const bool use_bucket_pack =
             use_dedup && all_dedup_packed && (n_gu > 1 || (!fuse_w2 && n_dn > 1)) && (n_pack_buckets > 0) &&
             (dedup_need_b <= dedup_avail);
