@@ -1071,7 +1071,7 @@ struct IqrMoeDirectMadKernel {
 // Fused W2 Down + Router-weighted Combine + optional Shared/Residual epilogue for decode when the output grid
 // `T * (N / 16)` saturates the device's compute units on its own. Keeps a single 16-float accumulator array per lane
 // (matching IqrMoeDirectMadKernel's register footprint) and applies ROW_F32 row scales on the 16 reduced outputs only.
-template<int B, bool ROW_F32, int KW, int SG>
+template<int B, bool ROW_F32, int KW, int SG, bool M24>
 struct IqrMoeDirectMadFusedCombineKernel {
     static constexpr int kWg = KW * SG;
     static constexpr int kVlanesPerLane = 32 / SG;
@@ -1168,24 +1168,21 @@ struct IqrMoeDirectMadFusedCombineKernel {
 #pragma unroll
                         for (int e4 = 0; e4 < 4; ++e4) xs_rep[e4] = splat_byte(xv, static_cast<uint32_t>(e4));
 
-                        dispatch_mad24(a24, [&](auto mad24_tag) {
-                            constexpr bool kM24 = decltype(mad24_tag)::value;
 #pragma unroll
-                            for (int q = 0; q < 16; ++q) {
-                                const int r_loc = 15 - q;
-                                int d = -xsum;
+                        for (int q = 0; q < 16; ++q) {
+                            const int r_loc = 15 - q;
+                            int d = -xsum;
 #pragma unroll
-                                for (int e4 = 0; e4 < 4; ++e4) {
-                                    const uint32_t h =
-                                        mad_hash_t<kM24>(trellis_state_fast<B>(cw, mw, q, e4, st_mask), a24, mb);
-                                    d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
-                                }
-                                const float sc =
-                                    ROW_F32 ? cf_as
-                                            : (eval_fold_scale_dyn(c, row0 + static_cast<uint32_t>(r_loc), kb) * cf_as);
-                                acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                const uint32_t h =
+                                    mad_hash_t<M24>(trellis_state_fast<B>(cw, mw, q, e4, st_mask), a24, mb);
+                                d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
                             }
-                        });
+                            const float sc =
+                                ROW_F32 ? cf_as
+                                        : (eval_fold_scale_dyn(c, row0 + static_cast<uint32_t>(r_loc), kb) * cf_as);
+                            acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
+                        }
                         cur[vl] = nxt[vl];
                     }
                 }
@@ -8162,13 +8159,13 @@ void launch_moe_direct_impl(const MoeExpertWeights& w, const int8_t* xq, const f
     finish_launch(stream, ev, "iqr_moe_gemm_direct");
 }
 
-template<int B, bool ROW_F32, int SG>
+template<int B, bool ROW_F32, int SG, bool M24>
 sycl::event submit_direct_mad_fused_combine(sycl::queue& q, const MoeWeightsDev& w, const int8_t* xq, const float* xs,
                                             const int32_t* expert_ids, const float* router_w, const float* shared_f32,
                                             const uint16_t* shared_bf16, const float* shared_gate, float* out_f32,
                                             uint16_t* out_bf16, int64_t ld_out, uint32_t T, uint32_t top_k,
                                             bool add_out) {
-    using K_t = IqrMoeDirectMadFusedCombineKernel<B, ROW_F32, 4, SG>;
+    using K_t = IqrMoeDirectMadFusedCombineKernel<B, ROW_F32, 4, SG, M24>;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> s_red(sycl::range<1>(size_t{4} * size_t{16}), h);
         const size_t groups = static_cast<size_t>(T) * static_cast<size_t>(w.N / 16u);
@@ -8186,20 +8183,29 @@ sycl::event dispatch_direct_mad_fused_combine(sycl::queue& q, const MoeWeightsDe
                                               bool add_out) {
     const int sg = pick_gemv_sg(q.get_device());
     const bool rf32 = (w.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32));
+    const bool m24_host = ((w.mad_a24 >> 24) == 0u) || (sg == 16);
     if (sg == 16) {
-        return rf32 ? submit_direct_mad_fused_combine<B, true, 16>(q, w, xq, xs, expert_ids, router_w, shared_f32,
-                                                                   shared_bf16, shared_gate, out_f32, out_bf16, ld_out,
-                                                                   T, top_k, add_out)
-                    : submit_direct_mad_fused_combine<B, false, 16>(q, w, xq, xs, expert_ids, router_w, shared_f32,
-                                                                    shared_bf16, shared_gate, out_f32, out_bf16, ld_out,
-                                                                    T, top_k, add_out);
+        return rf32 ? submit_direct_mad_fused_combine<B, true, 16, true>(q, w, xq, xs, expert_ids, router_w, shared_f32,
+                                                                         shared_bf16, shared_gate, out_f32, out_bf16,
+                                                                         ld_out, T, top_k, add_out)
+                    : submit_direct_mad_fused_combine<B, false, 16, true>(q, w, xq, xs, expert_ids, router_w,
+                                                                          shared_f32, shared_bf16, shared_gate, out_f32,
+                                                                          out_bf16, ld_out, T, top_k, add_out);
     }
-    return rf32 ? submit_direct_mad_fused_combine<B, true, 32>(q, w, xq, xs, expert_ids, router_w, shared_f32,
-                                                               shared_bf16, shared_gate, out_f32, out_bf16, ld_out, T,
-                                                               top_k, add_out)
-                : submit_direct_mad_fused_combine<B, false, 32>(q, w, xq, xs, expert_ids, router_w, shared_f32,
-                                                                shared_bf16, shared_gate, out_f32, out_bf16, ld_out, T,
-                                                                top_k, add_out);
+    if (m24_host) {
+        return rf32 ? submit_direct_mad_fused_combine<B, true, 32, true>(q, w, xq, xs, expert_ids, router_w, shared_f32,
+                                                                         shared_bf16, shared_gate, out_f32, out_bf16,
+                                                                         ld_out, T, top_k, add_out)
+                    : submit_direct_mad_fused_combine<B, false, 32, true>(q, w, xq, xs, expert_ids, router_w,
+                                                                          shared_f32, shared_bf16, shared_gate, out_f32,
+                                                                          out_bf16, ld_out, T, top_k, add_out);
+    }
+    return rf32 ? submit_direct_mad_fused_combine<B, true, 32, false>(q, w, xq, xs, expert_ids, router_w, shared_f32,
+                                                                      shared_bf16, shared_gate, out_f32, out_bf16,
+                                                                      ld_out, T, top_k, add_out)
+                : submit_direct_mad_fused_combine<B, false, 32, false>(q, w, xq, xs, expert_ids, router_w, shared_f32,
+                                                                       shared_bf16, shared_gate, out_f32, out_bf16,
+                                                                       ld_out, T, top_k, add_out);
 }
 
 template<bool BF16_OUT>
