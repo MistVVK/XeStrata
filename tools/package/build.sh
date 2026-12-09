@@ -27,9 +27,10 @@
 # (the MSVC CRT and Windows SDK xwin fetches, NuGet's packages) are kept in build/pkg-cache/windows/; it shares the
 # Ubuntu packages' compiler cache.
 #
-# Kept between builds: the compiler cache, build/pkg-ccache/<distro>/ (ccache, one per distribution as their
-# compilers differ; at most XESTRATA_CCACHE_MAX, default 40G), from which a package built after another of the same
-# distribution takes most of intel/llvm's and the engine's objects; and in build/pkg-cache/<distro>/, the packages apt
+# Kept between builds: the shared compiler cache named by XESTRATA_PKG_CCACHE_DIR (required; one host-side ccache
+# folder reused across host, package and cross builds, capped at XESTRATA_CCACHE_MAX, default 40G), from which a
+# package built after another takes most of intel/llvm's and the engine's objects; and in
+# ${XESTRATA_PKG_CACHE_DIR:-build/pkg-cache}/<distro>/, the packages apt
 # and dnf fetched, intel/llvm's finished toolchains, one per variant and what decides it, and the engine's device links'
 # outputs (devlink/common/, shared across variants and keyed per target family and toolchain) (tools/package/reuse.sh).
 # Every build uses the second too, a release's builds (.claude/skills/release/scripts/build-packages.sh) included:

@@ -3943,6 +3943,7 @@ IMAGE_EXE = "xestrata-image.exe" if WIN else "xestrata-image"   # the image engi
 # the picture reader: the engine's own vision encoder (strata-vision, built with the engine), on the GPU with "gpu"
 # true in its config and on the CPU without
 VISION_EXE = "xestrata-vision.exe" if WIN else "xestrata-vision"
+DEVICE_EXE = "xestrata-device.exe" if WIN else "xestrata-device"
 # a config written before the programs took XeStrata's names names upstream's: point_engine_parts writes the new ones
 # (repoint_engine, on every start)
 UPSTREAM_EXES = ("strata", "strata-image")   # upstream's names
@@ -4579,7 +4580,7 @@ def elf_needed(path) -> list:
 def engine_files(eng: Path) -> list:
     """The engine's executables and the libraries bundled beside it (the engine folder's lib/), whose linked names
     say what the GPU makers' runtimes must provide."""
-    out = [p for p in (eng / EXE, eng / IMAGE_EXE, eng / VISION_EXE) if p.is_file()]
+    out = [p for p in (eng / EXE, eng / IMAGE_EXE, eng / VISION_EXE, eng / DEVICE_EXE) if p.is_file()]
     out += sorted(p for p in (eng / "lib").glob("*.so*") if p.is_file()) if (eng / "lib").is_dir() else []
     return out
 
@@ -8118,6 +8119,7 @@ def build_engine(llama, comp: dict, data: Path) -> Path:
     if comp["license"] == "contrib" and comp["cuda_archs"] and (cudnn / "include" / "cudnn.h").exists():
         used["cudnn_root"] = str(cudnn)
     engine_ok = (xe and (eng / EXE).exists() and (eng / IMAGE_EXE).exists() and (eng / VISION_EXE).exists()
+                 and (eng / DEVICE_EXE).exists()
                  and meta.get("src") == src and meta.get("compiler") == used and engine_has_device_libs(eng, meta))
     if engine_ok:
         ok("engine already built for this PC")
@@ -8133,8 +8135,8 @@ def build_engine(llama, comp: dict, data: Path) -> Path:
         shutil.rmtree(bdir)                        # CMake keeps the compiler and the -D values it configured with
     say("  The engine's source changed: compiling it again (only what changed) ..." if xe and (eng / EXE).exists()
         and bdir.exists() else "  Compiling the XeStrata engine for the GPU (20-40 minutes, once) ...")
-    # the targets keep upstream's names (CMakeLists.txt); strata-vision is the picture reader
-    cmake_build(ROOT, bdir, ["strata", "strata-image", "strata-vision"],   # upstream's CMake target names
+    # the targets keep upstream's names (CMakeLists.txt); strata-vision reads pictures, strata-device lists GPUs
+    cmake_build(ROOT, bdir, ["strata", "strata-image", "strata-vision", "strata-device"],   # CMake target names
                 [f"-DCMAKE_CXX_COMPILER={comp['cxx']}", f"-DCMAKE_C_COMPILER={comp['cc']}",
                  f"-DSTRATA_LICENSE={comp['license']}",
                  f"-DSTRATA_CUDA_ARCHS={'auto' if comp['cuda_archs'] else ''}",
@@ -8153,7 +8155,7 @@ def build_engine(llama, comp: dict, data: Path) -> Path:
         pending = Path(d) / stamp.name
         pending.write_text(json.dumps({**meta, "src": ""}, indent=1), encoding="utf-8")
         os.replace(pending, stamp)
-        for name in libs + [EXE, IMAGE_EXE, VISION_EXE]:
+        for name in libs + [EXE, IMAGE_EXE, VISION_EXE, DEVICE_EXE]:
             install_binary(bdir / name, eng / name)
         for entry in eng.iterdir():
             if DEVICE_LIB_NAME.fullmatch(entry.name) and entry.name not in libs:
@@ -8207,7 +8209,7 @@ def update_installed_engine() -> None:
     meta = json.loads(info.read_text())
     # an engine compiled before the programs took XeStrata's names has none of EXE's name, one before the picture
     # reader was one binary none of VISION_EXE's: it is compiled again
-    have = (eng / EXE).exists() and (eng / VISION_EXE).exists()
+    have = (eng / EXE).exists() and (eng / VISION_EXE).exists() and (eng / DEVICE_EXE).exists()
     if (have and engine_is_xe(meta) and engine_has_device_libs(eng, meta)
             and meta.get("src") == source_hash(ENGINE_SOURCES)):
         return

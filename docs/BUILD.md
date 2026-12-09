@@ -65,9 +65,11 @@ missing):
 ## The deb and rpm packages
 
 GitHub Releases `contrib-llvm` packages (deb / rpm), the Windows 7z, and `xestrata-gui` are built inside rootless
-Podman containers with `tools/package/build.sh` (leave `XESTRATA_JOBS` unset):
+Podman containers with `tools/package/build.sh` (set `XESTRATA_PKG_CCACHE_DIR` to a persistent host ccache directory,
+and leave `XESTRATA_JOBS` unset):
 
 ```bash
+export XESTRATA_PKG_CCACHE_DIR="$HOME/.cache/ccache"
 tools/package/build.sh ubuntu26.04 cuda13.1   # xestrata-contrib-cuda13.1 (.deb)
 tools/package/build.sh ubuntu26.04 cuda12.4   # xestrata-contrib-cuda12.4 (.deb)
 tools/package/build.sh fedora44 cuda13.4      # xestrata-contrib-cuda13.4 (.rpm)
@@ -84,7 +86,7 @@ Package versions follow `<upstream>-<revision>` (e.g., `0.2.23-1`, tag `xe0.2.23
 | Contents | Location |
 | --- | --- |
 | `xestrata` (`setup.py`), server, web UI, tools, data, systemd user unit | `/usr/share/xestrata`, `/usr/bin/xestrata`, `/usr/lib/systemd/user/xestrata.service` |
-| `xestrata-engine`, `xestrata-image`, `xestrata-vision`, `libsycl.so.9`, UR adapters, oneMath, AOTriton | `<libdir>/xestrata/engine` |
+| `xestrata-engine`, `xestrata-image`, `xestrata-vision`, `xestrata-device`, `libsycl.so.9`, UR adapters, oneMath, AOTriton | `<libdir>/xestrata/engine` |
 | `xestrata-gui` (optional separate package depending on distro `dotnet-runtime-10.0`) | `/usr/lib/xestrata/launcher/`, `/usr/share/doc/xestrata-gui/` |
 
 - Each main variant provides versioned `xestrata-engine` and conflicts with others so one is installed at a time. Main

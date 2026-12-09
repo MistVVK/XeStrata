@@ -57,9 +57,10 @@ cmake --build build/contrib-llvm
 
 ## deb と rpm のパッケージ
 
-GitHub Releases 向けの `contrib-llvm`（deb / rpm）・Windows 7z・`xestrata-gui` は `tools/package/build.sh` で rootless Podman コンテナ内にビルドします（`XESTRATA_JOBS` は未設定のままにします）。
+GitHub Releases 向けの `contrib-llvm`（deb / rpm）・Windows 7z・`xestrata-gui` は `tools/package/build.sh` で rootless Podman コンテナ内にビルドします（ホストの永続 ccache フォルダを `XESTRATA_PKG_CCACHE_DIR` に指定し、`XESTRATA_JOBS` は未設定のままにします）。
 
 ```bash
+export XESTRATA_PKG_CCACHE_DIR="$HOME/.cache/ccache"
 tools/package/build.sh ubuntu26.04 cuda13.1   # xestrata-contrib-cuda13.1 (.deb)
 tools/package/build.sh ubuntu26.04 cuda12.4   # xestrata-contrib-cuda12.4 (.deb)
 tools/package/build.sh fedora44 cuda13.4      # xestrata-contrib-cuda13.4 (.rpm)
@@ -76,7 +77,7 @@ tools/package/build.sh windows cuda12.4       # XeStrata-<版>-windows-x64.7z
 | 内容 | 配置先 |
 | --- | --- |
 | `xestrata`（`setup.py`）、サーバー、Web UI、ツール、データ、systemd user unit | `/usr/share/xestrata`、`/usr/bin/xestrata`、`/usr/lib/systemd/user/xestrata.service` |
-| `xestrata-engine`、`xestrata-image`、`xestrata-vision`、`libsycl.so.9`・UR アダプター・oneMath・AOTriton | `<libdir>/xestrata/engine` |
+| `xestrata-engine`、`xestrata-image`、`xestrata-vision`、`xestrata-device`、`libsycl.so.9`・UR アダプター・oneMath・AOTriton | `<libdir>/xestrata/engine` |
 | `xestrata-gui`（任意・別パッケージ、ディストリビューションの `dotnet-runtime-10.0` に依存） | `/usr/lib/xestrata/launcher/`、`/usr/share/doc/xestrata-gui/` |
 
 - 本体各版は `xestrata-engine` を版付き提供して相互衝突するため、同時に 1 つだけ入ります。`xestrata-gui` は提案（Suggests）のみで、本体は .NET に依存しません。
