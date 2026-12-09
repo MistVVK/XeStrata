@@ -1759,18 +1759,18 @@
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:8360"
+    "src/kernels/xe/iqr_moe.cpp:9045"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:8380"
+    "src/kernels/xe/iqr_moe.cpp:9065"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:8375",
+    "src/kernels/xe/iqr_moe.cpp:9060",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
