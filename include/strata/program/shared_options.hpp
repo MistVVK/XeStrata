@@ -318,7 +318,21 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     if (a == "--expert-profile" && f.expert_profile) { *f.expert_profile = next(a.c_str()); return 1; }
     if (a == "--expert-profile-save" && f.expert_profile_save) { *f.expert_profile_save = next(a.c_str()); return 1; }
     if (a == "--expert-profile-save-every" && f.expert_profile_save_min) return f64(f.expert_profile_save_min);
-    if (a == "--max-context" && f.max_context) return i64(f.max_context);
+    if (a == "--max-context" && f.max_context) {
+        const char* v = next(a.c_str());
+        if (std::string(v) == "auto") {
+            *f.max_context = 0;
+            return 1;
+        }
+        char* end = nullptr;
+        const long long n = std::strtoll(v, &end, 10);
+        if (end == v || *end != '\0') {
+            std::fprintf(stderr, "%s: --max-context takes a positive integer or auto, not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.max_context = n <= 0 ? -1 : n;
+        return 1;
+    }
     if (a == "--max-new" && f.max_new) return i64(f.max_new);
     if (a == "--temperature" && f.temperature) { *f.temperature = std::strtof(next(a.c_str()), nullptr); return 1; }
     if (a == "--top-k" && f.top_k) { *f.top_k = (int) std::strtol(next(a.c_str()), nullptr, 10); return 1; }

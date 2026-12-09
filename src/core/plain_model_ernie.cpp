@@ -4501,7 +4501,22 @@ bool PlainModel::load_ernie(std::string& err) {
             for (int64_t l = 6; l < E.d.layers; l += 7) compress_ratios[static_cast<size_t>(l)] = 0;
         }
 
-        // Round max_cells up to a multiple of RATIO=128 and choose window size
+        // Resolve --max-context auto (0) from available VRAM before layer KV allocation, then round up to RATIO=128.
+        if (opt_.max_cells <= 0) {
+            const int64_t cap = std::clamp<int64_t>(spec_.context_length > 0 ? spec_.context_length : 131072, 4096, 131072);
+            int64_t picked = 32768;
+            size_t vf = 0, vt = 0;
+            if (strata::gpu::mem_info(&vf, &vt) && vf > (3ull << 30)) {
+                const uint64_t kv_elem = (opt_.ernie_kv_format == "f32") ? 4ull
+                                       : (opt_.ernie_kv_format == "bf16" || !opt_.ernie_fp8_quant) ? 2ull : 1ull;
+                const uint64_t per_cell = static_cast<uint64_t>(E.d.layers) * 1024ull * kv_elem + 256ull;
+                const uint64_t reserve = std::max<uint64_t>(3ull << 30, vt / 4);
+                const uint64_t room = vf > reserve ? (vf - reserve) : 0;
+                const int64_t fit = per_cell > 0 ? static_cast<int64_t>(room / per_cell / 1024 * 1024) : 32768;
+                picked = std::clamp<int64_t>(fit, 4096, cap);
+            }
+            opt_.max_cells = std::min<int64_t>(picked, cap);
+        }
         if (opt_.max_cells < 128) opt_.max_cells = 128;
         opt_.max_cells = ((opt_.max_cells + ErnieState::RATIO - 1) / ErnieState::RATIO) * ErnieState::RATIO;
         E.max_cells = opt_.max_cells;

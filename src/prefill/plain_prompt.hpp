@@ -33,6 +33,7 @@ struct PlainModel::PromptGemm {
     const uint8_t** res_wtab_d = nullptr;
     int64_t res_wtab_cap = 0;
     const uint8_t* res_cache_base = nullptr;
+    uint64_t res_off_epoch = 0;
     std::vector<int32_t> res_wtab_shadow;
 
     bool ensure_grp_bufs(int64_t E) {
@@ -58,7 +59,9 @@ struct PlainModel::PromptGemm {
         const int64_t total = n_moe * E;
         if (total <= 0 || static_cast<int64_t>(res.size()) < total) return false;
         const uint8_t* base0 = cache.slots() > 0 ? cache.device_slot(0) : nullptr;
-        if (res_wtab_d != nullptr && res_wtab_cap >= total && res_cache_base == base0 && res_wtab_shadow == res)
+        const uint64_t off_ep = cache.off_epoch();
+        if (res_wtab_d != nullptr && res_wtab_cap >= total && res_cache_base == base0 && res_off_epoch == off_ep &&
+            res_wtab_shadow == res)
             return true;
         if (res_wtab_cap < total || res_wtab_d == nullptr) {
             if (cs != nullptr) strata::gpu::stream_sync(cs);
@@ -84,6 +87,7 @@ struct PlainModel::PromptGemm {
                                h.size() * sizeof(void*)))
             return false;
         res_cache_base = base0;
+        res_off_epoch = off_ep;
         res_wtab_shadow = res;
         return true;
     }

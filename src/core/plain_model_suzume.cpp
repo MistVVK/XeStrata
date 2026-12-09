@@ -388,7 +388,7 @@ struct PlainModel::SuzumeState {
                                                window);
                     } else {
                         k::kv_append_steps(k_pool[ai], v_pool[ai], page_table, steps_dev, k::kStepCount, k_buf, v_buf,
-                                           n_kv * hd, static_cast<int>(c), qs, cs);
+                                           static_cast<int>(n_kv * hd), static_cast<int>(c), qs, cs);
                         k::QsaAttnPools pools{};
                         pools.k_pool = k_pool[ai];
                         pools.v_pool = v_pool[ai];
@@ -652,6 +652,7 @@ bool PlainModel::load_suzume(std::string& err) {
     st->R = spec_.suzume_banks * spec_.suzume_reservoir_dim;
     st->window = spec_.swa_window;
     st->max_cells = opt_.max_cells > 0 ? std::min<int64_t>(opt_.max_cells, spec_.context_length) : spec_.context_length;
+    opt_.max_cells = st->max_cells;
     st->eps = static_cast<float>(spec_.rms_eps);
     st->max_t = std::max(1, opt_.max_t);
     st->max_chunk = (opt_.prompt_chunk > 0) ? std::min<int64_t>(kMaxChunk, opt_.prompt_chunk) : kMaxChunk;

@@ -268,8 +268,6 @@ bool PlainModel::load_glm5(std::string& err) {
     // its decode windows keep their graphs, as the other MoE models' (load_qwen): a window answers the CPU's rings
     // between its graph segments, which the straight form does not.
     step_form_.fix(0);
-    if (s.idx_kpool > 1)
-        opt_.max_cells = (opt_.max_cells + s.idx_kpool - 1) / s.idx_kpool * s.idx_kpool;
     cs_ = strata::gpu::stream_create();
     if (cs_ == nullptr) { err = "plain model: stream create failed"; return false; }
     // the routed experts' SwiGLU limit: one for every MoE layer (a process setting, before any graph)
@@ -394,6 +392,39 @@ bool PlainModel::load_glm5(std::string& err) {
     const int64_t HK = s.ssm_n_group, HV = s.ssm_dt_rank, ZV = s.ssm_d_inner;
     const int64_t C_gdn = has_gdn ? 2 * HK * S + ZV : 0;
     const int64_t KVR = s.kv_lora_rank, ID = s.idx_key_length;
+    if (auto_max_cells_ && first() && last()) {
+        size_t fb = 0, tb = 0;
+        if (strata::gpu::mem_info(&fb, &tb) && fb > 0) {
+            const uint64_t free_b = std::min<uint64_t>(fb, opt_.vram_free_mib >= 0 ? ((uint64_t) opt_.vram_free_mib << 20) : fb);
+            const uint64_t res_b = (opt_.reserve_mib >= 0 ? ((uint64_t) opt_.reserve_mib << 20)
+                                                          : core::vram_room(tb, 1, kTierRoomLeast)) +
+                                   opt_.draft_reserve_bytes + (512ull << 20);
+            const uint64_t healthy_tier = std::max<uint64_t>(1536ull << 20, free_b / 4);
+            const uint64_t hard_tier = 640ull << 20;
+            const bool need_ic = s.idx_top_k > 0 && s.idx_kpool > 1;
+            const bool need_pl = s.idx_top_k > 0 && s.idx_kpool > 0;
+            const uint64_t per_cell_dsa =
+                (need_ic ? (uint64_t) (2 * ID) * 4 : 0ull) +
+                (need_pl ? ((uint64_t) ID * 4 + (uint64_t) s.idx_kpool - 1) / (uint64_t) s.idx_kpool : 0ull) +
+                (opt_.kv_ram ? 0ull : (uint64_t) g_lat_w_ * 2);
+            const uint64_t stage_per_cell = opt_.kv_ram ? (uint64_t) g_lat_w_ * 2 : 0ull;
+            const uint64_t per_cell = (uint64_t) std::max<int64_t>(1, n_dsa) * per_cell_dsa + stage_per_cell;
+            auto pick_for = [&](uint64_t tier_floor) -> int64_t {
+                if (free_b <= res_b + tier_floor || per_cell == 0) return 0;
+                const uint64_t room = free_b - res_b - tier_floor;
+                return std::min<int64_t>(auto_max_cap_, (int64_t) (room / per_cell / 1024 * 1024));
+            };
+            int64_t picked = pick_for(healthy_tier);
+            if (picked < 4096) picked = pick_for(hard_tier);
+            opt_.max_cells = std::clamp<int64_t>(picked > 0 ? picked : 4096, 2048, auto_max_cap_);
+            std::fprintf(stderr, "xestrata plain: --max-context auto resolved ceiling to %lld tokens (MLA/DSA)\n",
+                         (long long) opt_.max_cells);
+        } else {
+            opt_.max_cells = std::min<int64_t>(auto_max_cap_, 32768);
+        }
+    }
+    if (s.idx_kpool > 1)
+        opt_.max_cells = (opt_.max_cells + s.idx_kpool - 1) / s.idx_kpool * s.idx_kpool;
     const int64_t cells = opt_.max_cells;
     if (has_kda) {
         state_bytes_ = (size_t) (H * S * S) * 4;

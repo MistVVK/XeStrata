@@ -122,6 +122,8 @@ public:
     void set_segments(const std::vector<strata::gpu::Graph*>* segments) { segs_ = segments; }
     /// Whether `resident_plan` can run here (the VRAM tier and its slot offsets on the device).
     bool device_plans() const { return skip_ != nullptr && tier_.cache_base != nullptr; }
+    /// Syncs updated host slot offsets (after Tier 2/3 USM piece reallocation) into `slot_off_d_` in place.
+    bool sync_slot_offsets(const uint64_t* host_off, int64_t count);
     /// STRATA_VERIFY_RESIDENT_GRAPH=0: no window graph without the host, even with every expert in VRAM.
     static bool resident_graph_on();
 

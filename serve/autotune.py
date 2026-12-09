@@ -178,7 +178,10 @@ def read(cfg: dict) -> Machine:
     cpu = "--device" in args and str(_arg(args, "--device")).strip() == "cpu"
     slots_ok = not cfg.get("vision") and cfg.get("family") not in ("glm53", "gigachat4") and not cpu
     return Machine(vram=tuple(vram), free=tuple(free), ram=ram, model=model, experts=experts,
-                   ctx=int(_arg(args, "--max-context", 4096)), kv=str(_arg(args, "--kv", "i6r")),
+                   ctx=((32768 if min(vram, default=0.0) < 15 else 131072 if min(vram, default=0.0) < 28 else 262144)
+                        if str(_arg(args, "--max-context", 4096)).strip().lower() == "auto"
+                        else int(_arg(args, "--max-context", 4096))),
+                   kv=str(_arg(args, "--kv", "i6r")),
                    streaming="--kv-resident" in args, cards=cards, slots_ok=slots_ok, why=why)
 
 

@@ -62,7 +62,8 @@ def without(args: list[str], valued=(), bare=()) -> list[str]:
 
 
 def context_of(args: list[str]) -> int:
-    return int(arg_of(args, "--max-context") or 0)
+    raw = str(arg_of(args, "--max-context") or "").strip().lower()
+    return 262144 if raw == "auto" else int(raw or 0)
 
 
 def fits(tier: str, ctx: int) -> bool:

@@ -82,6 +82,12 @@ MoeWindow::~MoeWindow() {
     if (lat_one_ != nullptr) strata::gpu::free(lat_one_);
 }
 
+bool MoeWindow::sync_slot_offsets(const uint64_t* host_off, int64_t count) {
+    if (slot_off_d_ == nullptr || host_off == nullptr || count <= 0 || tier_.n_slots <= 0) return true;
+    const int64_t n = std::min<int64_t>(count, tier_.n_slots);
+    return strata::gpu::copy(slot_off_d_, host_off, (size_t) n * sizeof(unsigned long long));
+}
+
 bool MoeWindow::resident_graph_on() {
     static const bool on = [] {
         const char* v = strata::env_get("VERIFY_RESIDENT_GRAPH");

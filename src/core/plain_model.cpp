@@ -1915,13 +1915,16 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     }
     // (a window wider than the CPU kernels' MAXT tokens: the CPU's experts take it in jobs of MAXT, plain_prompt.cpp
     // and expert_pool_dispatch_multi)
-    if (opt_.max_t < 1 || opt_.max_t > k::kVerifyMaxT || opt_.max_cells < 16) {
+    if (opt_.max_t < 1 || opt_.max_t > k::kVerifyMaxT || (opt_.max_cells != 0 && opt_.max_cells < 16)) {
         err = "plain model: the window or the context is out of range";
         return false;
     }
     // the window rule's sizes: a wide window's (up to max_t), else the 8 rows it always had
     if (opt_.max_t > k::kVerifyNarrowT) policy_ = strata::spec::DraftPolicy(opt_.max_t);
-    if (opt_.cpu) return cpu_load(err);
+    if (opt_.cpu) {
+        if (opt_.max_cells == 0) opt_.max_cells = 32768;
+        return cpu_load(err);
+    }
     // the processor's own graphics through Level Zero: the first Level Zero adapter only (plain_generate.cpp's
     // linkless_gpu_adapter chooses it before the devices are listed; a user's SYCL_UR_USE_LEVEL_ZERO_V2=1 is refused)
     if (const sycl::device& dev = Runtime::get().device();
@@ -2015,6 +2018,26 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         if (!prepare_loop_adapter(err)) return false;
     }
     if (!moe_top_k_check(err)) return false;
+    auto_max_cells_ = (opt_.max_cells == 0);
+    if (auto_max_cells_) {
+        int64_t cap = spec_.context_length > 0 ? spec_.context_length : 131072;
+        k::RopeScaling rf_tmp, rs_tmp;
+        std::string rerr;
+        if (rope_scalings(spec_, opt_, rf_tmp, rs_tmp, rerr) &&
+            rf_tmp.type != k::RopeScalingType::None && rf_tmp.factor > 1.0 && rf_tmp.orig_ctx >= 1.0) {
+            cap = std::max<int64_t>(cap, (int64_t) std::llround(rf_tmp.orig_ctx * rf_tmp.factor));
+        }
+        if (spec_.arch == ModelArch::Glm5Next || spec_.arch == ModelArch::GigaChat4 ||
+            spec_.idx_top_k > 0 || !opt_.qsa_indexer.empty()) {
+            cap = std::min<int64_t>(cap, (int64_t) k::kTopkMaxCells);
+        }
+        auto_max_cap_ = std::clamp<int64_t>(cap, 2048, 262144);
+        // Temporary floor while checking layer split / dense GPU block fit; load_qwen / load_glm5 resolves the
+        // exact post-weight ceiling on single-GPU runs.
+        opt_.max_cells = (opt_.split_auto || !opt_.split_at.empty())
+                             ? std::min<int64_t>(auto_max_cap_, 32768)
+                             : std::min<int64_t>(auto_max_cap_, 4096);
+    }
     if (spec_.arch == ModelArch::SenseNovaLoop) {
         if (opt_.cpu || opt_.encoder || opt_.stream_blocks || !tap_req_.empty() ||
             (opt_.gpu_layers >= 0 && opt_.gpu_layers < spec_.n_layer)) {
@@ -2091,6 +2114,10 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         }
         le_ = opt_.gpu_layers;
         opt_.spec = 0;   // the MTP layer reads the last block's rows on the GPU: not with a CPU tail
+        if (auto_max_cells_) {
+            opt_.max_cells = std::min<int64_t>(auto_max_cap_, 8192);
+            auto_max_cells_ = false;
+        }
         cpu_tail_ = std::make_unique<PlainCpu>();
         if (!cpu_tail_->load(*model_, spec_, opt_, err, le_, nl)) return false;
         std::fprintf(stderr, "xestrata plain: blocks %lld .. %lld on the CPU (%s), the first %lld and the head on the GPU\n",
@@ -3199,7 +3226,149 @@ bool PlainModel::load_qwen(std::string& err) {
             }
         }
     }
+    const bool was_auto_max_cells = auto_max_cells_;
+    auto resolve_qwen_auto_max_cells = [&](bool before_gdn_snap) -> bool {
+        if (!auto_max_cells_ || !(first() && last()) || cpu_tail_ != nullptr) return true;
+        auto_max_cells_ = false;
+        if (opt_.encoder) {
+            opt_.max_cells = std::min<int64_t>(auto_max_cap_, 32768);
+            return true;
+        }
+        size_t fb = 0, tb = 0;
+        if (!strata::gpu::mem_info(&fb, &tb) || fb == 0) {
+            opt_.max_cells = std::min<int64_t>(auto_max_cap_, 32768);
+            return true;
+        }
+        const uint64_t free_b = counted_free(fb, fb, opt_.vram_free_mib);
+        uint64_t lay_total = 0, lay_max_blob = 0, per_layer_one_slot = 0;
+        if (!dense_) {
+            std::vector<int64_t> moe_blocks;
+            for (int64_t l = 0; l < s.n_layer; ++l)
+                if (s.layer_routes(l)) moe_blocks.push_back(l);
+            if (model_mtp_ && !mtp_dense_) moe_blocks.push_back(s.n_layer);
+            std::string lerr;
+            if (st_dir_ != nullptr ? build_safetensors_expert_layout(s, lerr)
+                                   : expert_layout_from_gguf(opt_.gguf, moe_blocks, s.n_expert, s.n_embd, s.n_ff_exp, lerr)) {
+                const auto& lay = k::cpu::expert_layout();
+                lay_total = lay.total;
+                lay_max_blob = lay.max_blob;
+                for (size_t li = 0; li < lay.bytes.size(); ++li) per_layer_one_slot += lay.bytes[li];
+            }
+            if (opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 && !opt_.kv_int8 &&
+                lay_total > 0) {
+                const VramTierProfile vp = detect_vram_tier_profile(tb, free_b, lay_total);
+                tight_vram_ = vp.tight;
+                const uint64_t res_est = opt_.reserve_mib >= 0 ? ((uint64_t) opt_.reserve_mib << 20)
+                                         : core::vram_room(tb, 1, kTierRoomLeast) + vp.prompt_pad_bytes;
+                const uint64_t tier_cap = vp.prefer_compressed_kv ? (free_b * 3 / 4) : (free_b / 2);
+                const uint64_t tier_b = std::min<uint64_t>(lay_total + lay_max_blob, tier_cap);
+                const uint64_t kv_room_ref = free_b > res_est + tier_b ? free_b - res_est - tier_b : 0;
+                const int64_t ref_cells = std::min<int64_t>(auto_max_cap_, 32768);
+                const int hd = static_cast<int>(qs.head_dim);
+                auto kv_row = [&](bool i8, int q4, int tcq) -> uint64_t {
+                    const uint64_t i8_row = (uint64_t) hd + (uint64_t) hd / k::KV_Q8_GROUP * 2;
+                    if (tcq != 0) return 2 * k::kv_tcq_bytes_per_head(hd, tcq);
+                    if (q4 == 1) return 2 * k::kv_q4_bytes_per_head(hd);
+                    if (q4 == 2) return i8_row + k::kv_q4_bytes_per_head(hd);
+                    return i8 ? 2 * i8_row : 4 * (uint64_t) hd;
+                };
+                auto fits_ref = [&](uint64_t row, uint64_t* bytes) -> int64_t {
+                    uint64_t kv = 0;
+                    for (int64_t i = 0; i < n_attn; ++i) {
+                        const int64_t c = (s.swa_window > 0 && i < (int64_t) blocks_.size())
+                                              ? std::min<int64_t>(ref_cells, s.swa_window + std::max<int64_t>(opt_.prompt_chunk, opt_.max_t))
+                                              : ref_cells;
+                        kv += (uint64_t) c * (uint64_t) qs.n_head_kv * row;
+                    }
+                    if (bytes != nullptr) *bytes = kv;
+                    return kv <= kv_room_ref ? n_attn : 0;
+                };
+                auto_kv_format(fits_ref, kv_row, n_attn);
+            }
+        }
+        const VramTierProfile vp = detect_vram_tier_profile(tb, free_b, lay_total);
+        tight_vram_ = tight_vram_ || vp.tight;
+        const uint64_t base_reserve =
+            (opt_.reserve_mib >= 0 ? ((uint64_t) opt_.reserve_mib << 20)
+                                   : core::vram_room(tb, 1, kTierRoomLeast)) +
+            opt_.draft_reserve_bytes;
+        uint64_t snap_extra = 0;
+        if (before_gdn_snap && n_gdn_local_ > 0 && (model_mtp_ || opt_.draft_windows > 0 || opt_.suffix_draft > 0)) {
+            snap_extra = (uint64_t) n_gdn_local_ * (uint64_t) opt_.max_t *
+                         (uint64_t) (2 * C + 2 * s.ssm_dt_rank) * 4;
+        }
+        const uint64_t win_buf_est =
+            (uint64_t) opt_.max_t * ((uint64_t) (8 * s.n_embd + 2 * C + 3 * s.ssm_d_inner + n_vocab_) * 4) +
+            (64ull << 20);
+        uint64_t healthy_post = 0, hard_post = 0;
+        if (dense_) {
+            const uint64_t pad = (yskn_ || rad_) && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : vp.prompt_pad_bytes;
+            healthy_post = std::max<uint64_t>(pad, 256ull << 20);
+            hard_post = 128ull << 20;
+        } else {
+            const uint64_t scratch_pad = dynamic_mmvq_scratch_on() ? (32ull << 20) : (64ull << 20);
+            const uint64_t window_b =
+                tier_window_bytes(opt_.max_t, s.n_expert_used, s.n_embd, lay_max_blob, vp.moe_staging_blobs, scratch_pad);
+            const uint64_t fixed_sum = base_reserve + snap_extra + win_buf_est + window_b;
+            const uint64_t rem_after_fixed = free_b > fixed_sum ? (free_b - fixed_sum) : 0;
+            const uint64_t full_tier = lay_total > 0 ? (lay_total + lay_max_blob) : UINT64_MAX;
+            const uint64_t min_slots_b = std::max<uint64_t>(512ull << 20, 4 * per_layer_one_slot);
+            const uint64_t healthy_tier = std::min<uint64_t>(
+                full_tier, std::max<uint64_t>({1536ull << 20, rem_after_fixed / 4, min_slots_b}));
+            const uint64_t hard_tier = std::min<uint64_t>(full_tier, min_slots_b);
+            healthy_post = window_b + healthy_tier;
+            hard_post = window_b + hard_tier;
+        }
+        const size_t hd = (size_t) qs.head_dim;
+        auto kv_one_block = [&](int64_t want) -> uint64_t {
+            const uint64_t cells_h = (uint64_t) std::max<int64_t>(want, 0) * (uint64_t) qs.n_head_kv;
+            const uint64_t codes = cells_h * hd, scales = cells_h * (hd / k::KV_Q8_GROUP) * 2,
+                           q4 = cells_h * (uint64_t) k::kv_q4_bytes_per_head((int) hd);
+            return opt_.kv_i4r != 0 ? 2 * cells_h * k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r)
+                   : opt_.kv_tcq != 0 ? 2 * cells_h * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
+                   : opt_.kv_q4 == 1 ? 2 * q4
+                   : opt_.kv_q4 == 2 ? codes + scales + q4
+                   : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
+        };
+        const int64_t swa_cap = s.swa_window > 0
+            ? ((s.swa_window + std::max<int64_t>(opt_.prompt_chunk, opt_.max_t) + qs.page_size - 1) / qs.page_size * qs.page_size)
+            : 0;
+        const uint64_t slot_mult = (uint64_t) (1 + std::max(0, opt_.batch_slots));
+        auto kv_need_at = [&](int64_t want) -> uint64_t {
+            const int64_t aligned = (std::max<int64_t>(want, qs.page_size) + qs.page_size - 1) / qs.page_size * qs.page_size;
+            uint64_t total = 0;
+            for (int64_t l = lb_; l < le_; ++l) {
+                const Block& b = blocks_[(size_t) l];
+                if (b.attn < 0) continue;
+                const int64_t c = (b.swa && swa_cap > 0 && opt_.batch_slots == 0) ? std::min<int64_t>(aligned, swa_cap) : aligned;
+                total += slot_mult * kv_one_block(c);
+                if (sparse_qsa_) total += (uint64_t) (aligned / 4 + 1) * 128 * 4 + (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
+            }
+            if (has_mtp_) total += slot_mult * kv_one_block(aligned);
+            const int64_t pages = aligned / qs.page_size;
+            total += (uint64_t) pages * 8;
+            if (opt_.vision) total += (uint64_t) aligned * 12;
+            total += (uint64_t) opt_.max_t * (uint64_t) k::qsa_decode_attn_scratch_floats(
+                         sparse_qsa_ ? std::max<int64_t>(aligned, 2052) : aligned, qs) * 4;
+            if (sparse_qsa_) total += (uint64_t) opt_.max_t * (uint64_t) (aligned / 4 + 1) * 4;
+            return total;
+        };
+        const uint64_t fixed_core = base_reserve + snap_extra + win_buf_est;
+        const uint64_t room_healthy = free_b > fixed_core + healthy_post ? (free_b - fixed_core - healthy_post) : 0;
+        auto fit = strata::core::context_that_fits(auto_max_cap_, room_healthy, kv_need_at);
+        if (fit.cells < 4096) {
+            const uint64_t room_hard = free_b > fixed_core + hard_post ? (free_b - fixed_core - hard_post) : 0;
+            const auto fit2 = strata::core::context_that_fits(auto_max_cap_, room_hard, kv_need_at);
+            if (fit2.cells > fit.cells) fit = fit2;
+        }
+        opt_.max_cells = std::clamp<int64_t>(fit.cells > 0 ? fit.cells : 2048, 2048, auto_max_cap_);
+        std::fprintf(stderr,
+                     "xestrata plain: --max-context auto resolved ceiling to %lld tokens (%.2f GiB full K/V budget)\n",
+                     (long long) opt_.max_cells, (double) kv_need_at(opt_.max_cells) / 1073741824.0);
+        return true;
+    };
     if (sparse_qsa_) {
+        if (!resolve_qwen_auto_max_cells(true)) return false;
         qsa_index_.resize((size_t) n_attn);
         qsa_tail_snap_.resize((size_t) n_attn);
         qsa_ord_of_.assign((size_t) n_attn, -1);
@@ -3467,6 +3636,7 @@ bool PlainModel::load_qwen(std::string& err) {
             n_dvocab_ = subset_->size();
         }
     }
+    if (!resolve_qwen_auto_max_cells(false)) return false;
     n_pages_ = (opt_.max_cells + qs.page_size - 1) / qs.page_size;
     opt_.max_cells = n_pages_ * qs.page_size;
     // the sliding-window layers' ring (plamo3): the window and the most cells a run writes at once (a prompt chunk, a
@@ -3594,22 +3764,55 @@ bool PlainModel::load_qwen(std::string& err) {
         k_i4r_.assign((size_t) n_attn, nullptr);
         v_i4r_.assign((size_t) n_attn, nullptr);
         tcq_defer_ = strata::env_auto("KV_TCQ_DEFER") != 0;
-        // --kv-grow: Qwen3.8-Flash-Next's rule for the default (the B70 reports 64 KiB pages, and that engine's cache
-        // in 2 MiB segments ran its prompts 45% slower there; the RTX 4070 reports 2 MiB and was faster)
-        const bool asked = opt_.kv_grow > 0 || (opt_.kv_grow < 0 && vmm_large_pages());
-        const char* why = dense_ ? "a dense model has no expert tier to give VRAM up"
-                        : !(first() && last()) ? "a layer split"
+        // 3-tier elastic K/V growth:
+        //   Tier 1 (2 MiB VMM): VMM K/V + VMM-segmented ExpertCache (or free-VRAM reserve on dense)
+        //   Tier 2 (64 KiB VMM, e.g. Arc Pro B70): VMM K/V + 384 MiB USM-piece ExpertCache (zero prefill slowdown)
+        //   Tier 3 (non-VMM or XESTRATA_KV_GROW=3): per-layer USM K/V realloc (1+1/L peak) + USM-piece ExpertCache
+        const char* ev_grow = strata::env_get("KV_GROW");
+        int want_grow = opt_.kv_grow;
+        if (ev_grow != nullptr && ev_grow[0] != '\0') {
+            if (ev_grow[0] == '0') want_grow = 0;
+            else if (ev_grow[0] == '2') want_grow = 2;
+            else if (ev_grow[0] == '3') want_grow = 3;
+            else want_grow = 1;
+        }
+        const char* iv_env = strata::env_get("KV_GROW_INIT");
+        const long long init_raw = iv_env != nullptr ? std::strtoll(iv_env, nullptr, 10) : 0;
+        const int64_t init_cells = init_raw > 0 ? (int64_t) init_raw : 16384;
+        const bool asked = want_grow > 0 ||
+                           (want_grow < 0 && (was_auto_max_cells || vmm_large_pages() || (serve_ && vmm_available())));
+        const char* why = !(first() && last()) ? "a layer split"
+                        : cpu_tail_ != nullptr ? "a CPU tail"
                         : opt_.batch_slots > 0 ? "--batch"
                         : opt_.encoder ? "an encoder"
                         : kv_stream_slots_ > 0 ? "KV streaming keeps the K/V's VRAM fixed (the ring)"
-                        : !vmm_available() ? "no virtual memory it can use on this GPU"
-                        : opt_.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
-        const bool grow = asked && why == nullptr;
-        if (opt_.kv_grow > 0 && !grow) std::fprintf(stderr, "xestrata plain: --kv-grow is off: %s\n", why);
-        if (grow) opt_.vram_elastic = true;   // the tier in segments it can give up (vram)
-        if (grow)
-            std::fprintf(stderr, "xestrata plain: the elastic K/V: a parked conversation's cells %s\n",
+                        : nullptr;
+        kv_elastic_tier_ = 0;
+        if (asked && why == nullptr && opt_.max_cells > init_cells) {
+            if (want_grow == 3 || !vmm_available()) {
+                kv_elastic_tier_ = 3;
+            } else if (want_grow != 2 && vmm_large_pages() && (dense_ || opt_.vram_segment_mib >= 64)) {
+                kv_elastic_tier_ = 1;
+            } else {
+                kv_elastic_tier_ = 2;
+            }
+        }
+        const bool grow = kv_elastic_tier_ > 0;
+        if (want_grow > 0 && !grow && why != nullptr)
+            std::fprintf(stderr, "xestrata plain: --kv-grow is off: %s\n", why);
+        if (kv_elastic_tier_ == 1 && !dense_) opt_.vram_elastic = true;   // Tier 1: VMM-segmented ExpertCache
+        kv_usm_attn_.assign((size_t) n_attn, false);
+        kv_usm_pages_ = kv_elastic_tier_ == 3
+            ? (std::min<int64_t>(opt_.max_cells, init_cells) + qs.page_size - 1) / qs.page_size
+            : 0;
+        if (grow) {
+            std::fprintf(stderr,
+                         "xestrata plain: elastic K/V tier %d active (initial %lld -> ceiling %lld tokens); "
+                         "a parked conversation's cells %s\n",
+                         kv_elastic_tier_, (long long) std::min<int64_t>(opt_.max_cells, init_cells),
+                         (long long) opt_.max_cells,
                          strata::core::kv_grow_hold() ? "stay while it waits" : "go back after each request");
+        }
         // #5715: the room this stage's K/V cache has, read before any of it is allocated, so a start that does not fit
         // says the largest context that does (context_fit.hpp) instead of the number of cells it stopped at
         size_t kv_room_b = 0, kv_total_b = 0;
@@ -3672,9 +3875,13 @@ bool PlainModel::load_qwen(std::string& err) {
                 v_i4r_[a] = v_i4r_[0];
                 continue;
             }
+            const bool vmm_here = (kv_elastic_tier_ == 1 || kv_elastic_tier_ == 2) && !kv_streamed(a) && !ringed(a);
+            const bool usm_grow_here = (kv_elastic_tier_ == 3) && !kv_streamed(a) && !ringed(a);
+            kv_usm_attn_[a] = usm_grow_here;
             const size_t vram_cells = kv_streamed(a) ? (size_t) (kv_stream_slots_ * qs.n_head_kv * qs.page_size)
-                                    : ringed(a) ? (size_t) (ring_pages_ * qs.n_head_kv * qs.page_size) : cells;
-            const bool ok = alloc_kv(p, vram_cells, grow && !kv_streamed(a));
+                                    : ringed(a) ? (size_t) (ring_pages_ * qs.n_head_kv * qs.page_size)
+                                    : usm_grow_here ? (size_t) (kv_usm_pages_ * qs.n_head_kv * qs.page_size) : cells;
+            const bool ok = alloc_kv(p, vram_cells, vmm_here);
             k_pool_[a] = p.k_pool;
             v_pool_[a] = p.v_pool;
             k_scale_[a] = p.k_scale;
@@ -3738,11 +3945,11 @@ bool PlainModel::load_qwen(std::string& err) {
             allocs_.push_back(kv_stream_table_);
         }
         ++page_table_epoch_;
-        if (grow) {   // the first cells (STRATA_KV_GROW_INIT, 16384 by default) mapped now
-            const char* iv = strata::env_get("KV_GROW_INIT");
-            const long long init = iv != nullptr && std::strtoll(iv, nullptr, 10) > 0 ? std::strtoll(iv, nullptr, 10) : 16384;
+        if (kv_elastic_tier_ == 1 || kv_elastic_tier_ == 2) {
             kv_cells_ = 0;
-            if (!kv_map(std::min<int64_t>(opt_.max_cells, init), err)) return false;
+            if (!kv_map(std::min<int64_t>(opt_.max_cells, init_cells), err)) return false;
+        } else if (kv_elastic_tier_ == 3) {
+            kv_cells_ = std::min<int64_t>(opt_.max_cells, kv_usm_pages_ * qs.page_size);
         }
     }
     if (opt_.batch_slots > 0 && !opt_.vision && !opt_.encoder && !alloc_batch_slots(err)) return false;
@@ -3931,7 +4138,7 @@ void PlainModel::dense_weight_bounds(int64_t& max_elems, int64_t& max_k) const {
 }
 
 void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* host, uint64_t& dev_bytes,
-                              uint64_t& host_bytes, PromptPieces* pieces) const {
+                              uint64_t& host_bytes, PromptPieces* pieces, bool* pieces_overflow) const {
     const ModelSpec& s = spec_;
     const auto& lay = k::cpu::expert_layout();
     const uint64_t N = (uint64_t) s.n_embd, NH = (uint64_t) s.n_head, HD = (uint64_t) s.key_length, NKV = (uint64_t) nkv_;
@@ -3980,7 +4187,8 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     }
     uint64_t at = 0, in = 0;   // in: the bytes taken in piece pi
     size_t pi = 0;
-    const bool sizing = pieces != nullptr && pieces->at.empty();
+    bool overflow = false;
+    const bool sizing = pieces != nullptr && pieces->bytes.empty() && pieces->at.empty();
     const uint64_t cap = sizing ? max_alloc_bytes() : 0;
     if (sizing) pieces->bytes.clear();
     auto take = [&](auto*& ptr, uint64_t bytes) {
@@ -3988,18 +4196,27 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         const uint64_t n = (std::max<uint64_t>(bytes, 1) + 255) & ~255ull;
         if (pieces == nullptr) {
             ptr = dev ? (P) (dev + at) : nullptr;
-        } else {   // the next piece where this one is full (sizing: at the cap; laying out: at the piece's bytes)
-            const uint64_t room = sizing ? cap : pi < pieces->bytes.size() ? pieces->bytes[pi] : 0;
-            if (in > 0 && in + n > room) {
+        } else if (sizing) {
+            if (in > 0 && in + n > cap) {
                 ++pi;
                 in = 0;
             }
-            if (sizing) {
-                if (pieces->bytes.size() <= pi) pieces->bytes.push_back(0);
-                pieces->bytes[pi] = in + n;
-            }
-            ptr = !sizing && pi < pieces->at.size() ? (P) (pieces->at[pi] + in) : nullptr;
+            if (pieces->bytes.size() <= pi) pieces->bytes.push_back(0);
+            pieces->bytes[pi] = in + n;
+            ptr = nullptr;
             in += n;
+        } else {
+            while (pi < pieces->bytes.size() && in + n > pieces->bytes[pi]) {
+                ++pi;
+                in = 0;
+            }
+            if (pi >= pieces->bytes.size() || in + n > pieces->bytes[pi]) {
+                overflow = true;
+                ptr = nullptr;
+            } else {
+                ptr = pi < pieces->at.size() && pieces->at[pi] != nullptr ? (P) (pieces->at[pi] + in) : nullptr;
+                in += n;
+            }
         }
         at += n;
     };
@@ -4237,6 +4454,77 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     hold(b.h_nact, U * k::cpu::kNativeActBytes); hold(b.h_dense_bounds, 2 * sizeof(int32_t));
     hold(b.h_stage, 2 * (uint64_t) PromptBufs::kGroup * lay.max_blob);
     host_bytes = at;
+    if (pieces_overflow != nullptr) *pieces_overflow = overflow;
+}
+
+bool PlainModel::prompt_carve_pieces_fit(int64_t T, const PromptPieces& pieces) const {
+    if (pieces.bytes.empty()) return false;
+    PromptBufs probe = pb_;
+    PromptPieces copy = pieces;
+    copy.at.clear();
+    uint64_t db = 0, hb = 0;
+    bool overflow = false;
+    prompt_carve(T, probe, nullptr, nullptr, db, hb, &copy, &overflow);
+    return !overflow;
+}
+
+bool PlainModel::plan_tier_borrow(int64_t T, int64_t& out_first, PromptPieces* out_pieces) const {
+    const int64_t n = cache_.slots();
+    if (n < 2 || cache_.slot_offsets() == nullptr) return false;
+    const int64_t lowest = lend_lowest(n);
+    if (lowest >= n) return false;
+    PromptBufs probe = pb_;
+    uint64_t db = 0, hb = 0;
+    prompt_carve(T, probe, nullptr, nullptr, db, hb);
+    const int64_t total_end = cache_.bytes_of(n);
+    if ((uint64_t) std::max<int64_t>(0, total_end - cache_.bytes_of(lowest)) < db) return false;
+    int64_t first = n;
+    while (first > lowest && (uint64_t) (total_end - cache_.bytes_of(first)) < db) --first;
+    if (!cache_.usm_elastic()) {
+        if ((uint64_t) (total_end - cache_.bytes_of(first)) < db) return false;
+        out_first = first;
+        if (out_pieces != nullptr) *out_pieces = PromptPieces{};
+        return true;
+    }
+    std::vector<std::pair<uint8_t*, uint64_t>> spans;
+    for (;;) {
+        cache_.collect_usm_borrow_pieces(first, spans);
+        PromptPieces pp;
+        pp.bytes.reserve(spans.size());
+        pp.at.reserve(spans.size());
+        for (const auto& [ptr, bytes] : spans) {
+            pp.at.push_back(ptr);
+            pp.bytes.push_back(bytes);
+        }
+        if (prompt_carve_pieces_fit(T, pp)) {
+            out_first = first;
+            if (out_pieces != nullptr) *out_pieces = std::move(pp);
+            return true;
+        }
+        if (first <= lowest) return false;
+        // Step down across the partial leading span to expose the preceding full USM piece.
+        const uint64_t lead_b = spans.empty() ? 0 : spans.front().second;
+        int64_t next_first = first - 1;
+        if (lead_b > 0) {
+            const int64_t target_off = cache_.bytes_of(first) - 1;
+            while (next_first > lowest && cache_.bytes_of(next_first) > target_off) --next_first;
+        }
+        first = std::max<int64_t>(lowest, next_first);
+        if (first == lowest) {
+            cache_.collect_usm_borrow_pieces(first, spans);
+            PromptPieces pp2;
+            for (const auto& [ptr, bytes] : spans) {
+                pp2.at.push_back(ptr);
+                pp2.bytes.push_back(bytes);
+            }
+            if (prompt_carve_pieces_fit(T, pp2)) {
+                out_first = first;
+                if (out_pieces != nullptr) *out_pieces = std::move(pp2);
+                return true;
+            }
+            return false;
+        }
+    }
 }
 
 bool PlainModel::alloc_prompt_dev(int64_t T, uint64_t room) {
@@ -4376,7 +4664,7 @@ bool PlainModel::open_experts(std::string& err) {
             // If all experts fit in VRAM on a single non-elastic GPU, skip allocating and copying a multi-GiB pinned
             // host arena: fill_tier copies straight from mapped safetensors via small per-thread pinned buffers.
             bool want_st_ram = in_ram_;
-            if (want_st_ram && !opt_.vram_elastic && first() && last()) {
+            if (want_st_ram && !opt_.vram_elastic && kv_elastic_tier_ == 0 && first() && last()) {
                 size_t fb = 0, tb = 0;
                 if (strata::gpu::mem_info(&fb, &tb)) {
                     const uint64_t avail = counted_free(fb, fb, opt_.vram_free_mib);
@@ -4575,7 +4863,8 @@ bool PlainModel::open_experts(std::string& err) {
     }
     for (auto& f : free_) std::reverse(f.begin(), f.end());   // taken from the back: the lowest slot first
     cache_.set_max_piece(max_alloc_bytes());   // in pieces where the tier passes the device's largest allocation
-    if (opt_.vram_elastic) cache_.set_segment_bytes(opt_.vram_segment_mib << 20);   // (whether it can: above)
+    if (opt_.vram_elastic) cache_.set_segment_bytes(opt_.vram_segment_mib << 20);   // Tier 1 VMM segments
+    else if (kv_elastic_tier_ >= 2 && opt_.expert_slots != 0) cache_.set_usm_elastic(384ull << 20);
     if (!slot_bytes.empty()) {
         int fake_fails = strata::env_get("TEST_CACHE_FAIL")
                              ? static_cast<int>(std::strtol(strata::env_get("TEST_CACHE_FAIL"), nullptr, 10))
@@ -4618,12 +4907,15 @@ bool PlainModel::open_experts(std::string& err) {
     }
     n_slots_ = (int64_t) slot_bytes.size();
     tier_whole_ = (q == E) && (n_slots_ == static_cast<int64_t>(moe_local_.size()) * E);
+    const uint64_t raw_left = room > per_layer_b * (uint64_t) q ? room - per_layer_b * (uint64_t) q : 0;
+    const uint64_t kv_future = kv_unmapped_reserve_bytes();
+    const uint64_t beside_after_kv = raw_left > kv_future ? (raw_left - kv_future) : 0;
     if (!opt_.prompt_chunk_given && opt_.prompt_chunk > 0 && prompt_host_ != nullptr && first() && last())
-        auto_prompt_chunk(tier_whole_ ? room - per_layer_b * (uint64_t) q : 0);
+        auto_prompt_chunk(tier_whole_ ? beside_after_kv : 0);
     // every expert has its slot and VRAM is left beside the tier: the prompt's buffers there, for the longest chunk
     // they fit (prompt_borrow then lends no slot, so the prompt reads no expert from RAM)
     {
-        const uint64_t left = room > per_layer_b * (uint64_t) q ? room - per_layer_b * (uint64_t) q : 0;
+        const uint64_t left = beside_after_kv;
         const bool is_uma = integrated_gpu(Runtime::get().device());
         PrefillVramBudget& budget = PrefillVramBudget::for_device(dev_);
         budget.configure(left, reserve, tight_vram_, is_uma);
@@ -4775,17 +5067,19 @@ bool PlainModel::open_experts(std::string& err) {
     // When lendable VRAM cannot even hold prompt_carve(16), fall back automatically to decode-window prefill (--prompt-chunk 0).
     lend_from_ = -1;
     if (opt_.prompt_chunk > 0 && prompt_dev_.at.empty()) {
-        const uint64_t* off = cache_.slot_offsets();
         const int64_t lowest = n_slots_ > 1 ? lend_lowest(n_slots_) : n_slots_;
         const uint64_t lendable =
-            (off != nullptr && n_slots_ > 1 && lowest < n_slots_) ? (off[n_slots_] - off[lowest]) : 0;
+            (cache_.slot_offsets() != nullptr && n_slots_ > 1 && lowest < n_slots_)
+                ? (uint64_t) (cache_.bytes_of(n_slots_) - cache_.bytes_of(lowest))
+                : 0;
         int64_t max_w_elems = 0, max_w_k = 0;
         dense_weight_bounds(max_w_elems, max_w_k);
         const int64_t min_strip = std::min<int64_t>(max_w_elems, 16LL * std::max<int64_t>(max_w_k, 1));
         gemm_scratch_cap_elems_ = std::max<int64_t>(min_strip, 1);
         uint64_t min_db = 0, min_hb = 0;
         prompt_carve(16, pb_, nullptr, nullptr, min_db, min_hb);
-        if (lendable < min_db) {
+        int64_t min_first = -1;
+        if (!plan_tier_borrow(16, min_first)) {
             std::fprintf(stderr, "xestrata plain: lendable VRAM (%.1f MiB) < prompt_carve(16) (%.1f MiB): "
                                  "prompts fall back to decode windows (--prompt-chunk 0)\n",
                          (double) lendable / 1048576.0, (double) min_db / 1048576.0);
@@ -4796,8 +5090,8 @@ bool PlainModel::open_experts(std::string& err) {
             uint64_t base_db = 0, base_hb = 0;
             int64_t fit_T = 16;
             for (int64_t t = opt_.prompt_chunk; t >= 16; t /= 2) {
-                prompt_carve(t, pb_, nullptr, nullptr, base_db, base_hb);
-                if (base_db <= lendable) { fit_T = t; break; }
+                int64_t try_first = -1;
+                if (plan_tier_borrow(t, try_first)) { fit_T = t; break; }
             }
             prompt_carve(fit_T, pb_, nullptr, nullptr, base_db, base_hb);
             const uint64_t base_gemm_b = static_cast<uint64_t>(pb_.gemm_elems) * 2;
@@ -4808,8 +5102,9 @@ bool PlainModel::open_experts(std::string& err) {
             gemm_scratch_cap_elems_ = std::max<int64_t>(min_strip, static_cast<int64_t>(planned_b / 2));
             uint64_t db = 0, hb = 0;
             prompt_carve(opt_.prompt_chunk, pb_, nullptr, nullptr, db, hb);
-            lend_from_ = n_slots_;
-            while (lend_from_ > lowest && off[n_slots_] - off[lend_from_] < db) --lend_from_;
+            int64_t planned_first = lowest;
+            if (plan_tier_borrow(fit_T, planned_first)) lend_from_ = planned_first;
+            else lend_from_ = lowest;
         }
     }
     if (!prompt_dev_.at.empty())
@@ -4857,9 +5152,10 @@ bool PlainModel::open_dense(std::string& err) {
     }
     // what is allocated after (the products' libraries, the graphs, and any post-load drafter) and the driver's
     // margin, as open_experts leaves
+    const uint64_t kv_future = kv_unmapped_reserve_bytes();
     const uint64_t reserve = (opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
                                                     : core::vram_room(total_b_, /*parts*/ 1, kTierRoomLeast)) +
-                             opt_.draft_reserve_bytes;
+                             opt_.draft_reserve_bytes + kv_future;
     const uint64_t room = free_b > reserve ? free_b - reserve : 0;
     const bool is_uma = integrated_gpu(Runtime::get().device());
     tight_vram_ = tight_vram_ || detect_vram_tier_profile(total_b_, free_b, 0).tight;
@@ -4945,7 +5241,8 @@ constexpr int64_t kPlainLendPct = 85;
 
 int64_t PlainModel::lend_lowest(int64_t n) const {
     const int64_t pct = std::clamp<int64_t>(strata::prefill::lend_pct(kPlainLendPct), 1, 99);
-    return std::max({n - n * pct / 100, std::min<int64_t>(128, n / 2), cache_.last_piece_first()});
+    const int64_t piece_floor = cache_.usm_elastic() ? 0 : cache_.last_piece_first();
+    return std::max({n - n * pct / 100, std::min<int64_t>(128, n / 2), piece_floor});
 }
 
 // --prompt-chunk not given: the largest of prefill.hpp's kAutoChunks (as Qwen3.8's --prefill auto) whose buffers the
@@ -4953,14 +5250,12 @@ int64_t PlainModel::lend_lowest(int64_t n) const {
 // host buffers made again for it.  At most kAutoSplitMax: the chunk is chosen once here for every prompt, and the
 // bigger ones pay only for a prompt read in one chunk (prefill.hpp).  One GPU: a layer split's stages share the rows' buffers of the chunk asked.
 void PlainModel::auto_prompt_chunk(uint64_t beside) {
-    const uint64_t* off = cache_.slot_offsets();
-    const int64_t n = n_slots_;
-    const int64_t lowest = lend_lowest(n);
     const int64_t c = strata::prefill::auto_chunk(opt_.max_cells, [&](int64_t t) {
         uint64_t db = 0, hb = 0;
         prompt_carve(t, pb_, nullptr, nullptr, db, hb);
-        if (beside > 0) return db <= beside && db <= max_alloc_bytes();
-        return off != nullptr && n >= 2 && off[n] - off[lowest] >= db;
+        if (beside > 0 && db <= beside && db <= max_alloc_bytes()) return true;
+        int64_t first = -1;
+        return plan_tier_borrow(t, first);
     }, std::min(strata::prefill::auto_max(), strata::prefill::kAutoSplitMax));
     // only upward: a chunk below the one asked kept the old way (prompt_borrow halves it until it fits) read faster.
     // The RX 9060 XT, llm-jp-4.1 16K at 8 GiB of VRAM and 20 GiB of RAM (2026-10-26): the chunk chosen here 2048, 310
@@ -5794,6 +6089,105 @@ bool PlainModel::kv_map(int64_t cells, std::string& err) {
     return true;
 }
 
+uint64_t PlainModel::kv_unmapped_reserve_bytes() const {
+    if (kv_cells_ < 0 || kv_elastic_tier_ == 0) return 0;
+    if (kv_elastic_tier_ == 1 || kv_elastic_tier_ == 2) {
+        const uint64_t G = vmm_granularity();
+        uint64_t b = 0;
+        for (const auto& r : kv_vmm_) {
+            b += (uint64_t) std::max<int64_t>(0, r->chunks() - r->mapped_count()) * G;
+        }
+        return b;
+    }
+    const k::QsaShapes qs = attn_shapes();
+    const uint64_t cells_page = (uint64_t) qs.n_head_kv * (uint64_t) qs.page_size;
+    const uint64_t hd = (uint64_t) qs.head_dim;
+    const uint64_t codes = cells_page * hd, scales = cells_page * (hd / k::KV_Q8_GROUP) * 2,
+                   q4 = cells_page * (uint64_t) k::kv_q4_bytes_per_head((int) hd);
+    const uint64_t layer_page_b =
+        opt_.kv_i4r != 0 ? 2 * cells_page * k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r)
+        : opt_.kv_tcq != 0 ? 2 * cells_page * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
+        : opt_.kv_q4 == 1 ? 2 * q4
+        : opt_.kv_q4 == 2 ? codes + scales + q4
+        : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
+    uint64_t n_el = 0;
+    for (bool on : kv_usm_attn_) if (on) ++n_el;
+    const uint64_t rem_pages = (uint64_t) std::max<int64_t>(0, n_pages_ - kv_usm_pages_);
+    return n_el * rem_pages * layer_page_b + (uint64_t) n_pages_ * layer_page_b;
+}
+
+bool PlainModel::kv_usm_resize(int64_t target_pages, std::string& err) {
+    target_pages = std::clamp<int64_t>(target_pages, 1, n_pages_);
+    if (target_pages == kv_usm_pages_) return true;
+    if (!barrier_before_kv_mutate(err)) return false;
+    if (!strata::gpu::device_sync()) {
+        err = std::string("plain model: ") + strata::gpu::last_error();
+        return false;
+    }
+    const k::QsaShapes qs = attn_shapes();
+    const size_t cells_page = (size_t) (qs.n_head_kv * qs.page_size);
+    const size_t hd = (size_t) qs.head_dim;
+    const size_t codes_p = cells_page * hd, scales_p = cells_page * (hd / k::KV_Q8_GROUP) * 2,
+                 q4_p = cells_page * (size_t) k::kv_q4_bytes_per_head((int) hd);
+    auto resize_one = [&](auto*& ptr, size_t page_bytes) -> bool {
+        if (ptr == nullptr) return true;
+        const size_t old_b = (size_t) kv_usm_pages_ * page_bytes;
+        const size_t new_b = (size_t) target_pages * page_bytes;
+        void* np = nullptr;
+        if (!strata::gpu::alloc_device(&np, new_b)) {
+            err = std::string("plain model: no VRAM to resize K/V plane (") + strata::gpu::last_error() + ")";
+            return false;
+        }
+        const size_t cp_b = std::min(old_b, new_b);
+        if ((cp_b > 0 && !strata::gpu::copy(np, ptr, cp_b)) ||
+            (new_b > cp_b && !strata::gpu::memset(static_cast<uint8_t*>(np) + cp_b, 0, new_b - cp_b))) {
+            strata::gpu::free(np);
+            err = std::string("plain model: K/V resize copy failed (") + strata::gpu::last_error() + ")";
+            return false;
+        }
+        auto it = std::find(allocs_.begin(), allocs_.end(), static_cast<void*>(ptr));
+        if (it != allocs_.end()) *it = np;
+        else allocs_.push_back(np);
+        strata::gpu::free(ptr);
+        ptr = static_cast<std::remove_reference_t<decltype(ptr)>>(np);
+        return true;
+    };
+    for (size_t a = 0; a < k_pool_.size(); ++a) {
+        if (a >= kv_usm_attn_.size() || !kv_usm_attn_[a]) continue;
+        bool ok = true;
+        if (opt_.kv_i4r != 0) {
+            const size_t p_b = cells_page * (size_t) k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r);
+            ok = resize_one(k_i4r_[a], p_b) && resize_one(v_i4r_[a], p_b);
+        } else if (opt_.kv_tcq != 0) {
+            const size_t p_b = cells_page * (size_t) k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq);
+            ok = resize_one(k_tc_[a], p_b) && resize_one(v_tc_[a], p_b);
+        } else if (opt_.kv_q4 == 1) {
+            ok = resize_one(k_q4_[a], q4_p) && resize_one(v_q4_[a], q4_p);
+        } else if (opt_.kv_q4 == 2) {
+            ok = resize_one(k_q_[a], codes_p) && resize_one(k_scale_[a], scales_p) && resize_one(v_q4_[a], q4_p);
+        } else if (opt_.kv_int8) {
+            ok = resize_one(k_q_[a], codes_p) && resize_one(v_q_[a], codes_p) &&
+                 resize_one(k_scale_[a], scales_p) && resize_one(v_scale_[a], scales_p);
+        } else {
+            ok = resize_one(k_pool_[a], codes_p * 2) && resize_one(v_pool_[a], codes_p * 2);
+        }
+        if (!ok) {
+            drop_all_window_graphs();
+            strata::core::graph_epoch_bump();
+            return false;
+        }
+    }
+    if (!strata::gpu::device_sync()) {
+        err = std::string("plain model: ") + strata::gpu::last_error();
+        return false;
+    }
+    kv_usm_pages_ = target_pages;
+    kv_cells_ = std::min<int64_t>(opt_.max_cells, target_pages * qs.page_size);
+    drop_all_window_graphs();
+    strata::core::graph_epoch_bump();
+    return true;
+}
+
 // --kv-grow's steps (generate.cpp's): the K/V grows by whole 8,192 cells, and gives back what lies two steps past a
 // request's need
 constexpr int64_t kKvGrowStep = 8192;
@@ -5802,24 +6196,47 @@ bool PlainModel::kv_grow_to(int64_t cells, std::string& err) {
     if (kv_cells_ < 0 || cells <= kv_cells_) return true;
     const int64_t target = std::min<int64_t>(opt_.max_cells, kv_elastic_target(cells, kKvGrowStep));
     const k::QsaShapes qs = attn_shapes();
-    const uint64_t G = vmm_granularity();
-    const int64_t pages = (target + qs.page_size - 1) / qs.page_size;
+    const int64_t pages = std::min<int64_t>(n_pages_, (target + qs.page_size - 1) / qs.page_size);
     uint64_t need = 0;
-    for (size_t i = 0; i < kv_vmm_.size(); ++i) {
-        const int64_t hi = std::min<int64_t>(kv_vmm_[i]->chunks(), (int64_t) ((pages * kv_vmm_page_bytes_[i] + G - 1) / G));
-        need += (uint64_t) std::max<int64_t>(0, hi - kv_vmm_[i]->mapped_count()) * G;
+    if (kv_elastic_tier_ == 3) {
+        const uint64_t cells_page = (uint64_t) qs.n_head_kv * (uint64_t) qs.page_size;
+        const uint64_t hd = (uint64_t) qs.head_dim;
+        const uint64_t codes = cells_page * hd, scales = cells_page * (hd / k::KV_Q8_GROUP) * 2,
+                       q4 = cells_page * (uint64_t) k::kv_q4_bytes_per_head((int) hd);
+        const uint64_t layer_page_b =
+            opt_.kv_i4r != 0 ? 2 * cells_page * k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r)
+            : opt_.kv_tcq != 0 ? 2 * cells_page * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
+            : opt_.kv_q4 == 1 ? 2 * q4
+            : opt_.kv_q4 == 2 ? codes + scales + q4
+            : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
+        uint64_t n_el = 0;
+        for (bool on : kv_usm_attn_) if (on) ++n_el;
+        const uint64_t add_pages = (uint64_t) std::max<int64_t>(0, pages - kv_usm_pages_);
+        need = n_el * add_pages * layer_page_b + (uint64_t) pages * (layer_page_b / 2 + 1);
+    } else {
+        const uint64_t G = vmm_granularity();
+        for (size_t i = 0; i < kv_vmm_.size(); ++i) {
+            const int64_t hi = std::min<int64_t>(kv_vmm_[i]->chunks(), (int64_t) ((pages * kv_vmm_page_bytes_[i] + G - 1) / G));
+            need += (uint64_t) std::max<int64_t>(0, hi - kv_vmm_[i]->mapped_count()) * G;
+        }
     }
     const auto t0 = std::chrono::steady_clock::now();
     if (freeze_pool_) freeze_pool_->release_idle_vram();
     const int64_t slots0 = cache_.slots();
-    if (cache_.segmented()) {   // the tier gives up its last segments for them, beside its usual reserve
+    if (cache_.elastic()) {   // the tier gives up its last segments/pieces for them, beside its usual reserve
         const int64_t reserve = opt_.reserve_mib >= 0 ? opt_.reserve_mib
                                                        : (int64_t) (core::vram_room(total_b_, 1, kTierRoomLeast) >> 20);
         std::string answer;
         if (!vram(reserve + (int64_t) (need >> 20) + 1, answer, err)) return false;
     }
-    if (!kv_map(target, err)) {
-        if (conversation_park_vram_release_all() == 0 || !kv_map(target, err)) return false;
+    if (kv_elastic_tier_ == 3) {
+        if (!kv_usm_resize(pages, err)) {
+            if (conversation_park_vram_release_all() == 0 || !kv_usm_resize(pages, err)) return false;
+        }
+    } else {
+        if (!kv_map(target, err)) {
+            if (conversation_park_vram_release_all() == 0 || !kv_map(target, err)) return false;
+        }
     }
     ++kv_layout_epoch_;
     short_prefill_graphs_.clear(cs_);
@@ -5840,17 +6257,21 @@ bool PlainModel::kv_trim(int64_t cells, int64_t hold, std::string& err) {
     ++kv_layout_epoch_;
     short_prefill_graphs_.clear(cs_);
     const k::QsaShapes qs = attn_shapes();
-    const uint64_t G = vmm_granularity();
-    const int64_t pages = (target + qs.page_size - 1) / qs.page_size;
-    for (size_t i = 0; i < kv_vmm_.size(); ++i) {
-        VmmRange& r = *kv_vmm_[i];
-        const int64_t keep = (int64_t) ((pages * kv_vmm_page_bytes_[i] + G - 1) / G);
-        kv_elastic_unmap(r, keep, r.chunks(), [](VmmChunk h) { vmm_chunk_free(h); });
-    }
+    const int64_t pages = std::clamp<int64_t>((target + qs.page_size - 1) / qs.page_size, 1, n_pages_);
     const int64_t from = kv_cells_, slots0 = cache_.slots();
-    kv_cells_ = std::min<int64_t>(opt_.max_cells, pages * qs.page_size);
+    if (kv_elastic_tier_ == 3) {
+        if (!kv_usm_resize(pages, err)) return false;
+    } else {
+        const uint64_t G = vmm_granularity();
+        for (size_t i = 0; i < kv_vmm_.size(); ++i) {
+            VmmRange& r = *kv_vmm_[i];
+            const int64_t keep = (int64_t) ((pages * kv_vmm_page_bytes_[i] + G - 1) / G);
+            kv_elastic_unmap(r, keep, r.chunks(), [](VmmChunk h) { vmm_chunk_free(h); });
+        }
+        kv_cells_ = std::min<int64_t>(opt_.max_cells, pages * qs.page_size);
+    }
     std::string answer;
-    if (cache_.segmented() && !vram(-1, answer, err)) return false;   // the tier takes the VRAM back
+    if (cache_.elastic() && !vram(-1, answer, err)) return false;   // the tier takes the VRAM back
     pcie_auto_.flush();
     std::fprintf(stderr, "xestrata plain: the K/V trimmed from %lld to %lld cells; the expert tier %lld -> %lld slots\n",
                  (long long) from, (long long) kv_cells_, (long long) slots0, (long long) cache_.slots());
@@ -5934,10 +6355,11 @@ bool PlainModel::arena_drop(const std::string& line, std::string& answer, std::s
 }
 
 bool PlainModel::vram(int64_t reserve_mib, std::string& answer, std::string& err) {
-    if (!cache_.segmented()) {
-        err = "VRAM needs an engine started with --vram-elastic (--serve, one GPU with virtual memory)";
+    if (!cache_.elastic()) {
+        err = "VRAM needs an engine started with --vram-elastic or an elastic USM-piece tier (--serve, one GPU)";
         return false;
     }
+    const uint64_t ep0 = cache_.off_epoch();
     if (reserve_mib < 0)
         reserve_mib = opt_.reserve_mib >= 0 ? opt_.reserve_mib
                                             : (int64_t) (core::vram_room(total_b_, 1, kTierRoomLeast) >> 20);
@@ -6003,6 +6425,10 @@ bool PlainModel::vram(int64_t reserve_mib, std::string& answer, std::string& err
         // the slots mapped again that held no expert: back to their layers' free lists
         for (int64_t s = had; s < live; ++s)
             if (!taken[(size_t) s]) free_[(size_t) slot_layer_[(size_t) s]].push_back((int32_t) s);
+    }
+    if (cache_.off_epoch() != ep0 && !win_.sync_slot_offsets(cache_.slot_offsets(), cache_.full_slots())) {
+        err = "VRAM: failed to synchronize device expert slot offsets";
+        return false;
     }
     strata::gpu::mem_info(&free_b, &total_b);
     std::fprintf(stderr, "xestrata plain: VRAM %lld MiB kept free: the expert tier %lld -> %lld of %lld slots (%.2f of "

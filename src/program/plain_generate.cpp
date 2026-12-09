@@ -4248,8 +4248,8 @@ int plain_main(int argc, char** argv) {
     if (!max_t_given)
         opt.max_t = strata::core::window_rows_for(wants_wide_window(opt, serve) ||
                                                   opt.batch_slots > (int) strata::kernels::kVerifyNarrowT);
-    // the last window's drafts and the MTP layer's cells reach a window past the last token
-    if ((int64_t) prompt.size() + n_new + opt.max_t > opt.max_cells)
+    // the last window's drafts and the MTP layer's cells reach a window past the last token (skipped for auto=0)
+    if (opt.max_cells > 0 && (int64_t) prompt.size() + n_new + opt.max_t > opt.max_cells)
         opt.max_cells = (int64_t) prompt.size() + n_new + opt.max_t;
 
     if (sp.greedy) sp.temperature = 0.0f;
@@ -4314,7 +4314,11 @@ int plain_main(int argc, char** argv) {
                              "mode\n", arch.c_str());
         return 2;
     }
-    if (!serve) opt.kv_grow = 0;   // it grows between requests
+    {
+        const char* ev_kvg = strata::env_get("KV_GROW");
+        const bool kvg_forced = opt.kv_grow > 0 || (ev_kvg != nullptr && ev_kvg[0] != '\0' && ev_kvg[0] != '0');
+        if (!serve && opt.max_cells != 0 && !kvg_forced) opt.kv_grow = 0;   // grows between requests unless auto/forced
+    }
     if (opt.vram_elastic && !serve) {   // the VRAM command comes between requests
         std::fprintf(stderr, "xestrata (%s): --vram-elastic is off: it works between requests of --serve\n", arch.c_str());
         opt.vram_elastic = false;
@@ -4507,6 +4511,13 @@ int plain_main(int argc, char** argv) {
     }
     if (!model.load(opt, err) || (serve && !model.enable_logit_guard(err)) || !model.prompt_warm(err))
         return start_failed(err);
+    opt.max_cells = model.max_cells();
+    if (!serve && !selfcheck && !spill_scan && (int64_t) prompt.size() + n_new + opt.max_t > opt.max_cells) {
+        return start_failed("plain model: prompt + --max-new (" +
+                            std::to_string((long long) prompt.size() + n_new + opt.max_t) +
+                            " tokens) exceeds the resolved context ceiling (" +
+                            std::to_string((long long) opt.max_cells) + " tokens)");
+    }
     if (selfcheck) {
         if (!model.loop_selfcheck(err)) {
             std::fprintf(stderr, "xestrata (%s): selfcheck failed: %s\n", arch.c_str(), err.c_str());
@@ -4647,6 +4658,10 @@ int plain_main(int argc, char** argv) {
     float* lg = dump != nullptr ? logits.data() : nullptr;
     if (model.has_qsa() && (opt.qsa_default_set || arch == "inkling2_loop"))
         model.set_qsa_enabled(opt.qsa_default);
+    if (!model.kv_grow_to((int64_t) prompt.size() + n_new + opt.max_t, err)) {
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+        return 1;
+    }
     const Clock::time_point t1 = Clock::now();
     int64_t pos = 0;
     // Persistent Exact Prefix Cache (--prefix-cache DIR / XESTRATA_PREFIX_CACHE_DIR) across restarts:

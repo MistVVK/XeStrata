@@ -2355,6 +2355,46 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
     return true;
 }
 
+void Verifier::drop_all_graphs() {
+    const OnDevice dev(device_);
+    if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    for (auto& e : exec_)
+        if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
+    for (auto& e : exec_res_)
+        if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
+    std::fill_n(exec_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    std::fill_n(exec_res_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    for (auto& v : segs_) {
+        for (auto* e : v) strata::gpu::graph_destroy(e);
+        v.clear();
+    }
+    if (commit_exec_) { strata::gpu::graph_destroy(commit_exec_); commit_exec_ = nullptr; }
+    for (auto& e : bypass_bank_.exec)
+        if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
+    for (auto& e : bypass_bank_.exec_res)
+        if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
+    std::fill_n(bypass_bank_.exec_tw, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    std::fill_n(bypass_bank_.exec_res_tw, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    for (auto& v : bypass_bank_.segs) {
+        for (auto* e : v) strata::gpu::graph_destroy(e);
+        v.clear();
+    }
+    if (bypass_bank_.commit_exec) {
+        strata::gpu::graph_destroy(bypass_bank_.commit_exec);
+        bypass_bank_.commit_exec = nullptr;
+    }
+    for (auto* m : {&exec_bm_, &commit_bm_, &save_bm_, &dcommit_bm_}) {
+        for (auto& kv : *m)
+            if (kv.second) strata::gpu::graph_destroy(kv.second);
+        m->clear();
+    }
+}
+
+bool Verifier::sync_slot_offsets(const uint64_t* host_off, int64_t count) {
+    const OnDevice dev(device_);
+    return win_.sync_slot_offsets(host_off, count);
+}
+
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;

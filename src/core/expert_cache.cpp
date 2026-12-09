@@ -310,6 +310,12 @@ void ExpertCache::release_segmented() {
 }
 
 int64_t ExpertCache::mapped_bytes() const {
+    if (!usm_pieces_.empty()) {
+        int64_t b = 0;
+        for (const UsmPiece& p : usm_pieces_)
+            if (p.ptr != nullptr) b += (int64_t) p.bytes;
+        return b;
+    }
     if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
     int64_t b = 0;
     for (int64_t i = 0; i < mapped_segs_; ++i) b += seg_size_[(size_t) i];
@@ -319,12 +325,37 @@ int64_t ExpertCache::mapped_bytes() const {
 int64_t ExpertCache::slots_within(int64_t bytes) const {
     if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;
-    if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;
-    // off_[i + 1] is slot i's end: count the slots whose end is at most `bytes`
-    return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
+    const auto& cum = !size_off_.empty() ? size_off_ : off_;
+    if (cum.empty()) return blob_ > 0 ? bytes / blob_ : 0;
+    // cum[i + 1] is slot i's end: count the slots whose end is at most `bytes`
+    return (int64_t) (std::upper_bound(cum.begin() + 1, cum.end(), (uint64_t) bytes) - (cum.begin() + 1));
 }
 
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
+    if (!usm_pieces_.empty()) {
+        int64_t keep = 1;
+        int64_t at = (int64_t) usm_pieces_[0].bytes;
+        while (keep < (int64_t) usm_pieces_.size() && usm_pieces_[(size_t) keep].ptr != nullptr && at < keep_bytes) {
+            at += (int64_t) usm_pieces_[(size_t) keep].bytes;
+            ++keep;
+        }
+        int64_t cur = 0;
+        while (cur < (int64_t) usm_pieces_.size() && usm_pieces_[(size_t) cur].ptr != nullptr) ++cur;
+        if (keep >= cur) return true;
+        if (!strata::gpu::device_sync()) {
+            err = std::string("the device failed before the cache shrank: ") + strata::gpu::last_error();
+            return false;
+        }
+        for (int64_t i = cur - 1; i >= keep; --i) {
+            if (usm_pieces_[(size_t) i].ptr != nullptr) {
+                strata::gpu::free(usm_pieces_[(size_t) i].ptr);
+                usm_pieces_[(size_t) i].ptr = nullptr;
+            }
+        }
+        live_slots_ = usm_pieces_[(size_t) (keep - 1)].hi;
+        last_piece_first_ = keep > 1 ? usm_pieces_[(size_t) (keep - 1)].lo : 0;
+        return true;
+    }
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -351,6 +382,41 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
 }
 
 bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
+    if (!usm_pieces_.empty()) {
+        int64_t cur = 0;
+        while (cur < (int64_t) usm_pieces_.size() && usm_pieces_[(size_t) cur].ptr != nullptr) ++cur;
+        int64_t at = cur > 0 ? bytes_of(usm_pieces_[(size_t) (cur - 1)].hi) : 0;
+        bool changed = false;
+        while (cur < (int64_t) usm_pieces_.size() && at + (int64_t) usm_pieces_[(size_t) cur].bytes <= want_bytes) {
+            UsmPiece& up = usm_pieces_[(size_t) cur];
+            void* p = nullptr;
+            if (!strata::gpu::alloc_device(&p, (size_t) up.bytes) ||
+                !strata::gpu::memset(p, 0, (size_t) up.bytes)) {
+                if (p != nullptr) strata::gpu::free(p);
+                err = std::string("the device has no memory for another expert-cache piece: ") +
+                      strata::gpu::last_error();
+                live_slots_ = cur > 0 ? usm_pieces_[(size_t) (cur - 1)].hi : 0;
+                last_piece_first_ = cur > 1 ? usm_pieces_[(size_t) (cur - 1)].lo : 0;
+                if (changed) ++off_epoch_;
+                return false;
+            }
+            up.ptr = p;
+            const uint64_t rel = (uint64_t) (uintptr_t) p - (uint64_t) (uintptr_t) base_;
+            for (int64_t s = up.lo; s < up.hi; ++s)
+                off_[(size_t) s] = rel + (size_off_[(size_t) s] - size_off_[(size_t) up.lo]);
+            if (up.hi == slots_)
+                off_[(size_t) slots_] = rel + (size_off_[(size_t) slots_] - size_off_[(size_t) up.lo]);
+            changed = true;
+            at += (int64_t) up.bytes;
+            ++cur;
+        }
+        if (cur > 0) {
+            live_slots_ = usm_pieces_[(size_t) (cur - 1)].hi;
+            last_piece_first_ = cur > 1 ? usm_pieces_[(size_t) (cur - 1)].lo : 0;
+        }
+        if (changed) ++off_epoch_;
+        return true;
+    }
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -462,6 +528,12 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
+    } else if (usm_piece_req_ > 0 && blob_bytes > 1 && !(g_cache_vmm && vmm_available())) {
+        std::vector<uint64_t> off((size_t) n_slots + 1, 0);
+        for (size_t i = 0; i < (size_t) n_slots; ++i) off[i + 1] = off[i] + (uint64_t) blob_bytes;
+        if (!open_usm_elastic(off, err)) return false;
+        start_tables(n_slots, n_layers, n_expert, blob_bytes);
+        return true;
     } else if (g_cache_vmm && vmm_available()) {
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
@@ -614,6 +686,163 @@ bool ExpertCache::alloc_pieces(const std::vector<uint64_t>& size_off, uint64_t p
     return true;
 }
 
+bool ExpertCache::open_usm_elastic(const std::vector<uint64_t>& size_off, std::string& err) {
+    const size_t n = size_off.size() - 1;
+    if (n == 0) { err = "ExpertCache: no slots"; return false; }
+    const uint64_t want = size_off.back();
+    size_t free_b = 0, total_b = 0;
+    if (!strata::gpu::mem_info(&free_b, &total_b)) note_free_query_error("open_usm_elastic");
+    else if ((uint64_t) free_b < want) {
+        err = "ExpertCache: " + std::to_string((long long) (want >> 20)) + " MiB of slots, but only " +
+              std::to_string((long long) (free_b >> 20)) + " MiB of VRAM is free";
+        return false;
+    }
+    const uint64_t dev_cap = max_alloc_bytes();
+    const uint64_t p_cap = std::min<uint64_t>(std::max<uint64_t>(usm_piece_req_, 64ull << 20), dev_cap);
+    size_t mid_end = n;
+    bool have_tail = false;
+    if (usm_tail_min_req_ > 0 && n >= 2) {
+        const uint64_t tail_cap = std::min<uint64_t>(usm_tail_min_req_, dev_cap);
+        size_t b = n;
+        while (b > 1 && size_off[n] - size_off[b - 1] <= dev_cap && size_off[n] - size_off[b] < tail_cap) --b;
+        if (b < n && size_off[n] - size_off[b] <= dev_cap) {
+            mid_end = b;
+            have_tail = true;
+        }
+    }
+    std::vector<UsmPiece> plan;
+    for (size_t lo = 0; lo < mid_end;) {
+        size_t hi = lo;
+        while (hi < mid_end && size_off[hi + 1] - size_off[lo] <= p_cap) ++hi;
+        if (hi == lo) {
+            if (size_off[lo + 1] - size_off[lo] > dev_cap) {
+                err = "ExpertCache: a slot is larger than the device's largest allocation";
+                return false;
+            }
+            hi = lo + 1;
+        }
+        plan.push_back(UsmPiece{nullptr, (int64_t) lo, (int64_t) hi, size_off[hi] - size_off[lo]});
+        lo = hi;
+    }
+    if (have_tail) {
+        plan.push_back(UsmPiece{nullptr, (int64_t) mid_end, (int64_t) n, size_off[n] - size_off[mid_end]});
+    }
+    std::vector<uint64_t> addr(n + 1, 0);
+    for (size_t r = 0; r < plan.size(); ++r) {
+        UsmPiece& up = plan[r];
+        void* p = nullptr;
+        bool got = strata::gpu::alloc_device(&p, (size_t) up.bytes);
+        if (got && fake_piece_fail(r == 0)) {
+            strata::gpu::free(p);
+            p = nullptr;
+            got = false;
+        }
+        if (!got || (!skip_initial_zero_ && !strata::gpu::memset(p, 0, (size_t) up.bytes))) {
+            if (p != nullptr) strata::gpu::free(p);
+            for (size_t j = 0; j < r; ++j)
+                if (plan[j].ptr != nullptr) strata::gpu::free(plan[j].ptr);
+            base_ = nullptr;
+            err = "ExpertCache: device allocation of " + std::to_string((long long) (up.bytes >> 20)) +
+                  " MiB (a piece of " + std::to_string((long long) (want >> 20)) + " MiB) failed: " +
+                  strata::gpu::last_error();
+            return false;
+        }
+        up.ptr = p;
+        if (r == 0) base_ = static_cast<uint8_t*>(p);
+        const uint64_t rel = (uint64_t) (uintptr_t) p - (uint64_t) (uintptr_t) base_;
+        for (int64_t s = up.lo; s < up.hi; ++s)
+            addr[(size_t) s] = rel + (size_off[(size_t) s] - size_off[(size_t) up.lo]);
+        if (r + 1 == plan.size())
+            addr[n] = rel + (size_off[n] - size_off[(size_t) up.lo]);
+    }
+    usm_pieces_ = std::move(plan);
+    last_piece_first_ = usm_pieces_.size() > 1 ? usm_pieces_.back().lo : 0;
+    off_ = std::move(addr);
+    size_off_ = size_off;
+    off_epoch_ = 1;
+    return true;
+}
+
+int64_t ExpertCache::usm_freeable_bytes(int64_t slot_lo, int64_t slot_hi) const {
+    int64_t b = 0;
+    for (size_t r = 1; r < usm_pieces_.size(); ++r) {
+        const UsmPiece& up = usm_pieces_[r];
+        if (up.ptr != nullptr && up.lo >= slot_lo && up.hi <= slot_hi) b += (int64_t) up.bytes;
+    }
+    return b;
+}
+
+int64_t ExpertCache::usm_unmapped_bytes(int64_t slot_lo, int64_t slot_hi) const {
+    int64_t b = 0;
+    for (size_t r = 1; r < usm_pieces_.size(); ++r) {
+        const UsmPiece& up = usm_pieces_[r];
+        if (up.ptr == nullptr && up.lo >= slot_lo && up.hi <= slot_hi) b += (int64_t) up.bytes;
+    }
+    return b;
+}
+
+int64_t ExpertCache::usm_unmap_range(int64_t slot_lo, int64_t slot_hi) {
+    int64_t freed = 0;
+    for (size_t r = 1; r < usm_pieces_.size(); ++r) {
+        UsmPiece& up = usm_pieces_[r];
+        if (up.ptr != nullptr && up.lo >= slot_lo && up.hi <= slot_hi) {
+            strata::gpu::free(up.ptr);
+            up.ptr = nullptr;
+            freed += (int64_t) up.bytes;
+        }
+    }
+    return freed;
+}
+
+int64_t ExpertCache::usm_remap_range(int64_t slot_lo, int64_t slot_hi, int64_t max_bytes) {
+    int64_t added = 0;
+    bool changed = false;
+    for (size_t r = 1; r < usm_pieces_.size(); ++r) {
+        UsmPiece& up = usm_pieces_[r];
+        if (up.ptr != nullptr || up.lo < slot_lo || up.hi > slot_hi) continue;
+        if (added >= max_bytes) break;
+        void* p = nullptr;
+        if (!strata::gpu::alloc_device(&p, (size_t) up.bytes) ||
+            !strata::gpu::memset(p, 0, (size_t) up.bytes)) {
+            if (p != nullptr) strata::gpu::free(p);
+            break;
+        }
+        up.ptr = p;
+        const uint64_t rel = (uint64_t) (uintptr_t) p - (uint64_t) (uintptr_t) base_;
+        for (int64_t s = up.lo; s < up.hi; ++s)
+            off_[(size_t) s] = rel + (size_off_[(size_t) s] - size_off_[(size_t) up.lo]);
+        if (up.hi == slots_)
+            off_[(size_t) slots_] = rel + (size_off_[(size_t) slots_] - size_off_[(size_t) up.lo]);
+        added += (int64_t) up.bytes;
+        changed = true;
+    }
+    if (changed) ++off_epoch_;
+    return added;
+}
+
+bool ExpertCache::usm_slot_mapped(int64_t slot) const {
+    if (usm_pieces_.empty()) return slot >= 0 && slot < live_slots_;
+    for (const UsmPiece& up : usm_pieces_) {
+        if (slot >= up.lo && slot < up.hi) return up.ptr != nullptr;
+    }
+    return false;
+}
+
+void ExpertCache::collect_usm_borrow_pieces(int64_t first_slot,
+                                            std::vector<std::pair<uint8_t*, uint64_t>>& out) const {
+    out.clear();
+    if (first_slot < 0) first_slot = 0;
+    for (const UsmPiece& up : usm_pieces_) {
+        if (up.ptr == nullptr || up.hi <= first_slot || up.lo >= live_slots_) continue;
+        const int64_t s0 = std::max<int64_t>(up.lo, first_slot);
+        const int64_t s1 = std::min<int64_t>(up.hi, live_slots_);
+        if (s1 > s0) {
+            out.emplace_back(const_cast<uint8_t*>(device_slot((int32_t) s0)),
+                             size_off_[(size_t) s1] - size_off_[(size_t) s0]);
+        }
+    }
+}
+
 bool ExpertCache::open_pieces(const std::vector<uint64_t>& size_off, std::string& err) {
     return alloc_pieces(size_off, piece_max_, false, nullptr, err);
 }
@@ -628,6 +857,13 @@ bool ExpertCache::zero_slot(int32_t slot) {
 
 bool ExpertCache::zero_arena() {
     if (base_ == nullptr) return true;
+    if (!usm_pieces_.empty()) {
+        if (skip_initial_zero_) {
+            for (const UsmPiece& up : usm_pieces_)
+                if (up.ptr != nullptr && !strata::gpu::memset(up.ptr, 0, (size_t) up.bytes)) return false;
+        }
+        return true;
+    }
     if (!pieces_.empty()) {
         if (skip_initial_zero_) {
             for (int32_t s = 0; s < (int32_t) live_slots_; ++s)
@@ -647,6 +883,12 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         // 256-byte aligned slots, so every blob starts where the kernels' vector loads expect it
         off[i + 1] = off[i] + ((uint64_t) slot_bytes[i] + 255) / 256 * 256;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
+    }
+    if (usm_piece_req_ > 0 && seg_req_ == 0 && !(g_cache_vmm && vmm_available())) {
+        close();
+        if (!open_usm_elastic(off, err)) return false;
+        start_tables((int64_t) slot_bytes.size(), n_layers, n_expert, mx);
+        return true;
     }
     if (piece_max_ > 0 && off.back() > piece_max_ && seg_req_ == 0 && !(g_cache_vmm && vmm_available())) {
         close();
@@ -691,6 +933,12 @@ void ExpertCache::close() {
     off_.clear();
     size_off_.clear();
     last_piece_first_ = 0;
+    if (!usm_pieces_.empty()) {
+        for (UsmPiece& up : usm_pieces_)
+            if (up.ptr != nullptr) strata::gpu::free(up.ptr);
+        usm_pieces_.clear();
+        base_ = nullptr;
+    }
     for (void* p : pieces_) strata::gpu::free(p);
     pieces_.clear();
     if (!segs_.empty()) {

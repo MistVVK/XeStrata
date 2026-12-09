@@ -85,6 +85,7 @@ public:
     bool bind_raw(EmbedFn embed, HeadLogitsFn head_logits, int64_t vocab_rows, std::string& err);
 
     void release();
+    void destroy_graphs();
     bool loaded() const { return blob_ != nullptr; }
     bool bound() const { return bound_; }
     uint64_t vram_bytes() const { return vram_; }
@@ -166,7 +167,6 @@ private:
                          const int32_t* const* sel_ids, const int32_t* step, bool do_resolve, std::string& err);
     bool record_slot(int slot, const QsaState& st_last, const ModelGeometry& g, const int32_t* sel_last,
                      const int32_t* step, float* out_corr_hidden_host, bool write_mapped, std::string& err);
-    void destroy_graphs();
     bool ensure_graphs(const QsaState* const* states, const ModelGeometry& g, std::string& err);
 
     int device_ = -1;

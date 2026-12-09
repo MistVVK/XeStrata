@@ -8252,8 +8252,8 @@ def text_ram_gb(args: list, ram: float, model: str | None = None) -> float:
     if val("--resident-budget-gib") is not None:
         return float(val("--resident-budget-gib")) + UNSLOTH_RAM_LEFT_GB
     gb = float(MODELS[model].get("ram_gb", ram)) if model in MODELS else ram
-    if "--kv-resident" in args and val("--max-context"):
-        gb += kv_streaming_ram_gb(int(val("--max-context")), val("--kv") or "int8")
+    if "--kv-resident" in args and (mc := val("--max-context")) and mc != "auto":
+        gb += kv_streaming_ram_gb(int(mc), val("--kv") or "int8")
     return gb
 
 
@@ -9950,7 +9950,7 @@ def choices_from_config(cfg_path: Path) -> dict:
         family, model = CUSTOM, str(custom.get("name") or tag)
     return {"family": family, "model": model if family == CUSTOM or model in FAMILIES[family].get("models", MODELS)
             else None,
-            "context": int(ctx) if (ctx := val("--max-context")) else None,
+            "context": (0 if ctx == "auto" else int(ctx)) if (ctx := val("--max-context")) else None,
             "kv": (val("--kv") if val("--kv") in ("i6r", "i4r", "fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
                    else None),
             "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none",
@@ -11808,7 +11808,10 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     if dense and not on_cpu:
         # a dense model's shortened to what fits the GPU beside its weights
         rec_ctx = dense_ctx(fam, d, gpu_gb, rec_ctx)
-    if a.context:
+    if a.context is not None:
+        if a.context == 0 and on_cpu:
+            fail("--context auto grows in GPU VRAM and cannot be used with --device cpu",
+                 f"--context {rec_ctx}")
         ctx = a.context
         if ctx > trained and not rope_extend:
             fail(f"{fam['title']} takes up to {trained} tokens of context", f"--context {trained}")
@@ -11817,15 +11820,22 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         if on_cpu:
             say("  Context length = how much text the model can see at once. Longer needs more RAM, and a long prompt")
             say("  takes the CPU minutes to read:")
+            for i, c in enumerate(contexts, 1):
+                say(f"  {i}) {c // 1024}K tokens" + ("   (recommended for your PC)" if c == rec_ctx else "") +
+                    ("   (experimental: setup adds rope scaling)" if c > trained else ""))
+            ctx = contexts[int(ask("Context?", [str(i) for i in range(1, len(contexts) + 1)],
+                                   str(contexts.index(rec_ctx) + 1), a.yes)) - 1]
         else:
-            say("  Context length = how much text the model can see at once. Longer needs more VRAM for it, so fewer")
-            say("  experts fit on the GPU:")
-        for i, c in enumerate(contexts, 1):
-            rec_mark = "   (recommended for your " + ("PC)" if on_cpu else "GPU)")
-            say(f"  {i}) {c // 1024}K tokens" + (rec_mark if c == rec_ctx else "") +
-                ("   (experimental: setup adds rope scaling)" if c > trained else ""))
-        ctx = contexts[int(ask("Context?", [str(i) for i in range(1, len(contexts) + 1)],
-                               str(contexts.index(rec_ctx) + 1), a.yes)) - 1]
+            say("  Context length = how much text the model can see at once. Auto starts small and grows in VRAM as")
+            say("  your chat grows, keeping maximum room for GPU experts:")
+            menu_contexts = [0, *contexts]
+            say(f"  1) Auto (grows in VRAM up to {trained // 1024}K, recommended for your GPU)")
+            for i, c in enumerate(contexts, 2):
+                say(f"  {i}) {c // 1024}K tokens" +
+                    ("   (experimental: setup adds rope scaling)" if c > trained else ""))
+            ctx = menu_contexts[int(ask("Context?", [str(i) for i in range(1, len(menu_contexts) + 1)],
+                                        "1", a.yes)) - 1]
+    eff_ctx = rec_ctx if ctx == 0 else ctx
     # the rope scaling for the context actually served, as for Qwen3.8-Flash-Next: past the trained length an omitted
     # method is yarn (asked when interactive) and the factor final / trained; an explicit --rope-scaling / --rope-scale
     # wins.  A model whose rotation does not take it (llm-jp-4.1, GLM-5.3-Flash) keeps its trained angles.
@@ -11835,7 +11845,7 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         if ctx > trained and scaling is None and not a.yes:
             scaling = ask_option("rope-scaling", a.yes)
         try:
-            scaling, rope_scale = resolve_rope(ctx, scaling, a.rope_scale, trained=trained)
+            scaling, rope_scale = resolve_rope(trained if ctx == 0 else ctx, scaling, a.rope_scale, trained=trained)
         except ValueError as e:
             fail(str(e))
         if scaling is not None:
@@ -11847,15 +11857,15 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         nope = family == "glm53" or arch in ("glm5-next", "glm5next")
         why = "its MLA is nope-only, with no rotation to scale" if nope else "it keeps its trained context"
         warn(f"--rope-scaling / --rope-scale do not apply to {fam['title']}: {why}")
-    ok(f"context: {ctx} tokens")
+    ok(f"context: auto (grows in VRAM up to {trained // 1024}K)" if ctx == 0 else f"context: {ctx} tokens")
     vis_budget = None
     if vision != "none":
-        vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, ctx,
+        vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, eff_ctx,
                                            CONF / f"xestrata-{tag.lower()}.json")
         warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     kv_takes = plain_kv_takes(family)
     kv_fmt = a.kv if (a.kv and a.kv in kv_takes) else ("i6r" if "i6r" in kv_takes else "fp16")
-    streaming = not on_cpu and plain_kv_streaming_wanted(fam, d, ctx, ram, kv_fmt, gpu_gb)
+    streaming = not on_cpu and ctx > 0 and plain_kv_streaming_wanted(fam, d, ctx, ram, kv_fmt, gpu_gb)
     if streaming:
         ok(f"KV streaming (auto): the last {PLAIN_KV_RESIDENT // 1024}K cells a layer stay in VRAM, the rest in RAM "
            f"(~{plain_kv_host_gb(fam, ctx, kv_fmt):.1f} GB), so the long context fits and more experts stay on the GPU")
@@ -11863,7 +11873,7 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         warn(f"{fam['title']} on the CPU keeps its weights as int8 and the KV cache in FP32: "
              f"~{cpu_ram_gb(fam, ctx):.0f} GB at a {ctx // 1024}K context, and this PC has {ram:.0f} GB, so the engine "
              "may not start; a shorter context fits")
-    elif dense and not on_cpu and gpu_gb < dense_vram_gb(fam, d, ctx, streaming):
+    elif dense and not on_cpu and ctx > 0 and gpu_gb < dense_vram_gb(fam, d, ctx, streaming):
         warn(f"{fam['title']} {model} keeps every weight in VRAM: ~{dense_vram_gb(fam, d, ctx, streaming):.0f} GB at a "
              f"{ctx // 1024}K context, and the GPU has {gpu_gb:.0f} GB, so the engine may not start; a smaller size "
              "or context fits")
@@ -12051,7 +12061,7 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
 
     # ---- 7. the settings
     step(7, "writing the model's settings" if PACKAGED else "writing the start script")
-    args = ["--native", str(gguf), "--max-context", str(ctx)]
+    args = ["--native", str(gguf), "--max-context", "auto" if ctx == 0 else str(ctx)]
     if fam.get("usuzumi"):
         gear = getattr(a, "usuzumi_gear", None) or "ced022"
         if gear == "ced022":
@@ -12766,6 +12776,23 @@ def route_tail_skip_value(choice: str) -> str:
     return "0" if choice == "off" else choice
 
 
+def _parse_context_arg(raw: str) -> int:
+    s = raw.strip().lower()
+    if s == "auto":
+        return 0
+    try:
+        val = int(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid --context value {raw!r}: expected 'auto' or a positive integer"
+        ) from exc
+    if val <= 0:
+        raise argparse.ArgumentTypeError(
+            f"invalid --context value {raw!r}: context must be > 0 or 'auto'"
+        )
+    return val
+
+
 def option_args(ap) -> None:
     """The command line's options of OPTIONS (not the passwords: those come in the environment)."""
     for o in OPTIONS:
@@ -12889,6 +12916,7 @@ def describe() -> dict:
     # the card choose_gpus takes without --gpu: the supported one with the most VRAM
     usable = sorted([g for g in found if gpu_problem(g) is None], key=lambda x: (-round(x["vram_gb"]), x["index"]))
     gpu = usable[0] if usable else None
+    on_gpu = gpu is not None and getattr(ARGS, "device", None) != "cpu"
     vram = gpu_expert_vram(gpu) if gpu else 0.0
     by_vram = vram_ctx([gpu]) if gpu else 32768
     room = room_of(ram, usable)
@@ -12915,7 +12943,7 @@ def describe() -> dict:
                 models.append({"id": m, "about": d["about"], "download_gb": round(d["download_gb"], 1),
                                "ram_gb": d["ram_gb"], "fits": "yes" if ram >= d["ram_gb"] else "no",
                                "experimental": False, "recommended": m == rec,
-                               "quantizer": "edge0", "context": ctx_f,
+                               "quantizer": "edge0", "context": 0 if on_gpu else ctx_f,
                                "vision": bool(fam.get("vision", True)), "budget": False})
             max_ctx = CONTEXTS[-1]
         elif fam.get("plain"):
@@ -12934,7 +12962,7 @@ def describe() -> dict:
                                "ram_gb": DENSE_RAM_GB if fam.get("dense") else round(gb + 8),
                                "fits": fits,
                                "experimental": False, "recommended": m == by_quant[size_quantizer(f, m)],
-                               "quantizer": size_quantizer(f, m), "context": ctx_f,
+                               "quantizer": size_quantizer(f, m), "context": 0 if on_gpu else ctx_f,
                                "vision": bool(fam.get("mmproj") or fam.get("embedded_vision")),
                                "budget": not fam.get("dense")})
             max_ctx = CONTEXTS[-1] if plain_rope_extend(f, fam) else fam["max_context"]
@@ -12954,7 +12982,7 @@ def describe() -> dict:
                                "ram_gb": d["ram_gb"],
                                "fits": fits, "experimental": bool(d.get("experimental")),
                                "recommended": m == by_quant[size_quantizer(f, m)], "quantizer": size_quantizer(f, m),
-                               "context": min(by_vram, ram_ctx(m, ram, low)),
+                               "context": 0 if on_gpu else min(by_vram, ram_ctx(m, ram, low)),
                                "vision": d.get("vision", fam.get("vision")) is not False,
                                "budget": bool(d.get("budget"))})
             max_ctx = CONTEXTS[-1]
@@ -12985,7 +13013,9 @@ def describe() -> dict:
                          "options": ({"kv": {"choices": list(plain_kv_takes(f)),
                                              "default": "i6r" if "i6r" in plain_kv_takes(f) else "fp16"}}
                                      if fam.get("plain") else {}),
-                         "contexts": [c for c in CONTEXTS if c <= max_ctx], "models": models})
+                         "contexts": ([] if fam.get("image_only") else
+                                      ([0] if on_gpu else []) + [c for c in CONTEXTS if c <= max_ctx]),
+                         "models": models})
     QI = _qimage()
     images = image_descriptions(data_folder_path(getattr(ARGS, "data_dir", None), load_settings()) / "models")
     by_name = {v[0]: k for k, v in QI.IMAGE_MODELS.items()}   # a config's model_name -> its --images choice
@@ -13117,7 +13147,7 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
     args = ["--pack", str(pack), "--native", str(native), "--ple-gguf", str(native),
             "--mtp", str(mtp), "--expert-profile", str(ROOT / "data" / "expert-profile.bin"),
             "--expert-cache", "auto", "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5",
-            "--max-context", str(ctx)]
+            "--max-context", "auto" if ctx == 0 else str(ctx)]
     if a.drafting == "off":
         args += ["--draft", "off"]
     if scaling is not None:
@@ -13134,7 +13164,7 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
         set_ple_io(args, a.ple_io)
     if vision != "none" and vis_budget is None:
         vis_budget = resolve_vision_budget(getattr(a, "vision_detail", None), getattr(a, "vision_tokens", None),
-                                           vision, ctx, CONF / f"xestrata-{tag.lower()}.json")
+                                           vision, ctx or vram_ctx([gpu]), CONF / f"xestrata-{tag.lower()}.json")
         warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     if vision != "none":
         args += ["--vision", "--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
@@ -13400,7 +13430,7 @@ def main() -> int:
     models = list(dict.fromkeys([*MODELS, *family_models, *plain_models, *EDGE0_MODELS, "image-only"]))
     ap.add_argument("--model", metavar="{" + ",".join(models) + ",custom-NAME}",
                     help="the size; custom-NAME: a model installed with --gguf --name NAME")
-    ap.add_argument("--context", type=int)
+    ap.add_argument("--context", type=_parse_context_arg)
     option_args(ap)                                  # the options a front end shows as fields (OPTIONS)
     # Deprecated CLI alias (not in OPTIONS / --describe / F# GUI): redirects to --refusal-removal with a warning.
     ap.add_argument("--experimental-speed-projection", default=None, help=argparse.SUPPRESS)
@@ -13670,7 +13700,9 @@ def main() -> int:
                 model = re.sub(r"^(?:xe)?strata-", "", prev.stem)   # xestrata-<model>.json, or an older strata-
                 say(f"  Found your earlier install in {prev.parent} ({model}): setting up this "
                     "copy the same way - the model files are reused, nothing big is downloaded.")
-                a.family, a.model, a.context = ch["family"], ch["model"], a.context or ch["context"]
+                a.family, a.model = ch["family"], ch["model"]
+                if a.context is None:
+                    a.context = ch["context"]
                 adopted = prev
                 a.kv = a.kv or ch["kv"]
                 a.vision = a.vision or ch["vision"]
@@ -14125,23 +14157,26 @@ def main() -> int:
     rec_ctx = vram_ctx(chosen)
     # upstream #406: the RAM rule is part of the recommendation (the smaller of the two), not a cap over the choice
     rec_ctx = min(rec_ctx, ram_ctx(model, ram, low_ram))
-    if a.context:
+    if a.context is not None:
         ctx = a.context
     else:
         say()
         say("  Context length = how much text the model can see at once (your chat, files, tool output).")
-        say("  Longer needs more VRAM for it, so fewer experts fit on the GPU:")
-        for i, c in enumerate(CONTEXTS, 1):
+        say("  Auto starts small and grows in VRAM as your chat grows, keeping maximum room for GPU experts:")
+        menu_contexts = [0, *CONTEXTS]
+        say("  1) Auto (grows in VRAM up to 256K, recommended for your GPU)")
+        for i, c in enumerate(CONTEXTS, 2):
             need_c = ctx_ram_need(model, c, low_ram)
-            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended for your GPU)" if c == rec_ctx else "") +
+            say(f"  {i}) {c // 1024}K tokens" +
                 ("   (experimental: setup adds rope scaling)" if c > 262144 else "") +
                 (f"   (needs ~{need_c:.0f} GB RAM, this PC has {ram:.0f}: may run out of memory)"
                  if c > 131072 and need_c is not None and need_c > ram else ""))
-        ctx = CONTEXTS[int(ask("Context?", [str(i) for i in range(1, len(CONTEXTS) + 1)],
-                               str(CONTEXTS.index(rec_ctx) + 1), a.yes)) - 1]
+        ctx = menu_contexts[int(ask("Context?", [str(i) for i in range(1, len(menu_contexts) + 1)],
+                                    "1", a.yes)) - 1]
+    eff_ctx = rec_ctx if ctx == 0 else ctx
     # upstream #406 #364: a context past the RAM rule (an explicit --context or a pick in the list) is kept, with
     # what it risks.  It used to become 128K: users ran 256K fine where setup's estimate said no.
-    need_gb = ctx_ram_need(model, ctx, low_ram)
+    need_gb = ctx_ram_need(model, eff_ctx, low_ram)
     if need_gb is not None and ram < need_gb and ctx > 131072:
         warn(f"{ctx // 1024}K with {model} needs ~{need_gb:.0f} GB of RAM by setup's estimate "
              f"({mspec['arena_gb']:.0f} GB of experts + the context + room for the rest); this PC has "
@@ -14151,19 +14186,19 @@ def main() -> int:
     if ctx > 262144 and scaling is None and not a.yes:
         scaling = ask_option("rope-scaling", a.yes)
     try:
-        scaling, rope_scale = resolve_rope(ctx, scaling, a.rope_scale)
+        scaling, rope_scale = resolve_rope(262144 if ctx == 0 else ctx, scaling, a.rope_scale)
     except ValueError as e:
         fail(str(e))
     if scaling is not None:
         origin = ("final context / trained 262144; override with --rope-scale" if a.rope_scale is None
                   else "as requested")
         ok(f"rope scaling: {scaling}, factor {rope_scale:g} ({origin})")
-    ok(f"context: {ctx} tokens")
+    ok("context: auto (grows in VRAM up to 256K)" if ctx == 0 else f"context: {ctx} tokens")
     # the KV cache (the model's memory of the conversation): rotated 6-bit (i6r) by default, rotated 4-bit (i4r) on
     # tight VRAM (the engine picks it), or int8 / q4_0 / k8v4 / fp16 as named.  A model that cannot take i6r/i4r falls
     # back to int8 or its native format in the engine unless one is named here.
     kv_choice = a.kv
-    if ctx > 8192 and kv_choice is None and not a.yes:
+    if (ctx == 0 or ctx > 8192) and kv_choice is None and not a.yes:
         kv_choice = ask_option("kv", a.yes)
     kv = kv_choice or "i6r"   # estimate with i6r; without --kv the engine can still pick i4r on tight VRAM
     if kv_choice is None:
@@ -14194,7 +14229,7 @@ def main() -> int:
                      "cpu": "on (encoder on the CPU)"}[vision])
     vis_budget = None
     if vision != "none":
-        vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, ctx,
+        vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, eff_ctx,
                                            CONF / f"xestrata-{tag.lower()}.json")
         warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     if a.images is None and not a.yes and not JSON_OUT:   # asked here only interactively: --images says it, and the
@@ -14212,10 +14247,10 @@ def main() -> int:
             vram -= vision_vram_mib(vis_budget["max_tokens"]) / 1024
         elif vision != "none":
             vram -= VISION[vision]["reserve_mib"] / 1024
-        share = low_ram_gpu_share(model, vram, ctx, kv, family)
-        rest = arena - low_ram_gpu_gb(model, vram, ctx, kv, family)
+        share = low_ram_gpu_share(model, vram, eff_ctx, kv, family)
+        rest = arena - low_ram_gpu_gb(model, vram, eff_ctx, kv, family)
         resident = a.low_ram == "resident" or (
-            a.low_ram != "mmap" and low_ram_resident(model, ram, vram, ctx, kv, family))
+            a.low_ram != "mmap" and low_ram_resident(model, ram, vram, eff_ctx, kv, family))
         if resident:
             ok(f"low-RAM mode: the GPU holds ~{100 * share:.0f}% of {model}'s experts ({arena:.0f} GB) and the other "
                f"~{rest:.0f} GB stay in RAM ({ram:.0f} GB), copied once from the model files")
@@ -14488,7 +14523,7 @@ def main() -> int:
             fail("MIX1 model is missing its external PLE table GGUF")
         args = ["--native", str(shards[0]), "--ple-gguf", str(ple),
                 "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5", "--mtp", str(rt),
-                "--max-context", str(ctx)]
+                "--max-context", "auto" if ctx == 0 else str(ctx)]
     else:
         ple = next(
             (s for s in shards if any(t.name == "per_layer_token_embd.weight" for t in GGUFFile(s).tensors)),
@@ -14500,7 +14535,7 @@ def main() -> int:
                 "--expert-profile", str(ROOT / "data" / fam.get("profile", "expert-profile.bin")),
                 "--expert-cache", "auto",
                 "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5", "--mtp", str(rt),
-                "--max-context", str(ctx)]
+                "--max-context", "auto" if ctx == 0 else str(ctx)]
     df2_use = df2_pack if df2_pack.exists() else df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack"
     block_use = dfly2_pack if dfly2_key else (df2_use if df2_allowed and df2_use.exists() else None)
     if drafting == "off":
@@ -14533,8 +14568,8 @@ def main() -> int:
     # per layer) stays in VRAM; the VRAM it frees holds more experts (+6% at 128K, +23% at 262K with Q2_0). It
     # costs ~13.7 KB of RAM per context token with 8-bit KV (1.7 GB at 128K), 10.6 KB with K8V4, 7.5 KB with 4-bit, so
     # only when it fits.
-    kv_ram_gb = kv_streaming_ram_gb(ctx, kv)
-    if kv_streaming_wanted(model, ctx, kv, ram, family):
+    kv_ram_gb = 0.0 if ctx == 0 else kv_streaming_ram_gb(ctx, kv)
+    if ctx > 0 and kv_streaming_wanted(model, ctx, kv, ram, family):
         args += ["--kv-resident", "32768"]
         ok(f"KV streaming on: the context's KV cache lives in RAM ({kv_ram_gb:.1f} GB), more experts fit in VRAM")
         if budget is not None and a.resident_budget_gib is None:   # its RAM comes out of the experts' budget

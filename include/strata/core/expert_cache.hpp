@@ -153,10 +153,25 @@ public:
     /// `slots()` after a shrink must hold no resident expert and no loan: the CALLER evicts them first.
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
     bool segmented() const { return !segs_.empty(); }
+    /// Tier 2 / Tier 3 segmented USM pieces (e.g. 256 MiB per piece, optional contiguous tail for prefill borrow).
+    void set_usm_elastic(uint64_t piece_bytes, uint64_t tail_min_bytes = 0) {
+        usm_piece_req_ = piece_bytes;
+        usm_tail_min_req_ = tail_min_bytes;
+    }
+    bool usm_elastic() const { return !usm_pieces_.empty(); }
+    uint64_t off_epoch() const { return off_epoch_; }
+    int64_t usm_piece0_end() const { return usm_pieces_.empty() ? 0 : usm_pieces_[0].hi; }
+    int64_t usm_freeable_bytes(int64_t slot_lo, int64_t slot_hi) const;
+    int64_t usm_unmapped_bytes(int64_t slot_lo, int64_t slot_hi) const;
+    int64_t usm_unmap_range(int64_t slot_lo, int64_t slot_hi);
+    int64_t usm_remap_range(int64_t slot_lo, int64_t slot_hi, int64_t max_bytes = INT64_MAX);
+    bool usm_slot_mapped(int64_t slot) const;
+    void collect_usm_borrow_pieces(int64_t first_slot,
+                                   std::vector<std::pair<uint8_t*, uint64_t>>& out) const;
     /// Segmented, and the runtime gives an unmapped segment's VRAM back to the device, as `open` saw it with its last
     /// segment: some keep it in the process until the whole range goes (ROCm 7.1 and 7.2's HIP did; 10.1's gives it
     /// back), and then `shrink` refuses - nothing it unmaps would reach another program.
-    bool elastic() const { return segmented() && returns_vram_; }
+    bool elastic() const { return (segmented() && returns_vram_) || usm_elastic(); }
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
@@ -257,7 +272,14 @@ private:
     }
     /// Resolve a copy length against the selected slot, not the largest slot in a sized cache.
     bool slot_copy_size(int32_t slot, int64_t bytes, size_t& n, std::string& err) const;
+    struct UsmPiece {
+        void* ptr = nullptr;
+        int64_t lo = 0;
+        int64_t hi = 0;
+        uint64_t bytes = 0;
+    };
     bool open_segmented(uint64_t want, std::string& err);
+    bool open_usm_elastic(const std::vector<uint64_t>& size_off, std::string& err);
     bool open_pieces(const std::vector<uint64_t>& size_off, std::string& err);
     /// The piece allocations of `open_pieces` with the piece size given (not `piece_max_`).  `best_effort`: the first
     /// piece the device refuses ends the arena and the pieces before it stay (`fitted` out: the slots they cover);
@@ -266,6 +288,10 @@ private:
                       std::string& err);
     void start_tables(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes);
     uint64_t piece_max_ = 0;              ///< set_max_piece
+    uint64_t usm_piece_req_ = 0;          ///< set_usm_elastic: target USM piece size in bytes
+    uint64_t usm_tail_min_req_ = 0;       ///< set_usm_elastic: contiguous tail bytes kept for prompt borrow
+    std::vector<UsmPiece> usm_pieces_;    ///< Tier 2/3 USM pieces (piece 0 owns base_)
+    uint64_t off_epoch_ = 0;              ///< incremented whenever USM piece reallocation updates off_
     bool skip_initial_zero_ = false;      ///< set_skip_initial_zero
     bool alloc_refused_ = false;          ///< the last open()'s failure was the allocation, not the pre-check
     std::vector<void*> pieces_;           ///< the pieces after the first (base_), when allocated in pieces

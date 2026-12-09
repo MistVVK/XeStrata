@@ -99,4 +99,8 @@ let gb (x: float) =
 /// A model's files: to a tenth of a GB at any size (setup's files_gb; 83.5 and 75.8 GB, not 84 and 76)
 let gbTenth (x: float) = trf "unit.gb" "{n} GB" [ "n", box (x.ToString("0.0")) ]
 
-let contextLabel (tokens: int) = trf "unit.ktokens" "{n}K tokens" [ "n", box (tokens / 1024) ]
+let contextLabel (tokens: int) =
+    if tokens <= 0 then
+        tr "install.contextAuto" "Auto (grows in VRAM, recommended)"
+    else
+        trf "unit.ktokens" "{n}K tokens" [ "n", box (tokens / 1024) ]

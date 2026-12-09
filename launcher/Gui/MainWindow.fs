@@ -674,7 +674,7 @@ type MainWindow(setup: Setup.Access) as this =
                 let ctx = selectedContext f
                 match w with
                 | "vision" -> not f.ImageOnly && m.Vision
-                | "kv" -> not f.ImageOnly && ((f.Kv && ctx > 8192) || (not f.Kv && f.KvTakes.Length > 1))
+                | "kv" -> not f.ImageOnly && ((f.Kv && (ctx <= 0 || ctx > 8192)) || (not f.Kv && f.KvTakes.Length > 1))
                 | "long_context" -> not f.ImageOnly && ctx > 262144
                 | "refusal_cvec" -> f.RefusalCvec && not f.Abliterated && not f.ImageOnly
                 | "usuzumi" -> f.Usuzumi && not f.ImageOnly
@@ -770,7 +770,7 @@ type MainWindow(setup: Setup.Access) as this =
                 let ctx = selectedContext f
                 let chosen =
                     collectArgs [
-                        Result.Ok(if f.ImageOnly then [] else [ "--context"; string ctx ])
+                        Result.Ok(if f.ImageOnly then [] elif ctx <= 0 then [ "--context"; "auto" ] else [ "--context"; string ctx ])
                         Fields.args (at "install") id
                         Result.Ok(match imagesValue () with Some v when f.Images -> [ "--images"; v; "--image-auto-largest" ] | _ -> [])
                         Fields.args (at "advanced") id

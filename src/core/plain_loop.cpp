@@ -2024,7 +2024,32 @@ bool PlainModel::load_loop(std::string& err) {
 
     L.batch_slots = std::clamp(opt_.batch_slots, 0, kMaxLoopSlots);
     L.total_slots = 1 + L.batch_slots;
+    if (opt_.max_cells <= 0) {
+        const int64_t cap = std::clamp<int64_t>(spec_.context_length > 0 ? spec_.context_length : 32768, 4096, 131072);
+        int64_t picked = std::min<int64_t>(cap, 32768);
+        size_t vf = 0, vt = 0;
+        if (strata::gpu::mem_info(&vf, &vt) && vf > 0) {
+            int n_glob = 0;
+            for (int v = 0; v < L.n_visits; ++v) {
+                if (!spec_.layer_swa(L.sched.visits[(size_t) v].phys_layer)) ++n_glob;
+            }
+            std::error_code ec;
+            const uint64_t model_b = std::filesystem::file_size(opt_.gguf, ec);
+            const uint64_t fixed_b = (!ec ? std::min<uint64_t>(model_b, vf / 2) : 0ull) +
+                                     std::max<uint64_t>(2ull << 30, vt / 6);
+            const uint64_t room = vf > fixed_b ? (vf - fixed_b) : 0ull;
+            const uint64_t per_cell =
+                (uint64_t) std::max(1, n_glob) * (uint64_t) L.total_slots * (uint64_t) (L.NKV * L.HD) * 4ull;
+            if (per_cell > 0 && room >= 4096ull * per_cell) {
+                picked = std::clamp<int64_t>((int64_t) (room / per_cell / 1024 * 1024), 4096, cap);
+            } else {
+                picked = 4096;
+            }
+        }
+        opt_.max_cells = picked;
+    }
     L.max_ctx = (int) std::max<int64_t>(256, opt_.max_cells);
+    opt_.max_cells = L.max_ctx;
     int64_t want_chunk = 512;
     if (opt_.prompt_chunk_given) {
         want_chunk = opt_.prompt_chunk > 0 ? opt_.prompt_chunk : 512;

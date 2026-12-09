@@ -1292,7 +1292,14 @@ private:
     std::vector<std::unique_ptr<VmmRange>> kv_vmm_;
     std::vector<uint64_t> kv_vmm_page_bytes_;
     int64_t kv_cells_ = -1;
+    bool auto_max_cells_ = false;
+    int64_t auto_max_cap_ = 131072;
+    int kv_elastic_tier_ = 0;          ///< 0: static, 1: 2 MiB VMM+VMM, 2: VMM+USM-piece, 3: USM-realloc+USM-piece
+    int64_t kv_usm_pages_ = 0;         ///< Tier 3: pages currently allocated per elastic attention layer
+    std::vector<bool> kv_usm_attn_;    ///< Tier 3: whether attention layer `a` resizes dynamically
     bool kv_map(int64_t cells, std::string& err);   // every range's chunks for `cells` cells mapped (zeroed)
+    bool kv_usm_resize(int64_t target_pages, std::string& err);
+    uint64_t kv_unmapped_reserve_bytes() const;
     bool alloc_batch_slots(std::string& err);
     /// a batch window's row t is slot row_slot_[t]'s (empty: the live session's rows), while it is recorded or run
     std::vector<int> row_slot_;
@@ -1468,7 +1475,9 @@ private:
     /// max_alloc_bytes()) while pieces->at is empty, else laid out within those pieces in turn (a chunk of at most the
     /// T they were sized for fits: every buffer grows with T).
     void prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* host, uint64_t& dev_bytes,
-                      uint64_t& host_bytes, PromptPieces* pieces = nullptr) const;
+                      uint64_t& host_bytes, PromptPieces* pieces = nullptr, bool* pieces_overflow = nullptr) const;
+    bool prompt_carve_pieces_fit(int64_t T, const PromptPieces& pieces) const;
+    bool plan_tier_borrow(int64_t T, int64_t& out_first, PromptPieces* out_pieces = nullptr) const;
     /// Largest dense weight element count and K dimension across all blocks (for C1 dynamic gemm_scratch sizing).
     void dense_weight_bounds(int64_t& max_elems, int64_t& max_k) const;
     /// The pieces for chunks of `T` tokens (prompt_dev_, not yet in allocs_) when they take at most `room` bytes;
@@ -1482,6 +1491,7 @@ private:
     /// slot and the VRAM beside the tier holds them (else none: prompt_borrow lends the tier's last slots), and a dense
     /// model's always (open_dense; none there: the prompt runs in windows).
     PromptPieces prompt_dev_;
+    PromptPieces borrow_pieces_;
     int64_t prompt_dev_T_ = 0;
     int64_t enc_host_T_ = 0;   ///< an encoder's: the chunk prompt_host_ holds (encoder_buffers)
     /// An encoder's prompt buffers for T tokens (one chunk), made again when the last were shorter or freed.

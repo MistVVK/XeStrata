@@ -894,6 +894,7 @@ struct Prefill::Impl {
     const uint8_t** gpu_res_wtab_dev = nullptr;
     int64_t gpu_res_wtab_cap = 0;
     const uint8_t* gpu_res_cache_base = nullptr;
+    uint64_t gpu_res_off_epoch = 0;
     std::vector<int32_t> gpu_res_shadow;
     int32_t* gpu_routed_acc_dev = nullptr;
     int64_t gpu_routed_acc_cap = 0;
@@ -932,7 +933,9 @@ struct Prefill::Impl {
         const int64_t total = n_layers * E;
         if (total <= 0 || host_res == nullptr || cache == nullptr) return false;
         const uint8_t* base0 = cache->slots() > 0 ? cache->device_slot(0) : nullptr;
+        const uint64_t off_ep = cache->off_epoch();
         bool same = (gpu_res_wtab_dev != nullptr && gpu_res_wtab_cap >= total && gpu_res_cache_base == base0 &&
+                     gpu_res_off_epoch == off_ep &&
                      static_cast<int64_t>(gpu_res_shadow.size()) == total &&
                      std::memcmp(gpu_res_shadow.data(), host_res, static_cast<size_t>(total) * sizeof(int32_t)) == 0);
         if (!same) {
@@ -959,6 +962,7 @@ struct Prefill::Impl {
                                    h.size() * sizeof(void*)))
                 return false;
             gpu_res_cache_base = base0;
+            gpu_res_off_epoch = off_ep;
             gpu_res_shadow.assign(host_res, host_res + total);
         }
         if (gpu_routed_acc_dev == nullptr || gpu_routed_acc_cap < total) {
@@ -7114,11 +7118,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         const int64_t pct = std::clamp<int64_t>(lend_pct(65), 1, 95);
         const int64_t lo_min = std::max({n_slots - n_slots * pct / 100, std::min<int64_t>(64, n_slots / 2), piece0});
         if (hi <= lo_min) return false;
-        const uint64_t span = m.cache->slot_offset(hi) - m.cache->slot_offset(lo_min);
+        const uint64_t span = (uint64_t) (m.cache->bytes_of(hi) - m.cache->bytes_of(lo_min));
         const uint8_t* p0 = m.cache->device_slot((int32_t) lo_min);
         const uint8_t* p1 = m.cache->device_slot((int32_t) (hi - 1));
-        if (p0 == nullptr || p1 == nullptr ||
-            (uint64_t) (p1 - p0) != m.cache->slot_offset(hi - 1) - m.cache->slot_offset(lo_min))
+        if (p0 == nullptr || p1 == nullptr || p1 < p0 ||
+            (uint64_t) (p1 - p0) != (uint64_t) (m.cache->bytes_of(hi - 1) - m.cache->bytes_of(lo_min)))
             return false;
         out_lo_min = lo_min;
         out_hi = hi;
@@ -7133,8 +7137,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         if (sb <= 0) return false;
         const uint64_t need = dev_bytes(sb, rd);
         int64_t lo = hi;
-        while (lo > lo_min && m.cache->slot_offset(hi) - m.cache->slot_offset(lo) < need) --lo;
-        if (m.cache->slot_offset(hi) - m.cache->slot_offset(lo) < need) return false;
+        while (lo > lo_min && (uint64_t) (m.cache->bytes_of(hi) - m.cache->bytes_of(lo)) < need) --lo;
+        if ((uint64_t) (m.cache->bytes_of(hi) - m.cache->bytes_of(lo)) < need) return false;
         s_use = sb;
         r_dev = rd;
         borrow_lo = lo;

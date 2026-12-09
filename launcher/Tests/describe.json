@@ -38,6 +38,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -56,7 +57,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -69,7 +70,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -82,7 +83,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -95,7 +96,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -129,6 +130,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -147,7 +149,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -160,7 +162,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -173,7 +175,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -186,7 +188,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -220,6 +222,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -238,7 +241,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -272,6 +275,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -290,7 +294,7 @@
           "fits": "budget",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -303,7 +307,7 @@
           "fits": "budget",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -316,7 +320,7 @@
           "fits": "budget",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -329,7 +333,7 @@
           "fits": "budget",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -342,7 +346,7 @@
           "fits": "budget",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -355,7 +359,7 @@
           "fits": "budget",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -368,7 +372,7 @@
           "fits": "budget",
           "experimental": true,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -381,7 +385,7 @@
           "fits": "budget",
           "experimental": true,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -394,7 +398,7 @@
           "fits": "budget",
           "experimental": true,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -407,7 +411,7 @@
           "fits": "budget",
           "experimental": true,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -441,6 +445,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -459,7 +464,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gyro"
@@ -472,7 +477,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gyro"
@@ -485,7 +490,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gyro"
@@ -519,6 +524,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -537,7 +543,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gyro"
@@ -550,7 +556,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gyro"
@@ -584,6 +590,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -602,7 +609,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -615,7 +622,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -649,6 +656,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -667,7 +675,7 @@
           "fits": "budget",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -680,7 +688,7 @@
           "fits": "budget",
           "experimental": true,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -693,7 +701,7 @@
           "fits": "budget",
           "experimental": true,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -727,6 +735,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -745,7 +754,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -758,7 +767,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -771,7 +780,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -784,7 +793,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -818,6 +827,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -836,7 +846,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -849,7 +859,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -862,7 +872,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -875,7 +885,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "gsq-rco"
@@ -909,6 +919,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -927,7 +938,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "ad"
@@ -940,7 +951,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "ad"
@@ -974,6 +985,7 @@
         "k8v4"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -990,7 +1002,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "ornith-ai"
@@ -1003,7 +1015,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "ornith-ai"
@@ -1016,7 +1028,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "ornith-ai"
@@ -1029,7 +1041,7 @@
           "fits": "slow",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "ornith-ai"
@@ -1042,7 +1054,7 @@
           "fits": "slow",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "ornith-ai"
@@ -1055,7 +1067,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "gsq-rco-pfeifferj"
@@ -1068,7 +1080,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "gsq-rco-pfeifferj"
@@ -1112,6 +1124,7 @@
         "k8v4"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -1128,7 +1141,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "dealignai"
@@ -1141,7 +1154,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "dealignai"
@@ -1154,7 +1167,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "dealignai"
@@ -1167,7 +1180,7 @@
           "fits": "slow",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "dealignai"
@@ -1209,6 +1222,7 @@
         "int8"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -1225,7 +1239,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": false,
           "budget": true,
           "quantizer": "llm-jp"
@@ -1238,7 +1252,7 @@
           "fits": "slow",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": false,
           "budget": true,
           "quantizer": "llm-jp"
@@ -1280,6 +1294,7 @@
         "k8v4"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -1296,7 +1311,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -1309,7 +1324,7 @@
           "fits": "slow",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -1322,7 +1337,7 @@
           "fits": "slow",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "unsloth"
@@ -1366,6 +1381,7 @@
         "k8v4"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -1382,7 +1398,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "apex"
@@ -1395,7 +1411,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "apex"
@@ -1408,7 +1424,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "apex"
@@ -1421,7 +1437,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": true,
           "quantizer": "apex"
@@ -1465,6 +1481,7 @@
         "k8v4"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -1481,7 +1498,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1494,7 +1511,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1507,7 +1524,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1520,7 +1537,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1564,6 +1581,7 @@
         "k8v4"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -1580,7 +1598,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1593,7 +1611,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1606,7 +1624,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1619,7 +1637,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1632,7 +1650,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1676,6 +1694,7 @@
         "k8v4"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -1692,7 +1711,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1705,7 +1724,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1718,7 +1737,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1731,7 +1750,7 @@
           "fits": "yes",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "unsloth"
@@ -1775,6 +1794,7 @@
         "k8v4"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -1791,7 +1811,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "hauhaucs"
@@ -1804,7 +1824,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "hauhaucs"
@@ -1817,7 +1837,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "hauhaucs"
@@ -1830,7 +1850,7 @@
           "fits": "no",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": true,
           "budget": false,
           "quantizer": "hauhaucs"
@@ -1871,6 +1891,7 @@
         "fp16"
       ],
       "contexts": [
+        0,
         8192,
         32768,
         65536,
@@ -1887,7 +1908,7 @@
           "fits": "slow",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": false,
           "budget": true,
           "quantizer": "unsloth"
@@ -1900,7 +1921,7 @@
           "fits": "slow",
           "experimental": false,
           "recommended": true,
-          "context": 32768,
+          "context": 0,
           "vision": false,
           "budget": true,
           "quantizer": "unsloth"
@@ -1913,7 +1934,7 @@
           "fits": "slow",
           "experimental": false,
           "recommended": false,
-          "context": 32768,
+          "context": 0,
           "vision": false,
           "budget": true,
           "quantizer": "unsloth"

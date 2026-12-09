@@ -232,6 +232,7 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
     // the chunk's device bytes from the tier's last slots: halved until they take at most the share lend_lowest
     // allows, within its last piece (the slots lie back to back only inside one)
     borrow_short_ = false;
+    borrow_pieces_ = PromptPieces{};
     uint64_t db = 0, hb = 0;
     const int64_t want = T;
     int64_t first = n;
@@ -240,9 +241,7 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
     for (;; T /= 2) {
         if (T < least) break;
         prompt_carve(T, pb_, nullptr, nullptr, db, hb);
-        first = n;
-        while (first > lowest && off[n] - off[first] < db) --first;
-        if (off[n] - off[first] >= db) break;
+        if (plan_tier_borrow(T, first, &borrow_pieces_)) break;
     }
     // the buffers of their own when their chunk is no shorter than the borrowed one: no slot lent, prompt_return
     // gives back none
@@ -258,9 +257,11 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
         return true;
     }
     if (T < least) {
+        const int64_t total_b = cache_.bytes_of(n);
+        const int64_t lend_b = std::max<int64_t>(0, total_b - cache_.bytes_of(lowest));
         err = "plain prompt: the VRAM tier is too small for the prompt's buffers (" + std::to_string(least) +
               " tokens need " + std::to_string(db >> 20) + " MiB, the tier lends at most " +
-              std::to_string((off[n] - off[lowest]) >> 20) + " MiB of its " + std::to_string(off[n] >> 20) + ")";
+              std::to_string(lend_b >> 20) + " MiB of its " + std::to_string(total_b >> 20) + ")";
         borrow_short_ = true;
         return false;
     }
@@ -275,7 +276,11 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
         }
     for (auto& f : free_) f.erase(std::remove_if(f.begin(), f.end(), [&](int32_t x) { return x >= first; }), f.end());
     borrow_first_ = first;
-    prompt_carve(T, pb_, cache_.device_slot((int32_t) first), (uint8_t*) prompt_host_, db, hb);
+    if (cache_.usm_elastic() && !borrow_pieces_.at.empty()) {
+        prompt_carve(T, pb_, nullptr, (uint8_t*) prompt_host_, db, hb, &borrow_pieces_);
+    } else {
+        prompt_carve(T, pb_, cache_.device_slot((int32_t) first), (uint8_t*) prompt_host_, db, hb);
+    }
     PromptGemm& g = prompt_gemm();
     g.gemm.rebind(pb_.gemm_scratch, pb_.gemm_elems);
     g.identity = false;   // the identity map is rewritten where the buffers now lie
@@ -3777,21 +3782,31 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
     int64_t S = choose_in(room, r_dev);
     bool lm_borrowed = false;
     int64_t lm_borrow_lo = -1, lm_borrow_hi = -1;
+    auto contiguous_with_tail = [&](int64_t lo, int64_t hi) -> bool {
+        if (lo < 0 || hi <= lo) return false;
+        const uint8_t* p0 = cache_.device_slot((int32_t) lo);
+        const uint8_t* p1 = cache_.device_slot((int32_t) (hi - 1));
+        if (p0 == nullptr || p1 == nullptr || p1 < p0) return false;
+        return (uint64_t) (p1 - p0) == (uint64_t) (cache_.bytes_of(hi - 1) - cache_.bytes_of(lo));
+    };
     auto try_borrow = [&]() -> bool {
         const uint64_t* off = cache_.slot_offsets();
         const int64_t n_slots = cache_.slots();
         if (off == nullptr || n_slots < 2 || borrow_first_ < 0) return false;
         const int64_t hi = borrow_first_;
-        const int64_t lo_min = lend_lowest(n_slots);
+        int64_t lo_min = lend_lowest(n_slots);
         if (hi <= lo_min) return false;
-        const int64_t avail = (int64_t) (off[hi] - off[lo_min]);
+        while (lo_min < hi && !contiguous_with_tail(lo_min, hi)) ++lo_min;
+        if (hi <= lo_min) return false;
+        const int64_t avail = cache_.bytes_of(hi) - cache_.bytes_of(lo_min);
         bool rd = false;
         const int64_t sb = choose_in(avail, rd);
         if (sb <= 0) return false;
         const uint64_t need = dev_bytes(sb, rd);
         int64_t lo = hi;
-        while (lo > lo_min && off[hi] - off[lo] < need) --lo;
-        if (off[hi] - off[lo] < need) return false;
+        while (lo > lo_min && (uint64_t) (cache_.bytes_of(hi) - cache_.bytes_of(lo)) < need) --lo;
+        if ((uint64_t) (cache_.bytes_of(hi) - cache_.bytes_of(lo)) < need || !contiguous_with_tail(lo, hi))
+            return false;
         S = sb;
         r_dev = rd;
         lm_borrow_lo = lo;
@@ -3822,10 +3837,9 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
     }
     if (lm_borrowed) {
         // Re-tighten borrowed slot count to the final S (possibly shrunk by even splitting).
-        const uint64_t* off = cache_.slot_offsets();
         const uint64_t need = dev_bytes(S, r_dev);
         int64_t lo = lm_borrow_hi;
-        while (lo > lm_borrow_lo && off[lm_borrow_hi] - off[lo] < need) --lo;
+        while (lo > lm_borrow_lo && (uint64_t) (cache_.bytes_of(lm_borrow_hi) - cache_.bytes_of(lo)) < need) --lo;
         lm_borrow_lo = lo;
         for (int64_t l = 0; l < n_moe_; ++l)
             for (int64_t e = 0; e < E; ++e) {

@@ -345,6 +345,7 @@ let ``an install passes the choices to setup and follows its run`` () =
     for part in
         [ [ "--setup"; "--yes"; "--no-start" ]
           [ "--family"; "qwen"; "--model"; m.Id ]
+          [ "--context"; "auto" ]
           [ "--data-dir"; d.DataDir ]
           [ "--port"; "8100" ]
           [ "--vram-reserve-mib"; "512" ]
@@ -400,6 +401,10 @@ let ``an option is shown where setup asks it, with the family's choices`` () =
     choose w lv "qwen" |> ignore
     let contexts = fieldOf<ComboBox> w "Context: how much text the model sees at once (longer takes more VRAM)"
     let kv = optionField<ComboBox> w "kv"
+    let rope = optionField<ComboBox> w "rope-scaling"
+    Assert.Equal(box (Views.contextLabel 0), contexts.SelectedItem)
+    Assert.True(visible kv, "the KV cache not asked at Auto")
+    Assert.False(visible rope, "RoPE scaling shown at Auto")
     contexts.SelectedItem <- Views.contextLabel 8192
     pump ()
     Assert.False(visible kv, "the KV cache asked at 8K")

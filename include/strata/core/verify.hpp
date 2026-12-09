@@ -208,6 +208,10 @@ public:
     bool evict_windows_for(int keep_t, int& evicted_count, std::string& err);
     /// Drop every captured single-request window graph; each size captures again on its next use (#5188).
     bool drop_window_graphs(int& dropped, std::string& err);
+    /// Drop all captured verify/commit/bypass/batch graphs (Tier 3 USM KV pointer reallocation).
+    void drop_all_graphs();
+    /// Syncs updated host slot offsets into `win_`'s `slot_off_d_` without dropping graphs.
+    bool sync_slot_offsets(const uint64_t* host_off, int64_t count);
     void set_no_window_eviction(bool on) { no_window_eviction_ = on; }
     /// Watchdog-safe soft release of this stage's and downstream stages' GPU waits (WINDOW_REDO).
     void release_gpu_waits();
