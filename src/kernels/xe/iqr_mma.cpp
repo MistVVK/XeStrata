@@ -4339,7 +4339,7 @@ struct IqrNvI8Gemm128Kernel {
             };
             auto swz16_idx = [](int r, int c) noexcept -> size_t {
                 const int swz_c8 = (c >> 3) ^ ((r >> 1) & 3);
-                return static_cast<size_t>(r * BN + (swz_c8 << 3) + (c & 7));
+                return static_cast<size_t>(r) * BN + static_cast<size_t>((swz_c8 << 3) + (c & 7));
             };
 #pragma unroll
             for (int nr = 0; nr < 2; ++nr) {
@@ -4390,7 +4390,7 @@ struct IqrNvI8Gemm128Kernel {
             auto* s_out32 = reinterpret_cast<float*>(base_u8);
             auto swz32_idx = [](int r, int c) noexcept -> size_t {
                 const int swz_c4 = (c >> 2) ^ (((r >> 1) & 3) << 1);
-                return static_cast<size_t>(r * BN + (swz_c4 << 2) + (c & 3));
+                return static_cast<size_t>(r) * BN + static_cast<size_t>((swz_c4 << 2) + (c & 3));
             };
             const bool fast_f4 = ((a.c.N & 3u) == 0u) && ((a.ldy & 3) == 0) &&
                                  ((reinterpret_cast<uintptr_t>(a.y_f32) & 15u) == 0u) &&
