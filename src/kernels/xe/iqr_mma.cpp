@@ -115,10 +115,9 @@ struct PairSide {
     int n_tn0 = 0;
 };
 
-template<bool Paired>
+template<bool Paired, int kBn = 128>
 inline void unpack_tile_128(MmaArgs& a, const int8_t*& w8, const std::conditional_t<Paired, PairSide, EmptyPair>& pr,
                             int gid, int bm, int& tm, int& tn) noexcept {
-    constexpr int kBn = 128;
     int n_tn = (static_cast<int>(a.c.N) + kBn - 1) / kBn;
     if constexpr (Paired) {
         n_tn = pr.n_tn0 + (static_cast<int>(pr.c1.N) + kBn - 1) / kBn;
@@ -142,6 +141,23 @@ inline void unpack_tile_128(MmaArgs& a, const int8_t*& w8, const std::conditiona
             tn -= pr.n_tn0;
         }
     }
+}
+
+template<bool Paired>
+inline uint32_t unpack_tile_16(MmaArgs& a, const std::conditional_t<Paired, PairSide, EmptyPair>& pr,
+                               uint32_t gid) noexcept {
+    if constexpr (Paired) {
+        const uint32_t n0 = static_cast<uint32_t>(pr.n_tn0);
+        if (gid >= n0) {
+            a.c = pr.c1;
+            a.y_f32 = pr.y1_f32;
+            a.y_bf16 = pr.y1_bf16;
+            a.y_f16 = pr.y1_f16;
+            a.ldy = pr.ldy1;
+            return gid - n0;
+        }
+    }
+    return gid;
 }
 
 [[maybe_unused]] inline float eval_fold_scale_dyn(const DevCtx& c, uint32_t r, uint32_t kb) noexcept {
@@ -440,7 +456,7 @@ struct IqrExtractScalesKernel {
 // 1. Intel XMX (8x16x32 Xe2 and 8x8x32 Xe-HPG)
 // ============================================================================
 
-template<int B, bool TWO_RT, bool VHEAD, bool GLOBAL_A = false>
+template<int B, bool TWO_RT, bool VHEAD, bool GLOBAL_A = false, bool Paired = false>
 struct IqrXmx16SmallKernel {
     static constexpr int KW = 4;
     static constexpr int JN = 16;
@@ -456,16 +472,18 @@ struct IqrXmx16SmallKernel {
     static constexpr int kAlBytes = GLOBAL_A ? 0 : kAlRows * kBlockK * (VHEAD ? 2 : 1);
     static constexpr int kSgBytes = kBwBytes + kAlBytes;
     static constexpr int kLocal = KW * kSgBytes;
-    MmaArgs a;
+    MmaArgs a_in;
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_INTEL
+        MmaArgs a = a_in;
+        const uint32_t rt = unpack_tile_16<Paired>(a, pr, static_cast<uint32_t>(it.get_group(0)));
         if (a.c.nkb == 0u) return;
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
         const int sgid = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
-        const uint32_t rt = static_cast<uint32_t>(it.get_group(0));
         const uint32_t row0 = rt * 16u;
         const uint32_t r = row0 + static_cast<uint32_t>(lane);
 
@@ -660,7 +678,7 @@ struct IqrXmx16SmallKernel {
     }
 };
 
-template<int JN, int B, int BM_V, bool VHEAD>
+template<int JN, int B, int BM_V, bool VHEAD, bool Paired = false>
 struct IqrXmxPrefillKernel {
     static constexpr int IM = 8;
     static constexpr int IK = 32;
@@ -673,10 +691,13 @@ struct IqrXmxPrefillKernel {
     static constexpr int kSaBytes = BM * kBlockK * (VHEAD ? 2 : 1);
     static constexpr int kBwSgBytes = 32 * kBwLd * 4;
     static constexpr int kLocal = kSaBytes + kSgs * kBwSgBytes;
-    MmaArgs a;
+    MmaArgs a_in;
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_INTEL
+        MmaArgs a = a_in;
+        const int8_t* dummy_w8 = nullptr;
         if (a.c.nkb == 0u) return;
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
@@ -684,16 +705,8 @@ struct IqrXmxPrefillKernel {
         const int sgid = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
 
-        const int n_tn = (static_cast<int>(a.c.N) + BN - 1) / BN;
-        const int n_tm = (a.M + BM - 1) / BM;
-        const int gid = static_cast<int>(it.get_group(0));
-        const int grp_sz = n_tm * kGrpN;
-        const int g_idx = gid / grp_sz;
-        const int rem = gid - g_idx * grp_sz;
-        const int tn0 = g_idx * kGrpN;
-        const int gn = sycl::min(kGrpN, n_tn - tn0);
-        const int tm = rem / gn;
-        const int tn = tn0 + (rem - tm * gn);
+        int tm = 0, tn = 0;
+        unpack_tile_128<Paired, BN>(a, dummy_w8, pr, static_cast<int>(it.get_group(0)), BM, tm, tn);
 
         const int t_base = tm * BM;
         const uint32_t rt =
@@ -1298,15 +1311,20 @@ template<int B> using Xmx16Fused64 = IqrXmx16FusedGemmKernel<B, false>;
 template<int B> using Xmx16Fused64Pair = IqrXmx16FusedGemmKernel<B, true>;
 template<int B> using Xmx16Small8 = IqrXmx16SmallKernel<B, false, false>;
 template<int B> using Xmx16Small16 = IqrXmx16SmallKernel<B, true, false>;
+template<int B> using Xmx16Small8Pair = IqrXmx16SmallKernel<B, false, false, false, true>;
+template<int B> using Xmx16Small16Pair = IqrXmx16SmallKernel<B, true, false, false, true>;
 template<int B> using Xmx16Small8Vh = IqrXmx16SmallKernel<B, false, true>;
 template<int B> using Xmx16Small16Vh = IqrXmx16SmallKernel<B, true, true>;
 template<int B> using Xmx16Small8Global = IqrXmx16SmallKernel<B, false, false, true>;
 template<int B> using Xmx16Small16Global = IqrXmx16SmallKernel<B, true, false, true>;
+template<int B> using Xmx16Small8GlobalPair = IqrXmx16SmallKernel<B, false, false, true, true>;
+template<int B> using Xmx16Small16GlobalPair = IqrXmx16SmallKernel<B, true, false, true, true>;
 template<int B> using Xmx16Small8VhGlobal = IqrXmx16SmallKernel<B, false, true, true>;
 template<int B> using Xmx16Small16VhGlobal = IqrXmx16SmallKernel<B, true, true, true>;
 template<int B> using Xmx16Pref32 = IqrXmxPrefillKernel<16, B, 32, false>;
 template<int B> using Xmx16Pref16Vh = IqrXmxPrefillKernel<16, B, 16, true>;
 template<int B> using Xmx8Pref32 = IqrXmxPrefillKernel<8, B, 32, false>;
+template<int B> using Xmx8Small16Pair = IqrXmxPrefillKernel<8, B, 16, false, true>;
 template<int B> using Xmx8Pref16Vh = IqrXmxPrefillKernel<8, B, 16, true>;
 
 // ---- 1b. Intel Xe2 ESIMD XMX dpas8 Tile-Packed SLM Dense IQR GEMM (BM=64/128, BN=128, BK=128) ----
@@ -3444,7 +3462,7 @@ struct IqrNvProbe {
     }
 };
 
-template<int B, bool TWO_NB, bool VHEAD>
+template<int B, bool TWO_NB, bool VHEAD, bool Paired = false>
 struct IqrNvSmallKernel {
     static constexpr int KW = 4;
     static constexpr int kLanes = KW * 32;
@@ -3452,18 +3470,20 @@ struct IqrNvSmallKernel {
     static constexpr int kTrLd = 36;
     static constexpr int kTrDwords = 16 * kTrLd;
     static constexpr int kLocal = KW * kTrDwords * 4;
-    MmaArgs a;
+    MmaArgs a_in;
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if STRATA_NV_MMA
+        MmaArgs a = a_in;
+        const uint32_t rt = unpack_tile_16<Paired>(a, pr, static_cast<uint32_t>(it.get_group(0)));
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
         const int sgid = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int gi = lane >> 2;
         const int tig = lane & 3;
-        const uint32_t rt = static_cast<uint32_t>(it.get_group(0));
         const uint32_t row0 = rt * 16u;
         const uint32_t r0 = row0 + static_cast<uint32_t>(gi);
         const uint32_t r1 = r0 + 8u;
@@ -4649,6 +4669,8 @@ template<int B> using NvFused64 = IqrNvFusedGemmKernel<B, false>;
 template<int B> using NvFused64Pair = IqrNvFusedGemmKernel<B, true>;
 template<int B> using NvSmall8 = IqrNvSmallKernel<B, false, false>;
 template<int B> using NvSmall16 = IqrNvSmallKernel<B, true, false>;
+template<int B> using NvSmall8Pair = IqrNvSmallKernel<B, false, false, true>;
+template<int B> using NvSmall16Pair = IqrNvSmallKernel<B, true, false, true>;
 template<int B> using NvSmall8Vh = IqrNvSmallKernel<B, false, true>;
 template<int B> using NvSmall16Vh = IqrNvSmallKernel<B, true, true>;
 template<int B> using NvPref32 = IqrNvPrefillKernel<B, 4, false>;
@@ -4658,7 +4680,7 @@ template<int B> using NvPref16Vh = IqrNvPrefillKernel<B, 2, true>;
 // 3. AMD RDNA3 / RDNA4 WMMA (16x16x16 int8)
 // ============================================================================
 
-template<int B, bool VHEAD>
+template<int B, bool VHEAD, bool Paired = false>
 struct IqrWmSmallKernel {
     static constexpr int KW = 4;
     static constexpr int kLanes = KW * 32;
@@ -4669,18 +4691,20 @@ struct IqrWmSmallKernel {
 #endif
     static constexpr int kTrDwords = 16 * kTrLd;
     static constexpr int kLocal = KW * 16 * 36 * 4;
-    MmaArgs a;
+    MmaArgs a_in;
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_WMMA
+        MmaArgs a = a_in;
+        const uint32_t rt = unpack_tile_16<Paired>(a, pr, static_cast<uint32_t>(it.get_group(0)));
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
         const int sgid = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int lo = lane & 15;
         const int hi = lane >> 4;
-        const uint32_t rt = static_cast<uint32_t>(it.get_group(0));
         const uint32_t row0 = rt * 16u;
         const uint32_t r = row0 + static_cast<uint32_t>(lo);
 
@@ -5562,6 +5586,7 @@ using WmI8Gemm64Pair = IqrWmI8GemmKernel<true, 64>;
 using WmI8Gemm128 = IqrWmI8GemmKernel<false, 128>;
 using WmI8Gemm128Pair = IqrWmI8GemmKernel<true, 128>;
 template<int B> using WmSmall = IqrWmSmallKernel<B, false>;
+template<int B> using WmSmallPair = IqrWmSmallKernel<B, false, true>;
 template<int B> using WmSmallVh = IqrWmSmallKernel<B, true>;
 template<int B> using WmPref32 = IqrWmPrefillKernel<B, 2, false>;
 template<int B> using WmPref64 = IqrWmPrefillKernel<B, 4, false>;
@@ -5571,7 +5596,7 @@ template<int B> using WmPref16Vh = IqrWmPrefillKernel<B, 1, true>;
 // 4. Portable joint_matrix 16x16x16 fallback (sm_72..75 / other 32-lane GPUs)
 // ============================================================================
 
-template<int B, bool VHEAD>
+template<int B, bool VHEAD, bool Paired = false>
 struct IqrJmPrefillKernel {
     static constexpr int kLanes = 128;
     static constexpr int BN = 64;
@@ -5581,27 +5606,22 @@ struct IqrJmPrefillKernel {
     static constexpr int kTrDwords = 16 * kTrLd;
     static constexpr int kSaBytes = BM * kBlockK * (VHEAD ? 2 : 1);
     static constexpr int kLocal = kSaBytes + 4 * kTrDwords * 4;
-    MmaArgs a;
+    MmaArgs a_in;
+    std::conditional_t<Paired, PairSide, EmptyPair> pr{};
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MMA_JOINT
+        MmaArgs a = a_in;
+        const int8_t* dummy_w8 = nullptr;
         const auto grp = it.get_group();
         const auto sg = it.get_sub_group();
         const int lid = static_cast<int>(it.get_local_id(0));
         const int sgid = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
 
-        const int n_tn = (static_cast<int>(a.c.N) + BN - 1) / BN;
-        const int n_tm = (a.M + BM - 1) / BM;
-        const int gid = static_cast<int>(it.get_group(0));
-        const int grp_sz = n_tm * kGrpN;
-        const int g_idx = gid / grp_sz;
-        const int rem = gid - g_idx * grp_sz;
-        const int tn0 = g_idx * kGrpN;
-        const int gn = sycl::min(kGrpN, n_tn - tn0);
-        const int tm = rem / gn;
-        const int tn = tn0 + (rem - tm * gn);
+        int tm = 0, tn = 0;
+        unpack_tile_128<Paired, BN>(a, dummy_w8, pr, static_cast<int>(it.get_group(0)), BM, tm, tn);
 
         const int t_base = tm * BM;
         const uint32_t rt = static_cast<uint32_t>(tn * 4 + sgid);
@@ -5716,6 +5736,7 @@ struct IqrJmPrefillKernel {
 };
 
 template<int B> using JmPref32 = IqrJmPrefillKernel<B, false>;
+template<int B> using JmPref32Pair = IqrJmPrefillKernel<B, false, true>;
 template<int B> using JmPref16Vh = IqrJmPrefillKernel<B, true>;
 
 // ============================================================================
@@ -5823,6 +5844,18 @@ sycl::event launch_small(sycl::queue& q, const MmaArgs& a) {
 }
 
 template<class KT>
+sycl::event launch_small_pair(sycl::queue& q, const MmaArgs& a, const PairSide& pr) {
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(KT::kLocal)), h);
+        MmaArgs ff = a;
+        ff.lm = lm;
+        const size_t groups = static_cast<size_t>(pr.n_tn0) + static_cast<size_t>((pr.c1.N + 15u) / 16u);
+        h.parallel_for(sycl::nd_range<1>(groups * static_cast<size_t>(KT::kLanes), static_cast<size_t>(KT::kLanes)),
+                       KT{ff, pr});
+    });
+}
+
+template<class KT>
 sycl::event launch_prefill(sycl::queue& q, const MmaArgs& a) {
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(KT::kLocal)), h);
@@ -5916,12 +5949,18 @@ sycl::event launch_extract_scales(sycl::queue& q, const DevCtx& c, float* ws_kn)
         IqrExtractScalesKernel{c, ws_kn});
 }
 
-template<template<int> class KT, bool SMALL>
-sycl::event dispatch_b_all(sycl::queue& q, const MmaArgs& a, int b) {
+template<template<int> class KT, bool SMALL, bool Paired = false>
+sycl::event dispatch_b_all(sycl::queue& q, const MmaArgs& a, int b,
+                           const std::conditional_t<Paired, PairSide, EmptyPair>& pr = {}) {
     auto run = [&](auto tag) {
         constexpr int BV = decltype(tag)::value;
-        if constexpr (SMALL) return launch_small<KT<BV>>(q, a);
-        else return launch_prefill<KT<BV>>(q, a);
+        if constexpr (Paired) {
+            if constexpr (SMALL) return launch_small_pair<KT<BV>>(q, a, pr);
+            else return launch_prefill_pair<KT<BV>>(q, a, pr);
+        } else {
+            if constexpr (SMALL) return launch_small<KT<BV>>(q, a);
+            else return launch_prefill<KT<BV>>(q, a);
+        }
     };
     switch (b) {
         case 2: return run(std::integral_constant<int, 2>{});
@@ -6580,16 +6619,44 @@ bool small_global_a_ok(sycl::queue& q) {
     return per_device.get(q.get_device(), [&q] { return builds<Kernel<3>>(q); });
 }
 
-template<int M, template<int> class Global, template<int> class Staged, bool VHEAD>
-sycl::event dispatch_xmx16_small(sycl::queue& q, const MmaArgs& a, int b) {
+template<int M, template<int> class Global, template<int> class Staged, bool VHEAD, bool Paired = false>
+sycl::event dispatch_xmx16_small(sycl::queue& q, const MmaArgs& a, int b,
+                                 const std::conditional_t<Paired, PairSide, EmptyPair>& pr = {}) {
     // Arc Pro B70: at M=8, 128 GRFs and global A cut down-projection time by 36%; the two-row-tile path
     // needs 256 GRFs to avoid the wide-N slowdown at M=16. B still decodes to SLM before the matrix multiply.
     // Partial row tiles still use the predicated SLM loads; global A must never read a missing row.
     const bool direct = a.M == M && small_global_a_ok<Global>(q);
     if constexpr (VHEAD) {
         return direct ? dispatch_b_mad<Global, true>(q, a, b) : dispatch_b_mad<Staged, true>(q, a, b);
+    } else if constexpr (Paired) {
+        return direct ? dispatch_b_all<Global, true, true>(q, a, b, pr)
+                      : dispatch_b_all<Staged, true, true>(q, a, b, pr);
     } else {
         return direct ? dispatch_b_all<Global, true>(q, a, b) : dispatch_b_all<Staged, true>(q, a, b);
+    }
+}
+
+bool run_mma_pair_small(sycl::queue& q, int backend, const MmaArgs& a, const PairSide& pr, int b, sycl::event& ev) {
+    switch (backend) {
+        case 1:
+            ev = (a.M <= 8) ? dispatch_xmx16_small<8, Xmx16Small8GlobalPair, Xmx16Small8Pair, false, true>(q, a, b, pr)
+                            : dispatch_xmx16_small<16, Xmx16Small16GlobalPair, Xmx16Small16Pair, false, true>(
+                                  q, a, b, pr);
+            return true;
+        case 2:
+            ev = dispatch_b_all<Xmx8Small16Pair, false, true>(q, a, b, pr);
+            return true;
+        case 3:
+            ev = dispatch_b_all<WmSmallPair, true, true>(q, a, b, pr);
+            return true;
+        case 4:
+            ev = (a.M <= 8) ? dispatch_b_all<NvSmall8Pair, true, true>(q, a, b, pr)
+                            : dispatch_b_all<NvSmall16Pair, true, true>(q, a, b, pr);
+            return true;
+        case 5:
+            ev = dispatch_b_all<JmPref32Pair, false, true>(q, a, b, pr);
+            return true;
+        default: return false;
     }
 }
 
@@ -6705,15 +6772,14 @@ bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const fl
 bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs,
                        int M, void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1,
                        void* stream, sycl::event& ev) {
-    if (M <= 16 || prefill::prefill_fp32_ref_enabled()) return false;
+    if (M <= 0 || prefill::prefill_fp32_ref_enabled()) return false;
     if (w0.form.kind != w1.form.kind || w0.form.bits != w1.form.bits || w0.cols != w1.cols ||
-        w0.form.rotated != w1.form.rotated || w0.form.has_256_group() != w1.form.has_256_group() ||
-        (w0.rows % 128) != 0) {
+        w0.form.rotated != w1.form.rotated || w0.form.has_256_group() != w1.form.has_256_group()) {
         return false;
     }
     int b = 0;
     if (w0.form.kind == Kind::TrellisMad) {
-        if (w0.form.bits < 2 || w0.form.bits > 7 || M <= 32) return false;
+        if (w0.form.bits < 2 || w0.form.bits > 7) return false;
         b = w0.form.bits;
     } else if (w0.form.kind == Kind::SignedI8) {
         b = 8;
@@ -6722,6 +6788,18 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
     }
     const int backend = detect_backend(q);
     if (backend == 0) return false;
+
+    const bool small = (M <= 16);
+    const int64_t row_align = small ? ((backend == 2 || backend == 5) ? 64 : 16) : 128;
+    if ((w0.rows % row_align) != 0) return false;
+    if (small) {
+        // On non-RDNA-WMMA backends keep existing M thresholds unless caller asks for SignedI8 >= 2 or TrellisMad >= 4;
+        // RDNA WMMA small-tile pair also wins on M=2..3 TrellisMad and accepts M >= 2 (M=1 stays on DP4a unless tuned).
+        const int min_m = (backend == 3) ? 2 : ((b < 8) ? 4 : 2);
+        if (M < min_m) return false;
+    } else if (b < 8 && M <= 32) {
+        return false;
+    }
 
     MmaArgs a0{};
     a0.c = make_dev_ctx(w0);
@@ -6740,7 +6818,11 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
     pr.y1_bf16 = (out_kind1 == 1) ? static_cast<uint16_t*>(y1) : nullptr;
     pr.y1_f16 = (out_kind1 == 2) ? static_cast<uint16_t*>(y1) : nullptr;
     pr.ldy1 = ldy1;
-    pr.n_tn0 = w0.rows / 128;
+    pr.n_tn0 = static_cast<int>(w0.rows / row_align);
+
+    if (small) {
+        return run_mma_pair_small(q, backend, a0, pr, b, ev);
+    }
 
     const size_t elem_b = (out_kind0 == 0) ? sizeof(float) : sizeof(uint16_t);
     const int64_t n_tot = static_cast<int64_t>(w0.rows) + static_cast<int64_t>(w1.rows);
