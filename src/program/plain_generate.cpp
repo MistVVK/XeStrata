@@ -913,7 +913,9 @@ struct PlainDrafters {
 static int plain_serve(strata::core::PlainModel& model, const strata::core::PlainOptions& opt, const std::string& arch,
                        const std::vector<int32_t>& eos, const std::string& profile_save, double save_min,
                        ConversationCache& cache, ConversationFolder& folder, const ControlVectors& cvecs,
-                       PlainDrafters& dr, const strata::spec::WideCalibResult& wide_calib) {
+                       PlainDrafters& dr, const strata::spec::WideCalibResult& wide_calib,
+                       const strata::program::PhaseSampling& base_phase_sampling,
+                       const strata::kernels::SamplerParams& cli_sp_defaults) {
     // the reader thread outlives this function (it is detached and ends with the process), so what it shares is
     // owned by both (strata/core/stdin_lines.hpp, the three engines' one reader)
     strata::core::StdinLines in;
@@ -1824,6 +1826,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         sp.greedy = true;
         sp.temperature = 0.0f;
         sp.top_p = 1.0f;
+        sp.edt = cli_sp_defaults.edt;
+        sp.edt_min = cli_sp_defaults.edt_min;
+        sp.edt_max = cli_sp_defaults.edt_max;
+        sp.edt_kref = cli_sp_defaults.edt_kref;
+        strata::program::PhaseSampling req_ps = base_phase_sampling;
         int req_no_repeat_ngram = 0;
         int64_t req_pen_from = -1;   // pen_from=N: the request continues one whose reply began at token N
         std::string emb_path;   // GENI: the embeddings file, the first word after the keys (the shared reader)
@@ -1849,6 +1856,18 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             kf.penalty_present = &sp.penalty_present;
             kf.penalty_last_n = &sp.penalty_last_n; kf.penalty_last_n_clamp0 = true;
             kf.no_repeat_ngram_size = &req_no_repeat_ngram;
+            kf.think_temperature = &req_ps.think_temperature;
+            kf.think_top_p = &req_ps.think_top_p;
+            kf.think_penalty_present = &req_ps.think_penalty_present;
+            kf.tool_temperature = &req_ps.tool_temperature;
+            kf.phase_think_ids = &req_ps.phase_think_ids;
+            kf.phase_ans_ids = &req_ps.phase_ans_ids;
+            kf.phase_tool_ids = &req_ps.phase_tool_ids;
+            kf.phase_end_ids = &req_ps.phase_end_ids;
+            kf.edt = &sp.edt;
+            kf.edt_min = &sp.edt_min;
+            kf.edt_max = &sp.edt_max;
+            kf.edt_kref = &sp.edt_kref;
             kf.pen_from = &req_pen_from;
             kf.ckpt_bool = &req_ckpt; kf.prefill = &req_prefill; kf.pin = &req_pin;
             kf.logprobs = &req_logprobs; kf.grammar = &req_grammar;
@@ -2031,8 +2050,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         model.set_spec_min_p(req_spec_min_p);
         model.set_pcie_frac(req_pcie_frac);
-        const bool penalties = sp.penalty_last_n > 0 &&
-                               (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        const strata::kernels::SamplerParams base_sp = sp;
+        const int max_pen_n = strata::program::max_phase_penalty_last_n(base_sp, req_ps);
+        const bool penalties = max_pen_n > 0;
+        strata::program::SamplingPhase cur_phase =
+            strata::program::phase_after_tokens(req_ps, ids.data(), ids.size());
+        sp = strata::program::resolve_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
         // a request with any of them decodes a token a window (each pick its own mask, history and logits)
         // (a bias is the same for every row of a spec window, and the script guard sets each window's masks)
         const bool constrained = grammar.active() || no_repeat.active() || penalties || req_logprobs >= 0;
@@ -2048,9 +2071,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         std::vector<float> lrow(req_logprobs >= 0 ? (size_t) V : 0);   // the logits the next pick comes from
         // before a pick after the window that reads `fed`
         auto constrain = [&](int32_t fed) -> bool {
-            if (penalties) {
+            if (sp.penalty_last_n > 0) {
                 const size_t k = std::min(seen.size() - pen_from, (size_t) sp.penalty_last_n);
                 if (!model.set_history(seen.data() + seen.size() - k, (int) k, cerr)) return false;
+            } else if (penalties) {
+                if (!model.set_history(nullptr, 0, cerr)) return false;
             }
             bool masked = false;
             if (grammar.active()) {
@@ -2075,8 +2100,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 std::fprintf(stderr, "xestrata (%s): the grammar refused a token its mask allowed: the rest of this reply "
                                      "is not constrained\n", arch.c_str());
                 grammar.stop();
-                return model.set_allowed(nullptr, cerr);
+                if (!model.set_allowed(nullptr, cerr)) return false;
             }
+            cur_phase = strata::program::step_phase(req_ps, cur_phase, y);
+            sp = strata::program::resolve_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
+            model.set_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
             return true;
         };
         // logprobs=K: the LP line of the token just sent, from lrow (as generate.cpp prints it)
@@ -2503,7 +2531,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         live_prompt = n;
         std::printf("RESUME %lld\n", (long long) resume);
         std::fflush(stdout);
-        model.set_sampler(sp);
+        model.set_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
         if (model.has_qsa()) {
             const bool qsa_def = opt.qsa_default_set ? opt.qsa_default : (arch != "inkling2_loop");
             // multimodal_policy: dense for Qwen3.8-27B QSA when image embeddings are active
@@ -3764,6 +3792,7 @@ int plain_main(int argc, char** argv) {
     std::vector<int32_t> prompt;
     int64_t n_new = 16;
     strata::kernels::SamplerParams sp;   // greedy unless --seed
+    strata::program::PhaseSampling cli_ps;
     int cli_no_repeat_ngram = 0;
     sp.greedy = true;
     bool stop_eos = false, serve = false, device_given = false, max_t_given = false;
@@ -3798,6 +3827,16 @@ int plain_main(int argc, char** argv) {
     shared.top_p = &sp.top_p;
     shared.seed = &sp.seed;
     shared.greedy = &sp.greedy;
+    shared.think_temperature = &cli_ps.think_temperature;
+    shared.tool_temperature = &cli_ps.tool_temperature;
+    shared.phase_think_ids = &cli_ps.phase_think_ids;
+    shared.phase_ans_ids = &cli_ps.phase_ans_ids;
+    shared.phase_tool_ids = &cli_ps.phase_tool_ids;
+    shared.phase_end_ids = &cli_ps.phase_end_ids;
+    shared.edt = &sp.edt;
+    shared.edt_min = &sp.edt_min;
+    shared.edt_max = &sp.edt_max;
+    shared.edt_kref = &sp.edt_kref;
     shared.spec = &opt.spec;
     shared.spec_auto = &opt.spec_auto;
     shared.spec_auto_default = 3;
@@ -4572,7 +4611,8 @@ int plain_main(int argc, char** argv) {
         std::vector<int32_t> serve_eos = eos.empty() ? eos_tokens(gguf) : eos;
         if (serve_eos.empty() && is_ernie_arch(arch)) serve_eos = {2, 8};
         if (serve_eos.empty() && model.is_suzume()) serve_eos = model.suzume_eos_tokens();
-        return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr, wide_calib);
+        return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr, wide_calib,
+                           cli_ps, sp);
     }
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> dump_file(nullptr, &std::fclose);
@@ -4589,10 +4629,14 @@ int plain_main(int argc, char** argv) {
     std::vector<int32_t> out((size_t) std::max(T, strata::spec::kWideCopyMaxTokens) + 2);
     std::vector<float> logits((size_t) T * (size_t) V);
     std::vector<int32_t> produced;
+    bool cli_spec_active = false;
+    std::function<void(int32_t)> cli_note_token;
     auto emit = [&](int row) -> bool {
         // --spec-follow: produced[i] is the continuation's token i, whatever the model picked
         const size_t at = produced.size();
-        produced.push_back(at < follow.size() ? follow[at] : out[(size_t) row]);
+        const int32_t picked_tok = at < follow.size() ? follow[at] : out[(size_t) row];
+        produced.push_back(picked_tok);
+        if (cli_note_token && !cli_spec_active) cli_note_token(picked_tok);
         if (dump != nullptr &&
             std::fwrite(logits.data() + (size_t) row * (size_t) V, sizeof(float), (size_t) V, dump) != (size_t) V) {
             std::fprintf(stderr, "cannot write the logits\n");
@@ -4646,17 +4690,30 @@ int plain_main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata (%s): prefix cache unavailable: %s\n", arch.c_str(), pc_err.c_str());
         }
     }
-    const bool cli_penalties = sp.penalty_last_n > 0 &&
-                               (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+    const strata::kernels::SamplerParams cli_base_sp = sp;
+    const int cli_max_pen_n = strata::program::max_phase_penalty_last_n(cli_base_sp, cli_ps);
+    const bool cli_penalties = cli_max_pen_n > 0;
+    strata::program::SamplingPhase cli_phase =
+        strata::program::phase_after_tokens(cli_ps, prompt.data(), prompt.size());
+    sp = strata::program::resolve_phase_sampling(cli_base_sp, cli_ps, cli_phase, false, cli_max_pen_n);
+    model.set_phase_sampling(cli_base_sp, cli_ps, cli_phase, false, cli_max_pen_n);
+    cli_note_token = [&](int32_t tok_id) {
+        if (!cli_ps.active() && !cli_base_sp.edt) return;
+        cli_phase = strata::program::step_phase(cli_ps, cli_phase, tok_id);
+        sp = strata::program::resolve_phase_sampling(cli_base_sp, cli_ps, cli_phase, false, cli_max_pen_n);
+        model.set_phase_sampling(cli_base_sp, cli_ps, cli_phase, false, cli_max_pen_n);
+    };
     strata::core::NoRepeatNgram cli_no_repeat;
     cli_no_repeat.reset(cli_no_repeat_ngram, (int) V);
     std::vector<uint32_t> cli_mask(cli_no_repeat.active() ? (size_t) cli_no_repeat.words() : 0);
     std::vector<int32_t> cli_seen(prompt.begin(), prompt.end());
     if (cli_no_repeat.active()) cli_no_repeat.ingest(prompt.data(), prompt.size());
     auto cli_apply_constraints = [&]() -> bool {
-        if (cli_penalties) {
+        if (sp.penalty_last_n > 0) {
             const size_t k = std::min(cli_seen.size(), (size_t) sp.penalty_last_n);
             if (!model.set_history(cli_seen.data() + cli_seen.size() - k, (int) k, err)) return false;
+        } else if (cli_penalties) {
+            if (!model.set_history(nullptr, 0, err)) return false;
         }
         if (cli_no_repeat.active()) {
             const bool m = cli_no_repeat.fill_after_history(cli_mask.data(), false);
@@ -4735,6 +4792,7 @@ int plain_main(int argc, char** argv) {
     const bool spec = sp.greedy && !cli_penalties && !cli_no_repeat.active() &&
                       (model.drafts() > 0 || ngram_on || (copy_edit_on && opt.max_t >= 2) ||
                        (copy_hybrid_on && opt.max_t >= 2) || omega_on);
+    cli_spec_active = spec;
     strata::spec::SuffixDrafter sfx(opt.suffix_draft > 0 ? opt.suffix_draft : 3, 64,
                                     (size_t) opt.max_cells + 4096);
     strata::spec::HybridDraftController hybrid_ctrl;

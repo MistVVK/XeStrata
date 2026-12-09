@@ -6406,10 +6406,68 @@ void PlainModel::embed_ahead(const int32_t* tokens, int64_t n) const {
 
 void PlainModel::set_sampler(const strata::kernels::SamplerParams& sp) {
     sampler_ = sp;
+    bonus_sampler_on_ = false;
     if (ernie_) ernie_set_sampler(sp);
     if (suzume_) suzume_set_sampler(sp);
     if (loop_) loop_set_sampler(sp);
-    for (auto& st : next_) st->sampler_ = sp;
+    for (auto& st : next_) {
+        st->sampler_ = sp;
+        st->bonus_sampler_on_ = false;
+    }
+}
+
+void PlainModel::set_bonus_sampler(const strata::kernels::SamplerParams* sp) {
+    if (sp != nullptr) {
+        bonus_sampler_ = *sp;
+        bonus_sampler_on_ = true;
+    } else {
+        bonus_sampler_on_ = false;
+    }
+    if (ernie_) ernie_set_bonus_sampler(sp);
+    if (loop_) loop_set_bonus_sampler(sp);
+    for (auto& st : next_) st->set_bonus_sampler(sp);
+}
+
+void PlainModel::set_phase_sampling(const strata::kernels::SamplerParams& base,
+                                    const strata::program::PhaseSampling& ps,
+                                    strata::program::SamplingPhase phase,
+                                    bool grammar_active,
+                                    int staged_hist_n) {
+    base_sampler_ = base;
+    phase_sampling_ = ps;
+    cur_phase_ = phase;
+    phase_grammar_ = grammar_active;
+    phase_hist_n_ = staged_hist_n;
+    for (auto& st : next_) {
+        st->base_sampler_ = base;
+        st->phase_sampling_ = ps;
+        st->cur_phase_ = phase;
+        st->phase_grammar_ = grammar_active;
+        st->phase_hist_n_ = staged_hist_n;
+    }
+    set_sampler(strata::program::resolve_phase_sampling(base_sampler_, phase_sampling_, cur_phase_, phase_grammar_,
+                                                        phase_hist_n_));
+}
+
+void PlainModel::advance_phase(const int32_t* toks, int n) {
+    if ((!phase_sampling_.active() && !base_sampler_.edt) || toks == nullptr || n <= 0) return;
+    const strata::program::SamplingPhase prev = cur_phase_;
+    for (int i = 0; i < n; ++i) cur_phase_ = strata::program::step_phase(phase_sampling_, cur_phase_, toks[i]);
+    for (auto& st : next_) st->cur_phase_ = cur_phase_;
+    if (cur_phase_ != prev) {
+        set_sampler(strata::program::resolve_phase_sampling(base_sampler_, phase_sampling_, cur_phase_, phase_grammar_,
+                                                            phase_hist_n_));
+    }
+}
+
+void PlainModel::set_phase_grammar(bool grammar_active) {
+    if (phase_grammar_ == grammar_active) return;
+    phase_grammar_ = grammar_active;
+    for (auto& st : next_) st->phase_grammar_ = grammar_active;
+    if (phase_sampling_.active() || base_sampler_.edt) {
+        set_sampler(strata::program::resolve_phase_sampling(base_sampler_, phase_sampling_, cur_phase_, phase_grammar_,
+                                                            phase_hist_n_));
+    }
 }
 
 // --device cpu: the model file and its spec as for a GPU, then the CPU's forward (plain_cpu.hpp) in place of the
@@ -6643,6 +6701,28 @@ void PlainModel::pick(const float* logits, int T, int64_t pos, int32_t* out, str
     sp.logit_bias = bias_on_ ? bias_dev_ : nullptr;
     sp.allowed = allowed_on_ ? allowed_dev_ : nullptr;
     const bool hist = hist_len_ > 0 && sp.penalty_last_n > 0;
+    const bool split_bonus = bonus_sampler_on_ && T >= 2;
+    if (split_bonus) {
+        k::SamplerParams bsp = bonus_sampler_;
+        bsp.counter = (uint64_t) (pos + T - 1);
+        bsp.logit_bias = sp.logit_bias;
+        const size_t words = ((size_t) n_vocab_ + 31) / 32;
+        bsp.allowed = allowed_on_ && allowed_dev_ != nullptr ? allowed_dev_ + (size_t) (T - 1) * words : nullptr;
+        const bool b_hist = hist_len_ > 0 && bsp.penalty_last_n > 0;
+        const float* b_logits = logits + (size_t) (T - 1) * (size_t) n_vocab_;
+        int32_t* b_out = out != nullptr ? out + (T - 1) : nullptr;
+        if (capture_cands_ && m_cand_ != nullptr && !sp.greedy && sp.temperature > 0.0f) {
+            k::sample_candidates(logits, T - 1, (int) n_vocab_, hist ? hist_dev_ : nullptr, hist ? hist_len_ : 0, sp,
+                                 m_cand_, out, cs);
+            k::sample_candidates(b_logits, 1, (int) n_vocab_, b_hist ? hist_dev_ : nullptr, b_hist ? hist_len_ : 0,
+                                 bsp, m_cand_ + (T - 1), b_out, cs);
+            return;
+        }
+        k::sample_tokens(logits, T - 1, (int) n_vocab_, hist ? hist_dev_ : nullptr, hist ? hist_len_ : 0, sp, out, cs);
+        k::sample_tokens(b_logits, 1, (int) n_vocab_, b_hist ? hist_dev_ : nullptr, b_hist ? hist_len_ : 0, bsp, b_out,
+                         cs);
+        return;
+    }
     if (capture_cands_ && m_cand_ != nullptr && !sp.greedy && sp.temperature > 0.0f) {
         k::sample_candidates(logits, T, (int) n_vocab_, hist ? hist_dev_ : nullptr, hist ? hist_len_ : 0, sp, m_cand_,
                              out, cs);
@@ -10308,7 +10388,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
         return tail().spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, match, ext_only);
     }
     if (pipelined_spec()) {   // --pipeline-windows 2: a window's MTP drafts alone pipeline; else a pending guess goes
-        if (ext == nullptr && follow == nullptr && logits == nullptr && !ext_only)   // (no window masks: none left from before)
+        if (!phase_sampling_.active() && ext == nullptr && follow == nullptr && logits == nullptr && !ext_only)   // (no window masks: none left from before)
             return (!window_masks_ || set_allowed_rows(nullptr, 0, err)) &&
                    spec_step_pl(stop, limit, emitted, n_emit, err);
         if (!spec_end(err)) return false;
@@ -10357,8 +10437,24 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
         }
     }
     if (mtp_kv_snap_enabled() && !ext_only) nd = strata::spec::verify_stop_cutoff(win, nd + 1, stop) - 1;
-    const int T = nd + 1;
-    if (window_masks_ && !window_masks_(win, T, err)) return false;
+    int T = nd + 1;
+    const auto pcut = strata::program::cut_window_at_phase(phase_sampling_, cur_phase_, win, T);
+    if (pcut.T < T) {
+        T = pcut.T;
+        nd = T - 1;
+    }
+    if (pcut.split_bonus) {
+        const auto bsp = strata::program::resolve_phase_sampling(base_sampler_, phase_sampling_, pcut.bonus_phase,
+                                                                 phase_grammar_, phase_hist_n_);
+        if (!strata::program::same_phase_sampling(sampler_, bsp)) root_->set_bonus_sampler(&bsp);
+        else root_->set_bonus_sampler(nullptr);
+    } else {
+        root_->set_bonus_sampler(nullptr);
+    }
+    if (window_masks_ && !window_masks_(win, T, err)) {
+        root_->set_bonus_sampler(nullptr);
+        return false;
+    }
     const bool sampled = !sampler_.greedy && sampler_.temperature > 0.0f;
     int valid_trav_nd = 0;
     if (sampled && opt_.coupled_draft && strata::core::draft_verify_traversal_active() && !from_ext && !ext_only &&
@@ -10376,8 +10472,12 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     {
         struct CandGuard {
             bool& flag;
-            ~CandGuard() { flag = false; }
-        } guard{capture_cands_};
+            PlainModel* r;
+            ~CandGuard() {
+                flag = false;
+                if (r != nullptr) r->set_bonus_sampler(nullptr);
+            }
+        } guard{capture_cands_, root_};
         capture_cands_ = (valid_trav_nd > 0);
         if (!root_->forward(win, T, cur_pos_, out, logits, err, true)) return false;
     }
@@ -10412,6 +10512,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     if (opt_.spec_window == "auto" && !from_ext && !ext_only) policy_.observe_mtp_drafts(probs, T, n);
     for (int j = 0; j <= n; ++j) emitted[j] = out[j];
     n_emit = n + 1;
+    root_->advance_phase(emitted, n_emit);
     // commit deferred GDN states to the n + 1 accepted rows; roll back snapshots where present
     if (T > 1 && !root_->commit_gdn(n + 1, T, err)) return false;
     if (n < T - 1 && !root_->rollback(n, err)) return false;
@@ -10671,7 +10772,7 @@ bool PlainModel::spec_step_tree(const strata::spec::SpecTree& tree, const std::v
     n_emit = 0;
     walk_out = strata::spec::SpecTree::WalkResult{};
     // The linear fallback goes through spec_step, which checks cur_ on the stage that holds it (a split's tail).
-    if (!tree.has_branches() || !tree_verify_supported() || window_masks_) {
+    if (!tree.has_branches() || !tree_verify_supported() || window_masks_ || phase_sampling_.active()) {
         // Fall back to standard linear spec_step over the trunk when there are no branches or tree verify is unsupported.
         const int nd = std::max(0, tree.trunk_len - 1);
         int32_t trunk_drafts[k::kVerifyMaxT] = {};
@@ -10780,6 +10881,7 @@ bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector
         }
         const bool is_last_sub = (offset + take + 1 >= n_ext) || ((int64_t) n_emit + take + 1 >= limit);
         int sub_emit = 0;
+        const auto prev_phase = cur_phase_;
         // Intermediate sub-windows skip MTP drafting (`ext_only = true`); only the final sub-window catches up MTP.
         if (!spec_step(stop, rem_limit, emitted + n_emit, sub_emit, nullptr, err, nullptr,
                        ext + offset, take, 8, ext_only || !is_last_sub)) {
@@ -10789,7 +10891,8 @@ bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector
         const bool hit_stop = sub_emit > 0 &&
             std::find(stop.begin(), stop.end(), emitted[n_emit - 1]) != stop.end();
         const bool full_sub = (sub_emit == take + 1);
-        const bool bonus_matches_next = full_sub && (offset + take < n_ext) && (cur_ == ext[offset + take]);
+        const bool bonus_matches_next = (cur_phase_ == prev_phase) && full_sub && (offset + take < n_ext) &&
+                                        (cur_ == ext[offset + take]);
         offset += take + 1;
         if (!bonus_matches_next || hit_stop || offset >= n_ext) {
             // Early exit on first mismatch or EOS; run MTP catch-up once if skipped on this sub-window.

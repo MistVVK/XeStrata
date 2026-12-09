@@ -646,6 +646,11 @@ struct Options {
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think> token ID)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think> token ID)
+    strata::program::PhaseSampling phase_sampling;
+    bool edt = false;
+    float edt_min = 0.30f;
+    float edt_max = 0.80f;
+    float edt_kref = 8.0f;
 };
 
 using strata::spec::df2_default_conf;   // --draft-conf 0 (strata/spec/window_rule.hpp)
@@ -3011,6 +3016,16 @@ int main(int argc, char** argv) {
     shared.top_p = &o.top_p;
     shared.seed = &o.seed;
     shared.greedy = &o.greedy;
+    shared.think_temperature = &o.phase_sampling.think_temperature;
+    shared.tool_temperature = &o.phase_sampling.tool_temperature;
+    shared.phase_think_ids = &o.phase_sampling.phase_think_ids;
+    shared.phase_ans_ids = &o.phase_sampling.phase_ans_ids;
+    shared.phase_tool_ids = &o.phase_sampling.phase_tool_ids;
+    shared.phase_end_ids = &o.phase_sampling.phase_end_ids;
+    shared.edt = &o.edt;
+    shared.edt_min = &o.edt_min;
+    shared.edt_max = &o.edt_max;
+    shared.edt_kref = &o.edt_kref;
     shared.spec = &o.spec;
     shared.spec_auto = &o.spec_auto;
     shared.spec_auto_default = 4;
@@ -7956,7 +7971,14 @@ int main(int argc, char** argv) {
     sp.top_k = o.top_k;
     sp.top_p = o.top_p;
     sp.temperature = o.temperature;
+    sp.edt = o.edt;
+    sp.edt_min = o.edt_min;
+    sp.edt_max = o.edt_max;
+    sp.edt_kref = o.edt_kref;
     sp.gumbel = strata::kernels::gumbel_active();   // the coupled drafter takes the same arm as the target
+    const strata::kernels::SamplerParams cli_base_sp = sp;
+    strata::program::SamplingPhase cli_phase =
+        strata::program::phase_after_tokens(o.phase_sampling, o.tokens.data(), o.tokens.size());
     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
     // per request instead
     if (!o.serve) {
@@ -12267,6 +12289,9 @@ int main(int argc, char** argv) {
             std::vector<ConvCheckpoint> checks;
             int pen_n = 0;                 ///< its penalty window (0: none), so its rows get their own history
             int64_t reply0 = 0;            ///< where its reply began in `ids` (the penalty window's start)
+            strata::kernels::SamplerParams base_sp{};
+            strata::program::PhaseSampling phase_sampling{};
+            strata::program::SamplingPhase cur_phase = strata::program::SamplingPhase::Answer;
             // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
             // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0)
             bool partial = false, partial_from0 = false;
@@ -12537,7 +12562,9 @@ int main(int argc, char** argv) {
                 const int b = active[a], i = first[a];
                 const BSlot& sl = bs[(size_t) b];
                 const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
-                keep[(size_t) b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
+                const bool phase_flip =
+                    batch_mtp && strata::program::step_phase(sl.phase_sampling, sl.cur_phase, tok[i + 1]) != sl.cur_phase;
+                keep[(size_t) b] = batch_mtp && !phase_flip && outb[i] == tok[i + 1] && !eos && !sl.stop &&
                                    sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
@@ -12595,8 +12622,15 @@ int main(int argc, char** argv) {
                         gr.stop();
                         break;
                     }
+                    sl.cur_phase = strata::program::step_phase(sl.phase_sampling, sl.cur_phase, y);
                     sl.x = y;
                     sl.p += 1;
+                }
+                if (sl.active && (sl.phase_sampling.active() || sl.base_sp.edt)) {
+                    const auto slot_sp = strata::program::resolve_phase_sampling(
+                        sl.base_sp, sl.phase_sampling, sl.cur_phase, gr.active(), sl.pen_n);
+                    ver.set_slot_sampling(b, slot_sp);
+                    if (batch_mtp && slot_mtp[(size_t) b]) slot_mtp[(size_t) b]->set_draft_sampling(slot_sp);
                 }
                 if (batch_mtp && sl.active) {   // the slot's next proposal from the rows it just kept
                     // the last stage's final rows (final_R_all follows the chain): on the drafter's GPU
@@ -13605,6 +13639,9 @@ int main(int argc, char** argv) {
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
             int req_penalty_last_n = 0;
             int req_no_repeat_ngram = 0;
+            strata::program::PhaseSampling req_ps = o.phase_sampling;
+            bool req_edt = o.edt;
+            float req_edt_min = o.edt_min, req_edt_max = o.edt_max, req_edt_kref = o.edt_kref;
             int64_t req_pen_from = -1;   // pen_from=N: the request continues one whose reply began at token N
             std::string req_bias_text;
             bool req_bias_present = false;
@@ -13684,6 +13721,18 @@ int main(int argc, char** argv) {
                 kf.seed = &req_seed;
                 kf.penalty_repeat = &req_penalty_repeat; kf.penalty_freq = &req_penalty_freq;
                 kf.penalty_present = &req_penalty_present; kf.penalty_last_n = &req_penalty_last_n;
+                kf.think_temperature = &req_ps.think_temperature;
+                kf.think_top_p = &req_ps.think_top_p;
+                kf.think_penalty_present = &req_ps.think_penalty_present;
+                kf.tool_temperature = &req_ps.tool_temperature;
+                kf.phase_think_ids = &req_ps.phase_think_ids;
+                kf.phase_ans_ids = &req_ps.phase_ans_ids;
+                kf.phase_tool_ids = &req_ps.phase_tool_ids;
+                kf.phase_end_ids = &req_ps.phase_end_ids;
+                kf.edt = &req_edt;
+                kf.edt_min = &req_edt_min;
+                kf.edt_max = &req_edt_max;
+                kf.edt_kref = &req_edt_kref;
                 kf.no_repeat_ngram_size = &req_no_repeat_ngram;
                 kf.pen_from = &req_pen_from;
                 kf.ckpt_int = &req_ckpt; kf.prefill = &req_prefill_only; kf.pin = &req_pin; kf.pin_clamp0 = true;
@@ -15043,7 +15092,18 @@ int main(int argc, char** argv) {
             req_sp.penalty_repeat = req_penalty_repeat;
             req_sp.penalty_freq = req_penalty_freq;
             req_sp.penalty_present = req_penalty_present;
+            req_sp.edt = req_edt;
+            req_sp.edt_min = req_edt_min;
+            req_sp.edt_max = req_edt_max;
+            req_sp.edt_kref = req_edt_kref;
             req_sp.counter = 0;
+            const strata::kernels::SamplerParams req_base_sp = req_sp;
+            const int max_pen_n = strata::program::max_phase_penalty_last_n(req_base_sp, req_ps);
+            const int hist_n = std::min(max_pen_n, kPenaltyWindowCap);
+            strata::program::SamplingPhase cur_phase =
+                strata::program::phase_after_tokens(req_ps, ids.data(), (size_t) n);
+            req_sp = strata::program::resolve_phase_sampling(req_base_sp, req_ps, cur_phase, !req_grammar.empty(),
+                                                             hist_n);
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err)) ||
                 !ver.set_allowed(nullptr, 0, err) ||   // a grammar's masks are set window by window
                 !ver.set_route_prior(req_route_prior, err) || (pipe && !ver_b.set_route_prior(req_route_prior, err))) {
@@ -15086,7 +15146,6 @@ int main(int argc, char** argv) {
                                            : (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
                                                ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
             if (pipe) for (int st = 0; st < split_drive.n; ++st) split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
-            const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
             // #4590: the penalties count the tokens this reply has written, not the prompt's last ones (a task's own
             // numbers or a quoted earlier answer were penalised just for being there).  Older assistant turns inside
             // the prompt are not counted either.  XESTRATA_PENALTY_PROMPT=1 keeps the old window (prompt + reply);
@@ -15437,6 +15496,7 @@ int main(int argc, char** argv) {
                                   : req_logprobs >= 0 ? "log-probabilities"
                                   : grammar.active() ? "a grammar"
                                   : no_repeat.active() ? "no_repeat_ngram_size"
+                                  : req_ps.active() ? "phase-linked sampling"
                                   : o.lookup_chain > 0 ? "--lookup-chain" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
@@ -16306,6 +16366,12 @@ int main(int argc, char** argv) {
                     T_mtp = std::min(T_mtp, T);
                     chain_n = T - T_mtp;
                 }
+                const auto pcut = strata::program::cut_window_at_phase(req_ps, cur_phase, window.data(), T);
+                if (pcut.T < T) {
+                    T = pcut.T;
+                    T_mtp = std::min(T_mtp, T);
+                    chain_n = T - T_mtp;
+                }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
@@ -16373,6 +16439,17 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
+                if (req_ps.active() || req_base_sp.edt) {
+                    req_sp = strata::program::resolve_phase_sampling(req_base_sp, req_ps, cur_phase, grammar.active(),
+                                                                     hist_n);
+                    ver.set_sampling(req_sp);
+                    if (pcut.split_bonus) {
+                        const auto bonus_sp = strata::program::resolve_phase_sampling(
+                            req_base_sp, req_ps, pcut.bonus_phase, grammar.active(), hist_n);
+                        if (!strata::program::same_phase_sampling(req_sp, bonus_sp))
+                            ver.set_bonus_sampling(&bonus_sp);
+                    }
+                }
                 tr("window", p, T);
                 const Clock::time_point tw0 = Clock::now();
                 dt_pre += std::chrono::duration<double, std::milli>(tw0 - round0).count();
@@ -16385,7 +16462,7 @@ int main(int argc, char** argv) {
                 const bool sampled_tree = !req_sp.greedy && req_sp.temperature > 0.0f && cur_mtp && mtp.coupled() &&
                                           mtp.n_draft_dists() > 0 &&
                                           strata::core::draft_verify_traversal_active();
-                if (T == full_T && !first_window && !from_sfx && !masked && !script.active() && !no_repeat.active() &&
+                if (!pcut.split_bonus && T == full_T && !first_window && !from_sfx && !masked && !script.active() && !no_repeat.active() &&
                     req_bias.empty() &&
                     req_logprobs < 0 && fol == nullptr && hist_n == 0 && (req_sp.greedy || sampled_tree) &&
                     strata::spec::OmegaTreeBuilder::enabled() && ver.tree_verify_supported() &&
@@ -16678,6 +16755,7 @@ int main(int argc, char** argv) {
                     if (copy_edit_on) copy_edit.append(outv[(size_t) i]);
                     if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                    cur_phase = strata::program::step_phase(req_ps, cur_phase, outv[(size_t) i]);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 if (copy_edit_on) {
@@ -16740,9 +16818,23 @@ int main(int argc, char** argv) {
                                                                       max_new - produced_n - 1,
                                                                       o.max_context - wp - 1});
                         if (sub_take <= 0) break;
-                        const int sub_T = sub_take + 1;
+                        int sub_T = sub_take + 1;
                         window[0] = wx;
                         for (int j = 0; j < sub_take; ++j) window[(size_t) j + 1] = wide_src[(size_t) woff + (size_t) j];
+                        const auto wcut = strata::program::cut_window_at_phase(req_ps, cur_phase, window.data(), sub_T);
+                        if (wcut.T < sub_T) sub_T = wcut.T;
+                        const int eff_take = sub_T - 1;
+                        if (req_ps.active() || req_base_sp.edt) {
+                            req_sp = strata::program::resolve_phase_sampling(req_base_sp, req_ps, cur_phase,
+                                                                             grammar.active(), hist_n);
+                            ver.set_sampling(req_sp);
+                            if (wcut.split_bonus) {
+                                const auto bonus_sp = strata::program::resolve_phase_sampling(
+                                    req_base_sp, req_ps, wcut.bonus_phase, grammar.active(), hist_n);
+                                if (!strata::program::same_phase_sampling(req_sp, bonus_sp))
+                                    ver.set_bonus_sampling(&bonus_sp);
+                            }
+                        }
                         drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
                         if (!ver.run(sub_T, window.data(), wp, win_pool_fn, win_pool_user, outv.data(), err) ||
                             drive.d.failed) {
@@ -16750,7 +16842,7 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                         int sa = 0;
-                        while (sa < sub_take && window[(size_t) sa + 1] == outv[(size_t) sa]) ++sa;
+                        while (sa < eff_take && window[(size_t) sa + 1] == outv[(size_t) sa]) ++sa;
                         for (int j = 0; j < sa; ++j)
                             if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end()) {
                                 sa = j; break;
@@ -16760,9 +16852,9 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                         for (int j = 0; j <= sa; ++j) consumed.push_back(window[(size_t) j]);
-                        draft_offered += sub_take;
+                        draft_offered += eff_take;
                         draft_accepted += sa;
-                        w_drafted += sub_take;
+                        w_drafted += eff_take;
                         w_accepted += sa;
                         hybrid_total_accepted += sa + 1;
                         hybrid_total_rows += sub_T;
@@ -16773,6 +16865,7 @@ int main(int argc, char** argv) {
                             if (sfx_on) sfx.append(outv[(size_t) j]);
                             if (copy_edit_on) copy_edit.append(outv[(size_t) j]);
                             if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) j]);
+                            cur_phase = strata::program::step_phase(req_ps, cur_phase, outv[(size_t) j]);
                             eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end();
                         }
                         wx = outv[(size_t) sa];
@@ -16781,9 +16874,9 @@ int main(int argc, char** argv) {
                         wp = next_wp;
                         a = sa;
                         T = sub_T;
-                        const bool bonus_ok = (sa == sub_take) && (woff + sub_take < wlim) &&
-                                              (wx == wide_src[(size_t) woff + (size_t) sub_take]);
-                        woff += sub_take + 1;
+                        const bool bonus_ok = !wcut.split_bonus && (sa == eff_take) && (woff + eff_take < wlim) &&
+                                              (wx == wide_src[(size_t) woff + (size_t) eff_take]);
+                        woff += eff_take + 1;
                         if (!bonus_ok) break;
                         if (use_mtp && mtp.loaded() && !eos && produced_n < max_new && woff < wlim &&
                             wp + 1 < o.max_context && !mtp.prefill(ver.final_R_all(), outv.data(), sa + 1, p, err)) {
@@ -16844,6 +16937,12 @@ int main(int argc, char** argv) {
                         cur_mtp = !want_df2 && use_mtp && mtp.loaded() && !req_off;
                         if (cur_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = cur_df2; }
                     }
+                }
+                if ((req_ps.active() || req_base_sp.edt) && !eos && produced_n < max_new) {
+                    req_sp = strata::program::resolve_phase_sampling(req_base_sp, req_ps, cur_phase, grammar.active(),
+                                                                     hist_n);
+                    ver.set_sampling(req_sp);
+                    if (use_mtp && mtp.loaded()) mtp.set_draft_sampling(req_sp);
                 }
                 // Online MTP auto-skip (Solo non-regression guard / Solo calibration probe): when speculative
                 // throughput lags Solo T=1 (e.g. external Loop lowering acceptance), skip MTP drafting completely.
@@ -17274,12 +17373,12 @@ int main(int argc, char** argv) {
                     sl.max_new = admit_max_new;
                     sl.t0 = Clock::now();
                     sl.ids = live;
+                    sl.base_sp = req_base_sp;
+                    sl.phase_sampling = req_ps;
+                    sl.cur_phase = cur_phase;
                     {   // its penalty window in the slot's decode: the reply, from the last prompt token (the first
                         // window feeds it), as the solo loop counts it; a continued leg names where it began
-                        const bool slot_pen = req_sp.penalty_last_n > 0 &&
-                                              (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f ||
-                                               req_sp.penalty_present != 0.0f);
-                        sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;
+                        sl.pen_n = hist_n;
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from(live.size() > 0 ? live.size() - 1 : 0,
                                                                                   pen_prompt);
                         if (req_pen_from >= 0 && !pen_prompt)
@@ -18242,6 +18341,9 @@ int main(int argc, char** argv) {
         int next = 0;
         // The draw is Philox(seed, position), as in a verify window (row t at pos0 draws pos0 + t): a seed gives
         // the same text whether a token comes from this path or from the speculative loop below.
+        if (pos >= n_prompt - 1 && (o.phase_sampling.active() || cli_base_sp.edt)) {
+            sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
+        }
         sp.counter = (uint64_t) pos;
         strata::kernels::sample_tokens(d_logits, 1, (int) n_vocab, nullptr, 0, sp, d_next, token_stream);
         if (!strata::gpu::copy_async(&next, d_next, sizeof(int), token_stream) ||
@@ -18283,7 +18385,10 @@ int main(int argc, char** argv) {
         // position and recording only from `n_prompt - 1` onward is what keeps the two cases from needing
         // separate handling - and the version that "obviously" only samples after the prompt loses exactly one
         // token's worth of conditioning.
-        if (pos >= n_prompt - 1) produced.push_back(next);
+        if (pos >= n_prompt - 1) {
+            produced.push_back(next);
+            cli_phase = strata::program::step_phase(o.phase_sampling, cli_phase, next);
+        }
         if ((int64_t) produced.size() >= o.max_new) break;
         if (o.stop_eos && pos >= n_prompt - 1 &&
             std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) next) != o.eos_ids.end()) break;
@@ -18388,6 +18493,9 @@ int main(int argc, char** argv) {
             }
         }
         mem_mark("the verifier and the drafter's binding");
+        if (o.phase_sampling.active() || cli_base_sp.edt) {
+            sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
+        }
         if (use_mtp) mtp.set_draft_sampling(sp);
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (const auto& la_cli = strata::kernels::flash_loop::adapter(); la_cli.loaded()) {
@@ -18900,6 +19008,21 @@ int main(int argc, char** argv) {
                 T_mtp = std::min(T_mtp, T);
                 chain_n = T - T_mtp;
             }
+            const auto pcut = strata::program::cut_window_at_phase(o.phase_sampling, cli_phase, window.data(), T);
+            if (pcut.T < T) {
+                T = pcut.T;
+                T_mtp = std::min(T_mtp, T);
+                chain_n = T - T_mtp;
+            }
+            if (o.phase_sampling.active() || cli_base_sp.edt) {
+                sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
+                ver.set_sampling(sp);
+                if (pcut.split_bonus) {
+                    const auto bonus_sp =
+                        strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, pcut.bonus_phase, false, 0);
+                    if (!strata::program::same_phase_sampling(sp, bonus_sp)) ver.set_bonus_sampling(&bonus_sp);
+                }
+            }
             ++window_hist[(size_t) T];
             drive.d.layers = 0;
             drive.d.experts = 0;
@@ -18930,7 +19053,7 @@ int main(int argc, char** argv) {
             bool ran_tree = false;
             strata::spec::SpecTree omega_tree;
             strata::spec::SpecTree::WalkResult omega_walk;
-            if (T == full_T && strata::spec::OmegaTreeBuilder::enabled() && !first_window && T >= 2 &&
+            if (!pcut.split_bonus && T == full_T && strata::spec::OmegaTreeBuilder::enabled() && !first_window && T >= 2 &&
                 o.spec_corrupt == 0 && dump == nullptr && follow.empty() && hashes == nullptr &&
                 !use_df2 && ver.tree_verify_supported()) {
                 const int32_t* alt = (from_sfx && use_mtp) ? drafts.data()
@@ -19076,6 +19199,7 @@ int main(int argc, char** argv) {
                 if (copy_edit_on) copy_edit.append(outv[(size_t) i]);
                 if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) i]);
                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                cli_phase = strata::program::step_phase(o.phase_sampling, cli_phase, outv[(size_t) i]);
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
             }
@@ -19224,6 +19348,11 @@ int main(int argc, char** argv) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
+            }
+            if ((o.phase_sampling.active() || cli_base_sp.edt) && (int64_t) produced.size() < max_new) {
+                sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
+                ver.set_sampling(sp);
+                if (use_mtp) mtp.set_draft_sampling(sp);
             }
             bool skip_neural_next = false;
             if (copy_hybrid_on && (int64_t) produced.size() < max_new && (cur_df2 || cur_mtp)) {

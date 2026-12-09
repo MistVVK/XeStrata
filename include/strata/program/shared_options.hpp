@@ -11,6 +11,7 @@
 #include "strata/prefill/prefill.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/program/phase_sampling.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -51,6 +53,17 @@ struct SharedOptionFields {
     float* top_p = nullptr;
     uint64_t* seed = nullptr;
     bool* greedy = nullptr;   ///< --seed turns it off
+    // phase-linked sampling & fixed-reference EDT (both engines, check_option_scope parity)
+    float* think_temperature = nullptr;
+    float* tool_temperature = nullptr;
+    std::vector<int32_t>* phase_think_ids = nullptr;
+    std::vector<int32_t>* phase_ans_ids = nullptr;
+    std::vector<int32_t>* phase_tool_ids = nullptr;
+    std::vector<int32_t>* phase_end_ids = nullptr;
+    bool* edt = nullptr;
+    float* edt_min = nullptr;
+    float* edt_max = nullptr;
+    float* edt_kref = nullptr;
     // speculative decoding
     int* spec = nullptr;
     /// --spec auto: the window is one of the candidates the serve engine measures at its start (strata/spec/
@@ -315,6 +328,54 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
         if (f.greedy) *f.greedy = false;
         return 1;
     }
+    if (a == "--think-temperature" && f.think_temperature) {
+        const char* v = next(a.c_str());
+        char* end = nullptr;
+        const float val = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(val) || val < 0.0f) {
+            std::fprintf(stderr, "%s: --think-temperature takes a number >= 0, not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.think_temperature = val;
+        return 1;
+    }
+    if (a == "--tool-temperature" && f.tool_temperature) {
+        const char* v = next(a.c_str());
+        char* end = nullptr;
+        const float val = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(val) || val < 0.0f) {
+            std::fprintf(stderr, "%s: --tool-temperature takes a number >= 0, not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.tool_temperature = val;
+        return 1;
+    }
+    for (const auto& [name, field] :
+         {std::pair<const char*, std::vector<int32_t>*>{"--phase-think-ids", f.phase_think_ids},
+          std::pair<const char*, std::vector<int32_t>*>{"--phase-ans-ids", f.phase_ans_ids},
+          std::pair<const char*, std::vector<int32_t>*>{"--phase-tool-ids", f.phase_tool_ids},
+          std::pair<const char*, std::vector<int32_t>*>{"--phase-end-ids", f.phase_end_ids}}) {
+        if (a != name || field == nullptr) continue;
+        const char* v = next(a.c_str());
+        if (!parse_phase_ids_csv(v, *field)) {
+            std::fprintf(stderr, "%s: %s takes comma-separated nonnegative token IDs, not \"%s\"\n", f.who, name, v);
+            return -1;
+        }
+        return 1;
+    }
+    if (a == "--edt" && f.edt) {
+        const std::string v = next(a.c_str());
+        if (v == "on" || v == "1" || v == "true") *f.edt = true;
+        else if (v == "off" || v == "0" || v == "false") *f.edt = false;
+        else {
+            std::fprintf(stderr, "%s: --edt takes on or off, not \"%s\"\n", f.who, v.c_str());
+            return -1;
+        }
+        return 1;
+    }
+    if (a == "--edt-min" && f.edt_min) { *f.edt_min = std::strtof(next(a.c_str()), nullptr); return 1; }
+    if (a == "--edt-max" && f.edt_max) { *f.edt_max = std::strtof(next(a.c_str()), nullptr); return 1; }
+    if (a == "--edt-kref" && f.edt_kref) { *f.edt_kref = std::strtof(next(a.c_str()), nullptr); return 1; }
     if (a == "--spec" && f.spec) {
         const std::string v = next(a.c_str());
         if (v == "auto" && f.spec_auto) {

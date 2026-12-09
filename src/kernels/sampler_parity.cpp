@@ -994,6 +994,47 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- FIXED-REFERENCE ENTROPY DYNAMIC TEMPERATURE (EDT): post-(top_k -> top_p -> min_p) Shannon entropy maps
+    // sharp distributions (n_fin == 1 or H -> 0) to edt_min and K_ref-uniform distributions (H >= ln K_ref) to
+    // edt_max, matching both the serial host reference and fixed-temperature runs at the endpoints.
+    {
+        const int nv_e = 64, nt_e = 32;
+        std::vector<float> flat((size_t) nv_e * nt_e, -30.0f);
+        std::vector<float> sharp((size_t) nv_e * nt_e, -30.0f);
+        std::vector<float> mixed((size_t) nv_e * nt_e);
+        std::mt19937 rng_e(202612u);   // NOLINT(bugprone-random-generator-seed): reproducible fixture
+        std::normal_distribution<float> gd_e(0.0f, 1.4f);
+        for (int t = 0; t < nt_e; ++t) {
+            for (int v = 0; v < 8; ++v) flat[(size_t) t * nv_e + v] = 2.0f;   // 8 uniform survivors -> H = ln 8 -> edt_max
+            sharp[(size_t) t * nv_e + 0] = 10.0f;                             // 1 min_p survivor -> alpha = 0 -> edt_min
+            sharp[(size_t) t * nv_e + 1] = 2.0f;
+            for (int v = 0; v < nv_e; ++v) mixed[(size_t) t * nv_e + v] = gd_e(rng_e);
+        }
+        strata::kernels::SamplerParams pe;
+        pe.top_k = 20; pe.top_p = 0.95f; pe.min_p = 0.05f; pe.temperature = 0.6f;
+        pe.edt = true; pe.edt_min = 0.30f; pe.edt_max = 0.80f; pe.edt_kref = 8.0f;
+        pe.seed = 91; pe.counter = 500;
+
+        strata::kernels::SamplerParams p_hi = pe; p_hi.edt = false; p_hi.temperature = 0.80f; p_hi.top_p = 1.0f;
+        strata::kernels::SamplerParams p_flat = pe; p_flat.top_p = 1.0f;
+        std::vector<int> want_flat((size_t) nt_e), want_hi((size_t) nt_e), want_mixed((size_t) nt_e);
+        for (int t = 0; t < nt_e; ++t) {
+            const std::vector<float> rf(flat.begin() + (ptrdiff_t) t * nv_e, flat.begin() + (ptrdiff_t) (t + 1) * nv_e);
+            const std::vector<float> rm(mixed.begin() + (ptrdiff_t) t * nv_e, mixed.begin() + (ptrdiff_t) (t + 1) * nv_e);
+            want_flat[(size_t) t] = sampled_reference(rf, {}, p_flat, t);
+            want_hi[(size_t) t] = sampled_reference(rf, {}, p_hi, t);
+            want_mixed[(size_t) t] = sampled_reference(rm, {}, pe, t);
+        }
+        const bool flat_matches_tmax = (want_flat == want_hi);
+        std::printf("  %-34s %s\n", "edt: 8-uniform hits edt_max", flat_matches_tmax ? "yes" : "*** NO ***");
+        if (!flat_matches_tmax) ++bad;
+        bad += run("edt: flat kernel vs tmax", flat, nt_e, p_flat, want_hi);
+        bad += run("edt: mixed kernel vs reference", mixed, nt_e, pe, want_mixed);
+
+        std::vector<int> want_sharp((size_t) nt_e, 0);
+        bad += run("edt: n_fin=1 survivor -> top id", sharp, nt_e, pe, want_sharp);
+    }
+
     std::printf("\nsampler: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("sampler_parity OK\n");

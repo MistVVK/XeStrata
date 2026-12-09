@@ -887,6 +887,8 @@ struct PlainModel::LoopState {
 
     // ---- Sampler state ----
     k::SamplerParams sampler;
+    k::SamplerParams bonus_sampler;
+    bool bonus_sampler_on = false;
     float* logit_bias_dev = nullptr;
     uint32_t* allowed_dev = nullptr;
     int allowed_rows = 0;
@@ -5746,7 +5748,24 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                         p.counter = (uint64_t) positions[r0];
                         p.logit_bias = L.logit_bias_dev;
                         p.allowed = L.allowed_dev;
-                        k::sample_tokens(L.b_logits, rc, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok, cs);
+                        if (L.bonus_sampler_on && M >= 2 && r0 + rc == M) {
+                            if (rc > 1) {
+                                k::sample_tokens(L.b_logits, rc - 1, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok, cs);
+                            }
+                            k::SamplerParams bp = L.bonus_sampler;
+                            bp.counter = (uint64_t) positions[M - 1];
+                            bp.logit_bias = L.logit_bias_dev;
+                            const size_t words = ((size_t) V_un + 31) / 32;
+                            bp.allowed = (L.allowed_dev != nullptr && L.allowed_rows >= M)
+                                             ? L.allowed_dev + (size_t) (M - 1) * words
+                                             : L.allowed_dev;
+                            const int32_t* b_hist = (bp.penalty_last_n > 0) ? L.hist_dev : nullptr;
+                            const int b_hlen = b_hist != nullptr ? L.hist_len : 0;
+                            k::sample_tokens(L.b_logits + (size_t) (rc - 1) * (size_t) V_un, 1, V_un, b_hist, b_hlen,
+                                             bp, L.b_out_tok + (rc - 1), cs);
+                        } else {
+                            k::sample_tokens(L.b_logits, rc, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok, cs);
+                        }
                     }
                     strata::gpu::copy_async(out_toks + r0, L.b_out_tok, (size_t) rc * 4, cs);
                 }
@@ -5943,13 +5962,30 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
         nd = std::min((int) L.pending_drafts.size(), (int) std::min<int64_t>(limit - 1, L.ring_cap - 1));
     }
 
-    const int M = 1 + nd;
+    int M = 1 + nd;
     std::vector<int32_t> win((size_t) M), sids((size_t) M, 0), posv((size_t) M), out((size_t) M);
     win[0] = L.pending_tok;
     posv[0] = (int32_t) L.pending_pos;
     for (int i = 0; i < nd; ++i) {
         win[(size_t) i + 1u] = draft_ptr[i];
         posv[(size_t) i + 1u] = (int32_t) (L.pending_pos + 1 + i);
+    }
+    const auto pcut = strata::program::cut_window_at_phase(phase_sampling_, cur_phase_, win.data(), M);
+    if (pcut.T < M) {
+        M = pcut.T;
+        nd = M - 1;
+        win.resize((size_t) M);
+        sids.resize((size_t) M);
+        posv.resize((size_t) M);
+        out.resize((size_t) M);
+    }
+    if (pcut.split_bonus) {
+        const auto bsp = strata::program::resolve_phase_sampling(base_sampler_, phase_sampling_, pcut.bonus_phase,
+                                                                 phase_grammar_, phase_hist_n_);
+        if (!strata::program::same_phase_sampling(L.sampler, bsp)) loop_set_bonus_sampler(&bsp);
+        else loop_set_bonus_sampler(nullptr);
+    } else {
+        loop_set_bonus_sampler(nullptr);
     }
 
     // Snapshot ShortConv before verify window if needed.
@@ -5966,10 +6002,11 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
     }
 
     const auto t0 = Clock::now();
-    if (!run_loop_forward(*this, L, spec_, cache_, res_, src_, pool_, emb_rows_, cs_, step_form_,
-                          /*allow_timing=*/true, win.data(), sids.data(), posv.data(), M, 2, out.data(), logits,
-                          L.dspark.loaded(), nullptr, {}, err))
-        return false;
+    const bool fwd_ok = run_loop_forward(*this, L, spec_, cache_, res_, src_, pool_, emb_rows_, cs_, step_form_,
+                                         /*allow_timing=*/true, win.data(), sids.data(), posv.data(), M, 2, out.data(),
+                                         logits, L.dspark.loaded(), nullptr, {}, err);
+    loop_set_bonus_sampler(nullptr);
+    if (!fwd_ok) return false;
     L.spec_ms_check += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
     auto is_stop = [&](int32_t t) { return std::find(stop.begin(), stop.end(), t) != stop.end(); };
@@ -5980,6 +6017,7 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
         if (i == nd || tok != draft_ptr[i] || is_stop(tok) || kept >= limit) break;
     }
     n_emit = kept;
+    advance_phase(emitted, kept);
 
     // O(1) ShortConv + DSpark rollback when any draft was rejected.
     ++L.spec_windows;
@@ -6280,7 +6318,18 @@ bool PlainModel::loop_set_slot_logit_bias(int slot, const std::vector<float>& bi
     return strata::gpu::copy(L.slot_bias_dev[(size_t) s], bias.data(), bias.size() * 4);
 }
 
-void PlainModel::loop_set_sampler(const k::SamplerParams& sp) { loop_->sampler = sp; }
+void PlainModel::loop_set_sampler(const k::SamplerParams& sp) {
+    loop_->sampler = sp;
+    loop_->bonus_sampler_on = false;
+}
+void PlainModel::loop_set_bonus_sampler(const k::SamplerParams* sp) {
+    if (sp != nullptr) {
+        loop_->bonus_sampler = *sp;
+        loop_->bonus_sampler_on = true;
+    } else {
+        loop_->bonus_sampler_on = false;
+    }
+}
 
 bool PlainModel::loop_prompt_warm(std::string& err) {
     auto& L = *loop_;

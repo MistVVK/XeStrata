@@ -29,12 +29,17 @@ from serve import option_values, sampling, settings
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
 # of the "sampling" block, ("arg", flag) for an engine option kept in "args".
 EDITABLE = [
+    ("sampling_mode", ("enum", list(option_values.SAMPLING_MODES)),
+     "Default sampling policy for requests that send none: auto (phase-linked Thinking/Answer/Tool temperatures + "
+     "fixed-reference EDT in Answer), card (the model card's fixed set), or greedy (temperature 0)"),
     ("sampling.temperature", ("sampling", "num>=0"),
      "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, "
      "0.7 not)"),
     ("sampling.top_p", ("sampling", "0<x<=1"), "Default top_p for requests that send none"),
     ("sampling.top_k", ("sampling", "1..64"), "Default top_k for requests that send none (1-64)"),
     ("sampling.min_p", ("sampling", "0<=x<=1"), "Default min_p for requests that send none"),
+    ("sampling.thinking_temperature", ("sampling", "num>=0"),
+     "Default Thinking-phase temperature for requests that send none (empty: 0.9 x base in auto mode)"),
     ("reasoning_budget_tokens", "int>=0", "Cap the thinking of every request at this many tokens (0 or empty: no cap)"),
     ("fit_max_tokens", "bool",
      "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
@@ -90,8 +95,8 @@ EDITABLE = [
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 # the keys settings.json may hold for every model
-GLOBAL = ("search_engine", "search_url", "deepseek_api_key", "tinyfish_api_key", "script_guard", "script_guard_soft",
-          "context_compress", "debug_chat_log", "debug_chat_log_mib")
+GLOBAL = ("sampling_mode", "search_engine", "search_url", "deepseek_api_key", "tinyfish_api_key", "script_guard",
+          "script_guard_soft", "context_compress", "debug_chat_log", "debug_chat_log_mib")
 GLOBAL_ONLY = ("deepseek_api_key", "tinyfish_api_key")   # ... and the ones only it holds (secrets: one place)
 
 

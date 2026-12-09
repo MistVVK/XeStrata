@@ -518,6 +518,8 @@ struct PlainModel::ErnieState {
     std::vector<float> h_rw;
     std::vector<int32_t> history_host;
     kernels::SamplerParams sampler{};
+    kernels::SamplerParams bonus_sampler{};
+    bool bonus_sampler_on = false;
 
     // Speculative decoding state (DSpark drafter + suffix draft verification with HCA rollback)
     ErnieDsparkDrafter drafter;

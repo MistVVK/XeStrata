@@ -38,6 +38,13 @@ struct SamplerParams {
     // Gumbel-max pick: argmax_i z_i + G_i, G_i a Gumbel noise hashed from (seed, counter, token id), over the top
     // kGumbelK of the surviving list (sampler.cpp).  XESTRATA_SPEC_GUMBEL (auto|0|1) and gumbel_active() decide.
     bool gumbel = false;
+    // Fixed-reference Entropy Dynamic Temperature (EDT): interpolates T_eff in [edt_min, edt_max] from the Shannon
+    // entropy H of the surviving post-(top_k -> top_p -> min_p) logits normalized by ln(edt_kref).  Off by default so
+    // non-EDT runs and sampler_parity stay bit-identical; deterministic on sorted logits, so kept under a fixed seed.
+    bool edt = false;
+    float edt_min = 0.30f;
+    float edt_max = 0.80f;
+    float edt_kref = 8.0f;
 };
 
 // The most candidates a Gumbel draw is made for (YASAKANI's Q35_SMP_K, q35.hpp): a tail beyond them would rarely

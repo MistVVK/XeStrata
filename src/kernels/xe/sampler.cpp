@@ -216,7 +216,7 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
                           const int32_t* sub_to_id = nullptr, SampleCandidates* out_cands = nullptr,
                           bool need_pick = true, spec::DraftDeviceOut* out_dist = nullptr, bool traversal_draw = false,
                           int draft_j = 0, bool gate_qmax = false) {
-    const float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
+    float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
     int n_keep = k;
     float mx = sel_logit[0];
     for (int i = 1; i < k; ++i) mx = sycl::fmax(mx, sel_logit[i]);
@@ -238,6 +238,44 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
     if (n_keep < 1) n_keep = 1;
+    if (pp.edt && pp.temperature > 0.0f && !pp.greedy) {
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        const float pos_inf = std::numeric_limits<float>::infinity();
+        auto is_fin = [&](float x) { return x > neg_inf && x < pos_inf && x == x; };
+        int n_fin = 0;
+        D z_max = (D) 0;
+        for (int i = 0; i < n_keep; ++i) {
+            const float raw = sel_logit[i];
+            if (is_fin(raw)) {
+                const D z = (D) raw;
+                z_max = (n_fin == 0) ? z : sycl::fmax(z_max, z);
+                ++n_fin;
+            }
+        }
+        D alpha = (D) 0;
+        if (n_fin >= 2) {
+            D sum_w = (D) 0;
+            for (int i = 0; i < n_keep; ++i) {
+                const float raw = sel_logit[i];
+                if (is_fin(raw)) sum_w += sycl::exp((D) raw - z_max);
+            }
+            if (sum_w > (D) 0) {
+                const D inv_sum = (D) 1 / sum_w;
+                D entropy = (D) 0;
+                for (int i = 0; i < n_keep; ++i) {
+                    const float raw = sel_logit[i];
+                    if (is_fin(raw)) {
+                        const D p_i = sycl::exp((D) raw - z_max) * inv_sum;
+                        if (p_i > (D) 0) entropy -= p_i * sycl::log(p_i);
+                    }
+                }
+                const D kref = sycl::fmax((D) pp.edt_kref, (D) 1.000001);
+                alpha = sycl::clamp(entropy / sycl::log(kref), (D) 0, (D) 1);
+            }
+        }
+        const float raw_t = (float) ((D) pp.edt_min + ((D) pp.edt_max - (D) pp.edt_min) * alpha);
+        inv_t = 1.0f / sycl::fmax(raw_t, 1.0e-6f);
+    }
     if (out_cands != nullptr && tid == 0) {
         const float neg_inf = -std::numeric_limits<float>::infinity();
         int cnt = 0;

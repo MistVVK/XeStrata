@@ -63,7 +63,7 @@ float apply_penalties(float logit, int count, const SamplerParams& p) {
 
 int pick_from_list(const int* sel_ids, const float* sel_logit, int k, const SamplerParams& pp, int t) {
     using D = double;
-    const float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
+    float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
     int n_keep = k;
     float mx = sel_logit[0];
     for (int i = 1; i < k; ++i) mx = std::fmax(mx, sel_logit[i]);
@@ -85,6 +85,41 @@ int pick_from_list(const int* sel_ids, const float* sel_logit, int k, const Samp
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
     n_keep = std::max(n_keep, 1);   // the first entry is never cut (its own logit is the threshold's base)
+    if (pp.edt && pp.temperature > 0.0f && !pp.greedy) {
+        int n_fin = 0;
+        D z_max = (D) 0;
+        for (int i = 0; i < n_keep; ++i) {
+            const float raw = sel_logit[i];
+            if (std::isfinite(raw)) {
+                const D z = (D) raw;
+                z_max = (n_fin == 0) ? z : std::fmax(z_max, z);
+                ++n_fin;
+            }
+        }
+        D alpha = (D) 0;
+        if (n_fin >= 2) {
+            D sum_w = (D) 0;
+            for (int i = 0; i < n_keep; ++i) {
+                const float raw = sel_logit[i];
+                if (std::isfinite(raw)) sum_w += std::exp((D) raw - z_max);
+            }
+            if (sum_w > (D) 0) {
+                const D inv_sum = (D) 1 / sum_w;
+                D entropy = (D) 0;
+                for (int i = 0; i < n_keep; ++i) {
+                    const float raw = sel_logit[i];
+                    if (std::isfinite(raw)) {
+                        const D p_i = std::exp((D) raw - z_max) * inv_sum;
+                        if (p_i > (D) 0) entropy -= p_i * std::log(p_i);
+                    }
+                }
+                const D kref = std::fmax((D) pp.edt_kref, (D) 1.000001);
+                alpha = std::clamp(entropy / std::log(kref), (D) 0, (D) 1);
+            }
+        }
+        const float raw_t = (float) ((D) pp.edt_min + ((D) pp.edt_max - (D) pp.edt_min) * alpha);
+        inv_t = 1.0f / std::fmax(raw_t, 1.0e-6f);
+    }
     // a Gumbel pick draws over the top kGumbelK of the survivors only, as the kernel's
     const int nb = pp.gumbel && n_keep > kGumbelK ? kGumbelK : n_keep;
     auto scaled = [&](int i) { return sel_logit[i] * inv_t; };

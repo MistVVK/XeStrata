@@ -79,7 +79,7 @@ from serve.frontend import (CALL_START, THINK_END, ChatTemplate, Event, GlmOutpu
                             literal_tags, thinking_signature, mark_think_literals,
                             openai_to_messages, require_messages, tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
-from serve import hardware, runconfig, sampling  # noqa: E402
+from serve import hardware, option_values, runconfig, sampling  # noqa: E402
 from serve import places  # noqa: E402
 from serve import downgrades  # noqa: E402
 from serve import model_terms  # noqa: E402
@@ -2017,6 +2017,12 @@ class StrataEngine:
         rp, pf, pp = (float(v) if isinstance(v, (int, float)) else None for v in
                       (sampling.get("repetition_penalty"), sampling.get("frequency_penalty"),
                        sampling.get("presence_penalty")))
+        sampled_on = isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0
+        tpp_raw = sampling.get("think_penalty_present")
+        tpp: float | None = None
+        if sampled_on and isinstance(tpp_raw, (int, float)) and not isinstance(tpp_raw, bool):
+            tpp = float(tpp_raw)
+        think_pp_on = tpp is not None and tpp > 0.0
         rp_on, pf_on, pp_on = rp is not None and rp != 1.0, pf is not None and pf != 0.0, pp is not None and pp != 0.0
         if rp_on:
             keys += f" penalty_repeat={rp!r}"
@@ -2024,13 +2030,40 @@ class StrataEngine:
             keys += f" penalty_freq={pf!r}"
         if pp_on:
             keys += f" penalty_present={pp!r}"
-        if rp_on or pf_on or pp_on:
+        if rp_on or pf_on or pp_on or think_pp_on:
             # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
             pln = sampling.get("penalty_last_n")
             if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
                 keys += f" penalty_last_n={pln}"
             else:
                 keys += " penalty_last_n=64"
+        if sampled_on:
+            tt = sampling.get("thinking_temperature", sampling.get("think_temperature"))
+            if isinstance(tt, (int, float)) and not isinstance(tt, bool) and float(tt) >= 0.0:
+                keys += f" think_temperature={float(tt)!r}"
+            ttp = sampling.get("think_top_p")
+            if isinstance(ttp, (int, float)) and not isinstance(ttp, bool) and 0.0 < float(ttp) <= 1.0:
+                keys += f" think_top_p={float(ttp)!r}"
+            if tpp is not None and tpp >= 0.0:
+                keys += f" think_penalty_present={tpp!r}"
+            tlt = sampling.get("tool_temperature")
+            if isinstance(tlt, (int, float)) and not isinstance(tlt, bool) and float(tlt) >= 0.0:
+                keys += f" tool_temperature={float(tlt)!r}"
+            for pkey in ("phase_think_ids", "phase_ans_ids", "phase_tool_ids", "phase_end_ids"):
+                pval = sampling.get(pkey)
+                if isinstance(pval, (list, tuple)):
+                    pts = [str(int(x)) for x in pval if isinstance(x, int) and not isinstance(x, bool) and x >= 0]
+                    csv = ",".join(pts)
+                    if csv:
+                        keys += f" {pkey}={csv}"
+                elif isinstance(pval, str) and pval.strip():
+                    keys += f" {pkey}={pval.strip()}"
+            if sampling.get("edt") is True:
+                keys += " edt=1"
+                for ekey in ("edt_min", "edt_max", "edt_kref"):
+                    ev = sampling.get(ekey)
+                    if isinstance(ev, (int, float)) and not isinstance(ev, bool) and float(ev) > 0.0:
+                        keys += f" {ekey}={float(ev)!r}"
         nrn = sampling.get("no_repeat_ngram_size")
         if isinstance(nrn, int) and not isinstance(nrn, bool) and nrn >= 2:
             keys += f" no_repeat_ngram_size={nrn}"
@@ -5574,6 +5607,9 @@ class Service:
         self.config_effort = None
         # the model card whose sampling a request with none gets ("qwen4exp", "qwen35moe"): None = greedy as asked
         self.model_arch: str | None = None
+        # default sampling policy: "card" on bare Service() (unit-test compatibility); main() sets "auto" for xestrata
+        self.sampling_mode: str = option_values.SAMPLING_CARD
+        self.custom_base_temp: float | None = None
         self.fifo = threading.Lock()
         self.vram_reserve: int | None = None           # #533: the last POST /v1/vram reserve (None: the start's)
         self.slot_save_path: str | None = None        # --slot-save-path: /slots/0?action=save|restore (off when None)
@@ -7651,6 +7687,108 @@ class Service:
             return None
         return self._thinking_opener_token(parser, inkling)
 
+    def _single_special_token_id(self, marker: str) -> int | None:
+        """Vocabulary ID if `marker` is registered as a single special/control token, else None."""
+        if not isinstance(marker, str) or not marker or self.tok is None:
+            return None
+        tokens = getattr(self.tok, "tokens", None)
+        n_vocab = len(tokens) if tokens else None
+        special_map = getattr(self.tok, "special_tokens", None)
+        if isinstance(special_map, dict):
+            tid = special_map.get(marker)
+            if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0 and (n_vocab is None or tid < n_vocab):
+                return tid
+            return None
+        try:
+            tids = self.tok.encode(marker, parse_special=True)
+        except Exception:
+            return None
+        if not isinstance(tids, list) or len(tids) != 1 or not isinstance(tids[0], int) or isinstance(tids[0], bool):
+            return None
+        tid = tids[0]
+        if tid < 0 or (n_vocab is not None and tid >= n_vocab):
+            return None
+        token_types = getattr(self.tok, "token_types", None)
+        if isinstance(token_types, list) and token_types:
+            return tid if tid < len(token_types) and token_types[tid] in (3, 4) else None
+        specials = getattr(self.tok, "SPECIALS", None)
+        if isinstance(specials, (list, tuple)):
+            return tid if marker in specials else None
+        return tid
+
+    def _phase_token_ids(self, parser: Any, inkling: bool = False) -> dict[str, list[int]]:
+        """Dialect-aware single special-token ID sets driving the C++ 3-phase sampler FSM."""
+        if self.tok is None or getattr(self.template, "harmony", False):
+            return {}
+        think_m: tuple[str, ...]
+        ans_m: tuple[str, ...]
+        tool_m: tuple[str, ...]
+        end_m: tuple[str, ...]
+        if inkling:
+            think_m = (inkling_dialect.CONTENT_THINK,)
+            ans_m = (inkling_dialect.CONTENT_TEXT,)
+            tool_m = (inkling_dialect.CONTENT_TOOL_JSON, inkling_dialect.CONTENT_TOOL_TEXT, inkling_dialect.CONTENT_XML)
+            # Omit END_MSG (<|end_message|>): shared across channels with thinking quote lookahead (#6675).
+            end_m = (inkling_dialect.END_SAMPLING, inkling_dialect.ENDOFTEXT)
+        elif getattr(self.template, "ernie5_5", False):
+            think_m = ("<ernie:think>",)
+            ans_m = ("</ernie:think>",)
+            tool_m = ("<ernie:tool_call>",)
+            end_m = ("</ernie:tool_call>", "<|ernie:im_end|>")
+        else:
+            op = getattr(parser, "think_open", None) or getattr(self.template, "think_open", None) or "<think>"
+            cl = getattr(parser, "think_close", None) or getattr(self.template, "think_close", None) or THINK_END
+            think_m = (op,) if isinstance(op, str) and op else ("<think>",)
+            ans_m = (cl,) if isinstance(cl, str) and cl else (THINK_END,)
+            tool_m = (CALL_START, "<|tool_call|>", "<|call|>", "<function_calls>")
+            end_m = ("</tool_call>", "<|/tool_call|>", "</function_calls>", "<|im_end|>", "<|endoftext|>")
+        out: dict[str, list[int]] = {}
+        for key, markers in (("phase_think_ids", think_m), ("phase_ans_ids", ans_m),
+                             ("phase_tool_ids", tool_m), ("phase_end_ids", end_m)):
+            ids: list[int] = []
+            for m in markers:
+                tid = self._single_special_token_id(m)
+                if tid is not None and tid not in ids:
+                    ids.append(tid)
+            if ids:
+                out[key] = ids
+        return out
+
+    def _default_sampling_for(self, thinking: bool, *layers) -> dict[str, Any]:
+        """Resolve base sampling defaults under the active sampling_mode (auto | card | greedy)."""
+        if self.mtp_greedy and not request_asks_sampling(*layers):
+            return {}
+        mode = None
+        for layer in layers:
+            if isinstance(layer, dict) and layer.get("sampling_mode") in option_values.SAMPLING_MODES:
+                mode = layer["sampling_mode"]
+                break
+        if mode is None:
+            valid = self.sampling_mode in option_values.SAMPLING_MODES
+            mode = self.sampling_mode if valid else option_values.SAMPLING_CARD
+        greedy = asks_greedy(*layers)
+        if mode == option_values.SAMPLING_GREEDY:
+            return {"temperature": 0.0}
+        if mode == option_values.SAMPLING_AUTO:
+            base = auto_base_sampling(self.model_arch, thinking, greedy=greedy,
+                                      custom_base_temp=self.custom_base_temp)
+            # An explicit scalar temperature without explicit phase/EDT knobs fixes all phases to that temperature.
+            explicit_temp = any(isinstance(lr, dict) and lr.get("temperature") is not None for lr in layers)
+            explicit_phase = any(
+                isinstance(lr, dict) and any(
+                    lr.get(k) is not None for k in (
+                        "thinking_temperature", "think_temperature", "tool_temperature", "edt", "sampling_mode"
+                    )
+                )
+                for lr in layers
+            )
+            if explicit_temp and not explicit_phase:
+                for k in ("thinking_temperature", "think_top_p", "think_penalty_present", "tool_temperature",
+                          "edt", "edt_min", "edt_max", "edt_kref"):
+                    base.pop(k, None)
+            return base
+        return model_card_sampling(self.model_arch, thinking, greedy=greedy)
+
     def _tool_call_opener_ids(self) -> list[int]:
         """Single-token tool-call opener IDs to mask via logit_bias when tool_choice is 'none'."""
         info = getattr(self.engine, "info", {}) or {}
@@ -7709,9 +7847,7 @@ class Service:
              declared_only=False, deferred=False, auto_ctx=None) -> Iterator[tuple[str, object]]:
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
-        card = {} if self.mtp_greedy and not request_asks_sampling(sampling, self.shared, self.sampling_defaults) else \
-            model_card_sampling(self.model_arch, thinking,
-                                greedy=asks_greedy(sampling, self.shared, self.sampling_defaults))
+        card = self._default_sampling_for(thinking, sampling, self.shared, self.sampling_defaults)
         defaults = {**card, **self.sampling_defaults, **self.shared}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
@@ -7768,6 +7904,19 @@ class Service:
             parser = inkling_kind.Reader(parser)
         elif getattr(self.template, "ernie5_5", False):  # ERNIE 5.5's dialect (serve/ernie5_5_dialect.py)
             parser = ernie5_5_kind.Reader(parser)
+        if isinstance(sampling, dict):
+            eff_t = sampling.get("temperature")
+            if isinstance(eff_t, (int, float)) and not isinstance(eff_t, bool) and float(eff_t) > 0.0:
+                wants_phase = any(
+                    sampling.get(k) is not None for k in (
+                        "thinking_temperature", "think_temperature", "think_top_p", "think_penalty_present",
+                        "tool_temperature"
+                    )
+                ) or sampling.get("edt") is True
+                if wants_phase:
+                    phase_ids = self._phase_token_ids(parser, inkling=inkling)
+                    if phase_ids:
+                        sampling = {**phase_ids, **sampling}
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         # the loop guard (serve/loop_guard.py): every id goes through it before the parser; it holds back a short
@@ -12549,9 +12698,7 @@ def make_handler(svc: Service):
                 return
             tmpl_thinking = getattr(svc.template, "thinking", None)
             has_thinking = not (isinstance(tmpl_thinking, dict) and not tmpl_thinking.get("levels"))
-            card = {} if svc.mtp_greedy and not request_asks_sampling(svc.shared, svc.sampling_defaults) else \
-                model_card_sampling(svc.model_arch, has_thinking,
-                                    greedy=asks_greedy(svc.shared, svc.sampling_defaults))
+            card = svc._default_sampling_for(has_thinking, svc.shared, svc.sampling_defaults)
             defaults = {**card, **svc.sampling_defaults, **svc.shared}
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
             params = {names.get(k, k): v for k, v in defaults.items()
@@ -14294,8 +14441,9 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
     return out
 
 
-SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "refusal_removal", "experimental_speed_projection", "script_guard", "context_compress")
+SHARED_KEYS = ("sampling_mode", "reasoning_effort", "reasoning_budget_tokens", "temperature", "thinking_temperature",
+               "top_p", "top_k", "min_p", "seed", "max_tokens", "refusal_removal",
+               "experimental_speed_projection", "script_guard", "context_compress")
 
 
 def script_guard_name(value) -> str:
@@ -14324,12 +14472,18 @@ def clean_shared_defaults(d) -> dict:
     for key, value in d.items():
         if value is None or value == "":
             continue
-        if key == "reasoning_effort":
+        if key == "sampling_mode":
+            if value not in option_values.SAMPLING_MODES:
+                raise ValueError("sampling_mode: auto, card or greedy")
+        elif key == "reasoning_effort":
             if value not in ("none", "low", "medium", "high", "xhigh", "max"):
                 raise ValueError("reasoning_effort: none, low, medium, high or max")
-        elif key == "temperature":
+        elif key in ("temperature", "thinking_temperature"):
             if not sampling.number(value, lo=0, hi=2, require=True):
-                raise ValueError("temperature: 0..2")
+                raise ValueError(f"{key}: 0..2")
+        elif key == "min_p":
+            if not sampling.number(value, lo=0, hi=1, require=True):
+                raise ValueError("min_p: 0 <= min_p <= 1")
         elif key == "top_p":
             if not sampling.number(value, lo=0, hi=1, lo_open=True, require=True):
                 raise ValueError("top_p: 0 < top_p <= 1")
@@ -14354,7 +14508,7 @@ def clean_shared_defaults(d) -> dict:
             value = context_compress.parse(value)
         else:
             raise ValueError(f"unknown setting {key!r}")
-        out[key] = float(value) if key in ("temperature", "top_p") else value
+        out[key] = float(value) if key in ("temperature", "thinking_temperature", "top_p", "min_p") else value
     return out
 
 
@@ -14433,6 +14587,7 @@ def lift_reasoning_effort_arg(cfg: dict) -> None:
 # #1819: llama.cpp clients call the repetition penalty and its window repeat_penalty / repeat_last_n; they are the
 # same settings as repetition_penalty / penalty_last_n (the /props answer already reports them under those names)
 SAMPLING_ALIASES = {"repeat_penalty": "repetition_penalty", "repeat_last_n": "penalty_last_n"}
+CONFIG_SAMPLING_ALIASES = {**SAMPLING_ALIASES, "think_temperature": "thinking_temperature"}
 
 
 def sampling_defaults_from_config(cfg: dict) -> dict:
@@ -14445,7 +14600,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     are named at startup and ignored."""
     out = {}
     block = dict(cfg.get("sampling") or {})
-    for alias, canon in SAMPLING_ALIASES.items():      # #1819: llama.cpp's names for the same two fields
+    for alias, canon in CONFIG_SAMPLING_ALIASES.items():   # #1819: llama.cpp's names + think_temperature alias
         if block.get(alias) is not None:
             if block.get(canon) is not None:
                 raise SystemExit(f"[xestrata] config sampling: both {alias!r} and {canon!r} are set; they are the same "
@@ -14498,6 +14653,22 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not sampling.number(value, whole=True, lo=0, lo_open=True):
                 raise SystemExit(f"[xestrata] config sampling.seed={value!r}: expected a positive integer")
             out[key] = int(value)
+        elif key in ("thinking_temperature", "tool_temperature"):
+            if not sampling.number(value, lo=0):
+                raise SystemExit(f"[xestrata] config sampling.{key}={value!r}: expected a number >= 0")
+            out[key] = float(value)
+        elif key == "edt":
+            if not isinstance(value, bool):
+                raise SystemExit(f"[xestrata] config sampling.edt={value!r}: expected true or false")
+            out[key] = value
+        elif key in ("edt_min", "edt_max"):
+            if not sampling.number(value, lo=0, lo_open=True):
+                raise SystemExit(f"[xestrata] config sampling.{key}={value!r}: expected a number > 0")
+            out[key] = float(value)
+        elif key == "edt_kref":
+            if not sampling.number(value, lo=1, lo_open=True):
+                raise SystemExit(f"[xestrata] config sampling.edt_kref={value!r}: expected a number > 1")
+            out[key] = float(value)
         elif key in ("refusal_removal", "experimental_speed_projection"):
             if not isinstance(value, bool):
                 raise SystemExit(f"[xestrata] config sampling.{key}={value!r}: expected true or false "
@@ -14530,12 +14701,16 @@ def check_request_sampling(req) -> None:
     if isinstance(req, dict):      # #1819: llama.cpp's names; the OpenAI-style field wins when both are sent
         if req.get("repeat_penalty") is not None and req.get("repetition_penalty") is None:
             req["repetition_penalty"] = req["repeat_penalty"]
+        if req.get("think_temperature") is not None and req.get("thinking_temperature") is None:
+            req["thinking_temperature"] = req["think_temperature"]
         rl = req.get("repeat_last_n")
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
-    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
-                         ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
-                         ("penalty_last_n", True), ("no_repeat_ngram_size", True), ("seed", True)):
+    for key, integer in (("temperature", False), ("thinking_temperature", False), ("tool_temperature", False),
+                         ("top_p", False), ("min_p", False), ("presence_penalty", False),
+                         ("frequency_penalty", False), ("repetition_penalty", False),
+                         ("edt_min", False), ("edt_max", False), ("edt_kref", False),
+                         ("top_k", True), ("penalty_last_n", True), ("no_repeat_ngram_size", True), ("seed", True)):
         value = (req or {}).get(key)
         if value is None:
             continue
@@ -14566,6 +14741,17 @@ def check_request_sampling(req) -> None:
         req["script_guard"] = script_guard.parse(req["script_guard"])
     if (req or {}).get("context_compress") is not None:
         req["context_compress"] = context_compress.parse(req["context_compress"])
+    edt_v = (req or {}).get("edt")
+    if edt_v is not None and not isinstance(edt_v, bool):
+        if isinstance(edt_v, str) and edt_v.strip().lower() in ("true", "false", "on", "off", "1", "0"):
+            req["edt"] = edt_v.strip().lower() in ("true", "on", "1")
+        elif isinstance(edt_v, int) and edt_v in (0, 1):
+            req["edt"] = bool(edt_v)
+        else:
+            raise ValueError("edt: true or false")
+    sm_v = (req or {}).get("sampling_mode")
+    if sm_v is not None and sm_v not in option_values.SAMPLING_MODES:
+        raise ValueError("sampling_mode: auto, card or greedy")
 
 
 def start_replicas(cfg: dict, groups: list[list[str]], exe: str, effort_end: list[str], lazy: bool):
@@ -14900,8 +15086,94 @@ def model_card_sampling(arch, thinking, greedy: bool = False) -> dict:
     return card
 
 
-SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
-                 "repetition_penalty", "no_repeat_ngram_size")
+DEFAULT_EDT_KREF = 8.0
+
+
+def auto_base_sampling(arch: str | None, thinking: bool, *, greedy: bool = False,
+                       custom_base_temp: float | None = None,
+                       edt_kref: float = DEFAULT_EDT_KREF) -> dict[str, Any]:
+    """Phase-linked + fixed-reference EDT defaults for `sampling_mode == 'auto'`."""
+    if greedy:
+        return {}
+    sets = MODEL_CARD_SAMPLING.get(arch) if arch else None
+    if sets:
+        card_t = sets["thinking"]
+        card_cur = sets["thinking" if thinking else "instruct"]
+        t_base = float(card_t.get("temperature", card_cur.get("temperature", 1.0)))
+    elif custom_base_temp is not None and custom_base_temp > 0.0:
+        card_t = {}
+        card_cur = {}
+        t_base = float(custom_base_temp)
+    else:
+        return {}
+    if t_base <= 0.0:
+        return {}
+    out: dict[str, Any] = {
+        "temperature": round(0.60 * t_base, 6),
+        "top_p": 1.0,
+        "top_k": 64,
+        "min_p": 0.05,
+        "thinking_temperature": round(0.90 * t_base, 6),
+        "tool_temperature": round(0.25 * t_base, 6),
+        "edt": True,
+        "edt_min": round(0.30 * t_base, 6),
+        "edt_max": round(0.80 * t_base, 6),
+        "edt_kref": float(edt_kref),
+    }
+    think_pp = card_t.get("presence_penalty")
+    if isinstance(think_pp, (int, float)) and not isinstance(think_pp, bool) and float(think_pp) > 0.0:
+        out["think_penalty_present"] = float(think_pp)
+    if arch == "suzume":
+        for k in ("repetition_penalty", "no_repeat_ngram_size"):
+            if k in card_cur:
+                out[k] = card_cur[k]
+    return out
+
+
+def custom_gguf_base_temp(cfg: dict) -> float | None:
+    """For custom external `--gguf` configs with no MODEL_CARD_SAMPLING entry (excluding known greedy families such as
+    llm-jp), read sibling `generation_config.json` temperature if positive, else default to 1.0."""
+    if card_family(cfg) is not None:
+        return None
+    name = str(cfg.get("model_name") or "").lower()
+    if "llm-jp" in name or "llmjp" in name:
+        return None
+    gguf = cfg.get("gguf")
+    if not isinstance(gguf, str) or not gguf.strip():
+        eargs = [str(x) for x in cfg.get("args", [])]
+        gguf = eargs[eargs.index("--gguf") + 1] if "--gguf" in eargs[:-1] else None
+    if not isinstance(gguf, str) or not gguf.strip():
+        return None
+    base_dir = Path(os.path.abspath(os.path.join(cfg.get("cwd") or ".", gguf))).parent
+    gcfg = base_dir / "generation_config.json"
+    if gcfg.is_file():
+        try:
+            data = json.loads(gcfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if data.get("do_sample") is False:
+                    return None
+                t = data.get("temperature")
+                if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0:
+                    return float(t)
+        except (OSError, ValueError):
+            pass
+    return 1.0
+
+
+def effective_sampling_mode(cfg: dict, user_settings: dict | None = None) -> str:
+    """Resolve startup `sampling_mode` (model config > global settings.json > 'auto')."""
+    raw = runconfig.effective(cfg, user_settings or {}, "sampling_mode")
+    if raw is None or raw == "":
+        return option_values.SAMPLING_AUTO
+    if raw not in option_values.SAMPLING_MODES:
+        raise SystemExit(f'[xestrata] config "sampling_mode" must be one of {list(option_values.SAMPLING_MODES)}, '
+                         f"not {raw!r}")
+    return str(raw)
+
+
+SAMPLING_KEYS = ("temperature", "thinking_temperature", "think_temperature", "tool_temperature",
+                 "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
+                 "repetition_penalty", "no_repeat_ngram_size", "edt")
 
 
 def request_asks_sampling(*layers) -> bool:
@@ -15455,8 +15727,9 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     if (tpath / "vocab.json").exists() or (tpath / "tokenizer.json").exists():
         svc.tokenizer_dir = str(tpath.resolve())
     svc.public_urls = True                             # #28: a request's image URL only from a public address
-    if a.engine == "xestrata" and not image_only:       # the model card's sampling when nothing else is said
+    if a.engine == "xestrata" and not image_only:       # the model card's / auto sampling when nothing else is said
         svc.model_arch = card_family(cfg)
+        svc.custom_base_temp = custom_gguf_base_temp(cfg)
     svc.answer_room = cfg.get("answer_room") is not False
     svc.mtp_greedy = cfg.get("mtp_greedy") is True and "--mtp" in eargs   # opt-in, off by default
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
@@ -15704,6 +15977,8 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     except (OSError, ValueError) as e:
         print(f"[xestrata] WARNING: {svc.settings_path} cannot be read ({e}); started without it", flush=True)
         user_settings = {}
+    if a.engine == "xestrata" and not image_only:
+        svc.sampling_mode = effective_sampling_mode(cfg, user_settings)
     try:                                                # the script guard: the model's config over the settings'
         svc.script_guard = script_guard.setting(
             {"script_guard": runconfig.effective(cfg, user_settings, "script_guard"),

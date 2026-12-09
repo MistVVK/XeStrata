@@ -3044,10 +3044,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         next_->rows(hand_out_, 0, T);
         return next_->run(T, tokens, pos0, pool, out, err);
     }
+    const bool split_bonus = bonus_sampling_on_ && T >= 2;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool bonus_sampled = split_bonus && !bonus_sampling_.greedy && bonus_sampling_.temperature > 0.0f;
     bool used_traversal = false;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
-                           sampling_.allowed != nullptr)) {
+    if (head_sampling_ && (sampled || bonus_sampled || split_bonus || hist_d_ != nullptr ||
+                           sampling_.logit_bias != nullptr || sampling_.allowed != nullptr)) {
         if (sampled && T > 1 && draft_dists_n_ > 0 && strata::core::draft_verify_traversal_active()) {
             if (!try_traversal_verify(T, tokens, pos0, out, err)) {
                 if (!err.empty()) return false;
@@ -3058,7 +3060,26 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!used_traversal) {
             SamplerParams sp = sampling_;
             sp.counter = (uint64_t) pos0;
-            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+            const int32_t* main_hist = (hist_d_ != nullptr && hist_len_ > 0 && sp.penalty_last_n > 0) ? hist_d_ : nullptr;
+            const int main_hlen = main_hist != nullptr ? hist_len_ : 0;
+            if (split_bonus) {
+                sample_tokens(head_logits_, T - 1, (int) n_vocab_, main_hist, main_hlen, sp, m_out_, cs_);
+                SamplerParams bsp = bonus_sampling_;
+                bsp.counter = (uint64_t) (pos0 + T - 1);
+                bsp.logit_bias = sampling_.logit_bias;
+                const size_t words = ((size_t) n_vocab_ + 31) / 32;
+                bsp.allowed = allowed_on_ && allowed_device_ != nullptr
+                                  ? allowed_device_ + (size_t) (T - 1) * words
+                                  : nullptr;
+                const int32_t* b_hist = (hist_d_ != nullptr && hist_len_ > 0 && bsp.penalty_last_n > 0)
+                                            ? hist_d_ + (size_t) (T - 1) * hist_len_
+                                            : nullptr;
+                const int b_hlen = b_hist != nullptr ? hist_len_ : 0;
+                sample_tokens(head_logits_ + (size_t) (T - 1) * n_vocab_, 1, (int) n_vocab_, b_hist, b_hlen, bsp,
+                              m_out_ + (T - 1), cs_);
+            } else {
+                sample_tokens(head_logits_, T, (int) n_vocab_, main_hist, main_hlen, sp, m_out_, cs_);
+            }
             if (!strata::gpu::stream_sync(cs_)) {   // m_out_ is the mapped h_out_: synced, it is readable
                 err = "verify: the head sampling failed";
                 return false;
@@ -3066,6 +3087,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     draft_dists_n_ = 0;
+    bonus_sampling_on_ = false;
     if (!used_traversal) {
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     }
@@ -3163,7 +3185,26 @@ bool Verifier::try_traversal_verify(int T, const int32_t* tokens, int64_t pos0, 
     if (!ensure_cand_buf(err)) return false;
     SamplerParams sp = sampling_;
     sp.counter = (uint64_t) pos0;
-    sample_candidates(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_cand_, nullptr, cs_);
+    const int32_t* main_hist = (hist_d_ != nullptr && hist_len_ > 0 && sp.penalty_last_n > 0) ? hist_d_ : nullptr;
+    const int main_hlen = main_hist != nullptr ? hist_len_ : 0;
+    if (bonus_sampling_on_ && T >= 2) {
+        sample_candidates(head_logits_, T - 1, (int) n_vocab_, main_hist, main_hlen, sp, m_cand_, nullptr, cs_);
+        SamplerParams bsp = bonus_sampling_;
+        bsp.counter = (uint64_t) (pos0 + T - 1);
+        bsp.logit_bias = sampling_.logit_bias;
+        const size_t words = ((size_t) n_vocab_ + 31) / 32;
+        bsp.allowed = allowed_on_ && allowed_device_ != nullptr
+                          ? allowed_device_ + (size_t) (T - 1) * words
+                          : nullptr;
+        const int32_t* b_hist = (hist_d_ != nullptr && hist_len_ > 0 && bsp.penalty_last_n > 0)
+                                    ? hist_d_ + (size_t) (T - 1) * hist_len_
+                                    : nullptr;
+        const int b_hlen = b_hist != nullptr ? hist_len_ : 0;
+        sample_candidates(head_logits_ + (size_t) (T - 1) * n_vocab_, 1, (int) n_vocab_, b_hist, b_hlen, bsp,
+                          m_cand_ + (T - 1), nullptr, cs_);
+    } else {
+        sample_candidates(head_logits_, T, (int) n_vocab_, main_hist, main_hlen, sp, m_cand_, nullptr, cs_);
+    }
     if (!strata::gpu::stream_sync(cs_)) {
         err = "verify: traversal candidate extraction failed";
         return false;
@@ -4632,10 +4673,12 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         if (next_ != nullptr) next_->rows(hand_out_, 0, T);
         return true;
     }
+    const bool split_bonus = bonus_sampling_on_ && T >= 2;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool bonus_sampled = split_bonus && !bonus_sampling_.greedy && bonus_sampling_.temperature > 0.0f;
     bool used_traversal = false;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
-                           sampling_.allowed != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
+    if (head_sampling_ && (sampled || bonus_sampled || split_bonus || hist_d_ != nullptr ||
+                           sampling_.logit_bias != nullptr || sampling_.allowed != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
         if (sampled && out != nullptr && T > 1 && draft_dists_n_ > 0 && strata::core::draft_verify_traversal_active()) {
             if (!try_traversal_verify(T, last_tokens_, last_pos0_, out, err)) {
                 if (!err.empty()) return false;
@@ -4646,7 +4689,26 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         if (!used_traversal) {
             SamplerParams sp = sampling_;
             sp.counter = (uint64_t) last_pos0_;
-            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+            const int32_t* main_hist = (hist_d_ != nullptr && hist_len_ > 0 && sp.penalty_last_n > 0) ? hist_d_ : nullptr;
+            const int main_hlen = main_hist != nullptr ? hist_len_ : 0;
+            if (split_bonus) {
+                sample_tokens(head_logits_, T - 1, (int) n_vocab_, main_hist, main_hlen, sp, m_out_, cs_);
+                SamplerParams bsp = bonus_sampling_;
+                bsp.counter = (uint64_t) (last_pos0_ + T - 1);
+                bsp.logit_bias = sampling_.logit_bias;
+                const size_t words = ((size_t) n_vocab_ + 31) / 32;
+                bsp.allowed = allowed_on_ && allowed_device_ != nullptr
+                                  ? allowed_device_ + (size_t) (T - 1) * words
+                                  : nullptr;
+                const int32_t* b_hist = (hist_d_ != nullptr && hist_len_ > 0 && bsp.penalty_last_n > 0)
+                                            ? hist_d_ + (size_t) (T - 1) * hist_len_
+                                            : nullptr;
+                const int b_hlen = b_hist != nullptr ? hist_len_ : 0;
+                sample_tokens(head_logits_ + (size_t) (T - 1) * n_vocab_, 1, (int) n_vocab_, b_hist, b_hlen, bsp,
+                              m_out_ + (T - 1), cs_);
+            } else {
+                sample_tokens(head_logits_, T, (int) n_vocab_, main_hist, main_hlen, sp, m_out_, cs_);
+            }
             if (!strata::gpu::stream_sync(cs_)) {
                 err = "verify: the head sampling failed";
                 return false;
@@ -4654,6 +4716,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         }
     }
     draft_dists_n_ = 0;
+    bonus_sampling_on_ = false;
     if (out != nullptr && !used_traversal)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(T, nullptr);
@@ -4728,6 +4791,7 @@ bool InProcessStage::commit_slot_prefixes(const int* keep, std::string& err) {
 bool InProcessStage::wait_commit(std::string& err) { return next_->wait_commit(err); }
 void InProcessStage::set_sampling(const strata::kernels::SamplerParams& sp) { next_->set_sampling(sp); }
 void InProcessStage::set_draft_dists(const strata::spec::DraftDist* dists, int n) { next_->set_draft_dists(dists, n); }
+void InProcessStage::set_bonus_sampling(const strata::kernels::SamplerParams* sp) { next_->set_bonus_sampling(sp); }
 void InProcessStage::set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) {
     next_->set_slot_sampling(slot, sp);
 }

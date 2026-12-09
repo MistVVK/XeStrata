@@ -9,6 +9,7 @@
 #pragma once
 
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/program/phase_sampling.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -34,6 +35,19 @@ struct GenKeyFields {
     int* no_repeat_ngram_size = nullptr;  ///< no_repeat_ngram_size=N (N >= 2 bans repeating N-grams; 0 = off)
     int64_t* pen_from = nullptr;          ///< the request continues one whose reply began at token N (its penalty
                                           ///< window starts there; a solo -> batch slot or slot -> solo leg)
+    // phase-linked sampling & fixed-reference EDT
+    float* think_temperature = nullptr;
+    float* think_top_p = nullptr;
+    float* think_penalty_present = nullptr;
+    float* tool_temperature = nullptr;
+    std::vector<int32_t>* phase_think_ids = nullptr;
+    std::vector<int32_t>* phase_ans_ids = nullptr;
+    std::vector<int32_t>* phase_tool_ids = nullptr;
+    std::vector<int32_t>* phase_end_ids = nullptr;
+    bool* edt = nullptr;
+    float* edt_min = nullptr;
+    float* edt_max = nullptr;
+    float* edt_kref = nullptr;
     // the request
     int* ckpt_int = nullptr;              ///< generate's int
     bool* ckpt_bool = nullptr;            ///< plain's bool
@@ -98,6 +112,19 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
                                                             : (int) std::strtol(v, nullptr, 10);
             else if (key == "no_repeat_ngram_size" && f.no_repeat_ngram_size)
                 *f.no_repeat_ngram_size = std::max(0, (int) std::strtol(v, nullptr, 10));
+            else if (key == "think_temperature" && f.think_temperature) *f.think_temperature = std::strtof(v, nullptr);
+            else if (key == "think_top_p" && f.think_top_p) *f.think_top_p = std::strtof(v, nullptr);
+            else if (key == "think_penalty_present" && f.think_penalty_present)
+                *f.think_penalty_present = std::strtof(v, nullptr);
+            else if (key == "tool_temperature" && f.tool_temperature) *f.tool_temperature = std::strtof(v, nullptr);
+            else if (key == "phase_think_ids" && f.phase_think_ids) (void) parse_phase_ids_csv(v, *f.phase_think_ids);
+            else if (key == "phase_ans_ids" && f.phase_ans_ids) (void) parse_phase_ids_csv(v, *f.phase_ans_ids);
+            else if (key == "phase_tool_ids" && f.phase_tool_ids) (void) parse_phase_ids_csv(v, *f.phase_tool_ids);
+            else if (key == "phase_end_ids" && f.phase_end_ids) (void) parse_phase_ids_csv(v, *f.phase_end_ids);
+            else if (key == "edt" && f.edt) *f.edt = std::strtol(v, nullptr, 10) != 0;
+            else if (key == "edt_min" && f.edt_min) *f.edt_min = std::strtof(v, nullptr);
+            else if (key == "edt_max" && f.edt_max) *f.edt_max = std::strtof(v, nullptr);
+            else if (key == "edt_kref" && f.edt_kref) *f.edt_kref = std::strtof(v, nullptr);
             else if (key == "ckpt") {
                 const bool on = std::strtol(v, nullptr, 10) != 0;
                 if (f.ckpt_int) *f.ckpt_int = on ? 1 : 0;

@@ -3197,7 +3197,7 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
                 }
 
                 if (out_toks != nullptr) {
-                    k::SamplerParams smp = sampler;
+                    k::SamplerParams smp = (bonus_sampler_on && T >= 2 && ri == T - 1) ? bonus_sampler : sampler;
                     smp.logit_bias = d_logit_bias;
                     smp.allowed = (d_allowed && ri < allowed_rows)
                                       ? (d_allowed + static_cast<size_t>(ri) * static_cast<size_t>((d.vocab + 31) / 32))
@@ -5136,7 +5136,20 @@ bool PlainModel::ernie_spec_step(const std::vector<int32_t>& stop, int64_t limit
         const int take = std::min<int>(static_cast<int>(E.pending_drafts.size()), std::max(0, E.max_t - 1));
         for (int i = 0; i < take; ++i) win.push_back(E.pending_drafts[static_cast<size_t>(i)]);
     }
-    const int T = static_cast<int>(win.size());
+    int T = static_cast<int>(win.size());
+    const auto pcut = strata::program::cut_window_at_phase(phase_sampling_, cur_phase_, win.data(), T);
+    if (pcut.T < T) {
+        win.resize(static_cast<size_t>(pcut.T));
+        T = pcut.T;
+    }
+    if (pcut.split_bonus) {
+        const auto bsp = strata::program::resolve_phase_sampling(base_sampler_, phase_sampling_, pcut.bonus_phase,
+                                                                 phase_grammar_, phase_hist_n_);
+        if (!strata::program::same_phase_sampling(E.sampler, bsp)) ernie_set_bonus_sampler(&bsp);
+        else ernie_set_bonus_sampler(nullptr);
+    } else {
+        ernie_set_bonus_sampler(nullptr);
+    }
     const int64_t pos0 = E.pending_pos;
 
     if (T > 1) E.save_hca_rollback_fast(pos0, T);
@@ -5149,7 +5162,9 @@ bool PlainModel::ernie_spec_step(const std::vector<int32_t>& stop, int64_t limit
         log_dst = tmp_logits.data();
     }
     const auto tc0 = Clock::now();
-    if (!E.forward_window(win.data(), T, pos0, /*want_all_logits=*/true, picked.data(), log_dst, err)) return false;
+    const bool fwd_ok = E.forward_window(win.data(), T, pos0, /*want_all_logits=*/true, picked.data(), log_dst, err);
+    ernie_set_bonus_sampler(nullptr);
+    if (!fwd_ok) return false;
     E.spec_ms_check += ms_since(tc0);
 
     // Accept prefix matching drafted tokens
@@ -5185,6 +5200,7 @@ bool PlainModel::ernie_spec_step(const std::vector<int32_t>& stop, int64_t limit
         }
     }
 
+    advance_phase(emitted, n_emit);
     E.pending_pos = pos0 + accepted + 1;
     E.pending_tok = emitted[n_emit - 1];
     E.pending_drafts.clear();
@@ -5354,7 +5370,18 @@ bool PlainModel::ernie_embed_token(int32_t tok, float* dst) const {
     return true;
 }
 
-void PlainModel::ernie_set_sampler(const strata::kernels::SamplerParams& sp) { ernie_->sampler = sp; }
+void PlainModel::ernie_set_sampler(const strata::kernels::SamplerParams& sp) {
+    ernie_->sampler = sp;
+    ernie_->bonus_sampler_on = false;
+}
+void PlainModel::ernie_set_bonus_sampler(const strata::kernels::SamplerParams* sp) {
+    if (sp != nullptr) {
+        ernie_->bonus_sampler = *sp;
+        ernie_->bonus_sampler_on = true;
+    } else {
+        ernie_->bonus_sampler_on = false;
+    }
+}
 
 bool PlainModel::ernie_set_logit_bias(const std::vector<float>& bias, std::string& err) {
     try {

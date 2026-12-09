@@ -84,6 +84,7 @@ public:
     virtual bool commit_slot_prefixes(const int* keep, std::string& err) = 0;
     virtual bool wait_commit(std::string& err) = 0;
     virtual void set_sampling(const strata::kernels::SamplerParams& sp) = 0;
+    virtual void set_bonus_sampling(const strata::kernels::SamplerParams* sp) { (void) sp; }
     virtual void set_draft_dists(const strata::spec::DraftDist* dists, int n) { (void) dists; (void) n; }
     virtual void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) = 0;
     /// A slot's reply tail for its penalty window and its own logit bias (same process: the pointer is copied).
@@ -133,6 +134,7 @@ public:
     bool commit_slot_prefixes(const int* keep, std::string& err) override;
     bool wait_commit(std::string& err) override;
     void set_sampling(const strata::kernels::SamplerParams& sp) override;
+    void set_bonus_sampling(const strata::kernels::SamplerParams* sp) override;
     void set_draft_dists(const strata::spec::DraftDist* dists, int n) override;
     void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) override;
     void set_slot_history(int slot, const int32_t* tail, int64_t n) override;
@@ -229,7 +231,21 @@ public:
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         sampling_.allowed = allowed_on_ ? allowed_device_ : nullptr;
         draft_dists_n_ = 0;
+        bonus_sampling_on_ = false;
         if (next_) next_->set_sampling(sp);
+    }
+    /// Separate sampling parameters for the bonus row (row T - 1) when a phase trigger token sits at window[T - 1].
+    /// Consumed by the next verify `run()` / `pl_finish()`, or cleared by `set_sampling()` / `set_bonus_sampling(nullptr)`.
+    void set_bonus_sampling(const strata::kernels::SamplerParams* sp) {
+        if (sp != nullptr) {
+            bonus_sampling_ = *sp;
+            bonus_sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+            bonus_sampling_.allowed = nullptr;
+            bonus_sampling_on_ = true;
+        } else {
+            bonus_sampling_on_ = false;
+        }
+        if (next_) next_->set_bonus_sampling(sp);
     }
     /// Bind top-K draft distributions for the next sampled verify window (Traversal Verification / RRS).
     /// Consumed by the next sampled `run()` / `run_tree()` / `pl_finish()`; pass `(nullptr, 0)` to clear.
@@ -543,6 +559,8 @@ private:
         s.temperature = 0.0f;
         return s;
     }();   ///< greedy by default; per-request via set_sampling
+    strata::kernels::SamplerParams bonus_sampling_{};
+    bool bonus_sampling_on_ = false;
     const int32_t* hist_d_ = nullptr;   ///< penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling

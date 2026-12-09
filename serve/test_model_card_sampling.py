@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import (ByteTokenizer, MockEngine, Service, StrataEngine, asks_greedy,  # noqa: E402
+                          auto_base_sampling, custom_gguf_base_temp, effective_sampling_mode,
                           model_card_sampling, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +55,8 @@ class ModelCardSampling(unittest.TestCase):
     def tearDown(self):
         self.svc.model_arch = None
         self.svc.mtp_greedy = False
+        self.svc.sampling_mode = "card"
+        self.svc.custom_base_temp = None
 
     def keys(self, **body):
         body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, **body}
@@ -168,6 +171,103 @@ class GreedyCard(ModelCardSampling):
         svc = Service(MockEngine(tok, ["plain answer"]), tok, tpl)
         _, thinking, _ = svc.prepare([{"role": "user", "content": "hi"}], None, {}, max_new=16)
         self.assertFalse(thinking)
+
+
+class PhaseSpecialTokenizer(ByteTokenizer):
+    SPECIALS = ByteTokenizer.SPECIALS + [
+        "<think>", "</think>", "<tool_call>", "</tool_call>",
+        "<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>",
+        "<|end_message|>", "<|content_model_end_sampling|>",
+    ]
+
+
+class PhaseAndEdtAutoSampling(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = PhaseSpecialTokenizer()
+        cls.engine = Recording(cls.tok, "<think>\nhm\n</think>\n\nok", max_context=8192)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/test_chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        self.svc.model_arch = "qwen4exp"
+        self.svc.sampling_mode = "auto"
+        self.svc.custom_base_temp = None
+        self.svc.sampling_defaults = {}
+        self.svc.shared = {}
+        self.svc.mtp_greedy = False
+
+    def keys(self, **body):
+        body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, **body}
+        self.engine.sampling = {}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10).read()
+        return StrataEngine.sampling_keys(self.engine.sampling)
+
+    def test_auto_qwen4exp_emits_phase_and_edt_keys(self):
+        k = self.keys()
+        self.assertIn("temperature=0.6", k)
+        self.assertIn("think_temperature=0.9", k)
+        self.assertIn("tool_temperature=0.25", k)
+        self.assertIn("top_k=64", k)
+        self.assertIn("min_p=0.05", k)
+        self.assertNotIn(" top_p=", k)
+        self.assertIn("edt=1", k)
+        self.assertIn("edt_min=0.3", k)
+        self.assertIn("edt_max=0.8", k)
+        self.assertIn("phase_think_ids=", k)
+        self.assertIn("phase_ans_ids=", k)
+        self.assertIn("phase_tool_ids=", k)
+        self.assertIn("phase_end_ids=", k)
+
+    def test_auto_qwen35moe_scopes_presence_penalty_to_thinking(self):
+        self.svc.model_arch = "qwen35moe"
+        k = self.keys()
+        self.assertNotIn(" penalty_present=", k)
+        self.assertIn("think_penalty_present=1.5", k)
+        self.assertIn("penalty_last_n=64", k)
+
+    def test_auto_preserves_suzume_and_llmjp_and_mtp_greedy(self):
+        self.svc.model_arch = "suzume"
+        ks = self.keys()
+        self.assertIn("penalty_repeat=1.18", ks)
+        self.assertIn("no_repeat_ngram_size=3", ks)
+        self.assertIn("edt=1", ks)
+        self.svc.model_arch = None
+        self.assertEqual(self.keys(), "")
+        self.assertIsNone(custom_gguf_base_temp({"model_name": "llm-jp-4-8b", "gguf": "/tmp/x.gguf"}))
+        self.assertEqual(custom_gguf_base_temp({"model_name": "my-custom-7b", "gguf": "/tmp/x.gguf"}), 1.0)
+        self.svc.model_arch = "qwen35moe"
+        self.svc.mtp_greedy = True
+        self.assertEqual(self.keys(), "")
+
+    def test_explicit_scalar_temperature_fixes_all_phases(self):
+        k = self.keys(temperature=0.7)
+        self.assertIn("temperature=0.7", k)
+        self.assertNotIn("edt=1", k)
+        self.assertNotIn("think_temperature=", k)
+        self.assertNotIn("tool_temperature=", k)
+        self.assertEqual(self.keys(temperature=0), "")
+
+    def test_inkling_phase_ids_omit_shared_end_message(self):
+        ids = self.svc._phase_token_ids(None, inkling=True)
+        end_msg_id = self.tok.encode("<|end_message|>", parse_special=True)[0]
+        end_smp_id = self.tok.encode("<|content_model_end_sampling|>", parse_special=True)[0]
+        self.assertIn(end_smp_id, ids.get("phase_end_ids", []))
+        self.assertNotIn(end_msg_id, ids.get("phase_end_ids", []))
+
+    def test_effective_sampling_mode_precedence(self):
+        self.assertEqual(effective_sampling_mode({}, {}), "auto")
+        self.assertEqual(effective_sampling_mode({}, {"sampling_mode": "card"}), "card")
+        self.assertEqual(effective_sampling_mode({"sampling_mode": "greedy"}, {"sampling_mode": "card"}), "greedy")
+        self.assertEqual(auto_base_sampling("ornith", True)["thinking_temperature"], 0.54)
 
 
 if __name__ == "__main__":
