@@ -152,7 +152,7 @@ private:
     uint64_t budget_ = 0, max_bytes_ = 0, slot_bytes_ = 0, allocation_extra_ = 0;
     int resident_ = 0;
     int min_slots_ = 2, slot_count_ = 0;
-    bool streaming_ = false, allocation_measured_ = false;
+    bool streaming_ = false, allocation_measured_ = false, configured_ = false;
     Source source_ = Source::relay;
     uint64_t home_headroom_ = 0;            // the RAM a home leaves beside it (take_home)
     bool homes_full_ = false;               // a home was refused: the rest of this streaming go through the relay

@@ -186,6 +186,7 @@ void LayerStream::drop() {
     slot_bytes_ = 0;
     resident_ = 0;
     streaming_ = false;
+    configured_ = false;
     in_use_ = -1;
     for (int k = 0; k < 2; ++k) {
         if (relay_[k] != nullptr) gpu::free(relay_[k]);
@@ -238,9 +239,11 @@ void LayerStream::trim(uint64_t give) {
         if (l.resident) ++r;
     resident_ = r;
     streaming_ = r < (int) layers_.size();
+    configured_ = false;
 }
 
 void LayerStream::configure(uint64_t budget, gpu::Stream compute) {
+    const gpu::Stream prev_compute = compute_;
     compute_ = compute;
     if (copy_ == nullptr) copy_ = gpu::stream_create_copy();
     budget_ = budget;
@@ -327,6 +330,21 @@ void LayerStream::configure(uint64_t budget, gpu::Stream compute) {
         for (int i = 0; i < N; ++i)
             if (want_res[(size_t) i]) ++R;
     }
+    const uint64_t want_slot_bytes = slots > 0 ? slot_bytes : 0;
+    if (configured_ && prev_compute == compute && streaming_ == streaming && slot_count_ == slots &&
+        slot_bytes_ == want_slot_bytes && resident_ == R) {
+        bool same = true;
+        for (int i = 0; i < N; ++i) {
+            if (layers_[(size_t) i].resident != want_res[(size_t) i]) {
+                same = false;
+                break;
+            }
+        }
+        for (int k = 0; same && k < slots; ++k) {
+            if (slots_[k].d == nullptr || slots_[k].ready == nullptr || slots_[k].used == nullptr) same = false;
+        }
+        if (same) return;
+    }
     // what no longer fits goes; the slots come and go with streaming
     {
         std::unique_lock<std::mutex> l(mu_);
@@ -397,6 +415,7 @@ void LayerStream::configure(uint64_t budget, gpu::Stream compute) {
     }
     resident_ = R;
     streaming_ = streaming;
+    configured_ = true;
     if (streaming) {
         size_t vfree = 0, vtotal = 0;
         gpu::mem_info(&vfree, &vtotal);
@@ -466,6 +485,17 @@ void LayerStream::start_homes() {
     // needed each home is also populated here while the resident layers compute so streamed passes are pure DMA from
     // step 0 onward.
     if (source_ == Source::relay || (source_ == Source::file && !prepare_)) return;
+    bool any_missing = false;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        for (const Layer& l : layers_) {
+            if (!l.resident && l.home == nullptr) {
+                any_missing = true;
+                break;
+            }
+        }
+    }
+    if (!any_missing) return;
     homes_full_ = false;
     {
         std::lock_guard<std::mutex> g(mu_);
