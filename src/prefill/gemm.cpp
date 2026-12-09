@@ -729,6 +729,30 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                 bool accumulate) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+    // Skinny BF16 outputs (N <= 64, e.g. ssm_alpha/beta and hc_inject) on Intel GPUs bypass oneMKL / oneDNN and run
+    // on XeStrata's own fixed-order kernels (xmx_gemm when aligned, else gemm_rows): oneMKL's split-K accumulation
+    // varies from launch to launch on these shapes and flips greedy/GDN runs (upstream 0f3ae296b).
+    // XESTRATA_SYCL_BF16_DET / STRATA_SYCL_BF16_DET: 0 = library/auto, 1 = Intel N <= 64 (default), 2 = all GPUs/N.
+    static const int det_mode = [] {
+        const char* v = strata::env_get("SYCL_BF16_DET");
+        return v == nullptr || v[0] == '\0' ? 1 : (int) std::strtol(v, nullptr, 10);
+    }();
+    if (det_mode == 2) {
+        training_gemm("bf16", "own", T, N, K);
+        strata::kernels::gemm_rows(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
+        return;
+    }
+    if (det_mode != 0 && N <= 64) {
+        const auto be = core::Runtime::get().stream(stream_).get_device().get_backend();
+        if (be != sycl::backend::ext_oneapi_cuda && be != sycl::backend::ext_oneapi_hip) {
+            training_gemm("bf16", "own", T, N, K);
+            if (strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy))
+                strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
+            else
+                strata::kernels::gemm_rows(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
+            return;
+        }
+    }
     if (!accumulate && bf16_through_f16(X, W, Y, T, N, K, ldy)) {
         training_gemm("bf16", "converted-f16", T, N, K);
         return;

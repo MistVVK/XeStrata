@@ -1569,15 +1569,15 @@
   },
   "LLM_FP8": {
    "reads": [
-    "src/prefill/gemm.cpp:1584"
+    "src/prefill/gemm.cpp:1608"
    ]
   },
   "LLM_W8A8": {
    "reads": [
-    "src/prefill/gemm.cpp:1335",
-    "src/prefill/gemm.cpp:1456",
-    "src/prefill/gemm.cpp:1590",
-    "src/prefill/gemm.cpp:1620"
+    "src/prefill/gemm.cpp:1359",
+    "src/prefill/gemm.cpp:1480",
+    "src/prefill/gemm.cpp:1614",
+    "src/prefill/gemm.cpp:1644"
    ]
   },
   "LLVM_BIN": {
@@ -3174,6 +3174,11 @@
     "src/kernels/xe/dp4a_gemm.cpp:125"
    ]
   },
+  "SYCL_BF16_DET": {
+   "reads": [
+    "src/prefill/gemm.cpp:737"
+   ]
+  },
   "TAIL_SKIP_MAX_CACHED": {
    "reads": [
     "src/program/generate.cpp:10761"
@@ -3462,7 +3467,7 @@
   },
   "W8_FUSED": {
    "reads": [
-    "src/prefill/gemm.cpp:1239"
+    "src/prefill/gemm.cpp:1263"
    ]
   },
   "WATCHDOG_IO_S": {
