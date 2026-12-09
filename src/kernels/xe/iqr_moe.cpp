@@ -920,7 +920,7 @@ struct MoeGatherActKernel {
 // 2. Direct Decode Split-K 0-LUT DP4a MoE GEMV (T = 1..16)
 // ============================================================================
 
-template<int B, bool ROW_F32, int KW, int SG>
+template<int B, bool ROW_F32, int KW, int SG, bool M24>
 struct IqrMoeDirectMadKernel {
     static constexpr int kWg = KW * SG;
     static constexpr int kVlanesPerLane = 32 / SG;
@@ -1013,43 +1013,56 @@ struct IqrMoeDirectMadKernel {
 #pragma unroll
                     for (int e4 = 0; e4 < 4; ++e4) xs_rep[e4] = splat_byte(xv, static_cast<uint32_t>(e4));
 
-                    dispatch_mad24(a24, [&](auto mad24_tag) {
-                        constexpr bool kM24 = decltype(mad24_tag)::value;
 #pragma unroll
-                        for (int q = 0; q < 16; ++q) {
-                            const int r_loc = 15 - q;
-                            int d = -xsum;
+                    for (int q = 0; q < 16; ++q) {
+                        const int r_loc = 15 - q;
+                        int d = -xsum;
 #pragma unroll
-                            for (int e4 = 0; e4 < 4; ++e4) {
-                                const uint32_t h =
-                                    mad_hash_t<kM24>(trellis_state_fast<B>(cw, mw, q, e4, st_mask), a24, mb);
-                                d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
-                            }
-                            const float sc =
-                                ROW_F32 ? cf_as
-                                        : (eval_fold_scale_dyn(c, row0 + static_cast<uint32_t>(r_loc), kb) * as);
-                            acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
+                        for (int e4 = 0; e4 < 4; ++e4) {
+                            const uint32_t h = mad_hash_t<M24>(trellis_state_fast<B>(cw, mw, q, e4, st_mask), a24, mb);
+                            d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
                         }
-                    });
+                        const float sc =
+                            ROW_F32 ? cf_as : (eval_fold_scale_dyn(c, row0 + static_cast<uint32_t>(r_loc), kb) * as);
+                        acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
+                    }
                     cur[vl] = nxt[vl];
                 }
             }
 
             const float rv = reduce16_rows<SG>(sg, lane, acc);
-            if constexpr (SG == 32) {
-                if ((lane & 1) == 0) s_red[static_cast<size_t>(wave) * 16u + static_cast<size_t>(lane >> 1)] = rv;
+            if constexpr (KW == 1) {
+                if constexpr (SG == 32) {
+                    if ((lane & 1) == 0) {
+                        const uint32_t r = row0 + static_cast<uint32_t>(lane >> 1);
+                        const float rs = ROW_F32 ? eval_row_scale<static_cast<int>(ScaleKind::RowF32)>(c, r) : 1.0f;
+                        store_val(y_f32, y_bf16, ldy, slot, r, rv * rs);
+                    }
+                } else {
+                    const uint32_t r = row0 + static_cast<uint32_t>(lane);
+                    const float rs = ROW_F32 ? eval_row_scale<static_cast<int>(ScaleKind::RowF32)>(c, r) : 1.0f;
+                    store_val(y_f32, y_bf16, ldy, slot, r, rv * rs);
+                }
             } else {
-                s_red[static_cast<size_t>(wave) * 16u + static_cast<size_t>(lane)] = rv;
-            }
-            sycl::group_barrier(it.get_group());
+                if constexpr (SG == 32) {
+                    if ((lane & 1) == 0) {
+                        s_red[static_cast<size_t>(wave) * 16u + static_cast<size_t>(lane >> 1)] = rv;
+                    }
+                } else {
+                    s_red[static_cast<size_t>(wave) * 16u + static_cast<size_t>(lane)] = rv;
+                }
+                sycl::group_barrier(it.get_group());
 
-            if (tid < 16) {
-                float sum = 0.0f;
+                if (tid < 16) {
+                    float sum = 0.0f;
 #pragma unroll
-                for (int wv = 0; wv < KW; ++wv) sum += s_red[static_cast<size_t>(wv) * 16u + static_cast<size_t>(tid)];
-                const uint32_t r = row0 + static_cast<uint32_t>(tid);
-                if constexpr (ROW_F32) sum *= eval_row_scale<static_cast<int>(ScaleKind::RowF32)>(c, r);
-                store_val(y_f32, y_bf16, ldy, slot, r, sum);
+                    for (int wv = 0; wv < KW; ++wv) {
+                        sum += s_red[static_cast<size_t>(wv) * 16u + static_cast<size_t>(tid)];
+                    }
+                    const uint32_t r = row0 + static_cast<uint32_t>(tid);
+                    if constexpr (ROW_F32) sum *= eval_row_scale<static_cast<int>(ScaleKind::RowF32)>(c, r);
+                    store_val(y_f32, y_bf16, ldy, slot, r, sum);
+                }
             }
         }
     }
@@ -7981,13 +7994,14 @@ void validate_weights(const MoeExpertWeights& w, const char* what) {
     }
 }
 
-template<int B, bool ROW_F32, int SG>
+template<int B, bool ROW_F32, int KW, int SG, bool M24>
 sycl::event submit_direct_mad(sycl::queue& q, const MoeWeightsDev& w, const int8_t* xq, const float* xs,
                               const int32_t* expert_ids, float* y_f32, uint16_t* y_bf16, int64_t ldy, uint32_t n_slots,
                               uint32_t top_k, bool a_sorted, bool zero_missing) {
-    using K_t = IqrMoeDirectMadKernel<B, ROW_F32, 4, SG>;
+    using K_t = IqrMoeDirectMadKernel<B, ROW_F32, KW, SG, M24>;
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> s_red(sycl::range<1>(size_t{4} * size_t{16}), h);
+        const size_t red_n = (KW > 1) ? (static_cast<size_t>(KW) * 16u) : 1u;
+        sycl::local_accessor<float, 1> s_red(sycl::range<1>(red_n), h);
         const size_t groups = static_cast<size_t>(n_slots) * static_cast<size_t>(w.N / 16u);
         h.parallel_for(
             sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
@@ -8001,16 +8015,40 @@ sycl::event dispatch_direct_mad(sycl::queue& q, const MoeWeightsDev& w, const in
                                 uint32_t n_slots, uint32_t top_k, bool a_sorted, bool zero_missing) {
     const int sg = pick_gemv_sg(q.get_device());
     const bool rf32 = (w.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32));
+    const bool m24_host = ((w.mad_a24 >> 24) == 0u) || (sg == 16);
+    const size_t total_tiles = static_cast<size_t>(n_slots) * static_cast<size_t>(w.N / 16u);
+    auto pick_kw = [&](auto rf32_tag, auto sg_tag, auto m24_tag) -> sycl::event {
+        constexpr bool kRf = decltype(rf32_tag)::value;
+        constexpr int kSg = decltype(sg_tag)::value;
+        constexpr bool kM24 = decltype(m24_tag)::value;
+        // For shallow K (nkb <= 4) or saturated multi-token grids (total_tiles >= 1024), KW=1 eliminates SLM
+        // reductions/barriers and keeps cur/nxt prefetch active; T=1 gate_up grids (total_tiles >= 512) favor KW=2.
+        if constexpr (kSg == 32 && kM24) {
+            if ((w.nkb <= 4u && total_tiles >= 512u) || total_tiles >= 1024u) {
+                return submit_direct_mad<B, kRf, 1, kSg, kM24>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots,
+                                                               top_k, a_sorted, zero_missing);
+            }
+            if (total_tiles >= 512u) {
+                return submit_direct_mad<B, kRf, 2, kSg, kM24>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots,
+                                                               top_k, a_sorted, zero_missing);
+            }
+        }
+        return submit_direct_mad<B, kRf, 4, kSg, kM24>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
+                                                       a_sorted, zero_missing);
+    };
+    auto pick_m24 = [&](auto rf32_tag, auto sg_tag) -> sycl::event {
+        constexpr bool kRf = decltype(rf32_tag)::value;
+        constexpr int kSg = decltype(sg_tag)::value;
+        if (m24_host || kSg == 16) return pick_kw(rf32_tag, sg_tag, std::true_type{});
+        return submit_direct_mad<B, kRf, 4, kSg, false>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
+                                                        a_sorted, zero_missing);
+    };
     if (sg == 16) {
-        return rf32 ? submit_direct_mad<B, true, 16>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                                     a_sorted, zero_missing)
-                    : submit_direct_mad<B, false, 16>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                                      a_sorted, zero_missing);
+        return rf32 ? pick_m24(std::true_type{}, std::integral_constant<int, 16>{})
+                    : pick_m24(std::false_type{}, std::integral_constant<int, 16>{});
     }
-    return rf32 ? submit_direct_mad<B, true, 32>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k, a_sorted,
-                                                 zero_missing)
-                : submit_direct_mad<B, false, 32>(q, w, xq, xs, expert_ids, y_f32, y_bf16, ldy, n_slots, top_k,
-                                                  a_sorted, zero_missing);
+    return rf32 ? pick_m24(std::true_type{}, std::integral_constant<int, 32>{})
+                : pick_m24(std::false_type{}, std::integral_constant<int, 32>{});
 }
 
 template<int B, int KIND_V>
