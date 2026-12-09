@@ -1663,7 +1663,7 @@ struct Df2Q8MmaKernel {
                     }
                     if constexpr (RT > 1) {
                         sycl::group_barrier(sg);
-                    } else if (bi0 + kSubB < bi_end) {
+                    } else if (bi0 + kSubB < bi_end || (!USE_SLM_A && st + 1 < steps)) {
                         sycl::group_barrier(sg);
                     }
                 }
@@ -1695,9 +1695,8 @@ struct Df2Q8MmaKernel {
 #endif
             }
         } else {
-            if constexpr (USE_SLM_A) {
-                sycl::group_barrier(grp);
-            }
+            // s_red aliases sm_base (wave 0's s_w_sg even when !USE_SLM_A), so all waves must finish reading s_w_sg.
+            sycl::group_barrier(grp);
             float* s_red = reinterpret_cast<float*>(sm_base.get());
             for (int rt = 0; rt < RT; ++rt) {
 #if defined(__GFX12__)
