@@ -911,6 +911,7 @@ void PH3ImageDit::drop_activations() {
     cap_T_ = 0;
     x_bf16_ = q16_ = k16_ = v16_ = o16_ = h16_ = h16_rot_ = nullptr;
     rs_ = y_buf_ = cos_dev_ = sin_dev_ = mod_dev_ = nullptr;
+    mod_dev_floats_ = 0;
     mod_idx_dev_ = nullptr;
     w8_unpack_ = nullptr;
     w8_unpack_bytes_ = 0;
@@ -939,7 +940,8 @@ uint64_t PH3ImageDit::scratch_bytes(int64_t T) const {
     b += static_cast<uint64_t>(nb * 2 * kInter) * 4u;              // y_buf_ (max 28672)
     b += static_cast<uint64_t>(2 * T * (kHeadDim / 2)) * 4u;       // cos_dev_, sin_dev_
     b += static_cast<uint64_t>(T) * 4u;                            // mod_idx_dev_
-    b += static_cast<uint64_t>(int64_t{9} * 6 * kHidden) * 4u;     // mod_dev_ (up to 3 unique_t x 3 modalities)
+    b += static_cast<uint64_t>(std::max<size_t>(blocks_.size(), 1u)) * uint64_t{3} * 6u *
+         static_cast<uint64_t>(kHidden) * 4u;                      // mod_dev_ (all blocks' AdaLN tables)
     const bool fused_w4a8 = !dry_ && s_ != nullptr && w8_usable_ && has_w4a8_ && loras_.bytes() == 0 &&
                             comfy_w4a8_fused_usable(s_) && kernels::i8_gemm_ok(s_);
     if (w8_usable_) {
@@ -1006,7 +1008,11 @@ void PH3ImageDit::ensure_activations(int64_t T) {
     cos_dev_ = alloc<float>(act_allocs_, T * (kHeadDim / 2), what);
     sin_dev_ = alloc<float>(act_allocs_, T * (kHeadDim / 2), what);
     mod_idx_dev_ = alloc<int32_t>(act_allocs_, T, what);
-    mod_dev_ = alloc<float>(act_allocs_, int64_t{9} * 6 * kHidden, what);
+    const int64_t init_mod_floats =
+        std::max<int64_t>(int64_t{9} * 6 * kHidden,
+                          static_cast<int64_t>(std::max<size_t>(blocks_.size(), 1u)) * 3 * 6 * kHidden);
+    mod_dev_ = alloc<float>(act_allocs_, init_mod_floats, what);
+    mod_dev_floats_ = static_cast<size_t>(init_mod_floats);
     if (w8_usable_) {
         const int64_t i8_bytes = nb * kInter + 2 * nb * 4;
         x8_buf_ = alloc<int8_t>(act_allocs_, i8_bytes, what);
@@ -1675,6 +1681,18 @@ void PH3ImageDit::step(const float* video_latent, int64_t lat_h, int64_t lat_w, 
             mod_all_host = mod_host_fallback_.data();
         }
         eval_adaln_all_blocks(unique_t, mod_all_host, layer_mod_floats);
+        // Upload all 50 blocks' AdaLN tables once before the block loop so no per-block H2D copies sit on the
+        // compute stream s_ (per-block H2D on s_ head-of-line blocks single-CE GPUs and prevents LayerStream
+        // prefetch on copy_ from overlapping with resident compute).
+        const size_t total_mod_floats = blocks_.size() * static_cast<size_t>(layer_mod_floats);
+        if (mod_dev_floats_ < total_mod_floats) {
+            gpu::stream_sync(s_);
+            release(act_allocs_, mod_dev_);
+            mod_dev_ = alloc<float>(act_allocs_, static_cast<int64_t>(total_mod_floats),
+                                    "image engine (P-H3-Image DiT act)");
+            mod_dev_floats_ = total_mod_floats;
+        }
+        gpu::copy_async(mod_dev_, mod_all_host, total_mod_bytes, s_, "adaln", -1);
     }
 
     // 50 Transformer blocks with LayerStream + fused W8A8 & wide banded QKV / O / MLP
@@ -1698,10 +1716,7 @@ void PH3ImageDit::step(const float* video_latent, int64_t lat_h, int64_t lat_w, 
 
     for (int i = 0; i < static_cast<int>(blocks_.size()); ++i) {
         const Block& blk = blocks_[static_cast<size_t>(i)];
-        if (mod_all_host != nullptr) {
-            gpu::copy_async(mod_dev_, mod_all_host + static_cast<int64_t>(i) * layer_mod_floats, layer_mod_bytes, s_,
-                            "adaln", i);
-        }
+        const float* mod_i = mod_dev_ + static_cast<int64_t>(i) * layer_mod_floats;
 
         const uint8_t* bdev = blocks_stream_.begin(i);
         const auto* n1_d = reinterpret_cast<const float*>(bdev + blk.off_n1);
@@ -1722,13 +1737,13 @@ void PH3ImageDit::step(const float* video_latent, int64_t lat_h, int64_t lat_w, 
             if (fuse_qkv) {
                 float* sx = next_sx();
                 kernels::rows_i8_of(
-                    RmsModTaggedI8{x_bf16_ + r0 * kHidden, n1_d, mod_dev_, mod_idx_dev_ + r0, kHidden, 0, kEps}, nb,
+                    RmsModTaggedI8{x_bf16_ + r0 * kHidden, n1_d, mod_i, mod_idx_dev_ + r0, kHidden, 0, kEps}, nb,
                     kHidden, x8_buf_, sx, s_);
                 qkv_out = run_mat(blk.qkv, bdev, nullptr, nullptr, y_buf_, nb, false, r0 == 0, /*defer=*/true,
                                   w8_unpack_, w16_unpack_, sx);
             } else {
                 dit_rows::rows16(
-                    RmsModTagged{x_bf16_ + r0 * kHidden, n1_d, mod_dev_, mod_idx_dev_ + r0, kHidden, 0, kEps}, nb,
+                    RmsModTagged{x_bf16_ + r0 * kHidden, n1_d, mod_i, mod_idx_dev_ + r0, kHidden, 0, kEps}, nb,
                     kHidden, h16_, rs_, s_);
                 qkv_out = run_mat(blk.qkv, bdev, h16_, rs_, y_buf_, nb, false, r0 == 0, /*defer=*/true, w8_unpack_,
                                   w16_unpack_);
@@ -1763,7 +1778,7 @@ void PH3ImageDit::step(const float* video_latent, int64_t lat_h, int64_t lat_w, 
                 o_out = run_mat(blk.out, bdev, o16_ + r0 * kInner, nullptr, y_buf_, nb, false, r0 == 0, /*defer=*/true,
                                 w8_unpack_, w16_unpack_);
             }
-            gate_add_tagged(x_bf16_ + r0 * kHidden, o_out, mod_dev_, mod_idx_dev_ + r0, nb, kHidden, 2, s_);
+            gate_add_tagged(x_bf16_ + r0 * kHidden, o_out, mod_i, mod_idx_dev_ + r0, nb, kHidden, 2, s_);
         }
 
         // Banded SwiGLU MLP + gate_mlp residual (FC1 unpacks once into w8_unpack_, FC2 once into w8_unpack_2_)
@@ -1776,13 +1791,13 @@ void PH3ImageDit::step(const float* video_latent, int64_t lat_h, int64_t lat_w, 
             if (fuse_fc1) {
                 float* sx1 = next_sx();
                 kernels::rows_i8_of(
-                    RmsModTaggedI8{x_bf16_ + r0 * kHidden, n2_d, mod_dev_, mod_idx_dev_ + r0, kHidden, 3, kEps}, nb,
+                    RmsModTaggedI8{x_bf16_ + r0 * kHidden, n2_d, mod_i, mod_idx_dev_ + r0, kHidden, 3, kEps}, nb,
                     kHidden, x8_buf_, sx1, s_);
                 fc1_out = run_mat(blk.fc1, bdev, nullptr, nullptr, y_buf_, nb, false, r0 == 0, /*defer=*/true,
                                   w8_unpack_, w16_unpack_, sx1);
             } else {
                 dit_rows::rows16(
-                    RmsModTagged{x_bf16_ + r0 * kHidden, n2_d, mod_dev_, mod_idx_dev_ + r0, kHidden, 3, kEps}, nb,
+                    RmsModTagged{x_bf16_ + r0 * kHidden, n2_d, mod_i, mod_idx_dev_ + r0, kHidden, 3, kEps}, nb,
                     kHidden, h16_, rs_, s_);
                 fc1_out = run_mat(blk.fc1, bdev, h16_, rs_, y_buf_, nb, false, r0 == 0, /*defer=*/true, w8_unpack_,
                                   w16_unpack_);
@@ -1801,7 +1816,7 @@ void PH3ImageDit::step(const float* video_latent, int64_t lat_h, int64_t lat_w, 
                 fc2_out = run_mat(blk.fc2, bdev, h16_, rs_, y_buf_, nb, false, fc2_unpack, /*defer=*/true, fc2_w8,
                                   fc2_w16);
             }
-            gate_add_tagged(x_bf16_ + r0 * kHidden, fc2_out, mod_dev_, mod_idx_dev_ + r0, nb, kHidden, 5, s_);
+            gate_add_tagged(x_bf16_ + r0 * kHidden, fc2_out, mod_i, mod_idx_dev_ + r0, nb, kHidden, 5, s_);
         }
         blocks_stream_.end(i);
     }

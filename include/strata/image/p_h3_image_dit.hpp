@@ -201,7 +201,8 @@ private:
     float* cos_dev_ = nullptr;           // [T][64] FP32
     float* sin_dev_ = nullptr;           // [T][64] FP32
     int32_t* mod_idx_dev_ = nullptr;     // [T] I32
-    float* mod_dev_ = nullptr;           // [6 * 6 * 5376] F32 (up to 2 timesteps * 3 modalities * 6 params)
+    float* mod_dev_ = nullptr;           // [blocks * unique_t * 3 * 6 * 5376] F32 (all blocks uploaded once per step)
+    size_t mod_dev_floats_ = 0;
     int8_t* w8_unpack_ = nullptr;        // INT8 unpack / striped scratch (112 MiB fused-capable, else 154 MiB)
     size_t w8_unpack_bytes_ = 0;
     int8_t* w8_unpack_2_ = nullptr;      // [5376 * 14336] INT8 (77 MiB, multi-band non-fused only)
