@@ -2904,16 +2904,13 @@ void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, co
     const int64_t ld0 = ldy0 > 0 ? ldy0 : w0.rows;
     const int64_t ld1 = ldy1 > 0 ? ldy1 : w1.rows;
     const bool compat = (w0.cols == w1.cols) && (w0.form.rotated == w1.form.rotated) &&
-                        (w0.form.has_256_group() == w1.form.has_256_group()) && ((w0.rows % 128) == 0);
+                        (w0.form.has_256_group() == w1.form.has_256_group()) && ((w0.rows % 16) == 0);
     if (compat) {
-        const int min_mma_m = (w0.form.kind == Kind::TrellisMad || w1.form.kind == Kind::TrellisMad) ? 4 : 2;
-        if (M >= min_mma_m) {
-            auto& q = queue_for(stream);
-            sycl::event ev;
-            if (iqr_mma_gemm_pair(q, w0, w1, xq, xs, M, y0, ld0, out_kind0, y1, ld1, out_kind1, stream, ev)) {
-                finish_launch(stream, ev, "iqr_mma_gemm_pair");
-                return;
-            }
+        auto& q = queue_for(stream);
+        sycl::event ev;
+        if (iqr_mma_gemm_pair(q, w0, w1, xq, xs, M, y0, ld0, out_kind0, y1, ld1, out_kind1, stream, ev)) {
+            finish_launch(stream, ev, "iqr_mma_gemm_pair");
+            return;
         }
     }
     auto run_one = [&](const WeightDev& w, void* y, int64_t ld, int out_kind) {
