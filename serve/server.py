@@ -8671,21 +8671,28 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
                                      if decoded and decode_ms and decode_ms > 0 else None),
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported
             # them
+            **({"wrap_up_ms": round(float(last["wrap_up_ms"]), 1)} if last.get("wrap_up_ms") is not None else {}),
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
 
 
 def request_stats(segments: list[dict]) -> dict:
-    """Keep input/cache accounting at the original API boundary and total native work across continuations."""
+    """Keep input/cache/prompt_ms accounting at the original API boundary and total native work across continuations."""
     if not segments:
         return {}
     result = dict(segments[-1])
-    for key in ("reused", "prompt_read"):
+    for key in ("reused", "prompt_read", "prompt_ms"):
         if key in segments[0]:
             result[key] = segments[0][key]
         else:
             result.pop(key, None)
-    for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted",
+    # #102: continuation prompt reads (e.g. thinking-budget wrap-up) are reported separately so prompt_ms stays the
+    # original prompt read and prompt_per_second stays matched to prompt_n.
+    if len(segments) > 1 and any(segment.get("prompt_ms") is not None for segment in segments[1:]):
+        result["wrap_up_ms"] = sum(segment.get("prompt_ms") or 0.0 for segment in segments[1:])
+    else:
+        result.pop("wrap_up_ms", None)
+    for key in ("decode_ms", "generated", "drafts_offered", "drafts_accepted",
                 "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb"):
         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
             result[key] = None        # a leg whose figure the engine never reported: the total is not known either
@@ -8698,6 +8705,9 @@ def prefill_leg_stats(earlier: list[dict], last: dict, prompt_tokens: int) -> di
     """Total yielded prompt reads once, retaining only reuse from before this API request (upstream #5318)."""
     legs = [*earlier, last]
     total = request_stats(legs)
+    if any(leg.get("prompt_ms") is not None for leg in legs):
+        total["prompt_ms"] = sum(leg.get("prompt_ms") or 0.0 for leg in legs)
+    total.pop("wrap_up_ms", None)
     if all(leg.get("prompt_read") is not None for leg in legs):
         fresh = max(0, prompt_tokens - int(total.get("reused") or 0))
         total["prompt_read"] = min(fresh, sum(int(leg["prompt_read"]) for leg in legs))
