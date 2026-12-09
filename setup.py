@@ -10656,7 +10656,7 @@ def saved_ple_io(cfg_path: Path) -> str | None:
     return v if v in ("direct", "ram") else None
 
 
-def ple_io_auto(ple: Path, model: str, ram: float, low_ram: bool) -> bool:
+def ple_io_auto(ple: Path, model: str, ram: float, low_ram: bool, family: str | None = None) -> bool:
     """Whether setup keeps the n-gram table in RAM by itself (--ple-io ram), saying why; False: the engine chooses
     (auto: it measures direct against mmap, and locks the table in RAM itself where XESTRATA_PLE_AUTO_RAM asks it)."""
     if str(ROOT / "tools") not in sys.path:
@@ -10668,10 +10668,11 @@ def ple_io_auto(ple: Path, model: str, ram: float, low_ram: bool) -> bool:
         size = getattr(tensor, "expected_bytes", lambda: None)()
         return size / 1e9 if size else 28.8
 
+    ram_need = model_spec(model, family)["ram_gb"]
     disk = rotational_disk(ple)                        # upstream #605
     if disk:
         gb = table_gb()
-        if ram >= MODELS[model]["ram_gb"] + gb + 4:
+        if ram >= ram_need + gb + 4:
             ok(f"the model is on a rotational disk ({disk}): its {gb:.0f} GB n-gram table is kept in RAM "
                "(--ple-io ram) - read from the disk at random, it can stall prompts for minutes")
             return True
@@ -10687,7 +10688,7 @@ def ple_io_auto(ple: Path, model: str, ram: float, low_ram: bool) -> bool:
     # Measured on Linux only (Windows locks pages otherwise, WSL pins little), and only with 16 GB to spare beyond the
     # model's own need: a smaller PC keeps reading from the SSD.
     gb = table_gb()
-    if ram >= MODELS[model]["ram_gb"] + gb + 16:
+    if ram >= ram_need + gb + 16:
         ok(f"{ram:.0f} GB of RAM: the {gb:.0f} GB n-gram table is kept in RAM (--ple-io ram), so a new prompt does not "
            "wait for its rows from the SSD; --ple-io direct reads it from the SSD instead")
         return True
@@ -10984,10 +10985,12 @@ def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_
         else:
             cfg.pop("ple_io", None)
             if ple_io == "auto":                       # setup's own choice again, from the RAM and the disk
-                model = choices_from_config(cfg_path)["model"]
+                saved = choices_from_config(cfg_path)
+                model, family = saved["model"], saved.get("family")
                 low_ram = "--resident-experts" in args or "--mmap-experts" in args
-                use_ram = model in MODELS and \
-                    ple_io_auto(Path(args[args.index("--ple-gguf") + 1]), model, usable_ram_gb(), low_ram)
+                has_spec = (family in FAMILIES and model in FAMILIES[family].get("models", ())) or model in MODELS
+                use_ram = has_spec and \
+                    ple_io_auto(Path(args[args.index("--ple-gguf") + 1]), model, usable_ram_gb(), low_ram, family)
                 set_ple_io(args, "ram" if use_ram else None)
             else:
                 cfg["ple_io"] = ple_io
@@ -13388,8 +13391,9 @@ def main() -> int:
                     help="the model's version: the original, or whose changed copy (default: the original)")
     ap.add_argument("--quantizer", choices=list(QUANTIZERS),
                     help="whose quantization of that version (default: the first setup lists)")
+    family_models = [m for f in FAMILIES.values() for m in f.get("models", ())]
     plain_models = [m for f in PLAIN_FAMILIES.values() for m in f["models"]]
-    models = list(dict.fromkeys([*MODELS, *plain_models, *EDGE0_MODELS, "image-only"]))
+    models = list(dict.fromkeys([*MODELS, *family_models, *plain_models, *EDGE0_MODELS, "image-only"]))
     ap.add_argument("--model", metavar="{" + ",".join(models) + ",custom-NAME}",
                     help="the size; custom-NAME: a model installed with --gguf --name NAME")
     ap.add_argument("--context", type=int)
@@ -14519,7 +14523,7 @@ def main() -> int:
     if ple_io != "auto":
         set_ple_io(args, ple_io)
         ok(f"the n-gram table: --ple-io {ple_io}, as chosen (--ple-io auto lets setup choose)")
-    elif ple_io_auto(ple, model, ram, low_ram):
+    elif ple_io_auto(ple, model, ram, low_ram, family):
         set_ple_io(args, "ram")
     # KV streaming: from 64K up the whole KV cache lives in RAM and only the part the attention reads (32K positions
     # per layer) stays in VRAM; the VRAM it frees holds more experts (+6% at 128K, +23% at 262K with Q2_0). It
