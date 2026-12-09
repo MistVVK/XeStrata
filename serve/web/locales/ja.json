@@ -60,7 +60,7 @@
   "about.cfgEffort": "既定でない思考の強さを置く場所: 先頭（既定）か末尾（変えてもキャッシュが残ります）",
   "about.cfgScript": "指定のないリクエストの回答に他言語の文字が混ざるのを抑える: auto（回答冒頭から CJK 本文を検出してソフト抑制のみ、ハード禁止なし）、ja、en（英語など: CJKV なし）、ko、zh-cn、zh-tw、off（そのまま）",
   "about.cfgScriptSoft": "CJK（ja/ko/zh-cn/zh-tw）回答の英語・中国語熟語混在抑制の強度（コードブロック内は自動免除）: strong-dic（ja 既定）、strong-strict-dic / strong-strict（ja 専用）、strong（ko/zh 既定）、mild、off",
-  "about.cfgContextCompress": "指定のない API 要求の大きなツール出力を圧縮する（BETA）: lossless、tool、off",
+  "about.cfgContextCompress": "指定のない API 要求の大きなツール出力を圧縮する（BETA）: auto（コンテキストの 75% を超えたツール出力を圧縮）、lossless、tool、off",
   "about.cfgAliases": "server が一覧に出して答える、ほかのモデル名（カンマ区切り）",
   "about.cfgIdle": "要求がこの秒数ないとモデルを外す（0 か空なら外さない）",
   "about.cfgLazy": "モデルを読み込まずに起動し、最初の要求で読み込む（文章だけ）",
@@ -225,9 +225,7 @@
   "chat.stopped": "停止しました",
   "chat.stoppedLower": "停止",
   "chat.tokens": "{n} トークン",
-  "chat.toolCalls": {
-    "other": "ツール呼び出し {n} 回"
-  },
+  "chat.toolCalls": {"other": "ツール呼び出し {n} 回"},
   "chat.toolLimit": "ツールのラウンド上限 {n} 回に到達 (mcp.max_rounds)",
   "chat.untitled": "新しいチャット",
   "chat.you": "あなた",
@@ -310,7 +308,7 @@
   "drawer.compressOff": "オフ",
   "drawer.compressLossless": "可逆圧縮（BETA）",
   "drawer.compressTool": "ツール出力圧縮（BETA）",
-  "drawer.compressNote": "オプトイン BETA: 可逆圧縮は ANSI コード除去・連続行の畳み込み・JSON コンパクト化を行います。ツール出力圧縮は加えて長いログ・diff・長文ツール出力を圧縮します（ファイルの読み書きツールは対象外）。結果ごとに決定的で、KV キャッシュの再利用を保ちます。",
+  "drawer.compressNote": "オプトイン BETA: 自動はコンテキストの先頭 75% をそのまま維持し、それ以降のツール出力を圧縮します。可逆圧縮は ANSI コードの除去、連続行の畳み込み、JSON のコンパクト化を行います。ツール出力圧縮では大きなログ、diff、長大な出力も切り詰めます（ファイル読み書きツールは除外）。決定論的に処理されるため、KV キャッシュのプレフィックスは再利用可能なまま維持されます。",
   "drawer.max": "最大",
   "drawer.maxTokens": "最大トークン数",
   "drawer.maxTokensNote": "空欄 = 最後まで",
@@ -393,21 +391,15 @@
   "hist.editAnswerTitle": "回答の文章を直します。リクエストは送られません。",
   "hist.editLabel": "回答を編集",
   "hist.editNote": "回答のこれまでの思考とツール呼び出しは削除されます。リクエストは送られません。",
-  "hist.editRemoves": {
-    "other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"
-  },
+  "hist.editRemoves": {"other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"},
   "hist.edited": "編集済み",
-  "hist.editedHidden": {
-    "other": "回答を編集しました。{n} 件のメッセージを非表示"
-  },
+  "hist.editedHidden": {"other": "回答を編集しました。{n} 件のメッセージを非表示"},
   "hist.editedOnly": "回答を編集しました",
   "hist.empty": "回答が空です",
   "hist.emptyText": "保存する前に何か入力してください。",
   "hist.finishFirst": "先に開いているものを終えてください",
   "hist.finishFirstText": "保存するか、キャンセルを押してください。",
-  "hist.hidden": {
-    "other": "{n} 件のメッセージを非表示"
-  },
+  "hist.hidden": {"other": "{n} 件のメッセージを非表示"},
   "hist.lostText": "このブラウザーには名前だけが残り、内容は残っていません。新しいチャットを始めて、もう一度添付してください。",
   "hist.lostText2": "このブラウザーには名前だけが残り、内容は残っていません。もう一度添付してください。",
   "hist.lostTitle": "添付をもう一度追加してください",
@@ -658,12 +650,8 @@
   "img.promptLabel": "プロンプト",
   "img.quality": "品質",
   "img.qualityLabel": "品質、0〜100",
-  "img.refs": {
-    "other": "参照 {n} 枚"
-  },
-  "img.rowCount": {
-    "other": "{n} 枚"
-  },
+  "img.refs": {"other": "参照 {n} 枚"},
+  "img.rowCount": {"other": "{n} 枚"},
   "img.rowEdit": "編集 {size}",
   "img.rowImage": "画像 {size}",
   "img.sampler": "サンプラー",
@@ -698,9 +686,7 @@
   "img.enhanceOff": "オフ",
   "img.enhanceTitle": "画像を作る前に、チャットのモデルが短いプロンプトを書き広げます",
   "img.enhancedCaption": "チャットのモデルが書いたプロンプト: {prompt}",
-  "img.enhancedLayout": {
-    "other": "チャットのモデルが {n} 個の枠で配置しました。"
-  },
+  "img.enhancedLayout": {"other": "チャットのモデルが {n} 個の枠で配置しました。"},
   "img.layoutClear": "枠をすべて消す",
   "img.layoutEdit": "この配置を直す",
   "img.layoutHint": "キャンバスの上でドラッグすると枠を描けます。枠をドラッグすると動き、角をドラッグすると大きさが変わります。枠を選んで、そこに入れるものを書きます。",
@@ -909,9 +895,7 @@
   "sidebar.delete": "このチャットを削除",
   "sidebar.deleteShort": "削除",
   "sidebar.expand": "チャット一覧を開く",
-  "sidebar.foot": {
-    "other": "{n} 件のチャット · このブラウザーに保存"
-  },
+  "sidebar.foot": {"other": "{n} 件のチャット · このブラウザーに保存"},
   "sidebar.nameFor": "このチャットの名前",
   "sidebar.noMatch": "一致するチャットはありません",
   "sidebar.none": "チャットはまだありません",
@@ -1163,6 +1147,19 @@
   "info.vecPreset": "Unlimited-SVG の温度プリセット: ロゴ・アイコン・図表は 0.0（決定的）、一般的なグラフィックは 0.2、写真や複雑なイラストは 0.6 を選びます。",
   "info.vecTemp": "サンプリング温度（0〜1）。0 は決定論的な greedy 生成。写真や複雑なイラストには 0.5〜0.8 が適しています。",
   "info.vecMaxTokens": "生成する SVG トークン数の上限（64〜30000）。複雑なイラストでは 30000 のままにしてください。",
+  "drawer.sampling": "サンプリング",
+  "drawer.samplingAuto": "自動",
+  "drawer.samplingGreedy": "厳密 (0)",
+  "drawer.samplingCustom": "カスタム",
+  "drawer.samplingAutoNote": "フェーズ（思考・回答・ツール呼び出し）とトークンの不確実性に応じて temperature を自動調整します。",
+  "drawer.samplingGreedyNote": "常に最も確率の高いトークンを選択します（temperature 0、再現性あり）。",
+  "drawer.samplingCustomNote": "以下のカスタムサンプリング値を送信します。",
+  "drawer.thinkingTemp": "思考 temperature",
+  "drawer.thinkingTempNote": "空欄 = temperature と同じ",
+  "drawer.thinkingTempDefault": "temperature と同じ",
+  "drawer.compressAuto": "自動（BETA）",
+  "about.cfgSamplingMode": "未指定リクエストの既定サンプリング方針: auto（フェーズ連動の思考/回答/ツール温度 + 動的な回答温度）、card（モデルカードの固定セット）、greedy（温度 0）",
+  "about.cfgThinkingTemp": "未指定リクエストの既定の思考フェーズ温度（空欄: auto モードではベースの 0.9 倍）",
   "monitor.activeCount": "{n} 件が実行中 / 待機中",
   "monitor.authLabel": "API キー",
   "monitor.authPlaceholder": "サーバーにキーがある場合だけ必要",

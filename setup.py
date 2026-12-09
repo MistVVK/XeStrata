@@ -12714,14 +12714,16 @@ OPTIONS = [
             default=OV.GUARD_SOFT_DEFAULT, keep=True),
     _option("context-compress", "Compress large tool outputs in API requests (BETA), for every model",
             "opt-in BETA tool-output compression (serve/context_compress.py): off = requests as the client sends "
-            "them (recommended), lossless = strip ANSI codes, collapse repeated lines and compact JSON, "
+            "them (recommended), auto = compress tool outputs past three quarters of the context window, "
+            "lossless = strip ANSI codes, collapse repeated lines and compact JSON, "
             "tool = lossless plus smart trimming of large logs, diffs and long tool outputs (file read/edit tools "
-            "stay untouched). Deterministic per tool result so KV-cache prefixes stay reusable. The web page and a "
+            "stay untouched). Deterministic so KV-cache prefixes stay reusable. The web page and a "
             "request's own \"context_compress\" go over it. Without it setup asks the first time, and with --setup",
             place="start",
             choices=[[OV.COMPRESS_OFF, "Off: requests as the client sends them (recommended)"],
-                     [OV.COMPRESS_MODES[0], "Lossless (BETA): strip ANSI codes, collapse repeated lines, compact JSON"],
-                     [OV.COMPRESS_MODES[1],
+                     [OV.COMPRESS_AUTO, "Auto (BETA): compress tool outputs past 75% of the context window"],
+                     [OV.COMPRESS_LOSSLESS, "Lossless (BETA): strip ANSI codes, collapse repeated lines, compact JSON"],
+                     [OV.COMPRESS_TOOL,
                       "Tool outputs (BETA): lossless plus smart trimming of large logs, diffs and long tool outputs "
                       "(file read/edit tools untouched)"]],
             default=OV.COMPRESS_OFF, keep=True, question="Compress large tool outputs in API requests (BETA)?"),

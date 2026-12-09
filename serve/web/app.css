@@ -737,12 +737,15 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
 /* Chat settings: the drawer groups the chat switches */
 .drawer-group { display: flex; flex-direction: column; gap: var(--st-s-4); padding-top: var(--st-s-4); border-top: 1px solid var(--st-line); }
 .drawer-group__title { margin: 0; font-size: var(--st-fs-base); font-weight: var(--st-fw-bold); color: var(--st-ink); }
+.drawer-sub { display: flex; flex-direction: column; gap: var(--st-s-4); }
+.drawer-sub[hidden] { display: none; }
+.seg--4 { grid-template-columns: repeat(4, 1fr); }
 .seg--3 { grid-template-columns: repeat(3, 1fr); }
 .seg--2 { grid-template-columns: repeat(2, 1fr); }
 /* the messages waiting in the open chat's queue, one row each (renderPending) */
 .pending-list { display: flex; flex-direction: column; gap: 4px; max-width: min(100%, 1100px); margin: 0 auto var(--st-s-2); }
 .pending-list .pending { margin: 0; }
-.seg--3 button { padding: 0 4px; }
+.seg--4 button, .seg--3 button { padding: 0 4px; }
 .seg--3 button.seg__full { grid-column: 1 / -1; }
 #lang { width: 100%; }
 .st-msg__meta .st-btn--icon .st-icon { width: 16px; height: 16px; }
@@ -762,6 +765,7 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
   .st-composer__bar .chat-detail { padding: 0 6px; }
 }
 @media (max-width: 480px) {
+  .seg--4 { grid-template-columns: repeat(2, 1fr); }
   .st-composer__bar .st-btn--icon { width: 34px; }
   .st-composer { padding: 8px 6px; }
   .st-composer__bar .chat-images,

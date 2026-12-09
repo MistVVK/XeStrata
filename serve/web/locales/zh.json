@@ -60,7 +60,7 @@
   "about.cfgEffort": "非默认推理强度放在哪里：开头（默认）或结尾（改变时保留缓存）",
   "about.cfgScript": "为未指定语言的请求抑制回答中混入其他语言字符：auto（从回答开头检测 CJK 正文并仅做软抑制，无硬拦截）、ja、en（英语等：不含 CJKV）、ko、zh-cn、zh-tw；off：保持原样",
   "about.cfgScriptSoft": "CJK（ja/ko/zh-cn/zh-tw）代码块外软偏置强度：strong-dic（ja 默认）、strong-strict-dic / strong-strict（仅 ja）、strong（ko/zh 默认）、mild 或 off",
-  "about.cfgContextCompress": "在未指定的 API 请求中压缩大型工具输出（BETA）：lossless、tool 或 off",
+  "about.cfgContextCompress": "压缩未指定模式的 API 请求中的大型工具输出（BETA）：auto（压缩超出上下文 75% 后的工具输出）、lossless、tool 或 off",
   "about.cfgAliases": "服务器列出并响应的其他模型名（逗号分隔）",
   "about.cfgIdle": "这么多秒没有请求就卸载模型（0 或留空：永不）",
   "about.cfgLazy": "启动时不加载模型；第一个请求时加载（仅文本）",
@@ -225,9 +225,7 @@
   "chat.stopped": "已停止",
   "chat.stoppedLower": "已停止",
   "chat.tokens": "{n} 个 token",
-  "chat.toolCalls": {
-    "other": "{n} 次工具调用"
-  },
+  "chat.toolCalls": {"other": "{n} 次工具调用"},
   "chat.toolLimit": "已达到 {n} 轮工具调用的上限 (mcp.max_rounds)",
   "chat.untitled": "新聊天",
   "chat.you": "你",
@@ -310,7 +308,7 @@
   "drawer.compressOff": "关闭",
   "drawer.compressLossless": "无损（BETA）",
   "drawer.compressTool": "工具输出（BETA）",
-  "drawer.compressNote": "可选 BETA：无损模式去除 ANSI 代码、折叠重复行并压缩 JSON；工具输出模式还会精简大型日志、diff 和长输出（文件读写与编辑工具保持原样）。每个结果确定性处理，保留 KV 缓存前缀复用。",
+  "drawer.compressNote": "可选 BETA：自动模式保留前 75% 的上下文不变，并压缩超出部分的工具输出；无损模式去除 ANSI 代码、折叠重复行并压缩 JSON；工具输出模式还会精简大型日志、diff 和长输出（文件读写与编辑工具保持原样）。确定性处理，保留 KV 缓存前缀复用。",
   "drawer.max": "最高",
   "drawer.maxTokens": "最大 token 数",
   "drawer.maxTokensNote": "留空 = 直到完成",
@@ -393,21 +391,15 @@
   "hist.editAnswerTitle": "修改回答的文字。不会发送请求。",
   "hist.editLabel": "编辑回答",
   "hist.editNote": "该回答之前的思考过程和工具调用会被移除。不会发送请求。",
-  "hist.editRemoves": {
-    "other": "保存会隐藏其后的 {n} 条消息。"
-  },
+  "hist.editRemoves": {"other": "保存会隐藏其后的 {n} 条消息。"},
   "hist.edited": "已编辑",
-  "hist.editedHidden": {
-    "other": "回答已编辑，隐藏了 {n} 条消息"
-  },
+  "hist.editedHidden": {"other": "回答已编辑，隐藏了 {n} 条消息"},
   "hist.editedOnly": "回答已编辑",
   "hist.empty": "回答是空的",
   "hist.emptyText": "保存前请先写点内容。",
   "hist.finishFirst": "请先完成打开着的内容",
   "hist.finishFirstText": "保存它，或点击取消。",
-  "hist.hidden": {
-    "other": "已隐藏 {n} 条消息"
-  },
+  "hist.hidden": {"other": "已隐藏 {n} 条消息"},
   "hist.lostText": "此浏览器只保留了名称，没有保留内容。请开始新聊天并重新附加。",
   "hist.lostText2": "此浏览器只保留了名称，没有保留内容。请重新附加。",
   "hist.lostTitle": "需要重新添加附件",
@@ -658,12 +650,8 @@
   "img.promptLabel": "提示词",
   "img.quality": "质量",
   "img.qualityLabel": "质量，0 到 100",
-  "img.refs": {
-    "other": "{n} 张参考图"
-  },
-  "img.rowCount": {
-    "other": "{n} 张"
-  },
+  "img.refs": {"other": "{n} 张参考图"},
+  "img.rowCount": {"other": "{n} 张"},
   "img.rowEdit": "编辑 {size}",
   "img.rowImage": "图片 {size}",
   "img.sampler": "采样器",
@@ -698,9 +686,7 @@
   "img.enhanceOff": "关闭",
   "img.enhanceTitle": "生成图片前，由聊天模型扩写简短的提示词",
   "img.enhancedCaption": "聊天模型写的提示词：{prompt}",
-  "img.enhancedLayout": {
-    "other": "聊天模型用 {n} 个框排布了图片。"
-  },
+  "img.enhancedLayout": {"other": "聊天模型用 {n} 个框排布了图片。"},
   "img.layoutClear": "删除所有框",
   "img.layoutEdit": "编辑此布局",
   "img.layoutHint": "在画布上拖动即可画框；拖动框可移动它，拖动它的角可改变大小。选中一个框，填写框里要放的内容。",
@@ -909,9 +895,7 @@
   "sidebar.delete": "删除此聊天",
   "sidebar.deleteShort": "删除",
   "sidebar.expand": "展开聊天列表",
-  "sidebar.foot": {
-    "other": "{n} 个聊天 · 保存在此浏览器中"
-  },
+  "sidebar.foot": {"other": "{n} 个聊天 · 保存在此浏览器中"},
   "sidebar.nameFor": "此聊天的名称",
   "sidebar.noMatch": "没有匹配的聊天",
   "sidebar.none": "还没有聊天",
@@ -1277,5 +1261,18 @@
   "tool.vecSource": "SVG 源码",
   "info.vecPreset": "Unlimited-SVG 温度预设：徽标、图标与图表推荐 0.0（贪心解码）；一般图形推荐 0.2；照片与复杂插画推荐 0.6。",
   "info.vecTemp": "采样温度（0 至 1）。0 为确定性贪心解码；0.5 至 0.8 更适合照片与复杂插画。",
-  "info.vecMaxTokens": "生成的最大 SVG Token 数（64 至 30000）。复杂插画请保持 30000。"
+  "info.vecMaxTokens": "生成的最大 SVG Token 数（64 至 30000）。复杂插画请保持 30000。",
+  "drawer.sampling": "采样",
+  "drawer.samplingAuto": "自动",
+  "drawer.samplingGreedy": "精确 (0)",
+  "drawer.samplingCustom": "自定义",
+  "drawer.samplingAutoNote": "根据阶段（思考、回答、工具调用）和词元不确定性自动调整温度。",
+  "drawer.samplingGreedyNote": "始终选择概率最高的词元（温度为 0，可复现）。",
+  "drawer.samplingCustomNote": "发送下方自定义的采样参数值。",
+  "drawer.thinkingTemp": "思考温度",
+  "drawer.thinkingTempNote": "留空 = 与温度相同",
+  "drawer.thinkingTempDefault": "与温度相同",
+  "drawer.compressAuto": "自动（BETA）",
+  "about.cfgSamplingMode": "未指定采样参数时的默认采样策略：auto（按阶段联动的思考/回答/工具温度 + 动态回答温度）、card（模型卡固定参数集）或 greedy（温度 0）",
+  "about.cfgThinkingTemp": "未指定请求时的默认思考阶段温度（留空：auto 模式下为基准值的 0.9 倍）"
 }

@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
-"""serve/test_web_sampling.py - the web page sends no sampling of its own until the user changes it (0.1.45, #2685).
+"""serve/test_web_sampling.py - the web page's Sampling mode (Auto / Exact (0) / Custom) and legacy migration.
 
-The page used to send temperature 0.6 / top_p 0.95 / top_k 20 with every request, so the server's model-card defaults
-(thinking 1.0, not thinking 0.7 + presence penalty) never applied to it.  Pins, with node, the page's own functions:
-untouched (the shown defaults, or the old stored 0.6) sends nothing, a changed value is sent whole, 0 is greedy.
+Pins, with node, the page's own functions:
+- explicit Auto (or untouched legacy defaults 1.0 / 0.6) sends no sampling numbers so the server's policy applies;
+- Exact (0) (or legacy temperature 0) sends temperature 0;
+- Custom sends the chosen values whole (including optional min_p and thinking_temperature), even at 1.0 / 0.95 / 20.
 The thinking level the model takes by default is no reasoning_effort either (its own default applies).
 Skipped without node.
 
@@ -41,20 +42,22 @@ class WebSampling(unittest.TestCase):
         cls.defaults = slice_between(src, "const DEFAULTS", "let settings")
         cls.thinking = slice_between(src, "function thinkingInfo", "function thinkingButtons")
         cls.shared = slice_between(src, "function sharedDefaults", "async function saveShared")
-        cls.body = slice_between(src, "  if (!(settings.temperature > 0)) {", "  if (settings.seed)")
+        cls.body = slice_between(src, "  applySamplingFields(body, settings);", "  if (settings.seed)")
 
     def run_js(self, settings: dict, pieces: str, health: dict | None = None):
         js = (self.defaults + "function projectionLoaded() { return false; }\n"
               f"const health = {json.dumps(health or {})};\n" + self.thinking +
               self.shared +
               f"\nconst settings = {json.dumps(settings)};\nconst body = {{}};\n{pieces}\n"
-              "console.log(JSON.stringify({body, shared: sharedDefaults(settings)}));")
+              "console.log(JSON.stringify({body, shared: sharedDefaults(settings), "
+              "mode: resolveSamplingMode(settings)}));")
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
 
     def sampling(self, **kw):
-        s = {"thinking": "high", "temperature": 1.0, "top_p": 0.95, "top_k": 20, "max": "", "seed": "", "esp": True}
+        s = {"thinking": "high", "samplingMode": "", "temperature": 1.0, "thinking_temperature": "",
+             "top_p": 0.95, "top_k": 20, "min_p": "", "max": "", "seed": "", "esp": True}
         s.update(kw)
         r = self.run_js(s, self.body)
         return r["body"], r["shared"]
@@ -79,14 +82,41 @@ class WebSampling(unittest.TestCase):
         self.assertEqual(body, {"temperature": 0})
         self.assertEqual(shared["temperature"], 0)
 
+    def test_explicit_sampling_modes_and_thinking_temperature(self):
+        # Explicit Auto ignores any remembered custom slider numbers
+        body, shared = self.sampling(samplingMode="auto", temperature=0.35, min_p="0.08",
+                                     thinking_temperature="0.9")
+        self.assertEqual(body, {})
+        self.assertEqual(shared, {})
+
+        # Explicit Exact (0) sends temperature 0 regardless of slider position
+        body, shared = self.sampling(samplingMode="greedy", temperature=0.8, min_p="0.05")
+        self.assertEqual(body, {"temperature": 0})
+        self.assertEqual(shared, {"temperature": 0})
+
+        # Explicit Custom sends numbers even when equal to DEFAULTS, plus optional min_p & thinking_temperature
+        body, shared = self.sampling(samplingMode="custom", temperature=1.0, top_p=0.95, top_k=20)
+        self.assertEqual(body, {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        self.assertEqual(shared, {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+
+        body, shared = self.sampling(samplingMode="custom", temperature=0.6, top_p=0.9, top_k=40,
+                                     min_p="0.05", thinking_temperature="0.85")
+        expected = {"temperature": 0.6, "top_p": 0.9, "top_k": 40, "min_p": 0.05, "thinking_temperature": 0.85}
+        self.assertEqual(body, expected)
+        self.assertEqual(shared, expected)
+
+        # Legacy stored min_p without samplingMode migrates to custom instead of dropping min_p
+        body, _ = self.sampling(samplingMode="", temperature=1.0, min_p="0.05")
+        self.assertEqual(body, {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05})
+
     def test_thinking_is_sent_by_the_model_own_levels(self):
         glm = {"thinking": {"levels": ["none", "low", "high", "max"], "default": "max"}}
         onoff = {"thinking": {"levels": ["none", "on"], "default": "on"}}
         for health, level, sent in ((glm, "", None), (glm, "max", None), (glm, "high", "high"),
                                     (glm, "medium", None),      # not GLM's: its default
                                     (onoff, "on", None), (onoff, "none", "none"), (onoff, "low", None)):
-            s = {"thinking": level, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "max": "", "seed": "",
-                 "esp": True}
+            s = {"thinking": level, "samplingMode": "auto", "temperature": 1.0, "top_p": 0.95, "top_k": 20,
+                 "max": "", "seed": "", "esp": True}
             shared = self.run_js(s, "", health)["shared"]
             self.assertEqual(shared.get("reasoning_effort"), sent, (health, level))
 

@@ -12,13 +12,16 @@ import re
 from collections import OrderedDict
 from html.parser import HTMLParser
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from serve import envvars, option_values
 
 MODES = option_values.COMPRESS_MODES
 OFF = option_values.COMPRESS_OFF
-USAGE = 'context_compress: "off", "lossless", "tool", or {"mode": one of them}'
+AUTO = option_values.COMPRESS_AUTO
+AUTO_WATERMARK_RATIO = 0.75
+USAGE = 'context_compress: "off", "auto", "lossless", "tool", or {"mode": one of them}'
 
 EXCLUDED_TOOLS = frozenset({
     "read", "read_file", "view", "view_file", "cat",
@@ -75,6 +78,8 @@ def _parse_mode_token(value: Any) -> str | None:
         v = value.strip().lower()
         if v in (OFF, "false", "0", "none"):
             return OFF
+        if v == AUTO:
+            return AUTO
         if v == "lossless":
             return "lossless"
         if v in ("tool", "on", "true", "1"):
@@ -510,8 +515,84 @@ def _resolve_tool_names(messages: list[dict[str, Any]]) -> list[str | None]:
     return resolved
 
 
+def _estimate_text_tokens(text: str, count_tokens: Callable[[str], int] | None = None) -> int:
+    if not text:
+        return 0
+    if count_tokens is not None:
+        return max(0, int(count_tokens(text)))
+    return max(1, (len(text.encode("utf-8")) + 2) // 3)
+
+
+def _estimate_message_tokens(
+    msg: dict[str, Any], count_tokens: Callable[[str], int] | None = None
+) -> int:
+    """Deterministic, position-independent uncompressed token estimate for a single message."""
+    total = 4
+    content = msg.get("content")
+    if isinstance(content, str):
+        total += _estimate_text_tokens(content, count_tokens)
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, str):
+                total += _estimate_text_tokens(part, count_tokens)
+            elif isinstance(part, dict):
+                if isinstance(part.get("text"), str):
+                    total += _estimate_text_tokens(part["text"], count_tokens)
+                elif isinstance(part.get("content"), str):
+                    total += _estimate_text_tokens(part["content"], count_tokens)
+    for rkey in ("reasoning_content", "reasoning"):
+        rval = msg.get(rkey)
+        if isinstance(rval, str) and rval:
+            total += _estimate_text_tokens(rval, count_tokens)
+    calls = msg.get("tool_calls")
+    if isinstance(calls, list):
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function")
+            if isinstance(fn, dict):
+                if isinstance(fn.get("name"), str):
+                    total += _estimate_text_tokens(fn["name"], count_tokens)
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    total += _estimate_text_tokens(args, count_tokens)
+                elif args is not None:
+                    total += _estimate_text_tokens(
+                        json.dumps(args, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+                        count_tokens,
+                    )
+    return total
+
+
+def auto_watermark_index(
+    messages: list[dict[str, Any]],
+    max_context: int,
+    count_tokens: Callable[[str], int] | None = None,
+) -> int:
+    """First message index i* where cumulative uncompressed tokens exceed 75% of `max_context`.
+
+    Because each message's uncompressed estimate depends only on that message itself and clients
+    resend historical messages verbatim, i* is invariant across all subsequent turns once crossed,
+    keeping both the 0..75% uncompressed prefix and the >= i* compressed suffix byte-identical in KV.
+    """
+    if max_context <= 0 or not messages:
+        return len(messages)
+    limit = int(max_context * AUTO_WATERMARK_RATIO)
+    cum = 0
+    for idx, msg in enumerate(messages):
+        if isinstance(msg, dict):
+            cum += _estimate_message_tokens(msg, count_tokens)
+        if cum > limit:
+            return idx
+    return len(messages)
+
+
 def compress_messages(
-    messages: list[dict[str, Any]], cfg: dict[str, str] | str | None
+    messages: list[dict[str, Any]],
+    cfg: dict[str, str] | str | None,
+    *,
+    max_context: int | None = None,
+    count_tokens: Callable[[str], int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Return `(new_messages, stats)` with tool results compressed; fail-open on any unexpected error."""
     if not isinstance(cfg, dict):
@@ -520,19 +601,33 @@ def compress_messages(
     if mode not in MODES:
         return messages, {"applied": False, "compressed": 0, "chars_before": 0, "chars_after": 0}
     try:
+        start_idx = (
+            auto_watermark_index(messages, int(max_context or 0), count_tokens)
+            if mode == AUTO
+            else 0
+        )
+        eff_mode = "tool" if mode == AUTO else mode
+        if start_idx >= len(messages):
+            return messages, {
+                "applied": True,
+                "compressed": 0,
+                "chars_before": 0,
+                "chars_after": 0,
+                "watermark_index": start_idx,
+            }
         tool_names = _resolve_tool_names(messages)
         out: list[dict[str, Any]] = []
         compressed = 0
         chars_before = 0
         chars_after = 0
         for idx, msg in enumerate(messages):
-            if msg.get("role") != "tool":
+            if idx < start_idx or msg.get("role") != "tool":
                 out.append(msg)
                 continue
             tname = tool_names[idx]
             content = msg.get("content")
             if isinstance(content, str):
-                new_text = compress_text(content, mode, tname)
+                new_text = compress_text(content, eff_mode, tname)
                 if new_text != content:
                     compressed += 1
                     chars_before += len(content)
@@ -546,7 +641,7 @@ def compress_messages(
                 for part in content:
                     if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
                         orig = part["text"]
-                        new_text = compress_text(orig, mode, tname)
+                        new_text = compress_text(orig, eff_mode, tname)
                         if new_text != orig:
                             changed = True
                             compressed += 1

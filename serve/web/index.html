@@ -918,21 +918,34 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
       <div class="seg" id="s-thinking" role="radiogroup" aria-label="Thinking" data-i18n-label="drawer.thinking"></div>
     </div>
     <div class="st-field">
-      <label class="st-label" for="s-temp"><span data-i18n="drawer.temperature">Temperature</span> <output id="o-temp"></output></label>
-      <input class="st-slider" type="range" id="s-temp" min="0" max="1.5" step="0.05">
-      <span class="muted small" data-i18n="drawer.temperatureNote">0 = always the most likely word (exact, repeatable)</span>
+      <label class="st-label" for="s-sampling"><span data-i18n="drawer.sampling">Sampling</span></label>
+      <div class="seg seg--3" id="s-sampling" role="radiogroup" aria-label="Sampling" data-i18n-label="drawer.sampling">
+        <button type="button" role="radio" data-v="auto" data-i18n="drawer.samplingAuto">Auto</button><button type="button" role="radio" data-v="greedy" data-i18n="drawer.samplingGreedy">Exact (0)</button><button type="button" role="radio" data-v="custom" data-i18n="drawer.samplingCustom">Custom</button>
+      </div>
+      <span class="muted small" id="o-sampling"></span>
     </div>
-    <div class="st-field">
-      <label class="st-label" for="s-topp">Top-p <output id="o-topp"></output></label>
-      <input class="st-slider" type="range" id="s-topp" min="0.05" max="1" step="0.05">
-    </div>
-    <div class="st-field">
-      <label class="st-label" for="s-topk">Top-k <output id="o-topk"></output></label>
-      <input class="st-slider" type="range" id="s-topk" min="1" max="64" step="1">
-    </div>
-    <div class="st-field">
-      <label class="st-label" for="s-minp">Min-p <output data-i18n="drawer.minpNote">empty = the server's default</output></label>
-      <input class="st-input" id="s-minp" type="number" min="0" max="1" step="0.01" placeholder="Server's default" data-i18n-placeholder="drawer.minpDefault">
+    <div class="drawer-sub" id="sampling-custom" hidden>
+      <div class="st-field">
+        <label class="st-label" for="s-temp"><span data-i18n="drawer.temperature">Temperature</span> <output id="o-temp"></output></label>
+        <input class="st-slider" type="range" id="s-temp" min="0" max="1.5" step="0.05">
+        <span class="muted small" data-i18n="drawer.temperatureNote">0 = always the most likely word (exact, repeatable)</span>
+      </div>
+      <div class="st-field">
+        <label class="st-label" for="s-thinktemp"><span data-i18n="drawer.thinkingTemp">Thinking temperature</span> <output data-i18n="drawer.thinkingTempNote">empty = same as temperature</output></label>
+        <input class="st-input" id="s-thinktemp" type="number" min="0" max="2" step="0.05" placeholder="Same as temperature" data-i18n-placeholder="drawer.thinkingTempDefault">
+      </div>
+      <div class="st-field">
+        <label class="st-label" for="s-topp">Top-p <output id="o-topp"></output></label>
+        <input class="st-slider" type="range" id="s-topp" min="0.05" max="1" step="0.05">
+      </div>
+      <div class="st-field">
+        <label class="st-label" for="s-topk">Top-k <output id="o-topk"></output></label>
+        <input class="st-slider" type="range" id="s-topk" min="1" max="64" step="1">
+      </div>
+      <div class="st-field">
+        <label class="st-label" for="s-minp">Min-p <output data-i18n="drawer.minpNote">empty = the server's default</output></label>
+        <input class="st-input" id="s-minp" type="number" min="0" max="1" step="0.01" placeholder="Server's default" data-i18n-placeholder="drawer.minpDefault">
+      </div>
     </div>
     <div class="st-field">
       <label class="st-label" for="s-max"><span data-i18n="drawer.maxTokens">Max tokens</span> <output data-i18n="drawer.maxTokensNote">empty = until done</output></label>
@@ -969,10 +982,10 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
     </div>
     <div class="st-field">
       <label class="st-label" for="s-compress"><span data-i18n="drawer.compress">Compress large tool outputs (BETA)</span></label>
-      <div class="seg seg--3" id="s-compress" role="radiogroup" aria-label="Compress large tool outputs (BETA)" data-i18n-label="drawer.compress">
-        <button type="button" role="radio" data-v="off" data-i18n="drawer.compressOff">Off</button><button type="button" role="radio" data-v="lossless" data-i18n="drawer.compressLossless">Lossless (BETA)</button><button type="button" role="radio" data-v="tool" data-i18n="drawer.compressTool">Tool outputs (BETA)</button>
+      <div class="seg seg--4" id="s-compress" role="radiogroup" aria-label="Compress large tool outputs (BETA)" data-i18n-label="drawer.compress">
+        <button type="button" role="radio" data-v="off" data-i18n="drawer.compressOff">Off</button><button type="button" role="radio" data-v="auto" data-i18n="drawer.compressAuto">Auto (BETA)</button><button type="button" role="radio" data-v="lossless" data-i18n="drawer.compressLossless">Lossless (BETA)</button><button type="button" role="radio" data-v="tool" data-i18n="drawer.compressTool">Tool outputs (BETA)</button>
       </div>
-      <span class="muted small" data-i18n="drawer.compressNote">Opt-in BETA: lossless strips ANSI codes, collapses repeated lines and compacts JSON; tool outputs also trims large logs, diffs and long outputs (file read/edit tools stay untouched). Deterministic per tool result so KV-cache prefixes stay reusable.</span>
+      <span class="muted small" data-i18n="drawer.compressNote">Opt-in BETA: auto keeps the first 75% of the context untouched and compresses tool outputs past it; lossless strips ANSI codes, collapses repeated lines and compacts JSON; tool outputs also trims large logs, diffs and long outputs (file read/edit tools stay untouched). Deterministic so KV-cache prefixes stay reusable.</span>
     </div>
     <div class="st-field" id="search-row" hidden>
       <label class="st-label" for="chat-search"><span data-i18n="chatSearch.label">Web search in the chat</span></label>

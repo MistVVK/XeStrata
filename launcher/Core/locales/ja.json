@@ -133,6 +133,7 @@
  "setup.api-key.hint": "（なし）クライアントが送るべきキー。複数なら key1,key2",
  "setup.api-key.label": "API キー",
  "setup.cancel": "キャンセル",
+ "setup.context-compress.choice.auto": "自動（BETA）: コンテキストウィンドウの 75% を超えたツール出力を圧縮",
  "setup.context-compress.choice.lossless": "可逆圧縮（BETA）: ANSI コードの除去、連続行の畳み込み、JSON のコンパクト化",
  "setup.context-compress.choice.off": "オフ: クライアントが送ったまま（推奨）",
  "setup.context-compress.choice.tool": "ツール出力圧縮（BETA）: 可逆圧縮に加えて長いログ・diff・長文ツール出力を自動圧縮（ファイル読み書きツールは除外）",

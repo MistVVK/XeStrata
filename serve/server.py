@@ -57,6 +57,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from collections import OrderedDict
 import threading
 import time
 import unicodedata
@@ -5712,6 +5713,9 @@ class Service:
         # context compression (serve/context_compress.py, BETA): opt-in deterministic tool-output compression
         self.context_compress: dict | str | None = None
         self.context_compress_counts = {"requests": 0, "compressed": 0, "chars_saved": 0, "errors": 0}
+        self._cc_tok_cache: OrderedDict[str, int] = OrderedDict()
+        self._cc_tok_cache_bytes = 0
+        self._cc_tok_lock = threading.Lock()
         self.inkling = bool(getattr(template, "inkling", False))
         if self.inkling and engine is not None:
             setattr(engine, "inkling_engine", True)
@@ -7154,6 +7158,29 @@ class Service:
         return self.tok.encode(force, parse_special=True) \
             if force and (kwargs.get("enable_thinking", True) is False or self.inkling) else []
 
+    def _cc_count_tokens(self, text: str) -> int:
+        if not text:
+            return 0
+        if len(text) <= 65536:
+            with self._cc_tok_lock:
+                hit = self._cc_tok_cache.get(text)
+                if hit is not None:
+                    self._cc_tok_cache.move_to_end(text)
+                    return hit
+        try:
+            n = len(self.tok.encode(text, parse_special=False))
+        except TypeError:
+            n = len(self.tok.encode(text))
+        if len(text) <= 65536:
+            with self._cc_tok_lock:
+                if text not in self._cc_tok_cache:
+                    self._cc_tok_cache[text] = n
+                    self._cc_tok_cache_bytes += len(text)
+                    while len(self._cc_tok_cache) > 512 or self._cc_tok_cache_bytes > 4 * 1024 * 1024:
+                        old_k, _ = self._cc_tok_cache.popitem(last=False)
+                        self._cc_tok_cache_bytes -= len(old_k)
+        return n
+
     def _context_compress(self, messages, req, count_stats=True):
         """Compress tool outputs for this request (serve/context_compress.py, BETA) according to request,
         shared Chat settings, or server default."""
@@ -7164,7 +7191,10 @@ class Service:
             want = self.context_compress
         if not isinstance(want, dict):
             return messages
-        out, st = context_compress.compress_messages(messages, want)
+        ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0) or 0
+        out, st = context_compress.compress_messages(
+            messages, want, max_context=ctx, count_tokens=self._cc_count_tokens
+        )
         if count_stats:
             with self.status_lock:
                 self.context_compress_counts["requests"] += 1
@@ -7754,40 +7784,57 @@ class Service:
                 out[key] = ids
         return out
 
-    def _default_sampling_for(self, thinking: bool, *layers) -> dict[str, Any]:
-        """Resolve base sampling defaults under the active sampling_mode (auto | card | greedy)."""
-        if self.mtp_greedy and not request_asks_sampling(*layers):
-            return {}
-        mode = None
-        for layer in layers:
-            if isinstance(layer, dict) and layer.get("sampling_mode") in option_values.SAMPLING_MODES:
-                mode = layer["sampling_mode"]
-                break
-        if mode is None:
-            valid = self.sampling_mode in option_values.SAMPLING_MODES
-            mode = self.sampling_mode if valid else option_values.SAMPLING_CARD
-        greedy = asks_greedy(*layers)
+    _PHASE_OVERRIDE_KEYS = (
+        "thinking_temperature", "think_temperature", "think_top_p", "think_penalty_present", "tool_temperature",
+    )
+    _EDT_OVERRIDE_KEYS = ("edt", "edt_min", "edt_max", "edt_kref")
+
+    def _base_sampling_for_mode(self, mode: str, thinking: bool, greedy: bool) -> dict[str, Any]:
         if mode == option_values.SAMPLING_GREEDY:
             return {"temperature": 0.0}
         if mode == option_values.SAMPLING_AUTO:
-            base = auto_base_sampling(self.model_arch, thinking, greedy=greedy,
+            return auto_base_sampling(self.model_arch, thinking, greedy=greedy,
                                       custom_base_temp=self.custom_base_temp)
-            # An explicit scalar temperature without explicit phase/EDT knobs fixes all phases to that temperature.
-            explicit_temp = any(isinstance(lr, dict) and lr.get("temperature") is not None for lr in layers)
-            explicit_phase = any(
-                isinstance(lr, dict) and any(
-                    lr.get(k) is not None for k in (
-                        "thinking_temperature", "think_temperature", "tool_temperature", "edt", "sampling_mode"
-                    )
-                )
-                for lr in layers
-            )
-            if explicit_temp and not explicit_phase:
-                for k in ("thinking_temperature", "think_top_p", "think_penalty_present", "tool_temperature",
-                          "edt", "edt_min", "edt_max", "edt_kref"):
-                    base.pop(k, None)
-            return base
         return model_card_sampling(self.model_arch, thinking, greedy=greedy)
+
+    def _strip_lower_phase_and_edt(self, acc: dict[str, Any], upper: dict[str, Any]) -> None:
+        if upper.get("temperature") is None:
+            return
+        if upper.get("edt") is not True:
+            for k in self._EDT_OVERRIDE_KEYS:
+                acc.pop(k, None)
+        for k in self._PHASE_OVERRIDE_KEYS:
+            if k not in upper:
+                acc.pop(k, None)
+
+    def _default_sampling_for(self, thinking: bool, *layers,
+                              top_layer: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Resolve merged default sampling layers (below `top_layer`) under the active sampling_mode."""
+        all_layers = (top_layer, *layers) if top_layer is not None else layers
+        if self.mtp_greedy and not request_asks_sampling(*all_layers):
+            return {}
+        valid = self.sampling_mode in option_values.SAMPLING_MODES
+        base_mode = self.sampling_mode if valid else option_values.SAMPLING_CARD
+        greedy = asks_greedy(*all_layers)
+        acc = self._base_sampling_for_mode(base_mode, thinking, greedy)
+        for raw_layer in reversed(layers):
+            if not isinstance(raw_layer, dict):
+                continue
+            clean = {k: v for k, v in raw_layer.items() if v is not None}
+            if not clean:
+                continue
+            l_mode = clean.get("sampling_mode")
+            if l_mode in option_values.SAMPLING_MODES:
+                acc = self._base_sampling_for_mode(l_mode, thinking, greedy)
+            self._strip_lower_phase_and_edt(acc, clean)
+            acc.update(clean)
+        if isinstance(top_layer, dict):
+            top_clean = {k: v for k, v in top_layer.items() if v is not None}
+            t_mode = top_clean.get("sampling_mode")
+            if t_mode in option_values.SAMPLING_MODES:
+                acc = self._base_sampling_for_mode(t_mode, thinking, greedy)
+            self._strip_lower_phase_and_edt(acc, top_clean)
+        return acc
 
     def _tool_call_opener_ids(self) -> list[int]:
         """Single-token tool-call opener IDs to mask via logit_bias when tool_choice is 'none'."""
@@ -7847,8 +7894,7 @@ class Service:
              declared_only=False, deferred=False, auto_ctx=None) -> Iterator[tuple[str, object]]:
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
-        card = self._default_sampling_for(thinking, sampling, self.shared, self.sampling_defaults)
-        defaults = {**card, **self.sampling_defaults, **self.shared}
+        defaults = self._default_sampling_for(thinking, self.shared, self.sampling_defaults, top_layer=sampling)
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
@@ -12698,8 +12744,7 @@ def make_handler(svc: Service):
                 return
             tmpl_thinking = getattr(svc.template, "thinking", None)
             has_thinking = not (isinstance(tmpl_thinking, dict) and not tmpl_thinking.get("levels"))
-            card = svc._default_sampling_for(has_thinking, svc.shared, svc.sampling_defaults)
-            defaults = {**card, **svc.sampling_defaults, **svc.shared}
+            defaults = svc._default_sampling_for(has_thinking, svc.shared, svc.sampling_defaults)
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
             params = {names.get(k, k): v for k, v in defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",

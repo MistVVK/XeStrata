@@ -3569,6 +3569,10 @@
           "Off: requests as the client sends them (recommended)"
         ],
         [
+          "auto",
+          "Auto (BETA): compress tool outputs past 75% of the context window"
+        ],
+        [
           "lossless",
           "Lossless (BETA): strip ANSI codes, collapse repeated lines, compact JSON"
         ],

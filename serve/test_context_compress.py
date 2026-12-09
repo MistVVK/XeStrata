@@ -57,6 +57,8 @@ class ContextCompressUnitTests(unittest.TestCase):
         self.assertEqual(context_compress.parse(False), "off")
         self.assertEqual(context_compress.parse(True), {"mode": "tool"})
         self.assertEqual(context_compress.parse("OFF"), "off")
+        self.assertEqual(context_compress.parse("auto"), {"mode": "auto"})
+        self.assertEqual(context_compress.parse({"mode": "AUTO"}), {"mode": "auto"})
         self.assertEqual(context_compress.parse("lossless"), {"mode": "lossless"})
         self.assertEqual(context_compress.parse("Tool"), {"mode": "tool"})
         self.assertEqual(context_compress.parse({"mode": "lossless"}), {"mode": "lossless"})
@@ -216,6 +218,59 @@ class ContextCompressUnitTests(unittest.TestCase):
         self.assertIs(bad_out, turn2)
         self.assertTrue(bad_st.get("error"))
 
+    def test_auto_monotonic_watermark_preserves_prefix_across_turns(self):
+        tok = ByteTokenizer()
+
+        def count_fn(s: str) -> int:
+            return len(tok.encode(s))
+
+        log1 = _make_build_log(80, error_line=40)    # ~4.8k bytes (< 75% of 8000 = 6000)
+        log2 = _make_build_log(120, error_line=60)   # crosses 6000 watermark
+        log3 = _make_build_log(120, error_line=55)   # subsequent turn past watermark
+
+        turn1 = [
+            {"role": "user", "content": "step 1"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"_call_id": "c1", "function": {"name": "bash", "arguments": {}}}]},
+            {"role": "tool", "content": log1, "_call_id": "c1"},
+        ]
+        out1, st1 = context_compress.compress_messages(
+            turn1, {"mode": "auto"}, max_context=8000, count_tokens=count_fn
+        )
+        self.assertEqual(st1["compressed"], 0)
+        self.assertEqual(out1[2]["content"], log1)
+
+        turn2 = turn1 + [
+            {"role": "assistant", "content": "step 2", "tool_calls": [
+                {"_call_id": "c2", "function": {"name": "bash", "arguments": {}}}]},
+            {"role": "tool", "content": log2, "_call_id": "c2"},
+        ]
+        out2, st2 = context_compress.compress_messages(
+            turn2, {"mode": "auto"}, max_context=8000, count_tokens=count_fn
+        )
+        # Early turn (0..75%) stays verbatim; turn crossing 75% is compressed with "tool"
+        self.assertEqual(out2[2]["content"], log1)
+        self.assertIn("lines omitted (context_compress BETA)", out2[4]["content"])
+        self.assertEqual(st2["compressed"], 1)
+
+        turn3 = turn2 + [
+            {"role": "assistant", "content": "step 3", "tool_calls": [
+                {"_call_id": "c3", "function": {"name": "bash", "arguments": {}}}]},
+            {"role": "tool", "content": log3, "_call_id": "c3"},
+        ]
+        out3, st3 = context_compress.compress_messages(
+            turn3, {"mode": "auto"}, max_context=8000, count_tokens=count_fn
+        )
+        self.assertEqual(st3["compressed"], 2)
+        self.assertEqual(out3[:len(out2)], out2)
+
+        tpl = ChatTemplate(ROOT / "serve/test_chat_template.jinja")
+        ids1 = tok.encode(tpl.render(out1, add_generation_prompt=False))
+        ids2 = tok.encode(tpl.render(out2, add_generation_prompt=False))
+        ids3 = tok.encode(tpl.render(out3, add_generation_prompt=False))
+        self.assertEqual(ids2[:len(ids1)], ids1)
+        self.assertEqual(ids3[:len(ids2)], ids2)
+
 
 class ContextCompressHttpTests(unittest.TestCase):
     tok: ByteTokenizer
@@ -267,7 +322,7 @@ class ContextCompressHttpTests(unittest.TestCase):
             "messages": [
                 {"role": "user", "content": "run"},
                 {"role": "assistant", "content": "", "tool_calls": [
-                    {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+                    {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": {}}},
                     {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
                 ]},
                 {"role": "tool", "tool_call_id": "c1", "content": log},

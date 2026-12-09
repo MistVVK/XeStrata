@@ -1440,17 +1440,19 @@ $("skills-file").onchange = async () => {
 let cfgKeys = [], cfgGlobalFile = "settings.json";
 // the keys' help in the language of the moment: the English text is serve/runconfig.py's (a key not here shows the server's)
 const CFG_HELP = {
+  sampling_mode: () => tr("about.cfgSamplingMode", "Default sampling policy for requests that send none: auto (phase-linked Thinking/Answer/Tool temperatures + dynamic Answer temperature), card (the model card's fixed set), or greedy (temperature 0)"),
   "sampling.temperature": () => tr("about.cfgTemperature", "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, 0.7 not)"),
   "sampling.top_p": () => tr("about.cfgTopP", "Default top_p for requests that send none"),
   "sampling.top_k": () => tr("about.cfgTopK", "Default top_k for requests that send none (1-64)"),
   "sampling.min_p": () => tr("about.cfgMinP", "Default min_p for requests that send none"),
+  "sampling.thinking_temperature": () => tr("about.cfgThinkingTemp", "Default Thinking-phase temperature for requests that send none (empty: 0.9 x base in auto mode)"),
   reasoning_budget_tokens: () => tr("about.cfgBudget", "Cap the thinking of every request at this many tokens (0 or empty: no cap)"),
   fit_max_tokens: () => tr("about.cfgFit", "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
   anthropic_thinking: () => tr("about.cfgAnthropic", "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)"),
   effort_position: () => tr("about.cfgEffort", "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
   script_guard: () => tr("about.cfgScript", "Keep other languages' characters out of the answers of requests that name none: auto (soft suppression for detected CJK prose, no hard bans), ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
   script_guard_soft: () => tr("about.cfgScriptSoft", "CJK (ja/ko/zh-cn/zh-tw) soft logit-bias strength outside code blocks: strong-dic (ja default), strong-strict-dic / strong-strict (ja only), strong (ko/zh default), mild, or off"),
-  context_compress: () => tr("about.cfgContextCompress", "Compress large tool outputs in API requests (BETA) for requests that name none: lossless, tool or off"),
+  context_compress: () => tr("about.cfgContextCompress", "Compress large tool outputs in API requests (BETA) for requests that name none: auto (compress tool outputs past 75% of the context), lossless, tool or off"),
   aliases: () => tr("about.cfgAliases", "Other model names the server lists and answers to (comma-separated)"),
   idle_unload_s: () => tr("about.cfgIdle", "Unload the model after this many seconds without requests (0 or empty: never)"),
   lazy_load: () => tr("about.cfgLazy", "Start without loading the model; the first request loads it (text only)"),
@@ -1659,7 +1661,7 @@ function markdown(text) {
 // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
-const DEFAULTS = {thinking: "", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: "", max: "", seed: "", show: true, esp: true,
+const DEFAULTS = {thinking: "", samplingMode: "", temperature: 1.0, thinking_temperature: "", top_p: 0.95, top_k: 20, min_p: "", max: "", seed: "", show: true, esp: true,
                   mcp: true, math: true, chatList: true, chatEdit: true, whileBusy: "queue", segments: true, segmentLimit: "",
                   script: "", scriptContext: true, scriptSoft: "", compress: ""};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
@@ -1686,6 +1688,27 @@ function samplingUntouched(s) {
   const t = +s.temperature;
   return (t === DEFAULTS.temperature || t === OLD_DEFAULT_TEMPERATURE) && +s.top_p === DEFAULTS.top_p && +s.top_k === DEFAULTS.top_k;
 }
+function resolveSamplingMode(s) {
+  if (s.samplingMode === "auto" || s.samplingMode === "greedy" || s.samplingMode === "custom") return s.samplingMode;
+  if (!(+s.temperature > 0)) return "greedy";
+  const noMinP = s.min_p === "" || s.min_p == null;
+  const noThinkT = s.thinking_temperature === "" || s.thinking_temperature == null;
+  return samplingUntouched(s) && noMinP && noThinkT ? "auto" : "custom";
+}
+function applySamplingFields(target, s) {
+  const mode = resolveSamplingMode(s);
+  if (mode === "greedy") {
+    target.temperature = 0;
+  } else if (mode === "custom") {
+    if (!(+s.temperature > 0)) {
+      target.temperature = 0;
+    } else {
+      Object.assign(target, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
+      if (s.min_p !== "" && s.min_p != null) target.min_p = +s.min_p;
+      if (s.thinking_temperature !== "" && s.thinking_temperature != null) target.thinking_temperature = +s.thinking_temperature;
+    }
+  }
+}
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
 if (settings.whileBusy === "wait") settings.whileBusy = "queue";   // "wait" (Send off while it answered) is no more
 // before the model's own levels (thinking_v 2) "high" was every model's default and saved as it: the default again
@@ -1693,6 +1716,7 @@ if (settings.thinking_v !== 2 && settings.thinking === "high") settings.thinking
 // the math, the saved-chats list and the edit controls were off by default before defaults_v 2, and saved so: on once
 if (settings.defaults_v !== 2) settings.math = settings.chatList = settings.chatEdit = true;
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
+if (!settings.samplingMode) settings.samplingMode = resolveSamplingMode(settings);
 let messages = store.get("chat", []);   // the open chat's messages (chats-ui.js: with the saved-chats list on, also that chat's own)
 let attachments = [];                 // {name, url}
 let busy = null;                      // the open chat's answer being written: {controller, msg, cut, cutAfterTool, rid, home}
@@ -2440,12 +2464,7 @@ async function generateReply(opts = {}) {
   if (effort) body.reasoning_effort = effort;
   body.script_guard = scriptGuard(settings);
   if (settings.compress) body.context_compress = settings.compress;
-  if (!(settings.temperature > 0)) {
-    body.temperature = 0;
-  } else if (!samplingUntouched(settings)) {
-    Object.assign(body, {temperature: +settings.temperature, top_p: +settings.top_p, top_k: +settings.top_k});
-  }
-  if (settings.temperature > 0 && settings.min_p !== "" && settings.min_p != null) body.min_p = +settings.min_p;
+  applySamplingFields(body, settings);
   if (settings.seed) body.seed = +settings.seed;
   if (settings.max) body.max_tokens = +settings.max;
   if (projectionLoaded()) body.refusal_removal = !!settings.esp;
@@ -3134,7 +3153,10 @@ function syncScriptSoft(lang, desired) {
 function loadDrawer(s = settings) {
   const level = thinkingChosen(s);
   for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === level));
+  const sMode = resolveSamplingMode(s);
+  for (const b of $("s-sampling").children) b.setAttribute("aria-checked", String(b.dataset.v === sMode));
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
+  $("s-thinktemp").value = s.thinking_temperature ?? "";
   $("s-max").value = s.max; $("s-seed").value = s.seed; $("s-minp").value = s.min_p ?? "";
   $("s-math").setAttribute("aria-checked", String(!!s.math));
   const script = scriptChoice(s);
@@ -3176,9 +3198,7 @@ function sharedDefaults(s) {
   const d = {};
   const effort = thinkingEffort(s);
   if (effort) d.reasoning_effort = effort;
-  if (!(+s.temperature > 0)) d.temperature = 0;
-  else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
-  if (+s.temperature > 0 && s.min_p !== "" && s.min_p != null) d.min_p = +s.min_p;
+  applySamplingFields(d, s);
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
   if (projectionLoaded()) d.refusal_removal = s.esp !== false;
@@ -3232,6 +3252,13 @@ function thinkingButtons() {
 }
 const SAMPLING_SLIDERS = [["s-temp", "temperature"], ["s-topp", "top_p"], ["s-topk", "top_k"]];
 function outputs() {
+  const sMode = segValue("s-sampling") || "auto";
+  $("sampling-custom").hidden = sMode !== "custom";
+  $("o-sampling").textContent = {
+    auto: tr("drawer.samplingAutoNote", "Adjusts temperature automatically by phase (thinking, answer, tool call) and token uncertainty."),
+    greedy: tr("drawer.samplingGreedyNote", "Always picks the most likely token (temperature 0, repeatable)."),
+    custom: tr("drawer.samplingCustomNote", "Sends your custom sampling values below."),
+  }[sMode] || "";
   const t = +$("s-temp").value;
   $("o-temp").textContent = t === 0 ? tr("drawer.greedy", "0 · greedy") : t.toFixed(2);
   $("o-topp").textContent = (+$("s-topp").value).toFixed(2);
@@ -3244,12 +3271,17 @@ function outputs() {
   const busyMode = segValue("s-busy");
   $("o-busy").textContent = {queue: tr("drawer.busyQueueNote", "Your message waits and goes as soon as the answer is done."),
     interject: tr("drawer.busyInterjectNote", "The answer stops where it is (what is written stays) and your message goes at once. A tool that is running finishes first.")}[busyMode] || "";
-  for (const id of ["s-topp", "s-topk", "s-minp"]) $(id).disabled = t === 0;
+  for (const id of ["s-thinktemp", "s-topp", "s-topk", "s-minp"]) $(id).disabled = t === 0;
   for (const [id, key] of SAMPLING_SLIDERS) {   // a default button where the slider is off its default
     const b = $(id)._reset;
     if (b) b.disabled = $(id).disabled || +$(id).value === +DEFAULTS[key];
   }
 }
+for (const b of $("s-sampling").children) b.onclick = () => {
+  for (const x of $("s-sampling").children) x.setAttribute("aria-checked", String(x === b));
+  if (b.dataset.v === "custom" && !(+($("s-temp").value) > 0)) $("s-temp").value = DEFAULTS.temperature;
+  outputs();
+};
 for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const b of $("s-script").children) b.onclick = () => {
   const prevLang = segValue("s-script"), prevSoft = segValue("s-scriptsoft");
@@ -3286,9 +3318,12 @@ $("s-apply").onclick = async () => {
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
   const sel = segValue("s-thinking");
+  const sampSel = segValue("s-sampling") || "auto";
   const compSel = segValue("s-compress") || "off";
   const chosenScript = segValue("s-script"), chosenSoft = segValue("s-scriptsoft") || "";
-  settings = {thinking: sel && sel !== thinkingInfo().default ? sel : "", thinking_v: 2, defaults_v: 2, temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+  settings = {thinking: sel && sel !== thinkingInfo().default ? sel : "", thinking_v: 2, defaults_v: 2,
+              samplingMode: sampSel, temperature: +$("s-temp").value,
+              thinking_temperature: $("s-thinktemp").value.trim(), top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, min_p: $("s-minp").value.trim(), max: $("s-max").value.trim(),
               seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),

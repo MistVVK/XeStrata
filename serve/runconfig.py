@@ -58,8 +58,8 @@ EDITABLE = [
      "strong (ko/zh default: target-language boost + light penalty), mild (boost only), or off (script bans only)"),
     ("context_compress", ("enum", [option_values.COMPRESS_OFF, *option_values.COMPRESS_MODES]),
      "Compress large tool outputs in API requests (BETA) for requests that name none: "
-     "lossless (ANSI/duplicates/JSON), tool (lossless plus smart trimming of large logs/diffs/HTML); "
-     "off: as the client sends them"),
+     "auto (compress tool outputs past 75% of the context), lossless (ANSI/duplicates/JSON), "
+     "tool (lossless plus smart trimming of large logs/diffs/HTML); off: as the client sends them"),
     ("aliases", "names", "Other model names the server lists and answers to (comma-separated)"),
     ("idle_unload_s", "num>=0", "Unload the model after this many seconds without requests (0 or empty: never)"),
     ("keepwarm", "num>=0",

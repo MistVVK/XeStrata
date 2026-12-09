@@ -133,6 +133,7 @@
  "setup.api-key.hint": "(keiner) ein Schlüssel, den die Clients senden müssen; mehrere: key1,key2",
  "setup.api-key.label": "API-Schlüssel",
  "setup.cancel": "Abbrechen",
+ "setup.context-compress.choice.auto": "Automatisch (BETA): Werkzeugausgaben ab 75 % des Kontextfensters komprimieren",
  "setup.context-compress.choice.lossless": "Verlustfrei (BETA): ANSI-Codes entfernen, wiederholte Zeilen zusammenfassen, JSON verdichten",
  "setup.context-compress.choice.off": "Aus: Anfragen unverändert wie vom Client gesendet (empfohlen)",
  "setup.context-compress.choice.tool": "Werkzeugausgaben (BETA): verlustfrei plus intelligentes Kürzen großer Logs, Diffs und langer Werkzeugausgaben (Datei-Lese-/-Bearbeitungswerkzeuge unberührt)",

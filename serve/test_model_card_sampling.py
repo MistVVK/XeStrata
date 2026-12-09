@@ -254,6 +254,20 @@ class PhaseAndEdtAutoSampling(unittest.TestCase):
         self.assertNotIn("edt=1", k)
         self.assertNotIn("think_temperature=", k)
         self.assertNotIn("tool_temperature=", k)
+        # Request scalar temperature still wins when lower layers carry auto / thinking_temperature
+        self.svc.shared = {"sampling_mode": "auto", "thinking_temperature": 0.9}
+        k_override = self.keys(temperature=0.2)
+        self.assertIn("temperature=0.2", k_override)
+        self.assertNotIn("edt=1", k_override)
+        self.assertNotIn("think_temperature=", k_override)
+        self.assertNotIn("tool_temperature=", k_override)
+        # Custom scalar temperature + custom thinking_temperature keeps both without leaking EDT
+        self.svc.shared = {}
+        k_custom_pair = self.keys(temperature=0.5, thinking_temperature=0.85, top_p=0.9, top_k=20)
+        self.assertIn("temperature=0.5", k_custom_pair)
+        self.assertIn("think_temperature=0.85", k_custom_pair)
+        self.assertNotIn("edt=1", k_custom_pair)
+        self.assertNotIn("tool_temperature=", k_custom_pair)
         self.assertEqual(self.keys(temperature=0), "")
 
     def test_inkling_phase_ids_omit_shared_end_message(self):
