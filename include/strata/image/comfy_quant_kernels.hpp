@@ -51,6 +51,7 @@ struct ComfyW4A8GemmArgs {
     int64_t group = 16;
     int64_t ldy = 0;                   ///< Output row stride in elements (`0` -> `N`).
     bool bf16_out = false;
+    bool reuse_x = false;              ///< True when `x8` is unchanged since the previous product on `stream`.
     void* scratch = nullptr;           ///< Optional caller scratch for striped fallback (`null`: queue-owned).
     size_t scratch_bytes = 0;
     prefill::Gemm* gemm = nullptr;     ///< Optional `prefill::Gemm` for FP16 fallback on non-W8A8 devices.

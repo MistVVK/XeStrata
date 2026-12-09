@@ -192,6 +192,8 @@ struct DitProduct {
     /// y left as the product made it, for the reader to scale (W8A8's int32 sums or BF16 values, FP32 sums and rs):
     /// not with an adapter (a delta is FP32, added to scaled values)
     bool defer = false;
+    /// W8A8: x8 is unchanged since the previous product on the same stream (allows reusing prepared tiled-X).
+    bool same_input = false;
 };
 
 /// mf/moss/anima's W8A8 input: rows of up to `cols` int8 values, then two arrays of their scales taken in turn, so

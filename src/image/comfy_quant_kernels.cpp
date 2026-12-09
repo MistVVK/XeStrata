@@ -766,8 +766,11 @@ void comfy_w4a8_dequant16(const int8_t* codes, const uint8_t* s_rel, const float
     comfy_quant_detail::finish(stream, e, "comfy_w4a8_dequant16");
 }
 
-void comfy_w4a8_dequant_i8(const int8_t* codes, const uint8_t* s_rel, const float* codebook, int64_t r0, int64_t r1,
-                           int64_t N, int64_t K, int64_t group, int8_t* out8, void* stream) {
+namespace {
+
+void comfy_w4a8_dequant_i8_impl(const int8_t* codes, const uint8_t* s_rel, const float* codebook, int64_t r0,
+                                int64_t r1, int64_t N, int64_t K, int64_t group, int8_t* out8, bool pack_b256_k64,
+                                void* stream) {
     if (r1 <= r0) return;
     (void) N;
     const int64_t rows = r1 - r0;
@@ -781,6 +784,28 @@ void comfy_w4a8_dequant_i8(const int8_t* codes, const uint8_t* s_rel, const floa
         constexpr size_t kWg = 256;
         const size_t global = ((size_t) total + kWg - 1) / kWg * kWg;
         const auto* ucodes = reinterpret_cast<const uint8_t*>(codes);
+        if (pack_b256_k64 && (rows % 256) == 0 && (K % 64) == 0) {
+            const int64_t k64 = K / 64;
+            const auto e = q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> cb_slm(sycl::range<1>(16), h);
+                h.parallel_for(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) {
+                    const int lid = (int) it.get_local_id(0);
+                    if (lid < 16) cb_slm[lid] = codebook != nullptr ? codebook[lid] : static_cast<float>(lid) - 8.0f;
+                    sycl::group_barrier(it.get_group());
+                    const int64_t idx = (int64_t) it.get_global_id(0);
+                    if (idx >= total) return;
+                    const int64_t r = idx / groups, g = idx - r * groups;
+                    const uint8_t* src = ucodes + r * (K / 2) + g * 8;
+                    const float* cb = cb_slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+                    const int64_t dst_off =
+                        ((r / 256) * k64 + (g / 4)) * int64_t{16384} + (r % 256) * 64 + (g & 3) * 16;
+                    *reinterpret_cast<comfy_quant_detail::u32x4*>(out8 + dst_off) =
+                        comfy_quant_detail::decode_group16_i8(src, s_rel[idx], cb);
+                });
+            });
+            comfy_quant_detail::finish(stream, e, "comfy_w4a8_dequant_i8 (packed)");
+            return;
+        }
         const auto e = q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> cb_slm(sycl::range<1>(16), h);
             h.parallel_for(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) {
@@ -814,6 +839,13 @@ void comfy_w4a8_dequant_i8(const int8_t* codes, const uint8_t* s_rel, const floa
         }
     });
     comfy_quant_detail::finish(stream, e, "comfy_w4a8_dequant_i8");
+}
+
+}  // namespace
+
+void comfy_w4a8_dequant_i8(const int8_t* codes, const uint8_t* s_rel, const float* codebook, int64_t r0, int64_t r1,
+                           int64_t N, int64_t K, int64_t group, int8_t* out8, void* stream) {
+    comfy_w4a8_dequant_i8_impl(codes, s_rel, codebook, r0, r1, N, K, group, out8, false, stream);
 }
 
 void comfy_int8_dequant16(const int8_t* w, const float* row_scale, int64_t r0, int64_t r1, int64_t N, int64_t K,
@@ -858,17 +890,18 @@ void comfy_w4a8_gemm_striped(const ComfyW4A8GemmArgs& a, void* stream) {
     if (a.T <= 0 || a.N <= 0 || a.K <= 0) return;
     const int64_t ldy = a.ldy > 0 ? a.ldy : a.N;
     sycl::queue& q = comfy_quant_detail::queue_for(stream);
-    const bool w8_ok = a.x8 != nullptr && a.sx != nullptr &&
-                       (prefill::Gemm::i8_usable(stream) || kernels::i8_gemm_ok(stream));
+    const kernels::I8GemmCaps i8_caps = kernels::i8_gemm_caps(stream);
+    const bool w8_ok = a.x8 != nullptr && a.sx != nullptr && (prefill::Gemm::i8_usable(stream) || i8_caps.ok);
     if (w8_ok) {
         // Fill as many N-rows per pass as the caller's scratch allows (single-buffer: dequant and GEMM serialize
         // on the same in-order stream), avoiding small-N wave tail waste when larger scratch is provided.
+        const int64_t align_n = (a.bf16_out && i8_caps.b_tile_n > 64) ? i8_caps.b_tile_n : 64;
         int64_t stripe = std::min<int64_t>(a.N, 4096);
         if (a.scratch != nullptr && a.bf16_out && a.scratch_bytes >= (size_t) a.K) {
             const int64_t fit = static_cast<int64_t>(a.scratch_bytes / static_cast<size_t>(a.K));
             if (fit > stripe) stripe = std::min<int64_t>(a.N, fit);
         }
-        if (stripe < a.N) stripe = (stripe / 64) * 64;
+        if (stripe < a.N) stripe = (stripe / align_n) * align_n;
         if (stripe <= 0) stripe = a.N;
         const size_t w_buf_bytes = (size_t) stripe * (size_t) a.K;
         const size_t aligned_w = (w_buf_bytes + 255u) & ~size_t(255u);
@@ -887,16 +920,28 @@ void comfy_w4a8_gemm_striped(const ComfyW4A8GemmArgs& a, void* stream) {
         if (base == nullptr) throw std::runtime_error("comfy_w4a8_gemm_striped: no GPU scratch memory");
         auto* w8 = reinterpret_cast<int8_t*>(base);
         int32_t* s32 = s32_in_base ? reinterpret_cast<int32_t*>(base + aligned_w) : nullptr;
+        bool x_prep = false;
+        const int8_t* xp =
+            a.bf16_out ? kernels::i8_gemm_prepare_x_scratch(a.x8, a.T, a.K, a.reuse_x, x_prep, stream) : a.x8;
         const int64_t k_half = a.K / 2, k_grp = a.K / a.group;
         for (int64_t n0 = 0; n0 < a.N; n0 += stripe) {
             const int64_t sn = std::min<int64_t>(stripe, a.N - n0);
-            comfy_w4a8_dequant_i8(a.codes + n0 * k_half, a.s_rel + n0 * k_grp, a.codebook, 0, sn, sn, a.K, a.group, w8,
-                                  stream);
+            const bool pack_w = a.bf16_out && a.group == 16 && (reinterpret_cast<uintptr_t>(w8) & 15u) == 0u &&
+                                i8_caps.b_tile_n == 256 && i8_caps.b_tile_k == 64 &&
+                                kernels::i8_gemm_can_pack_w(sn, a.K, stream) &&
+                                kernels::i8_gemm_takes(a.T, sn, a.K, ldy, stream);
+            comfy_w4a8_dequant_i8_impl(a.codes + n0 * k_half, a.s_rel + n0 * k_grp, a.codebook, 0, sn, sn, a.K, a.group,
+                                       w8, pack_w, stream);
             if (a.bf16_out) {
                 auto* dst16 = static_cast<uint16_t*>(a.out) + n0;
-                if (kernels::i8_gemm_bf16(a.x8, a.sx, w8, a.s_channel + n0, a.bias != nullptr ? a.bias + n0 : nullptr,
-                                          dst16, a.T, sn, a.K, ldy, stream))
+                if (kernels::i8_gemm_bf16_ex(xp, a.sx, w8, a.s_channel + n0, a.bias != nullptr ? a.bias + n0 : nullptr,
+                                             dst16, a.T, sn, a.K, ldy, x_prep, pack_w, stream))
                     continue;
+                // Fused kernel declined: if `w8` was written in packed B layout, re-decode row-major before Gemm::i8.
+                if (pack_w) {
+                    comfy_w4a8_dequant_i8_impl(a.codes + n0 * k_half, a.s_rel + n0 * k_grp, a.codebook, 0, sn, sn, a.K,
+                                               a.group, w8, false, stream);
+                }
                 if (s32 == nullptr) {
                     s32 = reinterpret_cast<int32_t*>(comfy_quant_detail::queue_scratch(q, s32_bytes));
                     if (s32 == nullptr) throw std::runtime_error("comfy_w4a8_gemm_striped: no GPU s32 scratch");

@@ -9,6 +9,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/image/gpu_buf.hpp"
 #include "strata/image/qi_kernels.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/rows_i8.hpp"
 #include "strata/prefill/gemm.hpp"
 
@@ -148,7 +149,9 @@ DitOut DitProducts::run(const DitProduct& p) {
         // the reader (defer)
         const int8_t* w8 = p.w8 != nullptr ? p.w8 : reinterpret_cast<const int8_t*>(p.d) + p.row0 * w.k;
         const float* sw = p.sw != nullptr ? p.sw : reinterpret_cast<const float*>(p.d + w.n * w.k) + p.row0;
-        if (prefill::Gemm::w8a8(p.x8, p.sx, w8, sw, p.bias, y, T, rows, w.k, ldy, defer, s)) {
+        bool x_prep = false;
+        const int8_t* xp = defer ? kernels::i8_gemm_prepare_x_scratch(p.x8, T, w.k, p.same_input, x_prep, s) : p.x8;
+        if (prefill::Gemm::w8a8_ex(xp, p.sx, w8, sw, p.bias, y, T, rows, w.k, ldy, defer, x_prep, false, p.x8, w8, s)) {
             out.f = nullptr;
             out.bf = reinterpret_cast<const uint16_t*>(y);
             return out;
@@ -200,6 +203,7 @@ DitOut DitProducts::run(const uint16_t* x16, const float* rs, const DitW& w, con
     p.y = y;
     p.T = T;
     p.defer = defer;
+    p.same_input = same_input;
     if (w.type == kDitW8 && T > 0) {
         p.x8 = in.q;
         p.sx = in.take(x16, rs, T, w.k, same_input, *s_);

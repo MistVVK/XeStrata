@@ -82,6 +82,12 @@ public:
     /// where i8_usable or kernels::i8_gemm_ok says yes.
     static bool w8a8(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
                      int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, void* stream);
+    /// Extended `w8a8` accepting an optional pre-prepared `X` (`x_prepared`, from `kernels::i8_gemm_prepare_x*`) and/or
+    /// pre-packed `W` (`w_prepared`, from `kernels::i8_gemm_pack_w`).  Falls back to row-major `i8` using `X_row` /
+    /// `W_row` (defaults to `X` / `W` when null) if the fused kernel does not take the product.
+    static bool w8a8_ex(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
+                        int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, bool x_prepared, bool w_prepared,
+                        const int8_t* X_row, const int8_t* W_row, void* stream);
     /// Whether `stream`'s GPU has a hardware-accelerated FP8 E4M3 GEMM path (C4: cuBLASLt sm_89+, oneDNN, or GFX12 WMMA).
     static bool fp8_usable(void* stream);
     /// Scaled OCP FP8 E4M3 GEMM (C4): Y[T, N] (BF16 if `bf16_out`, else FP32) = (X . W^T) * sx[t] * sw[n] + bias[n].

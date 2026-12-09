@@ -1167,6 +1167,7 @@ DitOut PH3ImageDit::run_mat(const MatMeta& m, const uint8_t* blk_dev, const uint
                 a.group = m.group;
                 a.ldy = m.n;
                 a.bf16_out = true;
+                a.reuse_x = same_input;
                 a.scratch = w8_unpack_;
                 a.scratch_bytes = w8_unpack_bytes_;
                 comfy_w4a8_gemm(a, s_);
@@ -1189,6 +1190,7 @@ DitOut PH3ImageDit::run_mat(const MatMeta& m, const uint8_t* blk_dev, const uint
             p.y = y;
             p.T = rows;
             p.defer = defer;
+            p.same_input = same_input;
             return prod_.run(p);
         }
         // Non-W8A8 device fallback: dequantize w4a8 to rotated FP16 weight, rotate FP16 activations, run FP16 GEMM.
@@ -1220,6 +1222,7 @@ DitOut PH3ImageDit::run_mat(const MatMeta& m, const uint8_t* blk_dev, const uint
             p.y = y;
             p.T = rows;
             p.defer = defer;
+            p.same_input = same_input;
             return prod_.run(p);
         }
         // Non-W8A8 device fallback

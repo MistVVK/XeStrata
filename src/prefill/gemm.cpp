@@ -1698,18 +1698,25 @@ bool Gemm::llm_fp8(void* stream, bool dense) {
 // products (the shared experts, N 512 and 640) were slower in W8A8 from 4096 rows on the B70 (0.21 -> 0.28 ms at
 // 8192 rows), so native_llm takes only N >= 1024; below 1024 rows the weight's conversion outweighs the product
 // (the B70's attn_qkv at 512 rows: 0.74 native, 0.73 W8A8 with BF16 out, more with FP32's).
-bool Gemm::w8a8(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
-                int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, void* stream) {
+bool Gemm::w8a8_ex(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
+                   int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, bool x_prepared, bool w_prepared,
+                   const int8_t* X_row, const int8_t* W_row, void* stream) {
     if (T <= 0 || N <= 0) return false;
     auto* y16 = static_cast<uint16_t*>(Y);
     auto* y32 = static_cast<int32_t*>(Y);
-    if (bf16_out && w8_fused(stream) && strata::kernels::i8_gemm_bf16(X, sx, W, sw, bias, y16, T, N, K, ldy, stream)) {
+    if (bf16_out && w8_fused(stream) &&
+        strata::kernels::i8_gemm_bf16_ex(X, sx, W, sw, bias, y16, T, N, K, ldy, x_prepared, w_prepared, stream)) {
         training_gemm("w8a8", "fused", T, N, K);
         return true;
     }
     training_gemm("w8a8", "i8-sums", T, N, K);
-    i8(X, W, y32, T, N, K, ldy, stream);
+    i8(X_row != nullptr ? X_row : X, W_row != nullptr ? W_row : W, y32, T, N, K, ldy, stream);
     return false;
+}
+
+bool Gemm::w8a8(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
+                int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, void* stream) {
+    return w8a8_ex(X, sx, W, sw, bias, Y, T, N, K, ldy, bf16_out, false, false, X, W, stream);
 }
 
 bool Gemm::f16_groups(const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y, const int32_t* bounds, int G,
@@ -1924,7 +1931,7 @@ bool Gemm::native_w8a8(const uint16_t* X, int ggml_type, const void* W_blocks, f
 bool Gemm::native_w8a8_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_bf16, int64_t T,
                             int64_t N, int64_t K, int64_t ldy) {
     if (ldy <= 0) ldy = N;
-    const bool try_fused = w8_fused(stream_);
+    const bool try_fused = w8_fused(stream_) && strata::kernels::i8_gemm_takes(T, N, K, ldy, stream_);
     const bool can_fallback = i8_usable(stream_);
     if (!try_fused && !can_fallback) return false;
     // Allocate int32 fallback buffer inside the same AuxW8Fp8Scratch grant only when needed so Y_bf16 is never
