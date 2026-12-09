@@ -760,8 +760,8 @@ struct Df2AttnNvKernel {
                 df2_ldsm4_trans(vf, xe::nv::smem_addr(s_kv_w + (size_t) vr * D_WARP + (size_t) swz * 8));
 #pragma unroll
                 for (int m = 0; m < M_TILES; ++m) {
-                    xe::nv::mma_f16<false>(o_acc[m][2 * n2], pf[m], vf[0], vf[1]);
-                    xe::nv::mma_f16<false>(o_acc[m][2 * n2 + 1], pf[m], vf[2], vf[3]);
+                    xe::nv::mma_f16<false>(o_acc[m][static_cast<size_t>(n2) * 2u], pf[m], vf[0], vf[1]);
+                    xe::nv::mma_f16<false>(o_acc[m][static_cast<size_t>(n2) * 2u + 1u], pf[m], vf[2], vf[3]);
                 }
             }
         }
@@ -1203,7 +1203,9 @@ struct Df2Q8MmaKernel {
     static constexpr int kSaU32 = USE_SLM_A ? ((8 * kSaStride) / 4) : 0;   // 1056 or 0
     static constexpr int kSdU32 = USE_SLM_A ? (16 * 8) : 0;                // 128 or 0
     static constexpr int kSubB = (16 / KS_WG >= 4) ? 4 : 2;
+    static constexpr int kNvRowStrideU32 = 36;   // 32 u32 (128 B = 4 blocks) + 4 u32 pad -> 16B aligned, 0-conflict LDS
     static constexpr int kSbU32PerSg = (P == 0 || P == 1) ? (4 * 8 * SG)
+                                     : (P == 2)          ? (16 * kNvRowStrideU32)
                                      : (P == 3)          ? (16 * kSubB * 32 / 4)
                                                          : 0;
     static constexpr int kMainSmemU32 = kSaU32 + kSdU32 + NSG * kSbU32PerSg;
@@ -1360,6 +1362,7 @@ struct Df2Q8MmaKernel {
 #if STRATA_NV_MMA
     void nv_body(nd_item<1> it) const {
         const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
         const int tid = (int) it.get_local_id(0);
         const int sgid = tid >> 5;
         const int lane = tid & 31;
@@ -1388,6 +1391,7 @@ struct Df2Q8MmaKernel {
         const auto sm_base = smem.template get_multi_ptr<sycl::access::decorated::no>();
         int8_t* s_xq = reinterpret_cast<int8_t*>(sm_base.get());
         float* s_xd = reinterpret_cast<float*>(sm_base.get() + kSaU32);
+        uint32_t* s_w_sg = sm_base.get() + kSaU32 + kSdU32 + (size_t) sgid * kSbU32PerSg;
 
         for (int st = 0; st < steps; ++st) {
             stage_step_a(grp, tid, col0, st, s_xq, s_xd);
@@ -1408,35 +1412,58 @@ struct Df2Q8MmaKernel {
                     dw1_pk[rt][4] = b1[0]; dw1_pk[rt][5] = b1[1]; dw1_pk[rt][6] = b1[2]; dw1_pk[rt][7] = b1[3];
                 }
             }
-            for (int bi = 0; bi < 16; ++bi) {
-                const uint32_t* xp = reinterpret_cast<const uint32_t*>(s_xq + (size_t) gid * kSaStride +
-                                                                      (size_t) bi * 32);
-                const uint32_t b0 = xp[tig];
-                const uint32_t b1 = xp[4 + tig];
-                const float xs0 = s_xd[bi * 8 + 2 * tig];
-                const float xs1 = s_xd[bi * 8 + 2 * tig + 1];
+            // Stage 4 blocks (128 B/row x 16 rows) via coalesced 16B vector loads into padded per-warp SLM so cold
+            // VRAM reads avoid 8-row strided 16B overfetch and LDS reads stay bank-conflict free.
+            for (int bi0 = 0; bi0 < 16; bi0 += 4) {
 #pragma unroll
                 for (int rt = 0; rt < RT; ++rt) {
                     if (!active[rt]) continue;
-                    const uint32_t* w0p = reinterpret_cast<const uint32_t*>(
-                        static_cast<const uint8_t*>(sgm[rt].q) + (size_t) row_in_seg[rt] * (size_t) n_in +
-                        (size_t) st * 4096 + (size_t) gid * 512 + (size_t) bi * 32);
-                    const uint32_t* w1p = w0p + 2 * (size_t) n_in;
-                    const uint32_t a[4] = {w0p[tig], w1p[tig], w0p[4 + tig], w1p[4 + tig]};
-                    int d[4] = {0, 0, 0, 0};
-                    xe::nv::mma_s8(d, a, b0, b1);
-                    const uint32_t pk0 = dw0_pk[rt][bi >> 1];
-                    const uint32_t pk1 = dw1_pk[rt][bi >> 1];
-                    const uint16_t db0 = (bi & 1) ? static_cast<uint16_t>(pk0 >> 16)
-                                                  : static_cast<uint16_t>(pk0 & 0xFFFFu);
-                    const uint16_t db1 = (bi & 1) ? static_cast<uint16_t>(pk1 >> 16)
-                                                  : static_cast<uint16_t>(pk1 & 0xFFFFu);
-                    const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(db0));
-                    const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(db1));
-                    acc[rt][0] = sycl::fma(dw0 * xs0, static_cast<float>(d[0]), acc[rt][0]);
-                    acc[rt][1] = sycl::fma(dw0 * xs1, static_cast<float>(d[1]), acc[rt][1]);
-                    acc[rt][2] = sycl::fma(dw1 * xs0, static_cast<float>(d[2]), acc[rt][2]);
-                    acc[rt][3] = sycl::fma(dw1 * xs1, static_cast<float>(d[3]), acc[rt][3]);
+                    const uint8_t* q_seg = static_cast<const uint8_t*>(sgm[rt].q) +
+                                           (size_t) row_in_seg[rt] * (size_t) n_in +
+                                           (size_t) st * 4096 + (size_t) bi0 * 32;
+#pragma unroll
+                    for (int rp = 0; rp < 4; ++rp) {
+                        const int idx = rp * 32 + lane;
+                        const int rr = idx >> 3;
+                        const int c16 = idx & 7;
+                        const int h8 = rr >> 3;
+                        const int rl = rr & 7;
+                        const df2_u32x4 v = *reinterpret_cast<const df2_u32x4*>(
+                            q_seg + (size_t) h8 * 8 * (size_t) n_in + (size_t) rl * 512 + (size_t) c16 * 16);
+                        *reinterpret_cast<df2_u32x4*>(
+                            s_w_sg + (size_t) rr * kNvRowStrideU32 + (size_t) c16 * 4) = v;
+                    }
+                    sycl::group_barrier(sg);
+#pragma unroll
+                    for (int b_sub = 0; b_sub < 4; ++b_sub) {
+                        const int bi = bi0 + b_sub;
+                        const uint32_t* xp = reinterpret_cast<const uint32_t*>(s_xq + (size_t) gid * kSaStride +
+                                                                              (size_t) bi * 32);
+                        const uint32_t b0 = xp[tig];
+                        const uint32_t b1 = xp[4 + tig];
+                        const float xs0 = s_xd[bi * 8 + 2 * tig];
+                        const float xs1 = s_xd[bi * 8 + 2 * tig + 1];
+                        const uint32_t* w0p = s_w_sg + (size_t) gid * kNvRowStrideU32 + (size_t) b_sub * 8;
+                        const uint32_t* w1p = s_w_sg + (size_t) (gid + 8) * kNvRowStrideU32 + (size_t) b_sub * 8;
+                        const uint32_t a[4] = {w0p[tig], w1p[tig], w0p[4 + tig], w1p[4 + tig]};
+                        int d[4] = {0, 0, 0, 0};
+                        xe::nv::mma_s8(d, a, b0, b1);
+                        const uint32_t pk0 = dw0_pk[rt][bi >> 1];
+                        const uint32_t pk1 = dw1_pk[rt][bi >> 1];
+                        const uint16_t db0 = (bi & 1) ? static_cast<uint16_t>(pk0 >> 16)
+                                                      : static_cast<uint16_t>(pk0 & 0xFFFFu);
+                        const uint16_t db1 = (bi & 1) ? static_cast<uint16_t>(pk1 >> 16)
+                                                      : static_cast<uint16_t>(pk1 & 0xFFFFu);
+                        const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(db0));
+                        const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(db1));
+                        acc[rt][0] = sycl::fma(dw0 * xs0, static_cast<float>(d[0]), acc[rt][0]);
+                        acc[rt][1] = sycl::fma(dw0 * xs1, static_cast<float>(d[1]), acc[rt][1]);
+                        acc[rt][2] = sycl::fma(dw1 * xs0, static_cast<float>(d[2]), acc[rt][2]);
+                        acc[rt][3] = sycl::fma(dw1 * xs1, static_cast<float>(d[3]), acc[rt][3]);
+                    }
+                    if (RT > 1 || bi0 + 4 < 16) {
+                        sycl::group_barrier(sg);
+                    }
                 }
             }
             if (st + 1 < steps) sycl::group_barrier(grp);
