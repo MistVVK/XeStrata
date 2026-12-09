@@ -606,6 +606,11 @@ bool vmem_hip_backend() {
     catch (const std::exception&) { return false; }
 }
 
+bool backend_is_level_zero() {
+    try { return rt().device().get_backend() == sycl::backend::ext_oneapi_level_zero; }
+    catch (const std::exception&) { return false; }
+}
+
 bool vmem_supported() {
     try { return rt().device().has(sycl::aspect::ext_oneapi_virtual_mem); }
     catch (const std::exception& e) { return fail("vmem_supported", e); }

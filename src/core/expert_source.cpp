@@ -3586,6 +3586,41 @@ bool FileExpertSource::pin_complement(
         return false;
     }
 
+#if !defined(_WIN32)
+    // #103 (follow-up to #42): on Linux Level Zero (xe/i915), kernel compaction can relocate an unlocked pageable
+    // std::malloc RAM copy while the copy engine reads it, causing BCS CAT errors.  Lock it in place when
+    // vm.compact_unevictable_allowed=0 (matching PinnedArena::hold_in_place); otherwise note why it stays movable.
+    if (heap && bytes > 0 && locked == 0 && partial_pin == 0 && strata::gpu::backend_is_level_zero()) {
+        int cua = -1;
+        if (std::FILE* f = std::fopen("/proc/sys/vm/compact_unevictable_allowed", "r")) {
+            char buf[32] = {};
+            if (std::fgets(buf, sizeof buf, f) != nullptr) {
+                char* end = nullptr;
+                const long v = std::strtol(buf, &end, 10);
+                if (end != buf) cua = (int) v;
+            }
+            std::fclose(f);
+        }
+        if (cua == 0) {
+            const strata::platform::LockResult lr = strata::platform::lock_resident(arena, bytes);
+            if (lr.ok && lr.locked_bytes > 0) {
+                locked = lr.locked_bytes;
+                lock_off = 0;
+                note += std::string(note.empty() ? "" : "; ") +
+                        "locked in RAM, where compaction leaves it (vm.compact_unevictable_allowed=0)";
+            } else {
+                note += std::string(note.empty() ? "" : "; ") +
+                        "memory compaction can move the pageable copy (" + lr.note +
+                        "; RLIMIT_MEMLOCK for it locks it in place, #103)";
+            }
+        } else {
+            note += std::string(note.empty() ? "" : "; ") +
+                    "memory compaction can move the pageable copy (vm.compact_unevictable_allowed=" +
+                    std::to_string(cua) + "; set 0 with RLIMIT_MEMLOCK to lock it in place, #103)";
+        }
+    }
+#endif
+
     complement_arena_ = arena;
     complement_chunks_ = std::move(chunks);
     complement_host_ = host;
