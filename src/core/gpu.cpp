@@ -117,12 +117,55 @@ Status fail_query(const char* what, const std::exception& e) {
 
 core::Runtime& rt() { return core::Runtime::get(); }
 
-// A single memset of more than 4 GiB never completes on the B70; the same bytes in 1 GiB pieces do, and a 5 GiB memcpy
-// and kernels addressing past 4 GiB work normally (the 2026-09-30-xe-large-alloc record).
+// Vectorized 16-byte fill kernel replacing queue.memset (which lowers to 1-byte hipMemsetD8Async on ROCm and
+// triggers slow __amd_rocclr_fillBufferUnAligned for byte/non-16B-aligned fills).  Handles arbitrary pointer
+// alignment and byte counts in one graph-capturable launch per <=1 GiB piece across Intel, NVIDIA, and AMD GPUs.
+// A single fill of more than 4 GiB never completes on the B70; 1 GiB pieces avoid that limit as before.
+struct FillBytesKernel {
+    uint8_t* base;
+    size_t head_bytes;
+    size_t n_vec;
+    size_t tail_off;
+    size_t tail_bytes;
+    uint32_t word;
+    uint8_t byte_val;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t gid = it.get_global_id(0);
+        const size_t stride = it.get_global_range(0);
+        if (gid < head_bytes) base[gid] = byte_val;
+        if (n_vec > 0u) {
+            auto* p16 = reinterpret_cast<sycl::uint4*>(base + head_bytes);
+            const sycl::uint4 v4{word, word, word, word};
+            for (size_t i = gid; i < n_vec; i += stride) p16[i] = v4;
+        }
+        if (gid < tail_bytes) base[tail_off + gid] = byte_val;
+    }
+};
+
 constexpr size_t kPiece = size_t(1) << 30;
 sycl::event memset_pieces(sycl::queue& queue, void* dst, int value, size_t bytes) {
+    if (bytes == 0u) return {};
+    const uint8_t b = static_cast<uint8_t>(value);
+    const uint32_t word = static_cast<uint32_t>(b) * 0x01010101u;
+    constexpr size_t kWg = 256u;
+    constexpr size_t kMaxGroups = 4096u;
     sycl::event e;
-    for (size_t o = 0; o < bytes; o += kPiece) e = queue.memset((uint8_t*) dst + o, value, std::min(kPiece, bytes - o));
+    for (size_t o = 0; o < bytes; o += kPiece) {
+        auto* base = static_cast<uint8_t*>(dst) + o;
+        const size_t n = std::min(kPiece, bytes - o);
+        const size_t align_off = static_cast<size_t>(reinterpret_cast<uintptr_t>(base) & 15u);
+        size_t head_bytes = (align_off == 0u) ? 0u : (16u - align_off);
+        if (head_bytes > n) head_bytes = n;
+        const size_t rem = n - head_bytes;
+        const size_t n_vec = rem >> 4;
+        const size_t tail_off = head_bytes + (n_vec << 4);
+        const size_t tail_bytes = n - tail_off;
+        const size_t work = std::max<size_t>({n_vec, head_bytes, tail_bytes, size_t{1}});
+        const size_t groups = std::min<size_t>(kMaxGroups, (work + kWg - 1u) / kWg);
+        e = queue.parallel_for(sycl::nd_range<1>(groups * kWg, kWg),
+                               FillBytesKernel{base, head_bytes, n_vec, tail_off, tail_bytes, word, b});
+    }
     return e;
 }
 // A stream is a queue of the device it was created on, whichever device is current (null: the current device's

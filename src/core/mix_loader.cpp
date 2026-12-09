@@ -2137,10 +2137,22 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
 
         if (lay.has_gpu) {
             if (!ensure_moe_scratch(static_cast<int>(T), static_cast<int>(top_k), err)) return false;
-            iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
-                               static_cast<int>(lay.gpu_dn.size()), x_f32, N, ids_dev, weights_dev,
-                               static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_, stream,
-                               shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live, nullptr);
+            const bool use_pre_gpu =
+                pre_xq != nullptr && pre_xs != nullptr && !lay.gpu_gu.empty() &&
+                lay.gpu_gu[0].mat.form.rotated == pre_xq_rotated &&
+                (lay.gpu_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) == pre_xq_g256;
+            if (use_pre_gpu) {
+                iqr::moe_ffn_from_i8_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
+                                           static_cast<int>(lay.gpu_dn.size()), pre_xq, pre_xs, ids_dev, weights_dev,
+                                           static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_,
+                                           stream, shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live,
+                                           nullptr);
+            } else {
+                iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
+                                   static_cast<int>(lay.gpu_dn.size()), x_f32, N, ids_dev, weights_dev,
+                                   static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_, stream,
+                                   shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live, nullptr);
+            }
         }
 
         if (lay.has_cpu) {

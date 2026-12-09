@@ -166,7 +166,8 @@ struct Regions {
 template<typename F>
 char time_layout(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                  const Regions& regions = {}) {
-    const char rule = steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
+    const int sg = xe::native_sg_16_or_32(q.get_device());
+    const char rule = steps_rule(n_in / F::DIV, sg / F::T) ? 1 : 0;
     uint8_t* span = nullptr;
     try {
         // the span: as many places for the matrix as fit, each on a 256-byte boundary
@@ -218,10 +219,18 @@ char time_layout(sycl::queue& q, const void* weights, const void* x_q8_1, float*
             const void* w = !at.empty()       ? (const void*) at[next++ % places]
                             : span != nullptr ? (const void*) (span + (next++ % places) * stride)
                                               : weights;
-            if (l == 2) launch_row2<F, 1, 4>(q, w, x_q8_1, y, n_in, n_out);
-            else if (l > 2) launch_row_multi<F, 1, 4>(q, w, x_q8_1, y, n_in, n_out, l);
-            else if (l == 1) launch_row<F, 1, 8>(q, w, x_q8_1, y, n_in, n_out);
-            else launch_group<F, 1>(q, w, x_q8_1, y, n_in, n_out);
+            if (l == 2) {
+                if (sg == 16) launch_row2<F, 1, 4, 16>(q, w, x_q8_1, y, n_in, n_out);
+                else launch_row2<F, 1, 4, 32>(q, w, x_q8_1, y, n_in, n_out);
+            } else if (l > 2) {
+                if (sg == 16) launch_row_multi<F, 1, 4, 16>(q, w, x_q8_1, y, n_in, n_out, l);
+                else launch_row_multi<F, 1, 4, 32>(q, w, x_q8_1, y, n_in, n_out, l);
+            } else if (l == 1) {
+                if (sg == 16) launch_row<F, 1, 8, 16>(q, w, x_q8_1, y, n_in, n_out);
+                else launch_row<F, 1, 8, 32>(q, w, x_q8_1, y, n_in, n_out);
+            } else {
+                launch_group<F, 1>(q, w, x_q8_1, y, n_in, n_out);
+            }
         };
         auto timed = [&](int l, int reps) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -302,13 +311,19 @@ std::type_index layout_type_key() {
     else return std::type_index(typeid(F));
 }
 
+bool mmvq_slm_enabled() {
+    static const bool on = !env_off("MMVQ_SLM");
+    return on;
+}
+
 // the shape's layout on the queue's GPU (0: work-group, 1..5: rows per sub-group), timed over the call's buffers first
 template<typename F>
 int row_layout(sycl::queue& q, void* stream, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {
     static const bool tune = !env_off("MMVQ_TUNE");
-    if (!tune) return steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
+    const int sg = xe::native_sg_16_or_32(q.get_device());
+    if (!tune) return steps_rule(n_in / F::DIV, sg / F::T) ? 1 : 0;
     return (int) layouts_for(LayoutKey{layout_type_key<F>(), n_in, n_out}).get(q.get_device(), [&]() -> char {
-        if (gpu::is_capturing(stream)) return steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
+        if (gpu::is_capturing(stream)) return steps_rule(n_in / F::DIV, sg / F::T) ? 1 : 0;
         return time_layout<F>(q, weights, x_q8_1, y, n_in, n_out);
     });
 }
@@ -320,10 +335,36 @@ void launch_n(sycl::queue& q, const void* weights, const void* x_q8_1, float* y,
         launch_kernel<F, NCOLS, NW, 2>(q, weights, x_q8_1, y, n_in, n_out, (std::size_t(n_out) + 1) / 2);
         return;
     }
-    if (layout == 2) launch_row2<F, NCOLS, 4>(q, weights, x_q8_1, y, n_in, n_out);
-    else if (layout > 2) launch_row_multi<F, NCOLS, 4>(q, weights, x_q8_1, y, n_in, n_out, layout);
-    else if (layout == 1) launch_row<F, NCOLS, 8>(q, weights, x_q8_1, y, n_in, n_out);
-    else launch_group<F, NCOLS>(q, weights, x_q8_1, y, n_in, n_out);
+    if (layout == 0) {
+        launch_group<F, NCOLS>(q, weights, x_q8_1, y, n_in, n_out);
+        return;
+    }
+    const int sg = xe::native_sg_16_or_32(q.get_device());
+    if constexpr (NCOLS >= 4) {
+        // Multi-column bucket (4..8): stage Q8_1 K-tiles once in SLM across RPG=8 rows (bit-exact with launch_row)
+        // and avoid launch_row2/launch_row_multi accumulator register spill at large NCOLS.
+        const std::size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
+        const std::size_t need = (sg == 16) ? mmvq_row_slm_bytes<F, NCOLS, 8, 16>()
+                                            : mmvq_row_slm_bytes<F, NCOLS, 8, 32>();
+        if (mmvq_slm_enabled() && lmem >= need) {
+            if (sg == 16) launch_row_slm<F, NCOLS, 8, 16>(q, weights, x_q8_1, y, n_in, n_out);
+            else launch_row_slm<F, NCOLS, 8, 32>(q, weights, x_q8_1, y, n_in, n_out);
+            return;
+        }
+        if (sg == 16) launch_row<F, NCOLS, 8, 16>(q, weights, x_q8_1, y, n_in, n_out);
+        else launch_row<F, NCOLS, 8, 32>(q, weights, x_q8_1, y, n_in, n_out);
+    } else {
+        if (layout == 2) {
+            if (sg == 16) launch_row2<F, NCOLS, 4, 16>(q, weights, x_q8_1, y, n_in, n_out);
+            else launch_row2<F, NCOLS, 4, 32>(q, weights, x_q8_1, y, n_in, n_out);
+        } else if (layout > 2) {
+            if (sg == 16) launch_row_multi<F, NCOLS, 4, 16>(q, weights, x_q8_1, y, n_in, n_out, layout);
+            else launch_row_multi<F, NCOLS, 4, 32>(q, weights, x_q8_1, y, n_in, n_out, layout);
+        } else {
+            if (sg == 16) launch_row<F, NCOLS, 8, 16>(q, weights, x_q8_1, y, n_in, n_out);
+            else launch_row<F, NCOLS, 8, 32>(q, weights, x_q8_1, y, n_in, n_out);
+        }
+    }
 }
 
 void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
@@ -388,9 +429,10 @@ void mmvq_tune(const void* weights, int n_in, int n_out, void* stream, const Reg
         if (x == nullptr || y == nullptr) {   // no VRAM for it: the rule, as in a capture
             if (x != nullptr) sycl::free(x, q);
             if (y != nullptr) sycl::free(y, q);
-            return steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
+            return steps_rule(n_in / F::DIV, xe::native_sg_16_or_32(q.get_device()) / F::T) ? 1 : 0;
         }
-        q.memset(x, 0, native_q8_1_bytes(n_in, 1)).wait_and_throw();
+        strata::gpu::memset_async(x, 0, native_q8_1_bytes(n_in, 1), stream);
+        q.wait_and_throw();
         const char lay = time_layout<F>(q, weights, x, y, n_in, n_out, regions);
         sycl::free(x, q);
         sycl::free(y, q);
@@ -414,10 +456,29 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     const int lay = row_layout<F>(q, stream, w1, x_q8_1, y1, n_in, n_out);
     if ((ncols > 1 && !g_multi_exact) || lay == 0) return false;
     const bool two = (lay == 2);
+    const int sg = xe::native_sg_16_or_32(q.get_device());
+    const std::size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
     auto fire = [&](auto nc_tag) {
         constexpr int NC = decltype(nc_tag)::value;
-        if (two) launch_row2<F, NC, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
-        else launch_row<F, NC, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+        if constexpr (NC >= 4) {
+            const std::size_t need = (sg == 16) ? mmvq_row_slm_bytes<F, NC, 8, 16>()
+                                                : mmvq_row_slm_bytes<F, NC, 8, 32>();
+            if (mmvq_slm_enabled() && lmem >= need) {
+                if (sg == 16) launch_row_slm<F, NC, 8, 16>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+                else launch_row_slm<F, NC, 8, 32>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+                return;
+            }
+            if (sg == 16) launch_row<F, NC, 8, 16>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+            else launch_row<F, NC, 8, 32>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+        } else {
+            if (two) {
+                if (sg == 16) launch_row2<F, NC, 8, 16>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+                else launch_row2<F, NC, 8, 32>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+            } else {
+                if (sg == 16) launch_row<F, NC, 8, 16>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+                else launch_row<F, NC, 8, 32>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+            }
+        }
     };
     switch (ncols) {
         case 1: fire(std::integral_constant<int, 1>{}); break;
@@ -450,15 +511,21 @@ bool mmvq_pair2_impl(const void* w1, const void* w2, const void* x_q8_1, float* 
     if (row_layout<F1>(q, stream, w1, x_q8_1, y1, n_in, n_out1) == 0 ||
         row_layout<F2>(q, stream, w2, x_q8_1, y2, n_in, m2) == 0)
         return false;
+    const int sg = xe::native_sg_16_or_32(q.get_device());
+    auto fire = [&](auto nc_tag) {
+        constexpr int NC = decltype(nc_tag)::value;
+        if (sg == 16) launch_row_pair2<F1, F2, NC, 8, 16>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2);
+        else launch_row_pair2<F1, F2, NC, 8, 32>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2);
+    };
     switch (ncols) {
-        case 1: launch_row_pair2<F1, F2, 1, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
-        case 2: launch_row_pair2<F1, F2, 2, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
-        case 3: launch_row_pair2<F1, F2, 3, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
-        case 4: launch_row_pair2<F1, F2, 4, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
-        case 5: launch_row_pair2<F1, F2, 5, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
-        case 6: launch_row_pair2<F1, F2, 6, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
-        case 7: launch_row_pair2<F1, F2, 7, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
-        case 8: launch_row_pair2<F1, F2, 8, 8>(q, w1, w2, x_q8_1, y1, y2, n_in, n_out1, m2); break;
+        case 1: fire(std::integral_constant<int, 1>{}); break;
+        case 2: fire(std::integral_constant<int, 2>{}); break;
+        case 3: fire(std::integral_constant<int, 3>{}); break;
+        case 4: fire(std::integral_constant<int, 4>{}); break;
+        case 5: fire(std::integral_constant<int, 5>{}); break;
+        case 6: fire(std::integral_constant<int, 6>{}); break;
+        case 7: fire(std::integral_constant<int, 7>{}); break;
+        case 8: fire(std::integral_constant<int, 8>{}); break;
         default: return false;
     }
     return true;
@@ -498,7 +565,8 @@ void iq_tune(const void* weights, int n_in, int n_out, void* stream) {
         void* x = sycl::malloc_device(native_q8_1_bytes(n_in, 1), q);
         float* y = sycl::malloc_device<float>((size_t) n_out, q);
         if (x != nullptr && y != nullptr) {
-            q.memset(x, 0, native_q8_1_bytes(n_in, 1)).wait_and_throw();
+            strata::gpu::memset_async(x, 0, native_q8_1_bytes(n_in, 1), stream);
+            q.wait_and_throw();
             iq_gemv<TY>(weights, x, y, n_in, n_out, 1, stream);
             q.wait_and_throw();
         }
@@ -799,10 +867,12 @@ bool native_mmvq_indexed(int ggml_type, const void* weights, const void* x_q8_1,
     validate_pointer(y);
     validate_pointer(cand);
     auto& q = validate_stream(stream);
+    const int sg = xe::native_sg_16_or_32(q.get_device());
     auto fire = [&](auto tag) {
         using F = typename decltype(tag)::type;
         validate_shape(n_in, 1, F::DIV);
-        launch_row_indexed<F, 8>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+        if (sg == 16) launch_row_indexed<F, 8, 16>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+        else launch_row_indexed<F, 8, 32>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
     };
     switch (ggml_type) {
     case 2: fire(std::type_identity<Q40Traits>{}); break;

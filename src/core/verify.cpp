@@ -394,13 +394,37 @@ void verify_iqr_proj(const WeightRef* w, const float* x_f32, float* y, int64_t n
     namespace iqr = strata::kernels::iqr;
     if (w->iq->form.rotated) {
         if (!xq_ready) {
-            iqr::had_quant_act_i8(x_f32, n_in, n_tok, (int) n_in, w->iq_xq, w->iq_xs,
-                                  iqr::ActScaleMode::Group128, stream);
+            const auto sm = w->iq->form.has_256_group() ? iqr::ActScaleMode::Group256 : iqr::ActScaleMode::Group128;
+            iqr::had_quant_act_i8(x_f32, n_in, n_tok, (int) n_in, w->iq_xq, w->iq_xs, sm, stream);
         }
         iqr::gemm(*w->iq, w->iq_xq, w->iq_xs, n_tok, y, n_out, stream);
     } else {
         iqr::logits_i8(*w->iq, x_f32, n_in, n_tok, y, n_out, stream);
     }
+}
+
+bool verify_iqr_pair(const WeightRef* w0, const WeightRef* w1, const float* x_f32, float* y0, int64_t n_out0,
+                     float* y1, int64_t n_out1, int64_t n_in, int n_tok, void* stream, bool xq_ready) {
+    namespace iqr = strata::kernels::iqr;
+    static const bool pair_on = [] {
+        const char* v = strata::env_get("LFUSE_PAIR");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    if (!pair_on || !w0 || !w1 || !w0->iq || !w1->iq || !w0->iq->form.rotated || !w1->iq->form.rotated ||
+        w0->iq->cols != w1->iq->cols || w0->iq->form.has_256_group() != w1->iq->form.has_256_group() ||
+        !w0->iq_xq || !w0->iq_xs) {
+        return false;
+    }
+    const auto sm = w0->iq->form.has_256_group() ? iqr::ActScaleMode::Group256 : iqr::ActScaleMode::Group128;
+    if (!xq_ready) {
+        iqr::had_quant_act_i8(x_f32, n_in, n_tok, (int) n_in, w0->iq_xq, w0->iq_xs, sm, stream);
+    }
+    if ((w0->iq->rows % 128) != 0 && (w1->iq->rows % 128) == 0) {
+        iqr::gemm_pair_ex(*w1->iq, *w0->iq, w0->iq_xq, w0->iq_xs, n_tok, y1, n_out1, 0, y0, n_out0, 0, stream);
+    } else {
+        iqr::gemm_pair_ex(*w0->iq, *w1->iq, w0->iq_xq, w0->iq_xs, n_tok, y0, n_out0, 0, y1, n_out1, 0, stream);
+    }
+    return true;
 }
 
 }  // namespace
@@ -861,6 +885,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
         sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
+        iqr_moe_xq_ = b.take<int8_t>(T * N);
+        iqr_moe_xs_ = b.take<float>(T * ((N + 127) / 128));
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
@@ -1028,6 +1054,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     bool gate_later_[2] = {false, false};   // the group's shared rows still to be scaled by the combine (pre -> post)
+    bool iqr_pre_ready_[2] = {false, false};
+    bool iqr_pre_rot_[2] = {false, false};
+    bool iqr_pre_g256_[2] = {false, false};
     if (!batch_rec_) groups_[T] = G;
     const int64_t nQall = g.n_qsa_layers();
     // a batch window: row t is slot t, whose state lives in its own session (upstream PR #559)
@@ -1257,7 +1286,11 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 }
                 bool qkv_z_paired = false;
                 if (wqkv->iq) {
-                    verify_iqr_proj(wqkv, xm, qkv + (size_t) tb * C, N, C, n, cs, false);
+                    if (!br && wg->iq) {
+                        qkv_z_paired = verify_iqr_pair(wqkv, wg, xm, qkv + (size_t) tb * C, C,
+                                                       z_ + (size_t) tb * ZV, ZV, N, n, cs, false);
+                    }
+                    if (!qkv_z_paired) verify_iqr_proj(wqkv, xm, qkv + (size_t) tb * C, N, C, n, cs, false);
                 } else {
                     if (!br && !wg->iq) {
                         qkv_z_paired = native_mmvq_pair2(wqkv->native_type, wqkv->native_data, wg->native_type,
@@ -1312,8 +1345,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     stamp(l, 4, grp);
                     if (!qkv_z_paired) {
                         if (wg->iq) {
-                            verify_iqr_proj(wg, xm, z_ + (size_t) tb * ZV, N, ZV, n, cs,
-                                            wqkv->iq && wqkv->iq->form.rotated && wg->iq->form.rotated);
+                            const bool xq_ok = wqkv->iq && wqkv->iq->form.rotated && wg->iq->form.rotated &&
+                                               wqkv->iq->form.has_256_group() == wg->iq->form.has_256_group() &&
+                                               wqkv->iq_xq == wg->iq_xq && wqkv->iq_xs == wg->iq_xs;
+                            verify_iqr_proj(wg, xm, z_ + (size_t) tb * ZV, N, ZV, n, cs, xq_ok);
                         } else {
                             native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV,
                                         n, cs);
@@ -1484,12 +1519,46 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
                 // K and V in one launch where the pair's layout applies (including heterogeneous quant pairs)
+                bool kv_iqr_xq_ready = false;
+                bool kv_iqr_g256 = false;
+                const int8_t* kv_iqr_xq_ptr = nullptr;
+                const float* kv_iqr_xs_ptr = nullptr;
                 if (wk->iq || wv->iq) {
-                    if (wk->iq) verify_iqr_proj(wk, xm, kcur_ + tb * NKV * HD, N, NKV * HD, n, cs, false);
-                    else native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
-                    if (wv->iq) verify_iqr_proj(wv, xm, vcur_ + tb * NKV * HD, N, NKV * HD, n, cs,
-                                                wk->iq && wk->iq->form.rotated && wv->iq->form.rotated);
-                    else native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
+                    if (verify_iqr_pair(wk, wv, xm, kcur_ + tb * NKV * HD, NKV * HD, vcur_ + tb * NKV * HD, NKV * HD,
+                                        N, n, cs, false)) {
+                        kv_iqr_xq_ready = true;
+                        kv_iqr_g256 = wk->iq->form.has_256_group();
+                        kv_iqr_xq_ptr = wk->iq_xq;
+                        kv_iqr_xs_ptr = wk->iq_xs;
+                    } else {
+                        if (wk->iq) {
+                            verify_iqr_proj(wk, xm, kcur_ + tb * NKV * HD, N, NKV * HD, n, cs, false);
+                            if (wk->iq->form.rotated) {
+                                kv_iqr_xq_ready = true;
+                                kv_iqr_g256 = wk->iq->form.has_256_group();
+                                kv_iqr_xq_ptr = wk->iq_xq;
+                                kv_iqr_xs_ptr = wk->iq_xs;
+                            }
+                        } else {
+                            native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N,
+                                        (int) (NKV * HD), n, cs);
+                        }
+                        if (wv->iq) {
+                            const bool reuse_k = kv_iqr_xq_ready && wv->iq->form.rotated &&
+                                                 wv->iq->form.has_256_group() == kv_iqr_g256 &&
+                                                 wv->iq_xq == kv_iqr_xq_ptr && wv->iq_xs == kv_iqr_xs_ptr;
+                            verify_iqr_proj(wv, xm, vcur_ + tb * NKV * HD, N, NKV * HD, n, cs, reuse_k);
+                            if (wv->iq->form.rotated) {
+                                kv_iqr_xq_ready = true;
+                                kv_iqr_g256 = wv->iq->form.has_256_group();
+                                kv_iqr_xq_ptr = wv->iq_xq;
+                                kv_iqr_xs_ptr = wv->iq_xs;
+                            }
+                        } else {
+                            native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N,
+                                        (int) (NKV * HD), n, cs);
+                        }
+                    }
                 } else if (!native_mmvq_pair2(wk->native_type, wk->native_data, wv->native_type, wv->native_data, xq_,
                                               kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs)) {
                     native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
@@ -1593,8 +1662,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 stamp(l, 9, grp);
                 if (!qbr) {
                     if (wq->iq) {
-                        verify_iqr_proj(wq, xm, qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, n, cs,
-                                        wv->iq && wv->iq->form.rotated && wq->iq->form.rotated);
+                        const bool reuse_kv = kv_iqr_xq_ready && wq->iq->form.rotated &&
+                                              wq->iq->form.has_256_group() == kv_iqr_g256 &&
+                                              wq->iq_xq == kv_iqr_xq_ptr && wq->iq_xs == kv_iqr_xs_ptr;
+                        verify_iqr_proj(wq, xm, qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, n, cs, reuse_kv);
                     } else {
                         native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                     (int) (NH * 2 * HD), n, cs);
@@ -1902,7 +1973,28 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }();
             qdedup = mix_loader_ == nullptr && qdedup_on && strata::kernels::cpu::expert_layout().native;
             if (qdedup) win_.expert_input(tb, n, xm, cs);
+            iqr_pre_ready_[grp] = false;
+            iqr_pre_rot_[grp] = false;
+            iqr_pre_g256_[grp] = false;
             try {
+                if (mix_loader_ != nullptr && qdedup_on && iqr_moe_xq_ != nullptr && iqr_moe_xs_ != nullptr &&
+                    wsg->iq != nullptr && wsu->iq != nullptr && wsd->iq != nullptr &&
+                    (wsg->iq->form.rotated || wsu->iq->form.rotated)) {
+                    namespace iqr = strata::kernels::iqr;
+                    const iqr::WeightDev* w_ref = wsg->iq->form.rotated ? wsg->iq : wsu->iq;
+                    const bool g256 = w_ref->form.has_256_group();
+                    const auto sm = g256 ? iqr::ActScaleMode::Group256 : iqr::ActScaleMode::Group128;
+                    const int64_t ngrp = N / (g256 ? 256 : iqr::kBlockK);
+                    int8_t* xq_dst = iqr_moe_xq_ + (size_t) tb * (size_t) N;
+                    float* xs_dst = iqr_moe_xs_ + (size_t) tb * (size_t) ngrp;
+                    iqr::had_quant_act_i8(xm, N, n, (int) N, xq_dst, xs_dst, sm, cs);
+                    nsw.iqr_in_xq = xq_dst;
+                    nsw.iqr_in_xs = xs_dst;
+                    nsw.iqr_in_g256 = g256;
+                    iqr_pre_ready_[grp] = true;
+                    iqr_pre_rot_[grp] = true;
+                    iqr_pre_g256_[grp] = g256;
+                }
                 // the window's combine scales the shared rows itself (upstream b08cf3e1; the same bits, a launch fewer)
                 gate_later_[grp] = shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data,
                                                        sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
@@ -1948,8 +2040,21 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         mode.had_signs = had_sh_;
         if (prof_on_ && grp == 0) mode.stamp = [&stamp, l, grp](int i) { stamp(l, i, grp); };
         if (mix_loader_ != nullptr) {
+            const int8_t* pre_xq = nullptr;
+            const float* pre_xs = nullptr;
+            bool pre_rot = false;
+            bool pre_g256 = false;
+            if (iqr_pre_ready_[grp]) {
+                const int64_t ngrp = N / (iqr_pre_g256_[grp] ? 256 : strata::kernels::iqr::kBlockK);
+                pre_xq = iqr_moe_xq_ + (size_t) tb * (size_t) N;
+                pre_xs = iqr_moe_xs_ + (size_t) tb * (size_t) ngrp;
+                pre_rot = iqr_pre_rot_[grp];
+                pre_g256 = iqr_pre_g256_[grp];
+            }
             if (!mix_loader_->run_moe(l, mixed_ + (size_t) tb * N, ids_ + tb * K, w_ + tb * K, n, K, bo_ + tb * N,
-                                      shared_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr, cs, err))
+                                      shared_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr, cs, err,
+                                      /*ext_scratch=*/nullptr, /*ext_scratch_bytes=*/0, pre_xq, pre_xs, pre_rot,
+                                      pre_g256))
                 return false;
         } else {
             if (eager_kv && !recording_res_) {

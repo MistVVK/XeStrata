@@ -1392,8 +1392,11 @@ bool Dfly2Drafter::draft_with_states(const QsaState* const* states, const ModelG
 
     static const bool graph_env_off = (strata::env_auto("DFLY2_GRAPH") == 0);
     static const bool prof_on = (strata::env_auto("DFLY2_PROFILE") == 1);
+    const bool uses_raw_head_cb = raw_head_logits_ &&
+                                  !(sketch_ != nullptr && native_head_ != nullptr &&
+                                    native_head_->iqr_weight() != nullptr);
     const bool can_graph = !graph_env_off && !graphs_disabled_ && !any_streamed &&
-                           !raw_head_logits_ && out_corr_hidden_host == nullptr;
+                           !uses_raw_head_cb && out_corr_hidden_host == nullptr;
 
     // Warm up one eager pass before capturing graphs so df2_gemm autotunes all shapes outside graph capture.
     bool use_graph = false;

@@ -371,9 +371,10 @@ int time_pick(sycl::queue& queue, const QsaShapes& s, int fmt, int64_t cells, vo
     const int64_t pos0 = cells - T, pages = (cells + PS - 1) / PS, rows = pages * nkv * PS;
     std::vector<void*> owned;
     auto dev = [&](size_t bytes) {
-        void* p = sycl::malloc_device(std::max<size_t>(bytes, 64), queue);
+        const size_t sz = (std::max<size_t>(bytes, 64) + 15u) & ~size_t{15u};
+        void* p = sycl::malloc_device(sz, queue);
         if (p == nullptr) throw std::bad_alloc();
-        queue.memset(p, 0, std::max<size_t>(bytes, 64));
+        queue.fill<uint32_t>(static_cast<uint32_t*>(p), 0u, sz / 4u);
         owned.push_back(p);
         return p;
     };

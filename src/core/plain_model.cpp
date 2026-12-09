@@ -7286,14 +7286,44 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     const auto iqr_mode = iqr_act_mode_ == 1 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
     const float* iqr_x_cur = nullptr;
     int iqr_k_cur = 0, iqr_t_cur = 0;
+    bool iqr_g256_cur = (iqr_act_mode_ == 1);
+    auto iqr_pair = [&](const W& w0, const W& w1, const float* x, float* y0, float* y1, int ncols) -> bool {
+        static const bool pair_on = [] {
+            const char* v = strata::env_get("LFUSE_PAIR");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        if (!pair_on || w0.iq == nullptr || w1.iq == nullptr || !w0.iq->form.rotated || !w1.iq->form.rotated ||
+            w0.iq->cols != w1.iq->cols || w0.iq->form.has_256_group() != w1.iq->form.has_256_group()) {
+            return false;
+        }
+        const bool g256 = w0.iq->form.has_256_group();
+        const bool reuse = x == iqr_x_cur && w0.n_in == iqr_k_cur && ncols == iqr_t_cur && g256 == iqr_g256_cur;
+        if (!reuse) {
+            const auto sm = g256 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+            k::iqr::had_quant_act_i8(x, w0.n_in, ncols, w0.n_in, iqr_xq_, iqr_xs_, sm, cs);
+            iqr_x_cur = x == hn_ ? x : nullptr;
+            iqr_k_cur = w0.n_in;
+            iqr_t_cur = ncols;
+            iqr_g256_cur = g256;
+        }
+        if ((w0.iq->rows % 128) != 0 && (w1.iq->rows % 128) == 0) {
+            k::iqr::gemm_pair_ex(*w1.iq, *w0.iq, iqr_xq_, iqr_xs_, ncols, y1, w1.n_out, 0, y0, w0.n_out, 0, cs);
+        } else {
+            k::iqr::gemm_pair_ex(*w0.iq, *w1.iq, iqr_xq_, iqr_xs_, ncols, y0, w0.n_out, 0, y1, w1.n_out, 0, cs);
+        }
+        return true;
+    };
     auto proj = [&](const W& w, const float* x, float* y, int ncols, bool quantize) {
         if (w.iq != nullptr) {
-            const bool reuse = x == iqr_x_cur && w.n_in == iqr_k_cur && ncols == iqr_t_cur;
+            const bool g256 = w.iq->form.has_256_group();
+            const bool reuse = x == iqr_x_cur && w.n_in == iqr_k_cur && ncols == iqr_t_cur && g256 == iqr_g256_cur;
             if (!reuse) {
-                k::iqr::had_quant_act_i8(x, w.n_in, ncols, w.n_in, iqr_xq_, iqr_xs_, iqr_mode, cs);
+                const auto sm = g256 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+                k::iqr::had_quant_act_i8(x, w.n_in, ncols, w.n_in, iqr_xq_, iqr_xs_, sm, cs);
                 iqr_x_cur = x == hn_ ? x : nullptr;
                 iqr_k_cur = w.n_in;
                 iqr_t_cur = ncols;
+                iqr_g256_cur = g256;
             }
             k::iqr::gemm(*w.iq, iqr_xq_, iqr_xs_, ncols, y, w.n_out, cs);
             return;
@@ -7396,6 +7426,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         iqr_x_cur = hn_;
         iqr_k_cur = (int) N;
         iqr_t_cur = T;
+        iqr_g256_cur = (iqr_act_mode_ == 1);
     } else if (attn_no_q8) {
         k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.attn_norm, hn_, (int) N, T, eps, cs);
     } else {
@@ -7477,11 +7508,13 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
             }
         } else {
-            const bool paired = !attn_no_q8 && !iqr_attn && b.qkv.iq == nullptr && b.z.iq == nullptr &&
-                                b.qkv.yk == nullptr && b.z.yk == nullptr && b.qkv.hdmd_block == 0 &&
-                                b.z.hdmd_block == 0 && q8_in(b.qkv) && q8_in(b.z) &&
-                                k::native_mmvq_pair2(b.qkv.type, b.qkv.data, b.z.type, b.z.data, xq_, qkv_buf, z_buf,
-                                                     (int) N, (int) C, T, cs, (int) ZV);
+            const bool paired =
+                iqr_pair(b.qkv, b.z, hn_, qkv_buf, z_buf, T) ||
+                (!attn_no_q8 && !iqr_attn && b.qkv.iq == nullptr && b.z.iq == nullptr &&
+                 b.qkv.yk == nullptr && b.z.yk == nullptr && b.qkv.hdmd_block == 0 &&
+                 b.z.hdmd_block == 0 && q8_in(b.qkv) && q8_in(b.z) &&
+                 k::native_mmvq_pair2(b.qkv.type, b.qkv.data, b.z.type, b.z.data, xq_, qkv_buf, z_buf,
+                                      (int) N, (int) C, T, cs, (int) ZV));
             if (!paired) proj(b.qkv, hn_, qkv_buf, T, false);
             if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
             if (!paired) proj(b.z, hn_, z_buf, T, false);
@@ -7597,8 +7630,10 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         // KV-only catch-up for rows 0..T-2; compute Q, attention, O and FFN/MoE for row T - 1 only.
         const int64_t a = b.attn;
         const int64_t t_last = T - 1;
-        proj(b.k, hn_, kraw_, T, false);
-        proj(b.v, hn_, vcur_, T, false);
+        if (!iqr_pair(b.k, b.v, hn_, kraw_, vcur_, T)) {
+            proj(b.k, hn_, kraw_, T, false);
+            proj(b.v, hn_, vcur_, T, false);
+        }
         if (b.k_norm != nullptr)
             k::native_qsa_rms_norm_rope(kraw_, (int) HD, b.k_norm, kcur_, (int) (T * NKV), (int) HD,
                                         (int) s.rope_dims, eps, rs, pos_k, cs);
@@ -7618,8 +7653,9 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         }
         kv_append_cells((size_t) a, -1, step_, T, kcur_, vcur_, cs);
 
-        if (b.q.iq != nullptr && iqr_x_cur == hn_ && iqr_k_cur == (int) N && iqr_t_cur == T) {
-            const int64_t s_stride = N / (iqr_act_mode_ == 1 ? 256 : 128);
+        if (b.q.iq != nullptr && b.q.iq->form.rotated && iqr_x_cur == hn_ && iqr_k_cur == (int) N && iqr_t_cur == T &&
+            iqr_g256_cur == b.q.iq->form.has_256_group()) {
+            const int64_t s_stride = N / (iqr_g256_cur ? 256 : 128);
             k::iqr::gemm(*b.q.iq, iqr_xq_ + (size_t) t_last * (size_t) N, iqr_xs_ + (size_t) t_last * (size_t) s_stride,
                          1, qfull_, b.q.n_out, cs);
         } else {
@@ -7671,8 +7707,10 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                             static_cast<const uint16_t*>(b.v.data), vcur_, b.v.n_out, b.q.n_in, cs)) {
         } else {
             proj(b.q, hn_, qfull_, T, false);
-            proj(b.k, hn_, kraw_, T, false);
-            proj(b.v, hn_, vcur_, T, false);
+            if (!iqr_pair(b.k, b.v, hn_, kraw_, vcur_, T)) {
+                proj(b.k, hn_, kraw_, T, false);
+                proj(b.v, hn_, vcur_, T, false);
+            }
         }
         if (lr) {
             const int64_t qw = (has_gate_ ? 2 : 1) * NH * HD;
@@ -7898,8 +7936,24 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::iqr::gated_had_quant_i8(sh_gate_, nullptr, ffn_t, (int) FS, k::iqr::ActMode::SiLU, iqr_xq_, iqr_xs_,
                                            has_down_lora ? sh_up_ : nullptr, iqr_mode, cs);
             } else {
-                k::iqr::gemm(*b.sh_gate.iq, iqr_xq_, iqr_xs_, ffn_t, sh_gate_, FS, cs);
-                k::iqr::gemm(*b.sh_up.iq, iqr_xq_, iqr_xs_, ffn_t, sh_up_, FS, cs);
+                static const bool pair_on = [] {
+                    const char* v = strata::env_get("LFUSE_PAIR");
+                    return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+                }();
+                if (pair_on && b.sh_gate.iq->form.rotated && b.sh_up.iq->form.rotated &&
+                    b.sh_gate.iq->cols == b.sh_up.iq->cols &&
+                    b.sh_gate.iq->form.has_256_group() == b.sh_up.iq->form.has_256_group()) {
+                    if ((b.sh_gate.iq->rows % 128) != 0 && (b.sh_up.iq->rows % 128) == 0) {
+                        k::iqr::gemm_pair_ex(*b.sh_up.iq, *b.sh_gate.iq, iqr_xq_, iqr_xs_, ffn_t, sh_up_, FS, 0,
+                                             sh_gate_, FS, 0, cs);
+                    } else {
+                        k::iqr::gemm_pair_ex(*b.sh_gate.iq, *b.sh_up.iq, iqr_xq_, iqr_xs_, ffn_t, sh_gate_, FS, 0,
+                                             sh_up_, FS, 0, cs);
+                    }
+                } else {
+                    k::iqr::gemm(*b.sh_gate.iq, iqr_xq_, iqr_xs_, ffn_t, sh_gate_, FS, cs);
+                    k::iqr::gemm(*b.sh_up.iq, iqr_xq_, iqr_xs_, ffn_t, sh_up_, FS, cs);
+                }
                 if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
                 k::iqr::gated_had_quant_i8(sh_gate_, sh_up_, ffn_t, (int) FS, k::iqr::ActMode::SiLU, iqr_xq_, iqr_xs_,
                                            has_down_lora ? sh_up_ : nullptr, iqr_mode, cs);

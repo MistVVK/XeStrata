@@ -9,6 +9,7 @@
 // The (value, index) argmax reductions are xor butterflies.  Their comparison is a total order (larger value, then
 // smaller index), and lane 0 of a butterfly combines the same lanes in the same order as CUDA's shuffle-down tree.
 #include "strata/kernels/sampler.hpp"
+#include "strata/core/gpu.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/kernels/exact.hpp"
@@ -877,7 +878,9 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     auto* lv = static_cast<float*>(scratch);
     auto* li = reinterpret_cast<int32_t*>(lv + (size_t) nb * KMAX);
     auto* counts = li + (size_t) nb * KMAX;
-    q.memset(counts, 0, (size_t) nv * sizeof(int32_t));
+    if (!strata::gpu::memset_async(counts, 0, (size_t) nv * sizeof(int32_t), stream)) {
+        throw core::DeviceError("coupled_draft_sample: zero counts: " + std::string(strata::gpu::last_error()));
+    }
     q.parallel_for(sycl::range<1>((size_t) cap), [=](sycl::id<1> i) {
         const int h = core::coupled_hist_len(params->penalty_last_n, cap);
         if ((int) i[0] >= h) return;

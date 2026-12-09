@@ -82,26 +82,66 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     const bool has_down_lora = has_sh_lora && fl::adapter().has_lora(loop_pass, loop_layer, fl::Target::ShDown);
     auto& q = queue_for(stream);
     if (iqr_all) {
+        auto act_mode = [](const iqr::WeightDev& w) {
+            return w.form.has_256_group() ? iqr::ActScaleMode::Group256 : iqr::ActScaleMode::Group128;
+        };
+        const bool have_pre = nw.iqr_in_xq != nullptr && nw.iqr_in_xs != nullptr;
+        bool scratch_ready = false;
+        bool scratch_g256 = false;
         const auto run_iqr_proj = [&](const iqr::WeightDev& w, const float* in_x, int64_t nin, float* y,
-                                      int64_t nout, bool xq_ready) {
+                                      int64_t nout, bool allow_pre) {
             if (w.form.rotated) {
-                if (!xq_ready)
-                    iqr::had_quant_act_i8(in_x, nin, n_tok, (int) nin, nw.iqr_xq, nw.iqr_xs,
-                                          iqr::ActScaleMode::Group128, stream);
+                const bool g256 = w.form.has_256_group();
+                if (allow_pre && have_pre && g256 == nw.iqr_in_g256) {
+                    iqr::gemm(w, nw.iqr_in_xq, nw.iqr_in_xs, n_tok, y, nout, stream);
+                    return;
+                }
+                if (!allow_pre || !scratch_ready || scratch_g256 != g256) {
+                    iqr::had_quant_act_i8(in_x, nin, n_tok, (int) nin, nw.iqr_xq, nw.iqr_xs, act_mode(w), stream);
+                    scratch_ready = allow_pre;
+                    scratch_g256 = g256;
+                }
                 iqr::gemm(w, nw.iqr_xq, nw.iqr_xs, n_tok, y, nout, stream);
             } else {
                 iqr::logits_i8(w, in_x, nin, n_tok, y, nout, stream);
             }
         };
-        run_iqr_proj(*nw.iqr_gate, x, n_embd, gate, n_ff, false);
-        run_iqr_proj(*nw.iqr_up, x, n_embd, up, n_ff, nw.iqr_gate->form.rotated && nw.iqr_up->form.rotated);
+        static const bool pair_on = [] {
+            const char* v = strata::env_get("LFUSE_PAIR");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        const bool can_pair_gu = pair_on && nw.iqr_gate->form.rotated && nw.iqr_up->form.rotated &&
+                                 nw.iqr_gate->cols == nw.iqr_up->cols &&
+                                 nw.iqr_gate->form.has_256_group() == nw.iqr_up->form.has_256_group();
+        if (can_pair_gu) {
+            const bool g256 = nw.iqr_gate->form.has_256_group();
+            const int8_t* xq_use = nullptr;
+            const float* xs_use = nullptr;
+            if (have_pre && g256 == nw.iqr_in_g256) {
+                xq_use = nw.iqr_in_xq;
+                xs_use = nw.iqr_in_xs;
+            } else {
+                iqr::had_quant_act_i8(x, n_embd, n_tok, (int) n_embd, nw.iqr_xq, nw.iqr_xs, act_mode(*nw.iqr_gate),
+                                      stream);
+                xq_use = nw.iqr_xq;
+                xs_use = nw.iqr_xs;
+            }
+            if ((nw.iqr_gate->rows % 128) != 0 && (nw.iqr_up->rows % 128) == 0) {
+                iqr::gemm_pair_ex(*nw.iqr_up, *nw.iqr_gate, xq_use, xs_use, n_tok, up, n_ff, 0, gate, n_ff, 0, stream);
+            } else {
+                iqr::gemm_pair_ex(*nw.iqr_gate, *nw.iqr_up, xq_use, xs_use, n_tok, gate, n_ff, 0, up, n_ff, 0, stream);
+            }
+        } else {
+            run_iqr_proj(*nw.iqr_gate, x, n_embd, gate, n_ff, true);
+            run_iqr_proj(*nw.iqr_up, x, n_embd, up, n_ff, true);
+        }
         if (has_sh_lora) {
             fl::lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, fl::Target::ShGate, n_tok, stream);
             fl::lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, fl::Target::ShUp, n_tok, stream);
         }
         if (nw.iqr_down->form.rotated && !has_down_lora) {
             iqr::gated_had_quant_i8(gate, up, n_tok, (int) n_ff, iqr::ActMode::SiLU, nw.iqr_xq, nw.iqr_xs, nullptr,
-                                    iqr::ActScaleMode::Group128, stream);
+                                    act_mode(*nw.iqr_down), stream);
             iqr::gemm(*nw.iqr_down, nw.iqr_xq, nw.iqr_xs, n_tok, out, n_embd, stream);
         } else {
             native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
@@ -222,13 +262,24 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     };
 
     if (native_gate || native_up) quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, Q81Rule::Decode, s);
+    auto act_mode = [](const iqr::WeightDev& w) {
+        return w.form.has_256_group() ? iqr::ActScaleMode::Group256 : iqr::ActScaleMode::Group128;
+    };
+    const bool have_pre = native && native->iqr_in_xq != nullptr && native->iqr_in_xs != nullptr;
     bool iqr_rot_ready = false;
+    bool iqr_rot_g256 = false;
     if (iqr_gate) {
         if (native->iqr_gate->form.rotated) {
-            iqr::had_quant_act_i8(x_f32, n_embd, 1, (int) n_embd, native->iqr_xq, native->iqr_xs,
-                                  iqr::ActScaleMode::Group128, s);
-            iqr_rot_ready = true;
-            iqr::gemm(*native->iqr_gate, native->iqr_xq, native->iqr_xs, 1, gate, n_ff, s);
+            const bool g256 = native->iqr_gate->form.has_256_group();
+            if (have_pre && g256 == native->iqr_in_g256) {
+                iqr::gemm(*native->iqr_gate, native->iqr_in_xq, native->iqr_in_xs, 1, gate, n_ff, s);
+            } else {
+                iqr::had_quant_act_i8(x_f32, n_embd, 1, (int) n_embd, native->iqr_xq, native->iqr_xs,
+                                      act_mode(*native->iqr_gate), s);
+                iqr_rot_ready = true;
+                iqr_rot_g256 = g256;
+                iqr::gemm(*native->iqr_gate, native->iqr_xq, native->iqr_xs, 1, gate, n_ff, s);
+            }
         } else {
             iqr::logits_i8(*native->iqr_gate, x_f32, n_embd, 1, gate, n_ff, s);
         }
@@ -239,10 +290,16 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     }
     if (iqr_up) {
         if (native->iqr_up->form.rotated) {
-            if (!iqr_rot_ready)
-                iqr::had_quant_act_i8(x_f32, n_embd, 1, (int) n_embd, native->iqr_xq, native->iqr_xs,
-                                      iqr::ActScaleMode::Group128, s);
-            iqr::gemm(*native->iqr_up, native->iqr_xq, native->iqr_xs, 1, up, n_ff, s);
+            const bool g256 = native->iqr_up->form.has_256_group();
+            if (have_pre && g256 == native->iqr_in_g256) {
+                iqr::gemm(*native->iqr_up, native->iqr_in_xq, native->iqr_in_xs, 1, up, n_ff, s);
+            } else {
+                if (!iqr_rot_ready || iqr_rot_g256 != g256) {
+                    iqr::had_quant_act_i8(x_f32, n_embd, 1, (int) n_embd, native->iqr_xq, native->iqr_xs,
+                                          act_mode(*native->iqr_up), s);
+                }
+                iqr::gemm(*native->iqr_up, native->iqr_xq, native->iqr_xs, 1, up, n_ff, s);
+            }
         } else {
             iqr::logits_i8(*native->iqr_up, x_f32, n_embd, 1, up, n_ff, s);
         }
@@ -253,7 +310,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     }
     if (iqr_down && native->iqr_down->form.rotated) {
         iqr::gated_had_quant_i8(gate, up, 1, (int) n_ff, iqr::ActMode::SiLU, native->iqr_xq, native->iqr_xs, nullptr,
-                                iqr::ActScaleMode::Group128, s);
+                                act_mode(*native->iqr_down), s);
         iqr::gemm(*native->iqr_down, native->iqr_xq, native->iqr_xs, 1, out, n_embd, s);
     } else {
         native_swiglu(q, gate, up, gate, (int) n_ff);
