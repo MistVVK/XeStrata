@@ -487,12 +487,12 @@
   },
   "DF2_GEMM_MMA": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:1975"
+    "src/kernels/xe/dflash2.cpp:2001"
    ]
   },
   "DF2_GEMM_PAIR16": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:1968"
+    "src/kernels/xe/dflash2.cpp:1994"
    ]
   },
   "DF2_HEAD": {
@@ -954,7 +954,7 @@
   },
   "GR_UP_PTX": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:2480"
+    "src/kernels/xe/fused_gr.cpp:2481"
    ]
   },
   "GUIDANCE_DUMP": {
@@ -974,7 +974,7 @@
   },
   "HC_ESIMD": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:2941",
+    "src/kernels/xe/fused_gr.cpp:2942",
     "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5174"
    ]
   },
@@ -1263,7 +1263,7 @@
   },
   "IQR_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_mma.cpp:5971"
+    "src/kernels/xe/iqr_mma.cpp:6010"
    ]
   },
   "IQ_GATHER": {
@@ -1709,23 +1709,23 @@
   },
   "MMVF_MMA": {
    "reads": [
-    "src/kernels/xe/bf16_gemv.cpp:1126",
-    "src/kernels/xe/bf16_gemv.cpp:896"
+    "src/kernels/xe/bf16_gemv.cpp:1128",
+    "src/kernels/xe/bf16_gemv.cpp:898"
    ]
   },
   "MMVF_MULTI_VEC": {
    "reads": [
-    "src/kernels/xe/bf16_gemv.cpp:910"
+    "src/kernels/xe/bf16_gemv.cpp:912"
    ]
   },
   "MMVF_ROWS": {
    "reads": [
-    "src/kernels/xe/bf16_gemv.cpp:1120"
+    "src/kernels/xe/bf16_gemv.cpp:1122"
    ]
   },
   "MMVF_T1": {
    "reads": [
-    "src/kernels/xe/bf16_gemv.cpp:1131"
+    "src/kernels/xe/bf16_gemv.cpp:1133"
    ]
   },
   "MMVQ_SLM": {
@@ -1759,18 +1759,18 @@
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:8322"
+    "src/kernels/xe/iqr_moe.cpp:8360"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:8342"
+    "src/kernels/xe/iqr_moe.cpp:8380"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:8337",
+    "src/kernels/xe/iqr_moe.cpp:8375",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
