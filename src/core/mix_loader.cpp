@@ -37,36 +37,99 @@ constexpr uint64_t kAlign = 256u;
 inline uint64_t align_up(uint64_t v, uint64_t a = kAlign) noexcept { return (v + a - 1u) / a * a; }
 
 struct FormKey {
+    uint32_t family = 0;
     uint32_t kind = 0;
     uint32_t scale = 0;
     int bits = 0;
+    int g = 1;
     int state_bits = 0;
     int run_rows = 0;
     bool rotated = false;
+    int fwht_block = 0;
     uint32_t mad_a = 0;
     uint32_t mad_b = 0;
+    uint64_t xform_id = 0;
     bool has_col_factor = false;
 
     bool operator<(const FormKey& o) const noexcept {
-        return std::tie(kind, scale, bits, state_bits, run_rows, rotated, mad_a, mad_b, has_col_factor) <
-               std::tie(o.kind, o.scale, o.bits, o.state_bits, o.run_rows, o.rotated, o.mad_a, o.mad_b,
-                        o.has_col_factor);
+        return std::tie(family, kind, scale, bits, g, state_bits, run_rows, rotated, fwht_block, mad_a, mad_b,
+                        xform_id, has_col_factor) <
+               std::tie(o.family, o.kind, o.scale, o.bits, o.g, o.state_bits, o.run_rows, o.rotated, o.fwht_block,
+                        o.mad_a, o.mad_b, o.xform_id, o.has_col_factor);
     }
 };
 
 FormKey make_form_key(const strata::kernels::iqr::Form& f, bool has_col_factor) noexcept {
     FormKey k;
+    k.family = static_cast<uint32_t>(f.family);
     k.kind = static_cast<uint32_t>(f.kind);
     k.scale = static_cast<uint32_t>(f.scale);
     k.bits = f.bits;
+    k.g = f.g;
     k.state_bits = f.state_bits;
     k.run_rows = f.run_rows;
     k.rotated = f.rotated;
+    k.fwht_block = f.fwht_block;
     k.mad_a = f.mad_a;
     k.mad_b = f.mad_b;
+    k.xform_id = f.xform_id;
     k.has_col_factor = has_col_factor;
     return k;
 }
+
+enum class V2XformGroup : int {
+    None = -1,
+    AttnIn = 0,
+    GdnOut = 1,
+    QsaOut = 2,
+    MlpIn = 3,
+    SharedDn = 4,
+    MoeDn = 5,
+    Count = 6,
+};
+
+constexpr const char* kV2XformGroupNames[6] = {"attn_in", "gdn_out", "qsa_out", "mlp_in", "shared_dn", "moe_dn"};
+
+V2XformGroup parse_v2_xform_group_name(std::string_view sv) noexcept {
+    for (int i = 0; i < 6; ++i) {
+        if (sv == kV2XformGroupNames[i]) return static_cast<V2XformGroup>(i);
+    }
+    return V2XformGroup::None;
+}
+
+V2XformGroup v2_group_for_dense_suffix(std::string_view suffix, bool is_qsa) noexcept {
+    if (!is_qsa) {
+        if (suffix == "linear_attn.in_proj_qkv.weight" || suffix == "linear_attn.in_proj_z.weight") {
+            return V2XformGroup::AttnIn;
+        }
+        if (suffix == "linear_attn.out_proj.weight") return V2XformGroup::GdnOut;
+    } else {
+        if (suffix == "self_attn.q_proj.weight" || suffix == "self_attn.k_proj.weight" ||
+            suffix == "self_attn.v_proj.weight") {
+            return V2XformGroup::AttnIn;
+        }
+        if (suffix == "self_attn.o_proj.weight") return V2XformGroup::QsaOut;
+    }
+    if (suffix == "mlp.shared_expert.gate_proj.weight" || suffix == "mlp.shared_expert.up_proj.weight") {
+        return V2XformGroup::MlpIn;
+    }
+    if (suffix == "mlp.shared_expert.down_proj.weight") return V2XformGroup::SharedDn;
+    return V2XformGroup::None;
+}
+
+struct V2XformContentKey {
+    int K = 0;
+    int B = 0;
+    std::vector<uint8_t> smooth_raw;
+    std::vector<uint8_t> sign_raw;
+
+    bool operator<(const V2XformContentKey& o) const noexcept {
+        if (K != o.K) return K < o.K;
+        if (B != o.B) return B < o.B;
+        if (smooth_raw != o.smooth_raw) return smooth_raw < o.smooth_raw;
+        return sign_raw < o.sign_raw;
+    }
+};
 
 int64_t entry_elements(const strata::rad::RadFileEntry& e) noexcept {
     if (e.rank == 0) return 0;
@@ -406,6 +469,8 @@ struct DenseUpload {
     bool is_head = false;
     bool is_embed = false;
     bool on_host = false;
+    const float* xform_smooth_inv = nullptr;
+    const uint8_t* xform_sign = nullptr;
 };
 
 }  // namespace
@@ -413,9 +478,9 @@ struct DenseUpload {
 MixLoader::~MixLoader() { release_all(); }
 
 void MixLoader::release_all() noexcept {
-    if (loaded_ || plain_arena_ || hc_plain_arena_ || hc_dense_ || embed_host_ || moe_scratch_ || d_stream_slab_ ||
-        d_cpu_out_ || copy_stream_ || decode_host_pin_ || !dense_arenas_.empty() || !moe_vram_chunks_.empty() ||
-        !layers_.empty() || moe_cpu_pinned_) {
+    if (loaded_ || plain_arena_ || hc_plain_arena_ || hc_dense_ || xform_arena_ || embed_host_ || moe_scratch_ ||
+        d_stream_slab_ || d_cpu_out_ || copy_stream_ || decode_host_pin_ || !dense_arenas_.empty() ||
+        !moe_vram_chunks_.empty() || !layers_.empty() || moe_cpu_pinned_) {
         strata::gpu::device_sync();
     }
     if (ev_slab_ready_) { strata::gpu::event_destroy(ev_slab_ready_); ev_slab_ready_ = nullptr; }
@@ -458,6 +523,9 @@ void MixLoader::release_all() noexcept {
     if (embed_host_) { strata::gpu::free(embed_host_); embed_host_ = nullptr; embed_host_bytes_ = 0; }
     if (hc_plain_arena_) { strata::gpu::free(hc_plain_arena_); hc_plain_arena_ = nullptr; }
     if (plain_arena_) { strata::gpu::free(plain_arena_); plain_arena_ = nullptr; }
+    if (xform_arena_) { strata::gpu::free(xform_arena_); xform_arena_ = nullptr; }
+    xform_groups_.clear();
+    xform_bytes_ = 0;
     dense_weights_.clear();
     moe_cpu_arena_.clear();
     plain_bytes_ = 0;
@@ -467,6 +535,7 @@ void MixLoader::release_all() noexcept {
     moe_cpu_bytes_ = 0;
     gpu_experts_ = 0;
     cpu_experts_ = 0;
+    is_mix_v2_ = false;
     loaded_ = false;
 }
 
@@ -487,6 +556,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     if (!rd.open(path, err)) return false;
     if (!read_geometry_from_reader(rd, g, n_vocab_, ple_consts, has_ple_consts, err)) return false;
     g_ = g;
+    is_mix_v2_ = rd.is_mix_v2();
 
     auto find_req = [&](const std::string& name) -> const strata::rad::RadFileEntry* {
         const auto* e = rd.find(name);
@@ -755,14 +825,318 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     }
 
     // -------------------------------------------------------------------------
-    // 2. Collect, repack, and upload quantized Dense, Embed, and Head tensors.
+    // 1.5. MIX2 v2: resolve, strictly validate, and upload per-(layer, group)
+    //      xform.{group}.{smooth,sign} descriptors with content-addressed TransformId.
     // -------------------------------------------------------------------------
     namespace iqr = strata::kernels::iqr;
+    const size_t n_xform_slots = static_cast<size_t>(g.n_layers) * static_cast<size_t>(V2XformGroup::Count);
+    auto xform_slot = [](int64_t layer, V2XformGroup grp) noexcept -> size_t {
+        return static_cast<size_t>(layer) * static_cast<size_t>(V2XformGroup::Count) + static_cast<size_t>(grp);
+    };
+    if (is_mix_v2_) {
+        struct RawXform {
+            const strata::rad::RadFileEntry* smooth_e = nullptr;
+            const strata::rad::RadFileEntry* sign_e = nullptr;
+            int expected_fwht = -1;  // -1 unset, 0 unrotated, 128/256/512 rotated
+            int expected_cols = 0;
+        };
+        std::vector<RawXform> raw_xf(n_xform_slots);
+
+        // Scan every xform.* entry in the file to catch orphans, unknown groups, wrong layer/expert/slot, or bad suffixes.
+        const std::string layers_pfx = std::string(kHfPfx) + "layers.";
+        for (size_t i = 0; i < rd.entry_count(); ++i) {
+            const auto& e = rd.entry(i);
+            const std::string_view nm = rd.entry_name(e);
+            if (nm.find(".xform.") == std::string_view::npos) continue;
+            if (nm.rfind(layers_pfx, 0) != 0) {
+                err = path + ": invalid MIX2 xform entry path '" + std::string(nm) + "'";
+                release_all();
+                return false;
+            }
+            const std::string_view rest = nm.substr(layers_pfx.size());
+            const size_t dot1 = rest.find('.');
+            if (dot1 == std::string_view::npos || dot1 == 0) {
+                err = path + ": malformed MIX2 xform layer index in '" + std::string(nm) + "'";
+                release_all();
+                return false;
+            }
+            int64_t l_parsed = -1;
+            {
+                const std::string_view lsv = rest.substr(0, dot1);
+                int64_t acc = 0;
+                for (char ch : lsv) {
+                    if (ch < '0' || ch > '9') {
+                        acc = -1;
+                        break;
+                    }
+                    acc = acc * 10 + (ch - '0');
+                }
+                l_parsed = acc;
+            }
+            if (l_parsed < 0 || l_parsed >= g.n_layers || e.layer != l_parsed || e.expert != -1 || e.slot != -1) {
+                err = path + ": MIX2 xform entry '" + std::string(nm) + "' has mismatched (layer,expert,slot)";
+                release_all();
+                return false;
+            }
+            const std::string_view after_l = rest.substr(dot1 + 1);
+            if (after_l.rfind("xform.", 0) != 0) {
+                err = path + ": unexpected MIX2 xform entry '" + std::string(nm) + "'";
+                release_all();
+                return false;
+            }
+            const std::string_view gs = after_l.substr(6);
+            const size_t dot2 = gs.find('.');
+            if (dot2 == std::string_view::npos) {
+                err = path + ": missing MIX2 xform kind in '" + std::string(nm) + "'";
+                release_all();
+                return false;
+            }
+            const V2XformGroup grp = parse_v2_xform_group_name(gs.substr(0, dot2));
+            const std::string_view kind_sv = gs.substr(dot2 + 1);
+            if (grp == V2XformGroup::None || (kind_sv != "smooth" && kind_sv != "sign")) {
+                err = path + ": unknown MIX2 xform group/kind in '" + std::string(nm) + "'";
+                release_all();
+                return false;
+            }
+            const bool qsa = is_qsa_layer(g, l_parsed);
+            if ((qsa && grp == V2XformGroup::GdnOut) || (!qsa && grp == V2XformGroup::QsaOut)) {
+                err = path + ": MIX2 xform group '" + std::string(nm) + "' does not match layer type";
+                release_all();
+                return false;
+            }
+            auto& rx = raw_xf[xform_slot(l_parsed, grp)];
+            if (kind_sv == "smooth") {
+                if (rx.smooth_e != nullptr) {
+                    err = path + ": duplicate MIX2 xform smooth '" + std::string(nm) + "'";
+                    release_all();
+                    return false;
+                }
+                rx.smooth_e = &e;
+            } else {
+                if (rx.sign_e != nullptr) {
+                    err = path + ": duplicate MIX2 xform sign '" + std::string(nm) + "'";
+                    release_all();
+                    return false;
+                }
+                rx.sign_e = &e;
+            }
+        }
+
+        // Inspect all quantized consumers per (layer, group) to enforce identical fwht_block and K.
+        auto record_consumer = [&](int64_t layer, V2XformGroup grp, const strata::rad::RadFileEntry& e,
+                                   const std::string& label) -> bool {
+            const int gi = static_cast<int>(grp);
+            if (gi < 0 || gi >= static_cast<int>(std::size(kV2XformGroupNames))) {
+                err = path + ": " + label + ": unknown MIX2 xform group";
+                return false;
+            }
+            iqr::Form cf{};
+            std::string cerr;
+            if (!iqr::classify_encoding(rd.encoding(e), cf, rd.family(), &cerr)) {
+                err = path + ": " + label + ": " + cerr;
+                return false;
+            }
+            int64_t r64 = 0, c64 = 0;
+            strata::rad::rad_enc_view(e.rank, e.shape, r64, c64);
+            if (c64 <= 0 || (c64 % iqr::kBlockK) != 0) {
+                err = path + ": " + label + ": invalid K dimension";
+                return false;
+            }
+            auto& rx = raw_xf[xform_slot(layer, grp)];
+            if (rx.expected_fwht == -1) {
+                rx.expected_fwht = cf.fwht_block;
+                rx.expected_cols = static_cast<int>(c64);
+            } else {
+                if (rx.expected_fwht != cf.fwht_block || rx.expected_cols != static_cast<int>(c64)) {
+                    err = path + ": MIX2 xform group '" + std::string(kV2XformGroupNames[gi]) +
+                          "' at layer " + std::to_string(layer) + " has mismatched transform width or K";
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const std::string hp = std::string(kHfPfx) + "layers." + std::to_string(l) + ".";
+            const bool qsa = is_qsa_layer(g, l);
+            auto check_dense = [&](const char* suffix) -> bool {
+                const auto* e = find_req(hp + suffix);
+                if (!e) return false;
+                const V2XformGroup grp = v2_group_for_dense_suffix(suffix, qsa);
+                return record_consumer(l, grp, *e, hp + suffix);
+            };
+            if (!check_dense("mlp.shared_expert.gate_proj.weight") ||
+                !check_dense("mlp.shared_expert.up_proj.weight") ||
+                !check_dense("mlp.shared_expert.down_proj.weight")) {
+                release_all();
+                return false;
+            }
+            if (!qsa) {
+                if (!check_dense("linear_attn.in_proj_qkv.weight") || !check_dense("linear_attn.in_proj_z.weight") ||
+                    !check_dense("linear_attn.out_proj.weight")) {
+                    release_all();
+                    return false;
+                }
+            } else {
+                if (!check_dense("self_attn.q_proj.weight") || !check_dense("self_attn.k_proj.weight") ||
+                    !check_dense("self_attn.v_proj.weight") || !check_dense("self_attn.o_proj.weight")) {
+                    release_all();
+                    return false;
+                }
+            }
+            const auto* mgrp = rd.group_for_layer(static_cast<int32_t>(l));
+            if (!mgrp || mgrp->n_expert != g.n_expert || mgrp->n_slot != 2) {
+                err = path + ": layer " + std::to_string(l) + " missing expected MoE expert group";
+                release_all();
+                return false;
+            }
+            for (int64_t e = 0; e < g.n_expert; ++e) {
+                const auto& ge = rd.expert_entry(*mgrp, static_cast<int32_t>(e), 0);
+                const auto& de = rd.expert_entry(*mgrp, static_cast<int32_t>(e), 1);
+                if (!record_consumer(l, V2XformGroup::MlpIn, ge,
+                                     "L" + std::to_string(l) + " E" + std::to_string(e) + " GU") ||
+                    !record_consumer(l, V2XformGroup::MoeDn, de,
+                                     "L" + std::to_string(l) + " E" + std::to_string(e) + " DN")) {
+                    release_all();
+                    return false;
+                }
+            }
+        }
+
+        xform_groups_.resize(n_xform_slots);
+        std::map<V2XformContentKey, uint64_t> xform_id_intern;
+        uint64_t next_xform_id = 1u;
+        uint64_t xform_arena_total = 0;
+        std::vector<std::pair<uint64_t, uint64_t>> xform_dev_offs(n_xform_slots, {0u, 0u});
+
+        for (size_t sidx = 0; sidx < n_xform_slots; ++sidx) {
+            const auto& rx = raw_xf[sidx];
+            auto& xb = xform_groups_[sidx];
+            if (rx.expected_fwht <= 0) {
+                if (rx.smooth_e != nullptr || rx.sign_e != nullptr) {
+                    err = path + ": unrotated MIX2 xform group must not contain smooth/sign entries";
+                    release_all();
+                    return false;
+                }
+                xb.xform_id = 0;
+                xb.fwht_block = 0;
+                xb.cols = rx.expected_cols;
+                continue;
+            }
+            if (rx.smooth_e == nullptr || rx.sign_e == nullptr) {
+                err = path + ": rotated MIX2 xform group is missing smooth or sign entry";
+                release_all();
+                return false;
+            }
+            const int K = rx.expected_cols;
+            const int B = rx.expected_fwht;
+            if ((K % B) != 0) {
+                err = path + ": MIX2 xform K=" + std::to_string(K) + " not divisible by B=" + std::to_string(B);
+                release_all();
+                return false;
+            }
+            // Validate smooth: plain BF16 [K], strictly positive finite, reciprocal finite positive.
+            const auto& se = *rx.smooth_e;
+            const auto& senc = rd.encoding(se);
+            const strata::rad::RadFilePlane* spl = nullptr;
+            const strata::rad::RadEncPlane* sep = nullptr;
+            const uint8_t* sptr = rd.find_plane(se, "codes", &spl, &sep);
+            if (std::strcmp(senc.scheme, "plain") != 0 || senc.n_planes != 1 || se.rank != 1 || se.shape[0] != K ||
+                !sptr || !spl || !sep || sep->dtype != strata::rad::kRadBf16 ||
+                spl->bytes != static_cast<uint64_t>(K) * sizeof(uint16_t)) {
+                err = path + ": invalid MIX2 xform smooth entry '" + std::string(rd.entry_name(se)) + "'";
+                release_all();
+                return false;
+            }
+            // Validate sign: plain U8 [K/8].
+            const auto& gne = *rx.sign_e;
+            const auto& genc = rd.encoding(gne);
+            const strata::rad::RadFilePlane* gpl = nullptr;
+            const strata::rad::RadEncPlane* gep = nullptr;
+            const uint8_t* gptr = rd.find_plane(gne, "codes", &gpl, &gep);
+            if (std::strcmp(genc.scheme, "plain") != 0 || genc.n_planes != 1 || gne.rank != 1 ||
+                gne.shape[0] != (K / 8) || !gptr || !gpl || !gep || gep->dtype != strata::rad::kRadU8 ||
+                gpl->bytes != static_cast<uint64_t>(K / 8)) {
+                err = path + ": invalid MIX2 xform sign entry '" + std::string(rd.entry_name(gne)) + "'";
+                release_all();
+                return false;
+            }
+
+            xb.fwht_block = B;
+            xb.cols = K;
+            xb.host_smooth_inv.resize(static_cast<size_t>(K));
+            const auto* s_bf16 = reinterpret_cast<const uint16_t*>(sptr);
+            for (int k = 0; k < K; ++k) {
+                const float sv = strata::kernels::f32_from_bf16(s_bf16[k]);
+                if (!std::isfinite(sv) || sv <= 0.0f) {
+                    err = path + ": MIX2 xform smooth must be strictly positive and finite";
+                    release_all();
+                    return false;
+                }
+                const float inv_s = 1.0f / sv;
+                if (!std::isfinite(inv_s) || inv_s <= 0.0f) {
+                    err = path + ": MIX2 xform 1/smooth is non-finite or non-positive";
+                    release_all();
+                    return false;
+                }
+                xb.host_smooth_inv[static_cast<size_t>(k)] = inv_s;
+            }
+            xb.host_sign.assign(gptr, gptr + (K / 8));
+
+            V2XformContentKey ckey;
+            ckey.K = K;
+            ckey.B = B;
+            ckey.smooth_raw.assign(sptr, sptr + static_cast<size_t>(K) * sizeof(uint16_t));
+            ckey.sign_raw = xb.host_sign;
+            auto it = xform_id_intern.find(ckey);
+            if (it == xform_id_intern.end()) {
+                it = xform_id_intern.emplace(std::move(ckey), next_xform_id++).first;
+            }
+            xb.xform_id = it->second;
+
+            xform_dev_offs[sidx].first = xform_arena_total;
+            xform_arena_total += align_up(static_cast<uint64_t>(K) * sizeof(float));
+            xform_dev_offs[sidx].second = xform_arena_total;
+            xform_arena_total += align_up(static_cast<uint64_t>(K / 8));
+        }
+
+        if (xform_arena_total > 0u) {
+            if (!strata::gpu::alloc_device(&xform_arena_, static_cast<size_t>(xform_arena_total))) {
+                err = std::string("mix loader: xform VRAM alloc failed: ") + strata::gpu::last_error();
+                release_all();
+                return false;
+            }
+            std::vector<uint8_t> hbuf(static_cast<size_t>(xform_arena_total), 0u);
+            auto* dbase = static_cast<const uint8_t*>(xform_arena_);
+            for (size_t sidx = 0; sidx < n_xform_slots; ++sidx) {
+                auto& xb = xform_groups_[sidx];
+                if (xb.fwht_block <= 0) continue;
+                const uint64_t o_inv = xform_dev_offs[sidx].first;
+                const uint64_t o_sgn = xform_dev_offs[sidx].second;
+                std::memcpy(hbuf.data() + o_inv, xb.host_smooth_inv.data(),
+                            xb.host_smooth_inv.size() * sizeof(float));
+                std::memcpy(hbuf.data() + o_sgn, xb.host_sign.data(), xb.host_sign.size());
+                xb.dev_smooth_inv = reinterpret_cast<const float*>(dbase + o_inv);
+                xb.dev_sign = dbase + o_sgn;
+            }
+            if (!strata::gpu::copy(xform_arena_, hbuf.data(), static_cast<size_t>(xform_arena_total))) {
+                err = std::string("mix loader: xform VRAM upload failed: ") + strata::gpu::last_error();
+                release_all();
+                return false;
+            }
+            xform_bytes_ = xform_arena_total;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Collect, repack, and upload quantized Dense, Embed, and Head tensors.
+    // -------------------------------------------------------------------------
     std::vector<DenseUpload> denses;
     denses.reserve(static_cast<size_t>(g.n_layers) * 7u + 4u);
 
     auto add_iqr = [&](const std::string& hf_name, const std::string& dst_name, bool is_head = false,
-                       bool is_embed = false) -> bool {
+                       bool is_embed = false, int64_t xform_layer = -1,
+                       V2XformGroup xform_grp = V2XformGroup::None) -> bool {
         const auto* e = find_req(hf_name);
         if (!e) return false;
         DenseUpload du;
@@ -773,6 +1147,21 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         if (!iqr::extract_canonical_planes(rd, *e, du.form, du.rows, du.cols, du.planes, &perr)) {
             err = path + ": " + hf_name + ": " + perr;
             return false;
+        }
+        if (is_mix_v2_) {
+            if (is_head || is_embed) {
+                if (du.form.kind != iqr::Kind::SignedI8 || du.form.rotated ||
+                    du.form.scale != iqr::ScaleKind::Bf16Group128) {
+                    err = path + ": " + hf_name + ": MIX2 v2 embed/head must be unrotated i8/G";
+                    return false;
+                }
+                du.form.xform_id = 0;
+            } else if (xform_layer >= 0 && xform_grp != V2XformGroup::None) {
+                const auto& xb = xform_groups_[xform_slot(xform_layer, xform_grp)];
+                du.form.xform_id = xb.xform_id;
+                du.xform_smooth_inv = xb.dev_smooth_inv;
+                du.xform_sign = xb.dev_sign;
+            }
         }
         du.codes_bytes = iqr::repacked_codes_bytes(du.form, du.rows, du.cols);
         du.scale_bytes = iqr::repacked_scale_bytes(du.form, du.rows, du.cols);
@@ -795,24 +1184,34 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         const std::string hp = std::string(kHfPfx) + "layers." + std::to_string(l) + ".";
         const std::string dp = "blk." + std::to_string(l) + ".";
         const bool qsa = is_qsa_layer(g, l);
-        if (!add_iqr(hp + "mlp.shared_expert.gate_proj.weight", dp + "ffn_gate_shexp.weight") ||
-            !add_iqr(hp + "mlp.shared_expert.up_proj.weight", dp + "ffn_up_shexp.weight") ||
-            !add_iqr(hp + "mlp.shared_expert.down_proj.weight", dp + "ffn_down_shexp.weight")) {
+        if (!add_iqr(hp + "mlp.shared_expert.gate_proj.weight", dp + "ffn_gate_shexp.weight", false, false, l,
+                     V2XformGroup::MlpIn) ||
+            !add_iqr(hp + "mlp.shared_expert.up_proj.weight", dp + "ffn_up_shexp.weight", false, false, l,
+                     V2XformGroup::MlpIn) ||
+            !add_iqr(hp + "mlp.shared_expert.down_proj.weight", dp + "ffn_down_shexp.weight", false, false, l,
+                     V2XformGroup::SharedDn)) {
             release_all();
             return false;
         }
         if (!qsa) {
-            if (!add_iqr(hp + "linear_attn.in_proj_qkv.weight", dp + "attn_qkv.weight") ||
-                !add_iqr(hp + "linear_attn.in_proj_z.weight", dp + "attn_gate.weight") ||
-                !add_iqr(hp + "linear_attn.out_proj.weight", dp + "ssm_out.weight")) {
+            if (!add_iqr(hp + "linear_attn.in_proj_qkv.weight", dp + "attn_qkv.weight", false, false, l,
+                         V2XformGroup::AttnIn) ||
+                !add_iqr(hp + "linear_attn.in_proj_z.weight", dp + "attn_gate.weight", false, false, l,
+                         V2XformGroup::AttnIn) ||
+                !add_iqr(hp + "linear_attn.out_proj.weight", dp + "ssm_out.weight", false, false, l,
+                         V2XformGroup::GdnOut)) {
                 release_all();
                 return false;
             }
         } else {
-            if (!add_iqr(hp + "self_attn.q_proj.weight", dp + "attn_q.weight") ||
-                !add_iqr(hp + "self_attn.k_proj.weight", dp + "attn_k.weight") ||
-                !add_iqr(hp + "self_attn.v_proj.weight", dp + "attn_v.weight") ||
-                !add_iqr(hp + "self_attn.o_proj.weight", dp + "attn_output.weight")) {
+            if (!add_iqr(hp + "self_attn.q_proj.weight", dp + "attn_q.weight", false, false, l,
+                         V2XformGroup::AttnIn) ||
+                !add_iqr(hp + "self_attn.k_proj.weight", dp + "attn_k.weight", false, false, l,
+                         V2XformGroup::AttnIn) ||
+                !add_iqr(hp + "self_attn.v_proj.weight", dp + "attn_v.weight", false, false, l,
+                         V2XformGroup::AttnIn) ||
+                !add_iqr(hp + "self_attn.o_proj.weight", dp + "attn_output.weight", false, false, l,
+                         V2XformGroup::QsaOut)) {
                 release_all();
                 return false;
             }
@@ -1028,6 +1427,8 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             if (du.form.kind == iqr::Kind::Zero) wdev.zeros = dense_base + du.aux_off;
             else wdev.lut = reinterpret_cast<const int8_t*>(dense_base + du.aux_off);
         }
+        wdev.xform_smooth_inv = du.xform_smooth_inv;
+        wdev.xform_sign = du.xform_sign;
         dense_weights_.push_back(wdev);
         const iqr::WeightDev* wptr = &dense_weights_.back();
 
@@ -1045,7 +1446,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         wt.insert(du.dst_name, ref);
 
         if (du.is_head && head != nullptr) {
-            if (!head->load_iqr(wdev, ref.bytes, err)) {
+            if (!head->load_iqr(wdev, ref.bytes, err, iq_xq_, iq_xs_)) {
                 release_all();
                 return false;
             }
@@ -1158,6 +1559,10 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                 release_all();
                 return false;
             }
+            if (is_mix_v2_) {
+                gf.xform_id = xform_groups_[xform_slot(l, V2XformGroup::MlpIn)].xform_id;
+                df.xform_id = xform_groups_[xform_slot(l, V2XformGroup::MoeDn)].xform_id;
+            }
             em.gu_has_cf = (gf.scale == iqr::ScaleKind::RowF32 && em.gu_planes.col_factor != nullptr);
             em.dn_has_cf = (df.scale == iqr::ScaleKind::RowF32 && em.dn_planes.col_factor != nullptr);
             em.gu_lay = iqr::make_expert_mat_layout(gf, gr, gc, em.gu_has_cf);
@@ -1182,7 +1587,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return score[a] > score[b]; });
     }
 
-    const uint64_t fixed_used = plain_bytes_ + dense_bytes_ + static_cast<uint64_t>(xq_bytes + xs_bytes);
+    const uint64_t fixed_used = plain_bytes_ + dense_bytes_ + xform_bytes_ + static_cast<uint64_t>(xq_bytes + xs_bytes);
     uint64_t all_experts_bytes = 0;
     for (const auto& em : experts) all_experts_bytes += static_cast<uint64_t>(em.total_bytes);
     if (budget_fn) {
@@ -1496,7 +1901,8 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         }
 
         auto upload_gpu_buckets = [&](std::map<FormKey, BucketBuild>& bmap,
-                                      std::vector<iqr::MoeExpertWeights>& dst_buckets) -> bool {
+                                      std::vector<iqr::MoeExpertWeights>& dst_buckets,
+                                      const XformGroupBuf* xf_buf) -> bool {
             for (auto& [k, bb] : bmap) {
                 (void) k;
                 DevicePtrTable dt{};
@@ -1540,13 +1946,21 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                 mw.scale_ptrs = dt.scale;
                 mw.scale2_ptrs = dt.scale2;
                 mw.aux_ptrs = dt.aux;
+                if (xf_buf != nullptr) {
+                    mw.xform_smooth_inv = xf_buf->dev_smooth_inv;
+                    mw.xform_sign = xf_buf->dev_sign;
+                }
                 dst_buckets.push_back(mw);
             }
             return true;
         };
 
+        const XformGroupBuf* xf_gu = is_mix_v2_ ? &xform_groups_[xform_slot(l, V2XformGroup::MlpIn)] : nullptr;
+        const XformGroupBuf* xf_dn = is_mix_v2_ ? &xform_groups_[xform_slot(l, V2XformGroup::MoeDn)] : nullptr;
+
         if (lay.has_gpu) {
-            if (!upload_gpu_buckets(gpu_gu_map, lay.gpu_gu) || !upload_gpu_buckets(gpu_dn_map, lay.gpu_dn)) {
+            if (!upload_gpu_buckets(gpu_gu_map, lay.gpu_gu, xf_gu) ||
+                !upload_gpu_buckets(gpu_dn_map, lay.gpu_dn, xf_dn)) {
                 release_all();
                 return false;
             }
@@ -1562,7 +1976,8 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         }
 
         auto store_cpu_buckets = [&](std::map<FormKey, BucketBuild>& bmap,
-                                     std::vector<iqr::MoeExpertWeights>& dst_buckets) {
+                                     std::vector<iqr::MoeExpertWeights>& dst_buckets,
+                                     const XformGroupBuf* xf_buf) {
             for (auto& [k, bb] : bmap) {
                 (void) k;
                 lay.cpu_ptrs.push_back(std::move(bb.host));
@@ -1575,6 +1990,10 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                 mw.scale_ptrs = hp.scale.data();
                 mw.scale2_ptrs = hp.scale2.empty() ? nullptr : hp.scale2.data();
                 mw.aux_ptrs = hp.aux.empty() ? nullptr : hp.aux.data();
+                if (xf_buf != nullptr && xf_buf->fwht_block > 0) {
+                    mw.xform_smooth_inv = xf_buf->host_smooth_inv.data();
+                    mw.xform_sign = xf_buf->host_sign.data();
+                }
                 dst_buckets.push_back(mw);
             }
         };
@@ -1583,15 +2002,16 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             lay.cpu_blob_off = layer_cpu_off[static_cast<size_t>(l)];
             lay.cpu_blob_bytes = layer_cpu_bytes[static_cast<size_t>(l)];
             lay.cpu_ptrs.reserve(cpu_gu_map.size() + cpu_dn_map.size());
-            store_cpu_buckets(cpu_gu_map, lay.cpu_gu);
-            store_cpu_buckets(cpu_dn_map, lay.cpu_dn);
+            store_cpu_buckets(cpu_gu_map, lay.cpu_gu, xf_gu);
+            store_cpu_buckets(cpu_dn_map, lay.cpu_dn, xf_dn);
 
             // Prepare PCIe streaming pointer-table placeholders & relative offsets (from lay.cpu_blob_off) so
             // prefill (T >= 16) can upload this layer's overflow experts in one DMA and run GPU MoE MMA directly.
             const auto layer_host_base = reinterpret_cast<uintptr_t>(moe_cpu_base + lay.cpu_blob_off);
             const size_t ptr_bytes = static_cast<size_t>(E) * sizeof(uint64_t);
             auto init_stream_buckets = [&](const std::vector<iqr::MoeExpertWeights>& src_buckets,
-                                           std::vector<iqr::MoeExpertWeights>& dst_buckets) -> bool {
+                                           std::vector<iqr::MoeExpertWeights>& dst_buckets,
+                                           const XformGroupBuf* xf_buf) -> bool {
                 for (const auto& src : src_buckets) {
                     HostPtrTable rel;
                     rel.codes.assign(static_cast<size_t>(E), 0u);
@@ -1640,12 +2060,17 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                     mw.scale_ptrs = dt.scale;
                     mw.scale2_ptrs = dt.scale2;
                     mw.aux_ptrs = dt.aux;
+                    if (xf_buf != nullptr) {
+                        mw.xform_smooth_inv = xf_buf->dev_smooth_inv;
+                        mw.xform_sign = xf_buf->dev_sign;
+                    }
                     dst_buckets.push_back(mw);
                 }
                 return true;
             };
             const size_t live_bytes = static_cast<size_t>(E) * sizeof(int32_t);
-            if (!init_stream_buckets(lay.cpu_gu, lay.stream_gu) || !init_stream_buckets(lay.cpu_dn, lay.stream_dn) ||
+            if (!init_stream_buckets(lay.cpu_gu, lay.stream_gu, xf_gu) ||
+                !init_stream_buckets(lay.cpu_dn, lay.stream_dn, xf_dn) ||
                 !strata::gpu::alloc_device(reinterpret_cast<void**>(&lay.stream_live_res_slot), live_bytes) ||
                 !strata::gpu::copy(lay.stream_live_res_slot, lay.cpu_live_res_slot.data(), live_bytes)) {
                 // Non-fatal: prefill will fall back to batched CPU overflow if device pointer tables could not be allocated.
@@ -1816,7 +2241,8 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                         int64_t top_k, float* out_f32, const float* shared_f32, const float* shared_gate_f32,
                         void* stream, std::string& err, void* ext_scratch, size_t ext_scratch_bytes,
                         const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256,
-                        strata::kernels::iqr::MoeDeferredCombine* deferred_out, bool add_to_out) {
+                        strata::kernels::iqr::MoeDeferredCombine* deferred_out, bool add_to_out, bool pre_xq_is_v2,
+                        int pre_xq_fwht_block, uint64_t pre_xq_xform_id) {
     if (deferred_out != nullptr) *deferred_out = {};
     if (!loaded_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size()) {
         err = "mix loader: invalid layer for run_moe";
@@ -1965,24 +2391,26 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                 // Reuse caller-quantized INT8 activations (e.g. from shared-expert Gate/Up) when contract matches
                 // and the full prompt chunk runs in a single pass (so `pf_scratch` never overwrites `pre_xq` for
                 // subsequent sub-chunks).
+                auto matches_pre = [&](const iqr::Form& f) noexcept -> bool {
+                    if (f.is_mix_v2() != pre_xq_is_v2) return false;
+                    if (pre_xq_is_v2) return f.fwht_block == pre_xq_fwht_block && f.xform_id == pre_xq_xform_id;
+                    return f.rotated == pre_xq_rotated &&
+                           (f.scale == iqr::ScaleKind::U8Group256RowBf16) == pre_xq_g256;
+                };
                 const bool pre_safe = (step >= T) || (static_cast<const void*>(pre_xq) != pf_scratch);
                 const bool use_pre_gpu =
                     pre_safe && pre_xq != nullptr && pre_xs != nullptr && lay.has_gpu && !lay.gpu_gu.empty() &&
-                    lay.gpu_gu[0].mat.form.rotated == pre_xq_rotated &&
-                    (lay.gpu_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) == pre_xq_g256;
+                    matches_pre(lay.gpu_gu[0].mat.form);
                 const bool use_pre_stream =
                     pre_safe && pre_xq != nullptr && pre_xs != nullptr && want_stream && !lay.stream_gu.empty() &&
-                    lay.stream_gu[0].mat.form.rotated == pre_xq_rotated &&
-                    (lay.stream_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) == pre_xq_g256;
-                const int64_t pre_ngrp = N / (pre_xq_g256 ? 256 : iqr::kBlockK);
+                    matches_pre(lay.stream_gu[0].mat.form);
+                const int64_t pre_ngrp = N / ((!pre_xq_is_v2 && pre_xq_g256) ? 256 : iqr::kBlockK);
 
                 // Share the quantized FP32->i8 input written at the front of `pf_scratch` between GPU and Stream MoE
                 // whenever both halves use the same rotation & activation scale contract.
                 const bool share_xq =
                     !use_pre_stream && lay.has_gpu && want_stream && !lay.gpu_gu.empty() && !lay.stream_gu.empty() &&
-                    lay.gpu_gu[0].mat.form.rotated == lay.stream_gu[0].mat.form.rotated &&
-                    (lay.gpu_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) ==
-                        (lay.stream_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16);
+                    lay.gpu_gu[0].mat.form.same_act_contract(lay.stream_gu[0].mat.form);
 
                 iqr::MoeDeferredCombine* const def_ptr =
                     (deferred_out != nullptr && !add_to_out && !want_stream && lay.has_gpu && !lay.has_cpu && step >= T)
@@ -2139,8 +2567,12 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
             if (!ensure_moe_scratch(static_cast<int>(T), static_cast<int>(top_k), err)) return false;
             const bool use_pre_gpu =
                 pre_xq != nullptr && pre_xs != nullptr && !lay.gpu_gu.empty() &&
-                lay.gpu_gu[0].mat.form.rotated == pre_xq_rotated &&
-                (lay.gpu_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) == pre_xq_g256;
+                (lay.gpu_gu[0].mat.form.is_mix_v2() == pre_xq_is_v2) &&
+                (pre_xq_is_v2
+                     ? (lay.gpu_gu[0].mat.form.fwht_block == pre_xq_fwht_block &&
+                        lay.gpu_gu[0].mat.form.xform_id == pre_xq_xform_id)
+                     : (lay.gpu_gu[0].mat.form.rotated == pre_xq_rotated &&
+                        (lay.gpu_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) == pre_xq_g256));
             if (use_pre_gpu) {
                 iqr::moe_ffn_from_i8_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
                                            static_cast<int>(lay.gpu_dn.size()), pre_xq, pre_xs, ids_dev, weights_dev,

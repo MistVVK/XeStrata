@@ -138,13 +138,19 @@ public:
         const size_t per_row = static_cast<size_t>(K) + ngrp * sizeof(float);
         return scr_bytes >= 512u + per_row && static_cast<size_t>(T) <= (scr_bytes - 512u) / per_row;
     }
-    /// Retrieve the most recently quantized `(xq, xs)` still live in `scratch_` if it matches `(X_f16, T, K, rotated,
-    /// g256)`. Allows sharing one activation quantization across consecutive dense projections and MIX1 MoE.
+    /// Retrieve the most recently quantized `(xq, xs)` still live in `scratch_` if it matches the caller's activation
+    /// contract (including MIX2 v2 `is_v2`, `fwht_block`, `xform_id`, and `stream_`).
     bool iqr_cached_i8(const uint16_t* X_f16, int64_t T, int64_t K, bool rotated, bool g256, const int8_t*& xq,
-                       const float*& xs) const noexcept {
+                       const float*& xs, bool is_v2 = false, int fwht_block = 0,
+                       uint64_t xform_id = 0) const noexcept {
         if (!iqr_cache_.valid || iqr_cache_.x != X_f16 || iqr_cache_.T != T || iqr_cache_.K != K ||
-            iqr_cache_.rotated != rotated || iqr_cache_.g256 != g256 || !iqr_cache_.xq || !iqr_cache_.xs) {
+            iqr_cache_.stream != stream_ || iqr_cache_.is_v2 != is_v2 || !iqr_cache_.xq || !iqr_cache_.xs) {
             return false;
+        }
+        if (is_v2) {
+            if (iqr_cache_.fwht_block != fwht_block || iqr_cache_.xform_id != xform_id) return false;
+        } else {
+            if (iqr_cache_.rotated != rotated || iqr_cache_.g256 != g256) return false;
         }
         xq = iqr_cache_.xq;
         xs = iqr_cache_.xs;
@@ -249,6 +255,10 @@ private:
         int64_t K = 0;
         bool rotated = false;
         bool g256 = false;
+        bool is_v2 = false;
+        int fwht_block = 0;
+        uint64_t xform_id = 0;
+        void* stream = nullptr;
         const int8_t* xq = nullptr;
         const float* xs = nullptr;
         bool valid = false;

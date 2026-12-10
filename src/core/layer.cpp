@@ -166,7 +166,11 @@ bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::
             return false;
         }
         try {
-            if (w.iq->form.rotated) {
+            if (w.iq->form.is_mix_v2()) {
+                iqr::had_quant_act_v2_i8(x_f32, n_in, 1, (int) n_in, w.iq->form.fwht_block, w.iq->xform_smooth_inv,
+                                         w.iq->xform_sign, w.iq_xq, w.iq_xs, stream);
+                iqr::gemm(*w.iq, w.iq_xq, w.iq_xs, 1, y, n_out, stream);
+            } else if (w.iq->form.rotated) {
                 if (!x_q8_1_ready) {
                     iqr::had_quant_act_i8(x_f32, n_in, 1, (int) n_in, w.iq_xq, w.iq_xs,
                                           iqr::ActScaleMode::Group128, stream);

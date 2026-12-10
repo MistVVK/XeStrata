@@ -55,7 +55,8 @@ public:
                  std::string& err, void* ext_scratch = nullptr, size_t ext_scratch_bytes = 0,
                  const int8_t* pre_xq = nullptr, const float* pre_xs = nullptr, bool pre_xq_rotated = false,
                  bool pre_xq_g256 = false, strata::kernels::iqr::MoeDeferredCombine* deferred_out = nullptr,
-                 bool add_to_out = false);
+                 bool add_to_out = false, bool pre_xq_is_v2 = false, int pre_xq_fwht_block = 0,
+                 uint64_t pre_xq_xform_id = 0);
     /// Asynchronously prefetch `layer`'s CPU overflow experts into the dedicated PCIe stream slab on the copy stream
     /// so DMA overlaps with Attention / Shared Expert / GPU MoE computation during prefill.
     void prefetch_layer(int64_t layer, void* compute_stream) noexcept;
@@ -87,7 +88,9 @@ public:
     uint64_t moe_vram_bytes() const noexcept { return moe_vram_bytes_; }
     uint64_t stream_slab_vram_bytes() const noexcept { return d_stream_slab_bytes_; }
     uint64_t moe_cpu_bytes() const noexcept { return moe_cpu_bytes_; }
-    uint64_t total_vram_bytes() const noexcept { return plain_bytes_ + dense_bytes_ + moe_vram_bytes_ + d_stream_slab_bytes_; }
+    uint64_t total_vram_bytes() const noexcept {
+        return plain_bytes_ + dense_bytes_ + xform_bytes_ + moe_vram_bytes_ + d_stream_slab_bytes_;
+    }
     size_t gpu_expert_count() const noexcept { return gpu_experts_; }
     size_t cpu_expert_count() const noexcept { return cpu_experts_; }
     size_t total_expert_count() const noexcept { return gpu_experts_ + cpu_experts_; }
@@ -110,16 +113,21 @@ public:
         for (uint8_t v : layers_[static_cast<size_t>(layer)].is_gpu_res) n += (v == 0);
         return n;
     }
-    /// True when `layer` is fully GPU-resident and its GU weights match `(rotated, g256)` so pre-quantized INT8
-    /// activations can be reused directly without writing FP32 `mixed`.
-    bool can_reuse_pre_xq(int64_t layer, bool rotated, bool g256) const noexcept {
+    /// True when `layer` is fully GPU-resident and its GU weights match the caller's pre-quantized INT8 activation
+    /// contract so pre-quantized INT8 activations can be reused directly without writing FP32 `mixed`.
+    bool can_reuse_pre_xq(int64_t layer, bool rotated, bool g256, bool is_v2 = false, int fwht_block = 0,
+                          uint64_t xform_id = 0) const noexcept {
         if (layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return false;
         const auto& lay = layers_[static_cast<size_t>(layer)];
         if (lay.has_cpu || !lay.has_gpu || lay.gpu_gu.empty()) return false;
         const auto& f = lay.gpu_gu[0].mat.form;
+        if (f.is_mix_v2() != is_v2) return false;
+        if (is_v2) return f.fwht_block == fwht_block && f.xform_id == xform_id;
         return f.rotated == rotated &&
                (f.scale == strata::kernels::iqr::ScaleKind::U8Group256RowBf16) == g256;
     }
+    bool is_mix_v2() const noexcept { return is_mix_v2_; }
+    uint64_t xform_vram_bytes() const noexcept { return xform_bytes_; }
 
 private:
     struct DevicePtrTable {
@@ -168,7 +176,18 @@ private:
     bool bind_stream_slab(LayerMoe& lay, void* slab, void* stream, std::string& err);
     bool ensure_decode_host_pin(size_t n_slots, size_t x_elems, size_t T) noexcept;
 
+    struct XformGroupBuf {
+        uint64_t xform_id = 0;
+        int fwht_block = 0;
+        int cols = 0;
+        std::vector<float> host_smooth_inv;
+        std::vector<uint8_t> host_sign;
+        const float* dev_smooth_inv = nullptr;
+        const uint8_t* dev_sign = nullptr;
+    };
+
     bool loaded_ = false;
+    bool is_mix_v2_ = false;
     ModelGeometry g_{};
     int64_t n_vocab_ = 0;
 
@@ -176,6 +195,10 @@ private:
     void* hc_plain_arena_ = nullptr;
     std::unique_ptr<NativeDense> hc_dense_;
     uint64_t plain_bytes_ = 0;
+
+    void* xform_arena_ = nullptr;
+    uint64_t xform_bytes_ = 0;
+    std::vector<XformGroupBuf> xform_groups_;
 
     void* embed_host_ = nullptr;
     uint64_t embed_host_bytes_ = 0;

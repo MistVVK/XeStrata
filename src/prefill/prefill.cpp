@@ -3965,14 +3965,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (wsg_chk != nullptr && wsg_chk->iq != nullptr &&
                     ((wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad &&
                       wsg_chk->iq->form.bits >= 2 && wsg_chk->iq->form.bits <= 7) ||
-                     wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&
-                    strata::kernels::iqr::mma_usable(m.cs)) {
+                     wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::SignedI8 ||
+                     (wsg_chk->iq->form.is_mix_v2() &&
+                      wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::TrellisLut)) &&
+                    (wsg_chk->iq->form.is_mix_v2() || strata::kernels::iqr::mma_usable(m.cs))) {
+                    const bool v2_sh = wsg_chk->iq->form.is_mix_v2();
                     const bool r_sh = wsg_chk->iq->form.rotated;
-                    const bool g2_sh = (wsg_chk->iq->form.scale == strata::kernels::iqr::ScaleKind::U8Group256RowBf16);
+                    const bool g2_sh = !v2_sh &&
+                                       (wsg_chk->iq->form.scale == strata::kernels::iqr::ScaleKind::U8Group256RowBf16);
                     const size_t xq_b = (static_cast<size_t>(T) * static_cast<size_t>(N) + 255u) & ~size_t{255u};
                     const size_t ngrp = static_cast<size_t>(N / (g2_sh ? 256 : strata::kernels::iqr::kBlockK));
                     const size_t xs_b = (static_cast<size_t>(T) * ngrp * sizeof(float) + 255u) & ~size_t{255u};
-                    mix_skips = m.mix_moe->can_reuse_pre_xq(l_idx, r_sh, g2_sh) &&
+                    mix_skips = m.mix_moe->can_reuse_pre_xq(l_idx, r_sh, g2_sh, v2_sh, wsg_chk->iq->form.fwht_block,
+                                                            wsg_chk->iq->form.xform_id) &&
                                 m.gemm.can_cache_iqr(t_gemm_v, N, g2_sh) && (xq_b + xs_b <= m.mix_moe_scratch_bytes);
                 }
             }
@@ -4668,7 +4673,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfQsaAttn, cs);
                     const bool wo_iqr_fuse =
                         !prefill_fp32_ref_enabled() && !has_qsa_l && !st.kv_rot && !st.kv_hybrid &&
-                        pools.k_i4r == nullptr && wo->iq != nullptr && wo->iq->cols == QDIM &&
+                        pools.k_i4r == nullptr && wo->iq != nullptr && !wo->iq->form.is_mix_v2() &&
+                        wo->iq->cols == QDIM &&
                         ((wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad && wo->iq->form.bits >= 2 &&
                           wo->iq->form.bits <= 7) ||
                          wo->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&
@@ -4774,19 +4780,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.mix_moe->can_defer_chunk(l, T, K, m.mix_moe_scratch_bytes);
                     const int8_t* moe_pre_xq = nullptr;
                     const float* moe_pre_xs = nullptr;
-                    bool moe_pre_rot = false, moe_pre_g256 = false;
+                    bool moe_pre_rot = false, moe_pre_g256 = false, moe_pre_v2 = false;
+                    int moe_pre_fwht = 0;
+                    uint64_t moe_pre_xform = 0;
                     bool shexp_fused_done = false;
                     if (!has_sh_l && !prefill_fp32_ref_enabled() && wsg->iq != nullptr && wsu->iq != nullptr &&
                         wsd->iq != nullptr && (FF % strata::kernels::iqr::kBlockK) == 0) {
                         if (m.gemm.iqr_pair(m.mixed_h, *wsg->iq, *wsu->iq, m.sgate, FF, 0, m.sup, FF, 0, T_gemm)) {
                             swiglu_pair(m.sgate, m.sup, m.sh_h, T_gemm, m.cs, FF);
+                            const bool v2_sh = wsg->iq->form.is_mix_v2();
                             const bool r_sh = wsg->iq->form.rotated;
-                            const bool g2_sh = wsg->iq->form.has_256_group();
-                            const bool d_g256 = wsd->iq->form.has_256_group();
+                            const bool g2_sh = !v2_sh && wsg->iq->form.has_256_group();
+                            const bool d_v2 = wsd->iq->form.is_mix_v2();
+                            const bool d_g256 = !d_v2 && wsd->iq->form.has_256_group();
                             const bool d_mma =
                                 ((wsd->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad &&
                                   wsd->iq->form.bits >= 2 && wsd->iq->form.bits <= 7) ||
-                                 wsd->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&
+                                 wsd->iq->form.kind == strata::kernels::iqr::Kind::SignedI8 ||
+                                 (d_v2 && wsd->iq->form.kind == strata::kernels::iqr::Kind::TrellisLut)) &&
                                 (!d_g256 || (FF % 256) == 0);
                             const size_t scr_bytes = static_cast<size_t>(m.gemm.scratch_elems()) * sizeof(uint16_t);
                             const size_t c_ngrp =
@@ -4803,22 +4814,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 strata::kernels::iqr::align256(static_cast<size_t>(T_gemm) * d_ngrp * sizeof(float));
                             const int8_t* c_xq = nullptr;
                             const float* c_xs = nullptr;
-                            const bool have_cached = m.gemm.iqr_cached_i8(m.mixed_h, T_gemm, N, r_sh, g2_sh, c_xq, c_xs);
+                            const bool have_cached = m.gemm.iqr_cached_i8(
+                                m.mixed_h, T_gemm, N, r_sh, g2_sh, c_xq, c_xs, v2_sh, wsg->iq->form.fwht_block,
+                                wsg->iq->form.xform_id);
                             if (d_mma && have_cached && c_xq_b + c_xs_b + sh_xq_b + sh_xs_b <= scr_bytes) {
                                 if (m.mix_moe != nullptr) {
                                     moe_pre_xq = c_xq;
                                     moe_pre_xs = c_xs;
                                     moe_pre_rot = r_sh;
                                     moe_pre_g256 = g2_sh;
+                                    moe_pre_v2 = v2_sh;
+                                    moe_pre_fwht = wsg->iq->form.fwht_block;
+                                    moe_pre_xform = wsg->iq->form.xform_id;
                                 }
                                 auto* sh_base = reinterpret_cast<uint8_t*>(m.gemm.scratch()) + c_xq_b + c_xs_b;
                                 auto* sh_xq = reinterpret_cast<int8_t*>(sh_base);
                                 auto* sh_xs = reinterpret_cast<float*>(sh_base + sh_xq_b);
-                                const auto sm_d = d_g256 ? strata::kernels::iqr::ActScaleMode::Group256
-                                                         : strata::kernels::iqr::ActScaleMode::Group128;
-                                strata::kernels::iqr::had_quant_act_i8_f16(
-                                    m.sh_h, FF, static_cast<int>(T_gemm), static_cast<int>(FF), sh_xq, sh_xs, sm_d,
-                                    m.cs, wsd->iq->form.rotated);
+                                if (d_v2) {
+                                    strata::kernels::iqr::had_quant_act_v2_i8_f16(
+                                        m.sh_h, FF, static_cast<int>(T_gemm), static_cast<int>(FF),
+                                        wsd->iq->form.fwht_block, wsd->iq->xform_smooth_inv, wsd->iq->xform_sign, sh_xq,
+                                        sh_xs, m.cs);
+                                } else {
+                                    const auto sm_d = d_g256 ? strata::kernels::iqr::ActScaleMode::Group256
+                                                             : strata::kernels::iqr::ActScaleMode::Group128;
+                                    strata::kernels::iqr::had_quant_act_i8_f16(
+                                        m.sh_h, FF, static_cast<int>(T_gemm), static_cast<int>(FF), sh_xq, sh_xs, sm_d,
+                                        m.cs, wsd->iq->form.rotated);
+                                }
                                 if (defer_mix_now) {
                                     strata::kernels::iqr::gemm_bf16(*wsd->iq, sh_xq, sh_xs, static_cast<int>(T_gemm),
                                                                     reinterpret_cast<uint16_t*>(m.shared), N, m.cs);
@@ -4849,6 +4872,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             moe_pre_xs = dst_xs;
                                             moe_pre_rot = r_sh;
                                             moe_pre_g256 = g2_sh;
+                                            moe_pre_v2 = v2_sh;
+                                            moe_pre_fwht = wsg->iq->form.fwht_block;
+                                            moe_pre_xform = wsg->iq->form.xform_id;
                                         }
                                     }
                                 }
@@ -4872,11 +4898,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (has_sh_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.sup, (int) FF, pass, l,
                                                                              strata::kernels::flash_loop::Target::ShUp, (int) T, m.cs);
                         if (m.mix_moe != nullptr && m.mix_moe_scratch != nullptr && wsg->iq != nullptr) {
+                            const bool v2_sh = wsg->iq->form.is_mix_v2();
                             const bool r_sh = wsg->iq->form.rotated;
-                            const bool g2_sh = (wsg->iq->form.scale == strata::kernels::iqr::ScaleKind::U8Group256RowBf16);
+                            const bool g2_sh = !v2_sh &&
+                                               (wsg->iq->form.scale == strata::kernels::iqr::ScaleKind::U8Group256RowBf16);
                             const int8_t* c_xq = nullptr;
                             const float* c_xs = nullptr;
-                            if (m.gemm.iqr_cached_i8(m.mixed_h, T_gemm, N, r_sh, g2_sh, c_xq, c_xs)) {
+                            if (m.gemm.iqr_cached_i8(m.mixed_h, T_gemm, N, r_sh, g2_sh, c_xq, c_xs, v2_sh,
+                                                     wsg->iq->form.fwht_block, wsg->iq->form.xform_id)) {
                                 const size_t xq_b = (static_cast<size_t>(T) * static_cast<size_t>(N) + 255u) & ~size_t{255u};
                                 const size_t ngrp = static_cast<size_t>(N / (g2_sh ? 256 : strata::kernels::iqr::kBlockK));
                                 const size_t xs_b = (static_cast<size_t>(T) * ngrp * sizeof(float) + 255u) & ~size_t{255u};
@@ -4891,6 +4920,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         moe_pre_xs = dst_xs;
                                         moe_pre_rot = r_sh;
                                         moe_pre_g256 = g2_sh;
+                                        moe_pre_v2 = v2_sh;
+                                        moe_pre_fwht = wsg->iq->form.fwht_block;
+                                        moe_pre_xform = wsg->iq->form.xform_id;
                                     }
                                 }
                             }
@@ -4953,7 +4985,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool defer_mix = can_defer_combine();
                         if (!m.mix_moe->run_moe(l, m.mixed, m.ids, m.w, T, K, m.bo, m.shared, m.sg, m.cs, err,
                                                 m.mix_moe_scratch, m.mix_moe_scratch_bytes, moe_pre_xq, moe_pre_xs,
-                                                moe_pre_rot, moe_pre_g256, defer_mix ? &mix_deferred : nullptr))
+                                                moe_pre_rot, moe_pre_g256, defer_mix ? &mix_deferred : nullptr, false,
+                                                moe_pre_v2, moe_pre_fwht, moe_pre_xform))
                             return false;
                         if (mix_deferred.dm_bf16 != nullptr) combine_deferred = true;
                         m.gemm.invalidate_iqr_cache();
@@ -8535,7 +8568,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         pt.mark(kPfQsaAttn, cs);
                         const bool lm_wo_iqr_fuse =
                             !prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && pools.k_i4r == nullptr &&
-                            wo->iq != nullptr && wo->iq->cols == QDIM &&
+                            wo->iq != nullptr && !wo->iq->form.is_mix_v2() && wo->iq->cols == QDIM &&
                             ((wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad && wo->iq->form.bits >= 2 &&
                               wo->iq->form.bits <= 7) ||
                              wo->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&

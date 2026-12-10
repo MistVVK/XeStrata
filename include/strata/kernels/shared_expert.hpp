@@ -46,6 +46,9 @@ struct NativeSharedWeights {
     const int8_t* iqr_in_xq = nullptr;
     const float* iqr_in_xs = nullptr;
     bool iqr_in_g256 = false;
+    bool iqr_in_is_v2 = false;
+    int iqr_in_fwht_block = 0;
+    uint64_t iqr_in_xform_id = 0;
 };
 
 /// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL USED TO `cudaMalloc` FOUR BUFFERS ON

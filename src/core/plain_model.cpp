@@ -903,7 +903,7 @@ uint64_t rad_repacked_entry_bytes(const strata::rad::RadReader& rd, const strata
         return (uint64_t) rows * (uint64_t) cols * 4u;
     }
     strata::kernels::iqr::Form f{};
-    if (!strata::kernels::iqr::classify_encoding(enc, f, nullptr)) return e.bytes;
+    if (!strata::kernels::iqr::classify_encoding(enc, f, rd.family(), nullptr)) return e.bytes;
     return strata::kernels::iqr::repacked_codes_bytes(f, (int) rows, (int) cols) +
            strata::kernels::iqr::repacked_scale_bytes(f, (int) rows, (int) cols) +
            strata::kernels::iqr::repacked_scale2_bytes(f, (int) rows, (int) cols) +
@@ -915,6 +915,12 @@ uint64_t rad_repacked_entry_bytes(const strata::rad::RadReader& rd, const strata
 bool PlainModel::open_rad(std::string& err) {
     rad_ = std::make_unique<strata::rad::RadReader>();
     if (!rad_->open(opt_.gguf, err)) {
+        rad_.reset();
+        return false;
+    }
+    if (rad_->is_mix_v2()) {
+        err = "plain model: MIX2 v2 container '" + opt_.gguf +
+              "' requires the qwen4exp MixLoader path (--native)";
         rad_.reset();
         return false;
     }

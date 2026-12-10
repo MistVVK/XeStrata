@@ -108,7 +108,8 @@ bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std:
     }
 }
 
-bool NativeHead::load_iqr(const strata::kernels::iqr::WeightDev& w, uint64_t bytes, std::string& err) {
+bool NativeHead::load_iqr(const strata::kernels::iqr::WeightDev& w, uint64_t bytes, std::string& err,
+                          int8_t* iq_xq, float* iq_xs) {
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (w.form.kind != strata::kernels::iqr::Kind::SignedI8 || w.form.rotated ||
         !w.codes || !w.scale || w.cols <= 0 || w.rows <= 0 ||
@@ -116,7 +117,15 @@ bool NativeHead::load_iqr(const strata::kernels::iqr::WeightDev& w, uint64_t byt
         err = "native head: IQR head requires unrotated SignedI8 weights with 128-aligned columns";
         return false;
     }
+    if (w.form.is_mix_v2()) {
+        if (w.form.scale != strata::kernels::iqr::ScaleKind::Bf16Group128 || !iq_xq || !iq_xs) {
+            err = "native head: MIX2 v2 head requires unrotated i8/G weights and A8 activation scratch";
+            return false;
+        }
+    }
     iqr_ = w;
+    iqr_xq_ = iq_xq;
+    iqr_xs_ = iq_xs;
     iqr_loaded_ = true;
     bytes_ = bytes;
     n_in_ = w.cols;
@@ -132,7 +141,13 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
     }
     try {
         if (iqr_loaded_) {
-            strata::kernels::iqr::logits_i8(iqr_, mixed, n_in_, 1, logits, n_out_, stream);
+            if (iqr_.form.is_mix_v2()) {
+                strata::kernels::iqr::had_quant_act_v2_i8(mixed, n_in_, 1, n_in_, 0, nullptr, nullptr, iqr_xq_, iqr_xs_,
+                                                          stream);
+                strata::kernels::iqr::gemm(iqr_, iqr_xq_, iqr_xs_, 1, logits, n_out_, stream);
+            } else {
+                strata::kernels::iqr::logits_i8(iqr_, mixed, n_in_, 1, logits, n_out_, stream);
+            }
         } else {
             strata::kernels::quantize_q8_1(mixed, scratch_, n_in_, 1, strata::kernels::Q81Rule::Decode, stream);
             strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
