@@ -2042,7 +2042,7 @@
   },
   "ORPHAN_IMG_SPLICE": {
    "reads": [
-    "include/strata/core/conversation_cache.hpp:68",
+    "include/strata/core/conversation_cache.hpp:69",
     "serve/server.py:16229",
     "serve/server.py:3719",
     "serve/server.py:7702"

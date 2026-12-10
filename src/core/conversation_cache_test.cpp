@@ -589,5 +589,45 @@ int main() {
               "destructor unlocks remaining parked ranges");
         mock = nullptr;
     }
+    {
+        // Copy-on-write 1024-token KV prefix block sharing across sibling conversations.
+        auto make_branch = [](int32_t suffix_tok, uint8_t suffix_byte) {
+            SavedConversation s;
+            s.live.ids.resize(1536);
+            for (int32_t i = 0; i < 1024; ++i) s.live.ids[(size_t) i] = i + 1;
+            for (int32_t i = 1024; i < 1536; ++i) s.live.ids[(size_t) i] = suffix_tok + i;
+            ConversationKv layer;
+            layer.format = 1;
+            layer.cells = 1536;
+            layer.heads = 2;
+            layer.head_dim = 256;
+            layer.page_size = 64;
+            const size_t stride = 64;
+            layer.k.resize(1536 * stride, 0);
+            layer.v.resize(1536 * stride, 0);
+            layer.k.visit(0, 1024 * stride, [](uint8_t* p, size_t n, size_t) { std::memset(p, 0x3A, n); return true; });
+            layer.v.visit(0, 1024 * stride, [](uint8_t* p, size_t n, size_t) { std::memset(p, 0x5B, n); return true; });
+            layer.k.visit(1024 * stride, 512 * stride,
+                          [suffix_byte](uint8_t* p, size_t n, size_t) { std::memset(p, suffix_byte, n); return true; });
+            layer.v.visit(1024 * stride, 512 * stride,
+                          [suffix_byte](uint8_t* p, size_t n, size_t) { std::memset(p, suffix_byte, n); return true; });
+            s.kv.push_back(std::move(layer));
+            return s;
+        };
+        const size_t single_bytes = make_branch(10000, 0x11).bytes();
+        // Budget fits 1.6x a single branch: impossible without COW, succeeds with 1024-token prefix sharing.
+        ConversationCache cache(single_bytes + single_bytes * 6 / 10, 4);
+        check(cache.put(make_branch(10000, 0x11)), "COW: park first branch");
+        check(cache.put(make_branch(20000, 0x22)), "COW: park sibling sharing 1024-token KV prefix under tight budget");
+        check(cache.size() == 2 && cache.evictions() == 0, "COW: both branches stay parked without eviction");
+        check(cache.cow_saved_bytes() >= 2 * 1024 * 64, "COW: reports >= 128 KiB saved across K+V");
+
+        // Taking and mutating branch 0 must detach without corrupting branch 1.
+        auto taken = cache.take(0);
+        taken.kv[0].k.visit(0, 64, [](uint8_t* p, size_t n, size_t) { std::memset(p, 0xFF, n); return true; });
+        uint8_t probe[64] = {};
+        check(cache.entries()[0].kv[0].k.read(probe, 0, sizeof probe) && probe[0] == 0x3A,
+              "COW: mutating a taken copy detaches without altering sibling");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -223,6 +224,8 @@ class ConversationCache {
 public:
     /// Sentinel index returned by best() when the match comes from the dedicated protected head snapshot.
     static constexpr size_t kHeadIndex = SIZE_MAX - 1;
+    /// Token granularity for copy-on-write KV block deduplication across parked conversations.
+    static constexpr int64_t kCowBlockTokens = 1024;
 
     struct Match {
         size_t index = 0;
@@ -242,7 +245,9 @@ public:
     /// with one long conversation spends the cache on the side requests and evicts the long one (oldest first) -
     /// exactly the reuse it wanted.  0 parks every conversation, whatever its size.
     bool wants(int64_t tokens) const { return min_tokens_ <= 0 || tokens >= min_tokens_; }
-    size_t bytes() const { return bytes_ + head_bytes() + reuse_.bytes(); }
+    size_t bytes() const { return bytes_ + head_unique_bytes_ + reuse_.bytes(); }
+    /// Host bytes saved by copy-on-write KV block sharing across parked entries and head snapshot.
+    size_t cow_saved_bytes() const { return cow_saved_bytes_; }
     size_t size() const { return entries_.size(); }
     size_t evictions() const { return evictions_; }
     bool has_head() const { return head_entry_.has_value(); }
@@ -251,6 +256,7 @@ public:
         if (head_entry_) lock_image(*head_entry_, false);
         head_entry_.reset();
         head_serial_ = 0;
+        recompute_bytes();
     }
 
     /// Page-locks parked K/V buffers while they stay parked, up to `cap` (or a callable `cap_of` re-read on each
@@ -285,7 +291,7 @@ public:
                 std::vector<ConversationImageKey> imgs = {}, uint64_t loop_tag = 0) {
         reuse_ = {};
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, std::move(ids), std::move(imgs), loop_tag};
-        const size_t used = bytes_ + head_bytes();
+        const size_t used = bytes_ + head_unique_bytes_;
         if (enabled() && used <= budget_ && candidate.bytes() <= budget_ - used) reuse_ = std::move(candidate);
     }
     void limit_reuse(int64_t first_dirty) {
@@ -364,8 +370,8 @@ public:
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
         lock_image(out, false);
-        bytes_ -= out.bytes();
         erase(index);
+        recompute_bytes();
         return out;
     }
 
@@ -416,7 +422,7 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     // `evicted`: receives the conversations pushed out (--conversation-save writes them, then frees them).
     bool make_room(size_t incoming, size_t held = 0, std::vector<SavedConversation>* evicted = nullptr) {
-        const size_t hb = head_bytes();
+        const size_t hb = head_unique_bytes_;
         if (!enabled() || held > budget_ || hb > budget_ - held || incoming > budget_ - held - hb) return false;
         auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
@@ -428,7 +434,7 @@ public:
             if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
         }
         if (bytes() > budget_ - held - incoming) reuse_ = {};
-        while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ + hb > budget_ - held - incoming)) {
+        while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ + head_unique_bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
             // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
             if (!drop_oldest(evicted)) return false;
@@ -439,7 +445,8 @@ public:
     /// Candidate 8: park/replace a dedicated head snapshot (tools + system prompt) outside the normal LRU `slots_`.
     /// Normal conversation rotation never evicts it, while `budget_` is still strictly enforced.
     bool put_head(SavedConversation&& image, size_t held = 0, std::vector<SavedConversation>* evicted = nullptr) {
-        const size_t n = image.bytes();
+        deduplicate_kv_cow(image);
+        const size_t n = incremental_bytes(image);
         if (!enabled() || held > budget_ || n > budget_ - held) return false;
         if (bytes_ + reuse_.bytes() > budget_ - held - n) reuse_ = {};
         if (bytes_ > budget_ - held - n) {
@@ -454,6 +461,7 @@ public:
         if (head_entry_) lock_image(*head_entry_, false);
         head_entry_ = std::move(image);
         head_serial_ = next_serial_++;
+        recompute_bytes();
         lock_image(*head_entry_, true);
         return true;
     }
@@ -479,6 +487,8 @@ public:
         entries_.clear();
         serials_.clear();
         bytes_ = 0;
+        head_unique_bytes_ = 0;
+        cow_saved_bytes_ = 0;
         reuse_ = {};
         head_entry_.reset();
         head_serial_ = 0;
@@ -528,13 +538,13 @@ public:
                  live_extended_by(e, ids, images))) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 lock_image(e, false);
-                bytes_ -= e.bytes();
                 erase(i);
                 ++dropped;
                 continue;
             }
             ++i;
         }
+        if (dropped > 0) recompute_bytes();
         superseded_ += dropped;
         return dropped;
     }
@@ -585,18 +595,121 @@ public:
     }
 
     bool put(SavedConversation&& image, size_t held = 0, std::vector<SavedConversation>* evicted = nullptr) {
-        const size_t n = image.bytes();
-        if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        if (!enabled() || held > budget_) return false;
+        deduplicate_kv_cow(image);
+        const size_t n0 = incremental_bytes(image);
+        if (n0 > budget_ - held) return false;   // make_room's refusal, before dropping anything
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_tag);
-        if (!make_room(n, held, evicted)) return false;
+        const size_t n = incremental_bytes(image);
+        if (n > budget_ - held || !make_room(n, held, evicted)) return false;
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
-        bytes_ += n;
+        recompute_bytes();
         lock_image(entries_.back(), true);
         return true;
     }
 
 private:
+    static int64_t common_prefix_with_images(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+        const size_t lim = std::min(a.ids.size(), b.ids.size());
+        size_t n = 0;
+        while (n < lim && a.ids[n] == b.ids[n]) ++n;
+        size_t i = 0;
+        while (i < a.imgs.size() && i < b.imgs.size() && a.imgs[i] == b.imgs[i]) ++i;
+        if (i < a.imgs.size()) n = std::min(n, static_cast<size_t>(std::max<int64_t>(0, a.imgs[i].start)));
+        if (i < b.imgs.size()) n = std::min(n, static_cast<size_t>(std::max<int64_t>(0, b.imgs[i].start)));
+        return static_cast<int64_t>(n);
+    }
+    static void share_kv_layer(ConversationKv& dst, ConversationKv& src, int64_t common_tokens) {
+        if (dst.format != src.format || dst.heads != src.heads || dst.head_dim != src.head_dim ||
+            dst.page_size != src.page_size || dst.idx_dim != src.idx_dim) return;
+        const int64_t usable_cells = std::min({common_tokens, dst.cells, src.cells});
+        if (usable_cells < kCowBlockTokens) return;
+        const int64_t blk_toks = dst.page_size > 0
+                                     ? ((kCowBlockTokens + dst.page_size - 1) / dst.page_size) * dst.page_size
+                                     : kCowBlockTokens;
+        if (usable_cells < blk_toks) return;
+        auto share_buf = [&](ConversationBuffer& d, ConversationBuffer& s, int64_t d_units, int64_t s_units,
+                             int64_t usable_units, int64_t blk_units) {
+            if (d.empty() || s.empty() || d_units <= 0 || s_units <= 0 || usable_units < blk_units) return;
+            if (d.size() % static_cast<size_t>(d_units) != 0 || s.size() % static_cast<size_t>(s_units) != 0) return;
+            const size_t stride = d.size() / static_cast<size_t>(d_units);
+            if (stride == 0 || stride != s.size() / static_cast<size_t>(s_units)) return;
+            const size_t blk_bytes = static_cast<size_t>(blk_units) * stride;
+            const size_t pref_bytes = static_cast<size_t>(usable_units) * stride;
+            d.share_prefix_blocks(s, pref_bytes, blk_bytes);
+        };
+        share_buf(dst.k, src.k, dst.cells, src.cells, usable_cells, blk_toks);
+        share_buf(dst.v, src.v, dst.cells, src.cells, usable_cells, blk_toks);
+        share_buf(dst.k_scale, src.k_scale, dst.cells, src.cells, usable_cells, blk_toks);
+        share_buf(dst.v_scale, src.v_scale, dst.cells, src.cells, usable_cells, blk_toks);
+        if (dst.pooled_rows > 0 && src.pooled_rows > 0 && dst.cells > 0 && src.cells > 0) {
+            const int64_t idx_blk = std::max<int64_t>(1, dst.cells / std::max<int64_t>(1, dst.pooled_rows));
+            if (idx_blk == std::max<int64_t>(1, src.cells / std::max<int64_t>(1, src.pooled_rows))) {
+                const int64_t usable_rows = std::min({usable_cells / idx_blk, dst.pooled_rows, src.pooled_rows});
+                const int64_t blk_rows = std::max<int64_t>(1, blk_toks / idx_blk);
+                share_buf(dst.pooled, src.pooled, dst.pooled_rows, src.pooled_rows, usable_rows, blk_rows);
+            }
+        }
+    }
+    void deduplicate_kv_cow(SavedConversation& incoming) {
+        if (incoming.kv.empty() || incoming.pending || incoming.live.ids.size() < static_cast<size_t>(kCowBlockTokens))
+            return;
+        SavedConversation* best_donor = nullptr;
+        int64_t best_common = kCowBlockTokens - 1;
+        auto consider = [&](SavedConversation& cand) {
+            if (cand.pending || cand.cvec != incoming.cvec || cand.loop_tag != incoming.loop_tag ||
+                cand.kv.size() != incoming.kv.size()) return;
+            const int64_t common = common_prefix_with_images(incoming.live, cand.live);
+            if (common > best_common) {
+                best_common = common;
+                best_donor = &cand;
+            }
+        };
+        if (head_entry_) consider(*head_entry_);
+        for (auto& e : entries_) consider(e);
+        if (!best_donor) return;
+        // Unlock donor while its prefix segments may be split into block_bytes chunks, then re-lock.
+        lock_image(*best_donor, false);
+        for (size_t l = 0; l < incoming.kv.size(); ++l) {
+            if (incoming.kv[l].pending || best_donor->kv[l].pending) continue;
+            share_kv_layer(incoming.kv[l], best_donor->kv[l], best_common);
+        }
+        lock_image(*best_donor, true);
+    }
+    static size_t image_account_bytes(const SavedConversation& e, std::unordered_set<const void*>& seen,
+                                      size_t* saved_out = nullptr) {
+        size_t n = e.live.bytes() + e.checkpoints.capacity() * sizeof(ConversationCheckpoint) +
+                   e.kv.capacity() * sizeof(ConversationKv);
+        for (const auto& c : e.checkpoints) n += c.bytes();
+        auto add_buf = [&](const ConversationBuffer& b) {
+            n += b.directory_bytes();
+            b.visit_segments([&](const void* ptr, size_t cap) {
+                if (seen.insert(ptr).second) n += cap;
+                else if (saved_out) *saved_out += cap;
+            });
+        };
+        for (const auto& l : e.kv) {
+            add_buf(l.k); add_buf(l.v); add_buf(l.k_scale); add_buf(l.v_scale); add_buf(l.pooled);
+        }
+        return n;
+    }
+    size_t incremental_bytes(const SavedConversation& incoming) const {
+        std::unordered_set<const void*> seen;
+        for (const auto& e : entries_) image_account_bytes(e, seen);
+        if (head_entry_) image_account_bytes(*head_entry_, seen);
+        return image_account_bytes(incoming, seen);
+    }
+    void recompute_bytes() {
+        std::unordered_set<const void*> seen;
+        size_t ent = 0, saved = 0;
+        for (const auto& e : entries_) ent += image_account_bytes(e, seen, &saved);
+        size_t hd = head_entry_ ? image_account_bytes(*head_entry_, seen, &saved) : 0;
+        bytes_ = ent;
+        head_unique_bytes_ = hd;
+        cow_saved_bytes_ = saved;
+    }
+
     template <class Fn>
     static void each_kv_range(const SavedConversation& e, Fn fn) {
         auto one = [&fn](const ConversationBuffer& b) {
@@ -610,11 +723,16 @@ private:
         if (on) {
             const size_t cap = cap_of_ ? cap_of_() : 0;
             each_kv_range(e, [&](const void* p, size_t n) {
-                if (locked_ >= cap || locked_ranges_.count(p) != 0) return;
+                auto it = locked_ranges_.find(p);
+                if (it != locked_ranges_.end()) {
+                    ++it->second.second;
+                    return;
+                }
+                if (locked_ >= cap) return;
                 const size_t ask = std::min(n, cap - locked_);
                 const size_t got = range_lock_->lock(p, ask);
                 if (got == 0) return;
-                locked_ranges_[p] = got;
+                locked_ranges_[p] = {got, 1};
                 locked_ += got;
             });
             return;
@@ -622,8 +740,12 @@ private:
         each_kv_range(e, [&](const void* p, size_t) {
             const auto it = locked_ranges_.find(p);
             if (it == locked_ranges_.end()) return;
-            range_lock_->unlock(p, it->second);
-            locked_ = locked_ > it->second ? locked_ - it->second : 0;
+            if (it->second.second > 1) {
+                --it->second.second;
+                return;
+            }
+            range_lock_->unlock(p, it->second.first);
+            locked_ = locked_ > it->second.first ? locked_ - it->second.first : 0;
             locked_ranges_.erase(it);
         });
     }
@@ -658,9 +780,9 @@ private:
         }
         if (victim == SIZE_MAX) return false;
         lock_image(entries_[victim], false);
-        bytes_ -= entries_[victim].bytes();
         if (evicted) evicted->push_back(std::move(entries_[victim]));
         erase(victim);
+        recompute_bytes();
         ++evictions_;
         return true;
     }
@@ -668,13 +790,14 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
-    size_t head_bytes() const { return head_entry_ ? head_entry_->bytes() : 0; }
-    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
+    size_t head_bytes() const { return head_unique_bytes_; }
+    size_t budget_ = 0, slots_ = 0, bytes_ = 0, head_unique_bytes_ = 0, cow_saved_bytes_ = 0;
+    size_t evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     const HostRangeLock* range_lock_ = nullptr;
     std::function<size_t()> cap_of_;
     size_t locked_ = 0;
-    std::map<const void*, size_t> locked_ranges_;
+    std::map<const void*, std::pair<size_t, size_t>> locked_ranges_;
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     std::optional<SavedConversation> head_entry_;   // Candidate 8: protected tools+system head slot outside slots_
