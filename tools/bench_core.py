@@ -711,7 +711,7 @@ def run_usage(e: Engine, cfg: dict, seed: int, agent_files: list[str], stem: Pat
     or less ends it ("stopped: output")."""
     port = port or free_port()
     cfg = {**{k: v for k, v in cfg.items() if k not in ("api_key", "host", "port", "args")}, "port": port,
-           "args": e.run_args(cfg["args"])}
+           "expert_profile_save": False, "args": e.run_args(cfg["args"])}
     cpath = stem.with_name(stem.name + ".config.json")
     # upstream's server takes strata only, XeStrata's both
     cmd = [e.py, str(Path(e.root or ROOT) / e.server), "--engine", "strata", "--config", str(cpath),  # upstream
