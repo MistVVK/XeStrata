@@ -320,6 +320,7 @@
   "setup.vision-tokens.label": "Максимум токенов изображения на картинку (больше — лучше читается мелкий текст, но дольше)",
   "setup.vision-tokens.takes": "число токенов изображения, 1 или больше",
   "setup.vision.choice.cpu": "Вкл., чтение на CPU",
+  "setup.vision.choice.dynamic": "Вкл., динамическая аренда GPU (0 VRAM в простое; временно занимает кэш экспертов, откат на CPU)",
   "setup.vision.choice.gpu": "Вкл., чтение на GPU (на CPU, если там не запускается)",
   "setup.vision.choice.no": "Выкл.: только текст",
   "setup.vision.choice.yes": "Вкл.: чтение для этого GPU (на GPU от 24 GB VRAM, иначе на CPU)",

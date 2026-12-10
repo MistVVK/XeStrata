@@ -320,6 +320,7 @@
   "setup.vision-tokens.label": "Höchstzahl der Bild-Token pro Bild (mehr liest kleine Schrift besser und dauert länger)",
   "setup.vision-tokens.takes": "eine Anzahl Bild-Token, 1 oder mehr",
   "setup.vision.choice.cpu": "An, der Leser auf der CPU",
+  "setup.vision.choice.dynamic": "An, dynamische GPU-Ausleihe (0 Leerlauf-VRAM; leiht den Experten-Cache bei Bedarf, CPU-Fallback)",
   "setup.vision.choice.gpu": "An, der Leser auf der GPU (auf der CPU, wenn er dort nicht starten kann)",
   "setup.vision.choice.no": "Aus: nur Text",
   "setup.vision.choice.yes": "An: der Leser für diese GPU (ab 24 GB VRAM auf der GPU, sonst auf der CPU)",

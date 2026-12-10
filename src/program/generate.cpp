@@ -33,6 +33,8 @@
 #include "strata/core/context_fit.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/vision.hpp"
+#include "strata/core/vision_loan.hpp"
 #include "strata/core/startup_staging_pool.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/kernels/cpu/pinned_copy.hpp"
@@ -42,7 +44,9 @@
 #include "strata/program/gen_keys.hpp"
 #include "strata/program/id_list.hpp"
 #include "strata/program/info_line.hpp"
+#include "strata/program/media_cache.hpp"
 #include "strata/program/shared_options.hpp"
+#include "strata/program/vision_loan_cmd.hpp"
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/serve_stop_bound.hpp"
@@ -518,6 +522,10 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+    /// --vision-mmproj FILE: host-staged mmproj for in-engine Dynamic Vision Loan (0 idle VRAM).
+    std::string vision_mmproj;
+    int64_t vision_max_tokens = 0;
+    int64_t vision_min_tokens = 0;
     int adapt_swaps = 96;
     /// --adapt-mib-per-token N (the other models' engine's bound): a round copies at most N MiB of experts for each
     /// token the windows read since the last round, counted as one a window (adapt_round_cap).  0: no bound, as before
@@ -745,6 +753,9 @@ void usage() {
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
                  "  --vision             --serve takes images too (GENI requests; embeddings from xestrata-vision)\n"
+                 "  --vision-mmproj FILE stage mmproj in host RAM for in-engine Dynamic Vision Loan (0 idle VRAM)\n"
+                 "  --vision-max-tokens N  max image tokens per picture for Dynamic Vision Loan (0: unlimited)\n"
+                 "  --vision-min-tokens N  min image tokens per picture for Dynamic Vision Loan\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: from the free RAM,\n"
@@ -3050,6 +3061,9 @@ int main(int argc, char** argv) {
     // the rest of the common options (the ranges are generate's own)
     shared.serve = &o.serve;
     shared.vision = &o.vision;
+    shared.vision_mmproj = &o.vision_mmproj;
+    shared.vision_max_tokens = &o.vision_max_tokens;
+    shared.vision_min_tokens = &o.vision_min_tokens;
     shared.stop_eos = &o.stop_eos;
     shared.session_save_reclaim = &o.session_save_reclaim;
     shared.prompt_cache_tail = &o.prompt_cache_tail;
@@ -11887,6 +11901,28 @@ int main(int argc, char** argv) {
                                  stp->dev, (long long) sf_mib, (long long) (later_reserve + 768 - sf_mib));
             }
         }
+        strata::core::Vision vision_dyn;
+        bool vision_dyn_ready = false;
+        strata::program::MediaCache media_cache;
+        if (o.vision && !o.vision_mmproj.empty()) {
+            std::string verr;
+            const auto vt0 = Clock::now();
+            if (!vision_dyn.open_staged(o.vision_mmproj, verr)) {
+                std::fprintf(stderr, "xestrata serve: dynamic vision encoder unavailable (%s): falling back to sidecar\n",
+                             verr.c_str());
+            } else if (vision_dyn.dim() != g.n_embd) {
+                std::fprintf(stderr,
+                             "xestrata serve: dynamic vision projection_dim %lld != model n_embd %lld: disabled\n",
+                             (long long) vision_dyn.dim(), (long long) g.n_embd);
+            } else {
+                vision_dyn_ready = true;
+                std::fprintf(stderr,
+                             "xestrata serve: dynamic vision encoder staged in host RAM (%.2f GiB weights, 0 MiB VRAM "
+                             "idle) in %.1f s\n",
+                             (double) vision_dyn.weight_bytes() / 1073741824.0,
+                             std::chrono::duration<double>(Clock::now() - vt0).count());
+            }
+        }
         // the INFO line, the watchdog and READY: at once, or after the start's measurement of the drafters (below),
         // whose choice they then report
         int info_spec = o.spec;   // the window the INFO line reports (the start's measurement may keep a smaller one)
@@ -11950,6 +11986,8 @@ int main(int argc, char** argv) {
                                           ? strata::kernels::flash_loop::adapter().mode.c_str() : "none")
                     .add("loop_bypass_effort_off", strata::kernels::flash_loop::adapter().loaded() &&
                                                        strata::kernels::flash_loop::adapter().bypass_effort_off ? 1 : 0)
+                    .add("vision_dynamic", vision_dyn_ready ? 1 : 0)
+                    .add("media_cache", o.vision ? 1 : 0)
                     .print();
             }
             strata::core::start_serve_watchdog();   // the three engines' one (strata/core/watchdog.hpp)
@@ -12474,7 +12512,7 @@ int main(int argc, char** argv) {
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
         const int64_t kImagePad = ss.ple.consts.image_token_id;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
-        std::vector<float> img_rows;
+        std::vector<strata::program::MediaBlock> req_media_blocks;
         std::vector<const float*> row_ptr;
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
         // until that much VRAM is free for other programs, or grows it back towards its full size when more than that
@@ -13989,6 +14027,103 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            if (strata::program::is_enc_command(line)) {
+                std::vector<std::pair<int32_t, int32_t>> vis_lent;
+                void* vis_temp_buf = nullptr;
+                auto vis_borrow = [&](const std::vector<uint64_t>& block_sizes,
+                                      std::vector<std::pair<uint8_t*, uint64_t>>& spans, void*& stream,
+                                      std::string& berr) -> bool {
+                    const strata::core::OnDevice on_main(0);
+                    if (!ver.wait_commit(berr)) return false;
+                    apply_pending(true);
+                    if (!adapt_tick(true)) {
+                        berr = "an adaptive refill failed";
+                        return false;
+                    }
+                    if (!strata::gpu::device_sync()) {
+                        berr = std::string("device sync failed: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    uint64_t total_need = 0;
+                    for (const uint64_t b : block_sizes) total_need += (b + 255u) & ~uint64_t(255u);
+                    if (xcache.slots() > 0 && d_res != nullptr && srcp != nullptr) {
+                        std::vector<uint8_t> in_ram;
+                        if (srcp == &src && src.complement_ready()) {
+                            in_ram.resize(host_res.size(), 0);
+                            for (size_t i = 0; i < host_res.size(); ++i) {
+                                const int64_t l = (int64_t) i / g.n_expert;
+                                in_ram[i] = src.resident_blob(l, (int64_t) i % g.n_expert) != nullptr ? 1 : 0;
+                            }
+                        }
+                        const size_t row0 = 0;
+                        const size_t row1 =
+                            stages.empty() ? host_res.size() : (size_t) (stages[0]->lb * g.n_expert);
+                        int64_t floor = strata::core::image_lend_floor_rows(host_res, in_ram, xcache.slots(),
+                                                                            row0, row1);
+                        if (kvg.on && xcache.vmm_range() != nullptr && kvg.lo < kvg.top)
+                            floor = std::max<int64_t>(floor, kvg.top);
+                        const int64_t first = strata::core::plan_vision_loan_slots(
+                            xcache.slots(), floor,
+                            [&](int64_t s, std::vector<std::pair<uint8_t*, uint64_t>>& sp) {
+                                xcache.collect_borrow_pieces(s, sp);
+                            },
+                            block_sizes, spans);
+                        if (first >= 0) {
+                            vis_lent.clear();
+                            for (size_t i = row0; i < row1; ++i) {
+                                if (host_res[i] >= first) {
+                                    vis_lent.emplace_back((int32_t) i, host_res[i]);
+                                    host_res[i] = strata::core::kNotResident;
+                                }
+                            }
+                            res_upload();
+                            stream = main_cs;
+                            return true;
+                        }
+                    }
+                    size_t free_b = 0, total_b = 0;
+                    if (strata::gpu::mem_info(&free_b, &total_b)) {
+                        const uint64_t reserve = std::max<uint64_t>(
+                            256ull << 20, o.vram_reserve_mib > 0 ? (uint64_t) o.vram_reserve_mib << 20 : 256ull << 20);
+                        if (total_need <= strata::core::max_alloc_bytes() && (uint64_t) free_b > reserve &&
+                            total_need <= (uint64_t) free_b - reserve) {
+                            void* tmp = nullptr;
+                            if (strata::gpu::alloc_device(&tmp, (size_t) total_need)) {
+                                vis_temp_buf = tmp;
+                                spans.emplace_back(static_cast<uint8_t*>(tmp), total_need);
+                                stream = main_cs;
+                                return true;
+                            }
+                        }
+                    }
+                    berr = "no_room: expert cache cannot lend enough slots for dynamic vision (" +
+                           std::to_string((unsigned long long) ((total_need + (1ull << 20) - 1) >> 20)) +
+                           " MiB needed)";
+                    return false;
+                };
+                auto vis_return = [&](std::string& rerr) -> bool {
+                    const strata::core::OnDevice on_main(0);
+                    if (vis_temp_buf != nullptr) {
+                        (void) strata::gpu::stream_sync(main_cs);
+                        strata::gpu::free(vis_temp_buf);
+                        vis_temp_buf = nullptr;
+                    }
+                    if (vis_lent.empty()) return true;
+                    std::vector<StagedFillItem> stage_items;
+                    stage_items.reserve(vis_lent.size());
+                    for (const auto& [i, slot] : vis_lent) stage_items.push_back({i / g.n_expert, i % g.n_expert, slot});
+                    const bool ok_refill = fill_slots_staged(xcache, stage_items, srcp, fill_tmp, rerr);
+                    if (ok_refill) {
+                        for (const auto& [i, slot] : vis_lent) host_res[(size_t) i] = slot;
+                        res_upload();
+                    }
+                    vis_lent.clear();
+                    return ok_refill;
+                };
+                strata::program::handle_enc_command(line, vision_dyn, vision_dyn_ready, o.vision_max_tokens,
+                                                    o.vision_min_tokens, g.n_embd, media_cache, vis_borrow, vis_return);
+                continue;
+            }
             const bool geni = line.rfind("GENI ", 0) == 0;
             if (!geni && line.rfind("GEN ", 0) != 0) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
@@ -14257,61 +14392,43 @@ int main(int argc, char** argv) {
                     mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
                 };
                 if (!geni) {
+                    req_media_blocks.clear();
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                 } else {
-                    struct Img { int64_t n, nx, ny; size_t off; };
-                    std::vector<Img> imgs;
-                    img_rows.clear();
-                    std::FILE* f = std::fopen(emb_path.c_str(), "rb");
-                    if (!f) ve = "cannot open " + emb_path;
-                    while (f && ve.empty()) {
-                        int32_t hdr[5];
-                        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                        if (got == 0) break;
-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
-                            ve = "bad embeddings file (expected xestrata-vision records of width " +
-                                 std::to_string((long long) g.n_embd) + ")";
-                            break;
-                        }
-                        const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-                        img_rows.resize(off + cnt);
-                        if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-                        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
-                    }
-                    if (f) std::fclose(f);
+                    req_media_blocks.clear();
+                    (void) strata::program::read_geni_media_file(emb_path, g.n_embd, media_cache, req_media_blocks, ve);
                     int64_t p = 0, i = 0;
                     size_t k = 0;
                     while (ve.empty() && i < n) {
                         if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
-                        if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
-                        const Img& im = imgs[k++];
+                        if (k >= req_media_blocks.size()) { ve = "the prompt has more images than the embeddings file"; break; }
+                        const strata::program::MediaBlock& im = req_media_blocks[k++];
                         {   // what the conversation cache compares: a picture is its grid and its key (else embeddings)
-                            const int64_t grid[3] = {im.n, im.nx, im.ny};
+                            const int64_t grid[3] = {im.n_rows, im.nx, im.ny};
                             uint64_t h = fnv1a(grid, sizeof grid);
-                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
+                            if (req_img_keys.size() == req_media_blocks.size())   // #2228: the server's key for picture k
                                 h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
                             else
-                                h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+                                h = fnv1a(im.rows->data(), im.rows->size() * sizeof(float), h);
                             req_imgs.push_back({i, h});
                         }
-                        for (int64_t j = 0; j < im.n && ve.empty(); ++j)
+                        for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j)
                             if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
-                                ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                                ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n_rows) +
                                      " rows but fewer <|image_pad|> tokens";
-                        for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
+                        for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j) {
                             const int64_t y = j / im.nx, x = j % im.nx;
                             put(i + j, p, p + y, p + x);
-                            row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                            row_ptr[(size_t) (i + j)] = im.rows->data() + (size_t) j * (size_t) g.n_embd;
                         }
-                        i += im.n;
+                        i += im.n_rows;
                         p += std::max(im.nx, im.ny);
                     }
-                    if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
+                    if (ve.empty() && k != req_media_blocks.size()) ve = "the embeddings file has more images than the prompt";
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
-                tr("positions built", (long long) img_rows.size());
+                tr("positions built", (long long) req_media_blocks.size());
                 strata::gpu::device_sync();
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
@@ -15609,11 +15726,22 @@ int main(int argc, char** argv) {
                                  (long long) L, hbytes >> 20, conversations.size(), conversations.bytes(),
                                  conversations.locked_bytes());
             };
-            std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+            // Visual prefix checkpoints: save right before the final image (when 2+ images are present, so replacing
+            // the final image reuses all earlier images) and right after the final image's pad run (so re-querying
+            // the same images reuses every image).
+            int64_t media_prefix_at = -1;
+            int64_t media_at = -1;
+            if (o.prompt_cache > 0 && req_ckpt && !req_imgs.empty()) {
+                const int64_t mfloor = std::max(resume, root_at);
+                const int64_t mbelow = turn_at > 0 ? turn_at : n - 1;
+                media_prefix_at = strata::program::media_prefix_boundary(req_imgs, mfloor, mbelow);
+                const int64_t mend = strata::program::media_end_boundary(req_imgs, ids, kImagePad, -1);
+                if (mend > mfloor && mend < mbelow) media_at = mend;
+            }
+            std::vector<int64_t> cuts = {reread_to, root_at, media_prefix_at, media_at, message_at, turn_at, n - 1};
             if (pin_at >= 0) cuts.push_back(pin_at);
             if (head_at > read_from) cuts.push_back(head_at);
-            if (pin_at >= 0 || head_at > read_from)
-                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
+            std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             if (head_at == read_from && head_at > 0) save_head_at(head_at);
             int64_t at = read_from;
             int64_t bat_tokens = 0;   // this request's batched parts, for sr_cost: their tokens and ms (lend, refill)
@@ -15674,8 +15802,10 @@ int main(int argc, char** argv) {
                 }
                 at = to;
                 // Freeze precisely at the cut; the checkpoint is available for a later request without delaying DONE.
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {
+                if ((to == turn_at || to == root_at || to == message_at || to == pin_at ||
+                     to == media_prefix_at || to == media_at) &&
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at &&
+                                   to != media_prefix_at && to != media_at)) {
                     if (!strata::gpu::device_sync()) {   // upstream f62589fdb: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed\n");
                         return 1;

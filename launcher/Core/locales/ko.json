@@ -320,6 +320,7 @@
   "setup.vision-tokens.label": "이미지 한 장이 되는 최대 이미지 토큰 수(많을수록 작은 글자를 더 잘 읽지만 오래 걸림)",
   "setup.vision-tokens.takes": "이미지 토큰 수, 1 이상",
   "setup.vision.choice.cpu": "켬, CPU에서 읽기",
+  "setup.vision.choice.dynamic": "켬, 동적 GPU 대여(유휴 VRAM 0, 필요 시 전문가 캐시 대여, CPU 폴백)",
   "setup.vision.choice.gpu": "켬, GPU에서 읽기(거기서 시작할 수 없으면 CPU)",
   "setup.vision.choice.no": "끔: 텍스트만",
   "setup.vision.choice.yes": "켬: 이 GPU에 맞는 읽기(VRAM 24 GB 이상이면 GPU에서, 아니면 CPU에서)",

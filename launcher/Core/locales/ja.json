@@ -320,6 +320,7 @@
   "setup.vision-tokens.label": "1 枚の画像がなる最大の画像トークン数（多いほど小さな文字をよく読めますが、時間がかかります）",
   "setup.vision-tokens.takes": "画像トークンの数（1 以上）",
   "setup.vision.choice.cpu": "オン、読み手は CPU で",
+  "setup.vision.choice.dynamic": "オン、動的 GPU 借用（待機時 VRAM 0、必要時のみエキスパートキャッシュを借用、CPU フォールバック）",
   "setup.vision.choice.gpu": "オン、読み手は GPU で（そこで起動できなければ CPU）",
   "setup.vision.choice.no": "オフ: 文章だけ",
   "setup.vision.choice.yes": "オン: この GPU に合った読み手（VRAM が 24 GB 以上なら GPU で、それ以外は CPU で）",

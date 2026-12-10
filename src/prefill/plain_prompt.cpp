@@ -14,6 +14,7 @@
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/vision_loan.hpp"
 #include "strata/core/peer_link.hpp"
 #include "kv_stage_prefetch.hpp"
 #include "strata/core/probe_cache.hpp"
@@ -332,6 +333,144 @@ bool PlainModel::prompt_return(std::string& err) {
     borrowed_res_.clear();
     if (!strata::gpu::stream_sync(cs_)) { err = std::string("plain prompt: ") + strata::gpu::last_error(); return false; }
     return true;
+}
+
+bool PlainModel::vision_borrow(const std::vector<uint64_t>& block_sizes,
+                               std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream,
+                               std::string& err) {
+    out_spans.clear();
+    out_stream = nullptr;
+    if (vision_borrow_first_ >= 0 || vision_temp_buf_ != nullptr) {
+        err = "vision loan already active";
+        return false;
+    }
+    if (opt_.cpu) {
+        err = "no_room: engine is running on CPU";
+        return false;
+    }
+    const strata::core::OnDevice on(dev_);
+    if (!settle_swaps(true, err)) return false;
+    if (!strata::gpu::device_sync()) {
+        err = std::string("vision borrow sync failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    uint64_t total_need = 0;
+    for (const uint64_t b : block_sizes) total_need += (b + 255u) & ~uint64_t(255u);
+    if (total_need == 0) {
+        err = "vision borrow: empty block list";
+        return false;
+    }
+    const int64_t L = n_moe_;
+    const int64_t E = spec_.n_expert;
+    const int64_t n = cache_.slots();
+    if (!dense_ && L > 0 && E > 0 && n > 0 && src_ != nullptr) {
+        std::vector<uint8_t> in_ram;
+        if (const auto* fsrc = dynamic_cast<const FileExpertSource*>(src_); fsrc != nullptr && fsrc->complement_ready()) {
+            in_ram.resize((size_t) (L * E), 0);
+            for (int64_t l = 0; l < L; ++l)
+                for (int64_t e = 0; e < E; ++e)
+                    in_ram[(size_t) (l * E + e)] = fsrc->resident_blob(l, e) != nullptr ? 1 : 0;
+        }
+        const int64_t floor = strata::core::image_lend_floor(res_, in_ram, n);
+        const int64_t first = strata::core::plan_vision_loan_slots(
+            n, floor, [&](int64_t s, std::vector<std::pair<uint8_t*, uint64_t>>& sp) {
+                cache_.collect_borrow_pieces(s, sp);
+            },
+            block_sizes, out_spans);
+        if (first >= 0) {
+            vision_borrowed_res_.clear();
+            for (int64_t l = 0; l < L; ++l)
+                for (int64_t e = 0; e < E; ++e) {
+                    int32_t& r = res_[(size_t) (l * E + e)];
+                    if (r >= first) {
+                        vision_borrowed_res_.push_back({(int32_t) l, (int32_t) e, r});
+                        r = -1;
+                    }
+                }
+            for (auto& f : free_)
+                f.erase(std::remove_if(f.begin(), f.end(), [&](int32_t x) { return x >= first; }), f.end());
+            vision_borrow_first_ = first;
+            out_stream = cs_;
+            return true;
+        }
+    }
+    // Fallback for dense models or small MoE caches with ample free VRAM beside the reserve.
+    size_t free_b = 0, total_b = 0;
+    if (strata::gpu::mem_info(&free_b, &total_b)) {
+        const uint64_t reserve =
+            std::max<uint64_t>(256ull << 20, opt_.reserve_mib > 0 ? (uint64_t) opt_.reserve_mib << 20 : 256ull << 20);
+        if (total_need <= strata::core::max_alloc_bytes() && (uint64_t) free_b > reserve &&
+            total_need <= (uint64_t) free_b - reserve) {
+            void* tmp = nullptr;
+            if (strata::gpu::alloc_device(&tmp, (size_t) total_need)) {
+                vision_temp_buf_ = tmp;
+                out_spans.emplace_back(static_cast<uint8_t*>(tmp), total_need);
+                out_stream = cs_;
+                return true;
+            }
+        }
+    }
+    err = "no_room: expert cache cannot lend enough slots for dynamic vision (" +
+          std::to_string((unsigned long long) ((total_need + (1ull << 20) - 1) >> 20)) + " MiB needed)";
+    return false;
+}
+
+bool PlainModel::vision_return(std::string& err) {
+    const strata::core::OnDevice on(dev_);
+    if (vision_temp_buf_ != nullptr) {
+        (void) strata::gpu::stream_sync(cs_);
+        strata::gpu::free(vision_temp_buf_);
+        vision_temp_buf_ = nullptr;
+    }
+    if (vision_borrow_first_ < 0) return true;
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("vision return sync failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    short_prefill_graphs_.clear(cs_);
+    const int64_t n = cache_.slots();
+    const int64_t first = vision_borrow_first_;
+    vision_borrow_first_ = -1;
+    std::vector<uint8_t> restored((size_t) std::max<int64_t>(0, n - first), 0);
+    const auto& lay = k::cpu::expert_layout();
+    std::vector<uint8_t> tmp_blob;
+    bool ok = true;
+    for (const VisionBorrowed& b : vision_borrowed_res_) {
+        if (b.slot < first || b.slot >= n) continue;
+        const size_t nb = (size_t) lay.blob_bytes(b.layer, b.expert);
+        const uint8_t* hb = src_->transient(b.layer, b.expert) ? nullptr : src_->blob(b.layer, b.expert);
+        if (hb != nullptr && (strata::gpu::is_host_usm(hb) || (dev_ >= 0 && src_->registered_on(dev_)))) {
+            if (!strata::gpu::copy_async(cache_.device_slot(b.slot), hb, nb, cs_)) {
+                err = std::string("vision return copy failed: ") + strata::gpu::last_error();
+                ok = false;
+                break;
+            }
+        } else if (hb != nullptr) {
+            if (!cache_.fill_slot_queued(b.slot, hb, err, (int64_t) nb)) {
+                ok = false;
+                break;
+            }
+        } else {
+            tmp_blob.resize(nb);
+            if (!src_->copy_blob(b.layer, b.expert, tmp_blob.data()) ||
+                !cache_.fill_slot_blocking(b.slot, tmp_blob.data(), err, (int64_t) nb)) {
+                if (err.empty()) err = "vision return: failed to read expert blob";
+                ok = false;
+                break;
+            }
+        }
+        res_[(size_t) (b.layer * spec_.n_expert + b.expert)] = b.slot;
+        restored[(size_t) (b.slot - first)] = 1;
+    }
+    for (int64_t s = first; s < n; ++s) {
+        if (!restored[(size_t) (s - first)]) free_[(size_t) slot_layer_[(size_t) s]].push_back((int32_t) s);
+    }
+    vision_borrowed_res_.clear();
+    if (ok && (!strata::gpu::stream_sync(cs_) || !cache_.sync_queued(err))) {
+        if (err.empty()) err = std::string("vision return sync failed: ") + strata::gpu::last_error();
+        ok = false;
+    }
+    return ok;
 }
 
 // After a prompt, as Qwen3.8-Flash-Next's tier (generate.cpp): the counts seeded from its routing at the steady state

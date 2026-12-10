@@ -1180,19 +1180,22 @@ if(STRATA_ENABLE_XE)
     endif()
   endif()
 
+  # the vision encoder the chat's picture reader, the in-engine dynamic vision loan, and the image engine share
+  # (Qwen3-VL's ViT, src/core/vision.cpp), with the attention, row kernels, and host image decode/resize helpers
+  # (src/kernels/xe/image_attn.cpp, image_sdpa.cpp, vision_rows.cpp, src/image/qi_image_io.cpp, img_crop.cpp,
+  # img_color.cpp), and strata-vision, the standalone picture reader on GPU or CPU.
+  add_library(strata_vision STATIC src/core/vision.cpp src/kernels/xe/image_attn.cpp src/kernels/xe/image_sdpa.cpp
+                           src/kernels/xe/vision_rows.cpp src/image/qi_image_io.cpp src/image/img_crop.cpp
+                           src/image/img_color.cpp)
+  target_include_directories(strata_vision PUBLIC include)
+  target_include_directories(strata_vision SYSTEM PRIVATE third_party/main/stb)
+  set_source_files_properties(src/image/qi_image_io.cpp PROPERTIES COMPILE_OPTIONS "-w")
+  target_link_libraries(strata_vision PUBLIC strata_prefill strata_kernels strata_kernels_cpu)
+
   # `strata generate` (P2.S6): the program that composes the components into tokens
   add_executable(strata src/program/generate.cpp src/program/plain_generate.cpp src/program/option_scope.cpp)
   strata_utf8_manifest(strata)
-  target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
-
-  # the vision encoder the chat's picture reader and the image engine share (Qwen3-VL's ViT, src/core/vision.cpp), with
-  # the attention and the row kernels it shares with the image engine (src/kernels/xe/image_attn.cpp, image_sdpa.cpp,
-  # vision_rows.cpp), and strata-vision, the chat's picture reader that runs it on the GPU or, without --gpu, on the CPU
-  # (tools/vision/strata_vision.cpp; the CPU's rows are kernels/cpu/vision_cpu.hpp's).
-  add_library(strata_vision STATIC src/core/vision.cpp src/kernels/xe/image_attn.cpp src/kernels/xe/image_sdpa.cpp
-                           src/kernels/xe/vision_rows.cpp)
-  target_include_directories(strata_vision PUBLIC include)
-  target_link_libraries(strata_vision PUBLIC strata_prefill strata_kernels)
+  target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec strata_vision)
 
   # the image engine (Qwen-Image-2.1's DiT, src/image/): its kernels and the DiT; strata-image-probe, one block of the
   # DiT against tools/image/qi21_ref.py's NumPy reference, and strata-image-dit-probe, the whole DiT and its sampler
@@ -1202,7 +1205,7 @@ if(STRATA_ENABLE_XE)
                            src/image/dit_loras.cpp src/image/image_lora.cpp
                            src/image/w8_choice.cpp
                            src/image/qi_vae.cpp src/image/qi_pipeline.cpp
-                           src/image/img_start.cpp src/image/img_crop.cpp src/image/img_color.cpp
+                           src/image/img_start.cpp
                            src/image/tile_sides.cpp src/image/img_out.cpp
                            src/upscale/upscale.cpp src/upscale/esrgan.cpp src/upscale/seedvr2_dit.cpp
                            src/upscale/seedvr2.cpp src/image/yolo_detect.cpp
@@ -1224,7 +1227,7 @@ if(STRATA_ENABLE_XE)
                            src/image/moss_pipeline.cpp
                            src/image/anima_dit.cpp src/image/anima_pipeline.cpp src/image/flow_sampler.cpp
                            src/image/guidance.cpp
-                           src/image/qi_stream.cpp src/image/qi_image_io.cpp
+                           src/image/qi_stream.cpp
                            src/image/comfy_quant_file.cpp src/image/comfy_quant_kernels.cpp
                            src/image/image_preprocess.cpp src/image/image_vit.cpp
                            src/image/hunyuanimage3_file.cpp
@@ -2058,6 +2061,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(message_boundary_test src/program/message_boundary_test.cpp)
   target_include_directories(message_boundary_test PRIVATE include)
   add_test(NAME message_boundary_test COMMAND message_boundary_test)
+  add_executable(vision_loan_test src/core/vision_loan_test.cpp)
+  target_include_directories(vision_loan_test PRIVATE include)
+  add_test(NAME vision_loan_test COMMAND vision_loan_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)

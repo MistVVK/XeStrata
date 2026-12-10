@@ -1937,6 +1937,48 @@ class StrataEngine:
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the ENCODE command")
 
+    def encode_images(self, jobs: list[tuple[Path, Path]], *, register: bool = False,
+                      max_tokens: int = 0, min_tokens: int = 0,
+                      timeout: float | None = VISION_ENCODE_S) -> list[str]:
+        """`ENC`/`ENCM`/`ENCB`/`ENCMB` batch over the engine's pipe for Dynamic Vision Loan.
+        Returns one `"OK <n> <nx> <ny> <ms>[ media=<handle>]"` line per job; raises ValueError on `ENC ERR`."""
+        if not jobs:
+            return []
+        for img, out in jobs:
+            s = str(img) + str(out)
+            if " " in s or any(c in s for c in "\r\n\0"):
+                raise ValueError("invalid image encode paths")
+        proc = self.proc
+        if not self.alive() or proc is None or proc.stdin is None:
+            raise EngineDied("the engine is not running")
+        if max_tokens > 0:
+            head = f"{'ENCMB' if register else 'ENCB'} {int(max_tokens)} {int(min_tokens)}"
+        else:
+            head = "ENCM" if register else "ENC"
+        pairs = " ".join(f"{img} {out}" for img, out in jobs)
+        proc.stdin.write(f"{head} {pairs}\n")
+        proc.stdin.flush()
+        deadline = time.time() + max(10.0, float(timeout or 60.0)) * max(1, len(jobs))
+        replies: list[str] = []
+        while len(replies) < len(jobs):
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer the ENC command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ENC ERR "):
+                raise ValueError(line[8:].strip() or "the engine refused ENC")
+            if line.startswith("ERR "):
+                raise ValueError(line[4:].strip() or "the engine refused ENC")
+            if line.startswith("ENC OK "):
+                replies.append(line[4:])
+                continue
+            if time.time() > deadline:
+                raise EngineDied("the engine did not answer the ENC command")
+        return replies
+
     RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
 
     @staticmethod
@@ -3544,6 +3586,8 @@ def network_path(path: str) -> bool:
 
 
 def vision_label(cfg: dict) -> str:
+    if cfg.get("mode") == "dynamic":
+        return "the dynamic GPU encoder"
     return "the GPU encoder" if cfg.get("gpu") else "the CPU encoder"
 
 
@@ -4192,6 +4236,12 @@ class Vision:
                 continue
             p, _ = self.cache.pop(old)
             total -= sizes.get(old, 0)
+            handles = getattr(self, "_media_handles", None)
+            if isinstance(handles, dict):
+                handles.pop(old, None)
+            path_handles = getattr(self, "_path_handles", None)
+            if isinstance(path_handles, dict):
+                path_handles.pop(str(p), None)
             p.unlink(missing_ok=True)
 
     @contextlib.contextmanager
@@ -4444,6 +4494,203 @@ class Vision:
         requests' combined files) goes with it.  unload() keeps it for the restart."""
         self.close()
         shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class EngineVision(Vision):
+    """In-engine Dynamic Vision Loan (`--vision dynamic`): sends `ENCM`/`ENCMB` batches over the text engine's pipe
+    so the engine temporarily borrows ExpertCache tail slots on the GPU (0 idle VRAM) and refills them from RAM
+    immediately after encoding, retaining embeddings in the engine's MediaCache (`SVM1` manifests).  Cleanly falls
+    back to the CPU `xestrata-vision` sidecar if the engine cannot borrow enough VRAM or lacks `vision_dynamic=1`."""
+
+    in_engine = True
+
+    def __init__(self, cfg: dict, log=None, env: dict | None = None):
+        super().__init__(cfg, log=log, env=env, lazy=True, async_start=False)
+        self.mode = "dynamic"
+        self.elastic = False
+        self.label = "in-engine dynamic vision (GPU loan)"
+        self.gpu_label = self.label
+        self.engine: Any = None
+        self._engine_proc: Any = None
+        self._media_handles: dict[str, str] = {}
+        self._path_handles: dict[str, str] = {}
+        self._dynamic_fallback = False
+
+    def attach(self, engine: Any) -> None:
+        with self.lock:
+            self._media_handles.clear()
+            self._path_handles.clear()
+            self.engine = engine
+            self._engine_proc = getattr(engine, "proc", None)
+            self._dynamic_fallback = False
+            if self.on_cpu:
+                self.close()
+                self.on_cpu = False
+                self.label = self.gpu_label
+                self.max_tokens = self.gpu_max_tokens
+                self.min_tokens = self.gpu_min_tokens
+                self.spawn = self.gpu_spawn
+                self.fallback = self.cpu_spawn
+
+    def _sync_engine_epoch(self) -> None:
+        proc = getattr(self.engine, "proc", None)
+        if proc is not self._engine_proc:
+            self._media_handles.clear()
+            self._path_handles.clear()
+            self._engine_proc = proc
+
+    def _dynamic_available(self) -> bool:
+        if self._dynamic_fallback or self.on_cpu or self.engine is None:
+            return False
+        if not hasattr(self.engine, "encode_images"):
+            return False
+        info = getattr(self.engine, "info", None) or {}
+        return str(info.get("vision_dynamic")) == "1"
+
+    def alive(self) -> bool:
+        if self._dynamic_available():
+            return True
+        if self.on_cpu:
+            return super().alive()
+        return self.engine is not None
+
+    def _activate_cpu_fallback(self, reason: str) -> None:
+        self._dynamic_fallback = True
+        self._media_handles.clear()
+        self._path_handles.clear()
+        if not self.on_cpu:
+            if not self.use_cpu():
+                raise ValueError("images are unavailable: " + reason)
+            self.fallback_why = reason
+            self.cpu_note = reason
+            print(f"[xestrata] images: dynamic vision loan unavailable ({reason}); falling back to {self.label}",
+                  flush=True)
+        if self.proc is None or self.proc.poll() is not None:
+            self._start()
+
+    def manifest_handles(self, paths: list[Path]) -> list[str] | None:
+        with self.lock:
+            self._sync_engine_epoch()
+            info = getattr(self.engine, "info", None) or {}
+            if str(info.get("media_cache")) != "1":
+                return None
+            out: list[str] = []
+            for p in paths:
+                h = self._path_handles.get(str(p))
+                if not h:
+                    return None
+                out.append(h)
+            return out
+
+    def invalidate_handles(self, handles: list[str]) -> None:
+        stale = set(handles)
+        with self.lock:
+            for k, h in list(self._media_handles.items()):
+                if h in stale:
+                    del self._media_handles[k]
+            for p, h in list(self._path_handles.items()):
+                if h in stale:
+                    del self._path_handles[p]
+
+    def encode_all(self, sources: list, cancel=None, *, details: list | None = None,
+                   max_new_tokens: int | None = None) -> list[tuple[Path, int]]:
+        if not self._dynamic_available():
+            with self.lock:
+                if not self.on_cpu:
+                    why = ("the engine was started without dynamic vision support"
+                           if not self._dynamic_fallback else (self.fallback_why or "dynamic vision unavailable"))
+                    self._activate_cpu_fallback(why)
+            return super().encode_all(sources, cancel, details=details, max_new_tokens=max_new_tokens)
+
+        det_list = details if details is not None else [None] * len(sources)
+        items: list[tuple[bytes, int, int, str, str]] = []
+        for src, det in zip(sources, det_list):
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            data = self.normalize(src if isinstance(src, bytes) else self.load(src))
+            eff_max, eff_min = self.effective_budget(det)
+            key, stem = self._cache_key(data, eff_max, eff_min, "gpu")
+            items.append((data, eff_max, eff_min, key, stem))
+
+        added_keys: list[str] = []
+        new_tokens = 0
+        with self.lock:
+            self._sync_engine_epoch()
+            self._ensure_dir()
+            results: dict[str, tuple[Path, int]] = {}
+            by_budget: dict[tuple[int, int], list[tuple[str, str, bytes]]] = {}
+            seen_todo: set[str] = set()
+            for data, eff_max, eff_min, key, stem in items:
+                if self._splice_hit(key, stem, "gpu"):
+                    self.cache[key] = self.cache.pop(key)
+                    results[key] = self.cache[key]
+                elif key not in seen_todo:
+                    seen_todo.add(key)
+                    by_budget.setdefault((eff_max, eff_min), []).append((key, stem, data))
+
+            info = getattr(self.engine, "info", None) or {}
+            register = str(info.get("media_cache")) == "1"
+            start_max, start_min = self.active_max_tokens(), self.active_min_tokens()
+            try:
+                for (eff_max, eff_min), group in by_budget.items():
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    tag = uuid.uuid4().hex[:8]
+                    jobs: list[tuple[Path, Path]] = []
+                    try:
+                        for _, stem, data in group:
+                            img = self.dir / f"{stem}-{tag}.img"
+                            part = self.dir / f"{stem}-{tag}.part"
+                            img.write_bytes(data)
+                            jobs.append((img, part))
+                        use_budget = eff_max > 0 and (eff_max, eff_min) != (start_max, start_min)
+                        lines = self.engine.encode_images(
+                            jobs, register=register,
+                            max_tokens=eff_max if use_budget else 0,
+                            min_tokens=eff_min if use_budget else 0,
+                        )
+                        for (key, stem, _), (_, part), line in zip(group, jobs, lines):
+                            parts = line.split()
+                            n = int(parts[1])
+                            out = self.dir / f"{stem}.sve"
+                            os.replace(part, out)
+                            self.cache[key] = (out, n)
+                            self.warn_if_over_limit(n, limit=eff_max)
+                            handle = next((w[6:] for w in parts if w.startswith("media=")), None)
+                            if register and handle:
+                                self._media_handles[key] = handle
+                                self._path_handles[str(out)] = handle
+                            added_keys.append(key)
+                            new_tokens += n
+                            if max_new_tokens is not None and new_tokens > max_new_tokens:
+                                raise ImageTokenLimitError(
+                                    f"too many new image tokens in one request ({new_tokens} > {max_new_tokens}); "
+                                    "send fewer images or pages at once, or use a lower image detail setting")
+                            results[key] = (out, n)
+                    finally:
+                        for img, part in jobs:
+                            with contextlib.suppress(OSError):
+                                img.unlink(missing_ok=True)
+                            with contextlib.suppress(OSError):
+                                part.unlink(missing_ok=True)
+            except ImageTokenLimitError:
+                for k in added_keys:
+                    entry = self.cache.pop(k, None)
+                    self._media_handles.pop(k, None)
+                    if entry is not None:
+                        self._path_handles.pop(str(entry[0]), None)
+                        entry[0].unlink(missing_ok=True)
+                raise
+            except ValueError as e:
+                msg = str(e)
+                if ("no_room" in msg or "not loaded" in msg or "cannot lend" in msg or "not available" in msg):
+                    self._activate_cpu_fallback(msg)
+                    return super().encode_all(sources, cancel, details=details, max_new_tokens=max_new_tokens)
+                raise ValueError("the image could not be read: " + msg) from None
+
+            if not getattr(self, "cache_batches", 0):
+                self._evict_cache({str(results[k][0]) for _, _, _, k, _ in items})
+            return [results[k] for _, _, _, k, _ in items]
 
 
 class Translation:
@@ -4882,19 +5129,20 @@ def vram_elastic_on(cfg: dict) -> bool:
     """#533: the expert cache in segments it gives back and maps again (--vram-elastic): the config's "vram_elastic",
     else on when something borrows the VRAM between requests - image generation, or a GPU vision encoder.  The engine
     keeps one allocation where it cannot (a runtime without virtual memory, a layer split, the resident low-RAM
-    mode)."""
+    mode).  Dynamic Vision Loan (`vision.mode == "dynamic"`) borrows tail slots inside the engine without VMM."""
     v = cfg.get("vram_elastic")
     if isinstance(v, bool):
         return v
     vision = cfg.get("vision")
-    return isinstance(cfg.get("images"), dict) or (isinstance(vision, dict) and vision.get("gpu") is True)
+    sidecar_gpu_vision = isinstance(vision, dict) and vision.get("gpu") is True and vision.get("mode") != "dynamic"
+    return isinstance(cfg.get("images"), dict) or sidecar_gpu_vision
 
 
 def vision_elastic_on(cfg: dict) -> bool:
     """Upstream ca41a6b9: a GPU vision encoder started with the first picture (and stopped when none came for a while)
     instead of with the model - the section's "elastic", else on with a GPU encoder and an elastic expert cache."""
     vision = cfg.get("vision")
-    if not isinstance(vision, dict):
+    if not isinstance(vision, dict) or vision.get("mode") == "dynamic":
         return False
     v = vision.get("elastic")
     return v if isinstance(v, bool) else vision.get("gpu") is True and vram_elastic_on(cfg)
@@ -4932,11 +5180,23 @@ def engine_args(cfg: dict) -> list[str]:
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
+        if cfg["vision"].get("gpu") and cfg["vision"].get("mode") != "dynamic" and "--vram-reserve-mib" not in args:
             args += ["--vram-reserve-mib", "700"]
             note += " and --vram-reserve-mib 700"
         print(f'[xestrata] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
               "--vision to write them)", flush=True)
+    if (isinstance(cfg.get("vision"), dict) and cfg["vision"].get("mode") == "dynamic"
+            and cfg["vision"].get("mmproj") and "--vision-mmproj" not in args):
+        mm = cfg["vision"]["mmproj"]
+        if isinstance(mm, str) and not os.path.isabs(mm):
+            mm = os.path.abspath(os.path.join(cfg.get("cwd") or ".", mm))
+        args += ["--vision-mmproj", str(mm)]
+        mt = cfg["vision"].get("max_tokens")
+        if isinstance(mt, int) and mt > 0 and "--vision-max-tokens" not in args:
+            args += ["--vision-max-tokens", str(mt)]
+        mn = cfg["vision"].get("min_tokens")
+        if isinstance(mn, int) and mn > 0 and "--vision-min-tokens" not in args:
+            args += ["--vision-min-tokens", str(mn)]
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", layer_split_value(cfg)]
     # the Xe engine's layer split (setup --gpus): the later GPUs by PCI address; XESTRATA_LAYER_SPLIT=off (setup --gpu N
@@ -7429,6 +7689,8 @@ class Service:
             raise EngineClosing("the server is stopping; retry against another instance")
         self.embeddings.path = None
         self.embeddings.keys = None
+        self.embeddings.sources = None
+        self.embeddings.handles = None
         self.embeddings.head_tokens = 0
         self.embeddings.first_user = None
         if getattr(self.engine, "batch", 0) > 1 and envvars.get("ORPHAN_IMG_SPLICE") != "0":
@@ -7483,13 +7745,22 @@ class Service:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
             # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-            combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
+            src_paths = [Path(p) for p, _ in encoded]
+            handles = (self.vision.manifest_handles(src_paths)
+                       if hasattr(self.vision, "manifest_handles") else None)
+            est_bytes = 256 if handles else sum(p.stat().st_size for p in src_paths)
+            combined = combined_embeddings_path(self.vision.dir, est_bytes)
             self.embeddings.path = combined             # first, so a half-written one is found as well
             # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
             # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
             # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-            self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-            write_temporary(combined, [p for p, _ in encoded])
+            self.embeddings.keys = [p.stem[:16] for p in src_paths]
+            if handles:
+                combined.write_bytes(("SVM1\n" + "\n".join(handles) + "\n").encode("ascii"))
+                self.embeddings.sources = src_paths
+                self.embeddings.handles = handles
+            else:
+                write_temporary(combined, src_paths)
             if getattr(self.vision, "splice", None) is not None:
                 self.embeddings.keys = self.vision.remember_splices(encoded)
         self.debug_prompt(ids, getattr(self.embeddings, "keys", None))
@@ -8112,6 +8383,8 @@ class Service:
         admission_rejected = False
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
+        emb_sources, self.embeddings.sources = getattr(self.embeddings, "sources", None), None
+        emb_handles, self.embeddings.handles = getattr(self.embeddings, "handles", None), None
         head_tokens, self.embeddings.head_tokens = getattr(self.embeddings, "head_tokens", 0), 0
         first_user = getattr(self.embeddings, "first_user", None)
         self.embeddings.first_user = None
@@ -8290,6 +8563,7 @@ class Service:
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
+                        media_retry = False             # SVM1 manifest miss: rewrite legacy SVE1 and retry once
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
                             # whole, once complete) can keep the stream silent for minutes while tokens are
@@ -8453,9 +8727,17 @@ class Service:
                             self._say_died(e)
                             raise
                         except ValueError as e:             # the engine's ERR line (it may have ended after it)
-                            finish = "error"
-                            print(f"[xestrata] the engine reported an error: {e}", flush=True)
-                            raise
+                            if (not seg and emb is not None and emb_handles and emb_sources
+                                    and "media cache miss" in str(e)):
+                                if self.vision is not None and hasattr(self.vision, "invalidate_handles"):
+                                    self.vision.invalidate_handles(emb_handles)
+                                write_temporary(emb, emb_sources)
+                                emb_handles = None
+                                media_retry = True
+                            else:
+                                finish = "error"
+                                print(f"[xestrata] the engine reported an error: {e}", flush=True)
+                                raise
                         except GeneratorExit:               # the client went away: an engine that never acknowledges
                             leaving = True                  # the STOP below is ended, but no error replaces this
                             raise
@@ -8478,6 +8760,9 @@ class Service:
                             # the pass ended for a reason of its own (a stop string, the budget, an error): the ids
                             # it held were never read, so the guard starts again from what the reply holds
                             stream.guard.rewind(raw_ids)
+                        if media_retry:
+                            pass_n -= 1
+                            continue
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -15884,6 +16169,7 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
             tok = ST.Tokenizer.from_hf(tpath / "tokenizer.json")
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     engine: Any
+    vision: Vision | None = None
     if image_only:
         if not cfg.get("images"):
             ap.error('image-only config requires an "images" section')
@@ -15943,16 +16229,20 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                 v_env = vcfg.get("env")
                 venv = ({**env, **{str(k): str(v) for k, v in v_env.items()}}
                         if isinstance(v_env, dict) else env)
-                async_vision = (not lazy and not vcfg["elastic"] and not vcfg.get("gpu")
-                                and envvars.get("VISION_SYNC_STARTUP", env=venv) != "1")
-                vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                                env=venv, lazy=lazy, async_start=async_vision)
+                if vcfg.get("mode") == "dynamic":
+                    vision = EngineVision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                                          env=venv)
+                else:
+                    async_vision = (not lazy and not vcfg["elastic"] and not vcfg.get("gpu")
+                                    and envvars.get("VISION_SYNC_STARTUP", env=venv) != "1")
+                    vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                                    env=venv, lazy=lazy, async_start=async_vision)
                 state["vision"] = vision
             except (OSError, RuntimeError) as e:        # the model still serves text
                 vision_error = f"{vision_label(vcfg)}: {e}"
                 print(f"[xestrata] images are off: {vision_error}", flush=True)
             else:
-                if vision.fallback_why:
+                if vision is not None and vision.fallback_why:
                     vision_fallback = vision.fallback_why
                     print(f"[xestrata] images: {vision.label} serves them ({vision_fallback})", flush=True)
         if stop_requested.is_set():
@@ -16009,6 +16299,8 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
             engine.ledger_key = images_api.gpu_key(env)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         state["engine"] = engine
+        if vision is not None and hasattr(vision, "attach"):
+            vision.attach(engine)
         warn_tight_ram(engine.info.get("arena_mib"), engine.info.get("experts_ram"))
         note = None if groups or split_serve else desktop_vram_note(amd_card(cfg.get("gpu_pci")),
                                                                     engine.info.get("vram_free_mib"),

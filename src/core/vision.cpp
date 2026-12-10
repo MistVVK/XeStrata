@@ -17,6 +17,7 @@
 // closer form.
 
 #include "strata/core/vision.hpp"
+#include "strata/core/vision_loan.hpp"
 #include "strata/image/qi_gguf.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -172,8 +173,51 @@ struct JsonCursor {
 Vision::Vision() = default;
 
 Vision::~Vision() {
+    if (staged_) detach();
     drop_scratch();
     for (void* p : allocs_) gpu::free(p);
+}
+
+const uint16_t* Vision::upload_f16_dev(const uint16_t* src, int64_t count) {
+    const size_t bytes = (size_t) count * sizeof(uint16_t);
+    if (staged_) {
+        constexpr size_t kChunkMax = 32ull << 20;
+        auto round256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+        if (staged_chunks_.empty() ||
+            (!staged_chunks_.back().empty() && round256(staged_chunks_.back().size()) + bytes > kChunkMax)) {
+            staged_chunks_.emplace_back();
+        }
+        auto& chunk = staged_chunks_.back();
+        const size_t off = round256(chunk.size());
+        chunk.resize(off + bytes, 0);
+        if (bytes > 0) std::memcpy(chunk.data() + off, src, bytes);
+        staged_refs_.push_back({staged_chunks_.size() - 1, (uint64_t) off});
+        return reinterpret_cast<const uint16_t*>((uintptr_t) staged_refs_.size());
+    }
+    uint16_t* d = image::alloc<uint16_t>(allocs_, count, "vision");
+    put(d, src, bytes);
+    return d;
+}
+
+const float* Vision::upload_f32_dev(const float* src, int64_t count) {
+    const size_t bytes = (size_t) count * sizeof(float);
+    if (staged_) {
+        constexpr size_t kChunkMax = 32ull << 20;
+        auto round256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+        if (staged_chunks_.empty() ||
+            (!staged_chunks_.back().empty() && round256(staged_chunks_.back().size()) + bytes > kChunkMax)) {
+            staged_chunks_.emplace_back();
+        }
+        auto& chunk = staged_chunks_.back();
+        const size_t off = round256(chunk.size());
+        chunk.resize(off + bytes, 0);
+        if (bytes > 0) std::memcpy(chunk.data() + off, src, bytes);
+        staged_refs_.push_back({staged_chunks_.size() - 1, (uint64_t) off});
+        return reinterpret_cast<const float*>((uintptr_t) staged_refs_.size());
+    }
+    float* d = image::alloc<float>(allocs_, count, "vision");
+    put(d, src, bytes);
+    return d;
 }
 
 Vision::W Vision::linear(const std::string& name) {
@@ -213,13 +257,9 @@ Vision::W Vision::linear(const std::string& name) {
     } else {
         for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(weight_at(g_->tensor_data(*t), type, i));
     }
-    uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
-    put(d, h.data(), h.size() * 2);
-    w.w = d;
+    w.w = upload_f16_dev(h.data(), (int64_t) h.size());
     if (b != nullptr) {
-        float* db = image::alloc<float>(allocs_, w.n, "vision");
-        put(db, g_->tensor_data(*b), (size_t) w.n * 4);
-        w.b = db;
+        w.b = upload_f32_dev(reinterpret_cast<const float*>(g_->tensor_data(*b)), w.n);
     }
     return w;
 }
@@ -231,9 +271,7 @@ const float* Vision::upload_f32(const float* src, int64_t count) {
         return owned_f32_.back().data();
     }
     if (dry_) return nullptr;
-    float* d = image::alloc<float>(allocs_, count, "vision");
-    put(d, src, (size_t) count * 4);
-    return d;
+    return upload_f32_dev(src, count);
 }
 
 Vision::W Vision::linear_from_f32(int64_t n, int64_t k, const float* w_f32, const float* b_f32) {
@@ -257,9 +295,7 @@ Vision::W Vision::linear_from_f32(int64_t n, int64_t k, const float* w_f32, cons
     if (!dry_) {
         std::vector<uint16_t> h((size_t) (n * k));
         for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(w_f32[i]);
-        uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
-        put(d, h.data(), h.size() * 2);
-        w.w = d;
+        w.w = upload_f16_dev(h.data(), (int64_t) h.size());
     }
     if (b_f32 != nullptr) w.b = upload_f32(b_f32, n);
     return w;
@@ -311,11 +347,62 @@ Vision::Norm Vision::norm(const std::string& name) {
             continue;
         }
         if (dry_) continue;
-        float* d = image::alloc<float>(allocs_, c, "vision");
-        put(d, g_->tensor_data(*t), (size_t) c * 4);
-        (part[1] == 'w' ? n.w : n.b) = d;
+        (part[1] == 'w' ? n.w : n.b) = upload_f32_dev(reinterpret_cast<const float*>(g_->tensor_data(*t)), c);
     }
     return n;
+}
+
+void Vision::collect_staged_bindings() {
+    staged_bindings_.clear();
+    auto bind16 = [&](const uint16_t*& p) {
+        if (p == nullptr) return;
+        const size_t idx = (size_t) (reinterpret_cast<uintptr_t>(p) - 1u);
+        staged_bindings_.push_back({&p, nullptr, staged_refs_[idx].chunk, staged_refs_[idx].off});
+        p = nullptr;
+    };
+    auto bind32 = [&](const float*& p) {
+        if (p == nullptr) return;
+        const size_t idx = (size_t) (reinterpret_cast<uintptr_t>(p) - 1u);
+        staged_bindings_.push_back({nullptr, &p, staged_refs_[idx].chunk, staged_refs_[idx].off});
+        p = nullptr;
+    };
+    auto bind_norm = [&](Norm& n) { bind32(n.w); bind32(n.b); };
+    auto bind_w = [&](W& w) { bind16(w.w); bind32(w.b); };
+    auto bind_merger = [&](Merger& m) { bind_norm(m.norm); bind_w(m.fc1); bind_w(m.fc2); };
+    bind16(patch_w_);
+    bind32(patch_b_);
+    bind_norm(pre_ln_);
+    for (Layer& l : layers_) {
+        bind_norm(l.ln1);
+        bind_norm(l.ln2);
+        bind_w(l.qkv);
+        bind_w(l.o);
+        bind_w(l.up);
+        bind_w(l.down);
+        bind32(l.ls1);
+        bind32(l.ls2);
+    }
+    bind_merger(final_);
+    for (Merger& m : deepstack_) bind_merger(m);
+}
+
+bool Vision::open_staged(const std::string& path, std::string& err) {
+    s_ = nullptr;
+    dry_ = false;
+    staged_ = true;
+    attached_ = false;
+    staged_chunks_.clear();
+    staged_refs_.clear();
+    staged_bindings_.clear();
+    if (!read(path, err)) {
+        staged_ = false;
+        staged_chunks_.clear();
+        staged_refs_.clear();
+        return false;
+    }
+    collect_staged_bindings();
+    g_.reset();
+    return true;
 }
 
 bool Vision::open(const std::string& path, void* stream, std::string& err, bool dry) {
@@ -553,9 +640,7 @@ void Vision::build_inkling_vit(const std::unordered_map<std::string, VitTensor>&
         if (!dry_) {
             std::vector<uint16_t> h((size_t) (C_ * pk));
             for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(pw_chw[i]);
-            uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
-            put(d, h.data(), h.size() * 2);
-            patch_w_ = d;
+            patch_w_ = upload_f16_dev(h.data(), (int64_t) h.size());
         }
     }
     const std::vector<float> ce = get_f32("model.visual.backbone.embeddings.class_embedding");
@@ -813,9 +898,7 @@ bool Vision::read_rad(const std::string& path, std::string& err) {
             if (!dry_) {
                 std::vector<uint16_t> h((size_t) (C_ * pk));
                 for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(pw[i]);
-                uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
-                put(d, h.data(), h.size() * 2);
-                patch_w_ = d;
+                patch_w_ = upload_f16_dev(h.data(), (int64_t) h.size());
                 patch_b_ = upload_f32(pb.data(), C_);
                 weight_bytes_ -= (uint64_t) C_ * 4;   // upload_f32 already accounted for bias
             }
@@ -915,13 +998,9 @@ bool Vision::read(const std::string& path, std::string& err) {
         if (!dry_ && !pool_) {
             std::vector<uint16_t> h((size_t) (C_ * pk));
             for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(patch_at(i));
-            uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
-            put(d, h.data(), h.size() * 2);
-            patch_w_ = d;
+            patch_w_ = upload_f16_dev(h.data(), (int64_t) h.size());
             if (pb != nullptr) {
-                float* db = image::alloc<float>(allocs_, C_, "vision");
-                put(db, g_->tensor_data(*pb), (size_t) C_ * 4);
-                patch_b_ = db;
+                patch_b_ = upload_f32_dev(reinterpret_cast<const float*>(g_->tensor_data(*pb)), C_);
             }
         }
         if (has_cls_) {
@@ -986,10 +1065,118 @@ bool Vision::read(const std::string& path, std::string& err) {
 }
 
 uint64_t Vision::scratch_bytes(int64_t patches) const {
-    const int64_t T = patches, TP = image::qi_attn_rows(T), wide = std::max(3 * C_, ffn_);
+    const int64_t T = has_cls_ ? patches + 1 : patches, TP = image::qi_attn_rows(T), wide = std::max(3 * C_, ffn_);
     return (uint64_t) T * ((uint64_t) C_ * 4 + (uint64_t) wide * 4 + (uint64_t) heads_ * 128 * 4 +
-                           (uint64_t) std::max(C_, ffn_) * 2 + (uint64_t) heads_ * 128 * 2 + (uint64_t) C_ * 2 + 8) +
+                           (uint64_t) std::max({C_, ffn_, 3 * patch_ * patch_}) * 2 + (uint64_t) heads_ * 128 * 2 +
+                           (uint64_t) C_ * 2 + 8) +
            (uint64_t) TP * (uint64_t) heads_ * 128 * 2 * 3;
+}
+
+std::vector<uint64_t> Vision::staged_block_sizes(int64_t patches) const {
+    std::vector<uint64_t> out;
+    out.reserve(staged_chunks_.size() + 10);
+    for (const auto& c : staged_chunks_) out.push_back((uint64_t) c.size());
+    const int64_t S = has_cls_ ? patches + 1 : patches;
+    const int64_t TP = image::qi_attn_rows(S);
+    out.push_back((uint64_t) (S * C_) * sizeof(float));                                        // x_
+    out.push_back((uint64_t) (S * std::max(3 * C_, ffn_)) * sizeof(float));                    // y_
+    out.push_back((uint64_t) (S * heads_ * 128) * sizeof(float));                              // big_
+    out.push_back((uint64_t) (S * std::max({C_, ffn_, 3 * patch_ * patch_})) * sizeof(uint16_t));   // h16_
+    out.push_back((uint64_t) (TP * heads_ * 128) * sizeof(uint16_t));                          // q16_
+    out.push_back((uint64_t) (TP * heads_ * 128) * sizeof(uint16_t));                          // k16_
+    out.push_back((uint64_t) (TP * heads_ * 128) * sizeof(uint16_t));                          // v16_
+    out.push_back((uint64_t) (S * heads_ * 128) * sizeof(uint16_t));                           // a16_
+    out.push_back((uint64_t) (S * C_) * sizeof(uint16_t));                                     // o16_
+    out.push_back((uint64_t) (2 * S) * sizeof(int32_t));                                       // yx_
+    return out;
+}
+
+uint64_t Vision::arena_bytes(int64_t patches) const {
+    uint64_t total = 0;
+    for (const uint64_t b : staged_block_sizes(patches)) total += (b + 255u) & ~uint64_t(255u);
+    return total;
+}
+
+bool Vision::attach(void* stream, const std::vector<std::pair<uint8_t*, uint64_t>>& spans, int64_t patches,
+                    std::string& err) {
+    if (!staged_) {
+        err = "vision: encoder was not opened with open_staged";
+        return false;
+    }
+    if (patches <= 0) {
+        err = "vision: invalid patch count";
+        return false;
+    }
+    if (attached_) detach();
+    const std::vector<uint64_t> sizes = staged_block_sizes(patches);
+    std::vector<ArenaBlockPlacement> placed;
+    if (!pack_arena_blocks(spans, sizes, placed, 256)) {
+        err = "vision: borrowed GPU spans cannot fit weights and scratch";
+        return false;
+    }
+    const size_t n_chunks = staged_chunks_.size();
+    std::vector<uint8_t*> chunk_dev(n_chunks, nullptr);
+    for (size_t i = 0; i < n_chunks; ++i) {
+        chunk_dev[i] = spans[placed[i].span_index].first + placed[i].offset;
+        if (!staged_chunks_[i].empty() &&
+            !gpu::copy_async(chunk_dev[i], staged_chunks_[i].data(), staged_chunks_[i].size(), stream)) {
+            (void) gpu::stream_sync(stream);
+            err = std::string("vision: weight upload failed: ") + gpu::last_error();
+            return false;
+        }
+    }
+    auto ptr_at = [&](size_t idx) -> uint8_t* {
+        return spans[placed[idx].span_index].first + placed[idx].offset;
+    };
+    const int64_t S = has_cls_ ? patches + 1 : patches;
+    const int64_t TP = image::qi_attn_rows(S);
+    const size_t qkv_bytes = (size_t) (TP * heads_ * 128) * sizeof(uint16_t);
+    x_ = reinterpret_cast<float*>(ptr_at(n_chunks + 0));
+    y_ = reinterpret_cast<float*>(ptr_at(n_chunks + 1));
+    big_ = reinterpret_cast<float*>(ptr_at(n_chunks + 2));
+    h16_ = reinterpret_cast<uint16_t*>(ptr_at(n_chunks + 3));
+    q16_ = reinterpret_cast<uint16_t*>(ptr_at(n_chunks + 4));
+    k16_ = reinterpret_cast<uint16_t*>(ptr_at(n_chunks + 5));
+    v16_ = reinterpret_cast<uint16_t*>(ptr_at(n_chunks + 6));
+    a16_ = reinterpret_cast<uint16_t*>(ptr_at(n_chunks + 7));
+    o16_ = reinterpret_cast<uint16_t*>(ptr_at(n_chunks + 8));
+    yx_ = reinterpret_cast<int32_t*>(ptr_at(n_chunks + 9));
+    if (!gpu::memset_async(q16_, 0, qkv_bytes, stream) ||
+        !gpu::memset_async(k16_, 0, qkv_bytes, stream) ||
+        !gpu::memset_async(v16_, 0, qkv_bytes, stream) ||
+        !gpu::stream_sync(stream)) {
+        err = std::string("vision: scratch init failed: ") + gpu::last_error();
+        x_ = y_ = big_ = nullptr;
+        h16_ = q16_ = k16_ = v16_ = a16_ = o16_ = nullptr;
+        yx_ = nullptr;
+        return false;
+    }
+    for (const StagedBinding& b : staged_bindings_) {
+        uint8_t* addr = chunk_dev[b.chunk] + b.off;
+        if (b.p16 != nullptr) *b.p16 = reinterpret_cast<const uint16_t*>(addr);
+        else if (b.pf32 != nullptr) *b.pf32 = reinterpret_cast<const float*>(addr);
+    }
+    s_ = stream;
+    gemm_.init_external(s_, nullptr, 0);
+    cap_ = S;
+    attached_ = true;
+    return true;
+}
+
+void Vision::detach() {
+    if (!attached_) return;
+    if (s_ != nullptr) (void) gpu::stream_sync(s_);
+    for (const StagedBinding& b : staged_bindings_) {
+        if (b.p16 != nullptr) *b.p16 = nullptr;
+        else if (b.pf32 != nullptr) *b.pf32 = nullptr;
+    }
+    x_ = y_ = big_ = nullptr;
+    h16_ = q16_ = k16_ = v16_ = a16_ = o16_ = nullptr;
+    yx_ = nullptr;
+    cap_ = 0;
+    s_ = nullptr;
+    attached_ = false;
+    gemm_.rebind(nullptr, 0);
 }
 
 void Vision::drop_scratch() {
@@ -1106,7 +1293,21 @@ VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
     layout(rgb, width, height, pf, yx, pos);
     const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw, pk = 3 * patch_ * patch_;
     const int64_t S = has_cls_ ? T + 1 : T;
-    grow(S);
+    if (staged_) {
+        if (!attached_ || S > cap_)
+            throw std::runtime_error("vision: dynamic encoder is not attached for " + std::to_string(S) + " patches");
+    } else {
+        grow(S);
+    }
+    const int64_t TP = image::qi_attn_rows(S);
+    if (TP > S) {
+        const size_t pad_off = (size_t) (S * heads_ * 128);
+        const size_t pad_bytes = (size_t) ((TP - S) * heads_ * 128) * sizeof(uint16_t);
+        if (!gpu::memset_async(q16_ + pad_off, 0, pad_bytes, s_) ||
+            !gpu::memset_async(k16_ + pad_off, 0, pad_bytes, s_) ||
+            !gpu::memset_async(v16_ + pad_off, 0, pad_bytes, s_))
+            throw std::runtime_error(std::string("vision: qkv tail zero: ") + gpu::last_error());
+    }
     std::vector<uint16_t> patches(pf.size());
     for (size_t i = 0; i < pf.size(); ++i) patches[i] = kernels::f16_from_f32(pf[i]);
     put(h16_, patches.data(), patches.size() * 2);
@@ -1125,11 +1326,13 @@ VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
     out.grid_w = pw / merge_;
     out.deepstack.resize(deepstack_.size());
     const float q_scale = std::sqrt(128.f / (float) hd_);   // the attention divides by sqrt(128), the head is hd_
+    const char* i8_env = strata::env_get("IMAGE_ATTN_I8");
+    const bool allow_i8 = !staged_ || (i8_env != nullptr && std::strcmp(i8_env, "1") == 0);
     for (const Layer& l : layers_) {
         image::qi_layer_norm16(x_, l.ln1.w, l.ln1.b, S, C_, eps_, h16_, s_);
         product(h16_, l.qkv, y_, S);
         image::qi_vit_qkv_rope16(y_, yx_, S, heads_, hd_, 10000.f, q_scale, q16_, k16_, v16_, s_, neox_rope_);
-        image::qi_attention(q16_, k16_, v16_, S, heads_, 128, 0, a16_, s_, nullptr, 0, true);
+        image::qi_attention(q16_, k16_, v16_, S, heads_, 128, 0, a16_, s_, nullptr, 0, allow_i8);
         image::qi_unpad_heads16(a16_, S, heads_, hd_, o16_, s_);
         product(o16_, l.o, y_, S);
         if (l.ls1 != nullptr) image::qi_axpy_scale(x_, y_, l.ls1, S, C_, s_);

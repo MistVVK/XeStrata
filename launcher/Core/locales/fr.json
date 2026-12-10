@@ -320,6 +320,7 @@
   "setup.vision-tokens.label": "Le nombre maximal de tokens d’image par image (plus lit mieux les petits textes, et prend plus de temps)",
   "setup.vision-tokens.takes": "un nombre de tokens d’image, 1 ou plus",
   "setup.vision.choice.cpu": "Activé, le lecteur sur le CPU",
+  "setup.vision.choice.dynamic": "Activé, prêt GPU dynamique (0 VRAM au repos ; emprunte le cache d’experts à la demande, repli CPU)",
   "setup.vision.choice.gpu": "Activé, le lecteur sur le GPU (le CPU s’il ne peut pas y démarrer)",
   "setup.vision.choice.no": "Désactivé : texte seulement",
   "setup.vision.choice.yes": "Activé : le lecteur adapté à ce GPU (sur le GPU à partir de 24 Go de VRAM, sinon sur le CPU)",

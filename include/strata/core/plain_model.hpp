@@ -359,8 +359,10 @@ struct PlainOptions {
     /// Explicit VRAM/RAM expert budget overrides in GiB (< 0: automatic from free VRAM / RAM)
     double vram_experts_gb = -1.0;
     double ram_experts_gb = -1.0;
-    /// Optional explicit vision shard / mmproj path (--vision FILE)
+    /// Optional explicit vision shard / mmproj path (--vision FILE / --vision-mmproj FILE)
     std::string vision_path;
+    int64_t vision_max_tokens = 0;
+    int64_t vision_min_tokens = 0;
     /// ERNIE 5.5 Flash Preview options (Maya-GGUF / XQ-Uncensored / secondary MXFP4 safetensors)
     bool ernie_fp8_quant = true;       ///< default FP8 quantized weights/KV (false for --fp-base / --quant fp)
     bool ernie_act_fp8 = false;        ///< --act-fp8: dynamic per-token 128-wide FP8 UE8M0 activation quantization
@@ -861,6 +863,13 @@ public:
     /// Secondary remote expert tiers (core/remote_experts.hpp), opened on helper GPUs by --remote-device /
     /// --expert-cache-device1..3.
     const std::array<std::unique_ptr<RemoteExperts>, 3>& remote_helpers() const { return helpers_; }
+
+    /// Dynamic Vision Loan: temporarily borrows tail slots from `cache_` (respecting `image_lend_floor`, supporting
+    /// Tier 1 contiguous, Tier 2/3 USM pieces, and set_max_piece) or free VRAM on dense models to run the in-engine
+    /// vision encoder without permanent VRAM reservation.  `vision_return` restores every displaced expert from RAM.
+    bool vision_borrow(const std::vector<uint64_t>& block_sizes,
+                       std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream, std::string& err);
+    bool vision_return(std::string& err);
 
 private:
     static void ernie_free(ErnieState*);
@@ -1500,6 +1509,7 @@ private:
     int64_t enc_host_T_ = 0;   ///< an encoder's: the chunk prompt_host_ holds (encoder_buffers)
     /// An encoder's prompt buffers for T tokens (one chunk), made again when the last were shorter or freed.
     bool encoder_buffers(int64_t T, std::string& err);
+
     /// The prompt's device buffers, carved from the tier's last slots for one prompt (prompt_borrow) and given back
     /// after it (prompt_return), with the experts that were in them put back: the tier keeps that memory between
     /// prompts.  The slots go to the layers in turn (slot s is layer s % L's), so the last ones are every layer's.
@@ -1563,6 +1573,14 @@ private:
     int64_t borrow_first_ = -1;
     bool borrow_short_ = false;     ///< prompt_borrow: the tier lends too little for the shortest chunk
     std::vector<std::pair<int32_t, int32_t>> borrowed_res_;   // (layer, expert) the borrowed slots held
+    struct VisionBorrowed {
+        int32_t layer = 0;
+        int32_t expert = 0;
+        int32_t slot = 0;
+    };
+    int64_t vision_borrow_first_ = -1;
+    std::vector<VisionBorrowed> vision_borrowed_res_;
+    void* vision_temp_buf_ = nullptr;
     struct PromptGemm;   // plain_prompt.cpp: the products' state over pb_.gemm_scratch
     static void prompt_gemm_free(PromptGemm* g);
     PromptGemm& prompt_gemm();

@@ -19,7 +19,11 @@
 #include "strata/program/gen_keys.hpp"
 #include "strata/program/id_list.hpp"
 #include "strata/program/info_line.hpp"
+#include "strata/program/media_cache.hpp"
 #include "strata/program/shared_options.hpp"
+#include "strata/program/vision_loan_cmd.hpp"
+
+#include "strata/core/vision.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/strata_manifest.hpp"
@@ -1300,7 +1304,29 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const Checkpoint& c) { return c.len > upto; }),
                      checks.end());
     };
-    std::vector<float> img_rows;
+    std::vector<strata::program::MediaBlock> req_media_blocks;
+    strata::core::Vision vision_dyn;
+    bool vision_dyn_ready = false;
+    strata::program::MediaCache media_cache;
+    if (opt.vision && !opt.vision_path.empty()) {
+        std::string verr;
+        const auto vt0 = Clock::now();
+        if (!vision_dyn.open_staged(opt.vision_path, verr)) {
+            std::fprintf(stderr, "xestrata (%s): dynamic vision encoder unavailable (%s): falling back to sidecar\n",
+                         arch.c_str(), verr.c_str());
+        } else if (vision_dyn.dim() != N) {
+            std::fprintf(stderr,
+                         "xestrata (%s): dynamic vision projection_dim %lld != model n_embd %lld: disabled\n",
+                         arch.c_str(), (long long) vision_dyn.dim(), (long long) N);
+        } else {
+            vision_dyn_ready = true;
+            std::fprintf(stderr,
+                         "xestrata (%s): dynamic vision encoder staged in host RAM (%.2f GiB weights, 0 MiB VRAM "
+                         "idle) in %.1f s\n",
+                         arch.c_str(), (double) vision_dyn.weight_bytes() / 1073741824.0,
+                         std::chrono::duration<double>(Clock::now() - vt0).count());
+        }
+    }
     std::vector<const float*> row_ptr;
     std::vector<int32_t> pos3;
     bool pos3_identity = true;
@@ -1418,7 +1444,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 .add("svm_workaround", svm.empty() ? "none" : svm)
                 .add("grammar", strata::core::grammar_built() ? 1 : 0)
                 .add("script_table", 2)
-                .add("cvec", cvecs.summary);
+                .add("cvec", cvecs.summary)
+                .add("vision_dynamic", vision_dyn_ready ? 1 : 0)
+                .add("media_cache", opt.vision ? 1 : 0);
             if (model.has_qsa()) info.add("qsa", 1);
             if (model.is_loop()) {
                 const char* dr_name = model.has_dspark() ? "dspark"
@@ -1879,6 +1907,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::fflush(stdout);
             continue;
         }
+        if (strata::program::is_enc_command(line)) {
+            strata::program::handle_enc_command(
+                line, vision_dyn, vision_dyn_ready, opt.vision_max_tokens, opt.vision_min_tokens, N, media_cache,
+                [&](const std::vector<uint64_t>& block_sizes,
+                    std::vector<std::pair<uint8_t*, uint64_t>>& spans, void*& stream, std::string& berr) {
+                    return model.vision_borrow(block_sizes, spans, stream, berr);
+                },
+                [&](std::string& rerr) { return model.vision_return(rerr); });
+            continue;
+        }
         const bool geni = line.rfind("GENI ", 0) == 0;
         if (!geni && line.rfind("GEN ", 0) != 0) {
             const std::string head = line.substr(0, line.find(' '));
@@ -2232,6 +2270,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // (else its rows) and its other cells -1, so that a conversation is taken up again only as far as its pictures
         // are the same ones; and with pictures, their rows and every cell's position
         std::vector<int32_t> keys = ids;
+        struct PlainImgPos { int64_t start = 0; };
+        std::vector<PlainImgPos> req_img_pos;
         if (geni || !pos3_identity) {
             std::string ve;
             pos3.resize((size_t) ctx * 3);
@@ -2241,53 +2281,36 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 pos3[(size_t) c * 3 + 1] = (int32_t) h;
                 pos3[(size_t) c * 3 + 2] = (int32_t) w;
             };
-            struct Img { int64_t n, nx, ny; size_t off; };
-            std::vector<Img> imgs;
-            img_rows.clear();
-            if (geni) {   // strata-vision's records: int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats
-                std::FILE* f = std::fopen(emb_path.c_str(), "rb");
-                if (f == nullptr) ve = "cannot open " + emb_path;
-                while (f != nullptr && ve.empty()) {
-                    int32_t hdr[5];
-                    const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                    if (got == 0) break;
-                    if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                        (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) N) {
-                        ve = "bad embeddings file (expected xestrata-vision records of width " + std::to_string((long long) N) + ")";
-                        break;
-                    }
-                    const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-                    img_rows.resize(off + cnt);
-                    if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-                    imgs.push_back({hdr[1], hdr[2], hdr[3], off});
-                }
-                if (f != nullptr) std::fclose(f);
+            req_media_blocks.clear();
+            if (geni) {
+                (void) strata::program::read_geni_media_file(emb_path, N, media_cache, req_media_blocks, ve);
             }
             // mtmd's positions: a picture's cells t = p, h = p + y, w = p + x; the text after it at p + max(nx, ny)
             int64_t p = 0, i = 0;
             size_t k = 0;
             while (ve.empty() && i < n) {
                 if (!geni || ids[(size_t) i] != image_pad) { put(i++, p, p, p); ++p; continue; }
-                if (k >= imgs.size()) { ve = "the prompt has more pictures than the embeddings file"; break; }
-                const Img& im = imgs[k++];
-                const int64_t grid[3] = {im.n, im.nx, im.ny};
+                if (k >= req_media_blocks.size()) { ve = "the prompt has more pictures than the embeddings file"; break; }
+                const strata::program::MediaBlock& im = req_media_blocks[k++];
+                req_img_pos.push_back({i});
+                const int64_t grid[3] = {im.n_rows, im.nx, im.ny};
                 uint64_t h = fnv1a(grid, sizeof grid);
-                h = img_keys.size() == imgs.size()
+                h = img_keys.size() == req_media_blocks.size()
                         ? fnv1a(&img_keys[k - 1], sizeof(uint64_t), h)
-                        : fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) N * sizeof(float), h);
-                for (int64_t j = 0; j < im.n && ve.empty(); ++j)
+                        : fnv1a(im.rows->data(), im.rows->size() * sizeof(float), h);
+                for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j)
                     if (i + j >= n || ids[(size_t) (i + j)] != image_pad)
-                        ve = "picture " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                        ve = "picture " + std::to_string(k) + " has " + std::to_string((long long) im.n_rows) +
                              " rows but fewer <|image_pad|> tokens";
-                for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
+                for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j) {
                     put(i + j, p, p + j / im.nx, p + j % im.nx);
-                    row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) N;
+                    row_ptr[(size_t) (i + j)] = im.rows->data() + (size_t) j * (size_t) N;
                     keys[(size_t) (i + j)] = j == 0 ? -1 - (int32_t) (h & 0x3fffffff) : -1;
                 }
-                i += im.n;
+                i += im.n_rows;
                 p += std::max(im.nx, im.ny);
             }
-            if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more pictures than the prompt";
+            if (ve.empty() && k != req_media_blocks.size()) ve = "the embeddings file has more pictures than the prompt";
             for (int64_t c = n; ve.empty() && c < ctx; ++c, ++p) put(c, p, p, p);   // the answer's cells
             if (ve.empty() && !model.set_positions(pos3.data(), ctx, err)) ve = err;
             if (!ve.empty()) {
@@ -2710,7 +2733,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             const int64_t every = cache.every > 0 ? (cache.every + chunk - 1) / chunk * chunk : 0;
             for (int64_t p = resume + every; req_ckpt && every > 0 && p < (turn_at > 0 ? turn_at : n - 1); p += every)
                 cuts.push_back({p, false, false});
-            for (const int64_t p : {root_at, pin_at, turn_at})
+            int64_t media_prefix_at = -1;
+            int64_t media_at = -1;
+            if (req_ckpt && !req_img_pos.empty()) {
+                const int64_t mfloor = std::max(resume, root_at);
+                const int64_t mbelow = turn_at > 0 ? turn_at : n - 1;
+                media_prefix_at = strata::program::media_prefix_boundary(req_img_pos, mfloor, mbelow);
+                const int64_t mend = strata::program::media_end_boundary(req_img_pos, ids, image_pad, -1);
+                if (mend > mfloor && mend < mbelow) media_at = mend;
+            }
+            for (const int64_t p : {root_at, media_prefix_at, media_at, pin_at, turn_at})
                 if (p > resume) cuts.push_back({p, p == root_at, p == pin_at});
             // --prompt-cache-tail: one more at the last chunk boundary short of the prompt's end, the first to leave
             if (cache.tail && req_ckpt && every > 0) {
@@ -3952,6 +3984,9 @@ static void plain_usage(const std::string& arch) {
                  "                       experts' RAM copy keeps at least it beside it, and it is the least\n"
                  "                       --conversation-cache-min-free-mib (also XESTRATA_RAM_RESERVE_MIB; 0 = none)\n"
                  "  --vision             --serve takes pictures too (GENI; qwen35, qwen35moe and sensenova_loop, the rows from xestrata-vision)\n"
+                 "  --vision-mmproj FILE stage mmproj in host RAM for in-engine Dynamic Vision Loan (0 idle VRAM)\n"
+                 "  --vision-max-tokens N  max image tokens per picture for Dynamic Vision Loan (0: unlimited)\n"
+                 "  --vision-min-tokens N  min image tokens per picture for Dynamic Vision Loan\n"
                  "  --gpu PCI            the GPU (its PCI address)\n"
                  "  --device cpu|gpu     where the forward runs (default gpu; the dense Qwen3.5 models, qwen35, run on\n"
                  "                       the CPU as well, and take it when no GPU is there)\n"
@@ -4073,6 +4108,9 @@ int plain_main(int argc, char** argv) {
     const std::string pool_tasks_msg = who + ": --pool-tasks takes 0..4096";
     shared.serve = &serve;
     shared.vision = &opt.vision;
+    shared.vision_mmproj = &opt.vision_path;
+    shared.vision_max_tokens = &opt.vision_max_tokens;
+    shared.vision_min_tokens = &opt.vision_min_tokens;
     shared.stop_eos = &stop_eos;
     shared.session_save_reclaim = &cache.save_reclaim;
     shared.prompt_cache_tail = &cache.tail;

@@ -178,7 +178,7 @@ bool lend_prompt_refill_enabled() {
     return enabled;
 }
 
-static bool expert_ram_backed(const ExpertSource& source, int64_t layer, int64_t expert) {
+bool expert_ram_backed(const ExpertSource& source, int64_t layer, int64_t expert) {
     if (const auto* file = dynamic_cast<const FileExpertSource*>(&source))
         return file->resident_blob(layer, expert) != nullptr;
     return !source.transient(layer, expert);
@@ -668,6 +668,7 @@ bool ExpertCache::alloc_pieces(const std::vector<uint64_t>& size_off, uint64_t p
         }
         if (r == 0) base_ = static_cast<uint8_t*>(p);
         else pieces_.push_back(p);
+        piece_ranges_.emplace_back((int64_t) lo, (int64_t) hi);
         const uint64_t at = (uint64_t) (uintptr_t) p - (uint64_t) (uintptr_t) base_;
         for (size_t i = lo; i <= hi; ++i) addr[i] = at + (size_off[i] - size_off[lo]);
         if (best_effort && fitted != nullptr) *fitted = (int64_t) hi;   // slots [0, hi) are covered
@@ -843,6 +844,32 @@ void ExpertCache::collect_usm_borrow_pieces(int64_t first_slot,
     }
 }
 
+void ExpertCache::collect_borrow_pieces(int64_t first_slot,
+                                        std::vector<std::pair<uint8_t*, uint64_t>>& out) const {
+    out.clear();
+    if (base_ == nullptr || live_slots_ <= 0) return;
+    if (first_slot < 0) first_slot = 0;
+    if (first_slot >= live_slots_) return;
+    if (!usm_pieces_.empty()) {
+        collect_usm_borrow_pieces(first_slot, out);
+        return;
+    }
+    if (!piece_ranges_.empty()) {
+        for (const auto& [lo, hi] : piece_ranges_) {
+            if (hi <= first_slot || lo >= live_slots_) continue;
+            const int64_t s0 = std::max<int64_t>(lo, first_slot);
+            const int64_t s1 = std::min<int64_t>(hi, live_slots_);
+            if (s1 > s0) {
+                out.emplace_back(const_cast<uint8_t*>(device_slot((int32_t) s0)),
+                                 (uint64_t) (slot_end(s1) - slot_end(s0)));
+            }
+        }
+        return;
+    }
+    const int64_t bytes = slot_end(live_slots_) - slot_end(first_slot);
+    if (bytes > 0) out.emplace_back(const_cast<uint8_t*>(device_slot((int32_t) first_slot)), (uint64_t) bytes);
+}
+
 bool ExpertCache::open_pieces(const std::vector<uint64_t>& size_off, std::string& err) {
     return alloc_pieces(size_off, piece_max_, false, nullptr, err);
 }
@@ -941,6 +968,7 @@ void ExpertCache::close() {
     }
     for (void* p : pieces_) strata::gpu::free(p);
     pieces_.clear();
+    piece_ranges_.clear();
     if (!segs_.empty()) {
         release_segmented();
     } else if (vmm_) {
