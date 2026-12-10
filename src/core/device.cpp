@@ -1045,10 +1045,28 @@ sycl::queue& Runtime::stream(void* stream) {
 
 void Runtime::preload_kernels() {
     if (preload_.joinable()) return;
+    if (const char* v = strata::env_get("PRELOAD_KERNELS"); v != nullptr && std::strtol(v, nullptr, 10) == 0) return;
     preload_ = std::thread([this] {
         int built = 0, skipped = 0;
         for (const sycl::kernel_id& id : sycl::get_kernel_ids()) {
-            if (preload_stop_.load(std::memory_order_relaxed)) return;
+            {
+                std::unique_lock<std::mutex> lock(preload_mutex_);
+                preload_cv_.wait(lock, [this] {
+                    return preload_stop_.load(std::memory_order_relaxed) || preload_pause_ == 0;
+                });
+                if (preload_stop_.load(std::memory_order_relaxed)) return;
+                preload_building_ = true;
+            }
+            struct BuildingDone {
+                Runtime& r;
+                ~BuildingDone() {
+                    {
+                        std::lock_guard<std::mutex> lock(r.preload_mutex_);
+                        r.preload_building_ = false;
+                    }
+                    r.preload_cv_.notify_all();
+                }
+            } done{*this};
             try {
                 (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(context_, {device_}, {id});
                 ++built;
@@ -1061,9 +1079,44 @@ void Runtime::preload_kernels() {
     });
 }
 
+void Runtime::pause_preload() {
+    std::unique_lock<std::mutex> lock(preload_mutex_);
+    ++preload_pause_;
+    preload_cv_.wait(lock, [this] { return !preload_building_; });
+}
+
+void Runtime::resume_preload() {
+    {
+        std::lock_guard<std::mutex> lock(preload_mutex_);
+        if (preload_pause_ > 0) --preload_pause_;
+    }
+    preload_cv_.notify_all();
+}
+
+void Runtime::stop_preload() {
+    {
+        std::lock_guard<std::mutex> lock(preload_mutex_);
+        preload_stop_.store(true, std::memory_order_relaxed);
+    }
+    preload_cv_.notify_all();
+    wait_preload();
+}
+
+Runtime::PausePreload::PausePreload() {
+    {
+        std::lock_guard<std::mutex> lock(g_runtimes_mutex);
+        for (auto& r : runtimes())
+            if (r) paused_.push_back(r.get());
+    }
+    for (Runtime* r : paused_) r->pause_preload();
+}
+
+Runtime::PausePreload::~PausePreload() {
+    for (Runtime* r : paused_) r->resume_preload();
+}
+
 Runtime::~Runtime() {
-    preload_stop_.store(true, std::memory_order_relaxed);
-    if (preload_.joinable()) preload_.join();
+    stop_preload();
     try { finish(); }
     catch (const std::exception& e) {
         if (is_device_lost_exception(e)) gpu_fatal(kExitGpuFatal, "device_lost", e.what(), ordinal_);

@@ -196,7 +196,7 @@ MissRate split_miss_rate(const ExpertFacts& facts, const PoolShape& pool, double
     else if (!facts.pool_rows) out.why = "its missed experts are not the CPU pool's native rows";
     else if (strata::env_get("SPLIT_CPU_GBPS") != nullptr) out.why = "XESTRATA_SPLIT_CPU_GBPS sets the rate";
     if (!out.why.empty()) return out;
-    Runtime::wait_preload_all();
+    const Runtime::PausePreload pause_preload;
     strata::kernels::cpu::ExpertPool cal(pool.workers, /*pin=*/true, pool.host_works, /*first_core=*/0, pool.tasks);
     double c = 0.0, bytes = 0.0;
     if (!measure_cpu_expert_ms_unloaded(cal, facts.layer, c, bytes, out.why)) return out;

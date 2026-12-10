@@ -3967,21 +3967,6 @@ int main(int argc, char** argv) {
             if (budget >= 0 && summary.over_budget > 0) return 1;
         }
     }
-    strata::core::Runtime::get().preload_kernels();   // beside the model's loading
-    // and on every other GPU of a layer split, with its matrix products' library (each GPU builds its own kernels)
-    std::vector<int> preloaded;
-    if (multi_gpu) preloaded = split_devs;
-    for (int r = 0; r < 3; ++r)   // and on the helper GPUs
-        if (o.expert_cache_remote[(size_t) r] > 0) preloaded.push_back(remote_dev[r]);
-    for (const int d : preloaded) strata::core::Runtime::at(d).preload_kernels();
-    // stopped when main returns, whichever way (stop_preload)
-    struct PreloadStop {
-        const std::vector<int>& others;
-        ~PreloadStop() {
-            strata::core::Runtime::get().stop_preload();
-            for (const int d : others) strata::core::Runtime::at(d).stop_preload();
-        }
-    } preload_stop{preloaded};
     // The matrix products' library (oneMath's backend) loaded and its first products run before the first prompt, and
     // what it holds on this GPU counted into the reserve when the cache is sized (blas_bytes), as for a library loaded
     // at its first use: hipBLASLt holds 0.2-0.3 GiB (172 MiB for its handle, ~78 for each kernel type's code), which
@@ -4039,6 +4024,22 @@ int main(int argc, char** argv) {
                          strata::prefill::Gemm::path(), strata::prefill::experts_path().c_str());
         }
     }
+    // Start kernel preloading after the startup GEMM/MMQ/stream-memop probes finish so background IGC/Level Zero
+    // module builds do not contend with those probes while still overlapping weight I/O (issues #61, #95).
+    strata::core::Runtime::get().preload_kernels();   // beside the model's loading
+    std::vector<int> preloaded;
+    if (multi_gpu) preloaded = split_devs;
+    for (int r = 0; r < 3; ++r)   // and on the helper GPUs
+        if (o.expert_cache_remote[(size_t) r] > 0) preloaded.push_back(remote_dev[r]);
+    for (const int d : preloaded) strata::core::Runtime::at(d).preload_kernels();
+    // stopped when main returns, whichever way (stop_preload)
+    struct PreloadStop {
+        const std::vector<int>& others;
+        ~PreloadStop() {
+            strata::core::Runtime::get().stop_preload();
+            for (const int d : others) strata::core::Runtime::at(d).stop_preload();
+        }
+    } preload_stop{preloaded};
     // plan v0.3 P6: the PCIe share of the missed experts, measured per kind of pack (the paper, finding on PCIe).
     // PR #44: a x8 link carries half of what the native default assumes - the GPU's SMs read that share over the
     // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
