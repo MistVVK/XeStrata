@@ -149,7 +149,7 @@
   "AUX_CPUS": {
    "reads": [
     "src/program/generate.cpp:6827",
-    "src/program/plain_generate.cpp:4984"
+    "src/program/plain_generate.cpp:5011"
    ]
   },
   "AUX_IO_SMT": {
@@ -187,7 +187,7 @@
    "reads": [
     "serve/server.py:5303",
     "src/program/generate.cpp:6126",
-    "src/program/plain_generate.cpp:4391"
+    "src/program/plain_generate.cpp:4418"
    ]
   },
   "BATCH_MTP_SERIAL": {
@@ -204,7 +204,7 @@
   "BDRAFT_SHEAD": {
    "reads": [
     "src/core/bdraft2_runner.cpp:148",
-    "src/program/plain_generate.cpp:5053"
+    "src/program/plain_generate.cpp:5080"
    ]
   },
   "BF16_GEMM_BLOCK": {
@@ -483,7 +483,7 @@
   "DF2_BLOCK_LOG": {
    "reads": [
     "src/program/generate.cpp:17744",
-    "src/program/plain_generate.cpp:4062"
+    "src/program/plain_generate.cpp:4089"
    ]
   },
   "DF2_GEMM_MMA": {
@@ -1390,7 +1390,7 @@
     "src/program/generate.cpp:5078",
     "src/program/generate.cpp:5479",
     "src/program/generate.cpp:5529",
-    "src/program/plain_generate.cpp:4931"
+    "src/program/plain_generate.cpp:4958"
    ]
   },
   "KV_GROW_FLOOR": {
@@ -1665,7 +1665,7 @@
   "MEMORY_LIMIT_MIB": {
    "reads": [
     "src/program/generate.cpp:3343",
-    "src/program/plain_generate.cpp:4991"
+    "src/program/plain_generate.cpp:5018"
    ]
   },
   "MEM_CREDIT_INACTIVE": {
@@ -2115,7 +2115,7 @@
   "PENALTY_PROMPT": {
    "reads": [
     "src/program/generate.cpp:15687",
-    "src/program/plain_generate.cpp:2540"
+    "src/program/plain_generate.cpp:2542"
    ]
   },
   "PF_ALLOC_TRACE": {
@@ -2198,6 +2198,11 @@
     "src/prefill/plain_prompt_glm5.cpp:95"
    ]
   },
+  "PLAIN_GRAMMAR_SPEC": {
+   "reads": [
+    "src/program/plain_generate.cpp:2535"
+   ]
+  },
   "PLAIN_MAPPED_TABLES": {
    "reads": [
     "src/prefill/plain_prompt.cpp:1205"
@@ -2272,7 +2277,7 @@
   "POOL_CORES": {
    "reads": [
     "src/program/generate.cpp:3812",
-    "src/program/plain_generate.cpp:4974"
+    "src/program/plain_generate.cpp:5001"
    ]
   },
   "POOL_DEP": {
@@ -2571,7 +2576,7 @@
     "src/prefill/plain_prompt.cpp:2067",
     "src/prefill/plain_prompt.cpp:2216",
     "src/prefill/plain_prompt_glm5.cpp:177",
-    "src/program/plain_generate.cpp:5660"
+    "src/program/plain_generate.cpp:5687"
    ]
   },
   "Q2_BITPLANE": {
@@ -3158,7 +3163,7 @@
   "STATE_HASH": {
    "reads": [
     "src/program/generate.cpp:17815",
-    "src/program/plain_generate.cpp:3368"
+    "src/program/plain_generate.cpp:3370"
    ]
   },
   "STATE_HASH_GDN": {

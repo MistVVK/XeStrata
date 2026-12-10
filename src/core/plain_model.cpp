@@ -10642,12 +10642,12 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
                       : launch_serve(mexec_[(size_t) T], msegs_[(size_t) T], rings, &ml, moe_t, err)))
         return false;
     // the drafts are greedy; --coupled-draft samples them as the window will (row t at position p + t draws with
-    // counter p + t): the draft from the row at pos + T - 1 is checked by the window row at that position, with the
-    // request's chain (a request with penalties, a bias or a grammar decodes without drafts)
+    // counter p + t): under an active grammar, neural drafters stay greedy so target verify rows apply exact
+    // per-row grammar masks with serial RNG parity.
     k::SamplerParams sp;
     sp.greedy = true;
     sp.temperature = 0.0f;
-    const bool coupled = opt_.coupled_draft && !sampler_.greedy && sampler_.temperature > 0.0f;
+    const bool coupled = !phase_grammar_ && opt_.coupled_draft && !sampler_.greedy && sampler_.temperature > 0.0f;
     const bool trav_draft = coupled && strata::core::draft_verify_traversal_active();
     if (coupled) {
         sp = sampler_;
@@ -10917,8 +10917,8 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     }
     const bool sampled = !sampler_.greedy && sampler_.temperature > 0.0f;
     int valid_trav_nd = 0;
-    if (sampled && opt_.coupled_draft && strata::core::draft_verify_traversal_active() && follow == nullptr &&
-        nd > 0 && active_dists != nullptr && active_dists_n > 0) {
+    if (sampled && !phase_grammar_ && opt_.coupled_draft && strata::core::draft_verify_traversal_active() &&
+        follow == nullptr && nd > 0 && active_dists != nullptr && active_dists_n > 0) {
         const int cap_d = std::min(nd, active_dists_n);
         while (valid_trav_nd < cap_d &&
                strata::spec::draft_dist_binds(active_dists[valid_trav_nd], sampler_.seed,

@@ -2530,9 +2530,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         strata::program::SamplingPhase cur_phase =
             strata::program::phase_after_tokens(req_ps, ids.data(), ids.size());
         sp = strata::program::resolve_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
-        // a request with any of them decodes a token a window (each pick its own mask, history and logits)
-        // (a bias is the same for every row of a spec window, and the script guard sets each window's masks)
-        const bool constrained = grammar.active() || no_repeat.active() || penalties || req_logprobs >= 0;
+        // a request with penalties, no-repeat, or logprobs decodes one token per window; grammar-constrained requests
+        // can run speculative decoding via per-row verify masks (XESTRATA_PLAIN_GRAMMAR_SPEC=0 disables).
+        const char* gspec_env = strata::env_get("PLAIN_GRAMMAR_SPEC");
+        const bool grammar_spec = grammar.active() && !(gspec_env != nullptr && gspec_env[0] == '0' && gspec_env[1] == '\0');
+        const bool constrained = (grammar.active() && !grammar_spec) || no_repeat.active() || penalties || req_logprobs >= 0;
         std::vector<int32_t> seen(ids.begin(), ids.end());   // the session's tokens: the prompt, then the reply
         // #4590: the penalties count the reply's tokens (the last prompt token, which the first pick follows, stays
         // in); XESTRATA_PENALTY_PROMPT=1 counts the prompt's last tokens too, unset is this build's default (see
@@ -3438,12 +3440,23 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (spec && !done_after_first && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
         std::vector<int32_t> pend;
         size_t at = 0;
-        std::vector<uint32_t> script_rows;   // the script guard's masks for a spec window's rows
-        if (spec && !done_after_first && script.active())
+        std::vector<uint32_t> script_rows;   // per-row grammar and/or script-guard masks for a spec window
+        if (spec && !done_after_first && (script.active() || grammar.active()))
             model.set_window_masks([&](const int32_t* win, int T, std::string& e) {
-                script_rows.resize(std::max(script_rows.size(), (size_t) T * (size_t) script.words()));
-                return model.set_allowed_rows(script.fill(win, T, script_rows.data(), false) ? script_rows.data()
-                                                                                              : nullptr, T, e);
+                const int w = std::max(grammar.active() ? grammar.words() : 0, script.active() ? script.words() : 0);
+                script_rows.resize(std::max(script_rows.size(), (size_t) T * (size_t) w));
+                bool masked = false;
+                if (grammar.active()) {
+                    masked = grammar.fill(win, T, script_rows.data());
+                    if (!masked) {
+                        std::fprintf(stderr, "xestrata (%s): the grammar failed: the rest of this reply is not constrained\n",
+                                     arch.c_str());
+                        grammar.stop();
+                        model.set_phase_grammar(false);
+                    }
+                }
+                if (script.active()) masked = script.fill(win, T, script_rows.data(), masked) || masked;
+                return model.set_allowed_rows(masked ? script_rows.data() : nullptr, T, e);
             });
         int64_t reply_ck = (int64_t) live.size();   // --reply-checkpoint-every: where the last one was taken
         while (ok && !req_prefill && !model.nonfinite_logits()) {
@@ -3468,7 +3481,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             // Bdraft2's first proposal is part of the first verification window, not the first token.
             if (produced == 1 && spec && req_df2 && dr.is_block_drafter() && dr.loaded &&
                 (int64_t) live.size() + 1 < opt.max_cells) {
-                dr.set_draft_sampling(model.sampler(), opt.coupled_draft);
+                dr.set_draft_sampling(model.sampler(), opt.coupled_draft && !grammar.active());
                 d2_started = Clock::now();
                 if (!dr.draft_after_prompt(next, (int64_t) live.size(), d2, d2p, err)) { ok = false; break; }
                 d2_have = true;
@@ -3582,7 +3595,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 strata::spec::SpecTree tree;
                 strata::spec::SpecTree::WalkResult walk;
                 bool ran_tree = false;
-                if (cur_sp.greedy && !script.active() && !used_hybrid_copy &&
+                if (cur_sp.greedy && !script.active() && !grammar.active() && !used_hybrid_copy &&
                     strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() && room_rows > 1) {
                     const int32_t* alt = (!used_ce && !ce.tokens.empty()) ? ce.tokens.data() : nullptr;
                     const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), df2_cap - 1) : 0;
@@ -3596,7 +3609,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
                         ran_tree = true;
                     }
-                } else if (use_ext_trav && !script.active() && !model.phase_active() &&
+                } else if (use_ext_trav && !script.active() && !grammar.active() && !model.phase_active() &&
                            strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() &&
                            room_rows > 1 && n_ext >= 1 && df2_cap >= 3 &&
                            strata::spec::draft_dist_binds(dr.draft_dists()[0], cur_sp.seed, (uint64_t) p0, d2[0], V) &&
@@ -3665,7 +3678,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 for (int i = 1; i < n_emit && i <= strata::core::Dflash2Drafter::kMaxRows; ++i)
                     last_sub_rows[i] = out[(size_t) i - 1];
                 int hybrid_total_rows = n_ext + 1;
-                if (used_hybrid_copy && wide_ctrl.active() && !script.active() && hdec.window_rows > df2_cap &&
+                if (used_hybrid_copy && wide_ctrl.active() && !script.active() && !grammar.active() && hdec.window_rows > df2_cap &&
                     n_emit == n_ext + 1 && copy_prop.n > n_ext &&
                     produced + n_emit < max_new &&
                     std::find(eos.begin(), eos.end(), out[(size_t) n_emit - 1]) == eos.end() &&
@@ -3738,7 +3751,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 const bool ends = produced + n_emit >= max_new ||
                                   std::find(eos.begin(), eos.end(), out[(size_t) n_emit - 1]) != eos.end();
                 bool skip_neural_next = false;
-                if (!ends && req_copy_hybrid && !script.active() && d2_copy_full_streak >= 3) {
+                if (!ends && req_copy_hybrid && !script.active() && !grammar.active() && d2_copy_full_streak >= 3) {
                     const auto next_cp =
                         sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
                     if (next_cp.n >= df2_cap - 1 && next_cp.contiguous && next_cp.match_len >= 24) {
@@ -3774,7 +3787,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                     d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
                     if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
-                    dr.set_draft_sampling(model.sampler(), opt.coupled_draft);
+                    dr.set_draft_sampling(model.sampler(), opt.coupled_draft && !grammar.active());
                     d2_started = Clock::now();
                     if (!dr.draft(model.tap_dev(), last_sub_emit, last_sub_p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
                         ok = false;
@@ -3800,6 +3813,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 script.commit(out.data(), n_emit);
                 if (!refresh_script_bias(err)) { ok = false; break; }
+                if (grammar.active() && !grammar.commit(out.data(), n_emit)) {
+                    std::fprintf(stderr, "xestrata (%s): the grammar refused a token its mask allowed: the rest of this reply "
+                                         "is not constrained\n", arch.c_str());
+                    grammar.stop();
+                    model.set_phase_grammar(false);
+                    if (!model.set_allowed(nullptr, err)) { ok = false; break; }
+                }
                 live.push_back(next);
                 pend.assign(out.begin(), out.begin() + n_emit);
                 at = 0;
@@ -3883,9 +3903,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     match_len = ce.match_len;
                 }
                 int wide_W = 0;
-                if (used_hybrid_copy && !script.active() && hdec.window_rows > opt.max_t && room_rows > opt.max_t) {
+                if (used_hybrid_copy && !script.active() && !grammar.active() && hdec.window_rows > opt.max_t && room_rows > opt.max_t) {
                     wide_W = hdec.window_rows;
-                } else if (used_ce && !script.active() && room_rows > opt.max_t) {
+                } else if (used_ce && !script.active() && !grammar.active() && room_rows > opt.max_t) {
                     wide_W = ce.is_edit
                         ? wide_ctrl.choose_edit_width((int) ce.tokens.size(), ce.first_edit, copy_edit.edit_hit_rate(),
                                                       copy_edit.edit_last_hit(), room_rows)
@@ -3918,7 +3938,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         ext_cnt = n_ext;
                         ext_ptr = ext.data();
                     }
-                    if (model.sampler().greedy && !script.active() && !used_hybrid_copy &&
+                    if (model.sampler().greedy && !script.active() && !grammar.active() && !used_hybrid_copy &&
                         strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() && room_rows > 1) {
                         const std::vector<int32_t>& mtp_d = model.pending_drafts();
                         const int32_t* prim = !mtp_d.empty() ? mtp_d.data() : ext_ptr;
@@ -3988,7 +4008,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                             (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                         d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
                         if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
-                        dr.set_draft_sampling(model.sampler(), opt.coupled_draft);
+                        dr.set_draft_sampling(model.sampler(), opt.coupled_draft && !grammar.active());
                         d2_started = Clock::now();
                         if (!dr.draft(model.tap_dev(), n_emit, p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
                             ok = false;
@@ -4005,6 +4025,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 script.commit(out.data(), n_emit);
                 if (!refresh_script_bias(err)) { ok = false; break; }
+                if (grammar.active() && !grammar.commit(out.data(), n_emit)) {
+                    std::fprintf(stderr, "xestrata (%s): the grammar refused a token its mask allowed: the rest of this reply "
+                                         "is not constrained\n", arch.c_str());
+                    grammar.stop();
+                    model.set_phase_grammar(false);
+                    if (!model.set_allowed(nullptr, err)) { ok = false; break; }
+                }
                 live.push_back(next);
                 pend.assign(out.begin(), out.begin() + n_emit);
                 at = 0;
