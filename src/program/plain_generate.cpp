@@ -889,6 +889,24 @@ struct PlainDrafters {
         else if (is_bdraft) bdraft.note_rows(ids, n, pos);
         else df2.note_rows(ids, n, pos);
     }
+    void set_draft_sampling(const strata::kernels::SamplerParams& sp, bool coupled) {
+        if (is_rad_df2) rad_df2.set_draft_sampling(sp, coupled);
+        else if (is_bdraft) bdraft.set_draft_sampling(sp, coupled);
+        else df2.set_draft_sampling(sp, coupled);
+    }
+    const strata::spec::DraftDist* draft_dists() const {
+        if (is_rad_df2) return rad_df2.draft_dists();
+        return is_bdraft ? bdraft.draft_dists() : df2.draft_dists();
+    }
+    int n_draft_dists() const {
+        if (is_rad_df2) return rad_df2.n_draft_dists();
+        return is_bdraft ? bdraft.n_draft_dists() : df2.n_draft_dists();
+    }
+    void clear_draft_dists() {
+        if (is_rad_df2) rad_df2.clear_draft_dists();
+        else if (is_bdraft) bdraft.clear_draft_dists();
+        else df2.clear_draft_dists();
+    }
     /// Released from VRAM and RAM, the model's taps off and its windows' extra copies freed (as without the pack)
     void release(strata::core::PlainModel& model) {
         df2.release();
@@ -2967,6 +2985,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             // Bdraft2's first proposal is part of the first verification window, not the first token.
             if (produced == 1 && spec && req_df2 && dr.is_block_drafter() && dr.loaded &&
                 (int64_t) live.size() + 1 < opt.max_cells) {
+                dr.set_draft_sampling(model.sampler(), opt.coupled_draft);
                 d2_started = Clock::now();
                 if (!dr.draft_after_prompt(next, (int64_t) live.size(), d2, d2p, err)) { ok = false; break; }
                 d2_have = true;
@@ -3073,10 +3092,14 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 const int64_t p0 = model.pending_pos();
                 const int32_t pending = next;
+                const strata::kernels::SamplerParams& cur_sp = model.sampler();
+                const bool use_ext_trav = !cur_sp.greedy && cur_sp.temperature > 0.0f && opt.coupled_draft &&
+                                          strata::core::draft_verify_traversal_active() && d2_have && !static_window &&
+                                          !used_ce && !used_hybrid_copy && dr.n_draft_dists() > 0;
                 strata::spec::SpecTree tree;
                 strata::spec::SpecTree::WalkResult walk;
                 bool ran_tree = false;
-                if ((sp.greedy || sp.temperature > 0.0f) && !script.active() && !used_hybrid_copy &&
+                if (cur_sp.greedy && !script.active() && !used_hybrid_copy &&
                     strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() && room_rows > 1) {
                     const int32_t* alt = (!used_ce && !ce.tokens.empty()) ? ce.tokens.data() : nullptr;
                     const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), df2_cap - 1) : 0;
@@ -3090,12 +3113,65 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
                         ran_tree = true;
                     }
+                } else if (use_ext_trav && !script.active() && !model.phase_active() &&
+                           strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() &&
+                           room_rows > 1 && n_ext >= 1 && df2_cap >= 3 &&
+                           strata::spec::draft_dist_binds(dr.draft_dists()[0], cur_sp.seed, (uint64_t) p0, d2[0], V) &&
+                           dr.draft_dists()[0].count >= 2) {
+                    strata::spec::DraftDist node_states[strata::spec::SpecTree::kMaxNodes] = {};
+                    const int nd_dist = std::min(n_ext, dr.n_draft_dists());
+                    const int tree_cap = std::min(df2_cap, room_rows);
+                    const int room_d = room_rows - 1;
+                    if (nd_dist >= 1 && tree_cap >= 3 && room_d >= 1) {
+                        tree.reset(next);
+                        node_states[0] = dr.draft_dists()[0];
+                        const int max_kids = strata::spec::OmegaTreeBuilder::mode() >= 3 ? 4 : 3;
+                        const int want0 = std::min({max_kids, node_states[0].count, tree_cap - 1});
+                        const uint64_t node_key = (uint64_t) p0 ^ 0x9e3779b97f4a7c15ull;
+                        if (want0 >= 2 &&
+                            tree.add_sampled_siblings(0, node_states[0], node_key, want0, tree_cap, room_d) >= 2) {
+                            int cur = -1;
+                            for (int c = 1; c < tree.n_nodes; ++c) {
+                                if (tree.parent[c] == 0 && tree.token[c] == d2[0]) {
+                                    cur = c;
+                                    break;
+                                }
+                            }
+                            if (cur >= 0) {
+                                for (int d = 1; d < nd_dist && tree.n_nodes < tree_cap && tree.depth[cur] < room_d;
+                                     ++d) {
+                                    if (!strata::spec::draft_dist_binds(dr.draft_dists()[d], cur_sp.seed,
+                                                                        (uint64_t) (p0 + d), d2[d], V))
+                                        break;
+                                    node_states[cur] = dr.draft_dists()[d];
+                                    node_states[cur].nkids = 1;
+                                    node_states[cur].scheme = 0;
+                                    const int nxt = tree.add_node(cur, d2[d]);
+                                    if (nxt < 0) break;
+                                    cur = nxt;
+                                }
+                            }
+                            if (tree.has_branches()) {
+                                if (!model.spec_step_tree(tree, eos, max_new - produced, out.data(), n_emit, walk, err,
+                                                          true, node_states)) {
+                                    ok = false;
+                                    break;
+                                }
+                                omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
+                                ran_tree = true;
+                            }
+                        }
+                    }
                 }
-                if (!ran_tree &&
-                    !model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr, candidate,
-                                     n_ext, used_ce ? ce.match_len : (used_hybrid_copy ? copy_prop.match_len : 0), true)) {
-                    ok = false;
-                    break;
+                if (!ran_tree) {
+                    if (use_ext_trav) model.set_ext_draft_dists(dr.draft_dists(), dr.n_draft_dists());
+                    else model.set_ext_draft_dists(nullptr, 0);
+                    if (!model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr, candidate,
+                                         n_ext, used_ce ? ce.match_len : (used_hybrid_copy ? copy_prop.match_len : 0),
+                                         true)) {
+                        ok = false;
+                        break;
+                    }
                 }
                 // Wide 64-row Copy (D0) burst beside DFlash2 / BDraft2: keep the drafter ring synced per sub-window
                 // via the fast context-only path while skipping block+head drafting across the entire burst.
@@ -3215,6 +3291,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                     d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
                     if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
+                    dr.set_draft_sampling(model.sampler(), opt.coupled_draft);
                     d2_started = Clock::now();
                     if (!dr.draft(model.tap_dev(), last_sub_emit, last_sub_p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
                         ok = false;
@@ -3358,7 +3435,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         ext_cnt = n_ext;
                         ext_ptr = ext.data();
                     }
-                    if ((sp.greedy || sp.temperature > 0.0f) && !script.active() && !used_hybrid_copy &&
+                    if (model.sampler().greedy && !script.active() && !used_hybrid_copy &&
                         strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() && room_rows > 1) {
                         const std::vector<int32_t>& mtp_d = model.pending_drafts();
                         const int32_t* prim = !mtp_d.empty() ? mtp_d.data() : ext_ptr;
@@ -3428,6 +3505,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                             (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                         d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
                         if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
+                        dr.set_draft_sampling(model.sampler(), opt.coupled_draft);
                         d2_started = Clock::now();
                         if (!dr.draft(model.tap_dev(), n_emit, p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
                             ok = false;

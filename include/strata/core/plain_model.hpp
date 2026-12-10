@@ -510,6 +510,7 @@ public:
     /// How forward and prompt pick their tokens (greedy by default): each row's draw counted from its position, so a
     /// seed repeats a run.
     void set_sampler(const strata::kernels::SamplerParams& sp);
+    const strata::kernels::SamplerParams& sampler() const noexcept { return sampler_; }
     void set_bonus_sampler(const strata::kernels::SamplerParams* sp);
     void set_phase_sampling(const strata::kernels::SamplerParams& base,
                             const strata::program::PhaseSampling& ps,
@@ -721,6 +722,9 @@ public:
     /// `ext_only`: the window is the pending token and `ext` as given (an outside drafter's, DFlash2's: its window rule
     /// chose them) and the MTP layer makes no draft after it; the committed rows' taps are tap_dev()'s rows 0 ..
     /// n_emit - 1.
+    /// Bind external block-drafter top-K distributions for the next sampled `spec_step(..., ext_only=true)`.
+    /// Consumed and cleared by the next `spec_step()`; pass `(nullptr, 0)` to clear.
+    void set_ext_draft_dists(const strata::spec::DraftDist* dists, int n);
     bool spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
                    std::string& err, const int32_t* follow = nullptr, const int32_t* ext = nullptr, int n_ext = 0,
                    int match = 0, bool ext_only = false);
@@ -1938,6 +1942,7 @@ private:
     std::vector<int32_t> drafts_;
     std::vector<float> dprob_;   ///< drafts_[j]'s probability under the MTP layer, for the window rule
     std::vector<strata::spec::DraftDist> draft_dists_;   ///< top-K draft distributions for Traversal Verification
+    std::vector<strata::spec::DraftDist> ext_draft_dists_; ///< external block-drafter distributions for ext_only spec_step
     strata::spec::DraftPolicy policy_{strata::kernels::kVerifyNarrowT};   ///< (load: the window, max_t)
     /// Whether the window rule keeps another draft after the n drafts made (opt_.spec_window).
     bool draft_more(int n) const;

@@ -8984,6 +8984,7 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
     drafts_.clear();
     dprob_.clear();
     draft_dists_.clear();
+    ext_draft_dists_.clear();
     strata::gpu::mem_info(&fb1, &tb);
     return fb1 > fb0 ? (uint64_t) (fb1 - fb0) : 0;
 }
@@ -10764,6 +10765,7 @@ bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool n
     drafts_.clear();
     dprob_.clear();
     draft_dists_.clear();
+    ext_draft_dists_.clear();
     cur_ = first;
     cur_pos_ = pos;
     if (!has_mtp_ || n_mtp_ < 1 || no_mtp) return true;
@@ -10804,6 +10806,19 @@ bool PlainModel::write_window_hash(int64_t index, int64_t pos, int T, const int3
     return true;
 }
 
+void PlainModel::set_ext_draft_dists(const strata::spec::DraftDist* dists, int n) {
+    if (!next_.empty()) {
+        tail().set_ext_draft_dists(dists, n);
+        return;
+    }
+    if (dists != nullptr && n > 0) {
+        const int take = std::min(n, (int) k::kVerifyMaxT);
+        ext_draft_dists_.assign(dists, dists + take);
+    } else {
+        ext_draft_dists_.clear();
+    }
+}
+
 bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
                            std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, int match,
                            bool ext_only) {
@@ -10813,6 +10828,10 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
         const OnDevice on(tail().dev_);
         return tail().spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, match, ext_only);
     }
+    struct ExtDistGuard {
+        std::vector<strata::spec::DraftDist>& v;
+        ~ExtDistGuard() { v.clear(); }
+    } ext_dist_guard{ext_draft_dists_};
     if (pipelined_spec()) {   // --pipeline-windows 2: a window's MTP drafts alone pipeline; else a pending guess goes
         if (!phase_sampling_.active() && ext == nullptr && follow == nullptr && logits == nullptr && !ext_only)   // (no window masks: none left from before)
             return (!window_masks_ || set_allowed_rows(nullptr, 0, err)) &&
@@ -10881,13 +10900,24 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
         root_->set_bonus_sampler(nullptr);
         return false;
     }
+    const strata::spec::DraftDist* active_dists = nullptr;
+    int active_dists_n = 0;
+    if (ext_only) {
+        if (!ext_draft_dists_.empty()) {
+            active_dists = ext_draft_dists_.data();
+            active_dists_n = (int) ext_draft_dists_.size();
+        }
+    } else if (!from_ext && !draft_dists_.empty()) {
+        active_dists = draft_dists_.data();
+        active_dists_n = (int) draft_dists_.size();
+    }
     const bool sampled = !sampler_.greedy && sampler_.temperature > 0.0f;
     int valid_trav_nd = 0;
-    if (sampled && opt_.coupled_draft && strata::core::draft_verify_traversal_active() && !from_ext && !ext_only &&
-        follow == nullptr && nd > 0 && !draft_dists_.empty()) {
-        const int cap_d = std::min(nd, (int) draft_dists_.size());
+    if (sampled && opt_.coupled_draft && strata::core::draft_verify_traversal_active() && follow == nullptr &&
+        nd > 0 && active_dists != nullptr && active_dists_n > 0) {
+        const int cap_d = std::min(nd, active_dists_n);
         while (valid_trav_nd < cap_d &&
-               strata::spec::draft_dist_binds(draft_dists_[(size_t) valid_trav_nd], sampler_.seed,
+               strata::spec::draft_dist_binds(active_dists[valid_trav_nd], sampler_.seed,
                                               (uint64_t) (cur_pos_ + valid_trav_nd), win[valid_trav_nd + 1],
                                               n_vocab_)) {
             ++valid_trav_nd;
@@ -10914,7 +10944,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
             rows[t].val = h_cand_[t].val;
             rows[t].n = h_cand_[t].count;
         }
-        (void) strata::spec::trav_verify_chain(win, T, draft_dists_.data(), valid_trav_nd, rows, n_vocab_,
+        (void) strata::spec::trav_verify_chain(win, T, active_dists, valid_trav_nd, rows, n_vocab_,
                                                sampler_.seed, (uint64_t) cur_pos_, out);
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -10950,6 +10980,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     drafts_.clear();
     dprob_.clear();
     draft_dists_.clear();
+    ext_draft_dists_.clear();
     // the round's time (the window, the rollback, the drafts) for the window rule's costs, once the drafts are made
     // (the lookup's rounds too: the rule needs their costs and their acceptance by match length)
     auto observe = [&](int d_steps) {
@@ -11268,6 +11299,7 @@ bool PlainModel::spec_step_tree(const strata::spec::SpecTree& tree, const std::v
     drafts_.clear();
     dprob_.clear();
     draft_dists_.clear();
+    ext_draft_dists_.clear();
     if (ext_only || cur_pos_ >= opt_.max_cells || !has_mtp_ || n_mtp_ < 1) return true;
     if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) n_keep * (size_t) spec_.n_embd * 4, cs_)) {
         err = std::string("plain model: the MTP layer's tree input: ") + strata::gpu::last_error();
@@ -11632,6 +11664,7 @@ bool PlainModel::spec_step_pl(const std::vector<int32_t>& stop, int64_t limit, i
     drafts_.clear();
     dprob_.clear();
     draft_dists_.clear();
+    ext_draft_dists_.clear();
     if (cur_pos_ >= opt_.max_cells) { observe(); return true; }
     if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) (n + 1) * (size_t) spec_.n_embd * 4, cs_)) {
         err = std::string("plain model: the MTP layer's input: ") + strata::gpu::last_error();
