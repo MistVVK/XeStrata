@@ -427,14 +427,23 @@ std::string svm_notice_release() {
 // the GPU driver's own cache does not spare that.  GLM-5.3-Flash on the B70 (2026-10-19): a 1K-token prompt took 54.7 s
 // (17 s of it the first use of the q8_1 kernels' module) and the first decode tokens 7.6 s; from the cache 27.4 s and
 // 0.19 s, the model loaded in 1.3 s instead of 11.8.  The cache's keys hold the device, the driver's version and the
-// build options, so a new driver builds anew.
+// build options, so a new driver builds anew.  Cap the cache at 2 GiB unless the user set SYCL_CACHE_MAX_SIZE
+// (intel/llvm v7.2.1 takes bytes and defaults to 0 / unbounded, letting ~/.cache/libsycl_cache grow past 16 GiB).
 static void sycl_code_cache() {
-    if (std::getenv("SYCL_CACHE_PERSISTENT") != nullptr) return;
+    if (std::getenv("SYCL_CACHE_PERSISTENT") == nullptr) {
 #if defined(_WIN32)
-    _putenv_s("SYCL_CACHE_PERSISTENT", "1");
+        _putenv_s("SYCL_CACHE_PERSISTENT", "1");
 #else
-    setenv("SYCL_CACHE_PERSISTENT", "1", 0);
+        setenv("SYCL_CACHE_PERSISTENT", "1", 0);
 #endif
+    }
+    if (std::getenv("SYCL_CACHE_MAX_SIZE") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("SYCL_CACHE_MAX_SIZE", "2147483648");
+#else
+        setenv("SYCL_CACHE_MAX_SIZE", "2147483648", 0);
+#endif
+    }
 }
 
 // The HIP runtime's hardware queues a process takes (GPU_MAX_HW_QUEUES, ROCclr's; 4 by default), 2 unless the user
