@@ -10479,6 +10479,7 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 && use_mtp ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+        conversations.enable_default_lock((uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20);
         // a layer split parks every GPU's session (its layers), each copied on its own device
         std::vector<strata::core::ConversationStage> conv_stages;
         if (multi_gpu) {
@@ -10829,11 +10830,11 @@ int main(int argc, char** argv) {
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held, disk.enabled() ? &evicted : nullptr);
                 std::fprintf(stderr, "xestrata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu "
-                                     "bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
+                                     "bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu locked_bytes=%zu\n",
                              stored ? "parked" : "skipped", src.ids.size(), src.what,
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes,
-                             reused_bytes);
+                             reused_bytes, conversations.locked_bytes());
                 save_evicted();
             } catch (const std::bad_alloc&) {
                 evicted.clear();
@@ -15600,8 +15601,9 @@ int main(int argc, char** argv) {
                 save_evicted();
                 if (stored)
                     std::fprintf(stderr, "xestrata serve: conversation cache: protected head %lld tokens (%zu MiB); "
-                                         "parked=%zu bytes=%zu\n",
-                                 (long long) L, hbytes >> 20, conversations.size(), conversations.bytes());
+                                         "parked=%zu bytes=%zu locked_bytes=%zu\n",
+                                 (long long) L, hbytes >> 20, conversations.size(), conversations.bytes(),
+                                 conversations.locked_bytes());
             };
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
             if (pin_at >= 0) cuts.push_back(pin_at);
