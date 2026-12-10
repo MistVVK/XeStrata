@@ -1659,7 +1659,7 @@
   },
   "MAX_ALLOC_MIB": {
    "reads": [
-    "src/core/device.cpp:1442"
+    "src/core/device.cpp:1444"
    ]
   },
   "MAX_BODY_MIB": {
@@ -2507,7 +2507,7 @@
   },
   "PRELOAD_KERNELS": {
    "reads": [
-    "src/core/device.cpp:1048"
+    "src/core/device.cpp:1050"
    ]
   },
   "PROBE_REPEAT": {
@@ -3275,7 +3275,7 @@
   },
   "TRACE": {
    "reads": [
-    "src/core/device.cpp:1083",
+    "src/core/device.cpp:1085",
     "src/prefill/gemm.cpp:390",
     "src/prefill/gemm.cpp:466",
     "src/prefill/prefill.cpp:3572",
@@ -3401,7 +3401,7 @@
   },
   "UMA_HEADROOM_GIB": {
    "reads": [
-    "src/core/device.cpp:1603"
+    "src/core/device.cpp:1605"
    ]
   },
   "UNBUFFERED_LOAD": {
@@ -3496,7 +3496,7 @@
   "VRAM_LIMIT_MIB": {
    "reads": [
     "serve/server.py:4834",
-    "src/core/device.cpp:1438"
+    "src/core/device.cpp:1440"
    ]
   },
   "VRAM_LOG": {

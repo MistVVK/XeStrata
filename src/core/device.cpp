@@ -1043,9 +1043,11 @@ sycl::queue& Runtime::stream(void* stream) {
     return *q;
 }
 
+// Opt-in only (XESTRATA_PRELOAD_KERNELS=1): building every kernel ID eagerly defeats per-kernel SPIR-V splitting
+// and triggers minutes of single-threaded IGC JIT on unused kernel shapes when the on-disk cache misses.
 void Runtime::preload_kernels() {
     if (preload_.joinable()) return;
-    if (const char* v = strata::env_get("PRELOAD_KERNELS"); v != nullptr && std::strtol(v, nullptr, 10) == 0) return;
+    if (const char* v = strata::env_get("PRELOAD_KERNELS"); v == nullptr || std::strtol(v, nullptr, 10) == 0) return;
     preload_ = std::thread([this] {
         int built = 0, skipped = 0;
         for (const sycl::kernel_id& id : sycl::get_kernel_ids()) {
