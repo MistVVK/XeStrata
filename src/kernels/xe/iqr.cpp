@@ -50,6 +50,104 @@ void finish_launch(void* stream, const sycl::event& e, const char* what) {
 // 1. Fused fwht128 + int8 activation quantization kernels
 // ============================================================================
 
+template<int IN_FMT, int B>
+struct HadQuantV2Kernel {
+    static constexpr int kWg = 128;
+    const void* x;
+    int64_t ldx;
+    const float* smooth_inv;
+    const uint8_t* sign_u8;
+    int8_t* q;
+    float* s;
+    int M, K;
+    float inv_sqrt_b;
+    sycl::local_accessor<float, 1> smem;
+
+    [[sycl::reqd_work_group_size(kWg)]]
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr float kInv127 = 1.0f / 127.0f;
+        const auto grp = it.get_group();
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int64_t gid = static_cast<int64_t>(it.get_group(0));
+        const int ngrp = K / kBlockK;
+
+        auto load_el = [&](int m, int col) -> float {
+            const size_t off = static_cast<size_t>(m) * static_cast<size_t>(ldx) + static_cast<size_t>(col);
+            if constexpr (IN_FMT == 1) {
+                return dev_f32_from_bf16(static_cast<const uint16_t*>(x)[off]);
+            } else if constexpr (IN_FMT == 2) {
+                return static_cast<float>(reinterpret_cast<const sycl::half*>(x)[off]);
+            } else {
+                return static_cast<const float*>(x)[off];
+            }
+        };
+
+        if constexpr (B == 0) {
+            const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(ngrp);
+            if (gid >= total) return;
+            const int m = static_cast<int>(gid / ngrp);
+            const int g = static_cast<int>(gid - static_cast<int64_t>(m) * ngrp);
+            const int col = g * kBlockK + lid;
+            const float val = load_el(m, col);
+            const float amax = sycl::reduce_over_group(grp, sycl::fabs(val), sycl::maximum<float>());
+            const float sx = amax * kInv127;
+            if (lid == 0) {
+                s[static_cast<size_t>(m) * static_cast<size_t>(ngrp) + static_cast<size_t>(g)] =
+                    (sx == 0.0f) ? 0.0f : sx;
+            }
+            const int8_t qv = (sx == 0.0f) ? int8_t{0} : dev_quant_i8(val / sx);
+            q[static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(col)] = qv;
+        } else {
+            const int nblk = K / B;
+            const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(nblk);
+            if (gid >= total) return;
+            const int m = static_cast<int>(gid / nblk);
+            const int blk = static_cast<int>(gid - static_cast<int64_t>(m) * nblk);
+            const int bbase = blk * B;
+            constexpr int kReps = B / kWg;
+#pragma unroll
+            for (int r = 0; r < kReps; ++r) {
+                const int idx = r * kWg + lid;
+                const int col = bbase + idx;
+                float v = load_el(m, col);
+                if (smooth_inv != nullptr) v = v * smooth_inv[col];
+                if (sign_u8 != nullptr) {
+                    const bool neg = ((sign_u8[col >> 3] >> (col & 7)) & 1u) != 0u;
+                    if (neg) v = -v;
+                }
+                smem[static_cast<size_t>(idx)] = v;
+            }
+            for (int len = 1; len < B; len <<= 1) {
+                sycl::group_barrier(grp);
+                for (int p = lid; p < B / 2; p += kWg) {
+                    const int i = (p / len) * 2 * len + (p % len);
+                    const size_t i0 = static_cast<size_t>(i);
+                    const size_t i1 = i0 + static_cast<size_t>(len);
+                    const float a = smem[i0];
+                    const float b = smem[i1];
+                    smem[i0] = a + b;
+                    smem[i1] = a - b;
+                }
+            }
+            sycl::group_barrier(grp);
+            constexpr int kGrps = B / kBlockK;
+            for (int sg_i = 0; sg_i < kGrps; ++sg_i) {
+                const int off = sg_i * kBlockK + lid;
+                const float val = smem[static_cast<size_t>(off)] * inv_sqrt_b;
+                const float amax = sycl::reduce_over_group(grp, sycl::fabs(val), sycl::maximum<float>());
+                const float sx = amax * kInv127;
+                const int g = blk * kGrps + sg_i;
+                if (lid == 0) {
+                    s[static_cast<size_t>(m) * static_cast<size_t>(ngrp) + static_cast<size_t>(g)] =
+                        (sx == 0.0f) ? 0.0f : sx;
+                }
+                const int8_t qv = (sx == 0.0f) ? int8_t{0} : dev_quant_i8(val / sx);
+                q[static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(bbase + off)] = qv;
+            }
+        }
+    }
+};
+
 template<int SG, int IN_FMT, bool G256>
 struct HadQuantGroupKernel {
     static constexpr int kWg = 64;
@@ -2447,6 +2545,40 @@ int pick_gemv_sg(const sycl::device& d) {
 }
 
 template<int IN_FMT>
+void launch_had_quant_v2(const void* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                         const uint8_t* sign_u8, int8_t* q, float* s, void* stream) {
+    if (M <= 0 || K <= 0 || (K % kBlockK) != 0 || !x || !q || !s) {
+        throw core::DeviceError("iqr::had_quant_act_v2_i8: invalid arguments");
+    }
+    if (fwht_block != 0 && fwht_block != 128 && fwht_block != 256 && fwht_block != 512) {
+        throw core::DeviceError("iqr::had_quant_act_v2_i8: unsupported fwht_block");
+    }
+    if (fwht_block > 0 && (K % fwht_block) != 0) {
+        throw core::DeviceError("iqr::had_quant_act_v2_i8: K not divisible by fwht_block");
+    }
+    auto& queue = queue_for(stream);
+    const float inv_sqrt_b = (fwht_block > 0) ? (1.0f / std::sqrt(static_cast<float>(fwht_block))) : 1.0f;
+    auto go = [&](auto b_tag) {
+        constexpr int kB = decltype(b_tag)::value;
+        using K_t = HadQuantV2Kernel<IN_FMT, kB>;
+        const size_t groups = (kB == 0) ? (static_cast<size_t>(M) * static_cast<size_t>(K / kBlockK))
+                                        : (static_cast<size_t>(M) * static_cast<size_t>(K / kB));
+        const size_t slm_len = (kB == 0) ? 1u : static_cast<size_t>(kB);
+        return queue.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> smem(sycl::range<1>(slm_len), h);
+            h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                           K_t{x, ldx, smooth_inv, sign_u8, q, s, M, K, inv_sqrt_b, smem});
+        });
+    };
+    sycl::event ev;
+    if (fwht_block == 0) ev = go(std::integral_constant<int, 0>{});
+    else if (fwht_block == 128) ev = go(std::integral_constant<int, 128>{});
+    else if (fwht_block == 256) ev = go(std::integral_constant<int, 256>{});
+    else ev = go(std::integral_constant<int, 512>{});
+    finish_launch(stream, ev, "iqr_had_quant_act_v2_i8");
+}
+
+template<int IN_FMT>
 void launch_had_quant(const void* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode, void* stream,
                       bool rotated = true) {
     if (M <= 0 || K <= 0 || (K % kBlockK) != 0) throw core::DeviceError("iqr::had_quant_act_i8: invalid shape");
@@ -2958,6 +3090,21 @@ void had_quant_act_i8_f16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* 
     launch_had_quant<2>(x, ldx, M, K, q, s, mode, stream, rotated);
 }
 
+void had_quant_act_v2_i8(const float* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                         const uint8_t* sign_u8, int8_t* q, float* s, void* stream) {
+    launch_had_quant_v2<0>(x, ldx, M, K, fwht_block, smooth_inv, sign_u8, q, s, stream);
+}
+
+void had_quant_act_v2_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                              const uint8_t* sign_u8, int8_t* q, float* s, void* stream) {
+    launch_had_quant_v2<1>(x, ldx, M, K, fwht_block, smooth_inv, sign_u8, q, s, stream);
+}
+
+void had_quant_act_v2_i8_f16(const uint16_t* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                             const uint8_t* sign_u8, int8_t* q, float* s, void* stream) {
+    launch_had_quant_v2<2>(x, ldx, M, K, fwht_block, smooth_inv, sign_u8, q, s, stream);
+}
+
 void rmsnorm_had_quant_i8(const float* x, float* residual_inout, const float* norm_w, int M, int K, float eps,
                           float wadd, int8_t* q, float* s, float* out_norm_opt, ActScaleMode mode, void* stream) {
     launch_rmsnorm_had_quant<false>(x, residual_inout, norm_w, M, K, eps, wadd, q, s, out_norm_opt, mode, stream);
@@ -3000,8 +3147,7 @@ void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, co
     }
     const int64_t ld0 = ldy0 > 0 ? ldy0 : w0.rows;
     const int64_t ld1 = ldy1 > 0 ? ldy1 : w1.rows;
-    const bool compat = (w0.cols == w1.cols) && (w0.form.rotated == w1.form.rotated) &&
-                        (w0.form.has_256_group() == w1.form.has_256_group()) && ((w0.rows % 16) == 0);
+    const bool compat = (w0.cols == w1.cols) && w0.form.same_act_contract(w1.form) && ((w0.rows % 16) == 0);
     if (compat) {
         auto& q = queue_for(stream);
         sycl::event ev;

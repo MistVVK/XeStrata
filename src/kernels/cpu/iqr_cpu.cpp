@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -383,6 +384,201 @@ void embed_lookup_impl(const WeightDev& em, const int32_t* token_ids, int M, Sto
     }
 }
 
+bool classify_v2_transform(const rad::RadEncoding& enc, int& out_fwht_block) noexcept {
+    if (enc.transform[0] == '\0') {
+        out_fwht_block = 0;
+        return true;
+    }
+    if (std::strncmp(enc.transform, "fwht128", rad::kRadEncStr) == 0) {
+        out_fwht_block = 128;
+        return true;
+    }
+    if (std::strncmp(enc.transform, "fwht256", rad::kRadEncStr) == 0) {
+        out_fwht_block = 256;
+        return true;
+    }
+    if (std::strncmp(enc.transform, "fwht512", rad::kRadEncStr) == 0) {
+        out_fwht_block = 512;
+        return true;
+    }
+    return false;
+}
+
+bool classify_v2_scale_tail(const rad::RadEncoding& enc, int32_t first_idx, ScaleKind& out) noexcept {
+    if (first_idx < 0 || first_idx >= enc.n_planes) return false;
+    const int32_t rem = enc.n_planes - first_idx;
+    const rad::RadEncPlane& sc = enc.plane[first_idx];
+    if (std::strncmp(sc.role, "scale", rad::kRadEncStr) != 0 || sc.kind != rad::kRadPlaneTiled ||
+        sc.extent[0] != 0 || sc.extent[1] != 0) {
+        return false;
+    }
+    if (rem == 1) {
+        if (sc.dtype == rad::kRadF32 && sc.block[0] == 1 && sc.block[1] == 0) {
+            out = ScaleKind::RowF32;
+            return true;
+        }
+        if (sc.dtype == rad::kRadBf16 && sc.block[0] == 1 && sc.block[1] == kBlockK) {
+            out = ScaleKind::Bf16Group128;
+            return true;
+        }
+        return false;
+    }
+    if (rem == 2) {
+        const rad::RadEncPlane& s2 = enc.plane[first_idx + 1];
+        if (sc.dtype == rad::kRadF8E4m3 && sc.block[0] == 1 && sc.block[1] == kBlockK &&
+            std::strncmp(s2.role, "scale.1", rad::kRadEncStr) == 0 && s2.kind == rad::kRadPlaneTiled &&
+            s2.dtype == rad::kRadF32 && s2.block[0] == 1 && s2.block[1] == 0 && s2.extent[0] == 0 &&
+            s2.extent[1] == 0) {
+            out = ScaleKind::E4m3Group128RowF32;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool classify_encoding_mix_v2(const rad::RadEncoding& enc, Form& out_form, std::string* err) noexcept {
+    out_form = Form{};
+    out_form.family = rad::ContainerFamily::MixV2;
+    out_form.g = 1;
+
+    int fwht_block = 0;
+    if (!classify_v2_transform(enc, fwht_block)) {
+        set_err(err, "iqr v2: unsupported transform (expected empty, fwht128, fwht256, or fwht512)");
+        return false;
+    }
+    out_form.fwht_block = fwht_block;
+    out_form.rotated = (fwht_block > 0);
+
+    if (enc.n_planes < 2) {
+        set_err(err, "iqr v2: missing codes or scale plane");
+        return false;
+    }
+    if (rad::rad_enc_plane(enc, "scale.col") != nullptr || rad::rad_enc_plane(enc, "trellis.mad") != nullptr ||
+        rad::rad_enc_plane(enc, "zero") != nullptr || rad::rad_enc_plane(enc, "table") != nullptr) {
+        set_err(err, "iqr v2: forbidden plane role");
+        return false;
+    }
+
+    const rad::RadEncPlane& cp = enc.plane[0];
+    if (std::strncmp(cp.role, "codes", rad::kRadEncStr) != 0 || cp.kind != rad::kRadPlaneTiled ||
+        cp.extent[0] != 0 || cp.extent[1] != 0) {
+        set_err(err, "iqr v2: invalid codes plane");
+        return false;
+    }
+
+    if (rad::rad_enc_is(enc, "i8")) {
+        if (cp.dtype != rad::kRadI8 || cp.block[0] != 1 || cp.block[1] != 1) {
+            set_err(err, "iqr v2: i8 codes must be tiled i8(1,1)");
+            return false;
+        }
+        ScaleKind sc = ScaleKind::Bf16Group128;
+        if (!classify_v2_scale_tail(enc, 1, sc) || sc != ScaleKind::Bf16Group128) {
+            set_err(err, "iqr v2: i8 weights require bf16(1,128) scale plane");
+            return false;
+        }
+        out_form.kind = Kind::SignedI8;
+        out_form.scale = sc;
+        out_form.bits = 8;
+        out_form.state_bits = 0;
+        out_form.run_rows = 0;
+        return true;
+    }
+
+    if (rad::rad_enc_is(enc, "mix.mad1")) {
+        if (!out_form.rotated) {
+            set_err(err, "iqr v2: mix.mad1 requires fwht128/256/512 transform");
+            return false;
+        }
+        const int b = unsigned_bits(cp.dtype);
+        if (b < 2 || b > 6 || cp.block[0] != 1 || cp.block[1] != 1) {
+            set_err(err, "iqr v2: mix.mad1 codes must be u2..u6(1,1)");
+            return false;
+        }
+        if (enc.n_planes < 3) {
+            set_err(err, "iqr v2: mix.mad1 missing trellis.madg or scale plane");
+            return false;
+        }
+        const rad::RadEncPlane& mp = enc.plane[1];
+        if (std::strncmp(mp.role, "trellis.madg", rad::kRadEncStr) != 0 || mp.kind != rad::kRadPlaneTable ||
+            mp.dtype != rad::kRadU32 || mp.extent[0] != 1 || mp.extent[1] != 2) {
+            set_err(err, "iqr v2: invalid trellis.madg plane for mix.mad1");
+            return false;
+        }
+        const int run_rows = static_cast<int>(mp.block[0]);
+        const int L = static_cast<int>(mp.block[1]);
+        const int lrun = log2_exact(run_rows);
+        if (lrun < 4 || run_rows > 256 || L <= b || L > 16 || b * run_rows < L) {
+            set_err(err, "iqr v2: unsupported mix.mad1 trellis parameters");
+            return false;
+        }
+        if (trellis_span(L, b) > kTileRows) {
+            set_err(err, "iqr v2: mix.mad1 trellis span exceeds 16-row tile");
+            return false;
+        }
+        ScaleKind sc = ScaleKind::RowF32;
+        if (!classify_v2_scale_tail(enc, 2, sc)) {
+            set_err(err, "iqr v2: unsupported scale plane configuration for mix.mad1");
+            return false;
+        }
+        out_form.kind = Kind::TrellisMad;
+        out_form.scale = sc;
+        out_form.bits = b;
+        out_form.state_bits = L;
+        out_form.run_rows = run_rows;
+        return true;
+    }
+
+    if (rad::rad_enc_is(enc, "trellis")) {
+        if (!out_form.rotated) {
+            set_err(err, "iqr v2: trellis LUT requires fwht128/256/512 transform");
+            return false;
+        }
+        const int b = unsigned_bits(cp.dtype);
+        if (b < 2 || b > 4 || cp.block[0] != 1 || cp.block[1] != 1) {
+            set_err(err, "iqr v2: trellis LUT codes must be u2..u4(1,1)");
+            return false;
+        }
+        if (enc.n_planes < 3) {
+            set_err(err, "iqr v2: trellis LUT missing table or scale plane");
+            return false;
+        }
+        const rad::RadEncPlane& tp = enc.plane[1];
+        const int L = log2_exact(tp.extent[0]);
+        const int run_rows = static_cast<int>(tp.block[0]);
+        const int lrun = log2_exact(run_rows);
+        if (std::strncmp(tp.role, "trellis", rad::kRadEncStr) != 0 || tp.kind != rad::kRadPlaneTable ||
+            tp.dtype != rad::kRadI8 || tp.extent[1] != 1 || tp.block[1] != 1 || L <= b || L > 12 || lrun < 4 ||
+            run_rows > 256 || b * run_rows < L) {
+            set_err(err, "iqr v2: invalid trellis LUT plane parameters");
+            return false;
+        }
+        if (trellis_span(L, b) > kTileRows) {
+            set_err(err, "iqr v2: trellis LUT span exceeds 16-row tile");
+            return false;
+        }
+        ScaleKind sc = ScaleKind::RowF32;
+        if (!classify_v2_scale_tail(enc, 2, sc)) {
+            set_err(err, "iqr v2: unsupported scale plane configuration for trellis LUT");
+            return false;
+        }
+        out_form.kind = Kind::TrellisLut;
+        out_form.scale = sc;
+        out_form.bits = b;
+        out_form.state_bits = L;
+        out_form.run_rows = run_rows;
+        return true;
+    }
+
+    if (rad::rad_enc_is(enc, "mix.madg")) {
+        set_err(err, "iqr v2: mix.madg is not yet supported in Phase 1");
+        return false;
+    }
+
+    set_err(err, "iqr v2: unsupported encoding scheme");
+    return false;
+}
+
 }  // namespace
 
 size_t logits_vocab_scratch_bytes(int M, int K) noexcept {
@@ -392,14 +588,21 @@ size_t logits_vocab_scratch_bytes(int M, int K) noexcept {
     return 2u * x_bytes + s_bytes;
 }
 
-bool classify_encoding(const rad::RadEncoding& enc, Form& out_form, std::string* err) noexcept {
+bool classify_encoding(const rad::RadEncoding& enc, Form& out_form, rad::ContainerFamily family,
+                       std::string* err) noexcept {
+    if (family == rad::ContainerFamily::MixV2) {
+        return classify_encoding_mix_v2(enc, out_form, err);
+    }
     out_form = Form{};
+    out_form.family = family;
+    out_form.g = 1;
     const int64_t fwht = rad::rad_enc_fwht(enc);
     if (fwht != 0 && fwht != kBlockK) {
         set_err(err, "iqr: only unrotated or fwht128 transforms are supported");
         return false;
     }
     out_form.rotated = (fwht == kBlockK);
+    out_form.fwht_block = out_form.rotated ? kBlockK : 0;
 
     const rad::RadEncPlane& cp = enc.plane[0];
     if (std::strncmp(cp.role, "codes", rad::kRadEncStr) != 0 || cp.kind != rad::kRadPlaneTiled || cp.block[0] != 1 ||
@@ -546,7 +749,7 @@ bool extract_canonical_planes(const rad::RadReader& reader, const rad::RadFileEn
                               int& out_rows, int& out_cols, CanonicalPlanes& out_planes, std::string* err) {
     out_planes = CanonicalPlanes{};
     const rad::RadEncoding& enc = reader.encoding(entry);
-    if (!classify_encoding(enc, out_form, err)) return false;
+    if (!classify_encoding(enc, out_form, reader.family(), err)) return false;
 
     int64_t r64 = 0, c64 = 0;
     rad::rad_enc_view(entry.rank, entry.shape, r64, c64);
@@ -605,6 +808,12 @@ bool extract_canonical_planes(const rad::RadReader& reader, const rad::RadFileEn
         std::memcpy(ab, mg, sizeof(ab));
         out_form.mad_a = ab[0];
         out_form.mad_b = ab[1];
+        if (out_form.is_mix_v2() && out_form.kind == Kind::TrellisMad && out_form.g == 1) {
+            if (out_form.mad_a != kDefaultMadA || out_form.mad_b != kDefaultMadB) {
+                set_err(err, "iqr v2: mix.mad1 requires default (A, B) constants");
+                return false;
+            }
+        }
     }
     if (const uint8_t* zp = reader.find_plane(entry, "zero", &p, &ep)) {
         out_planes.zero = zp;
@@ -632,6 +841,16 @@ bool repack_weight(const Form& f, int rows, int cols, const CanonicalPlanes& src
     if (f.scale == ScaleKind::U8Group256RowBf16 && (cols % 256) != 0) {
         set_err(err, "iqr repack: group=256 requires cols % 256 == 0");
         return false;
+    }
+    if (f.is_mix_v2()) {
+        if (f.fwht_block > 0 && (cols % f.fwht_block) != 0) {
+            set_err(err, "iqr v2 repack: cols must be divisible by fwht_block");
+            return false;
+        }
+        if (f.kind == Kind::SignedI8 && (rows % kTileRows) != 0) {
+            set_err(err, "iqr v2 repack: quantized weight rows must be a multiple of 16");
+            return false;
+        }
     }
 
     const size_t need_codes = repacked_codes_bytes(f, rows, cols);
@@ -663,6 +882,15 @@ bool repack_weight(const Form& f, int rows, int cols, const CanonicalPlanes& src
         if (src.codes_bytes < nbytes) {
             set_err(err, "iqr repack: i8 codes buffer too short");
             return false;
+        }
+        if (f.is_mix_v2()) {
+            const auto* qsrc = reinterpret_cast<const int8_t*>(src.codes);
+            for (size_t i = 0; i < nbytes; ++i) {
+                if (qsrc[i] == -128) {
+                    set_err(err, "iqr v2 repack: i8 codes must lie in [-127, 127]");
+                    return false;
+                }
+            }
         }
         std::memcpy(dst_codes, src.codes, nbytes);
     } else {
@@ -728,6 +956,16 @@ bool repack_weight(const Form& f, int rows, int cols, const CanonicalPlanes& src
             set_err(err, "iqr repack: RowF32 scale buffer too short");
             return false;
         }
+        if (f.is_mix_v2()) {
+            const auto* rs = reinterpret_cast<const float*>(src.scale);
+            for (int r = 0; r < rows; ++r) {
+                const float v = rs[r];
+                if (!std::isfinite(v) || v < 0.0f || !std::isfinite(127.0f * v)) {
+                    set_err(err, "iqr v2 repack: RowF32 scale must be finite, nonnegative, and 127*s finite");
+                    return false;
+                }
+            }
+        }
         std::memcpy(dst_scale, src.scale, static_cast<size_t>(rows) * sizeof(float));
         if (dst_scale2 && need_scale2 > 0) {
             auto* cf = reinterpret_cast<float*>(dst_scale2);
@@ -740,6 +978,17 @@ bool repack_weight(const Form& f, int rows, int cols, const CanonicalPlanes& src
         if (src.scale_bytes < nbytes) {
             set_err(err, "iqr repack: bf16 scale buffer too short");
             return false;
+        }
+        if (f.is_mix_v2()) {
+            const auto* s_in = reinterpret_cast<const uint16_t*>(src.scale);
+            const size_t n_el = static_cast<size_t>(rows) * static_cast<size_t>(nkb);
+            for (size_t i = 0; i < n_el; ++i) {
+                const float sw = f32_from_bf16(s_in[i]);
+                if (!std::isfinite(sw) || sw < 0.0f || !std::isfinite(127.0f * sw)) {
+                    set_err(err, "iqr v2 repack: bf16 scale must be finite, nonnegative, and 127*s finite");
+                    return false;
+                }
+            }
         }
         if (f.kind == Kind::SignedI8) {
             std::memcpy(dst_scale, src.scale, nbytes);
@@ -759,6 +1008,32 @@ bool repack_weight(const Form& f, int rows, int cols, const CanonicalPlanes& src
             set_err(err, "iqr repack: e4m3 scale or scale.1 missing");
             return false;
         }
+        const int n2 = (f.scale == ScaleKind::E4m3Group128RowF32) ? rows : 1;
+        if (f.is_mix_v2()) {
+            if (src.scale2_is_bf16 || src.scale2_bytes < static_cast<size_t>(n2) * sizeof(float)) {
+                set_err(err, "iqr v2 repack: e4m3 scale.1 must be f32[N]");
+                return false;
+            }
+            for (int r = 0; r < rows; ++r) {
+                const float row_s = load_scale2_f32(src.scale2, false, (f.scale == ScaleKind::E4m3Group128RowF32) ? r : 0);
+                if (!std::isfinite(row_s) || row_s < 0.0f) {
+                    set_err(err, "iqr v2 repack: e4m3 row scale must be finite and nonnegative");
+                    return false;
+                }
+                for (int kb = 0; kb < nkb; ++kb) {
+                    const uint8_t eb = src.scale[static_cast<size_t>(r) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)];
+                    if ((eb & 0x80u) != 0u || eb == 0x7Fu) {
+                        set_err(err, "iqr v2 repack: e4m3 byte must be unsigned non-NaN (0x00..0x7E)");
+                        return false;
+                    }
+                    const float eff = f32_from_bf16(bf16_from_f32(row_s * f32_from_fp8_e4m3(eb)));
+                    if (!std::isfinite(eff) || eff < 0.0f || !std::isfinite(127.0f * eff)) {
+                        set_err(err, "iqr v2 repack: effective e4m3 scale overflows or is non-finite");
+                        return false;
+                    }
+                }
+            }
+        }
         for (int r = 0; r < rows; ++r) {
             for (int kb = 0; kb < nkb; ++kb) {
                 dst_scale[tile_major_index(r, kb, nkb)] =
@@ -767,7 +1042,6 @@ bool repack_weight(const Form& f, int rows, int cols, const CanonicalPlanes& src
         }
         if (dst_scale2) {
             auto* s2 = reinterpret_cast<float*>(dst_scale2);
-            const int n2 = (f.scale == ScaleKind::E4m3Group128RowF32) ? rows : 1;
             for (int r = 0; r < n2; ++r) s2[r] = load_scale2_f32(src.scale2, src.scale2_is_bf16, r);
         }
     } else if (f.scale == ScaleKind::U8Group256RowBf16) {
@@ -800,6 +1074,25 @@ bool repack_weight(const Form& f, int rows, int cols, const CanonicalPlanes& src
         if (!src.table || src.table_entries == 0) {
             set_err(err, "iqr repack: missing codebook table");
             return false;
+        }
+        if (f.is_mix_v2() && f.kind == Kind::TrellisLut) {
+            const size_t states = size_t{1} << static_cast<unsigned>(f.state_bits);
+            if (src.table_entries < states) {
+                set_err(err, "iqr v2 repack: trellis LUT table shorter than 2^L");
+                return false;
+            }
+            bool any_nonzero = false;
+            for (size_t st = 0; st < states; ++st) {
+                if (src.table[st] == -128) {
+                    set_err(err, "iqr v2 repack: trellis LUT entries must lie in [-127, 127]");
+                    return false;
+                }
+                if (src.table[st] != 0) any_nonzero = true;
+            }
+            if (!any_nonzero) {
+                set_err(err, "iqr v2 repack: trellis LUT cannot be all-zero");
+                return false;
+            }
         }
         const size_t copy_n = std::min(src.table_entries, need_aux);
         std::memcpy(dst_aux, src.table, copy_n);
@@ -1127,6 +1420,123 @@ void fwht128_inplace(float* x) noexcept {
                 x[i + j + h] = a - b;
             }
         }
+    }
+}
+
+void fwht_inplace(float* x, int B) noexcept {
+    for (int h = 1; h < B; h <<= 1) {
+        for (int i = 0; i < B; i += 2 * h) {
+            for (int j = 0; j < h; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + h];
+                x[i + j] = a + b;
+                x[i + j + h] = a - b;
+            }
+        }
+    }
+}
+
+namespace {
+
+template<typename LoadFn>
+void had_quant_row_v2_impl(LoadFn load_fn, int K, int fwht_block, const float* smooth_inv, const uint8_t* sign_u8,
+                           int8_t* q_row, float* s_row) {
+    constexpr float kInv127 = 1.0f / 127.0f;
+    if (fwht_block != 0 && fwht_block != 128 && fwht_block != 256 && fwht_block != 512) {
+        throw std::invalid_argument("iqr::cpu::had_quant_act_v2_i8: unsupported fwht_block");
+    }
+    if (K <= 0 || (K % kBlockK) != 0 || (fwht_block > 0 && (K % fwht_block) != 0)) {
+        throw std::invalid_argument("iqr::cpu::had_quant_act_v2_i8: invalid K for fwht_block");
+    }
+    if (fwht_block == 0) {
+        const int ngrp = K / kBlockK;
+        float buf[kBlockK];
+        for (int g = 0; g < ngrp; ++g) {
+            const int base = g * kBlockK;
+            float amax = 0.0f;
+            for (int i = 0; i < kBlockK; ++i) {
+                const float v = load_fn(base + i);
+                if (!std::isfinite(v)) throw std::runtime_error("iqr::cpu::had_quant_act_v2_i8: non-finite input");
+                buf[i] = v;
+                amax = std::max(amax, std::fabs(v));
+            }
+            const float sx = amax * kInv127;
+            if (sx == 0.0f) {
+                s_row[g] = 0.0f;
+                for (int i = 0; i < kBlockK; ++i) q_row[base + i] = 0;
+            } else {
+                s_row[g] = sx;
+                for (int i = 0; i < kBlockK; ++i) q_row[base + i] = quant_i8_rne(buf[i] / sx);
+            }
+        }
+        return;
+    }
+
+    const float inv_sqrt_b = 1.0f / std::sqrt(static_cast<float>(fwht_block));
+    const int nblk = K / fwht_block;
+    const int grps_per_blk = fwht_block / kBlockK;
+    float buf[512];
+    for (int blk = 0; blk < nblk; ++blk) {
+        const int bbase = blk * fwht_block;
+        for (int i = 0; i < fwht_block; ++i) {
+            const int col = bbase + i;
+            float v = load_fn(col);
+            if (!std::isfinite(v)) throw std::runtime_error("iqr::cpu::had_quant_act_v2_i8: non-finite input");
+            if (smooth_inv != nullptr) v = v * smooth_inv[col];
+            if (sign_u8 != nullptr) {
+                const bool neg = ((sign_u8[col >> 3] >> (col & 7)) & 1u) != 0u;
+                if (neg) v = -v;
+            }
+            buf[i] = v;
+        }
+        fwht_inplace(buf, fwht_block);
+        for (int i = 0; i < fwht_block; ++i) {
+            buf[i] = buf[i] * inv_sqrt_b;
+            if (!std::isfinite(buf[i])) {
+                throw std::runtime_error("iqr::cpu::had_quant_act_v2_i8: non-finite transform output");
+            }
+        }
+        for (int sg = 0; sg < grps_per_blk; ++sg) {
+            const int g = blk * grps_per_blk + sg;
+            const int off = sg * kBlockK;
+            const int col0 = bbase + off;
+            float amax = 0.0f;
+            for (int i = 0; i < kBlockK; ++i) amax = std::max(amax, std::fabs(buf[off + i]));
+            const float sx = amax * kInv127;
+            if (sx == 0.0f) {
+                s_row[g] = 0.0f;
+                for (int i = 0; i < kBlockK; ++i) q_row[col0 + i] = 0;
+            } else {
+                s_row[g] = sx;
+                for (int i = 0; i < kBlockK; ++i) q_row[col0 + i] = quant_i8_rne(buf[off + i] / sx);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void had_quant_act_v2_i8(const float* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                         const uint8_t* sign_u8, int8_t* q, float* s) {
+    if (M <= 0) return;
+    const int ngrp = K / kBlockK;
+    for (int m = 0; m < M; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(ldx);
+        had_quant_row_v2_impl([&](int i) { return xr[i]; }, K, fwht_block, smooth_inv, sign_u8,
+                              q + static_cast<size_t>(m) * static_cast<size_t>(K),
+                              s + static_cast<size_t>(m) * static_cast<size_t>(ngrp));
+    }
+}
+
+void had_quant_act_v2_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                              const uint8_t* sign_u8, int8_t* q, float* s) {
+    if (M <= 0) return;
+    const int ngrp = K / kBlockK;
+    for (int m = 0; m < M; ++m) {
+        const uint16_t* xr = x + static_cast<size_t>(m) * static_cast<size_t>(ldx);
+        had_quant_row_v2_impl([&](int i) { return f32_from_bf16(xr[i]); }, K, fwht_block, smooth_inv, sign_u8,
+                              q + static_cast<size_t>(m) * static_cast<size_t>(K),
+                              s + static_cast<size_t>(m) * static_cast<size_t>(ngrp));
     }
 }
 
@@ -4778,6 +5188,29 @@ void gemm_rows(const WeightDev& w, const int8_t* xq, const float* xs, int M, int
 
 void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, bool add) {
     gemm_rows(w, xq, xs, M, 0, w.rows, y, ldy, add);
+}
+
+void dot_group128_s32(const WeightDev& w, const int8_t* xq, int M, int32_t* out_s32) {
+    if (M <= 0 || w.rows <= 0 || w.cols <= 0 || (w.cols % kBlockK) != 0 || !xq || !out_s32) return;
+    const int nkb = w.cols / kBlockK;
+    std::vector<int8_t> wrow(static_cast<size_t>(w.cols));
+    for (int r = 0; r < w.rows; ++r) {
+        dequant_row_i8(w, r, wrow.data());
+        for (int m = 0; m < M; ++m) {
+            const int8_t* xr = xq + static_cast<size_t>(m) * static_cast<size_t>(w.cols);
+            int32_t* dst = out_s32 + (static_cast<size_t>(m) * static_cast<size_t>(w.rows) + static_cast<size_t>(r)) *
+                                         static_cast<size_t>(nkb);
+            for (int kb = 0; kb < nkb; ++kb) {
+                int32_t acc = 0;
+                const int k0 = kb * kBlockK;
+                for (int i = 0; i < kBlockK; ++i) {
+                    const size_t k = static_cast<size_t>(k0) + static_cast<size_t>(i);
+                    acc += static_cast<int32_t>(wrow[k]) * static_cast<int32_t>(xr[k]);
+                }
+                dst[kb] = acc;
+            }
+        }
+    }
 }
 
 void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y, int64_t ldy) {

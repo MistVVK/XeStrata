@@ -64,8 +64,20 @@ struct Form {
     bool rotated = true;
     uint32_t mad_a = kDefaultMadA;
     uint32_t mad_b = kDefaultMadB;
+    rad::ContainerFamily family = rad::ContainerFamily::RadV2;
+    int fwht_block = 0;   ///< 0=unrotated, 128/256/512 for rotated (v1 uses 128 when rotated)
+    int g = 1;            ///< 1 for mad1/trellis/i8, 2 or 4 for MIX2 v2 mix.madg
+    uint64_t xform_id = 0;
 
     constexpr bool has_256_group() const noexcept { return scale == ScaleKind::U8Group256RowBf16; }
+    constexpr bool is_mix_v2() const noexcept { return family == rad::ContainerFamily::MixV2; }
+    constexpr bool same_act_contract(const Form& o) const noexcept {
+        if (is_mix_v2() != o.is_mix_v2()) return false;
+        if (is_mix_v2()) {
+            return fwht_block == o.fwht_block && xform_id == o.xform_id;
+        }
+        return rotated == o.rotated && has_256_group() == o.has_256_group();
+    }
 };
 
 constexpr bool is_trellis(Kind k) noexcept { return k == Kind::TrellisMad || k == Kind::TrellisLut; }
@@ -197,8 +209,13 @@ struct CanonicalPlanes {
     int zero_bits = 8;
 };
 
-/// Classify a .rad encoding descriptor into an iqr::Form. Returns false if unsupported by IQR kernels.
-bool classify_encoding(const rad::RadEncoding& enc, Form& out_form, std::string* err = nullptr) noexcept;
+/// Classify a .rad/.mix encoding descriptor into an iqr::Form for the given container family.
+bool classify_encoding(const rad::RadEncoding& enc, Form& out_form, rad::ContainerFamily family,
+                       std::string* err = nullptr) noexcept;
+/// Legacy overload defaulting to RadV2 (for callers without a container family).
+inline bool classify_encoding(const rad::RadEncoding& enc, Form& out_form, std::string* err = nullptr) noexcept {
+    return classify_encoding(enc, out_form, rad::ContainerFamily::RadV2, err);
+}
 
 /// Extract Form, 2D shape [rows, cols], and canonical plane pointers from a mapped .rad entry.
 bool extract_canonical_planes(const rad::RadReader& reader, const rad::RadFileEntry& entry, Form& out_form,
@@ -230,6 +247,8 @@ struct WeightDev {
     const void* scale2 = nullptr;   ///< RowF32: optional float[K/128] col_factor; E4m3: float*; U8Group256: uint16_t*
     const int8_t* lut = nullptr;    ///< TrellisLut: int8[1<<L]; ScalarTable: int8[256]
     const uint8_t* zeros = nullptr; ///< Zero: tile-major u8[N, K/128]
+    const float* xform_smooth_inv = nullptr;  ///< MIX2 v2: [cols] FP32 1/smooth (device or host matching codes)
+    const uint8_t* xform_sign = nullptr;      ///< MIX2 v2: [cols/8] LSB-first sign bitmask
 
     constexpr int N() const noexcept { return rows; }
     constexpr int K() const noexcept { return cols; }
@@ -267,6 +286,17 @@ void had_quant_act_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int8_t*
                            void* stream);
 void had_quant_act_i8_f16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
                           void* stream, bool rotated = true);
+
+/// MIX2 v2 activation transform + ActScaleMode::Group128 A8 quantization (B in {0, 128, 256, 512}).
+/// When B > 0: applies `x * smooth_inv[col]` -> LSB-first `sign_u8` flip -> ascending-stride FWHT B -> `* (1/sqrt(B))`
+/// -> per-128-K group A8 (`sx = amax * (1/127)`, `sx==0` emits `+0.0f` and `q=0`, `q = clamp(rne(v / sx), -127, 127)`).
+/// When B == 0: skips transform and applies exact v2 Group128 A8 quantization directly.
+void had_quant_act_v2_i8(const float* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                         const uint8_t* sign_u8, int8_t* q, float* s, void* stream);
+void had_quant_act_v2_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                              const uint8_t* sign_u8, int8_t* q, float* s, void* stream);
+void had_quant_act_v2_i8_f16(const uint16_t* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                             const uint8_t* sign_u8, int8_t* q, float* s, void* stream);
 
 /// Fused (optional residual add) + RMSNorm((w + wadd)) + fwht128 + int8 activation quantization.
 void rmsnorm_had_quant_i8(const float* x, float* residual_inout, const float* norm_w, int M, int K, float eps,
@@ -349,11 +379,20 @@ void embed_lookup_bf16(const WeightDev& embed_canonical, const int32_t* token_id
 
 namespace cpu {
 
-/// In-place unnormalized 128-wide Sylvester Walsh-Hadamard transform (exact ascending stride order 1..64).
+/// In-place unnormalized Sylvester Walsh-Hadamard transform (exact ascending stride order 1..B/2).
 void fwht128_inplace(float* x) noexcept;
+void fwht_inplace(float* x, int B) noexcept;
 
 void had_quant_act_i8(const float* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode);
 void had_quant_act_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode);
+
+/// MIX2 v2 CPU reference activation transform + ActScaleMode::Group128 A8 quantization (B in {0, 128, 256, 512}).
+void had_quant_act_v2_i8(const float* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                         const uint8_t* sign_u8, int8_t* q, float* s);
+void had_quant_act_v2_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
+                              const uint8_t* sign_u8, int8_t* q, float* s);
+/// Exact per-128-K group int32 partial dot products `[M, w.rows, w.cols/128]` for MIX2 parity verification.
+void dot_group128_s32(const WeightDev& w, const int8_t* xq, int M, int32_t* out_s32);
 
 void rmsnorm_had_quant_i8(const float* x, float* residual_inout, const float* norm_w, int M, int K, float eps,
                           float wadd, int8_t* q, float* s, float* out_norm_opt, ActScaleMode mode);

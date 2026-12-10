@@ -294,6 +294,8 @@ bool resolve_expert_host(const MoeExpertWeights& w, int e, WeightDev& out) noexc
             }
         }
         out = weight_dev_from_blob(w.mat, blob + w.mat_off);
+        out.xform_smooth_inv = w.xform_smooth_inv;
+        out.xform_sign = w.xform_sign;
         return out.codes != nullptr && out.scale != nullptr;
     }
 
@@ -303,6 +305,8 @@ bool resolve_expert_host(const MoeExpertWeights& w, int e, WeightDev& out) noexc
     if (cp == 0u || sp == 0u) return false;
     out.codes = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cp));
     out.scale = reinterpret_cast<const void*>(static_cast<uintptr_t>(sp));
+    out.xform_smooth_inv = w.xform_smooth_inv;
+    out.xform_sign = w.xform_sign;
     if (w.scale2_ptrs != nullptr && w.scale2_ptrs[e] != 0u) {
         out.scale2 = reinterpret_cast<const void*>(static_cast<uintptr_t>(w.scale2_ptrs[e]));
     }
@@ -1421,7 +1425,7 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
     for (int ai = 0; ai < n_active; ++ai) {
         const ActScaleMode dsm = act_scale_mode_for(dn_w[ai].form);
         if (dsm == ActScaleMode::Group256) any_dn_g256 = true;
-        if (dsm == ActScaleMode::PerRow) can_strip_fuse = false;
+        if (dsm == ActScaleMode::PerRow || dn_w[ai].form.is_mix_v2()) can_strip_fuse = false;
     }
     const int strip_unit = any_dn_g256 ? 256 : kBlockK;
     if ((inter % strip_unit) != 0) can_strip_fuse = false;
@@ -1533,6 +1537,23 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
             const int off0 = exp_off[ai];
             const int cnt = exp_off[ai + 1] - off0;
             const WeightDev& dw = dn_w[ai];
+            if (dw.form.is_mix_v2()) {
+                thread_local std::vector<float> tl_act;
+                tl_act.resize(static_cast<size_t>(cnt) * static_cast<size_t>(inter));
+                for (int r = 0; r < cnt; ++r) {
+                    const float* gp = gu_all + static_cast<size_t>(off0 + r) * static_cast<size_t>(gu_rows);
+                    float* dst = tl_act.data() + static_cast<size_t>(r) * static_cast<size_t>(inter);
+                    for (int i = 0; i < inter; ++i) {
+                        const float gv = act.has_gate ? gp[i] : 0.0f;
+                        const float uv = act.has_gate ? gp[inter + i] : gp[i];
+                        dst[i] = cpu::eval_moe_act(gv, uv, act);
+                    }
+                }
+                cpu::had_quant_act_v2_i8(tl_act.data(), inter, cnt, inter, dw.form.fwht_block, dw.xform_smooth_inv,
+                                         dw.xform_sign, hq_all + static_cast<size_t>(off0) * static_cast<size_t>(inter),
+                                         hs_all + static_cast<size_t>(off0) * static_cast<size_t>(dn_ngrp_stride));
+                return;
+            }
             const ActScaleMode dn_sm = act_scale_mode_for(dw.form);
             moe_gated_had_quant_impl<false>(
                 gu_all + static_cast<size_t>(off0) * static_cast<size_t>(gu_rows), gu_rows, cnt, inter, act,
@@ -1610,7 +1631,12 @@ void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpert
     int8_t* const xq_ptr = tl_xq.data();
     float* const xs_ptr = tl_xs.data();
     auto quant_range = [&](int t0, int cnt) {
-        if (gu.mat.form.rotated) {
+        if (gu.mat.form.is_mix_v2()) {
+            cpu::had_quant_act_v2_i8(x + static_cast<size_t>(t0) * static_cast<size_t>(ldx), ldx, cnt, hidden,
+                                     gu.mat.form.fwht_block, gu.xform_smooth_inv, gu.xform_sign,
+                                     xq_ptr + static_cast<size_t>(t0) * static_cast<size_t>(hidden),
+                                     xs_ptr + static_cast<size_t>(t0) * static_cast<size_t>(ngrp));
+        } else if (gu.mat.form.rotated) {
             cpu::had_quant_act_i8(x + static_cast<size_t>(t0) * static_cast<size_t>(ldx), ldx, cnt, hidden,
                                   xq_ptr + static_cast<size_t>(t0) * static_cast<size_t>(hidden),
                                   xs_ptr + static_cast<size_t>(t0) * static_cast<size_t>(ngrp), sm);

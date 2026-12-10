@@ -104,6 +104,8 @@ struct MoeExpertWeights {
     const uint64_t* scale_ptrs = nullptr;
     const uint64_t* scale2_ptrs = nullptr;
     const uint64_t* aux_ptrs = nullptr;
+    const float* xform_smooth_inv = nullptr;  ///< MIX2 v2: [mat.cols] FP32 1/smooth
+    const uint8_t* xform_sign = nullptr;      ///< MIX2 v2: [mat.cols/8] LSB-first sign bits
 };
 
 /// Direct (unsorted) routing descriptor: slot `s = tok * top_k + k` routes to `expert_ids[s]`.
@@ -156,6 +158,16 @@ void moe_gated_had_quant_i8_bf16(const uint16_t* gate_up, int64_t ld_gu, int n_r
                                  const MoeActParams& act, bool rotated, ActScaleMode scale_mode, int8_t* q, float* s,
                                  void* stream, const int32_t* row_expert = nullptr, int n_expert = 0,
                                  const int32_t* res_slot = nullptr, const uint64_t* fallback_blobs = nullptr);
+/// MIX2 v2 MoE intermediate activation + optional signed wide FWHT (B in {0, 128, 256, 512}) + Group128 A8 quant.
+void moe_gated_had_quant_v2_i8(const float* gate_up, int64_t ld_gu, int n_rows, int inter, const MoeActParams& act,
+                               int fwht_block, const float* smooth_inv, const uint8_t* sign_u8, int8_t* q, float* s,
+                               void* stream, const int32_t* row_expert = nullptr, int n_expert = 0,
+                               const int32_t* res_slot = nullptr, const uint64_t* fallback_blobs = nullptr);
+void moe_gated_had_quant_v2_i8_bf16(const uint16_t* gate_up, int64_t ld_gu, int n_rows, int inter,
+                                    const MoeActParams& act, int fwht_block, const float* smooth_inv,
+                                    const uint8_t* sign_u8, int8_t* q, float* s, void* stream,
+                                    const int32_t* row_expert = nullptr, int n_expert = 0,
+                                    const int32_t* res_slot = nullptr, const uint64_t* fallback_blobs = nullptr);
 
 /// Deterministic router-weighted reduction over `top_k` expert outputs per token.
 /// When `slot_map != nullptr`, `(tok, k)` reads row `slot_map[tok * top_k + k]` of `down_out`; else reads `tok * top_k + k`.

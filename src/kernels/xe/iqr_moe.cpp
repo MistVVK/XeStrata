@@ -7860,6 +7860,134 @@ struct IqrMoeDp4aGroupedLutKernel {
     return sig * u;
 }
 
+template<bool BF16_IN, int B>
+struct MoeActHadQuantV2Kernel {
+    static constexpr int kWg = 128;
+    const void* gate_up;
+    int64_t ld_gu;
+    const float* smooth_inv;
+    const uint8_t* sign_u8;
+    int8_t* q;
+    float* s;
+    const int32_t* row_expert;
+    const int32_t* res_slot;
+    const uint64_t* fallback_blobs;
+    int n_rows;
+    int inter;
+    int n_expert;
+    int act_kind;
+    bool has_gate;
+    float beta;
+    float linear_beta;
+    float inv_sqrt_b;
+    sycl::local_accessor<float, 1> smem;
+
+    [[sycl::reqd_work_group_size(kWg)]]
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr float kInv127 = 1.0f / 127.0f;
+        const auto grp = it.get_group();
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int64_t gid = static_cast<int64_t>(it.get_group(0));
+        const int ngrp = inter / kBlockK;
+
+        auto eval_el = [&](int r, int idx) -> float {
+            const size_t gu_off = static_cast<size_t>(r) * static_cast<size_t>(ld_gu);
+            float gv = 0.0f;
+            float uv = 0.0f;
+            if constexpr (BF16_IN) {
+                const auto* gp = static_cast<const uint16_t*>(gate_up) + gu_off;
+                if (has_gate) {
+                    gv = dev_f32_from_bf16(gp[idx]);
+                    uv = dev_f32_from_bf16(gp[inter + idx]);
+                } else {
+                    uv = dev_f32_from_bf16(gp[idx]);
+                }
+                const float val = dev_eval_moe_act(gv, uv, act_kind, has_gate, beta, linear_beta);
+                return dev_f32_from_bf16(dev_bf16_from_f32(val));
+            } else {
+                const auto* gp = static_cast<const float*>(gate_up) + gu_off;
+                if (has_gate) {
+                    gv = gp[idx];
+                    uv = gp[inter + idx];
+                } else {
+                    uv = gp[idx];
+                }
+                return dev_eval_moe_act(gv, uv, act_kind, has_gate, beta, linear_beta);
+            }
+        };
+
+        if constexpr (B == 0) {
+            const int64_t total = static_cast<int64_t>(n_rows) * static_cast<int64_t>(ngrp);
+            if (gid >= total) return;
+            const int r = static_cast<int>(gid / ngrp);
+            const int g_idx = static_cast<int>(gid - static_cast<int64_t>(r) * ngrp);
+            if (row_expert != nullptr && n_expert > 0) {
+                if (!expert_flag_live_dev(row_expert[r], n_expert, res_slot, fallback_blobs)) return;
+            }
+            const int col = g_idx * kBlockK + lid;
+            const float val = eval_el(r, col);
+            const float amax = sycl::reduce_over_group(grp, sycl::fabs(val), sycl::maximum<float>());
+            const float sx = amax * kInv127;
+            if (lid == 0) {
+                s[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + static_cast<size_t>(g_idx)] =
+                    (sx == 0.0f) ? 0.0f : sx;
+            }
+            const int8_t qv = (sx == 0.0f) ? int8_t{0} : dev_quant_i8(val / sx);
+            q[static_cast<size_t>(r) * static_cast<size_t>(inter) + static_cast<size_t>(col)] = qv;
+        } else {
+            const int nblk = inter / B;
+            const int64_t total = static_cast<int64_t>(n_rows) * static_cast<int64_t>(nblk);
+            if (gid >= total) return;
+            const int r = static_cast<int>(gid / nblk);
+            const int blk = static_cast<int>(gid - static_cast<int64_t>(r) * nblk);
+            if (row_expert != nullptr && n_expert > 0) {
+                if (!expert_flag_live_dev(row_expert[r], n_expert, res_slot, fallback_blobs)) return;
+            }
+            const int bbase = blk * B;
+            constexpr int kReps = B / kWg;
+#pragma unroll
+            for (int rep = 0; rep < kReps; ++rep) {
+                const int idx = rep * kWg + lid;
+                const int col = bbase + idx;
+                float v = eval_el(r, col);
+                if (smooth_inv != nullptr) v = v * smooth_inv[col];
+                if (sign_u8 != nullptr) {
+                    const bool neg = ((sign_u8[col >> 3] >> (col & 7)) & 1u) != 0u;
+                    if (neg) v = -v;
+                }
+                smem[static_cast<size_t>(idx)] = v;
+            }
+            for (int len = 1; len < B; len <<= 1) {
+                sycl::group_barrier(grp);
+                for (int p = lid; p < B / 2; p += kWg) {
+                    const int i = (p / len) * 2 * len + (p % len);
+                    const size_t i0 = static_cast<size_t>(i);
+                    const size_t i1 = i0 + static_cast<size_t>(len);
+                    const float a = smem[i0];
+                    const float b = smem[i1];
+                    smem[i0] = a + b;
+                    smem[i1] = a - b;
+                }
+            }
+            sycl::group_barrier(grp);
+            constexpr int kGrps = B / kBlockK;
+            for (int sg_i = 0; sg_i < kGrps; ++sg_i) {
+                const int off = sg_i * kBlockK + lid;
+                const float val = smem[static_cast<size_t>(off)] * inv_sqrt_b;
+                const float amax = sycl::reduce_over_group(grp, sycl::fabs(val), sycl::maximum<float>());
+                const float sx = amax * kInv127;
+                const int g_idx = blk * kGrps + sg_i;
+                if (lid == 0) {
+                    s[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + static_cast<size_t>(g_idx)] =
+                        (sx == 0.0f) ? 0.0f : sx;
+                }
+                const int8_t qv = (sx == 0.0f) ? int8_t{0} : dev_quant_i8(val / sx);
+                q[static_cast<size_t>(r) * static_cast<size_t>(inter) + static_cast<size_t>(bbase + off)] = qv;
+            }
+        }
+    }
+};
+
 template<int SG, bool BF16_IN, bool G256>
 struct MoeActHadQuantGroupKernel {
     static constexpr int kWg = 128;
@@ -9648,6 +9776,45 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
 
 
 template<bool BF16_IN>
+void launch_moe_act_had_quant_v2_impl(const void* gate_up, int64_t ld_gu, int n_rows, int inter,
+                                      const MoeActParams& act, int fwht_block, const float* smooth_inv,
+                                      const uint8_t* sign_u8, int8_t* q_out, float* s_out, void* stream,
+                                      const int32_t* row_expert, int n_expert, const int32_t* res_slot,
+                                      const uint64_t* fallback_blobs) {
+    if (!gate_up || !q_out || !s_out || n_rows <= 0 || inter <= 0 || (inter % kBlockK) != 0) {
+        throw core::DeviceError("iqr::moe_gated_had_quant_v2_i8: invalid arguments");
+    }
+    if (fwht_block != 0 && fwht_block != 128 && fwht_block != 256 && fwht_block != 512) {
+        throw core::DeviceError("iqr::moe_gated_had_quant_v2_i8: unsupported fwht_block");
+    }
+    if (fwht_block > 0 && (inter % fwht_block) != 0) {
+        throw core::DeviceError("iqr::moe_gated_had_quant_v2_i8: inter not divisible by fwht_block");
+    }
+    auto& queue = queue_for(stream);
+    const float inv_sqrt_b = (fwht_block > 0) ? (1.0f / std::sqrt(static_cast<float>(fwht_block))) : 1.0f;
+    auto go = [&](auto b_tag) {
+        constexpr int kB = decltype(b_tag)::value;
+        using K_t = MoeActHadQuantV2Kernel<BF16_IN, kB>;
+        const size_t groups = (kB == 0) ? (static_cast<size_t>(n_rows) * static_cast<size_t>(inter / kBlockK))
+                                        : (static_cast<size_t>(n_rows) * static_cast<size_t>(inter / kB));
+        const size_t slm_len = (kB == 0) ? 1u : static_cast<size_t>(kB);
+        return queue.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> smem(sycl::range<1>(slm_len), h);
+            h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                           K_t{gate_up, ld_gu, smooth_inv, sign_u8, q_out, s_out, row_expert, res_slot, fallback_blobs,
+                               n_rows, inter, n_expert, static_cast<int>(act.kind), act.has_gate, act.beta,
+                               act.linear_beta, inv_sqrt_b, smem});
+        });
+    };
+    sycl::event ev;
+    if (fwht_block == 0) ev = go(std::integral_constant<int, 0>{});
+    else if (fwht_block == 128) ev = go(std::integral_constant<int, 128>{});
+    else if (fwht_block == 256) ev = go(std::integral_constant<int, 256>{});
+    else ev = go(std::integral_constant<int, 512>{});
+    finish_launch(stream, ev, "iqr_moe_gated_had_quant_v2_i8");
+}
+
+template<bool BF16_IN>
 void launch_moe_act_had_quant_impl(const void* gate_up, int64_t ld_gu, int n_rows, int inter, const MoeActParams& act,
                                    bool rotated, ActScaleMode scale_mode, int8_t* q_out, float* s_out, void* stream,
                                    const int32_t* row_expert, int n_expert, const int32_t* res_slot,
@@ -9751,7 +9918,7 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
     for (int b = 1; b < n_gu; ++b) {
         validate_weights(gu_buckets[b], "iqr::moe_ffn(gu_bucket)");
         if (gu_buckets[b].n_expert != gu.n_expert || gu_buckets[b].mat.rows != gu.mat.rows ||
-            gu_buckets[b].mat.cols != gu.mat.cols || gu_buckets[b].mat.form.rotated != gu.mat.form.rotated ||
+            gu_buckets[b].mat.cols != gu.mat.cols || !gu_buckets[b].mat.form.same_act_contract(gu.mat.form) ||
             act_scale_mode_for(gu_buckets[b].mat.form) != x_sm) {
             throw core::DeviceError("iqr::moe_ffn_multi: incompatible GU bucket contract");
         }
@@ -9759,7 +9926,7 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
     for (int b = 1; b < n_dn; ++b) {
         validate_weights(dn_buckets[b], "iqr::moe_ffn(dn_bucket)");
         if (dn_buckets[b].n_expert != dn.n_expert || dn_buckets[b].mat.rows != dn.mat.rows ||
-            dn_buckets[b].mat.cols != dn.mat.cols || dn_buckets[b].mat.form.rotated != dn.mat.form.rotated ||
+            dn_buckets[b].mat.cols != dn.mat.cols || !dn_buckets[b].mat.form.same_act_contract(dn.mat.form) ||
             act_scale_mode_for(dn_buckets[b].mat.form) != h_sm) {
             throw core::DeviceError("iqr::moe_ffn_multi: incompatible DN bucket contract");
         }
@@ -9925,8 +10092,14 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                 const int ps = (b < kMaxPackBuckets) ? gu_pack_idx[b] : -1;
                 run_direct_bucket(gu_buckets[b], ps, xq, xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows);
             }
-            launch_moe_act_had_quant_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q,
-                                                h_s, stream, expert_ids, n_expert, gu_live, gu_fb);
+            if (dn.mat.form.is_mix_v2()) {
+                launch_moe_act_had_quant_v2_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.fwht_block,
+                                                       dn.xform_smooth_inv, dn.xform_sign, h_q, h_s, stream, expert_ids,
+                                                       n_expert, gu_live, gu_fb);
+            } else {
+                launch_moe_act_had_quant_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm,
+                                                    h_q, h_s, stream, expert_ids, n_expert, gu_live, gu_fb);
+            }
             if (fuse_w2) {
                 launch_moe_direct_fused_combine_impl<true>(dn, h_q, h_s, expert_ids, router_w, T, top_k, shared,
                                                            shared_gate, out, ld_out, add_out, stream);
@@ -9945,8 +10118,14 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                 const int ps = (b < kMaxPackBuckets) ? gu_pack_idx[b] : -1;
                 run_direct_bucket(gu_buckets[b], ps, xq, xs, r_gu, static_cast<float*>(gu_out), nullptr, gu_rows);
             }
-            launch_moe_act_had_quant_impl<false>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q,
-                                                 h_s, stream, expert_ids, n_expert, gu_live, gu_fb);
+            if (dn.mat.form.is_mix_v2()) {
+                launch_moe_act_had_quant_v2_impl<false>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.fwht_block,
+                                                        dn.xform_smooth_inv, dn.xform_sign, h_q, h_s, stream,
+                                                        expert_ids, n_expert, gu_live, gu_fb);
+            } else {
+                launch_moe_act_had_quant_impl<false>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm,
+                                                     h_q, h_s, stream, expert_ids, n_expert, gu_live, gu_fb);
+            }
             if (fuse_w2) {
                 launch_moe_direct_fused_combine_impl<false>(dn, h_q, h_s, expert_ids, router_w, T, top_k, shared,
                                                             shared_gate, out, ld_out, add_out, stream);
@@ -10031,12 +10210,13 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
     // Prefill intermediates (gu_out and dn_out) always store BF16 to halve VRAM write/read bandwidth regardless of
     // whether external x/out/shared are FP32 or BF16. When all GU buckets qualify for the fused ESIMD SwiGLU+FWHT128
     // epilogue kernel, skip gu_out and MoeActHadQuantGroupKernel entirely and emit (h_q, h_s) directly.
-    if (can_fuse_moe_gu_act_esimd(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q)) {
+    const bool allow_v1_gu_fuse = !gu.mat.form.is_mix_v2() && !dn.mat.form.is_mix_v2();
+    if (allow_v1_gu_fuse && can_fuse_moe_gu_act_esimd(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q)) {
         for (int b = 0; b < n_gu; ++b) {
             launch_moe_gu_act_esimd_bucket(q, gu_buckets[b], gu_xq, gu_xs, r_gu, inter, dn.mat.form.rotated, h_q, h_s,
                                            run_map_scr);
         }
-    } else if (can_fuse_moe_gu_act_wmma(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q)) {
+    } else if (allow_v1_gu_fuse && can_fuse_moe_gu_act_wmma(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q)) {
         for (int b = 0; b < n_gu; ++b) {
             launch_moe_gu_act_wmma_bucket(q, gu_buckets[b], gu_xq, gu_xs, r_gu, inter, dn.mat.form.rotated, h_q, h_s,
                                           run_map_scr);
@@ -10046,8 +10226,14 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
             launch_moe_sorted_impl(gu_buckets[b], gu_xq, gu_xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows,
                                    run_map_scr, stream);
         }
-        launch_moe_act_had_quant_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q, h_s,
-                                            stream, row_expert, n_expert, gu_live, gu_fb);
+        if (dn.mat.form.is_mix_v2()) {
+            launch_moe_act_had_quant_v2_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.fwht_block,
+                                                   dn.xform_smooth_inv, dn.xform_sign, h_q, h_s, stream, row_expert,
+                                                   n_expert, gu_live, gu_fb);
+        } else {
+            launch_moe_act_had_quant_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.rotated, h_sm, h_q,
+                                                h_s, stream, row_expert, n_expert, gu_live, gu_fb);
+        }
     }
     for (int b = 0; b < n_dn; ++b) {
         launch_moe_sorted_impl(dn_buckets[b], h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden,
@@ -10087,7 +10273,15 @@ void launch_moe_ffn_multi_impl(const MoeExpertWeights* gu_buckets, int n_gu, con
     auto* x_q = static_cast<int8_t*>(scratch);
     auto* x_s = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) +
                                          align256(static_cast<size_t>(T) * static_cast<size_t>(hidden)));
-    if (gu.mat.form.rotated) {
+    if (gu.mat.form.is_mix_v2()) {
+        if constexpr (BF16_IO) {
+            had_quant_act_v2_i8_bf16(static_cast<const uint16_t*>(x), ldx, T, hidden, gu.mat.form.fwht_block,
+                                     gu.xform_smooth_inv, gu.xform_sign, x_q, x_s, stream);
+        } else {
+            had_quant_act_v2_i8(static_cast<const float*>(x), ldx, T, hidden, gu.mat.form.fwht_block,
+                                gu.xform_smooth_inv, gu.xform_sign, x_q, x_s, stream);
+        }
+    } else if (gu.mat.form.rotated) {
         if constexpr (BF16_IO) had_quant_act_i8_bf16(static_cast<const uint16_t*>(x), ldx, T, hidden, x_q, x_s, sm, stream);
         else had_quant_act_i8(static_cast<const float*>(x), ldx, T, hidden, x_q, x_s, sm, stream);
     } else {
@@ -10166,6 +10360,23 @@ void moe_gated_had_quant_i8_bf16(const uint16_t* gate_up, int64_t ld_gu, int n_r
                                  const uint64_t* fallback_blobs) {
     launch_moe_act_had_quant_impl<true>(gate_up, ld_gu, n_rows, inter, act, rotated, scale_mode, q, s, stream,
                                         row_expert, n_expert, res_slot, fallback_blobs);
+}
+
+void moe_gated_had_quant_v2_i8(const float* gate_up, int64_t ld_gu, int n_rows, int inter, const MoeActParams& act,
+                               int fwht_block, const float* smooth_inv, const uint8_t* sign_u8, int8_t* q, float* s,
+                               void* stream, const int32_t* row_expert, int n_expert, const int32_t* res_slot,
+                               const uint64_t* fallback_blobs) {
+    launch_moe_act_had_quant_v2_impl<false>(gate_up, ld_gu, n_rows, inter, act, fwht_block, smooth_inv, sign_u8, q, s,
+                                            stream, row_expert, n_expert, res_slot, fallback_blobs);
+}
+
+void moe_gated_had_quant_v2_i8_bf16(const uint16_t* gate_up, int64_t ld_gu, int n_rows, int inter,
+                                    const MoeActParams& act, int fwht_block, const float* smooth_inv,
+                                    const uint8_t* sign_u8, int8_t* q, float* s, void* stream,
+                                    const int32_t* row_expert, int n_expert, const int32_t* res_slot,
+                                    const uint64_t* fallback_blobs) {
+    launch_moe_act_had_quant_v2_impl<true>(gate_up, ld_gu, n_rows, inter, act, fwht_block, smooth_inv, sign_u8, q, s,
+                                           stream, row_expert, n_expert, res_slot, fallback_blobs);
 }
 
 void moe_combine(const float* down_out, int64_t ld_down, const int32_t* expert_ids, const float* router_w, int T,
