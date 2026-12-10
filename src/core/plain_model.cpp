@@ -467,6 +467,10 @@ PlainModel::~PlainModel() {
     }
     next_.clear();   // the later stages read the root's experts and pool
     const OnDevice on(dev_);
+    if (vision_temp_buf_ != nullptr) {
+        strata::gpu::free(vision_temp_buf_);
+        vision_temp_buf_ = nullptr;
+    }
     freeze_pool_.reset();   // before the copy sources or the compute stream leave
     if (complement_ != nullptr && root_ == this) complement_->set_foresight_swap(nullptr);
     disp_.fs = nullptr;

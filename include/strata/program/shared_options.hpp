@@ -96,6 +96,9 @@ struct SharedOptionFields {
     // the rest of what the two engines take with one meaning
     bool* serve = nullptr;
     bool* vision = nullptr;
+    std::string* vision_mmproj = nullptr;
+    int64_t* vision_max_tokens = nullptr;
+    int64_t* vision_min_tokens = nullptr;
     bool* stop_eos = nullptr;
     bool* session_save_reclaim = nullptr;
     bool* prompt_cache_tail = nullptr;
@@ -441,6 +444,13 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     // the rest of the two engines' common options
     if (a == "--serve" && f.serve) { *f.serve = true; return 1; }
     if (a == "--vision" && f.vision) { *f.vision = true; return 1; }
+    if (a == "--vision-mmproj" && f.vision_mmproj) {
+        *f.vision_mmproj = next(a.c_str());
+        if (f.vision) *f.vision = true;
+        return 1;
+    }
+    if (a == "--vision-max-tokens" && f.vision_max_tokens) return i64(f.vision_max_tokens);
+    if (a == "--vision-min-tokens" && f.vision_min_tokens) return i64(f.vision_min_tokens);
     if (a == "--greedy" && f.greedy) { *f.greedy = true; return 1; }
     if (a == "--stop-eos" && f.stop_eos) { *f.stop_eos = true; return 1; }
     if (a == "--session-save-reclaim" && f.session_save_reclaim) { *f.session_save_reclaim = true; return 1; }
