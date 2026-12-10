@@ -37,8 +37,18 @@ _RAD_VOCAB_FMT = "<IIIIQQQQQiiiiiiIIQQ3Q"
 _RAD_STEP_FMT = "<IIQQq"
 
 
+def _container_family_from_header(magic: int, ver: int) -> str | None:
+    if magic == _RAD_MAGIC and ver == 2:
+        return "RadV2"
+    if magic == _MIX_MAGIC and ver == 1:
+        return "MixV1"
+    if magic == _MIX_MAGIC and ver == 2:
+        return "MixV2"
+    return None
+
+
 def is_rad_file(path) -> bool:
-    """Return True if `path` is a readable .rad v2 or MIX1 v1 container file."""
+    """Return True if `path` is a readable .rad v2, MIX1 v1, or MIX2 v2 container file."""
     p = pathlib.Path(path)
     if not p.is_file():
         return False
@@ -48,7 +58,7 @@ def is_rad_file(path) -> bool:
         if len(head) < 8:
             return False
         magic, ver = struct.unpack("<II", head)
-        return (magic == _RAD_MAGIC and ver == 2) or (magic == _MIX_MAGIC and ver == 1)
+        return _container_family_from_header(magic, ver) is not None
     except OSError:
         return False
 
@@ -60,8 +70,8 @@ def _read_rad_vocab(path, want_merges: bool = True):
         if len(hdr_raw) < 248:
             raise ValueError(f"{p}: truncated .rad/.mix header")
         hdr = struct.unpack(_RAD_HEADER_FMT, hdr_raw)
-        if not ((hdr[0] == _RAD_MAGIC and hdr[1] == 2) or (hdr[0] == _MIX_MAGIC and hdr[1] == 1)):
-            raise ValueError(f"{p}: not a .rad v2 or MIX1 v1 container")
+        if _container_family_from_header(hdr[0], hdr[1]) is None:
+            raise ValueError(f"{p}: not a .rad v2, MIX1 v1, or MIX2 v2 container")
         str_off, str_bytes = hdr[8], hdr[9]
         vocab_off, vocab_bytes = hdr[18], hdr[19]
         if vocab_off == 0 or vocab_bytes < 128:

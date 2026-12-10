@@ -26,6 +26,15 @@ constexpr uint32_t kRadMagic = 0x31444152u;   ///< "RAD1" little-endian
 constexpr uint32_t kRadFormatVer = 2u;
 constexpr uint32_t kMixMagic = 0x3158494Du;   ///< "MIX1" little-endian
 constexpr uint32_t kMixFormatVer = 1u;
+constexpr uint32_t kMixFormatVerV2 = 2u;
+
+/// Discriminated container family determined solely from the header (magic, version) pair.
+enum class ContainerFamily : uint32_t {
+    Unknown = 0,
+    RadV2 = 1,   ///< ("RAD1", 2)
+    MixV1 = 2,   ///< ("MIX1", 1)
+    MixV2 = 3,   ///< ("MIX1", 2)
+};
 constexpr uint32_t kRadAlignPool = 2u * 1024u * 1024u;
 constexpr uint32_t kRadAlignUnit = 4096u;
 constexpr uint32_t kRadAlignSub = 256u;
@@ -269,7 +278,9 @@ int rad_enc_find(const RadEncoding& e, std::string_view role) noexcept;
 const RadEncPlane* rad_enc_plane(const RadEncoding& e, std::string_view role) noexcept;
 /// Order N of "fwhtN" transform, 0 if not fwht, -1 if malformed.
 int64_t rad_enc_fwht(const RadEncoding& e) noexcept;
-bool rad_enc_valid(const RadEncoding& e) noexcept;
+/// Validate an encoding descriptor (scheme/role syntax, plane kind/block/extent, transform syntax).
+/// `MixV2 && mix.madg` additionally allows `codes.block[0] in {2, 4}`; all other combinations require `block[0] == 1`.
+bool rad_enc_valid(const RadEncoding& e, ContainerFamily family = ContainerFamily::RadV2) noexcept;
 void rad_enc_view(uint32_t rank, const int64_t* shape, int64_t& rows, int64_t& cols) noexcept;
 void rad_enc_plane_dims(const RadEncPlane& p, int64_t rows, int64_t cols, int64_t& prows, int64_t& pcols) noexcept;
 int64_t rad_enc_plane_bytes(const RadEncPlane& p, int64_t rows, int64_t cols) noexcept;
@@ -310,16 +321,22 @@ public:
     RadReader(RadReader&&) noexcept = default;
     RadReader& operator=(RadReader&&) noexcept = default;
 
+    /// Quick header check returning the exact ContainerFamily from (magic, version), or Unknown.
+    static ContainerFamily probe_family(const std::string& path) noexcept;
     /// Quick header check (magic == "RAD1" && version == 2) without throwing.
     static bool probe(const std::string& path) noexcept;
-    /// Quick header check (magic == "MIX1" && version == 1) without throwing.
+    /// Quick header check (magic == "MIX1" && version in {1, 2}) without throwing.
     static bool probe_mix(const std::string& path) noexcept;
+    /// Quick header check (magic == "MIX1" && version == 2) without throwing.
+    static bool probe_mix_v2(const std::string& path) noexcept;
 
-    /// Map, validate, and index a .rad v2 or MIX1 v1 container. Returns false with a diagnostic in `err` on failure.
+    /// Map, validate, and index a .rad v2, MIX1 v1, or MIX2 v2 container. Returns false with a diagnostic in `err`.
     bool open(const std::string& path, std::string& err);
     void close() noexcept;
     bool is_open() const noexcept { return mapped_ != nullptr; }
-    bool is_mix() const noexcept { return is_mix_; }
+    ContainerFamily family() const noexcept { return family_; }
+    bool is_mix() const noexcept { return family_ == ContainerFamily::MixV1 || family_ == ContainerFamily::MixV2; }
+    bool is_mix_v2() const noexcept { return family_ == ContainerFamily::MixV2; }
 
     const std::string& path() const noexcept { return path_; }
     const uint8_t* base() const noexcept { return base_; }
@@ -412,7 +429,7 @@ private:
     uint64_t size_ = 0;
 
     RadFileHeader hdr_{};
-    bool is_mix_ = false;
+    ContainerFamily family_ = ContainerFamily::Unknown;
     uint64_t str_bytes_ = 0;
 
     std::vector<RadFileKV> meta_;

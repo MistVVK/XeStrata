@@ -240,7 +240,7 @@ int64_t rad_enc_plane_bytes(const RadEncPlane& p, int64_t rows, int64_t cols) no
     return total;
 }
 
-bool rad_enc_valid(const RadEncoding& e) noexcept {
+bool rad_enc_valid(const RadEncoding& e, ContainerFamily family) noexcept {
     if (e.n_planes < 1 || e.n_planes > kRadEncMaxPlanes) return false;
     if (e.scheme[0] == '\0' || e.scheme[kRadEncStr - 1] != '\0' || e.transform[kRadEncStr - 1] != '\0') return false;
     for (int i = 0; i < e.n_planes; ++i) {
@@ -257,7 +257,9 @@ bool rad_enc_valid(const RadEncoding& e) noexcept {
         if (rad_enc_find(e, bounded_cstr(p.role, kRadEncStr)) != i) return false;
     }
     if (bounded_cstr(e.plane[0].role, kRadEncStr) != "codes") return false;
-    if (e.plane[0].kind != kRadPlaneTiled || e.plane[0].block[0] != 1) return false;
+    const bool madg_v2_ok = (family == ContainerFamily::MixV2) && rad_enc_is(e, "mix.madg") &&
+                            (e.plane[0].block[0] == 2 || e.plane[0].block[0] == 4);
+    if (e.plane[0].kind != kRadPlaneTiled || (e.plane[0].block[0] != 1 && !madg_v2_ok)) return false;
     if (rad_enc_is(e, "plain")) {
         return e.n_planes == 1 && e.transform[0] == '\0' && e.plane[0].block[1] == 1;
     }
@@ -366,22 +368,29 @@ std::string rad_enc_format(const RadEncoding& e) {
     return out;
 }
 
-bool RadReader::probe(const std::string& path) noexcept {
+ContainerFamily RadReader::probe_family(const std::string& path) noexcept {
     std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
+    if (!f) return ContainerFamily::Unknown;
     uint32_t head[2] = {};
     f.read(reinterpret_cast<char*>(head), sizeof(head));
-    return f.gcount() == static_cast<std::streamsize>(sizeof(head)) && head[0] == kRadMagic &&
-           head[1] == kRadFormatVer;
+    if (f.gcount() != static_cast<std::streamsize>(sizeof(head))) return ContainerFamily::Unknown;
+    if (head[0] == kRadMagic && head[1] == kRadFormatVer) return ContainerFamily::RadV2;
+    if (head[0] == kMixMagic && head[1] == kMixFormatVer) return ContainerFamily::MixV1;
+    if (head[0] == kMixMagic && head[1] == kMixFormatVerV2) return ContainerFamily::MixV2;
+    return ContainerFamily::Unknown;
+}
+
+bool RadReader::probe(const std::string& path) noexcept {
+    return probe_family(path) == ContainerFamily::RadV2;
 }
 
 bool RadReader::probe_mix(const std::string& path) noexcept {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    uint32_t head[2] = {};
-    f.read(reinterpret_cast<char*>(head), sizeof(head));
-    return f.gcount() == static_cast<std::streamsize>(sizeof(head)) && head[0] == kMixMagic &&
-           head[1] == kMixFormatVer;
+    const ContainerFamily f = probe_family(path);
+    return f == ContainerFamily::MixV1 || f == ContainerFamily::MixV2;
+}
+
+bool RadReader::probe_mix_v2(const std::string& path) noexcept {
+    return probe_family(path) == ContainerFamily::MixV2;
 }
 
 void RadReader::close() noexcept {
@@ -389,7 +398,7 @@ void RadReader::close() noexcept {
     base_ = nullptr;
     size_ = 0;
     hdr_ = {};
-    is_mix_ = false;
+    family_ = ContainerFamily::Unknown;
     str_bytes_ = 0;
     meta_.clear();
     dir_.clear();
@@ -454,9 +463,11 @@ bool RadReader::validate(std::string& err) {
     std::memcpy(&hdr_, base_, sizeof(hdr_));
 
     if (hdr_.magic == kRadMagic && hdr_.version == kRadFormatVer) {
-        is_mix_ = false;
+        family_ = ContainerFamily::RadV2;
     } else if (hdr_.magic == kMixMagic && hdr_.version == kMixFormatVer) {
-        is_mix_ = true;
+        family_ = ContainerFamily::MixV1;
+    } else if (hdr_.magic == kMixMagic && hdr_.version == kMixFormatVerV2) {
+        family_ = ContainerFamily::MixV2;
     } else if (hdr_.magic != kRadMagic && hdr_.magic != kMixMagic) {
         char buf[160];
         std::snprintf(buf, sizeof(buf), "not a .rad/.mix container (magic 0x%08x, expected 0x%08x or 0x%08x)",
@@ -465,18 +476,19 @@ bool RadReader::validate(std::string& err) {
         return false;
     } else {
         err = path_ + ": unsupported container version " + std::to_string(hdr_.version) + " (expected " +
-              std::to_string(hdr_.magic == kMixMagic ? kMixFormatVer : kRadFormatVer) + ")";
+              (hdr_.magic == kMixMagic ? "1 or 2" : std::to_string(kRadFormatVer)) + ")";
         return false;
     }
-    if (hdr_.file_bytes > size_ || (is_mix_ && hdr_.file_bytes != size_)) {
+    const bool mix = is_mix();
+    if (hdr_.file_bytes > size_ || (mix && hdr_.file_bytes != size_)) {
         err = path_ + ": invalid file length (header claims " + std::to_string(hdr_.file_bytes) +
               " bytes, file has " + std::to_string(size_) + ")";
         return false;
     }
-    if (is_mix_) {
+    if (mix) {
         for (int r = 0; r < 8; ++r) {
             if (hdr_.reserved[r] != 0) {
-                err = path_ + ": MIX1 header reserved[" + std::to_string(r) + "] must be zero";
+                err = path_ + ": MIX header reserved[" + std::to_string(r) + "] must be zero";
                 return false;
             }
         }
@@ -576,7 +588,7 @@ bool RadReader::validate(std::string& err) {
     }
 
     for (size_t i = 0; i < encs_.size(); ++i) {
-        if (!rad_enc_valid(encs_[i])) {
+        if (!rad_enc_valid(encs_[i], family_)) {
             err = path_ + ": encoding " + std::to_string(i) + " is invalid";
             return false;
         }
@@ -605,7 +617,7 @@ bool RadReader::validate(std::string& err) {
         }
         if (e.bytes != 0) {
             const uint32_t need_align =
-                (!is_mix_ || i == 0 || e.layer != dir_[i - 1].layer) ? kRadAlignUnit : kRadAlignSub;
+                (!mix || i == 0 || e.layer != dir_[i - 1].layer) ? kRadAlignUnit : kRadAlignSub;
             if ((e.offset % need_align) != 0) {
                 err = path_ + ": '" + nm + "' offset is not " + std::to_string(need_align) + "-byte aligned";
                 return false;
@@ -794,9 +806,9 @@ bool RadReader::index_experts(std::string& err) {
         }
         g.n_slot = static_cast<int32_t>(n_slot_u);
         g.base = dir_[i].offset;
-        g.fixed_stride = !is_mix_;
+        g.fixed_stride = !is_mix();
 
-        if (is_mix_) {
+        if (is_mix()) {
             uint64_t prev_end = g.base;
             int32_t e_id = 0;
             size_t cur = i;
