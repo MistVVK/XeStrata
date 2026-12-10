@@ -14,8 +14,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -24,6 +27,23 @@
 #endif
 
 namespace strata::core {
+
+/// Page-locks a host memory range against OS reclaim/swap and unlocks it. `lock` returns the bytes actually locked
+/// (fewer than requested on partial success or refusal; the remainder stays pageable) and `unlock` releases the exact
+/// range previously locked.
+struct HostRangeLock {
+    size_t (*lock)(const void* p, size_t bytes);
+    void (*unlock)(const void* p, size_t bytes);
+};
+
+/// OS page-lock hook (`mlock` on Linux, dynamic working-set minimum + `VirtualLock` on Windows). Refusals and partial
+/// locks are non-fatal: unlocked ranges stay pageable and stop reasons are rate-limited in the log.
+extern const HostRangeLock kMlockRange;
+
+/// Dynamic ceiling on total page-locked bytes for a parked conversation tier, re-read on each park from current host
+/// memory (`sample_host_memory`, subtracting Linux CMA free pages) and the reserve floor (`max(reserve_bytes,
+/// ram_reserve_bytes())`), bounded by `budget`.
+size_t conversation_lock_cap(size_t budget, size_t already_locked, uint64_t reserve_bytes);
 
 /// upstream 8c71c492 (#5697): hands the memory this process freed back to the system where the C library keeps it in
 /// its heap (glibc: malloc_trim, every arena; freed pages inside the heap are released, not only its top).  MemAvailable,
@@ -213,6 +233,9 @@ public:
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
         : budget_(budget), slots_(slots), min_tokens_(min_tokens) {}
+    ~ConversationCache() { clear(); }
+    ConversationCache(const ConversationCache&) = delete;
+    ConversationCache& operator=(const ConversationCache&) = delete;
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     /// `--conversation-cache-min-tokens`: whether a conversation of this length is worth one of `slots`.  Every
     /// parked conversation costs a whole slot whatever its length, so a client that interleaves short side requests
@@ -224,7 +247,29 @@ public:
     size_t evictions() const { return evictions_; }
     bool has_head() const { return head_entry_.has_value(); }
     const SavedConversation* head() const { return head_entry_ ? &*head_entry_ : nullptr; }
-    void clear_head() { head_entry_.reset(); head_serial_ = 0; }
+    void clear_head() {
+        if (head_entry_) lock_image(*head_entry_, false);
+        head_entry_.reset();
+        head_serial_ = 0;
+    }
+
+    /// Page-locks parked K/V buffers while they stay parked, up to `cap` (or a callable `cap_of` re-read on each
+    /// park), and unlocks them immediately on restore, eviction, replacement, or clear.
+    void set_lock(const HostRangeLock* rl, size_t cap) {
+        unlock_all();
+        cap_of_ = [cap] { return cap; };
+        range_lock_ = rl;
+    }
+    template <class CapOf, class = std::enable_if_t<std::is_invocable_r_v<size_t, CapOf>>>
+    void set_lock(const HostRangeLock* rl, CapOf&& cap_of) {
+        unlock_all();
+        cap_of_ = std::forward<CapOf>(cap_of);
+        range_lock_ = rl;
+    }
+    /// Enables OS page locking (`kMlockRange`) with a per-park ceiling read from current host RAM and `reserve_bytes`.
+    void enable_default_lock(uint64_t reserve_bytes = uint64_t(2560) << 20);
+    /// Total bytes of parked K/V currently page-locked.
+    size_t locked_bytes() const { return locked_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {
         int64_t n = 0;
@@ -318,6 +363,7 @@ public:
 
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
+        lock_image(out, false);
         bytes_ -= out.bytes();
         erase(index);
         return out;
@@ -405,8 +451,10 @@ public:
         while (!entries_.empty() && bytes_ > budget_ - held - n) {
             if (!drop_oldest(evicted)) return false;
         }
+        if (head_entry_) lock_image(*head_entry_, false);
         head_entry_ = std::move(image);
         head_serial_ = next_serial_++;
+        lock_image(*head_entry_, true);
         return true;
     }
 
@@ -427,6 +475,7 @@ public:
     // non-finite logits any of them may carry the poison.  Returns how many were parked.
     size_t clear() {
         const size_t n = entries_.size() + (head_entry_ ? 1u : 0u);
+        unlock_all();
         entries_.clear();
         serials_.clear();
         bytes_ = 0;
@@ -478,6 +527,7 @@ public:
                   conversation_chain_holds(*deepest, ids, images, checkpoints)) ||
                  live_extended_by(e, ids, images))) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
+                lock_image(e, false);
                 bytes_ -= e.bytes();
                 erase(i);
                 ++dropped;
@@ -542,10 +592,46 @@ public:
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
         bytes_ += n;
+        lock_image(entries_.back(), true);
         return true;
     }
 
 private:
+    template <class Fn>
+    static void each_kv_range(const SavedConversation& e, Fn fn) {
+        auto one = [&fn](const ConversationBuffer& b) {
+            if (b.empty()) return;
+            b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
+        };
+        for (const auto& l : e.kv) { one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled); }
+    }
+    void lock_image(const SavedConversation& e, bool on) {
+        if (range_lock_ == nullptr) return;
+        if (on) {
+            const size_t cap = cap_of_ ? cap_of_() : 0;
+            each_kv_range(e, [&](const void* p, size_t n) {
+                if (locked_ >= cap || locked_ranges_.count(p) != 0) return;
+                const size_t ask = std::min(n, cap - locked_);
+                const size_t got = range_lock_->lock(p, ask);
+                if (got == 0) return;
+                locked_ranges_[p] = got;
+                locked_ += got;
+            });
+            return;
+        }
+        each_kv_range(e, [&](const void* p, size_t) {
+            const auto it = locked_ranges_.find(p);
+            if (it == locked_ranges_.end()) return;
+            range_lock_->unlock(p, it->second);
+            locked_ = locked_ > it->second ? locked_ - it->second : 0;
+            locked_ranges_.erase(it);
+        });
+    }
+    void unlock_all() {
+        if (range_lock_ == nullptr) return;
+        for (const auto& e : entries_) lock_image(e, false);
+        if (head_entry_) lock_image(*head_entry_, false);
+    }
     // evict_oldest() without handing the memory back (make_room's loop):
     // Cost-aware, starvation-preventing eviction scored by (tier, token_len / (age + 1)), breaking ties oldest-first.
     bool drop_oldest(std::vector<SavedConversation>* evicted = nullptr) {
@@ -571,6 +657,7 @@ private:
             }
         }
         if (victim == SIZE_MAX) return false;
+        lock_image(entries_[victim], false);
         bytes_ -= entries_[victim].bytes();
         if (evicted) evicted->push_back(std::move(entries_[victim]));
         erase(victim);
@@ -584,6 +671,10 @@ private:
     size_t head_bytes() const { return head_entry_ ? head_entry_->bytes() : 0; }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
+    const HostRangeLock* range_lock_ = nullptr;
+    std::function<size_t()> cap_of_;
+    size_t locked_ = 0;
+    std::map<const void*, size_t> locked_ranges_;
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     std::optional<SavedConversation> head_entry_;   // Candidate 8: protected tools+system head slot outside slots_
