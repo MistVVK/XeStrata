@@ -1022,9 +1022,12 @@ void sketch_exact_argmax_prob(const float* cand_logits, const int32_t* cand_ids,
             if (mapped_prob != nullptr) *mapped_prob = pr;
             if (mapped_id != nullptr) {
                 sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
-                sycl::atomic_ref<int32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                // relaxed, ordered by the release fence above (the verify_kernels flag-store pattern):
+                // intel/llvm NVPTX refuses a release atomic store for sm_60 and older (Pascal, the
+                // cuda12.4 packages target it), which stopped the device link on this store.
+                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::system,
                                  sycl::access::address_space::global_space>(*mapped_id)
-                    .store(tok, sycl::memory_order::release);
+                    .store(tok, sycl::memory_order::relaxed);
             }
         }
     });
