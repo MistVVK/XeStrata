@@ -10,6 +10,7 @@
 // The top-k's integer prefix sums use SYCL group scans: integer sums are exact in any order, so the ids are the
 // CUDA kernels' ids.
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/qsa_tiling.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/timed_choice.hpp"
 #include "amd_wmma.hpp"
@@ -602,6 +603,228 @@ int32_t* topk_fail_buf(sycl::queue& q, size_t nq) {
         s.cap = s.ptr != nullptr ? want : 0;
     }
     return s.ptr;
+}
+
+// Fixed-size per-device scratch for split-WG top-k (kQsaTopkSplitMaxNq queries x kQsaTopkSplitChunks chunks).
+// Fixed addresses keep recorded SYCL graphs valid across replays.
+struct TopkSplitScratch {
+    int32_t* hist = nullptr;      // [MaxNq, Chunks, 256]
+    uint32_t* state = nullptr;    // [MaxNq, 2]: (prefix, above)
+    int32_t* counts = nullptr;    // [MaxNq, Chunks, 2]: (gt, eq)
+    int32_t* plan = nullptr;      // [MaxNq, Chunks, 2]: (out_base, eq_quota)
+};
+
+TopkSplitScratch topk_split_scratch(sycl::queue& q) {
+    static std::mutex mu;
+    static std::unordered_map<sycl::device, TopkSplitScratch> bufs;
+    std::lock_guard<std::mutex> lock(mu);
+    TopkSplitScratch& s = bufs[q.get_device()];
+    if (s.hist == nullptr) {
+        const size_t nq = static_cast<size_t>(kQsaTopkSplitMaxNq);
+        const size_t ch = static_cast<size_t>(kQsaTopkSplitChunks);
+        s.hist = sycl::malloc_device<int32_t>(nq * ch * 256, q);
+        s.state = sycl::malloc_device<uint32_t>(nq * 2, q);
+        s.counts = sycl::malloc_device<int32_t>(nq * ch * 2, q);
+        s.plan = sycl::malloc_device<int32_t>(nq * ch * 2, q);
+        if (!s.hist || !s.state || !s.counts || !s.plan) {
+            if (s.hist) sycl::free(s.hist, q);
+            if (s.state) sycl::free(s.state, q);
+            if (s.counts) sycl::free(s.counts, q);
+            if (s.plan) sycl::free(s.plan, q);
+            s = {};
+        }
+    }
+    return s;
+}
+
+// Bit-exact multi-WG radix top-k for long-context decode/verify (small nq, large max_blocks).
+// Splits each query's blocks across kQsaTopkSplitChunks work-groups for parallel radix passes and parallel
+// order-preserving emission; output IDs are bit-identical to launch_topk_ref.
+template <int BlockSize>
+sycl::event launch_topk_split(sycl::queue& q, const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                              int64_t cap, int32_t* ids, const TopkSplitScratch& ws) {
+    constexpr int kC = kQsaTopkSplitChunks;
+    constexpr int kT = TOPK_T;   // 256
+    const size_t split_groups = static_cast<size_t>(nq) * static_cast<size_t>(kC);
+
+    // Four radix passes (MSB -> LSB), each split across kC work-groups per query.
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<int, 1> lhist(sycl::range<1>(256), h);
+            h.parallel_for(sycl::nd_range<1>(split_groups * kT, kT),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kT)]] {
+                const auto grp = it.get_group();
+                const int64_t wg = static_cast<int64_t>(it.get_group(0));
+                const int64_t qi = wg / kC;
+                const int c = static_cast<int>(wg % kC);
+                const int t = static_cast<int>(it.get_local_id(0));
+                const int32_t* st = steps + qi * kStepCount;
+                const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+                if (n_kv <= width) return;
+                lhist[t] = 0;
+                sycl::group_barrier(grp);
+                const uint32_t prefix = pass == 0 ? 0u : ws.state[qi * 2 + 0];
+                const int64_t nb = n_bid + 1;
+                const int64_t c_per = (nb + kC - 1) / kC;
+                const int64_t cb0 = static_cast<int64_t>(c) * c_per;
+                const int64_t cb1 = (cb0 + c_per < nb) ? (cb0 + c_per) : nb;
+                const float* sc = scores + qi * max_blocks;
+                for (int64_t b = cb0 + t; b < cb1; b += kT) {
+                    const int w = b < n_bid ? BlockSize : static_cast<int>(n_kv - n_bid * BlockSize);
+                    if (w == 0) continue;
+                    const uint32_t k = order_key(sc[b]);
+                    if ((k & hi_mask) == (prefix & hi_mask)) local_atomic(lhist[(k >> shift) & 255]).fetch_add(w);
+                }
+                sycl::group_barrier(grp);
+                ws.hist[(qi * kC + c) * 256 + t] = lhist[t];
+            });
+        });
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<int, 1> s_digit_above(sycl::range<1>(2), h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nq) * kT, kT),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kT)]] {
+                const auto grp = it.get_group();
+                const int64_t qi = static_cast<int64_t>(it.get_group(0));
+                const int t = static_cast<int>(it.get_local_id(0));
+                const int32_t* st = steps + qi * kStepCount;
+                const int64_t n_kv = st[kStepNKv], width = st[kStepWidth];
+                if (n_kv <= width) return;
+                const uint32_t prev_prefix = pass == 0 ? 0u : ws.state[qi * 2 + 0];
+                const int prev_above = pass == 0 ? 0 : static_cast<int>(ws.state[qi * 2 + 1]);
+                const int bin = 255 - t;
+                int sum = 0;
+                for (int c = 0; c < kC; ++c) sum += ws.hist[(qi * kC + c) * 256 + bin];
+                pick_digit(grp, t, sum, prev_above, width, s_digit_above);
+                if (t == 0) {
+                    ws.state[qi * 2 + 0] = prev_prefix | (static_cast<uint32_t>(s_digit_above[0]) << shift);
+                    ws.state[qi * 2 + 1] = static_cast<uint32_t>(s_digit_above[1]);
+                }
+            });
+        });
+    }
+
+    // Count per-chunk (gt, eq) cells; also emit identity directly when n_kv <= width.
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(split_groups * kT, kT),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kT)]] {
+            const auto grp = it.get_group();
+            const int64_t wg = static_cast<int64_t>(it.get_group(0));
+            const int64_t qi = wg / kC;
+            const int c = static_cast<int>(wg % kC);
+            const int t = static_cast<int>(it.get_local_id(0));
+            const int32_t* st = steps + qi * kStepCount;
+            const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+            if (n_kv <= width) {
+                int32_t* out = ids + qi * cap;
+                for (int64_t j = static_cast<int64_t>(c) * kT + t; j < n_kv; j += static_cast<int64_t>(kC) * kT)
+                    out[j] = static_cast<int32_t>(j);
+                return;
+            }
+            const uint32_t thr = ws.state[qi * 2 + 0];
+            const int64_t nb = n_bid + 1;
+            const int64_t c_per = (nb + kC - 1) / kC;
+            const int64_t cb0 = static_cast<int64_t>(c) * c_per;
+            const int64_t cb1 = (cb0 + c_per < nb) ? (cb0 + c_per) : nb;
+            const float* sc = scores + qi * max_blocks;
+            int gt = 0, eq = 0;
+            for (int64_t b = cb0 + t; b < cb1; b += kT) {
+                const int w = b < n_bid ? BlockSize : static_cast<int>(n_kv - n_bid * BlockSize);
+                if (w == 0) continue;
+                const uint32_t k = order_key(sc[b]);
+                if (k > thr) gt += w;
+                else if (k == thr) eq += w;
+            }
+            const int gt_sum = sycl::reduce_over_group(grp, gt, sycl::plus<int>());
+            const int eq_sum = sycl::reduce_over_group(grp, eq, sycl::plus<int>());
+            if (t == 0) {
+                ws.counts[(qi * kC + c) * 2 + 0] = gt_sum;
+                ws.counts[(qi * kC + c) * 2 + 1] = eq_sum;
+            }
+        });
+    });
+
+    // Prefix-plan per-chunk output base and tie quota.
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nq) * WARP, WARP),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WARP)]] {
+            const auto grp = it.get_group();
+            const int64_t qi = static_cast<int64_t>(it.get_group(0));
+            const int c = static_cast<int>(it.get_local_id(0));
+            const int32_t* st = steps + qi * kStepCount;
+            const int64_t n_kv = st[kStepNKv], width = st[kStepWidth];
+            if (n_kv <= width) return;
+            const int eq_budget = static_cast<int>(width) - static_cast<int>(ws.state[qi * 2 + 1]);
+            const int gt_c = c < kC ? ws.counts[(qi * kC + c) * 2 + 0] : 0;
+            const int eq_c = c < kC ? ws.counts[(qi * kC + c) * 2 + 1] : 0;
+            const int gt_before = sycl::exclusive_scan_over_group(grp, gt_c, sycl::plus<int>());
+            const int eq_before = sycl::exclusive_scan_over_group(grp, eq_c, sycl::plus<int>());
+            if (c < kC) {
+                const int eq_used_before = eq_before < eq_budget ? eq_before : eq_budget;
+                int eq_rem = eq_budget - eq_before;
+                if (eq_rem < 0) eq_rem = 0;
+                const int eq_quota = eq_c < eq_rem ? eq_c : eq_rem;
+                ws.plan[(qi * kC + c) * 2 + 0] = gt_before + eq_used_before;
+                ws.plan[(qi * kC + c) * 2 + 1] = eq_quota;
+            }
+        });
+    });
+
+    // Parallel order-preserving emission per chunk.
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(split_groups * kT, kT),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kT)]] {
+            const auto grp = it.get_group();
+            const int64_t wg = static_cast<int64_t>(it.get_group(0));
+            const int64_t qi = wg / kC;
+            const int c = static_cast<int>(wg % kC);
+            const int t = static_cast<int>(it.get_local_id(0));
+            const int32_t* st = steps + qi * kStepCount;
+            const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+            if (n_kv <= width) return;
+            const uint32_t thr = ws.state[qi * 2 + 0];
+            const int chunk_base = ws.plan[(qi * kC + c) * 2 + 0];
+            const int chunk_eq_quota = ws.plan[(qi * kC + c) * 2 + 1];
+            const int64_t nb = n_bid + 1;
+            const int64_t c_per = (nb + kC - 1) / kC;
+            const int64_t cb0 = static_cast<int64_t>(c) * c_per;
+            const int64_t cb1 = (cb0 + c_per < nb) ? (cb0 + c_per) : nb;
+            const int64_t c_len = cb1 > cb0 ? (cb1 - cb0) : 0;
+            const int64_t t_per = (c_len + kT - 1) / kT;
+            const int64_t b0 = cb0 + static_cast<int64_t>(t) * t_per;
+            const int64_t b1 = (b0 + t_per < cb1) ? (b0 + t_per) : cb1;
+            const float* sc = scores + qi * max_blocks;
+            int gt = 0, eq = 0;
+            for (int64_t b = b0; b < b1; ++b) {
+                const int w = b < n_bid ? BlockSize : static_cast<int>(n_kv - n_bid * BlockSize);
+                if (w == 0) continue;
+                const uint32_t k = order_key(sc[b]);
+                if (k > thr) gt += w;
+                else if (k == thr) eq += w;
+            }
+            const int eq_before = sycl::exclusive_scan_over_group(grp, eq, sycl::plus<int>());
+            int my_eq = chunk_eq_quota - eq_before;
+            if (my_eq < 0) my_eq = 0;
+            if (my_eq > eq) my_eq = eq;
+            const int sel = gt + my_eq;
+            int64_t wpos = static_cast<int64_t>(chunk_base) +
+                           static_cast<int64_t>(sycl::exclusive_scan_over_group(grp, sel, sycl::plus<int>()));
+            int32_t* out = ids + qi * cap;
+            int eq_left = my_eq;
+            for (int64_t b = b0; b < b1; ++b) {
+                const int w = b < n_bid ? BlockSize : static_cast<int>(n_kv - n_bid * BlockSize);
+                if (w == 0) continue;
+                const uint32_t k = order_key(sc[b]);
+                if (k > thr) {
+                    for (int j = 0; j < w; ++j) out[wpos++] = static_cast<int32_t>(b * BlockSize + j);
+                } else if (k == thr) {
+                    for (int j = 0; j < w && eq_left > 0; ++j, --eq_left)
+                        out[wpos++] = static_cast<int32_t>(b * BlockSize + j);
+                }
+            }
+        });
+    });
 }
 
 }  // namespace
@@ -1220,10 +1443,23 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // work-group (topk_wide_fits) runs as well; the same ids
     static const bool old = strata::env_get("TOPK_OLD") != nullptr;
     static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
+    static const bool split_on = [] {
+        const char* v = strata::env_get("TOPK_SPLIT");
+        return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+    }();
     if (nq <= 0) return;
     if ((s.idx_block != R && s.idx_block != 1) || cap < qsa_selection_width(kTopkMaxCells, s))
         throw core::DeviceError("qsa_block_topk: unsupported geometry or cap");
     auto& q = queue_for(stream);
+    if (!old && split_on && qsa_topk_split_chunks(nq, max_blocks) > 0 && xe::max_work_group(q) >= TOPK_T) {
+        const TopkSplitScratch ws = topk_split_scratch(q);
+        if (ws.hist != nullptr) {
+            const auto e = s.idx_block == 1 ? launch_topk_split<1>(q, scores, steps, nq, max_blocks, cap, ids, ws)
+                                            : launch_topk_split<R>(q, scores, steps, nq, max_blocks, cap, ids, ws);
+            finish(stream, e, "qsa_block_topk split");
+            return;
+        }
+    }
     const bool wide = !old && (s.idx_block == 1 ? topk_wide_fits<1>(q) : topk_wide_fits<R>(q));
     if (!wide) {
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
@@ -1275,13 +1511,24 @@ void qsa_select_prefill(const float* pooled, const float* dead, const float* q_i
     static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
     static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
     static const bool old = strata::env_get("TOPK_OLD") != nullptr;
+    static const bool l2_tile_on = strata::env_auto("QSA_L2_TILE") != 0;
     auto& q = queue_for(stream);
-    const bool fast = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
-                      q.get_device().get_info<sycl::info::device::local_mem_size>() >=
-                          sizeof(float) * (SM_QS + SM_KS) * SM_KC;
-    if (!scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, fast))
-        qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
-    select_topk_prefill(q, fast, old, sample_on, scores, steps, nq, max_blocks, active_blocks, cap, s, ids, stream);
+    const int64_t stride_blk = active_blocks > 0 ? active_blocks : max_blocks;
+    const int64_t q_tile = l2_tile_on ? qsa_idx_q_tile(nq, true, stride_blk) : nq;
+    for (int64_t q0 = 0; q0 < nq; q0 += q_tile) {
+        const int64_t qt = std::min<int64_t>(q_tile, nq - q0);
+        const float* qi_ptr = q_idx + q0 * IDX_HEADS * IDX_DIM;
+        const int32_t* st_ptr = steps + q0 * kStepCount;
+        float* sc_ptr = scores + q0 * max_blocks;
+        int32_t* id_ptr = ids + q0 * cap;
+        const bool fast = enabled && qt >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
+                          q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+                              sizeof(float) * (SM_QS + SM_KS) * SM_KC;
+        if (!scores_tc(pooled, dead, qi_ptr, st_ptr, qt, max_blocks, s, sc_ptr, stream, active_blocks, fast))
+            qsa_block_scores(pooled, dead, qi_ptr, st_ptr, qt, max_blocks, s, sc_ptr, stream, active_blocks);
+        select_topk_prefill(q, fast, old, sample_on, sc_ptr, st_ptr, qt, max_blocks, active_blocks, cap, s, id_ptr,
+                            stream);
+    }
 }
 
 void qsa_select_prefill_with_current(const float* pooled, const float* dead, const float* q_idx, int32_t* steps,
@@ -1294,34 +1541,45 @@ void qsa_select_prefill_with_current(const float* pooled, const float* dead, con
     static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
     static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
     static const bool old = strata::env_get("TOPK_OLD") != nullptr;
+    static const bool l2_tile_on = strata::env_auto("QSA_L2_TILE") != 0;
     auto& q = queue_for(stream);
-    const bool fast = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
-                      q.get_device().get_info<sycl::info::device::local_mem_size>() >=
-                          sizeof(float) * (SM_QS + SM_KS) * SM_KC;
-    if (!scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, fast))
-        qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
     const int budget = (int) s.idx_top_k;
-    q.parallel_for(sycl::range<1>((size_t) nq), [=](sycl::id<1> id) {
-        int32_t* st = steps + id[0] * kStepCount;
-        const int n = st[kStepNKv];
-        const int complete = n - n % R;
-        st[kStepNKv] = complete;
-        st[kStepWidth] = complete < budget ? complete : budget;
-    });
-    select_topk_prefill(q, fast, old, sample_on, scores, steps, nq, max_blocks, active_blocks, cap, s, ids, stream);
-    q.parallel_for(sycl::range<1>((size_t) nq), [=](sycl::id<1> id) {
-        int32_t* st = steps + id[0] * kStepCount;
-        const int n = st[kStepPos] + 1, complete = n - n % R;
-        int width = st[kStepWidth];
-        int32_t* out = ids + id[0] * cap;
-        if (n != complete) {
-            for (int cell = complete; cell < n; ++cell) out[width++] = cell;
-        } else if (n > width && out[width - 1] != n - 1) {
-            for (int cell = n - R; cell < n; ++cell) out[width++] = cell;
-        }
-        st[kStepNKv] = n;
-        st[kStepWidth] = width;
-    });
+    const int64_t stride_blk = active_blocks > 0 ? active_blocks : max_blocks;
+    const int64_t q_tile = l2_tile_on ? qsa_idx_q_tile(nq, true, stride_blk) : nq;
+    for (int64_t q0 = 0; q0 < nq; q0 += q_tile) {
+        const int64_t qt = std::min<int64_t>(q_tile, nq - q0);
+        const float* qi_ptr = q_idx + q0 * IDX_HEADS * IDX_DIM;
+        int32_t* st_ptr = steps + q0 * kStepCount;
+        float* sc_ptr = scores + q0 * max_blocks;
+        int32_t* id_ptr = ids + q0 * cap;
+        const bool fast = enabled && qt >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
+                          q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+                              sizeof(float) * (SM_QS + SM_KS) * SM_KC;
+        if (!scores_tc(pooled, dead, qi_ptr, st_ptr, qt, max_blocks, s, sc_ptr, stream, active_blocks, fast))
+            qsa_block_scores(pooled, dead, qi_ptr, st_ptr, qt, max_blocks, s, sc_ptr, stream, active_blocks);
+        q.parallel_for(sycl::range<1>((size_t) qt), [=](sycl::id<1> id) {
+            int32_t* st = st_ptr + id[0] * kStepCount;
+            const int n = st[kStepNKv];
+            const int complete = n - n % R;
+            st[kStepNKv] = complete;
+            st[kStepWidth] = complete < budget ? complete : budget;
+        });
+        select_topk_prefill(q, fast, old, sample_on, sc_ptr, st_ptr, qt, max_blocks, active_blocks, cap, s, id_ptr,
+                            stream);
+        q.parallel_for(sycl::range<1>((size_t) qt), [=](sycl::id<1> id) {
+            int32_t* st = st_ptr + id[0] * kStepCount;
+            const int n = st[kStepPos] + 1, complete = n - n % R;
+            int width = st[kStepWidth];
+            int32_t* out = id_ptr + id[0] * cap;
+            if (n != complete) {
+                for (int cell = complete; cell < n; ++cell) out[width++] = cell;
+            } else if (n > width && out[width - 1] != n - 1) {
+                for (int cell = n - R; cell < n; ++cell) out[width++] = cell;
+            }
+            st[kStepNKv] = n;
+            st[kStepWidth] = width;
+        });
+    }
 }
 
 void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

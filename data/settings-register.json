@@ -2607,7 +2607,7 @@
   },
   "QSA_EAGER": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:611"
+    "src/kernels/xe/qsa_select.cpp:834"
    ]
   },
   "QSA_GQA_PL": {
@@ -2618,6 +2618,12 @@
   "QSA_GQA_QL": {
    "reads": [
     "src/kernels/xe/qsa_prompt_attn_esimd.cpp:4987"
+   ]
+  },
+  "QSA_L2_TILE": {
+   "reads": [
+    "src/kernels/xe/qsa_select.cpp:1514",
+    "src/kernels/xe/qsa_select.cpp:1544"
    ]
   },
   "QSA_MIN_CHUNK": {
@@ -2653,9 +2659,9 @@
   },
   "QSA_SELECT_FAST": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1275",
-    "src/kernels/xe/qsa_select.cpp:1294",
-    "src/kernels/xe/qsa_select.cpp:1345"
+    "src/kernels/xe/qsa_select.cpp:1511",
+    "src/kernels/xe/qsa_select.cpp:1541",
+    "src/kernels/xe/qsa_select.cpp:1603"
    ]
   },
   "QSA_SPLIT": {
@@ -2867,12 +2873,12 @@
   },
   "SELECT_SIMT": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1101"
+    "src/kernels/xe/qsa_select.cpp:1324"
    ]
   },
   "SELECT_WMMA": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1104"
+    "src/kernels/xe/qsa_select.cpp:1327"
    ]
   },
   "SELF_MMAP_RECLAIM_CREDIT": {
@@ -3227,18 +3233,23 @@
   },
   "TOPK_OLD": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1221",
-    "src/kernels/xe/qsa_select.cpp:1277",
-    "src/kernels/xe/qsa_select.cpp:1296",
-    "src/kernels/xe/qsa_select.cpp:1347"
+    "src/kernels/xe/qsa_select.cpp:1444",
+    "src/kernels/xe/qsa_select.cpp:1513",
+    "src/kernels/xe/qsa_select.cpp:1543",
+    "src/kernels/xe/qsa_select.cpp:1605"
    ]
   },
   "TOPK_SAMPLE": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1222",
-    "src/kernels/xe/qsa_select.cpp:1276",
-    "src/kernels/xe/qsa_select.cpp:1295",
-    "src/kernels/xe/qsa_select.cpp:1346"
+    "src/kernels/xe/qsa_select.cpp:1445",
+    "src/kernels/xe/qsa_select.cpp:1512",
+    "src/kernels/xe/qsa_select.cpp:1542",
+    "src/kernels/xe/qsa_select.cpp:1604"
+   ]
+  },
+  "TOPK_SPLIT": {
+   "reads": [
+    "src/kernels/xe/qsa_select.cpp:1447"
    ]
   },
   "TOP_PROB_SPLIT": {
