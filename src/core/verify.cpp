@@ -580,17 +580,48 @@ Verifier::~Verifier() {
     if (h_ple_flag_) strata::gpu::free_signal_u32(h_ple_flag_);
 }
 
+namespace {
+bool verify_eager_env() {
+    static const bool on = [] {
+        const char* e = strata::env_get("VERIFY_EAGER");
+        return e != nullptr && std::strtol(e, nullptr, 10) != 0;
+    }();
+    return on;
+}
+}  // namespace
+
 void Verifier::tune_device(const ModelGeometry& g, void* stream) {
+    // When XESTRATA_VERIFY_EAGER=1 is set, avoid command-graph probes during startup (e.g. tight VRAM / i915 DG2
+    // command-buffer host-OOM); kernels fall back to their default forms.
+    const bool skip_graphs = verify_eager_env();
     // the GDN step's fastest form on this device for each window size
-    if (g.ssm_v_heads > 0 && g.ssm_k_heads > 0)
-        strata::kernels::gdn_step_tune((int) g.ssm_conv_channels, (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
+    if (!skip_graphs && g.ssm_v_heads > 0 && g.ssm_k_heads > 0) {
+        try {
+            strata::kernels::gdn_step_tune((int) g.ssm_conv_channels, (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "xestrata verify: GDN step tuning failed (%s); keeping default kernel form\n", e.what());
+        }
+    }
     // and the PCIe share's fetch: the work-groups that fill this device's link
-    strata::kernels::fetch_blobs_tune(stream);
+    try {
+        strata::kernels::fetch_blobs_tune(stream);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata verify: PCIe fetch tuning failed (%s); keeping default work-group count\n", e.what());
+    }
     // and the multi-row BF16 GEMV's form for the window's shapes: the router, the indexer's key and query, the PLE
     // block's key and value
-    for (const int64_t n_out : {(int64_t) g.n_expert, (int64_t) g.idx_key_dim, (int64_t) g.idx_q_heads * g.idx_key_dim,
-                                (int64_t) g.hc_dim(), (int64_t) g.n_embd})
-        strata::kernels::bf16_gemv_fp32_mmvf_multi_tune(g.n_embd, n_out, stream);
+    if (!skip_graphs) {
+        for (const int64_t n_out : {(int64_t) g.n_expert, (int64_t) g.idx_key_dim, (int64_t) g.idx_q_heads * g.idx_key_dim,
+                                    (int64_t) g.hc_dim(), (int64_t) g.n_embd}) {
+            try {
+                strata::kernels::bf16_gemv_fp32_mmvf_multi_tune(g.n_embd, n_out, stream);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "xestrata verify: BF16 GEMV tuning failed (%s); keeping default kernel forms\n",
+                             e.what());
+                break;
+            }
+        }
+    }
 }
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
@@ -942,13 +973,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
+    eager_graph_ = verify_eager_env();
+    eager_fallback_logged_ = eager_graph_;
     try {   // before any graph is recorded
         tune_device(g, cs_);
     } catch (const std::exception& e) {
         err = std::string("verify: ") + e.what();
         return false;
     }
-    {   // the mixer's side branches (upstream 2e4ddf6e) where they pay on this device: measured once (the RTX 4070
+    if (eager_graph_) {
+        df_branch_ = false;
+        fetch_branch_ = false;
+        std::fprintf(stderr, "xestrata verify: command graphs disabled (XESTRATA_VERIFY_EAGER=1); running windows eagerly\n");
+    } else {   // the mixer's side branches (upstream 2e4ddf6e) where they pay on this device: measured once (the RTX 4070
         // +0.7%; the B70 lost 4%, its graphs' forks and joins cost more than the overlap gave).  STRATA_DF_BRANCH=0|1
         // fixes the choice.
         const char* v = strata::env_get("DF_BRANCH");
@@ -1039,8 +1076,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const auto& la = strata::kernels::flash_loop::adapter();
     const bool loop_on = la.loaded() && !bypass_loaded_;
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
-    const bool eager_kv = eager_pool_ != nullptr;
-    const bool eager_mode = eager_kv || (mix_loader_ != nullptr && !mix_loader_->all_gpu_resident());
+    const bool eager_host = eager_pool_ != nullptr;
+    const bool eager_mode = eager_graph_ || eager_host || (mix_loader_ != nullptr && !mix_loader_->all_gpu_resident());
     const int G = (split_ && T >= 2 && !batch_rec_ && !eager_mode) ? 2 : 1;   // a batch window is one group
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input on a side branch of the graph.  fork(i): side i
     // after everything on cs so far; join(i): cs after everything on side i - a branch never races with what came
@@ -1810,7 +1847,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     pools.tree_pos0 = tree_pos0_;
                 }
                 if (qbr && !join(0)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
-                if (eager_kv && st.kv_mode == 2 && st.host.present() && qsa_kv_vram() > 0) {
+                if (eager_kv_split_ && st.kv_mode == 2 && st.host.present() && qsa_kv_vram() > 0) {
                     if (!kv_split_.attend_sparse(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                  step_ + (size_t) tb * kStepCount, h_step_ + (size_t) tb * kStepCount,
                                                  cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
@@ -2036,7 +2073,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         mode.direct_combine = direct_res;
         mode.device_plan = device_plan_;
         mode.rows_only = dec_batch;
-        mode.fetch_side = (fetch_branch_ && !eager_kv) ? fetch_side_ : nullptr;   // the PCIe share's fetch beside the VRAM hits
+        mode.fetch_side = (fetch_branch_ && !eager_mode) ? fetch_side_ : nullptr;   // the PCIe share's fetch beside the VRAM hits
         mode.had_signs = had_sh_;
         if (prof_on_ && grp == 0) mode.stamp = [&stamp, l, grp](int i) { stamp(l, i, grp); };
         if (mix_loader_ != nullptr) {
@@ -2057,7 +2094,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                       pre_g256))
                 return false;
         } else {
-            if (eager_kv && !recording_res_) {
+            if (eager_host && !recording_res_) {
                 if (!strata::gpu::stream_sync(cs)) {
                     err = std::string("verify eager sync: ") + strata::gpu::last_error();
                     return false;
@@ -2149,7 +2186,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
 
     // segmented: a graph ends where the host must answer a ring (before each group's experts)
     auto cut = [&]() -> bool {
-        if (!win_.segmented() || recording_res_) return true;
+        if (!win_.segmented() || recording_res_ || eager_mode || seg_out_ == nullptr) return true;
         strata::gpu::Graph* e = nullptr;
         if (!strata::gpu::end_capture(cs, &e)) {
             err = std::string("verify: segment capture: ") + strata::gpu::last_error();
@@ -2277,7 +2314,8 @@ std::string Verifier::profile_report() {
 
 bool Verifier::window_fits(int T) const {
     if (T < 1 || T > max_t_) return false;
-    if (exec_[T] != nullptr || !segs_[T].empty() || exec_res_[T] != nullptr || graph_bytes_max_ == 0) return true;
+    if (eager_graph_ || exec_[T] != nullptr || !segs_[T].empty() || exec_res_[T] != nullptr || graph_bytes_max_ == 0)
+        return true;
     size_t free_b = 0, total_b = 0;
     if (!strata::gpu::mem_info(&free_b, &total_b)) return true;
     return free_b >= graph_bytes_max_ / 2 * 3 + ((size_t) 64 << 20);
@@ -2643,8 +2681,39 @@ bool Verifier::prepare_twindex_graph(int T, int64_t pos0, bool res, std::string&
     return true;
 }
 
-bool Verifier::capture_commit(std::string& err) {
-    if (commit_exec_ != nullptr) return true;
+void Verifier::switch_to_eager(const char* stage, const std::string& reason) {
+    if (!eager_fallback_logged_) {
+        std::fprintf(stderr, "xestrata verify: %s failed (%s); falling back to eager window execution "
+                             "(set XESTRATA_VERIFY_EAGER=1 to skip command graphs from start)\n",
+                     stage, reason.c_str());
+        eager_fallback_logged_ = true;
+    }
+    eager_graph_ = true;
+    df_branch_ = false;
+    fetch_branch_ = false;
+    graph_free0_ = 0;
+    if (cs_ != nullptr) (void) strata::gpu::stream_sync(cs_);
+    for (int t = 1; t <= strata::kernels::kWindowMaxT; ++t) {
+        if (exec_[t] != nullptr) {
+            strata::gpu::graph_destroy(exec_[t]);
+            exec_[t] = nullptr;
+        }
+        for (auto* e : segs_[t]) strata::gpu::graph_destroy(e);
+        segs_[t].clear();
+        if (exec_res_[t] != nullptr) {
+            strata::gpu::graph_destroy(exec_res_[t]);
+            exec_res_[t] = nullptr;
+        }
+        exec_tw_[t] = -1;
+        exec_res_tw_[t] = -1;
+    }
+    if (commit_exec_ != nullptr) {
+        strata::gpu::graph_destroy(commit_exec_);
+        commit_exec_ = nullptr;
+    }
+}
+
+bool Verifier::record_commit(std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -2654,10 +2723,6 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
-    if (!strata::gpu::begin_capture(cs_)) {
-        err = "verify: begin commit capture failed";
-        return false;
-    }
     bool ok = true;
     try {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
@@ -2761,7 +2826,16 @@ bool Verifier::capture_commit(std::string& err) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
     }
-    if (!ok) {
+    return ok;
+}
+
+bool Verifier::capture_commit(std::string& err) {
+    if (commit_exec_ != nullptr) return true;
+    if (!strata::gpu::begin_capture(cs_)) {
+        err = "verify: begin commit capture failed";
+        return false;
+    }
+    if (!record_commit(err)) {
         strata::gpu::abandon_capture(cs_);
         return false;
     }
@@ -2794,8 +2868,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool kv_cpu_split = qsa_kv_vram() > 0 && (pos0 + T) > qsa_kv_vram() &&
                               ss.qsa_states[ss.qsa_primary()].kv_mode == 2 &&
                               ss.qsa_states[ss.qsa_primary()].host.present();
-    const bool run_eager = kv_cpu_split || (mix_loader_ != nullptr && (!mix_loader_->all_gpu_resident() || !res_graph_));
-    const bool res = !run_eager && res_graph_ && all_resident();
+    bool run_eager = eager_graph_ || kv_cpu_split ||
+                     (mix_loader_ != nullptr && (!mix_loader_->all_gpu_resident() || !res_graph_));
+    bool res = !run_eager && res_graph_ && all_resident();
     if (!run_eager) {
         if (!prepare_twindex_graph(T, pos0, res, err)) return false;
     } else {
@@ -2805,8 +2880,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         qsa_below_bound_ = stage_qsa_below_bound(pos0 + T, want_tw);
     }
     captured_last_ = !run_eager && (res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty());
-    if (!run_eager && !(res ? capture_res(T, err) : capture(T, err))) return false;
-    if (!capture_commit(err)) return false;
+    if (!run_eager && !(res ? capture_res(T, err) : capture(T, err))) {
+        switch_to_eager("window capture", err);
+        err.clear();
+        run_eager = true;
+        res = false;
+        captured_last_ = false;
+    }
+    if (!run_eager && !capture_commit(err)) {
+        switch_to_eager("commit capture", err);
+        err.clear();
+        run_eager = true;
+        res = false;
+        captured_last_ = false;
+    }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -2850,17 +2937,31 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
         copy_from_mapped(redo_hist_, ss.ple.hist, HS, cs_);
     }
-    if (run_eager) {
-        eager_pool_ = kv_cpu_split ? pool : nullptr;
-        eager_user_ = kv_cpu_split ? user : nullptr;
+    auto exec_eager_window = [&]() -> bool {
+        const bool eager_res = !kv_cpu_split && mix_loader_ == nullptr && res_graph_ && all_resident();
+        eager_kv_split_ = kv_cpu_split;
+        eager_pool_ = (mix_loader_ == nullptr && !eager_res) ? pool : nullptr;
+        eager_user_ = (mix_loader_ == nullptr && !eager_res) ? user : nullptr;
+        recording_res_ = eager_res;
         const bool ok_eager = record_window(T, cs_, err);
+        recording_res_ = false;
         eager_pool_ = nullptr;
         eager_user_ = nullptr;
-        if (!ok_eager) return false;
+        eager_kv_split_ = false;
+        return ok_eager;
+    };
+    if (run_eager) {
+        if (!exec_eager_window()) return false;
     } else {
     VDBG("staged; launching\n");
     const bool le = strata::gpu::graph_launch(res ? exec_res_[T] : win_.segmented() ? segs_[T][0] : exec_[T], cs_);
-    if (!le) { err = std::string("verify: launch: ") + strata::gpu::last_error(); return false; }
+    if (!le) {
+        switch_to_eager("window graph launch", strata::gpu::last_error());
+        run_eager = true;
+        if (ple_late && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+        if (mix_loader_ == nullptr) win_.reset();
+        if (!exec_eager_window()) return false;
+    } else {
     if (!res && !win_.mark_done(cs_, err)) return false;   // wait_ring reads DEVICE_LOST from this event (#78)
     (void) strata::gpu::stream_idle(cs_);
     VDBG("launched\n");
@@ -2912,6 +3013,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_pool += dp;
         last_win_wait_ms_ += dw;
         last_win_pool_ms_ += dp;
+    }
     }
     }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
@@ -4256,8 +4358,21 @@ bool Verifier::commit(int n_keep, std::string& err) {
         return next_ == nullptr || next_->commit(n_keep, err);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const bool le = strata::gpu::graph_launch(commit_exec_, cs_);
-    if (!le) { err = std::string("verify: commit launch: ") + strata::gpu::last_error(); return false; }
+    if (!eager_graph_ && commit_exec_ == nullptr) {
+        if (!capture_commit(err)) {
+            switch_to_eager("commit capture", err);
+            err.clear();
+        }
+    }
+    if (eager_graph_ || commit_exec_ == nullptr) {
+        if (!record_commit(err)) return false;
+    } else {
+        const bool le = strata::gpu::graph_launch(commit_exec_, cs_);
+        if (!le) {
+            switch_to_eager("commit graph launch", strata::gpu::last_error());
+            if (!record_commit(err)) return false;
+        }
+    }
     // set_commit_async: no wait here - the next window runs on the same queue after it, and the drafter (its own
     // queue) reads only this window's final rows and its own K/V.  h_commit_ is next written after the next window's
     // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit, which

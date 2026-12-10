@@ -723,6 +723,11 @@ void gdn_step_tune(int C, int h_k, int h_v, void* stream) {
         const size_t n_g = (size_t) kVerifyNarrowT * h_v, n_y = (size_t) kVerifyNarrowT * S * h_v;
         float* buf = sycl::malloc_device<float>(n_state + n_h + 2 * n_g + 2 * n_y + S + n_y / 32 * 9, q);
         if (buf == nullptr) fail("gdn_step_tune: device allocation failed");
+        struct BufGuard {
+            float* p;
+            sycl::queue& q;
+            ~BufGuard() { if (p != nullptr) sycl::free(p, q); }
+        } guard{buf, q};
         float *state = buf, *h = state + n_state, *gate = h + n_h, *beta = gate + n_g, *z = beta + n_g;
         float *y = z + n_y, *gamma = y + n_y;
         auto* yq = reinterpret_cast<uint8_t*>(gamma + S);   // the window's q8_1 image (36 bytes a 32-value block)
@@ -756,7 +761,6 @@ void gdn_step_tune(int C, int h_k, int h_v, void* stream) {
             for (int form = 1; form < kGdnForms; ++form)
                 if (t_min[form] < t_min[c.form[T]]) c.form[T] = (int8_t) form;
         }
-        sycl::free(buf, q);
         // a wider window takes the eighth's form (untimed: the wide windows are a run's choice, the timing is not
         // worth its start-up time to every run)
         for (int T = kVerifyNarrowT + 1; T <= kVerifyMaxT; ++T) c.form[T] = c.form[kVerifyNarrowT];
@@ -1243,10 +1247,19 @@ void fetch_blobs_tune(void* stream) {
         auto* dst = sycl::malloc_device<uint8_t>((size_t) nb * blob, q);
         auto* src = sycl::malloc_device<unsigned long long>(nb, q);
         auto* n = sycl::malloc_device<int32_t>(1, q);
-        if (host == nullptr || dst == nullptr || src == nullptr || n == nullptr) {
-            sycl::free(host, q); sycl::free(dst, q); sycl::free(src, q); sycl::free(n, q);
-            return most;
-        }
+        struct FetchGuard {
+            uint8_t *host, *dst;
+            unsigned long long* src;
+            int32_t* n;
+            sycl::queue& q;
+            ~FetchGuard() {
+                if (host != nullptr) sycl::free(host, q);
+                if (dst != nullptr) sycl::free(dst, q);
+                if (src != nullptr) sycl::free(src, q);
+                if (n != nullptr) sycl::free(n, q);
+            }
+        } guard{host, dst, src, n, q};
+        if (host == nullptr || dst == nullptr || src == nullptr || n == nullptr) return most;
         std::memset(host, 1, (size_t) nb * blob);
         unsigned long long tab[nb];
         for (int k = 0; k < nb; ++k) tab[k] = (unsigned long long) (host + (size_t) k * blob);
@@ -1264,7 +1277,6 @@ void fetch_blobs_tune(void* stream) {
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 if (round > 0 && (t_min[c] == 0.0 || us < t_min[c])) t_min[c] = us;
             }
-        sycl::free(host, q); sycl::free(dst, q); sycl::free(src, q); sycl::free(n, q);
         const double best = *std::min_element(t_min.begin(), t_min.end());
         size_t pick = counts.size() - 1;
         for (size_t c = 0; c < counts.size(); ++c)

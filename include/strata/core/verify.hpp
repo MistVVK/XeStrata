@@ -646,8 +646,13 @@ private:
     InProcessStage local_next_;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err);
+    bool record_commit(std::string& err);
+    void switch_to_eager(const char* stage, const std::string& reason);
     bool record_window(int T, strata::gpu::Stream cs, std::string& err);
     KvSplitDecode kv_split_;
+    bool eager_graph_ = false;
+    bool eager_kv_split_ = false;
+    bool eager_fallback_logged_ = false;
     PoolMultiFn eager_pool_ = nullptr;
     void* eager_user_ = nullptr;
     static constexpr int kProfPer = 33;              // stamps per layer (32 left the hc-read second half's up-stamp

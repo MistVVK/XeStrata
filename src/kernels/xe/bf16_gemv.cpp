@@ -1371,8 +1371,18 @@ void bf16_gemv_fp32_mmvf_multi_tune(int64_t n_in, int64_t n_out, void* stream,
     uint16_t* w_own = w_dev == nullptr ? sycl::malloc_device<uint16_t>((size_t) n_out * (size_t) n_in, q) : nullptr;
     const uint16_t* w = w_dev != nullptr ? w_dev : w_own;
     float* y = sycl::malloc_device<float>(x_rows * (size_t) n_out, q);
+    struct TuneGuard {
+        float* x;
+        uint16_t* w_own;
+        float* y;
+        sycl::queue& q;
+        ~TuneGuard() {
+            if (x != nullptr) sycl::free(x, q);
+            if (w_own != nullptr) sycl::free(w_own, q);
+            if (y != nullptr) sycl::free(y, q);
+        }
+    } guard{x, w_own, y, q};
     if (!x || !w || !y) {
-        sycl::free(x, q); sycl::free(w_own, q); sycl::free(y, q);
         throw core::DeviceError("bf16_gemv_fp32_mmvf_multi_tune: device allocation failed");
     }
     q.fill(x, 0.5f, x_rows * (size_t) n_in);
@@ -1470,7 +1480,6 @@ void bf16_gemv_fp32_mmvf_multi_tune(int64_t n_in, int64_t n_out, void* stream,
         table.multi_form[shape] = forms;
         core::probe_save(q, "probe.bf16_gemv_v2", multi_key, encoded);
     }
-    sycl::free(x, q); sycl::free(w_own, q); sycl::free(y, q);
 }
 
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,

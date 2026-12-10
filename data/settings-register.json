@@ -47,7 +47,7 @@
   },
   "ALLOWED_HOSTS": {
    "reads": [
-    "serve/server.py:15573"
+    "serve/server.py:15583"
    ]
   },
   "ALLOW_UNPINNED": {
@@ -58,8 +58,8 @@
   },
   "API_KEY": {
    "reads": [
-    "serve/server.py:15119",
-    "serve/server.py:15541",
+    "serve/server.py:15129",
+    "serve/server.py:15551",
     "setup.py:11149",
     "tools/diagnose.py:170",
     "tools/image/lora_caption.py:103",
@@ -168,8 +168,8 @@
   },
   "BATCH_ATTN_ROWS": {
    "reads": [
-    "src/core/verify.cpp:1718",
-    "src/core/verify.cpp:3342"
+    "src/core/verify.cpp:1755",
+    "src/core/verify.cpp:3444"
    ]
   },
   "BATCH_DECODE_SHARE": {
@@ -257,7 +257,7 @@
   },
   "BLOCKING_CONSOLE": {
    "reads": [
-    "serve/server.py:15044"
+    "serve/server.py:15054"
    ]
   },
   "CACHE_DIR": {
@@ -330,12 +330,12 @@
   },
   "COMMIT_BATCH": {
    "reads": [
-    "src/core/verify.cpp:2671"
+    "src/core/verify.cpp:2736"
    ]
   },
   "COMMIT_SYNC": {
    "reads": [
-    "src/core/verify.cpp:4235"
+    "src/core/verify.cpp:4337"
    ]
   },
   "CONTEXT_COMPRESS": {
@@ -415,13 +415,13 @@
   },
   "DBG_GDN": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:785",
-    "src/kernels/xe/verify_kernels.cpp:855"
+    "src/kernels/xe/verify_kernels.cpp:789",
+    "src/kernels/xe/verify_kernels.cpp:859"
    ]
   },
   "DBG_NAN": {
    "reads": [
-    "src/core/verify.cpp:2970",
+    "src/core/verify.cpp:3072",
     "src/prefill/prefill.cpp:4755",
     "src/prefill/prefill.cpp:4929",
     "src/prefill/prefill.cpp:4941",
@@ -434,7 +434,7 @@
    "reads": [
     "serve/mcp.py:161",
     "serve/server.py:8526",
-    "serve/server.py:8709"
+    "serve/server.py:8719"
    ]
   },
   "DECODE_TIMING": {
@@ -445,7 +445,7 @@
   "DEC_BATCH": {
    "reads": [
     "src/core/expert_source.cpp:5165",
-    "src/core/verify.cpp:1053",
+    "src/core/verify.cpp:1090",
     "src/kernels/xe/shared_expert.cpp:190"
    ]
   },
@@ -549,17 +549,17 @@
   },
   "DF_BRANCH": {
    "reads": [
-    "src/core/verify.cpp:954"
+    "src/core/verify.cpp:991"
    ]
   },
   "DF_PLE": {
    "reads": [
-    "src/core/verify.cpp:1190"
+    "src/core/verify.cpp:1227"
    ]
   },
   "DF_QB_Q4": {
    "reads": [
-    "src/core/verify.cpp:1476"
+    "src/core/verify.cpp:1513"
    ]
   },
   "DIRECT_L1_EXPERT_GEMM": {
@@ -765,12 +765,12 @@
   },
   "FETCH_BRANCH": {
    "reads": [
-    "src/core/verify.cpp:972"
+    "src/core/verify.cpp:1009"
    ]
   },
   "FETCH_GROUPS": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:1201"
+    "src/kernels/xe/verify_kernels.cpp:1205"
    ]
   },
   "FETCH_THREADS": {
@@ -823,7 +823,7 @@
   },
   "FORCE_FAULT": {
    "reads": [
-    "src/core/verify.cpp:4176"
+    "src/core/verify.cpp:4278"
    ]
   },
   "FORCE_PROBE_KERNEL": {
@@ -859,8 +859,8 @@
   },
   "GDN_COMMIT_SPLIT": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:824",
-    "src/kernels/xe/verify_kernels.cpp:854"
+    "src/kernels/xe/verify_kernels.cpp:828",
+    "src/kernels/xe/verify_kernels.cpp:858"
    ]
   },
   "GDN_CONVL2": {
@@ -906,11 +906,11 @@
     "serve/images.py:2973",
     "serve/images.py:6661",
     "serve/lora_train.py:400",
-    "serve/server.py:15286",
-    "serve/server.py:15474",
-    "serve/server.py:15479",
-    "serve/server.py:15482",
-    "serve/server.py:15680",
+    "serve/server.py:15296",
+    "serve/server.py:15484",
+    "serve/server.py:15489",
+    "serve/server.py:15492",
+    "serve/server.py:15690",
     "serve/server.py:4528",
     "serve/server.py:5259",
     "src/core/device.cpp:216",
@@ -1039,7 +1039,7 @@
   },
   "HTTP_BACKLOG": {
    "reads": [
-    "serve/server.py:13856"
+    "serve/server.py:13866"
    ]
   },
   "HUNYUANIMAGE3_HOST_ENDS": {
@@ -1527,7 +1527,7 @@
   },
   "LAYER_SPLIT": {
    "reads": [
-    "serve/server.py:15316",
+    "serve/server.py:15326",
     "serve/server.py:4895",
     "serve/server.py:5205",
     "serve/server.py:5331"
@@ -1545,7 +1545,7 @@
   },
   "LFUSE_GATE": {
    "reads": [
-    "src/core/verify.cpp:1869"
+    "src/core/verify.cpp:1906"
    ]
   },
   "LFUSE_PAIR": {
@@ -1603,7 +1603,7 @@
   },
   "LOGPOS_TOPK": {
    "reads": [
-    "src/core/verify.cpp:4195"
+    "src/core/verify.cpp:4297"
    ]
   },
   "LOOKAHEAD": {
@@ -1625,7 +1625,7 @@
   },
   "LOOP_GUARD": {
    "reads": [
-    "serve/server.py:14506"
+    "serve/server.py:14516"
    ]
   },
   "LOOP_GUARD_THINK_PENALTIES": {
@@ -1655,7 +1655,7 @@
   },
   "MAX_BODY_MIB": {
    "reads": [
-    "serve/server.py:10333"
+    "serve/server.py:10343"
    ]
   },
   "MEMORY_LIMIT_MIB": {
@@ -1879,12 +1879,12 @@
   },
   "NAN_GUARD": {
    "reads": [
-    "src/core/verify.cpp:4101"
+    "src/core/verify.cpp:4203"
    ]
   },
   "NAN_INJECT": {
    "reads": [
-    "src/core/verify.cpp:4112"
+    "src/core/verify.cpp:4214"
    ]
   },
   "NEMOTRON_DUMP_GEN": {
@@ -2039,7 +2039,7 @@
   "ORPHAN_IMG_SPLICE": {
    "reads": [
     "include/strata/core/conversation_cache.hpp:48",
-    "serve/server.py:15323",
+    "serve/server.py:15333",
     "serve/server.py:3634",
     "serve/server.py:7283"
    ]
@@ -2230,7 +2230,7 @@
   },
   "PLE_BATCH": {
    "reads": [
-    "src/core/verify.cpp:1162",
+    "src/core/verify.cpp:1199",
     "src/prefill/prefill.cpp:3514",
     "src/prefill/prefill.cpp:7379"
    ]
@@ -2572,7 +2572,7 @@
   },
   "QFUSE": {
    "reads": [
-    "src/core/verify.cpp:1365"
+    "src/core/verify.cpp:1402"
    ]
   },
   "QSA_896_FIXTURES": {
@@ -2629,7 +2629,7 @@
   },
   "QSA_ROWS": {
    "reads": [
-    "src/core/verify.cpp:1773"
+    "src/core/verify.cpp:1810"
    ]
   },
   "QSA_SCAN_PROFILE": {
@@ -2728,7 +2728,7 @@
   },
   "REASONING_LOOP_RECOVERY": {
    "reads": [
-    "serve/server.py:15670"
+    "serve/server.py:15680"
    ]
   },
   "REASONING_NO_REOPEN": {
@@ -2758,7 +2758,7 @@
   },
   "REPLICA_START": {
    "reads": [
-    "serve/server.py:14598"
+    "serve/server.py:14608"
    ]
   },
   "REQUEST_LINES": {
@@ -3160,7 +3160,7 @@
   },
   "STOP_ON_STDIN_EOF": {
    "reads": [
-    "serve/server.py:14962"
+    "serve/server.py:14972"
    ]
   },
   "STREAM_EXPERTS": {
@@ -3229,7 +3229,7 @@
   },
   "TOP_PROB_SPLIT": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:1511"
+    "src/kernels/xe/verify_kernels.cpp:1523"
    ]
   },
   "TP2_PEER": {
@@ -3381,7 +3381,7 @@
   },
   "UNDECLARED_TOOL_CALLS": {
    "reads": [
-    "serve/server.py:14918"
+    "serve/server.py:14928"
    ]
   },
   "UPDATE_CHECK": {
@@ -3408,22 +3408,27 @@
    "reads": [
     "src/core/expert_source.cpp:5169",
     "src/core/expert_source.cpp:6843",
-    "src/core/verify.cpp:994"
+    "src/core/verify.cpp:1031"
+   ]
+  },
+  "VERIFY_EAGER": {
+   "reads": [
+    "src/core/verify.cpp:586"
    ]
   },
   "VERIFY_NODES": {
    "reads": [
-    "src/core/verify.cpp:2486"
+    "src/core/verify.cpp:2524"
    ]
   },
   "VERIFY_PROFILE": {
    "reads": [
-    "src/core/verify.cpp:906"
+    "src/core/verify.cpp:937"
    ]
   },
   "VERIFY_QDEDUP": {
    "reads": [
-    "src/core/verify.cpp:1971",
+    "src/core/verify.cpp:2008",
     "src/kernels/xe/shared_expert.cpp:177"
    ]
   },
@@ -3445,7 +3450,7 @@
   },
   "VISION_SYNC_STARTUP": {
    "reads": [
-    "serve/server.py:15333"
+    "serve/server.py:15343"
    ]
   },
   "VMM_HOME_PIN": {
