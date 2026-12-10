@@ -824,6 +824,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (!(g_kv_elastic && p.mode == 0 && !(g_kv_elastic_usm && ring_cells != 0)))   // elastic K/V pools
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + (uint64_t) 4 * 16;   // K/V pools (the VRAM slots)
+    if (g_kv_i4r != 0 && strata::kernels::kv_sink_enabled())
+        n += 2 * strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim) + 32;
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + (uint64_t) 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
@@ -915,6 +917,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else {
         st.k_pool = c.take<uint16_t>(rows * s.head_dim);
         st.v_pool = c.take<uint16_t>(rows * s.head_dim);
+    }
+    st.k_sink = nullptr;
+    st.v_sink = nullptr;
+    if (st.kv_i4r != 0 && strata::kernels::kv_sink_enabled()) {
+        const uint64_t sink_elems = strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim) / sizeof(uint16_t);
+        st.k_sink = c.take<uint16_t>(sink_elems);
+        st.v_sink = c.take<uint16_t>(sink_elems);
     }
     st.page_table = c.take<int32_t>((uint64_t) pages);
     st.n_pages = pages;
@@ -1041,6 +1050,11 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         const size_t i4b = (size_t) strata::kernels::kv_i4r_bytes_per_head((int) s.head_dim, st.kv_i4r);
         strata::gpu::memset_async(st.k_i4r, 0, rows * i4b, cs);
         strata::gpu::memset_async(st.v_i4r, 0, rows * i4b, cs);
+        if (st.k_sink != nullptr && st.v_sink != nullptr) {
+            const size_t sb = (size_t) strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim);
+            strata::gpu::memset_async(st.k_sink, 0, sb, cs);
+            strata::gpu::memset_async(st.v_sink, 0, sb, cs);
+        }
     } else if (st.kv_hybrid) {
         strata::gpu::memset_async(st.k_q, 0, rows * s.head_dim, cs);
         strata::gpu::memset_async(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
@@ -1070,7 +1084,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
-    if (st.kv_i4r != 0) { pools.k_i4r = st.k_i4r; pools.v_i4r = st.v_i4r; pools.i4r_bits = st.kv_i4r; }
+    if (st.kv_i4r != 0) {
+        pools.k_i4r = st.k_i4r; pools.v_i4r = st.v_i4r; pools.i4r_bits = st.kv_i4r;
+        pools.k_sink = st.k_sink; pools.v_sink = st.v_sink;
+    }
     else if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
@@ -1258,7 +1275,7 @@ if (st.kv_i4r != 0) {
     strata::kernels::fwht_i4r(b.kcur, g.n_head_kv, (int) g.head_dim, false, stream);
     strata::kernels::fwht_i4r(b.vcur, g.n_head_kv, (int) g.head_dim, false, stream);
     strata::kernels::kv_append_i4r_step(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, st.step, b.kcur, b.vcur, s,
-                                        stream, &st.host);
+                                        stream, &st.host, st.k_sink, st.v_sink);
 } else if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the output (a
     // mix of rotated values) is rotated back after attention.  Each append passes the used pool for both halves (a
@@ -1338,7 +1355,7 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     } else {
     if (st.kv_i4r != 0)
         strata::kernels::kv_gather_i4r_step(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, b.ids, st.step, cap, s,
-                                            b.k_scratch, b.v_scratch, stream);
+                                            b.k_scratch, b.v_scratch, stream, st.k_sink, st.v_sink);
     else if (st.kv_hybrid) {
         kv_gather_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, b.ids, st.step, cap, s,
                           b.k_scratch, b.k_scratch, stream);

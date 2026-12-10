@@ -221,6 +221,8 @@ struct QsaState {
     int kv_i4r = 0;
     uint8_t* k_i4r = nullptr;
     uint8_t* v_i4r = nullptr;
+    uint16_t* k_sink = nullptr;   ///< optional exact BF16 attention sinks for pos 0..3 (kv_sink.hpp)
+    uint16_t* v_sink = nullptr;
     /// Hybrid K8V4 (qsa_set_kv_hybrid, upstream 2aa8f72): K in INT8 (unrotated, so the scores stay INT8's), V in
     /// rotated Q4_0 (kv_q4.hpp): 816 B per cell.  Uses k_q / k_scale and v_q4.  Mode 0 only (no KV streaming); the
     /// MTP drafter's state stays INT8.

@@ -3767,6 +3767,8 @@ bool PlainModel::load_qwen(std::string& err) {
         tc_ring_.assign((size_t) n_attn, nullptr);
         k_i4r_.assign((size_t) n_attn, nullptr);
         v_i4r_.assign((size_t) n_attn, nullptr);
+        k_sink_.assign((size_t) n_attn, nullptr);
+        v_sink_.assign((size_t) n_attn, nullptr);
         tcq_defer_ = strata::env_auto("KV_TCQ_DEFER") != 0;
         // 3-tier elastic K/V growth:
         //   Tier 1 (2 MiB VMM): VMM K/V + VMM-segmented ExpertCache (or free-VRAM reserve on dense)
@@ -3877,6 +3879,8 @@ bool PlainModel::load_qwen(std::string& err) {
                 tc_ring_[a] = tc_ring_[0];
                 k_i4r_[a] = k_i4r_[0];
                 v_i4r_[a] = v_i4r_[0];
+                k_sink_[a] = k_sink_[0];
+                v_sink_[a] = v_sink_[0];
                 continue;
             }
             const bool vmm_here = (kv_elastic_tier_ == 1 || kv_elastic_tier_ == 2) && !kv_streamed(a) && !ringed(a);
@@ -3899,6 +3903,8 @@ bool PlainModel::load_qwen(std::string& err) {
             tc_ring_[a] = p.tc_ring;
             k_i4r_[a] = p.k_i4r;
             v_i4r_[a] = p.v_i4r;
+            k_sink_[a] = p.k_sink;
+            v_sink_[a] = p.v_sink;
             if (ok && kv_streamed(a) && !alloc_kv_host(a, err)) return false;
             if (!ok) {
                 err = "plain model: no VRAM for the K/V cache (" + std::to_string(opt_.max_cells) + " cells)";
@@ -5785,10 +5791,10 @@ PlainModel::KvPtrs PlainModel::kv_ptrs(size_t a, int slot) const {
     if (slot >= 0) {
         const SlotSession& ss = bslots_[(size_t) slot];
         p = {ss.k_pool[a], ss.v_pool[a], ss.k_scale[a], ss.v_scale[a], ss.k_q[a], ss.v_q[a], ss.k_q4[a], ss.v_q4[a],
-             ss.k_tc[a], ss.v_tc[a], ss.tc_ring[a], ss.k_i4r[a], ss.v_i4r[a]};
+             ss.k_tc[a], ss.v_tc[a], ss.tc_ring[a], ss.k_i4r[a], ss.v_i4r[a], ss.k_sink[a], ss.v_sink[a]};
     } else {
         p = {k_pool_[a], v_pool_[a], k_scale_[a], v_scale_[a], k_q_[a], v_q_[a], k_q4_[a], v_q4_[a], k_tc_[a],
-             v_tc_[a], tc_ring_[a], k_i4r_[a], v_i4r_[a]};
+             v_tc_[a], tc_ring_[a], k_i4r_[a], v_i4r_[a], k_sink_[a], v_sink_[a]};
     }
     return p;
 }
@@ -5812,6 +5818,8 @@ k::QsaAttnPools PlainModel::kv_pools(size_t a, int slot) const {
     pools.k_i4r = p.k_i4r;
     pools.v_i4r = p.v_i4r;
     pools.i4r_bits = opt_.kv_i4r;
+    pools.k_sink = p.k_sink;
+    pools.v_sink = p.v_sink;
     pools.page_table = table_of(a);   // the identity (a ring's for a sliding-window layer): a slot's pools have the
                                       // live session's shape
     if (slot < 0 && kv_streamed(a)) {   // the streamed layer: the host copy and the trailing cells the ring holds
@@ -5836,6 +5844,11 @@ std::vector<PlainModel::StatePart> PlainModel::kv_planes(size_t a, int slot, siz
     std::vector<StatePart> v;
     if (p.k_i4r != nullptr) {
         v = {{p.k_i4r, i4}, {p.v_i4r, i4}};
+        if (p.k_sink != nullptr && p.v_sink != nullptr) {
+            const size_t sb = (size_t) k::kv_sink_plane_bytes(attn_shapes().n_head_kv, (int64_t) HD);
+            v.push_back({p.k_sink, sb});
+            v.push_back({p.v_sink, sb});
+        }
     } else if (p.k_tc != nullptr) {
         v = {{p.k_tc, tc}, {p.v_tc, tc}};
         if (p.tc_ring != nullptr)   // the whole ring and its coded bound, whatever the cells
@@ -6043,6 +6056,15 @@ bool PlainModel::alloc_kv(KvPtrs& p, size_t cells, bool vmm) {
         const size_t i4 = cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r);
         take(p.k_i4r, i4);
         take(p.v_i4r, i4);
+        // Fixed 4-token BF16 attention-sink planes live outside --kv-grow VMM mapping (like tc_ring).
+        if (ok && k::kv_sink_enabled()) {
+            const size_t sb = (size_t) k::kv_sink_plane_bytes(attn_shapes().n_head_kv, (int64_t) HD);
+            if (!strata::gpu::alloc_device(&p.k_sink, sb) || !strata::gpu::memset(p.k_sink, 0, sb) ||
+                !strata::gpu::alloc_device(&p.v_sink, sb) || !strata::gpu::memset(p.v_sink, 0, sb))
+                return false;
+            allocs_.push_back(p.k_sink);
+            allocs_.push_back(p.v_sink);
+        }
     } else if (opt_.kv_tcq != 0) {
         const size_t tc = cells * (size_t) k::kv_tcq_bytes_per_head((int) HD, opt_.kv_tcq);
         take(p.k_tc, tc);
@@ -6300,6 +6322,7 @@ void PlainModel::kv_append_cells(size_t a, int slot, const int32_t* steps, int n
         ap.k_q = p.k_q; ap.v_q = p.v_q; ap.k_scale = p.k_scale; ap.v_scale = p.v_scale;
         ap.k_q4 = p.k_q4; ap.v_q4 = p.v_q4;
         ap.k_i4r = p.k_i4r; ap.v_i4r = p.v_i4r; ap.i4r_bits = opt_.kv_i4r;
+        ap.k_sink = p.k_sink; ap.v_sink = p.v_sink;
         return ap;
     };
     if (p.k_i4r != nullptr) {   // rotated midrise 4/6-bit (kv_i4r.hpp)
@@ -7231,13 +7254,20 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens, bool 
                 p.host = true;
                 parts.push_back(p);
             }
+            const KvPtrs kv = kv_ptrs(a, -1);
+            if (kv.k_sink != nullptr && kv.v_sink != nullptr) {
+                const size_t sb = (size_t) k::kv_sink_plane_bytes(qs.n_head_kv, qs.head_dim);
+                parts.push_back({kv.k_sink, sb});
+                parts.push_back({kv.v_sink, sb});
+            }
             continue;
         }
         const KvPtrs kv = kv_ptrs(a, slot);
         const size_t complete = (size_t) std::min(pages, tokens / qs.page_size);
         for (StatePart p : kv_planes(a, slot, cells)) {
-            // A draft can revisit the MTP layer's prior cell. Its KV, and TCQ's side ring, are not append-only.
-            if (slot < 0 && pages > 0 && p.dev != kv.tc_ring && !(has_mtp_ && (size_t) mtp_.attn == a))
+            // A draft can revisit the MTP layer's prior cell. Its KV, TCQ's side ring, and BF16 sinks are not append-only.
+            if (slot < 0 && pages > 0 && p.dev != kv.tc_ring && p.dev != kv.k_sink && p.dev != kv.v_sink &&
+                !(has_mtp_ && (size_t) mtp_.attn == a))
                 p.stable_prefix = p.bytes / (size_t) pages * complete;
             parts.push_back(p);
         }
@@ -7318,7 +7348,8 @@ void PlainModel::log_state_hash(int64_t tokens) {
             const bool host = st->kv_streamed(a);
             const auto planes = host ? st->kv_host_planes(a, cells) : st->kv_planes(a, -1, cells);
             for (const auto& p : planes) {
-                if (!p.dev || p.dev == st->kv_ptrs(a, -1).tc_ring) continue;
+                const KvPtrs kp = st->kv_ptrs(a, -1);
+                if (!p.dev || p.dev == kp.tc_ring || p.dev == kp.k_sink || p.dev == kp.v_sink) continue;
                 const size_t step = p.bytes / cells;
                 if (!hash(p.dev, complete * ps * heads * step, host, kv)) return;
                 for (size_t head = 0; tail != 0 && head < heads; ++head) {
@@ -7491,7 +7522,8 @@ bool PlainModel::alloc_batch_slots(std::string& err) {
         ss.gdn_conv.assign(gdn_conv_.size(), nullptr);
         ss.gdn_snap.assign(snaps ? gdn_state_.size() : 0, nullptr);
         ss.conv_snap.assign(snaps ? gdn_conv_.size() : 0, nullptr);
-        for (auto* v : {&ss.k_pool, &ss.v_pool, &ss.k_scale, &ss.v_scale}) v->assign(k_pool_.size(), nullptr);
+        for (auto* v : {&ss.k_pool, &ss.v_pool, &ss.k_scale, &ss.v_scale, &ss.k_sink, &ss.v_sink})
+            v->assign(k_pool_.size(), nullptr);
         for (auto* v : {&ss.k_q, &ss.v_q}) v->assign(k_pool_.size(), nullptr);
         for (auto* v : {&ss.k_q4, &ss.v_q4, &ss.k_tc, &ss.v_tc, &ss.tc_ring, &ss.k_i4r, &ss.v_i4r})
             v->assign(k_pool_.size(), nullptr);
@@ -7527,6 +7559,8 @@ bool PlainModel::alloc_batch_slots(std::string& err) {
             ss.tc_ring[a] = p.tc_ring;
             ss.k_i4r[a] = p.k_i4r;
             ss.v_i4r[a] = p.v_i4r;
+            ss.k_sink[a] = p.k_sink;
+            ss.v_sink[a] = p.v_sink;
         }
         if (!ok) break;   // what this slot took stays in allocs_ (freed with the model)
         bslots_.push_back(std::move(ss));
@@ -9620,6 +9654,8 @@ uint64_t PlainModel::short_prefill_buf_fingerprint() const noexcept {
         h = fnv1a64_ptr(h, kp.v_tc);
         h = fnv1a64_ptr(h, kp.k_i4r);
         h = fnv1a64_ptr(h, kp.v_i4r);
+        h = fnv1a64_ptr(h, kp.k_sink);
+        h = fnv1a64_ptr(h, kp.v_sink);
     }
     return h;
 }

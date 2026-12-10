@@ -1292,6 +1292,7 @@ private:
         std::vector<uint8_t*> k_q4, v_q4;
         std::vector<uint8_t*> k_tc, v_tc, tc_ring;
         std::vector<uint8_t*> k_i4r, v_i4r;
+        std::vector<uint16_t*> k_sink, v_sink;
     };
     std::vector<SlotSession> bslots_;
     bool bslot_snaps_ = false;   ///< the slots keep the states after their first row (--batch-mtp)
@@ -1835,6 +1836,7 @@ private:
         uint8_t *k_tc = nullptr, *v_tc = nullptr;
         uint8_t* tc_ring = nullptr;   ///< --kv tcq's INT8 ring of the cells not coded yet (deferred coding)
         uint8_t *k_i4r = nullptr, *v_i4r = nullptr;
+        uint16_t *k_sink = nullptr, *v_sink = nullptr;
     };
     KvPtrs kv_ptrs(size_t a, int slot) const;
     /// The buffers of attention block a in session `slot` for `cells` (cell, KV head) pairs and their bytes, in one
@@ -1989,6 +1991,7 @@ private:
     std::vector<uint8_t*> k_tc_, v_tc_;           ///< ...kv_tcq's trellis-coded rows
     std::vector<uint8_t*> tc_ring_;               ///< ...and their INT8 ring (kv_tcq.hpp), null when not deferred
     std::vector<uint8_t*> k_i4r_, v_i4r_;         ///< ...kv_i4r's rotated midrise 4/6-bit rows
+    std::vector<uint16_t*> k_sink_, v_sink_;      ///< ...exact BF16 attention sinks for pos 0..3 (kv_sink.hpp)
     /// --kv tcq: the cells kept as INT8 until their block of 16 is complete, then coded (kv_tcq.hpp); 0 with
     /// STRATA_KV_TCQ_DEFER=0 (each cell coded as it is written), for the comparison
     bool tcq_defer_ = true;

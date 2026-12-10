@@ -1635,7 +1635,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     const float* vc_b = vcur_ + tb * NKV * HD;
                     if (st.kv_i4r != 0)
                         kv_append_i4r_steps(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, step_b, (int) kStepCount, n,
-                                            kc_b, vc_b, s, cs, &st.host);
+                                            kc_b, vc_b, s, cs, &st.host, st.k_sink, st.v_sink);
                     else if (st.kv_hybrid) {   // K8V4: the used pool for both halves (layer.cpp)
                         const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
                         const bool mirror = st.host.present();   // streamed: the host copy too
@@ -1660,7 +1660,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     const int32_t* step_t = step_ + (size_t) t * kStepCount;
                     if (st.kv_i4r != 0)
                         kv_append_i4r_step(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                           vcur_ + t * NKV * HD, s, cs, &st.host);
+                                           vcur_ + t * NKV * HD, s, cs, &st.host, st.k_sink, st.v_sink);
                     else if (st.kv_hybrid) {   // K8V4: the used pool for both halves (layer.cpp)
                         const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
                         const bool mirror = st.host.present();   // streamed: the host copy too

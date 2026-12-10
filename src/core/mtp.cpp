@@ -1100,7 +1100,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         }
         if (st_.kv_i4r != 0)
             kv_append_i4r_steps(st_.k_i4r, st_.v_i4r, st_.kv_i4r, st_.page_table, step, 4, T, kcur_, vcur_, s, cs,
-                                &st_.host);
+                                &st_.host, st_.k_sink, st_.v_sink);
         else if (st_.kv_q4)
             kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
         else if (st_.kv_int8)
@@ -1110,7 +1110,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         for (int t = 0; t < T; ++t) {
             if (st_.kv_i4r != 0) {
                 kv_append_i4r_step(st_.k_i4r, st_.v_i4r, st_.kv_i4r, st_.page_table, step + (int64_t) t * 4,
-                                   kcur_ + (int64_t) t * NKV * HD, vcur_ + (int64_t) t * NKV * HD, s, cs, &st_.host);
+                                   kcur_ + (int64_t) t * NKV * HD, vcur_ + (int64_t) t * NKV * HD, s, cs, &st_.host,
+                                   st_.k_sink, st_.v_sink);
             } else if (st_.kv_q4) {
                 kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + (int64_t) t * 4, kcur_ + (int64_t) t * NKV * HD,
                                   vcur_ + (int64_t) t * NKV * HD, s, cs, &st_.host);

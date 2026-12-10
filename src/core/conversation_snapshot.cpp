@@ -483,6 +483,20 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
     }
+    if (st.kv_i4r != 0 && st.k_sink != nullptr && st.v_sink != nullptr) {
+        auto shapes = strata::kernels::qsa_real_shapes();
+        shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
+        const size_t sb = (size_t) strata::kernels::kv_sink_plane_bytes(g.n_head_kv, g.head_dim);
+        strata::gpu::memset_async(st.k_sink, 0, sb, nullptr);
+        strata::gpu::memset_async(st.v_sink, 0, sb, nullptr);
+        if (upto > 0) {
+            const bool use_host = st.kv_mode != 0 && st.host.k_i4r != nullptr && st.host.v_i4r != nullptr;
+            strata::kernels::kv_i4r_refresh_sink(use_host ? st.host.k_i4r : st.k_i4r,
+                                                 use_host ? st.host.v_i4r : st.v_i4r, st.kv_i4r,
+                                                 use_host ? nullptr : st.page_table, upto, shapes, st.k_sink, st.v_sink,
+                                                 nullptr);
+        }
+    }
     if (index && st.twindex != nullptr && st.twindex_layer >= 0) {
         st.twindex->reset_layer(st.twindex_layer, nullptr);
         const int64_t nb = upto / strata::kernels::qsa_real_shapes().idx_block;

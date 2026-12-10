@@ -2606,6 +2606,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                 f3.q_in_head_stride = HD; f3.n_rot = 0;
                                 f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
                                 f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                                f3.k_sink = kp.k_sink; f3.v_sink = kp.v_sink;
                                 f3.page_table = table_of((size_t) a);
                                 f3.host = host_by_dma ? nullptr : &kv_host_[(size_t) a];
                                 f3.stage = &kv_plane;
@@ -2625,6 +2626,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                    kv_stream_slots_, qs, cs);
                             }
                             pools = stage;
+                            { const KvPtrs kp_s = kv_ptrs((size_t) a, -1); pools.k_sink = kp_s.k_sink; pools.v_sink = kp_s.v_sink; }
                         } else if (fused_i4r) {
                             const KvPtrs kp = kv_ptrs((size_t) a, -1);
                             k::QkNormRopeFwhtKvI4r f3;
@@ -2632,6 +2634,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             f3.q_in_head_stride = HD; f3.n_rot = 0;
                             f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
                             f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                            f3.k_sink = kp.k_sink; f3.v_sink = kp.v_sink;
                             f3.page_table = table_of((size_t) a);
                             k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
                         } else {
@@ -2966,6 +2969,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             f3.n_rot = (int) s.rope_dims; f3.rope = rope_of(b);
                             f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
                             f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                            f3.k_sink = kp.k_sink; f3.v_sink = kp.v_sink;
                             f3.page_table = table_of((size_t) a);
                             f3.host = host_by_dma ? nullptr : &kv_host_[(size_t) a];
                             f3.stage = &kv_plane;
@@ -2987,6 +2991,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                kv_stream_slots_, qs, cs);
                         }
                         pools = stage;
+                        { const KvPtrs kp_s = kv_ptrs((size_t) a, -1); pools.k_sink = kp_s.k_sink; pools.v_sink = kp_s.v_sink; }
                     } else if (fused_i4r) {
                         const KvPtrs kp = kv_ptrs((size_t) a, -1);
                         k::QkNormRopeFwhtKvI4r f3;
@@ -2996,6 +3001,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         f3.n_rot = (int) s.rope_dims; f3.rope = rope_of(b);
                         f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
                         f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                        f3.k_sink = kp.k_sink; f3.v_sink = kp.v_sink;
                         f3.page_table = table_of((size_t) a);
                         k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
                     } else {
@@ -4460,6 +4466,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                 f3.n_rot = (int) s.rope_dims; f3.rope = rope_of(b);
                                 f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
                                 f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                                f3.k_sink = kp.k_sink; f3.v_sink = kp.v_sink;
                                 f3.page_table = table_of((size_t) a);
                                 f3.host = host_by_dma ? nullptr : &kv_host_[(size_t) a];
                                 f3.stage = &kv_plane;
@@ -4479,6 +4486,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                                    kv_stream_slots_, qs, cs);
                             }
                             pools = stage;
+                            { const KvPtrs kp_s = kv_ptrs((size_t) a, -1); pools.k_sink = kp_s.k_sink; pools.v_sink = kp_s.v_sink; }
                         } else if (fused_i4r) {
                             const KvPtrs kp = kv_ptrs((size_t) a, -1);
                             k::QkNormRopeFwhtKvI4r f3;
@@ -4488,6 +4496,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             f3.n_rot = (int) s.rope_dims; f3.rope = rope_of(b);
                             f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
                             f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                            f3.k_sink = kp.k_sink; f3.v_sink = kp.v_sink;
                             f3.page_table = table_of((size_t) a);
                             k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
                         } else {
