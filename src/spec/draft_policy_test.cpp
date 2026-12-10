@@ -325,6 +325,78 @@ int main() {
         check(std::fabs(cf.table[0][1] - 40.0) < 1e-6 && std::fabs(cf.table[0][6] - 40.0) < 1e-6,
               "take-over with no real sizes: guesses are clamped to the highest one");
     }
+    {
+        // Step 4: DFlash2 / BDraft2 separated calibration (`df2_dq_*`) + 1-pass `block_cost_ms` / `block_window`.
+        DraftPolicy p(8);
+        const float hi[7] = {0.92f, 0.90f, 0.88f, 0.86f, 0.84f, 0.82f, 0.80f};
+        // Cold-start (< 4 block rounds): falls back to df2_window(..., fallback_conf).
+        check(p.block_window(hi, 8, 0.50) == 6, "block_window cold start: delegates to df2_window fallback");
+
+        // Separated statistics: training MTP drafts to fail does NOT corrupt DFlash2 calibration, and vice versa.
+        for (int i = 0; i < 30; ++i) {
+            p.observe_mtp_drafts(hi, 8, 0);
+            p.observe(false, 4, 0, 0, 18.0 + 9.0 * 3);   // MTP: 3 draft steps
+        }
+        const double q_df2_before = p.df2_draft_q_at(0.90f, 0);
+        check(q_df2_before > 0.60, "separated stats: MTP rejections do not depress DFlash2 prior calibration");
+
+        // Cheap verify curve (Dense / high-residency MoE: ~0.6 ms per extra row, 1 parallel draft step):
+        // high-acceptance DFlash2 rounds expand `block_window` to the full cap (even up to 12 > max_t_=8!).
+        DraftPolicy fast_gpu(8);
+        const float hi12[11] = {0.92f, 0.91f, 0.90f, 0.89f, 0.88f, 0.87f, 0.86f, 0.85f, 0.84f, 0.83f, 0.82f};
+        for (int i = 0; i < 16; ++i) {
+            const int t = 2 + (i % 7);
+            fast_gpu.observe_df2_drafts(hi12, t, t - 1);
+            fast_gpu.observe(false, t, t - 1, 0, 12.0 + 0.55 * static_cast<double>(t - 1), /*draft_steps=*/1);
+        }
+        check(fast_gpu.block_window(hi12, 12, 0.70) >= 10,
+              "block_window cheap verify + high acceptance: expands past narrow static conf");
+
+        // Expensive verify curve (PCIe-bound MoE: +8 ms per extra row) + overconfident selector (p=0.88, actual ~15%):
+        // online calibration trims wasted tail verify rows down to T <= 2 where static conf=0.35 would verify 8 rows.
+        DraftPolicy slow_pcie(8);
+        for (int i = 0; i < 24; ++i) {
+            const int t = 2 + (i % 7);
+            const int acc = (i % 6 == 0) ? 1 : 0;
+            slow_pcie.observe_df2_drafts(hi, t, acc);
+            slow_pcie.observe(false, t, acc, 0, 16.0 + 8.5 * static_cast<double>(t - 1), /*draft_steps=*/1);
+        }
+        check(slow_pcie.df2_draft_q_at(0.88f, 0) < 0.30,
+              "df2_draft_q_at: calibrates overconfident selector probabilities downward");
+        check(slow_pcie.block_window(hi, 8, 0.35) <= 2,
+              "block_window expensive verify + overconfident selector: trims wasted rows");
+
+        // Step-count normalization (`cost_steps_`): interleaving 0-step lookup, 1-step block, and (t-1)-step MTP rounds
+        // keeps both `block_cost_ms(t)` and `cost_ms(t)` monotone non-decreasing.
+        DraftPolicy mixed(8);
+        for (int i = 0; i < 18; ++i) {
+            const int t = 2 + (i % 6);
+            // True hardware model: t_base=10, t_draft=3, t_verify=2*phi(t)
+            const double phi = DraftPolicy::verify_phi(t);
+            mixed.observe(true, t, t - 1, 16, 10.0 + 2.0 * phi, /*draft_steps=*/0);
+            mixed.observe(false, t, t - 1, 0, 10.0 + 3.0 + 2.0 * phi, /*draft_steps=*/1);
+            mixed.observe(false, t, t - 1, 0, 10.0 + 3.0 * static_cast<double>(t - 1) + 2.0 * phi);
+        }
+        bool mono_blk = true, mono_mtp = true;
+        for (int t = 1; t < 8; ++t) {
+            mono_blk &= mixed.block_cost_ms(t + 1) >= mixed.block_cost_ms(t);
+            mono_mtp &= mixed.cost_ms(t + 1) >= mixed.cost_ms(t);
+        }
+        check(mono_blk && mono_mtp, "cost_steps_ normalization: mixed 0/1/(t-1)-step rounds stay monotone");
+        check(mixed.cost_ms(6) > mixed.block_cost_ms(6) + 4.0,
+              "cost_steps_ normalization: 5-step MTP window priced above 1-step block window");
+
+        // Non-monotone parallel block confidence (slot 0 uncertain 0.48, slots 1..2 deterministic 0.99):
+        // global E(t)/block_cost_ms(t) looks across the dip and selects T=4 instead of myopic T=1.
+        DraftPolicy dip(6);
+        const double fixed_blk[6] = {10.0, 16.0, 17.0, 18.0, 28.0, 38.0};
+        dip.set_fixed_costs(fixed_blk, 6, 0);
+        const float calib_p[5] = {0.90f, 0.90f, 0.90f, 0.90f, 0.90f};
+        for (int i = 0; i < 20; ++i) dip.observe_df2_drafts(calib_p, 6, 5);
+        const float dip_p[5] = {0.48f, 0.99f, 0.99f, 0.05f, 0.05f};
+        check(dip.block_window(dip_p, 6, 0.70) == 4,
+              "block_window global argmax: bridges a Dip-then-Deterministic block proposal to T=4");
+    }
     std::filesystem::remove_all(std::filesystem::path(path).parent_path());
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

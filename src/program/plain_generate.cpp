@@ -1412,6 +1412,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         drafting_off = keep == strata::spec::Drafter::None;
         if (keep == strata::spec::Drafter::Mtp && v.spec > 0) model.set_mtp_drafts(v.spec - 1);
+        model.draft_policy() = strata::spec::DraftPolicy(model.draft_policy().top_size());
         drafter_policy = strata::spec::DrafterPolicy();
         copy_hybrid_policy = strata::spec::DrafterPolicy::make_copy_hybrid_policy();
         hybrid_ctrl.reset_request();
@@ -2988,7 +2989,23 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 if (d2_have) {
                     while (valid_d2 < df2_cap - 1 && d2[valid_d2] >= 0) ++valid_d2;
                 }
-                int n_ext = d2_have ? strata::spec::df2_window(d2p, valid_d2 + 1, d2_conf) - 1 : 0;
+                model.draft_policy().set_context(static_cast<int64_t>(live.size()));
+                int n_ext = 0;
+                if (d2_have) {
+                    const bool minp_d2 = req_spec_min_p >= 0.0 || opt.spec_window == "min-p";
+                    if (opt.draft_conf > 0.0 || (probe_running && !minp_d2)) {
+                        n_ext = strata::spec::df2_window(d2p, valid_d2 + 1, d2_conf) - 1;
+                    } else if (minp_d2) {
+                        const double floor_p = req_spec_min_p >= 0.0 ? req_spec_min_p : opt.spec_min_p;
+                        if (floor_p > 0.0) {
+                            while (n_ext < valid_d2 && d2p[n_ext] >= static_cast<float>(floor_p)) ++n_ext;
+                        } else {
+                            n_ext = valid_d2;
+                        }
+                    } else {
+                        n_ext = model.draft_policy().block_window(d2p, valid_d2 + 1, d2_conf) - 1;
+                    }
+                }
                 const int32_t* candidate = d2;
                 bool static_window = false;
                 strata::spec::CopyEditDrafter::Proposal ce;
@@ -3026,7 +3043,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         if (d2_have && n_ext > 0) {
                             double en = 1.0, pc = 1.0;
                             for (int i = 0; i < n_ext; ++i) {
-                                pc *= std::clamp((double) d2p[i], 0.0, 1.0);
+                                pc *= model.draft_policy().df2_draft_q_at(d2p[i], i);
                                 en += pc;
                             }
                             hreq.neural_expected_toks = en;
@@ -3056,16 +3073,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 const int64_t p0 = model.pending_pos();
                 const int32_t pending = next;
+                strata::spec::SpecTree tree;
+                strata::spec::SpecTree::WalkResult walk;
                 bool ran_tree = false;
                 if ((sp.greedy || sp.temperature > 0.0f) && !script.active() && !used_hybrid_copy &&
                     strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() && room_rows > 1) {
                     const int32_t* alt = (!used_ce && !ce.tokens.empty()) ? ce.tokens.data() : nullptr;
                     const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), df2_cap - 1) : 0;
-                    strata::spec::SpecTree tree;
                     omega.build(tree, next, candidate, n_ext, used_ce ? nullptr : d2p, alt, n_alt,
                                 df2_cap, room_rows - 1);
                     if (tree.has_branches()) {
-                        strata::spec::SpecTree::WalkResult walk;
                         if (!model.spec_step_tree(tree, eos, max_new - produced, out.data(), n_emit, walk, err, true)) {
                             ok = false;
                             break;
@@ -3143,8 +3160,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                                 ? strata::spec::DrafterPolicy::Df2 : strata::spec::DrafterPolicy::Mtp,
                                          n_emit, ms);
                 }
+                const int tested_t = std::min(n_ext + 1, std::max(1, room_rows));
+                const int trunk_t = ran_tree ? tree.trunk_len : tested_t;
                 if (d2_have && !static_window) {
                     d2_acc_ema = d2_acc_ema > 0.0 ? (0.75 * d2_acc_ema + 0.25 * (double) n_emit) : (double) n_emit;
+                    if (!probe_running && trunk_t > 1) {
+                        const int acc_d2 = ran_tree
+                            ? std::min(trunk_t - 1, std::max(0, walk.trunk_matched))
+                            : std::min(trunk_t - 1, std::max(0, n_emit - 1));
+                        model.draft_policy().observe_df2_drafts(d2p, trunk_t, acc_d2);
+                    }
                 }
                 if (used_hybrid_copy && n_emit == n_ext + 1) ++d2_copy_full_streak;
                 else d2_copy_full_streak = 0;
@@ -3199,13 +3224,19 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     d2_have = true;
                 }
                 dr.note_rows(last_sub_rows, last_sub_emit, last_sub_p0);
-                if (req_copy_hybrid && !ends) {
+                if (!ends && !probe_running) {
                     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_t0).count();
-                    hdec.use_copy = used_hybrid_copy;
-                    hdec.window_rows = hybrid_total_rows;
-                    hybrid_ctrl.observe(model.draft_policy(), hdec, std::max(0, n_emit - 1),
-                                        used_hybrid_copy ? copy_prop.match_len : 0, round_ms,
-                                        d2_have ? last_d2_ms : 0.0);
+                    const int round_steps = d2_have ? 1 : 0;
+                    if (req_copy_hybrid && (!ran_tree || used_hybrid_copy)) {
+                        hdec.use_copy = used_hybrid_copy;
+                        hdec.window_rows = hybrid_total_rows;
+                        hybrid_ctrl.observe(model.draft_policy(), hdec, std::max(0, n_emit - 1),
+                                            used_hybrid_copy ? copy_prop.match_len : 0, round_ms,
+                                            d2_have ? last_d2_ms : 0.0, round_steps);
+                    } else if (!req_copy_hybrid && !ran_tree) {
+                        model.draft_policy().observe(static_window, tested_t, std::max(0, n_emit - 1),
+                                                     used_ce ? ce.match_len : 0, round_ms, round_steps);
+                    }
                 }
                 script.commit(out.data(), n_emit);
                 if (!refresh_script_bias(err)) { ok = false; break; }

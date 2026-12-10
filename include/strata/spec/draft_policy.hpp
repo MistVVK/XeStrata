@@ -152,7 +152,9 @@ public:
     /// `t_mtp`: the MTP's window; `lookup_k`: the lookup proposal's length (0 = none); `match`: its match length.
     Pick choose(int t_mtp, int lookup_k, int match) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
-    void observe(bool lookup, int t, int accepted, int match, double round_ms);
+    /// `draft_steps` (< 0 defaults to `t - 1`) records how many neural draft passes ran in `round_ms`
+    /// (e.g. 0 when neural drafting was skipped/absent, 1 for parallel block drafters `DFlash2` / `BDraft2`).
+    void observe(bool lookup, int t, int accepted, int match, double round_ms, int draft_steps = -1);
 
     /// --lookup-chain: how many of `k_avail` lookup tokens to append after an MTP window of `t_mtp` tokens whose
     /// drafts all hold with probability `p_mtp` (estimated from the draft layer's own probabilities): the k with the
@@ -166,6 +168,11 @@ public:
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
     /// Expected tokens committed by a neural window of `t` rows (learned EMA, or prior_tokens).
     double expected_neural_tokens(int t) const;
+    /// Expected tokens committed by a 1-pass block-drafter window of `t` rows (separated EMA from MTP).
+    double expected_block_tokens(int t) const;
+    /// Monotone-blended round cost (ms) for a 1-pass parallel block drafter (`DFlash2` / `BDraft2`, `draft_steps = 1`)
+    /// verifying `t` rows (1..kMaxT), step-normalized via `cost_steps_`.
+    double block_cost_ms(int t) const;
     /// Round verify cost (ms) for 1..kCopyMaxRows (64) rows: uses `cost_ms()` up to kMaxT, and interpolates measured
     /// wide tiers (32 / 48 / 64) or marginal per-row verify cost above kMaxT (hardware-independent).
     double wide_cost_ms(int rows) const;
@@ -174,7 +181,7 @@ public:
     /// Whether wide tier for `rows` (> kMaxT) has fewer than kProbes measurements and can be probed on confident runs.
     bool wide_needs_probe(int rows) const;
     /// Observe a wide (up to 64-row) or standard copy/neural verify round.
-    void observe_wide(bool is_copy, int rows, int accepted, int match, double round_ms);
+    void observe_wide(bool is_copy, int rows, int accepted, int match, double round_ms, int draft_steps = -1);
     /// Under the min-p window rule (`true`): a size not measured is scaled from every measured size, as upstream does,
     /// instead of from the nearest one below.  The rule sizes the MTP's window by the drafts' probabilities alone, so
     /// the costs only weigh a lookup window against it, and in the low-RAM file tier, whose small windows' times swing
@@ -196,6 +203,15 @@ public:
     /// After an MTP window of `t` tokens: its drafts' probabilities and the accepted count, which calibrate the
     /// drafts' probabilities against what the model accepts (decayed, as the lookup counts).
     void observe_mtp_drafts(const float* probs, int t, int accepted);
+    /// Per-depth calibrated conditional acceptance for a parallel block drafter (`DFlash2` / `BDraft2`) selector
+    /// probability `p` at 0-based draft slot `depth` (kept strictly separate from MTP's `dq_*` calibration).
+    double df2_draft_q_at(float p, int depth) const;
+    /// Online cost-aware verify window width (1..max_t, up to kMaxT) for `DFlash2` / `BDraft2` block proposals.
+    /// Uses `df2_window(probs, max_t, fallback_conf)` during cold start, then maximizes `E(t) / block_cost_ms(t)`.
+    int block_window(const float* probs, int max_t, double fallback_conf) const;
+    /// After a `DFlash2` / `BDraft2` verify window of `t` rows: updates separated decayed global and per-depth
+    /// selector-probability calibration tables (`df2_dq_*`) on tested draft slots `0 .. min(t - 2, accepted)`.
+    void observe_df2_drafts(const float* probs, int t, int accepted);
     /// XESTRATA_SPEC_COST (upstream 687810556 .. b1ebc3d7c): the cost-aware window: the context position of the next
     /// round selects its own table of round costs (a row of attention costs more at 16K than at 1K; a table with no
     /// measurement yet starts from the nearest one that has); a round far above what is known for its width (the first
@@ -258,9 +274,10 @@ private:
     bool mtp_step_pays(int t, double held, double q, double expected) const;
     bool explore_probe() const;            // 0.4% exploration probe to avoid censored-bandit narrow-width lock-in
     void observe_spec_rate(int t, int accepted, double round_ms);
-    void add_cost(int t, double round_ms);
+    void add_cost(int t, double round_ms, int draft_steps);
     void update_mono_model(int b, int verify_rows, int draft_steps, double round_ms);
     void rebuild_mono_table(int b);
+    void compute_block_costs(int max_t, double* out_ms) const;
     // fixed costs: see set_fixed_costs and start_calibration
     void calib_add(int bucket, int t, double ms);
     void apply_table();
@@ -276,11 +293,13 @@ private:
     int64_t pos_ = 0;                                      // the context position of the next round
     int bk_ = 0;                                           // the cost table of the next round (0 below kCostBucket)
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_{}, cost_n_{};   // round ms by context and window size
+    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_steps_{};        // EWMA neural draft steps in cost_
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> mono_cost_{};         // monotone-blended round ms
     std::array<MonoCycleModel, kCtxBuckets> mono_{};                             // parametric cycle-time model
     bool mono_policy_ = true;
     std::array<std::array<double, kWideTiers>, kCtxBuckets> wide_cost_{}, wide_n_{};   // 32 / 48 / 64 row verify ms
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
+    std::array<double, kMaxT + 1> df2_tok_{}, df2_n_{};    // tokens committed by block-drafter windows of that size
     std::array<double, kCtxBuckets> spec_rate_{}, spec_n_{};   // online speculative tok/ms EMA per context bucket
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     double long_ok_ = 0.0, long_bad_ = 0.0;                // 48+ token match continuation counts, decayed
@@ -290,6 +309,8 @@ private:
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
     double dq_ok_ = 0, dq_p_ = 0, dq_n_ = 0;               // MTP drafts tested: accepted, their probabilities, count
     std::array<double, kMaxT> dq_ok_d_{}, dq_p_d_{}, dq_n_d_{};   // per-slot-depth calibration (decayed when tested)
+    double df2_dq_ok_ = 0.0, df2_dq_p_ = 0.0, df2_dq_n_ = 0.0, df2_rounds_ = 0.0;   // DFlash2 / BDraft2 separated stats
+    std::array<double, kMaxT> df2_dq_ok_d_{}, df2_dq_p_d_{}, df2_dq_n_d_{};         // per-depth DFlash2 / BDraft2 stats
     bool fixed_ = false;                                   // set_fixed_costs / use_table: no round time changes a cost
     bool calib_on_ = false, calib_dirty_ = false;
     bool passive_ = false;                                 // start_passive: no learned table before the take-over
@@ -299,7 +320,7 @@ private:
     std::array<unsigned, kCtxBuckets> real_{};
     std::array<std::array<CalAcc, kMaxT + 1>, kCtxBuckets> cal_{};
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> learned_{}, real_cost_{};   // the table as set; real prices
-    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> live_cost_{}, live_n_{};    // the live costs when it was set
+    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> live_cost_{}, live_n_{}, live_steps_{};    // the live costs when it was set
     int reqs_ = 0;
     bool seen_request_ = false;
     std::chrono::steady_clock::time_point busy_since_{}, last_end_{};
@@ -385,7 +406,7 @@ public:
 
     /// Update streak, free-gen cooldown, neural draft latency EMA, and DraftPolicy wide verify cost/acceptance tables.
     void observe(DraftPolicy& policy, const Decision& dec, int accepted, int match, double round_ms,
-                 double neural_draft_ms = 0.0);
+                 double neural_draft_ms = 0.0, int neural_draft_steps = -1);
 
     int copy_streak() const noexcept { return copy_streak_; }
     int current_row_cap() const noexcept { return row_cap_; }

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/spec/draft_policy.cpp - see include/strata/spec/draft_policy.hpp.
 #include "strata/spec/draft_policy.hpp"
+#include "strata/spec/window_rule.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
@@ -37,10 +38,14 @@ constexpr double kStaleRounds = 300.0;
 // drafts must have of holding for a size whose cost is only guessed to be tried (as chain()'s 0.6 for a lookup)
 constexpr double kDraftPrior = 0.7;
 constexpr double kProbeHeld = 0.5;
+constexpr double kDf2DraftPrior = 0.76;     // block-drafter prior conditional acceptance before real rounds
+constexpr double kDf2PriorMeanP = 0.82;     // block-drafter prior selector probability scale (top-k selector softmax)
+constexpr double kDf2WarmRounds = 8.0;      // block-drafter rounds before online cost-aware rule replaces fallback
 constexpr double kSoloGuardFloor = 0.99;    // retreat to Solo (T=1) when speculative tok/ms < 99% of Solo reference
 constexpr double kSoloGuardMinRounds = 8.0; // speculative rounds required before the Solo guard can engage
 constexpr int kExplorePeriod = 250;         // 0.4% (1/250) periodic +1 probe against censored-bandit narrow lock-in
 constexpr double kMonoBlendPriorN = 6.0;    // prior sample weight for parametric model vs per-width EWMA
+constexpr double kBlockBlendPriorN = 2.0;   // block-drafter empirical blend prior so measured widths dominate quickly
 constexpr double kDepthPriorN = 3.0;        // empirical-Bayes prior weight toward global calibration per draft depth
 constexpr double kMonoHuberFloorMs = 0.25;  // minimum Huber residual clip (ms)
 constexpr double kMonoHuberRel = 0.35;      // relative Huber residual clip (fraction of predicted ms)
@@ -342,6 +347,7 @@ void DraftPolicy::fill_bucket(int b) {
             if (!has) continue;
             for (int t = 1; t <= kMaxT; ++t) {
                 cost_[b][t] = cost_[o][t];
+                cost_steps_[b][t] = cost_steps_[o][t];
                 // a guess the bucket's own rounds soon replace; a fixed table's copy is fixed too
                 cost_n_[b][t] = fixed_ ? cost_n_[o][t] : std::min(cost_n_[o][t], 1.0);
                 last_[b][t] = last_[o][t];
@@ -353,14 +359,33 @@ void DraftPolicy::fill_bucket(int b) {
         }
 }
 
-void DraftPolicy::add_cost(int t, double round_ms) {
+void DraftPolicy::add_cost(int t, double round_ms, int draft_steps) {
     if (calib_on_) calib_add(bk_, t, round_ms);
     if (fixed_) return;
+    const double ds = static_cast<double>(std::max(0, draft_steps));
     double w = 1.0;
+    double sample_ms = round_ms;
     // a round far above what is known for its width (a graph capture, a stall) counts as a tenth of a sample
-    if (cost_aware() && cost_n_[bk_][t] >= kProbes && round_ms > 3.0 * cost_[bk_][t]) w = 0.1;
-    const double alpha = cost_aware() ? std::max(kCostAlpha * w, w / (cost_n_[bk_][t] + w)) : kCostAlpha;
-    cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
+    if (cost_aware() && cost_n_[bk_][t] >= kProbes && round_ms > 3.0 * cost_[bk_][t]) {
+        w = 0.1;
+    } else if (draft_steps == 1 && mode_ != Mode::kOff) {
+        const MonoCycleModel& m = mono_[static_cast<size_t>(bk_)];
+        if (cost_n_[bk_][t] >= 2.0 && round_ms > 2.5 * cost_[bk_][t]) {
+            w = 0.1;
+        } else if (cost_n_[bk_][t] <= 0.0 && m.n >= 2.0) {
+            const double pred = m.t_base + m.t_draft + verify_phi(t) * m.t_verify;
+            if (pred > 0.0 && round_ms > 2.5 * pred) {
+                // First-use SYCL graph capture on a newly visited block width: clamp initial seed near prediction.
+                sample_ms = 1.35 * pred;
+                w = 0.25;
+            }
+        }
+    }
+    const bool fast_init = cost_aware() || (draft_steps == 1 && mode_ != Mode::kOff);
+    const double alpha = fast_init ? std::max(kCostAlpha * w, w / (cost_n_[bk_][t] + w)) : kCostAlpha;
+    const bool has = cost_n_[bk_][t] > 0;
+    cost_[bk_][t] = has ? (1.0 - alpha) * cost_[bk_][t] + alpha * sample_ms : sample_ms;
+    cost_steps_[bk_][t] = has ? (1.0 - alpha) * cost_steps_[bk_][t] + alpha * ds : ds;
     cost_n_[bk_][t] += w;
     last_[bk_][t] = rounds_;
 }
@@ -372,7 +397,12 @@ void DraftPolicy::update_mono_model(int b, int verify_rows, int draft_steps, dou
     const double phi = verify_phi(B);
     MonoCycleModel& m = mono_[(size_t) b];
     if (m.n <= 0.0) {
-        const double shape = B <= kMaxT ? kShape[B] : (kShape[kMaxT] + 0.35 * static_cast<double>(B - kMaxT));
+        // Parallel 1-pass block drafters (d == 1) and 0-step copy bursts do not run (B - 1) sequential draft passes,
+        // so dividing by MTP's kShape[B] would underprice T=1 and inflate t_verify on flat-cost GPUs.
+        const bool parallel_or_copy = (d <= 1 && B >= 2);
+        const double shape = parallel_or_copy
+            ? (1.0 + 0.12 * static_cast<double>(d) + 0.09 * phi)
+            : (B <= kMaxT ? kShape[B] : (kShape[kMaxT] + 0.35 * static_cast<double>(B - kMaxT)));
         m.t_base = std::max(1e-3, round_ms / std::max(1.0, shape));
         const double rem = std::max(0.0, round_ms - m.t_base);
         const double denom = phi + 0.25 * static_cast<double>(d);
@@ -407,10 +437,13 @@ void DraftPolicy::rebuild_mono_table(int b) {
     double raw[kMaxT] = {};
     double wt[kMaxT] = {};
     for (int t = 1; t <= kMaxT; ++t) {
-        const double param = m.t_base + static_cast<double>(t - 1) * m.t_draft + verify_phi(t) * m.t_verify;
+        const double target_steps = static_cast<double>(t - 1);
+        const double param = m.t_base + target_steps * m.t_draft + verify_phi(t) * m.t_verify;
         const double nt = cost_n_[(size_t) b][(size_t) t];
         const double cw = (nt > 0.0 && cost_[(size_t) b][(size_t) t] > 0.0) ? (nt / (nt + kMonoBlendPriorN)) : 0.0;
-        raw[t - 1] = cw > 0.0 ? ((1.0 - cw) * param + cw * cost_[(size_t) b][(size_t) t]) : param;
+        const double emp = std::max(
+            1e-3, cost_[(size_t) b][(size_t) t] + (target_steps - cost_steps_[(size_t) b][(size_t) t]) * m.t_draft);
+        raw[t - 1] = cw > 0.0 ? ((1.0 - cw) * param + cw * emp) : param;
         wt[t - 1] = nt + kMonoBlendPriorN;
     }
     double mono_out[kMaxT];
@@ -418,6 +451,66 @@ void DraftPolicy::rebuild_mono_table(int b) {
     for (int t = 1; t <= kMaxT; ++t) {
         mono_cost_[(size_t) b][(size_t) t] = std::max(1e-3, mono_out[t - 1]);
     }
+}
+
+void DraftPolicy::compute_block_costs(int max_t, double* out_ms) const {
+    const int n = std::clamp(max_t, 1, kMaxT);
+    const MonoCycleModel& m = mono_[(size_t) bk_];
+    if (fixed_ || !mono_policy_ || m.n <= 0.0) {
+        for (int t = 1; t <= n; ++t) {
+            out_ms[t - 1] = cost_ms(t);
+            if (t > 1) out_ms[t - 1] = std::max(out_ms[t - 1], out_ms[t - 2]);
+        }
+        return;
+    }
+    const double base_1 = std::max(1e-3, m.t_base + m.t_draft);
+    const bool steep_verify = (m.t_verify / base_1) >= 0.14;
+    double param_arr[kMaxT] = {};
+    double raw[kMaxT] = {};
+    double wt[kMaxT] = {};
+    int first_seen = -1;
+    int last_seen = -1;
+    for (int t = 1; t <= n; ++t) {
+        const double param = base_1 + verify_phi(t) * m.t_verify;
+        param_arr[t - 1] = param;
+        const double nt = cost_n_[(size_t) bk_][(size_t) t];
+        const bool has_emp = nt > 0.0 && cost_[(size_t) bk_][(size_t) t] > 0.0;
+        const double cw = has_emp ? (nt / (nt + kBlockBlendPriorN)) : 0.0;
+        const double emp =
+            std::max(1e-3, cost_[(size_t) bk_][(size_t) t] + (1.0 - cost_steps_[(size_t) bk_][(size_t) t]) * m.t_draft);
+        if (has_emp) {
+            raw[t - 1] = (1.0 - cw) * param + cw * emp;
+            if (first_seen < 0) first_seen = t - 1;
+            last_seen = t - 1;
+        } else if (last_seen >= 0) {
+            // Anchor unmeasured wider sizes to the last measured level so an expensive measured width never pools
+            // flat with a lower unmeasured parametric prediction under PAVA (and a cheap measured width has no cliff).
+            const double param_step = param - param_arr[last_seen];
+            const double linear_step = (steep_verify && last_seen >= 1)
+                ? (std::max(0.0, (raw[last_seen] - raw[first_seen]) / static_cast<double>(std::max(1, last_seen - first_seen))) *
+                   static_cast<double>(t - 1 - last_seen))
+                : 0.0;
+            raw[t - 1] = std::max(1e-3, raw[last_seen] + std::max(param_step, linear_step));
+        } else {
+            raw[t - 1] = param;
+        }
+        wt[t - 1] = nt + kBlockBlendPriorN;
+    }
+    if (first_seen > 0) {
+        for (int i = 0; i < first_seen; ++i) {
+            raw[i] = std::max(1e-3, raw[first_seen] - (param_arr[first_seen] - param_arr[i]));
+        }
+    }
+    double mono_out[kMaxT] = {};
+    pava_nondecreasing(raw, wt, n, mono_out);
+    for (int t = 1; t <= n; ++t) out_ms[t - 1] = std::max(1e-3, mono_out[t - 1]);
+}
+
+double DraftPolicy::block_cost_ms(int t) const {
+    t = std::clamp(t, 1, kMaxT);
+    double c[kMaxT] = {};
+    compute_block_costs(t, c);
+    return c[t - 1];
 }
 
 double DraftPolicy::cycle_time_ms(int verify_rows, int draft_steps) const {
@@ -501,6 +594,12 @@ double DraftPolicy::expected_neural_tokens(int t) const {
     return mtp_tokens(std::clamp(t, 1, kMaxT));
 }
 
+double DraftPolicy::expected_block_tokens(int t) const {
+    t = std::clamp(t, 1, kMaxT);
+    if (df2_n_[(size_t) t] > 0.0) return df2_tok_[(size_t) t];
+    return 1.0 + kDf2DraftPrior * static_cast<double>(t - 1);
+}
+
 namespace {
 constexpr int kWideTierRows[DraftPolicy::kWideTiers] = {32, 48, 64};
 
@@ -557,10 +656,11 @@ bool DraftPolicy::wide_needs_probe(int rows) const {
     return wide_n_[bk_][tier] < kProbes;
 }
 
-void DraftPolicy::observe_wide(bool is_copy, int rows, int accepted, int match, double round_ms) {
+void DraftPolicy::observe_wide(bool is_copy, int rows, int accepted, int match, double round_ms, int draft_steps) {
     rows = std::clamp(rows, 1, kCopyMaxRows);
+    const int d_steps = draft_steps >= 0 ? draft_steps : (is_copy && rows > kMaxT ? 0 : (rows - 1));
     if (rows <= kMaxT) {
-        observe(is_copy, rows, accepted, match, round_ms);
+        observe(is_copy, rows, accepted, match, round_ms, d_steps);
     } else {
         if (round_ms > 0.0 && !fixed_) {
             const int tier = wide_tier_of(rows);
@@ -570,7 +670,7 @@ void DraftPolicy::observe_wide(bool is_copy, int rows, int accepted, int match, 
                 ? (1.0 - alpha) * wide_cost_[bk_][tier] + alpha * scaled
                 : scaled;
             wide_n_[bk_][tier] += 1.0;
-            update_mono_model(bk_, rows, is_copy ? 0 : (rows - 1), round_ms);
+            update_mono_model(bk_, rows, d_steps, round_ms);
         }
         rounds_ += 1.0;
         if (is_copy) {
@@ -624,11 +724,12 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     return p;
 }
 
-void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms, int draft_steps) {
     t = std::clamp(t, 1, kMaxT);
+    const int d_steps = draft_steps >= 0 ? draft_steps : (t - 1);
     if (round_ms > 0) {
-        add_cost(t, round_ms);
-        update_mono_model(bk_, t, lookup ? 0 : (t - 1), round_ms);
+        add_cost(t, round_ms, d_steps);
+        update_mono_model(bk_, t, d_steps, round_ms);
         observe_spec_rate(t, accepted, round_ms);
     }
     rounds_ += 1.0;
@@ -636,7 +737,12 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
-    } else {
+    } else if (draft_steps == 1) {
+        const double got = accepted + 1.0;
+        df2_tok_[(size_t) t] =
+            df2_n_[(size_t) t] > 0.0 ? (1.0 - kTokAlpha) * df2_tok_[(size_t) t] + kTokAlpha * got : got;
+        df2_n_[(size_t) t] += 1.0;
+    } else if (draft_steps != 0) {
         const double got = accepted + 1.0;
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
@@ -756,6 +862,85 @@ void DraftPolicy::observe_mtp_drafts(const float* probs, int t, int accepted) {
     }
 }
 
+double DraftPolicy::df2_draft_q_at(float p, int depth) const {
+    const double global_calib =
+        (df2_dq_ok_ + kPriorN * kDf2DraftPrior) / (df2_dq_p_ + kPriorN * kDf2PriorMeanP);
+    double calib = global_calib;
+    if (depth >= 0 && depth < kMaxT && df2_dq_n_d_[(size_t) depth] > 0.0) {
+        const double prior_p = kDepthPriorN * kDf2PriorMeanP;
+        calib = (df2_dq_ok_d_[(size_t) depth] + prior_p * global_calib) /
+                (df2_dq_p_d_[(size_t) depth] + prior_p);
+    }
+    return std::clamp(static_cast<double>(p) * calib, 0.0, 1.0);
+}
+
+int DraftPolicy::block_window(const float* probs, int max_t, double fallback_conf) const {
+    max_t = std::clamp(max_t, 1, kMaxT);
+    if (max_t <= 1 || probs == nullptr) return 1;
+    const int fb_t = std::clamp(df2_window(probs, max_t, fallback_conf), 1, max_t);
+    const bool has_costs = fixed_ || (mono_policy_ && mono_[static_cast<size_t>(bk_)].n >= 4.0);
+    if (df2_rounds_ < kDf2WarmRounds || !has_costs) {
+        return fb_t;
+    }
+    double c[kMaxT] = {};
+    compute_block_costs(max_t, c);
+    int cap_t = max_t;
+    if (!fixed_ && fallback_conf >= 0.65 && max_t >= 2) {
+        const int ref_t = std::min(max_t, 4);
+        const double per_row_rel =
+            (c[ref_t - 1] - c[0]) / (static_cast<double>(ref_t - 1) * std::max(1e-3, c[0]));
+        if (per_row_rel >= 0.09) cap_t = std::min(cap_t, fb_t);
+    }
+    double e_arr[kMaxT] = {};
+    double h_arr[kMaxT] = {};
+    e_arr[0] = 1.0;
+    h_arr[0] = 1.0;
+    int reach_t = 1;
+    for (int t = 2; t <= cap_t; ++t) {
+        const double q = df2_draft_q_at(probs[t - 2], t - 2);
+        if (q <= 0.0) break;
+        e_arr[t - 1] = e_arr[t - 2] + h_arr[t - 2] * q;
+        h_arr[t - 1] = h_arr[t - 2] * q;
+        reach_t = t;
+    }
+    const int anchor_t = std::min(fb_t, reach_t);
+    // Anchor at the slot-aware fallback width with a 1.5% hysteresis margin so noisy round timings do not trigger
+    // gratuitous width switches or SYCL graph captures when the fallback width is already near-optimal.
+    int best_t = anchor_t;
+    double best_rate = (e_arr[anchor_t - 1] / c[anchor_t - 1]) * 1.015;
+    for (int t = 1; t <= reach_t; ++t) {
+        const double rate = e_arr[t - 1] / c[t - 1];
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_t = t;
+        }
+    }
+    if (!fixed_ && best_t < cap_t && explore_probe()) {
+        const double q_next = df2_draft_q_at(probs[best_t - 1], best_t - 1);
+        if (q_next > 0.0) ++best_t;
+    }
+    return best_t;
+}
+
+void DraftPolicy::observe_df2_drafts(const float* probs, int t, int accepted) {
+    if (probs == nullptr || t <= 1) return;
+    df2_rounds_ += 1.0;
+    df2_dq_ok_ *= kDecay;
+    df2_dq_p_ *= kDecay;
+    df2_dq_n_ *= kDecay;
+    const int max_d = std::min(t - 1, kMaxT);
+    for (int d = 0; d < max_d && d <= accepted; ++d) {
+        const double pd = std::clamp(static_cast<double>(probs[d]), 0.0, 1.0);
+        const double ok = d < accepted ? 1.0 : 0.0;
+        df2_dq_n_ += 1.0;
+        df2_dq_p_ += pd;
+        df2_dq_ok_ += ok;
+        df2_dq_ok_d_[(size_t) d] = df2_dq_ok_d_[(size_t) d] * kDecay + ok;
+        df2_dq_p_d_[(size_t) d] = df2_dq_p_d_[(size_t) d] * kDecay + pd;
+        df2_dq_n_d_[(size_t) d] = df2_dq_n_d_[(size_t) d] * kDecay + 1.0;
+    }
+}
+
 double DraftPolicy::chain_rate(int match) const {
     // prior: a chained draft is a lookup continuing the MTP's drafts - weaker evidence than a plain match of that length
     constexpr double kChainPrior[kBuckets] = {0.45, 0.65, 0.8, 0.9};
@@ -791,8 +976,9 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
 void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
     const int t = std::clamp(t_mtp + k, 1, kMaxT);
     if (round_ms > 0) {
-        add_cost(t, round_ms);
-        update_mono_model(bk_, t, std::max(0, t_mtp - 1), round_ms);
+        const int mtp_steps = std::max(0, t_mtp - 1);
+        add_cost(t, round_ms, mtp_steps);
+        update_mono_model(bk_, t, mtp_steps, round_ms);
         observe_spec_rate(t, accepted, round_ms);
     }
     rounds_ += 1.0;
@@ -813,6 +999,7 @@ void DraftPolicy::set_fixed_costs(const double* ms, int n, int bucket) {
     if (!fixed_ && !live_saved_) {   // the live costs at this point: start_calibration() may hand them back
         live_cost_ = cost_;
         live_n_ = cost_n_;
+        live_steps_ = cost_steps_;
         live_saved_ = true;
     }
     fixed_ = true;
@@ -824,6 +1011,7 @@ void DraftPolicy::set_fixed_costs(const double* ms, int n, int bucket) {
         const bool in = t <= n && ms[t - 1] > 0.0;
         cost_[(size_t) bucket][(size_t) t] = in ? ms[t - 1] : 0.0;
         cost_n_[(size_t) bucket][(size_t) t] = in ? 1e6 : 0.0;
+        cost_steps_[(size_t) bucket][(size_t) t] = in ? static_cast<double>(t - 1) : 0.0;
         learned_[(size_t) bucket][(size_t) t] = cost_[(size_t) bucket][(size_t) t];
     }
 }
@@ -938,6 +1126,7 @@ void DraftPolicy::hold_table() {
         if (fixed_n_[(size_t) k] <= 0) continue;
         cost_[(size_t) k] = live_cost_[(size_t) k];
         cost_n_[(size_t) k] = live_n_[(size_t) k];
+        cost_steps_[(size_t) k] = live_steps_[(size_t) k];
     }
     fixed_ = false;
     held_table_ = true;
@@ -1123,13 +1312,17 @@ HybridDraftController::Decision HybridDraftController::decide(const DraftPolicy&
     Decision dec;
     const int max_r = std::clamp(req.max_verify_rows, 1, DraftPolicy::kCopyMaxRows);
     const int nt = std::clamp(req.neural_t, 1, std::min(max_r, DraftPolicy::kMaxT));
+    const bool is_block = req.neural_kind == DrafterKind::DFlash2 || req.neural_kind == DrafterKind::BDraft2;
     const double e_neural = req.neural_expected_toks > 0.0
         ? req.neural_expected_toks
-        : (req.neural_kind == DrafterKind::None ? 1.0 : policy.expected_neural_tokens(nt));
+        : (req.neural_kind == DrafterKind::None
+               ? 1.0
+               : (is_block ? policy.expected_block_tokens(nt) : policy.expected_neural_tokens(nt)));
     const double draft_ms = (req.neural_already_ran || req.neural_kind == DrafterKind::None)
         ? 0.0
         : (req.neural_draft_ms > 0.0 ? req.neural_draft_ms : neural_draft_ema_ms_);
-    const double c_neural = std::max(1e-6, policy.cost_ms(nt) + draft_ms);
+    const double base_neural_ms = is_block ? policy.block_cost_ms(nt) : policy.cost_ms(nt);
+    const double c_neural = std::max(1e-6, base_neural_ms + draft_ms);
     const double r_neural = e_neural / c_neural;
 
     dec.use_copy = false;
@@ -1178,7 +1371,7 @@ HybridDraftController::Decision HybridDraftController::decide(const DraftPolicy&
 }
 
 void HybridDraftController::observe(DraftPolicy& policy, const Decision& dec, int accepted, int match, double round_ms,
-                                    double neural_draft_ms) {
+                                    double neural_draft_ms, int neural_draft_steps) {
     if (neural_draft_ms > 0.0) {
         const double alpha = neural_draft_n_ > 0 ? std::max(0.1, 1.0 / (double) (neural_draft_n_ + 1)) : 1.0;
         neural_draft_ema_ms_ = neural_draft_n_ > 0
@@ -1186,7 +1379,8 @@ void HybridDraftController::observe(DraftPolicy& policy, const Decision& dec, in
             : neural_draft_ms;
         ++neural_draft_n_;
     }
-    policy.observe_wide(dec.use_copy, dec.window_rows, accepted, match, round_ms);
+    policy.observe_wide(dec.use_copy, dec.window_rows, accepted, match, round_ms,
+                        dec.skip_neural ? 0 : neural_draft_steps);
     if (dec.use_copy) {
         ++stats_.copy_rounds;
         if (dec.window_rows > DraftPolicy::kMaxT) ++stats_.wide_copy_rounds;

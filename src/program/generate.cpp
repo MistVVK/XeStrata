@@ -16577,6 +16577,15 @@ int main(int argc, char** argv) {
                         } else {
                             T = valid_df2 + 1;
                         }
+                    } else if (!dfly2_mode && o.draft_conf <= 0.0 && !static_window) {
+                        if (!req_minp_rule) {
+                            T = policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
+                        } else if (req_spec_min_p > 0.0) {
+                            T = 1;
+                            while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                        } else {
+                            T = valid_df2 + 1;
+                        }
                     } else {
                         T = strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf);   // DFlash2's confidence cut + GPU path cutoff
                     }
@@ -17047,8 +17056,15 @@ int main(int argc, char** argv) {
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window && neural_ran_this_round) {
-                    if (!cur_df2 || dfly2_mode) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // this round's drafts, before the next are made
-                    for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
+                    const int trunk_t = ran_tree ? omega_tree.trunk_len : T_mtp;
+                    const int trunk_a =
+                        ran_tree ? std::min(std::max(0, trunk_t - 1), std::max(0, omega_walk.trunk_matched)) : a;
+                    if (!cur_df2 || dfly2_mode) {
+                        policy.observe_mtp_drafts(dprob.data(), trunk_t, trunk_a);   // this round's drafts, before the next are made
+                    } else if (!static_window) {
+                        policy.observe_df2_drafts(dprob.data(), trunk_t, trunk_a);
+                    }
+                    for (int d = 0; d < trunk_t - 1 && d < 8 && d <= trunk_a; ++d) { ++dp_tested[d]; dp_ok[d] += d < trunk_a; }
                 }
                 if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
                     ++t2_rej[a];
@@ -17466,13 +17482,15 @@ int main(int argc, char** argv) {
                 const double policy_ms_now = std::max(0.1, round_ms_now - adapt_join_ms);
                 const bool timed_now = timed_round && !ver.captured_last();
                 if (timed_now && !eos && chain_n == 0) {
+                    const int round_steps = skip_neural_next ? 0 : ((cur_df2 && !dfly2_mode) ? 1 : -1);
                     if (req_copy_hybrid) {
                         hdec.use_copy = from_sfx;
                         hdec.window_rows = hybrid_total_rows;
                         hybrid_ctrl.observe(policy, hdec, hybrid_total_accepted, from_sfx ? sfx_match : 0,
-                                            policy_ms_now, skip_neural_next ? 0.0 : last_neural_draft_ms);
+                                            policy_ms_now, skip_neural_next ? 0.0 : last_neural_draft_ms,
+                                            round_steps);
                     } else {
-                        policy.observe(from_sfx, T, a, sfx_match, policy_ms_now);
+                        policy.observe(from_sfx, T, a, sfx_match, policy_ms_now, round_steps);
                     }
                 } else if (timed_now && !eos) {   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm, policy_ms_now);
@@ -19214,11 +19232,13 @@ int main(int argc, char** argv) {
             policy.set_context(p);   // STRATA_SPEC_COST: the round costs of this context length
             const bool neural_ran_this_round = !next_skip_neural;
             next_skip_neural = false;
+            bool cli_static_window = false;
             if (cur_df2 && static_selected && neural_ran_this_round && !first_window) {
                 const int32_t prev = produced.size() > 1 ? (int32_t) produced[produced.size() - 2]
                     : o.tokens.empty() ? -1 : (int32_t) o.tokens.back();
                 const int count = static_drafter.propose(prev, x, std::min(o.spec, df2_width) - 1, sbuf.data());
                 if (count > 0) {
+                    cli_static_window = true;
                     for (int i = 0; i < o.spec - 1; ++i) {
                         if (i < count) drafts[(size_t) i] = sbuf[(size_t) i];
                         dprob[(size_t) i] = i < count ? 1.0f : 0.0f;
@@ -19233,6 +19253,15 @@ int main(int argc, char** argv) {
                 if (dfly2_mode && o.draft_conf <= 0.0) {
                     if (!minp_rule) {
                         T = policy.mtp_window(dprob.data(), valid_df2 + 1);
+                    } else if (o.spec_min_p > 0.0) {
+                        T = 1;
+                        while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
+                    } else {
+                        T = valid_df2 + 1;
+                    }
+                } else if (!dfly2_mode && o.draft_conf <= 0.0 && !cli_static_window) {
+                    if (!minp_rule) {
+                        T = policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
                     } else if (o.spec_min_p > 0.0) {
                         T = 1;
                         while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
@@ -19525,7 +19554,16 @@ int main(int argc, char** argv) {
                     ++a;
                 }
             }
-            if (!from_sfx && !first_window && (!cur_df2 || dfly2_mode) && neural_ran_this_round) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // before the next drafts
+            if (!from_sfx && !first_window && neural_ran_this_round) {
+                const int trunk_t = ran_tree ? omega_tree.trunk_len : T_mtp;
+                const int trunk_a =
+                    ran_tree ? std::min(std::max(0, trunk_t - 1), std::max(0, omega_walk.trunk_matched)) : a;
+                if (!cur_df2 || dfly2_mode) {
+                    policy.observe_mtp_drafts(dprob.data(), trunk_t, trunk_a);   // before the next drafts
+                } else if (!cli_static_window) {
+                    policy.observe_df2_drafts(dprob.data(), trunk_t, trunk_a);
+                }
+            }
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -19883,13 +19921,14 @@ int main(int argc, char** argv) {
             // (upstream took them 12 times)
             const bool timed = timed_round && !ver.captured_last();
             if (timed && chain_n == 0) {
+                const int round_steps = skip_neural_next ? 0 : ((cur_df2 && !dfly2_mode) ? 1 : -1);
                 if (copy_hybrid_on) {
                     hdec.use_copy = from_sfx;
                     hdec.window_rows = hybrid_total_rows;
                     hybrid_ctrl.observe(policy, hdec, hybrid_total_accepted, from_sfx ? sfx_match : 0, policy_ms,
-                                        skip_neural_next ? 0.0 : last_neural_draft_ms);
+                                        skip_neural_next ? 0.0 : last_neural_draft_ms, round_steps);
                 } else {
-                    policy.observe(from_sfx, T, a, sfx_match, policy_ms);
+                    policy.observe(from_sfx, T, a, sfx_match, policy_ms, round_steps);
                 }
             } else if (timed) {
                 policy.observe_chain(T_mtp, chain_n, a, cm, policy_ms);

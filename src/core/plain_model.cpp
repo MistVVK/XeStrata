@@ -10952,13 +10952,14 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     draft_dists_.clear();
     // the round's time (the window, the rollback, the drafts) for the window rule's costs, once the drafts are made
     // (the lookup's rounds too: the rule needs their costs and their acceptance by match length)
-    auto observe = [&] {
+    auto observe = [&](int d_steps) {
         if (opt_.spec_window == "auto" || from_ext || ext != nullptr)
             policy_.observe(from_ext, T, n, from_ext ? match : 0,
-                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                            d_steps);
     };
     if (ext_only) return true;   // the outside drafter drafts next (from the window's taps)
-    if (cur_pos_ >= opt_.max_cells || !has_mtp_ || n_mtp_ < 1) { observe(); return true; }   // (no MTP layer)
+    if (cur_pos_ >= opt_.max_cells || !has_mtp_ || n_mtp_ < 1) { observe(0); return true; }   // (no MTP layer)
     if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) (n + 1) * (size_t) spec_.n_embd * 4, cs_)) {
         err = std::string("plain model: the MTP layer's input: ") + strata::gpu::last_error();
         return false;
@@ -10969,7 +10970,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     drafts_.push_back(d);
     const bool ok = mtp_chain(n_mtp_, cur_pos_ + 1, err);
     spec_ms_draft_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-    observe();
+    observe((int) drafts_.size());
     return ok;
 }
 
