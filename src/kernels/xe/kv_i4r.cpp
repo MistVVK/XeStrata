@@ -266,6 +266,14 @@ sycl::event launch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int p
             float y[VPL];
 #pragma unroll
             for (int k = 0; k < VPL; ++k) y[k] = src[k];
+            if (kv_is_sink_pos((int64_t) pos)) {
+                uint16_t* sink_dst = is_v ? p.v_sink : p.k_sink;
+                if (sink_dst != nullptr) {
+                    const int64_t soff = kv_sink_row_offset((int64_t) pos, h, kv_heads, HD) + (int64_t) lane * VPL;
+#pragma unroll
+                    for (int k = 0; k < VPL; ++k) sink_dst[soff + k] = bf16_from_f32(y[k]);
+                }
+            }
             quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, is_v, p.k_i4r, p.v_i4r, host, stage);
         });
 }
@@ -390,6 +398,14 @@ sycl::event launch_fused_qk_kv(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int
                 const long long page = (long long) a.page_table[pos / page_size];
                 const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
                 const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+                if (kv_is_sink_pos((int64_t) pos)) {
+                    uint16_t* sink_dst = is_v ? a.v_sink : a.k_sink;
+                    if (sink_dst != nullptr) {
+                        const int64_t soff = kv_sink_row_offset((int64_t) pos, h, kv_heads, HD) + (int64_t) lane * VPL;
+#pragma unroll
+                        for (int k = 0; k < VPL; ++k) sink_dst[soff + k] = bf16_from_f32(y[k]);
+                    }
+                }
                 quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, is_v, a.k_i4r, a.v_i4r, host, stage);
             }
         });
@@ -468,7 +484,7 @@ void kv_append_i4r(const KvAppend& a, const QsaShapes& s, void* stream) {
 
 void kv_append_i4r_steps(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, const int32_t* step,
                          int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
-                         void* stream, const KvHostPools* host) {
+                         void* stream, const KvHostPools* host, uint16_t* k_sink, uint16_t* v_sink) {
     KvAppend a;
     a.step = step;
     a.step_stride = step_stride;
@@ -478,6 +494,8 @@ void kv_append_i4r_steps(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t
     a.k_i4r = k_i4r;
     a.v_i4r = v_i4r;
     a.i4r_bits = bits;
+    a.k_sink = k_sink;
+    a.v_sink = v_sink;
     a.page_table = page_table;
     a.host = host;
     kv_append_i4r(a, s, stream);
@@ -485,13 +503,13 @@ void kv_append_i4r_steps(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t
 
 void kv_append_i4r_step(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, const int32_t* step,
                         const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                        const KvHostPools* host) {
-    kv_append_i4r_steps(k_i4r, v_i4r, bits, page_table, step, 0, 1, kcur, vcur, s, stream, host);
+                        const KvHostPools* host, uint16_t* k_sink, uint16_t* v_sink) {
+    kv_append_i4r_steps(k_i4r, v_i4r, bits, page_table, step, 0, 1, kcur, vcur, s, stream, host, k_sink, v_sink);
 }
 
 void kv_append_i4r_prompt(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, int64_t pos0, int64_t T,
                           const float* K, const float* V, const QsaShapes& s, void* stream, const KvHostPools* host,
-                          const KvHostPools* stage) {
+                          const KvHostPools* stage, uint16_t* k_sink, uint16_t* v_sink) {
     KvAppend a;
     a.pos0 = pos0;
     a.k = K;
@@ -500,6 +518,8 @@ void kv_append_i4r_prompt(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_
     a.k_i4r = k_i4r;
     a.v_i4r = v_i4r;
     a.i4r_bits = bits;
+    a.k_sink = k_sink;
+    a.v_sink = v_sink;
     a.page_table = page_table;
     a.host = host;
     a.stage = stage;
@@ -508,7 +528,8 @@ void kv_append_i4r_prompt(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_
 
 void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, const int32_t* page_table,
                         const int32_t* ids, const int32_t* step, int64_t max_ids, const QsaShapes& s,
-                        uint16_t* k_scratch, uint16_t* v_scratch, void* stream) {
+                        uint16_t* k_scratch, uint16_t* v_scratch, void* stream,
+                        const uint16_t* k_sink, const uint16_t* v_sink) {
     if (!kv_i4r_hd_ok(s.head_dim) || !kv_i4r_bits_ok(bits))
         throw core::DeviceError("kv_gather_i4r_step: unsupported head_dim or bits");
     if (max_ids <= 0) return;
@@ -529,10 +550,18 @@ void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, co
         const int h = (int) (ih % kv_heads);
         const long long id = ih / kv_heads;
         const int cell = ids[id];
-        const long long page = (long long) page_table[cell / page_size];
-        const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
-        const float kv = i4r::value(k_i4r + row * (long long) row_b, head_dim, bits, d);
-        const float vv = i4r::value(v_i4r + row * (long long) row_b, head_dim, bits, d);
+        float kv = 0.0f;
+        float vv = 0.0f;
+        if (kv_is_sink_pos(cell) && k_sink != nullptr && v_sink != nullptr) {
+            const int64_t soff = kv_sink_row_offset(cell, h, kv_heads, head_dim) + d;
+            kv = f32_from_bf16(k_sink[soff]);
+            vv = f32_from_bf16(v_sink[soff]);
+        } else {
+            const long long page = (long long) page_table[cell / page_size];
+            const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+            kv = i4r::value(k_i4r + row * (long long) row_b, head_dim, bits, d);
+            vv = i4r::value(v_i4r + row * (long long) row_b, head_dim, bits, d);
+        }
         k_scratch[i] = f16_gpu::f16_from_f32(kv);
         v_scratch[i] = f16_gpu::f16_from_f32(vv);
     });

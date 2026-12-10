@@ -55,6 +55,8 @@ struct KvAppend {
     uint8_t* k_i4r = nullptr;     ///< rotated midrise 4/6-bit K/V pools (kv_i4r.hpp)
     uint8_t* v_i4r = nullptr;
     int i4r_bits = 0;             ///< 4 (i4r) or 6 (i6r) with k_i4r
+    uint16_t* k_sink = nullptr;   ///< optional exact BF16 attention sinks [4, n_head_kv, head_dim] (kv_sink.hpp)
+    uint16_t* v_sink = nullptr;
     const int32_t* page_table = nullptr;
     const KvHostPools* host = nullptr;
     const KvHostPools* stage = nullptr;

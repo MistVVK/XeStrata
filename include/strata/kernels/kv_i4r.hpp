@@ -20,6 +20,7 @@
 // Row bytes: HD * bits / 8 + 4 (132 B for i4r / 196 B for i6r at HD=256; 68 / 100 at HD=128; 36 / 52 at HD=64).
 #pragma once
 
+#include "strata/kernels/kv_sink.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
@@ -66,22 +67,26 @@ void kv_append_i4r(const KvAppend& a, const QsaShapes& s, void* stream);
 /// Append one (already rotated) cell at step[kStepPos] into i4r / i6r pools (graph-capturable).
 void kv_append_i4r_step(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, const int32_t* step,
                         const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                        const KvHostPools* host = nullptr);
+                        const KvHostPools* host = nullptr, uint16_t* k_sink = nullptr, uint16_t* v_sink = nullptr);
 
 /// Append n_steps (already rotated) cells in one launch (step + j * step_stride, kcur / vcur + j cells).
 void kv_append_i4r_steps(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, const int32_t* step,
                          int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
-                         void* stream, const KvHostPools* host = nullptr);
+                         void* stream, const KvHostPools* host = nullptr, uint16_t* k_sink = nullptr,
+                         uint16_t* v_sink = nullptr);
 
 /// Prompt path: append T consecutive (already rotated) cells from pos0, optionally mirroring into host and stage.
 void kv_append_i4r_prompt(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, int64_t pos0, int64_t T,
                           const float* K, const float* V, const QsaShapes& s, void* stream,
-                          const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr);
+                          const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr,
+                          uint16_t* k_sink = nullptr, uint16_t* v_sink = nullptr);
 
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch [id][kv_head][head_dim] (still rotated).
+/// When `k_sink` / `v_sink` are provided, positions 0..3 read exact BF16 sinks instead of quantized rows.
 void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, const int32_t* page_table,
                         const int32_t* ids, const int32_t* step, int64_t max_ids, const QsaShapes& s,
-                        uint16_t* k_scratch, uint16_t* v_scratch, void* stream);
+                        uint16_t* k_scratch, uint16_t* v_scratch, void* stream,
+                        const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr);
 
 /// Single-pass fused Q/K RMSNorm + NeoX RoPE + signed Sylvester FWHT + i4r/i6r KV quantization store (F3, W0-2).
 /// Promotes Q/K/V inputs to FP32 immediately on load and executes RMSNorm, RoPE, FWHT, and 16-candidate MSE KV
@@ -107,6 +112,8 @@ struct QkNormRopeFwhtKvI4r {
     uint8_t*    k_i4r = nullptr;
     uint8_t*    v_i4r = nullptr;
     int         i4r_bits = 6;           // 4 (i4r) or 6 (i6r)
+    uint16_t*   k_sink = nullptr;       // optional exact BF16 attention sinks [4, n_head_kv, head_dim]
+    uint16_t*   v_sink = nullptr;
     const int32_t* page_table = nullptr;
     const KvHostPools* host = nullptr;
     const KvHostPools* stage = nullptr;

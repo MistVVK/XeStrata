@@ -40,6 +40,8 @@ struct QsaAttnPools {
     const uint8_t* k_i4r = nullptr;     ///< rotated midrise 4/6-bit rows (kv_i4r.hpp), head_dim * bits / 8 + 4 B
     const uint8_t* v_i4r = nullptr;
     int i4r_bits = 0;                   ///< 4 (i4r) or 6 (i6r) with k_i4r
+    const uint16_t* k_sink = nullptr;   ///< optional exact BF16 attention sinks [4, n_head_kv, head_dim] (kv_sink.hpp)
+    const uint16_t* v_sink = nullptr;
     const int32_t* page_table = nullptr;
     /// KV streaming (the plain engine's dense attention, --kv-resident): the authoritative host copy and the number
     /// of trailing cells the VRAM ring holds. With host.present(), a dense query reads a cell below n_kv - resident

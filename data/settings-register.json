@@ -1447,6 +1447,11 @@
     "src/program/generate.cpp:3592"
    ]
   },
+  "KV_SINK": {
+   "reads": [
+    "include/strata/kernels/kv_sink.hpp:36"
+   ]
+  },
   "KV_SPLIT_THREADS": {
    "reads": [
     "src/core/kv_split_decode.cpp:187"
