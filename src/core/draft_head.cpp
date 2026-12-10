@@ -1099,7 +1099,7 @@ bool DraftHeadSketch::build_from_iqr(const strata::kernels::iqr::WeightDev& w, c
                             for (int g = 0; g < ngrp; ++g) {
                                 const float sc = k::f32_from_bf16(sr[g]);
                                 const int k0 = g * 128;
-                                for (int j = 0; j < 128; ++j) f[(size_t) (k0 + j)] = (float) wr[k0 + j] * sc;
+                                for (int j = 0; j < 128; ++j) f[(size_t) k0 + (size_t) j] = (float) wr[k0 + j] * sc;
                             }
                         } else {
                             const uint8_t* sr = h_scale_chunk + (size_t) i * scale_row_bytes;
@@ -1107,7 +1107,7 @@ bool DraftHeadSketch::build_from_iqr(const strata::kernels::iqr::WeightDev& w, c
                             for (int g = 0; g < ngrp; ++g) {
                                 const float sc = (float) sr[g] * r_s2;
                                 const int k0 = g * 256;
-                                for (int j = 0; j < 256; ++j) f[(size_t) (k0 + j)] = (float) wr[k0 + j] * sc;
+                                for (int j = 0; j < 256; ++j) f[(size_t) k0 + (size_t) j] = (float) wr[k0 + j] * sc;
                             }
                         }
                         const int64_t p = r & (k::kSketchStrata - 1);
@@ -1210,6 +1210,24 @@ void DraftHeadSketch::greedy_pick(const float* x, const uint8_t* head_rows, cons
     k::sketch_exact_argmax_prob(cand_y_, cand_, vocab_map, n_cand_, compute_bounds ? part_bounds_ : nullptr,
                                 k::kSketchStrata, out_id, out_prob, compute_bounds ? certified_ : nullptr, stream,
                                 mapped_id, mapped_prob);
+}
+
+void DraftHeadSketch::score_candidates(const float* x, const uint8_t* head_rows, const Exact& exact,
+                                       const int32_t* vocab_map, void* stream, bool head_is_full_vocab,
+                                       const ExactIndexed& exact_indexed) const {
+    if (use_i1_) {
+        k::sketch_gemv_i1(codes_i1_, scales_i1_, x, stratum_scores_, n_in_, n_rows_, stride_, stream);
+    } else {
+        k::sketch_project(basis_, x, q_, nullptr, rank_, n_in_, stream);
+        k::sketch_gemv_i8(codes_, scales_, q_, stratum_scores_, rank_, n_rows_, stride_, stream);
+    }
+    k::sketch_stratified_topk(stratum_scores_, nullptr, nullptr, nullptr, n_rows_, stride_, k_per_stratum_, cand_,
+                              nullptr, stream);
+    const int32_t* idx_map = head_is_full_vocab ? vocab_map : nullptr;
+    if (!exact_indexed || !exact_indexed(head_rows, cand_, idx_map, n_cand_, cand_y_, stream)) {
+        k::gather_rows(head_rows, (int64_t) exact_row_bytes_, cand_, n_cand_, cand_rows_, stream, idx_map);
+        exact(cand_rows_, n_cand_, cand_y_, stream);
+    }
 }
 
 void DraftHeadSketch::logits(const float* x, const uint8_t* head_rows, const Exact& exact, float* out, void* stream,

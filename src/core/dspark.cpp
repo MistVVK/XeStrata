@@ -45,6 +45,9 @@ void DsparkDrafter::release() {
     allocs_.clear();
     if (h_step_tok_ != nullptr) { gpu::free(h_step_tok_); h_step_tok_ = nullptr; }
     if (h_step_prob_ != nullptr) { gpu::free(h_step_prob_); h_step_prob_ = nullptr; }
+    if (h_cand_ != nullptr) { gpu::free(h_cand_); h_cand_ = nullptr; }
+    d_cand_ = nullptr;
+    draft_dists_.clear();
     layers_.clear();
     ctx_k_.clear();
     ctx_v_.clear();
@@ -135,7 +138,9 @@ bool DsparkDrafter::alloc_state(int max_slots, int max_ctx, int max_batch, std::
         tok_chain_ = dalloc<int32_t>(allocs_, vram_bytes_, B);
         d_step_tok_ = dalloc<int32_t>(allocs_, vram_bytes_, 1);
         d_step_prob_ = dalloc<float>(allocs_, vram_bytes_, 1);
-        if (!gpu::alloc_host(&h_step_tok_, 16) || !gpu::alloc_host(&h_step_prob_, 16))
+        d_cand_ = dalloc<kernels::SampleCandidates>(allocs_, vram_bytes_, 1);
+        if (!gpu::alloc_host(&h_step_tok_, 16) || !gpu::alloc_host(&h_step_prob_, 16) ||
+            !gpu::alloc_host(&h_cand_, sizeof(kernels::SampleCandidates)))
             throw std::runtime_error(std::string("dspark: pinned scalar alloc: ") + gpu::last_error());
         return gemm_.init(stream_, 16, err);
     } catch (const std::exception& e) {
@@ -562,6 +567,9 @@ int DsparkDrafter::draft_block(int slot, int32_t anchor_tok, int anchor_pos, int
 
     const float* ctx_vec = frnn_slot_ + (size_t) slot * (size_t) D;
     const bool gate_conf = min_prob > 0.0f || min_cum_prob > 0.0f;
+    const bool trav_draw = coupled_draft_ && !draft_sp_.greedy && draft_sp_.temperature > 0.0f &&
+                           draft_verify_traversal_active() && d_cand_ != nullptr && h_cand_ != nullptr;
+    draft_dists_.clear();
     // The folded head on the full-vocabulary paths: U (cur + hidden_out . latent + b) = U . cur + fold . latent +
     // fold.bias, the first term for every draft row in one pass over U, then a rank-wide product a step.
     if (use_fold) unembed_rows_(cur_ + (size_t) D, base_logits_, limit_drafts, V, stream_);
@@ -570,7 +578,7 @@ int DsparkDrafter::draft_block(int slot, int32_t anchor_tok, int anchor_pos, int
         kernels::dspark_add(base_logits_ + (size_t) (s - 1) * (size_t) V, logits_, logits_, V, stream_);
         kernels::dspark_add_bias(logits_, fold_b_, V, stream_);
     };
-    if (!use_shortlist && !gate_conf) {
+    if (!use_shortlist && !gate_conf && !trav_draw) {
         // Zero-sync fast path when fixed block drafting without shortlist is requested.
         for (int s = 1; s <= limit_drafts; ++s) {
             kernels::dspark_markov_joint(state_, markov_w1_f32_, nullptr, cur_, ctx_vec, tok_chain_, joint_, s, R, D,
@@ -613,7 +621,51 @@ int DsparkDrafter::draft_block(int slot, int32_t anchor_tok, int anchor_pos, int
 
         int32_t tok = -1;
         float prob = 1.0f;
-        if (use_shortlist) {
+        strata::spec::DraftDist dist;
+        if (trav_draw) {
+            kernels::SamplerParams sp = draft_sp_;
+            sp.counter = (uint64_t) (anchor_pos + s - 1);
+            sp.logit_bias = nullptr;
+            sp.allowed = nullptr;
+            sp.penalty_last_n = 0;
+            auto draw_from_logits = [&](int nv, bool from_sl, float& mode_p) -> bool {
+                if (cfg_.logit_softcap > 0.0f) kernels::logit_softcap(logits_, nv, cfg_.logit_softcap, stream_);
+                kernels::sample_candidates(logits_, 1, nv, nullptr, 0, sp, d_cand_, nullptr, stream_);
+                gpu::copy_async(h_cand_, d_cand_, sizeof(kernels::SampleCandidates), stream_);
+                gpu::stream_sync(stream_);
+                const int cnt = std::clamp((int) h_cand_->count, 0, kernels::SampleCandidates::kMaxCand);
+                int32_t mapped_ids[kernels::SampleCandidates::kMaxCand] = {};
+                for (int i = 0; i < cnt; ++i) {
+                    mapped_ids[i] = from_sl ? shortlist_->map_id(h_cand_->ids[i]) : h_cand_->ids[i];
+                }
+                float picked_p = 1.0f;
+                if (strata::spec::draft_dist_sample_chain(mapped_ids, h_cand_->val, cnt, V, sp.seed,
+                                                          (uint64_t) anchor_pos, (uint64_t) (anchor_pos + s - 1), s,
+                                                          &dist, &picked_p)) {
+                    tok = dist.x;
+                    mode_p = (float) *std::max_element(dist.q, dist.q + dist.count);
+                    return true;
+                }
+                dist = strata::spec::DraftDist{};
+                dist.status = -1;
+                tok = cnt > 0 && mapped_ids[0] >= 0 ? mapped_ids[0] : -1;
+                mode_p = 0.0f;
+                return false;
+            };
+            if (use_shortlist) {
+                shortlist_unembed_(comb_, logits_, sl_cap, stream_);
+                draw_from_logits(sl_cap, true, prob);
+                if (fallback_p > 0.0f && prob < fallback_p) {
+                    unembed_(comb_, logits_, V, stream_);
+                    draw_from_logits(V, false, prob);
+                    if (tok >= 0 && tok < V && shortlist_head_rows_ != nullptr)
+                        shortlist_->observe_tokens(&tok, 1, shortlist_head_rows_, stream_);
+                }
+            } else {
+                if (!use_fold) unembed_(comb_, logits_, V, stream_);
+                draw_from_logits(V, false, prob);
+            }
+        } else if (use_shortlist) {
             shortlist_unembed_(comb_, logits_, sl_cap, stream_);
             kernels::dspark_argmax_prob_row(logits_, part_v_, part_i_, d_step_tok_, d_step_prob_, sl_cap,
                                             cfg_.logit_softcap, stream_);
@@ -649,6 +701,7 @@ int DsparkDrafter::draft_block(int slot, int32_t anchor_tok, int anchor_pos, int
         cum_p *= prob;
         if ((min_prob > 0.0f && prob < min_prob) || (min_cum_prob > 0.0f && cum_p < min_cum_prob)) break;
         out_drafts[n_out++] = tok;
+        if (trav_draw) draft_dists_.push_back(dist);
         if (s < limit_drafts) {
             *h_step_tok_ = tok;
             gpu::copy_async(tok_chain_ + s, h_step_tok_, sizeof(int32_t), stream_);

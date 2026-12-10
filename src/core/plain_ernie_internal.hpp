@@ -511,6 +511,9 @@ struct PlainModel::ErnieState {
     float *r = nullptr, *xs = nullptr, *gus = nullptr, *as = nullptr, *ys = nullptr, *h_moe_dec = nullptr;
     float *hmix = nullptr, *logits = nullptr;
     int32_t *d_hist = nullptr, *d_sample_out = nullptr;
+    kernels::SampleCandidates* d_cand = nullptr;
+    std::vector<kernels::SampleCandidates> h_cands;
+    bool capture_cands = false;
     float* d_logit_bias = nullptr;
     uint32_t* d_allowed = nullptr;
     int allowed_rows = 0;
@@ -526,6 +529,7 @@ struct PlainModel::ErnieState {
     int32_t pending_tok = -1;
     int64_t pending_pos = 0;
     std::vector<int32_t> pending_drafts;
+    std::vector<strata::spec::DraftDist> pending_draft_dists;
     int64_t spec_windows = 0, spec_drafted = 0, spec_accepted = 0;
     double spec_ms_check = 0.0, spec_ms_draft = 0.0;
     struct HcaRollback {
