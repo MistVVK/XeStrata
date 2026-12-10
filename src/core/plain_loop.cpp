@@ -895,6 +895,8 @@ struct PlainModel::LoopState {
     k::SampleCandidates* h_cand = nullptr;
     int cand_cap = 0;
     float* logit_bias_dev = nullptr;
+    float* logit_bias_alt_dev = nullptr;
+    uint64_t logit_bias_alt_mask = 0;
     uint32_t* allowed_dev = nullptr;
     int allowed_rows = 0;
     int32_t* hist_dev = nullptr;
@@ -931,6 +933,7 @@ struct PlainModel::LoopState {
         for (void* p : dev_allocs) strata::gpu::free(p);
         for (void* p : host_allocs) strata::gpu::free(p);
         strata::gpu::free(logit_bias_dev);
+        strata::gpu::free(logit_bias_alt_dev);
         strata::gpu::free(allowed_dev);
         strata::gpu::free(hist_dev);
         strata::gpu::free(d_cand);
@@ -5753,6 +5756,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                 k::SamplerParams p = sp_rows ? sp_rows[M - 1] : L.sampler;
                 p.counter = (uint64_t) positions[M - 1];
                 p.logit_bias = L.logit_bias_dev;
+                p.logit_bias_alt = L.logit_bias_alt_dev;
+                p.logit_bias_alt_mask = (L.logit_bias_alt_dev != nullptr && M - 1 < 64)
+                                            ? ((L.logit_bias_alt_mask >> (M - 1)) & 1ull)
+                                            : 0ull;
                 p.allowed = L.allowed_dev;
                 k::sample_tokens(L.b_logits, 1, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok, cs);
                 strata::gpu::copy_async(out_toks, L.b_out_tok, 4, cs);
@@ -5780,6 +5787,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                         k::SamplerParams p = L.sampler;
                         p.counter = (uint64_t) positions[r0];
                         p.logit_bias = L.logit_bias_dev;
+                        p.logit_bias_alt = L.logit_bias_alt_dev;
+                        p.logit_bias_alt_mask = (L.logit_bias_alt_dev != nullptr && r0 < 64)
+                                                    ? (L.logit_bias_alt_mask >> r0)
+                                                    : 0ull;
                         p.allowed = L.allowed_dev;
                         const bool cap_cands = L.capture_cands && L.d_cand != nullptr && L.h_cand != nullptr &&
                                                r0 + rc <= L.cand_cap && !p.greedy && p.temperature > 0.0f;
@@ -5796,6 +5807,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                             k::SamplerParams bp = L.bonus_sampler;
                             bp.counter = (uint64_t) positions[M - 1];
                             bp.logit_bias = L.logit_bias_dev;
+                            bp.logit_bias_alt = L.logit_bias_alt_dev;
+                            bp.logit_bias_alt_mask = (L.logit_bias_alt_dev != nullptr && M - 1 < 64)
+                                                         ? ((L.logit_bias_alt_mask >> (M - 1)) & 1ull)
+                                                         : 0ull;
                             const size_t words = ((size_t) V_un + 31) / 32;
                             bp.allowed = (L.allowed_dev != nullptr && L.allowed_rows >= M)
                                              ? L.allowed_dev + (size_t) (M - 1) * words
@@ -6369,6 +6384,26 @@ bool PlainModel::loop_set_logit_bias(const std::vector<float>& bias, std::string
         return false;
     }
     return strata::gpu::copy(L.logit_bias_dev, bias.data(), bias.size() * 4);
+}
+
+bool PlainModel::loop_set_logit_bias_alt(const std::vector<float>& bias, std::string& err) {
+    LoopState& L = *loop_;
+    if (bias.empty()) {
+        strata::gpu::free(L.logit_bias_alt_dev);
+        L.logit_bias_alt_dev = nullptr;
+        L.logit_bias_alt_mask = 0;
+        return true;
+    }
+    if ((int) bias.size() != L.V_un) { err = "plain loop: alternate logit bias size mismatch"; return false; }
+    if (L.logit_bias_alt_dev == nullptr && !strata::gpu::alloc_device((void**) &L.logit_bias_alt_dev, bias.size() * 4)) {
+        err = "plain loop: no VRAM for alternate logit bias";
+        return false;
+    }
+    return strata::gpu::copy(L.logit_bias_alt_dev, bias.data(), bias.size() * 4);
+}
+
+void PlainModel::loop_set_logit_bias_alt_mask(uint64_t mask) {
+    loop_->logit_bias_alt_mask = mask;
 }
 
 bool PlainModel::loop_set_allowed(const uint32_t* row, std::string& err) {

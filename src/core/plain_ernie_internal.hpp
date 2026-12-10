@@ -515,6 +515,9 @@ struct PlainModel::ErnieState {
     std::vector<kernels::SampleCandidates> h_cands;
     bool capture_cands = false;
     float* d_logit_bias = nullptr;
+    float* d_logit_bias_alt = nullptr;
+    bool logit_bias_alt_on = false;
+    uint64_t logit_bias_alt_mask = 0;
     uint32_t* d_allowed = nullptr;
     int allowed_rows = 0;
     std::vector<int32_t> h_rid;

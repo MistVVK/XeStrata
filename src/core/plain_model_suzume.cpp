@@ -187,6 +187,9 @@ struct PlainModel::SuzumeState {
     }();
     bool bias_on = false;
     float* bias_dev = nullptr;
+    bool bias_alt_on = false;
+    float* bias_alt_dev = nullptr;
+    uint64_t bias_alt_mask = 0;
     bool allowed_on = false;
     uint32_t* allowed_dev = nullptr;
     int hist_len = 0;
@@ -560,6 +563,12 @@ struct PlainModel::SuzumeState {
                     k::SamplerParams sp = sampler;
                     sp.counter = static_cast<uint64_t>(p0 + first_in_chunk);
                     sp.logit_bias = bias_on ? bias_dev : nullptr;
+                    sp.logit_bias_alt = bias_alt_on ? bias_alt_dev : nullptr;
+                    sp.logit_bias_alt_mask =
+                        (bias_alt_on && off + first_in_chunk >= first_global &&
+                         (off + first_in_chunk - first_global) < 64)
+                            ? (bias_alt_mask >> (off + first_in_chunk - first_global))
+                            : 0ull;
                     sp.allowed = allowed_on ? allowed_dev : nullptr;
                     const bool use_hist = hist_len > 0 && sp.penalty_last_n > 0;
                     k::sample_tokens(logits_dev, static_cast<int>(lm_rows), static_cast<int>(V),
@@ -1106,6 +1115,33 @@ bool PlainModel::suzume_set_logit_bias(const std::vector<float>& bias, std::stri
     if (st.bias_dev && std::find(st.allocs.begin(), st.allocs.end(), static_cast<void*>(st.bias_dev)) == st.allocs.end())
         st.allocs.push_back(st.bias_dev);
     return true;
+}
+
+bool PlainModel::suzume_set_logit_bias_alt(const std::vector<float>& bias, std::string& err) {
+    auto& st = *suzume_;
+    st.bias_alt_on = !bias.empty();
+    if (!st.bias_alt_on) {
+        st.bias_alt_mask = 0;
+        return true;
+    }
+    if (bias.size() != static_cast<size_t>(st.V)) {
+        err = "suzume: alternate logit bias vocabulary mismatch";
+        return false;
+    }
+    if (!constraint_upload(st.bias_alt_dev, bias.data(), bias.size() * sizeof(float), bias.size() * sizeof(float))) {
+        st.bias_alt_on = false;
+        st.bias_alt_mask = 0;
+        err = std::string("suzume: alternate logit bias upload failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    if (st.bias_alt_dev &&
+        std::find(st.allocs.begin(), st.allocs.end(), static_cast<void*>(st.bias_alt_dev)) == st.allocs.end())
+        st.allocs.push_back(st.bias_alt_dev);
+    return true;
+}
+
+void PlainModel::suzume_set_logit_bias_alt_mask(uint64_t mask) {
+    suzume_->bias_alt_mask = mask;
 }
 
 bool PlainModel::suzume_set_allowed_rows(const uint32_t* rows, int T, std::string& err) {

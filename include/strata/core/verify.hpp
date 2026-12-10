@@ -92,6 +92,8 @@ public:
     virtual bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) = 0;
     virtual void set_head_sampling(bool on) = 0;
     virtual bool set_logit_bias(const std::vector<float>& bias, std::string& err) = 0;
+    virtual bool set_logit_bias_alt(const std::vector<float>& bias, std::string& err) = 0;
+    virtual void set_logit_bias_alt_mask(uint64_t mask) = 0;
     /// The grammar's allowed tokens for the next window's T rows (host bitmask rows), uploaded on the last stage's
     /// device; null clears them.
     virtual bool set_allowed(const uint32_t* rows, int T, std::string& err) = 0;
@@ -141,6 +143,8 @@ public:
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) override;
     void set_head_sampling(bool on) override;
     bool set_logit_bias(const std::vector<float>& bias, std::string& err) override;
+    bool set_logit_bias_alt(const std::vector<float>& bias, std::string& err) override;
+    void set_logit_bias_alt_mask(uint64_t mask) override;
     bool set_allowed(const uint32_t* rows, int T, std::string& err) override;
     bool set_route_prior(bool on, std::string& err) override;
     bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) override;
@@ -233,6 +237,8 @@ public:
     void set_sampling(const strata::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+        sampling_.logit_bias_alt = logit_bias_alt_host_.empty() ? nullptr : logit_bias_alt_device_;
+        sampling_.logit_bias_alt_mask = logit_bias_alt_mask_;
         sampling_.allowed = allowed_on_ ? allowed_device_ : nullptr;
         draft_dists_n_ = 0;
         bonus_sampling_on_ = false;
@@ -244,6 +250,8 @@ public:
         if (sp != nullptr) {
             bonus_sampling_ = *sp;
             bonus_sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+            bonus_sampling_.logit_bias_alt = logit_bias_alt_host_.empty() ? nullptr : logit_bias_alt_device_;
+            bonus_sampling_.logit_bias_alt_mask = 0;
             bonus_sampling_.allowed = nullptr;
             bonus_sampling_on_ = true;
         } else {
@@ -264,6 +272,9 @@ public:
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    // Optional alternate vocabulary bias selected per window row by `set_logit_bias_alt_mask` (ScriptGuard v3).
+    bool set_logit_bias_alt(const std::vector<float>& bias, std::string& err);
+    void set_logit_bias_alt_mask(uint64_t mask);
     // Grammar-constrained decoding (src/core/grammar.cpp): row t's allowed tokens for the next window, T rows of
     // (n_vocab + 31) / 32 words from the host, copied before every window to the final stage's device.  Null clears
     // them; set, the head samples outside the captured graph as for a logit_bias.
@@ -570,6 +581,9 @@ private:
     bool head_sampling_ = true;          ///< set_head_sampling
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+    std::vector<float> logit_bias_alt_host_;
+    float* logit_bias_alt_device_ = nullptr;
+    uint64_t logit_bias_alt_mask_ = 0;
     uint32_t* allowed_device_ = nullptr;   ///< kVerifyNarrowT rows of the grammar's mask (set_allowed)
     bool allowed_on_ = false;
     float* rp_lambda_d_ = nullptr;          ///< STRATA_ROUTE_PRIOR's lambda on the device (0: off; set_route_prior)

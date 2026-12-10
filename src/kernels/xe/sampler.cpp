@@ -105,7 +105,10 @@ inline float biased(const SamplerParams& p, const float* l, int v, int t, int n_
     if (p.allowed != nullptr &&
         !((p.allowed[(size_t) t * (size_t) ((n_vocab + 31) / 32) + (size_t) (v >> 5)] >> (v & 31)) & 1u))
         return -std::numeric_limits<float>::infinity();
-    return p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
+    const float* lb = (p.logit_bias_alt != nullptr && t >= 0 && t < 64 && ((p.logit_bias_alt_mask >> t) & 1ull))
+                          ? p.logit_bias_alt
+                          : p.logit_bias;
+    return lb ? l[v] + lb[v] : l[v];
 }
 
 // llama_sampler_penalties_apply: the repeat penalty multiplies non-positive logits and divides positive ones; the
@@ -735,7 +738,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     constexpr int kGreedyBlocks = 64;
     constexpr int kGreedyWg = 256;
     if (greedy && !old_sampler && n_vocab >= 4096 && history == nullptr && pp.logit_bias == nullptr &&
-        pp.allowed == nullptr) {
+        (pp.logit_bias_alt == nullptr || pp.logit_bias_alt_mask == 0) && pp.allowed == nullptr) {
         const size_t need = (size_t) n_tokens * kGreedyBlocks * (sizeof(float) + sizeof(int));
         if (void* scratch = split_scratch(q, need)) {
             auto* bv = static_cast<float*>(scratch);

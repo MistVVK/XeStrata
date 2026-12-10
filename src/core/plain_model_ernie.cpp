@@ -3200,6 +3200,8 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
                 if (out_toks != nullptr) {
                     k::SamplerParams smp = (bonus_sampler_on && T >= 2 && ri == T - 1) ? bonus_sampler : sampler;
                     smp.logit_bias = d_logit_bias;
+                    smp.logit_bias_alt = logit_bias_alt_on ? d_logit_bias_alt : nullptr;
+                    smp.logit_bias_alt_mask = (logit_bias_alt_on && ri < 64) ? ((logit_bias_alt_mask >> ri) & 1ull) : 0ull;
                     smp.allowed = (d_allowed && ri < allowed_rows)
                                       ? (d_allowed + static_cast<size_t>(ri) * static_cast<size_t>((d.vocab + 31) / 32))
                                       : (d_allowed ? d_allowed : nullptr);
@@ -5479,6 +5481,29 @@ bool PlainModel::ernie_set_logit_bias(const std::vector<float>& bias, std::strin
         err = e.what();
         return false;
     }
+}
+
+bool PlainModel::ernie_set_logit_bias_alt(const std::vector<float>& bias, std::string& err) {
+    try {
+        ErnieState& E = *ernie_;
+        E.logit_bias_alt_on = !bias.empty();
+        if (!E.logit_bias_alt_on) {
+            E.logit_bias_alt_mask = 0;
+            return true;
+        }
+        if (static_cast<int64_t>(bias.size()) != E.d.vocab)
+            throw std::runtime_error("ernie5_5: alternate logit bias length mismatch");
+        if (!E.d_logit_bias_alt) E.d_logit_bias_alt = E.dev<float>(static_cast<size_t>(E.d.vocab), &E.scratch_bytes);
+        E.upload(E.d_logit_bias_alt, bias.data(), bias.size() * 4);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+void PlainModel::ernie_set_logit_bias_alt_mask(uint64_t mask) {
+    ernie_->logit_bias_alt_mask = mask;
 }
 
 bool PlainModel::ernie_set_allowed_rows(const uint32_t* rows, int T, std::string& err) {

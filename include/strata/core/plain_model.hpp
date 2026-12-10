@@ -530,6 +530,8 @@ public:
     /// none: no penalties).  A window's every row takes the same mask and history, so a request with them decodes a
     /// token a window; the bias is the same for every row, and a spec window takes it.  On the last stage, which picks.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool set_logit_bias_alt(const std::vector<float>& bias, std::string& err);
+    void set_logit_bias_alt_mask(uint64_t mask);
     bool set_allowed(const uint32_t* row, std::string& err);
     bool set_history(const int32_t* tokens, int n, std::string& err);
     /// A BATCH slot's own reply tail for its penalty window and its own logit bias, as Qwen3.8-Flash-Next's verifier
@@ -887,6 +889,8 @@ private:
     bool suzume_embed_token(int32_t tok, float* dst) const;
     void suzume_set_sampler(const strata::kernels::SamplerParams& sp);
     bool suzume_set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool suzume_set_logit_bias_alt(const std::vector<float>& bias, std::string& err);
+    void suzume_set_logit_bias_alt_mask(uint64_t mask);
     bool suzume_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
     bool suzume_set_history(const int32_t* tokens, int n, std::string& err);
     bool suzume_nonfinite() const noexcept;
@@ -909,6 +913,8 @@ private:
     void ernie_set_sampler(const strata::kernels::SamplerParams& sp);
     void ernie_set_bonus_sampler(const strata::kernels::SamplerParams* sp);
     bool ernie_set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool ernie_set_logit_bias_alt(const std::vector<float>& bias, std::string& err);
+    void ernie_set_logit_bias_alt_mask(uint64_t mask);
     bool ernie_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
     bool ernie_set_history(const int32_t* tokens, int n, std::string& err);
     void ernie_set_pcie_frac(double f);
@@ -951,6 +957,8 @@ private:
     int loop_window_drafts() const;
     bool loop_embed_token(int32_t tok, float* dst) const;
     bool loop_set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool loop_set_logit_bias_alt(const std::vector<float>& bias, std::string& err);
+    void loop_set_logit_bias_alt_mask(uint64_t mask);
     bool loop_set_allowed(const uint32_t* row, std::string& err);
     bool loop_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
     bool loop_set_history(const int32_t* tokens, int n, std::string& err);
@@ -1699,7 +1707,8 @@ private:
     std::unique_ptr<PlainCpu> cpu_tail_;
     /// the CPU's blocks over the T rows the GPU's handed on (mapped), then the final norm and the head here
     bool tail_and_head(int T, int64_t pos, std::string& err);
-    std::vector<float> cpu_bias_, cpu_logits_;
+    std::vector<float> cpu_bias_, cpu_bias_alt_, cpu_logits_;
+    uint64_t cpu_bias_alt_mask_ = 0;
     std::vector<uint32_t> cpu_allowed_;
     std::vector<int32_t> cpu_hist_;
     int cpu_hist_len_ = 0;
@@ -2079,6 +2088,8 @@ private:
     float *h_prob_ = nullptr, *m_prob_ = nullptr;                ///< mapped: the last draft's probability
     // the picks' constraints (set_logit_bias, set_allowed, set_history) on the device, and whether each is set
     float* bias_dev_ = nullptr;
+    float* bias_alt_dev_ = nullptr;
+    uint64_t bias_alt_mask_ = 0;
     uint32_t* allowed_dev_ = nullptr;   ///< max_t rows of the same mask
     int32_t* hist_dev_ = nullptr;       ///< max_t rows of hist_len_ tokens; owned separately from allocs_
     int hist_len_ = 0;
@@ -2091,7 +2102,7 @@ private:
     strata::kernels::SamplerParams* slot_params_dev_ = nullptr;
     size_t slot_params_cap_ = 0;
     size_t slot_hist_cap_ = 0;            ///< ... how many int32 fit; grows to the widest window
-    bool bias_on_ = false, allowed_on_ = false;
+    bool bias_on_ = false, bias_alt_on_ = false, allowed_on_ = false;
     std::function<bool(const int32_t*, int, std::string&)> window_masks_;   ///< set_window_masks
     double req_spec_min_p_ = -1.0;
     /// the split as the load set it up, for set_pcie_frac to come back to

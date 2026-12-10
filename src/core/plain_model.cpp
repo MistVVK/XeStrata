@@ -6962,6 +6962,8 @@ bool PlainModel::cpu_run(const int32_t* tokens, int64_t n, int64_t pos, int rows
     k::SamplerParams sp = sampler_;
     sp.counter = (uint64_t) (pos + n - rows);
     sp.logit_bias = cpu_bias_.empty() ? nullptr : cpu_bias_.data();
+    sp.logit_bias_alt = cpu_bias_alt_.empty() ? nullptr : cpu_bias_alt_.data();
+    sp.logit_bias_alt_mask = cpu_bias_alt_.empty() ? 0 : cpu_bias_alt_mask_;
     sp.allowed = cpu_allowed_.empty() ? nullptr : cpu_allowed_.data();
     const bool hist = cpu_hist_len_ > 0 && sp.penalty_last_n > 0;
     std::vector<int> picks((size_t) rows);
@@ -6999,6 +7001,50 @@ bool PlainModel::set_logit_bias(const std::vector<float>& bias, std::string& err
     if (t.bias_dev_ != nullptr && std::find(t.allocs_.begin(), t.allocs_.end(), (void*) t.bias_dev_) == t.allocs_.end())
         t.allocs_.push_back(t.bias_dev_);
     return true;
+}
+
+bool PlainModel::set_logit_bias_alt(const std::vector<float>& bias, std::string& err) {
+    if (ernie_) return ernie_set_logit_bias_alt(bias, err);
+    if (suzume_) return suzume_set_logit_bias_alt(bias, err);
+    if (loop_) return loop_set_logit_bias_alt(bias, err);
+    if (cpu_ != nullptr) {
+        if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
+            err = "plain model: an alternate logit bias of another vocabulary";
+            return false;
+        }
+        cpu_bias_alt_ = bias;
+        if (bias.empty()) cpu_bias_alt_mask_ = 0;
+        return true;
+    }
+    PlainModel& t = tail();
+    const OnDevice on(t.dev_);
+    t.bias_alt_on_ = !bias.empty();
+    if (!t.bias_alt_on_) {
+        t.bias_alt_mask_ = 0;
+        return true;
+    }
+    if (bias.size() != (size_t) n_vocab_) {
+        err = "plain model: an alternate logit bias of another vocabulary";
+        return false;
+    }
+    if (!constraint_upload(t.bias_alt_dev_, bias.data(), bias.size() * 4, bias.size() * 4)) {
+        t.bias_alt_on_ = false;
+        t.bias_alt_mask_ = 0;
+        err = std::string("plain model: the alternate logit bias: ") + strata::gpu::last_error();
+        return false;
+    }
+    if (t.bias_alt_dev_ != nullptr &&
+        std::find(t.allocs_.begin(), t.allocs_.end(), (void*) t.bias_alt_dev_) == t.allocs_.end())
+        t.allocs_.push_back(t.bias_alt_dev_);
+    return true;
+}
+
+void PlainModel::set_logit_bias_alt_mask(uint64_t mask) {
+    if (ernie_) { ernie_set_logit_bias_alt_mask(mask); return; }
+    if (suzume_) { suzume_set_logit_bias_alt_mask(mask); return; }
+    if (loop_) { loop_set_logit_bias_alt_mask(mask); return; }
+    if (cpu_ != nullptr) { cpu_bias_alt_mask_ = mask; return; }
+    tail().bias_alt_mask_ = mask;
 }
 
 bool PlainModel::set_allowed(const uint32_t* row, std::string& err) {
@@ -7152,6 +7198,8 @@ void PlainModel::pick(const float* logits, int T, int64_t pos, int32_t* out, str
     k::SamplerParams sp = sampler_;
     sp.counter = (uint64_t) pos;   // row t's draw: position pos + t
     sp.logit_bias = bias_on_ ? bias_dev_ : nullptr;
+    sp.logit_bias_alt = bias_alt_on_ ? bias_alt_dev_ : nullptr;
+    sp.logit_bias_alt_mask = bias_alt_on_ ? bias_alt_mask_ : 0;
     sp.allowed = allowed_on_ ? allowed_dev_ : nullptr;
     const bool hist = hist_len_ > 0 && sp.penalty_last_n > 0;
     const bool split_bonus = bonus_sampler_on_ && T >= 2;
@@ -7159,6 +7207,8 @@ void PlainModel::pick(const float* logits, int T, int64_t pos, int32_t* out, str
         k::SamplerParams bsp = bonus_sampler_;
         bsp.counter = (uint64_t) (pos + T - 1);
         bsp.logit_bias = sp.logit_bias;
+        bsp.logit_bias_alt = sp.logit_bias_alt;
+        bsp.logit_bias_alt_mask = (T - 1 < 64) ? ((sp.logit_bias_alt_mask >> (T - 1)) & 1ull) : 0ull;
         const size_t words = ((size_t) n_vocab_ + 31) / 32;
         bsp.allowed = allowed_on_ && allowed_dev_ != nullptr ? allowed_dev_ + (size_t) (T - 1) * words : nullptr;
         const bool b_hist = hist_len_ > 0 && bsp.penalty_last_n > 0;

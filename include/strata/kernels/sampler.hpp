@@ -31,6 +31,10 @@ struct SamplerParams {
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
     bool greedy = false;
     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
+    // optional alternate device bias [n_vocab] selected per row `t` when bit `t` of `logit_bias_alt_mask` is 1
+    // (used by ScriptGuard v3 for context-dependent soft penalties without per-step H2D uploads)
+    const float* logit_bias_alt = nullptr;
+    uint64_t logit_bias_alt_mask = 0;
     // optional device bitmask, one row of (n_vocab + 31) / 32 words per token row: a token whose bit is 0 is banned
     // (-inf) before penalties and filters.  Grammar-constrained decoding (src/core/grammar.cpp): row t's allowed tokens
     // after the window's tokens 0..t

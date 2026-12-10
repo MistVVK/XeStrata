@@ -167,9 +167,12 @@ void sample_tokens_host(const float* logits, int n_tokens, int n_vocab, const in
                 if (h[i] >= 0 && h[i] < n_vocab) ++counts[h[i]];
         }
         const uint32_t* mask = p.allowed != nullptr ? p.allowed + (size_t) t * words : nullptr;
+        const float* lb = (p.logit_bias_alt != nullptr && t < 64 && ((p.logit_bias_alt_mask >> t) & 1ull))
+                              ? p.logit_bias_alt
+                              : p.logit_bias;
         for (int v = 0; v < n_vocab; ++v) {
             float s = (mask != nullptr && !((mask[v >> 5] >> (v & 31)) & 1u))
-                          ? kNone : (p.logit_bias != nullptr ? l[v] + p.logit_bias[v] : l[v]);
+                          ? kNone : (lb != nullptr ? l[v] + lb[v] : l[v]);
             if (!counts.empty())
                 if (const auto it = counts.find(v); it != counts.end()) s = apply_penalties(s, it->second, p);
             score[(size_t) v] = s;

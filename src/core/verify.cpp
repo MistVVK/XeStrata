@@ -551,6 +551,7 @@ Verifier::~Verifier() {
     if (dc_arena_) strata::gpu::free(dc_arena_);
     if (h_commitd_) strata::gpu::free(h_commitd_);
     if (logit_bias_device_) strata::gpu::free(logit_bias_device_);
+    if (logit_bias_alt_device_) strata::gpu::free(logit_bias_alt_device_);
     for (float* b : slot_bias_dev_)
         if (b != nullptr) strata::gpu::free(b);
     if (slot_hist_d_) strata::gpu::free(slot_hist_d_);
@@ -641,6 +642,34 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     logit_bias_host_ = bias;
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
     return true;
+}
+
+bool Verifier::set_logit_bias_alt(const std::vector<float>& bias, std::string& err) {
+    if (next_ && !next_->set_logit_bias_alt(bias, err)) return false;
+    if (le_ < g_->n_layers) return true;
+    const OnDevice on_device(device_);
+    if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
+        err = "logit_bias_alt vocabulary size mismatch"; return false;
+    }
+    if (bias != logit_bias_alt_host_ && !bias.empty()) {
+        const size_t bytes = bias.size() * sizeof(float);
+        if (!constraint_upload(logit_bias_alt_device_, bias.data(), bytes, bytes)) {
+            err = "cannot upload logit_bias_alt"; return false;
+        }
+    }
+    logit_bias_alt_host_ = bias;
+    sampling_.logit_bias_alt = bias.empty() ? nullptr : logit_bias_alt_device_;
+    if (bias.empty()) {
+        logit_bias_alt_mask_ = 0;
+        sampling_.logit_bias_alt_mask = 0;
+    }
+    return true;
+}
+
+void Verifier::set_logit_bias_alt_mask(uint64_t mask) {
+    if (next_) next_->set_logit_bias_alt_mask(mask);
+    logit_bias_alt_mask_ = mask;
+    sampling_.logit_bias_alt_mask = mask;
 }
 
 bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) {
@@ -3089,7 +3118,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool bonus_sampled = split_bonus && !bonus_sampling_.greedy && bonus_sampling_.temperature > 0.0f;
     bool used_traversal = false;
     if (head_sampling_ && (sampled || bonus_sampled || split_bonus || hist_d_ != nullptr ||
-                           sampling_.logit_bias != nullptr || sampling_.allowed != nullptr)) {
+                           sampling_.logit_bias != nullptr || sampling_.logit_bias_alt != nullptr ||
+                           sampling_.allowed != nullptr)) {
         if (sampled && T > 1 && draft_dists_n_ > 0 && strata::core::draft_verify_traversal_active()) {
             if (!try_traversal_verify(T, tokens, pos0, out, err)) {
                 if (!err.empty()) return false;
@@ -3107,6 +3137,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 SamplerParams bsp = bonus_sampling_;
                 bsp.counter = (uint64_t) (pos0 + T - 1);
                 bsp.logit_bias = sampling_.logit_bias;
+                bsp.logit_bias_alt = sampling_.logit_bias_alt;
+                bsp.logit_bias_alt_mask = (T - 1 < 64) ? ((sampling_.logit_bias_alt_mask >> (T - 1)) & 1ull) : 0ull;
                 const size_t words = ((size_t) n_vocab_ + 31) / 32;
                 bsp.allowed = allowed_on_ && allowed_device_ != nullptr
                                   ? allowed_device_ + (size_t) (T - 1) * words
@@ -3165,7 +3197,8 @@ bool Verifier::tree_verify_supported() const {
     return g_ != nullptr && ss_ != nullptr && next_ == nullptr && lb_ == 0 && le_ == g_->n_layers &&
            (mix_loader_ == nullptr || mix_loader_->all_gpu_resident()) && res_graph_ && all_resident() && max_t_ >= 2 &&
            !rt_dump_ && !rt_replay_ &&
-           hist_d_ == nullptr && sampling_.logit_bias == nullptr && sampling_.allowed == nullptr &&
+           hist_d_ == nullptr && sampling_.logit_bias == nullptr && sampling_.logit_bias_alt == nullptr &&
+           sampling_.allowed == nullptr &&
            !strata::kernels::flash_loop::adapter().loaded();   // the tree's GDN parent copies walk layers, not passes
 }
 
@@ -3232,6 +3265,8 @@ bool Verifier::try_traversal_verify(int T, const int32_t* tokens, int64_t pos0, 
         SamplerParams bsp = bonus_sampling_;
         bsp.counter = (uint64_t) (pos0 + T - 1);
         bsp.logit_bias = sampling_.logit_bias;
+        bsp.logit_bias_alt = sampling_.logit_bias_alt;
+        bsp.logit_bias_alt_mask = (T - 1 < 64) ? ((sampling_.logit_bias_alt_mask >> (T - 1)) & 1ull) : 0ull;
         const size_t words = ((size_t) n_vocab_ + 31) / 32;
         bsp.allowed = allowed_on_ && allowed_device_ != nullptr
                           ? allowed_device_ + (size_t) (T - 1) * words
@@ -4718,7 +4753,8 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const bool bonus_sampled = split_bonus && !bonus_sampling_.greedy && bonus_sampling_.temperature > 0.0f;
     bool used_traversal = false;
     if (head_sampling_ && (sampled || bonus_sampled || split_bonus || hist_d_ != nullptr ||
-                           sampling_.logit_bias != nullptr || sampling_.allowed != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
+                           sampling_.logit_bias != nullptr || sampling_.logit_bias_alt != nullptr ||
+                           sampling_.allowed != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
         if (sampled && out != nullptr && T > 1 && draft_dists_n_ > 0 && strata::core::draft_verify_traversal_active()) {
             if (!try_traversal_verify(T, last_tokens_, last_pos0_, out, err)) {
                 if (!err.empty()) return false;
@@ -4736,6 +4772,8 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
                 SamplerParams bsp = bonus_sampling_;
                 bsp.counter = (uint64_t) (last_pos0_ + T - 1);
                 bsp.logit_bias = sampling_.logit_bias;
+                bsp.logit_bias_alt = sampling_.logit_bias_alt;
+                bsp.logit_bias_alt_mask = (T - 1 < 64) ? ((sampling_.logit_bias_alt_mask >> (T - 1)) & 1ull) : 0ull;
                 const size_t words = ((size_t) n_vocab_ + 31) / 32;
                 bsp.allowed = allowed_on_ && allowed_device_ != nullptr
                                   ? allowed_device_ + (size_t) (T - 1) * words
@@ -4846,6 +4884,12 @@ bool InProcessStage::set_slot_logit_bias(int slot, const std::vector<float>& bia
 void InProcessStage::set_head_sampling(bool on) { next_->set_head_sampling(on); }
 bool InProcessStage::set_logit_bias(const std::vector<float>& bias, std::string& err) {
     return next_->set_logit_bias(bias, err);
+}
+bool InProcessStage::set_logit_bias_alt(const std::vector<float>& bias, std::string& err) {
+    return next_->set_logit_bias_alt(bias, err);
+}
+void InProcessStage::set_logit_bias_alt_mask(uint64_t mask) {
+    next_->set_logit_bias_alt_mask(mask);
 }
 bool InProcessStage::set_allowed(const uint32_t* rows, int T, std::string& err) {
     return next_->set_allowed(rows, T, err);
