@@ -117,6 +117,8 @@ void Dflash2Drafter::release() {
         strata::gpu::free(h_logd_);
         strata::gpu::free(h_meta_);
         strata::gpu::free(h_out_);
+        strata::gpu::free(h_draw_);
+        strata::gpu::free(h_dists_);
         if (cs_) strata::gpu::stream_destroy(cs_);
     }
     device_ = -1;
@@ -127,6 +129,11 @@ void Dflash2Drafter::release() {
     h_logd_ = nullptr;
     h_meta_ = nullptr;
     h_out_ = nullptr;
+    d_draw_ = nullptr;
+    h_draw_ = nullptr;
+    d_dists_ = nullptr;
+    h_dists_ = nullptr;
+    n_draft_dists_ = 0;
     emb_mask_ = nullptr;
     dvocab_ = nullptr;
     head_w_ = nullptr;
@@ -349,7 +356,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const size_t B = (size_t) capacity_rows_;
     const size_t rb_cap = (size_t) kRing + capacity_rows_;
     auto carve = [&]() {
-        bool ok = dev(&d_meta_, (size_t) meta_ints() + table_floats() + N_) && dev(&d_out_, 64) && dev(&emb_mask_, N_) &&
+        bool ok = dev(&d_meta_, (size_t) meta_ints() + table_floats() + N_) && dev(&d_out_, 64) &&
+              dev(&d_draw_, 1) && dev(&d_dists_, (size_t) (capacity_rows_ - 1)) && dev(&emb_mask_, N_) &&
               dev(&xq_, strata::kernels::native_q8_1_rows_bytes(N_, capacity_rows_) + 4096) &&
               dev(&xqp_, (size_t) in_max_ * capacity_rows_ + 4096) && dev(&xdp_, (size_t) in_max_ / 32 * capacity_rows_ + 64) &&
               dev(&xqc_, (size_t) in_max_ * capacity_rows_ + 4096) && dev(&xdc_, (size_t) in_max_ / 32 * capacity_rows_ + 64) &&
@@ -377,13 +385,20 @@ bool Dflash2Drafter::alloc(std::string& err) {
     rt_ctx_ = reinterpret_cast<float*>(d_meta_ + meta_ints());
     rt_blk_ = rt_ctx_ + B * 128;
     history_.init((size_t) N_, 32, kRing, window_);
-    if (!strata::gpu::alloc_host(&h_meta_, meta_bytes() + (size_t) N_ * 4) || !strata::gpu::alloc_host(&h_out_, 64 * sizeof(int32_t))) {
+    if (!strata::gpu::alloc_host(&h_meta_, meta_bytes() + (size_t) N_ * 4) ||
+        !strata::gpu::alloc_host(&h_out_, 64 * sizeof(int32_t)) ||
+        !strata::gpu::alloc_host(&h_draw_, sizeof(strata::kernels::Df2SelectDraw)) ||
+        !strata::gpu::alloc_host(&h_dists_, (size_t) (capacity_rows_ - 1) * sizeof(strata::spec::DraftDeviceOut))) {
         err = "dflash2: host staging";
         return false;
     }
     std::memset(h_meta_, 0, meta_bytes() + (size_t) N_ * 4);
     std::memset(h_out_, 0, 64 * sizeof(int32_t));
+    std::memset(h_draw_, 0, sizeof(strata::kernels::Df2SelectDraw));
+    std::memset(h_dists_, 0, (size_t) (capacity_rows_ - 1) * sizeof(strata::spec::DraftDeviceOut));
     if (!strata::gpu::memset_async(d_meta_, 0, meta_bytes() + (size_t) N_ * 4, cs_) ||
+        !strata::gpu::memset_async(d_draw_, 0, sizeof(strata::kernels::Df2SelectDraw), cs_) ||
+        !strata::gpu::memset_async(d_dists_, 0, (size_t) (capacity_rows_ - 1) * sizeof(strata::spec::DraftDeviceOut), cs_) ||
         !strata::gpu::memset_async(tag_, 0xff, (size_t) kRing * 8, cs_)) {   // -1: no slot holds a context row yet
         err = "dflash2: ring init";
         return false;
@@ -715,6 +730,12 @@ void Dflash2Drafter::stage(int n_ctx, int64_t pos0, int64_t block_s, int32_t anc
         bytes += (size_t) N_ * 4;
     }
     strata::gpu::copy_async(d_meta_, h_meta_, bytes, cs_, "dflash2 meta");
+    if (block && h_draw_ != nullptr && d_draw_ != nullptr) {
+        const bool draw_on = coupled_draft_ && !draft_sp_.greedy && draft_sp_.temperature > 0.0f &&
+                             draft_verify_traversal_active();
+        *h_draw_ = strata::kernels::make_df2_select_draw(draft_sp_, (uint64_t) block_s, vocab_, draw_on);
+        strata::gpu::copy_async(d_draw_, h_draw_, sizeof(*h_draw_), cs_, "dflash2 draw");
+    }
 }
 
 bool Dflash2Drafter::record_context(const float* taps, int n, std::string& err) {
@@ -802,7 +823,7 @@ bool Dflash2Drafter::record_block(std::string& err) {
     df2_select(hsel_, topval_, toptok_,
                reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
                reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_,
-               drafts, d_meta_ + 16, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, sel_q4_);
+               drafts, d_meta_ + 16, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, sel_q4_, d_draw_, d_dists_);
     return true;
     } catch (const std::exception& e) {
         err = std::string("dflash2: ") + e.what();
@@ -902,6 +923,7 @@ uint64_t Dflash2Drafter::ring_stash_bytes() const { return history_.stash_bytes(
 
 void Dflash2Drafter::reset() {
     have_ctx_ = 0;
+    n_draft_dists_ = 0;
     history_.reset();
 }
 
@@ -1135,6 +1157,14 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     log_stage(pos0, n_new);
     if (!strata::gpu::graph_launch(graph, cs_)) { err = "dflash2: graph launch"; return false; }
     if (!strata::gpu::copy_async(h_out_, d_out_, 64 * sizeof(int32_t), cs_, "dflash2 picks")) { err = "dflash2: picks"; return false; }
+    const int n_made = std::min(ndraft_, block_rows_ - 1);
+    const bool draw_on = h_draw_ != nullptr && h_draw_->active != 0 && h_dists_ != nullptr && d_dists_ != nullptr;
+    if (draw_on && n_made > 0 &&
+        !strata::gpu::copy_async(h_dists_, d_dists_, (size_t) n_made * sizeof(strata::spec::DraftDeviceOut), cs_,
+                                 "dflash2 dists")) {
+        err = "dflash2: dists";
+        return false;
+    }
     log_fetch(n_new);
     if (!strata::gpu::stream_sync(cs_)) { err = "dflash2: draft"; return false; }
     log_flush();
@@ -1142,6 +1172,13 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         const bool made = i < ndraft_;
         drafts[i] = made ? h_out_[i] : 0;
         if (probs) probs[i] = made ? reinterpret_cast<const float*>(h_out_)[16 + i] : 0.0f;
+    }
+    n_draft_dists_ = 0;
+    if (draw_on) {
+        for (int i = 0; i < n_made; ++i) {
+            strata::spec::draft_dist_from_device(h_dists_[i], draft_dists_[i]);
+            if (draft_dists_[i].status == 1 && i == n_draft_dists_) ++n_draft_dists_;
+        }
     }
     have_ctx_ = std::max<int64_t>(have_ctx_, s);
     history_.mark_end(pos0 + n_new);

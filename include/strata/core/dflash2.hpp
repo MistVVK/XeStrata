@@ -23,11 +23,13 @@
 // emitted token, so the drafter changes the speed, never the answer.
 #pragma once
 
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/draft_head.hpp"
 #include "strata/core/draft_ring_log.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
@@ -147,6 +149,15 @@ public:
     void set_max_drafts(int n);
     /// Select a captured shape. The caller supplies arrays of rows - 1 entries.
     void set_block_rows(int rows);
+    /// Synchronize request sampling parameters for exact Traversal Verification (`temperature > 0` + coupled draft).
+    void set_draft_sampling(const strata::kernels::SamplerParams& sp, bool coupled) {
+        draft_sp_ = sp;
+        coupled_draft_ = coupled;
+        if (!coupled || sp.greedy || !(sp.temperature > 0.0f)) n_draft_dists_ = 0;
+    }
+    const strata::spec::DraftDist* draft_dists() const { return draft_dists_; }
+    int n_draft_dists() const { return n_draft_dists_; }
+    void clear_draft_dists() { n_draft_dists_ = 0; }
 
     uint64_t vram_bytes() const { return vram_; }
     /// The VRAM bind() will allocate for the draft head over `vocab_file`'s subset (or the whole head): the gathered
@@ -229,6 +240,19 @@ private:
     float* rt_blk_ = nullptr;
     int32_t* d_out_ = nullptr;      ///< up to 15 picks, then probabilities at float offset 16
     int32_t* h_out_ = nullptr;
+    strata::kernels::Df2SelectDraw* d_draw_ = nullptr;
+    strata::kernels::Df2SelectDraw* h_draw_ = nullptr;
+    strata::spec::DraftDeviceOut* d_dists_ = nullptr;
+    strata::spec::DraftDeviceOut* h_dists_ = nullptr;
+    strata::spec::DraftDist draft_dists_[kMaxDrafts] = {};
+    int n_draft_dists_ = 0;
+    strata::kernels::SamplerParams draft_sp_ = [] {
+        strata::kernels::SamplerParams s;
+        s.greedy = true;
+        s.temperature = 0.0f;
+        return s;
+    }();
+    bool coupled_draft_ = false;
     float* kring_[8] = {};
     float* vring_[8] = {};
     uint8_t* xq_ = nullptr;         ///< the head's q8_1 activations
