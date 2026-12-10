@@ -40,7 +40,6 @@ import collections
 import base64
 import hashlib
 import hmac
-import io
 import codecs
 import json
 import math
@@ -123,6 +122,10 @@ from serve import conversation_cache  # noqa: E402
 from serve import deep_sleep  # noqa: E402
 from serve import reader_room  # noqa: E402
 from serve import winjob  # noqa: E402
+from serve import documents as documents_api  # noqa: E402
+from serve import image_source  # noqa: E402
+from serve import live as live_mod  # noqa: E402
+from serve import totals as totals_api  # noqa: E402
 from serve.line_process import end_gpu_process, popen  # noqa: E402
 
 KEEP_CKPT_KEY = "_xestrata_keep_ckpt"  # internal: keep the slot's prompt-end checkpoint on a later pass (ckpt=0)
@@ -2549,7 +2552,7 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
-        cache_key = (sampling or {}).get("prompt_cache_key")
+        cache_key = (sampling or {}).get("prompt_cache_key") or (sampling or {}).get("session_id")
         cache_key = cache_key if isinstance(cache_key, str) and cache_key else None
         first_user = (sampling or {}).get("xestrata_first_user")
         if first_user is not None:
@@ -4044,11 +4047,19 @@ class Vision:
         if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
             raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
                              "file://host/...) are not read")
+        if os.name == "nt" and path and image_source.windows_path_refused(path):
+            raise ValueError("an image path is not allowed on Windows (reserved device name, ADS, or unsafe form)")
         if path and os.path.isfile(path):
+            import stat as _stat
             try:
-                if os.path.getsize(path) > IMAGE_URL_MAX:   # #27: not pulled into memory whole (a model file, a log)
+                st = os.stat(path)
+                if not _stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"the image path is not a regular file: {path}")
+                if st.st_size > IMAGE_URL_MAX:   # #27: not pulled into memory whole (a model file, a log)
                     raise ValueError(f"the image file is over {IMAGE_URL_MAX >> 20} MiB")
                 return Path(path).read_bytes()
+            except ValueError:
+                raise
             except OSError as e:
                 raise ValueError(f"the image could not be read from {path} ({e})") from None
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
@@ -5669,6 +5680,13 @@ class Service:
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
+        self.totals_path: str | None = None
+        self.cost_rates: tuple[float, float, float | None, float | None] | None = None
+        self._totals_write_lock = threading.Lock()
+        self._totals_warned = False
+        self.live_requests = live_mod.LiveRequests()
+        self.thinking_max_codeblocks: int = 0
+        self.image_sources: image_source.ImageSources | None = None
         self.last_timings: dict | None = None           # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -5772,6 +5790,54 @@ class Service:
         """A request's image URL (the chat's pictures, a tool's, an edit's references): Vision.download_public on a
         running server, else Vision.download."""
         return Vision.download_public(url) if self.public_urls else Vision.download(url)
+
+    def _totals_view(self) -> dict[str, Any]:
+        """Copy of lifetime totals, enriched with equivalent API cost when pricing rates are configured."""
+        out = dict(self.totals)
+        if self.cost_rates is not None:
+            totals_api.totals_with_cost(out, *self.cost_rates)
+        return out
+
+    def load_totals(self, path: str | None) -> None:
+        """Bind a persistence file and merge any saved lifetime totals into this server's counters."""
+        self.totals_path = path
+        if not path:
+            return
+        saved = totals_api.totals_load_file(path)
+        if saved:
+            with self.status_lock:
+                totals_api.totals_add_saved(self.totals, saved)
+
+    def _save_totals(self, snapshot: dict[str, Any] | None = None) -> None:
+        """Persist lifetime totals atomically when a totals file is configured."""
+        path = self.totals_path
+        if not path:
+            return
+        if snapshot is None:
+            with self.status_lock:
+                snapshot = self._totals_view()
+        elif self.cost_rates is not None:
+            snapshot = dict(snapshot)
+            totals_api.totals_with_cost(snapshot, *self.cost_rates)
+        with self._totals_write_lock:
+            try:
+                totals_api.totals_write_file(path, snapshot)
+            except OSError as e:
+                if not self._totals_warned:
+                    self._totals_warned = True
+                    print(f"[xestrata] warning: could not save totals to {path}: {e}", flush=True)
+
+    def reset_totals(self) -> str | None:
+        """Rotate the totals file to ``.prev.json`` and start a fresh costing window."""
+        with self.status_lock:
+            prev = totals_api.totals_reset_file(self.totals_path)
+            self.totals = {
+                "since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
+                "prompt_ms": 0.0, "decode_ms": 0.0, "drafts_offered": 0, "drafts_accepted": 0,
+            }
+            snap = self._totals_view()
+        self._save_totals(snap)
+        return str(prev) if prev is not None else None
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -6712,7 +6778,7 @@ class Service:
         with self.status_lock:
             s = dict(self.status)
             running = len(self.live_reqs)
-            totals = dict(self.totals)
+            totals = self._totals_view()
         # an image job on the shared card holds the service's busy flag too; it is not the text model's request
         text_busy = bool(s.get("busy")) and s.get("phase") not in ("generating an image",
                                                                    "waiting for another server's image job")
@@ -6744,7 +6810,7 @@ class Service:
             if self.live_reqs:                          # parallel requests: the newest one's status
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
-            totals = dict(self.totals)
+            totals = self._totals_view()
         now = time.time()
         progress = getattr(self.engine, "progress", None)
         if s.get("busy") and s.get("first_token") is None:
@@ -7127,6 +7193,7 @@ class Service:
             return messages
         cache = self.__dict__.setdefault("file_cache", collections.OrderedDict())
         page_side, max_pages = self._pdf_render_limits()
+        allowed = image_source.current_sources()
         out = []
         for m in messages:
             content = m.get("content")
@@ -7140,14 +7207,22 @@ class Service:
                     continue
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                data = Vision.load(part["data"]) if part.get("data") else self.download(part["url"])
+                if part.get("data"):
+                    data = Vision.load(part["data"])
+                elif allowed is not None:
+                    data = image_source.load_image(part["url"], allowed, kind=image_source.DOCUMENT)
+                else:
+                    src_url = part["url"]
+                    data = (self.download(src_url) if src_url.startswith(("http://", "https://"))
+                            else Vision.load(src_url))
                 if len(data) > FILE_MAX:
                     raise ValueError(f"the file {part.get('name') or ''} is over {FILE_MAX >> 20} MiB")
+                pages_spec = part.get("pages")
                 key = (hashlib.sha256(data).hexdigest(), self.vision is not None, part.get("name"),
-                       page_side, max_pages)
+                       page_side, max_pages, repr(pages_spec))
                 if key not in cache:
                     cache[key] = read_file(data, part.get("mime"), part.get("name") or "", self.vision is not None,
-                                           page_side=page_side, max_pages=max_pages)
+                                           page_side=page_side, max_pages=max_pages, pages=pages_spec)
                     while len(cache) > 8:
                         cache.popitem(last=False)
                 cache.move_to_end(key)
@@ -7270,10 +7345,16 @@ class Service:
             start = self.tok.encode(VISION_START, parse_special=True)[0]
 
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
-            # for as long as urlopen waited.
+            # for as long as urlopen waited.  When an image_source policy is active, non-data sources are read under
+            # that policy here too so remote requests never hand an arbitrary path to the vision encoder.
+            allowed = image_source.current_sources()
+
             def fetch(src):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
+                if allowed is not None and isinstance(src, str) and not src[:5].lower().startswith("data:"):
+                    return fetched[src] if src in fetched else image_source.load_image(
+                        src, allowed, kind=image_source.IMAGE)
                 return fetched[src] if src in fetched else self.download(src) \
                     if src.startswith(("http://", "https://")) else src
             details = [item.get("detail") for m in messages if isinstance(m.get("content"), list)
@@ -7870,7 +7951,8 @@ class Service:
                loop_guard.STOP: "stopped"}[act.kind]] += 1
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False, deferred=False, auto_ctx=None) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, auto_ctx=None,
+            live: live_mod.LiveRequest | None = None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare().  `deferred` (Anthropic's
         tool search): a call for an undeclared name is a call too - see anthropic_tools."""
@@ -7878,7 +7960,7 @@ class Service:
         if strict:                     # the strict tools' calls, checked before they are sent (check_strict)
             rest = {k: v for k, v in sampling.items() if k != "strata_strict_tools"}
             yield from checked_calls(self.run(ids, thinking, tools, max_new, rest, cancel, force, declared_only,
-                                              deferred, auto_ctx=auto_ctx),
+                                              deferred, auto_ctx=auto_ctx, live=live),
                                      strict)
             return
         gate = self.key_limits
@@ -7889,13 +7971,14 @@ class Service:
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
             yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
-                                 auto_ctx=auto_ctx)
+                                 auto_ctx=auto_ctx, live=live)
         finally:
             if counted and gate is not None:
                 gate.release(getattr(cancel, "_xestrata_key", None))
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False, auto_ctx=None) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, auto_ctx=None,
+             live: live_mod.LiveRequest | None = None) -> Iterator[tuple[str, object]]:
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         defaults = self._default_sampling_for(thinking, self.shared, self.sampling_defaults, top_layer=sampling)
@@ -7921,6 +8004,9 @@ class Service:
         harmony = getattr(self.template, "harmony", False)
         inkling = getattr(self, "inkling", False) or getattr(self.template, "inkling", False)
         think_budget = (thinking or inkling) and not harmony
+        if live is not None:
+            live.thinking = bool(think_budget)
+            live.state = "queued"
         budget = self.reasoning_budget(sampling, announce=True) if think_budget else None
         room_cap = INKLING_ROOM_MIN_CAP if inkling else ANSWER_ROOM_MIN_CAP
         if think_budget and not budget and self.answer_room and max_new and max_new >= room_cap:
@@ -8127,7 +8213,12 @@ class Service:
                         rate.clear()                    # the previous request's samples must not leak into this one
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
+                    if live is not None:
+                        live.state = "prompt"
                     prompt, thought, wraps, pass_n = ids, 0, 0, 0  # thought: reasoning tokens; wraps: wrap-ups
+                    think_fences, think_fence_carry = 0, ""        # --thinking-max-codeblocks counter
+                    answer_now_done = False                        # POST /v1/answer_now already applied once
+                    asked_answer_now, codeblock_capped = False, False
                     reopen_ban_id: int | None = None               # reasoning_no_reopen: banned opener token after wrap
                     if (not thinking and tools and not harmony
                             and (getattr(self.engine, "info", {}) or {}).get("logit_bias") == 1):
@@ -8280,6 +8371,33 @@ class Service:
                                         [ev.text for ev in evs if ev.kind == "content" and ev.text],
                                     )
                                 in_reasoning = parser.state == "reasoning" or getattr(parser, "reasoning_now", False)
+                                if live is not None:
+                                    live.state = "thinking" if in_reasoning else "answering"
+                                if not in_reasoning:
+                                    if think_fences or think_fence_carry:
+                                        think_fences, think_fence_carry = 0, ""
+                                elif think_budget and self.thinking_max_codeblocks and piece:
+                                    scan = think_fence_carry + piece
+                                    pos_f = 0
+                                    while True:
+                                        idx_f = scan.find("```", pos_f)
+                                        if idx_f < 0:
+                                            break
+                                        think_fences += 1
+                                        pos_f = idx_f + 3
+                                    rem_f = scan[pos_f:]
+                                    think_fence_carry = rem_f[-2:] if rem_f.endswith("`") else ""
+                                    if ((think_fences // 2) >= self.thinking_max_codeblocks
+                                            and (think_fences % 2) == 0
+                                            and not parser.buf and not detok.pending()):
+                                        wrap = codeblock_capped = True
+                                        think_fences, think_fence_carry = 0, ""
+                                        break
+                                if (think_budget and live is not None and not answer_now_done
+                                        and live.answer_now.is_set() and in_reasoning
+                                        and not parser.buf and not detok.pending()):
+                                    wrap = asked_answer_now = True
+                                    break
                                 if (self.reasoning_loop_recovery and not harmony and not recovery_count
                                         and in_reasoning
                                         and n >= next_loop_check and not parser.buf and not parser.pending
@@ -8572,8 +8690,9 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             wraps += 1
-                            reached, opener = thought, ""
-                            if inkling and INKLING_REWRAP_BUDGET > 0 and budget:
+                            reached = thinking_n if asked_answer_now else thought
+                            opener = ""
+                            if inkling and INKLING_REWRAP_BUDGET > 0 and budget and not asked_answer_now:
                                 # #7084: keep Inkling's thinking budget armed if it opens a second thinking turn
                                 budget = min(budget, INKLING_REWRAP_BUDGET)
                                 st["thinking_budget"] = budget
@@ -8595,10 +8714,22 @@ class Service:
                         if wrap:
                             if self.reasoning_no_reopen and reopen_ban_id is None:
                                 reopen_ban_id = self._reasoning_no_reopen_id(parser, inkling)
-                            print(f"[xestrata] thinking budget reached ({reached} tokens): wrapping up the thinking"
-                                  + (" (a thinking turn the model opened again: the answer is opened too)"
-                                     if opener else ""),
-                                  flush=True)
+                            if asked_answer_now:
+                                answer_now_done = True
+                                asked_answer_now = False
+                                if live is not None:
+                                    live.state = "answering"
+                                print(f"[xestrata] answer_now requested ({reached} thinking tokens): "
+                                      "wrapping up the thinking", flush=True)
+                            elif codeblock_capped:
+                                codeblock_capped = False
+                                print(f"[xestrata] thinking code-block limit reached "
+                                      f"({self.thinking_max_codeblocks}): wrapping up the thinking", flush=True)
+                            else:
+                                print(f"[xestrata] thinking budget reached ({reached} tokens): wrapping up the thinking"
+                                      + (" (a thinking turn the model opened again: the answer is opened too)"
+                                         if opener else ""),
+                                      flush=True)
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -8651,6 +8782,7 @@ class Service:
                 finally:
                     # #266: settle this request's status, history and totals while still holding the fifo: once
                     # it is released the next request sets its own status, which this must not record or clear
+                    totals_snap: dict[str, Any] | None = None
                     with self.status_lock:
                         if st.get("busy"):
                             last = request_stats(segments)          # only this request's own DONEs count
@@ -8700,6 +8832,8 @@ class Service:
                                 tot["decode_ms"] += last.get("decode_ms") or 0.0
                                 tot["drafts_offered"] += last.get("drafts_offered") or 0
                                 tot["drafts_accepted"] += last.get("drafts_accepted") or 0
+                                if self.totals_path:
+                                    totals_snap = self._totals_view()
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
@@ -8735,6 +8869,8 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                    if totals_snap is not None:
+                        self._save_totals(totals_snap)
         finally:
             if ka_held and ka is not None:
                 ka.release()
@@ -9004,7 +9140,7 @@ def with_history_tools(tools, req) -> list:
 
 
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names, force=None):
+                 mcp_names, force=None, live: live_mod.LiveRequest | None = None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -9025,7 +9161,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
-        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, force=force, declared_only=True):
+        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, force=force, declared_only=True,
+                               live=live):
             if kind == "done":
                 done = cast(dict, x)
                 continue
@@ -9213,120 +9350,127 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
 
 # ------------------------------------------------------------------------------------------------ OpenAI
-FILE_MAX = 32 << 20               # a file a request sends: 32 MiB, as OpenAI's and Anthropic's PDF inputs
-PDF_PAGES_MAX = 100               # a PDF's pages, as Anthropic's limit
+FILE_MAX = 64 << 20               # a file a request sends: 64 MiB (PDF, Office, text)
+PDF_PAGES_MAX = documents_api.PDF_PAGES_MAX
 # Default PDF page long side (px) for the 1024-token low tier: 32 * floor(sqrt(1024 * sqrt(2))).
 PDF_PAGE_SIDE = 1216
 PDF_TOOL_S = 120                  # how long pdftotext or pdftoppm may take on one PDF
-TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml",
+TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml", "application/csv",
               "application/javascript", "application/x-sh", "application/sql", "application/toml")
 
 
-def _pdf_poppler(data: bytes, label: str, vision: bool, page_side: int | None = None,
-                 max_pages: int | None = None) -> tuple[list, list]:
-    """A PDF read with poppler's programs (Linux's poppler-utils, run as programs, not linked): pdftotext's text,
-    one page per form feed, and pdftoppm's pages, their longer side `page_side` -> (texts, PNG data: URLs or None)."""
+def _pdf_poppler(
+    data: bytes, label: str, vision: bool, page_side: int | None = None,
+    max_pages: int | None = None, pages: Any = None,
+) -> tuple[int, str | None, list[tuple[int, str, str | None]]]:
+    """Fallback PDF reader using poppler's pdftotext/pdftoppm: extracts text for selected pages and renders only
+    textless or sparse-text pages to PNG."""
     side = page_side if page_side is not None else PDF_PAGE_SIDE
     with tempfile.TemporaryDirectory() as d:
         src = Path(d) / "in.pdf"
         src.write_bytes(data)
-        # one page past the limit, to know a PDF that has more
-        r = subprocess.run(["pdftotext", "-enc", "UTF-8", "-l", str(PDF_PAGES_MAX + 1), str(src), "-"],
+        r = subprocess.run(["pdftotext", "-enc", "UTF-8", str(src), "-"],
                            capture_output=True, timeout=PDF_TOOL_S)
         if r.returncode != 0:
             why = r.stderr.decode(errors="replace").strip().splitlines()
             raise ValueError(f"{label}: the PDF could not be read ({why[-1] if why else 'pdftotext failed'})")
-        pages = r.stdout.decode("utf-8", errors="replace").split("\f")[:-1]
-        if len(pages) > PDF_PAGES_MAX:
-            raise ValueError(f"{label}: the PDF has more than {PDF_PAGES_MAX} pages; at most {PDF_PAGES_MAX} are read")
-        if vision and max_pages is not None and len(pages) > max_pages:
-            raise ValueError(f"{label}: the PDF has {len(pages)} pages; at this image detail setting at most "
-                             f"{max_pages} pages fit in one request (lower image detail or split the PDF)")
-        pictures: list = [None] * len(pages)
-        if vision and pages:
-            r = subprocess.run(["pdftoppm", "-png", "-scale-to", str(side), "-l", str(len(pages)), str(src),
-                                str(Path(d) / "p")], capture_output=True, timeout=PDF_TOOL_S)
-            drawn = sorted(Path(d).glob("p-*.png"), key=lambda f: int(f.stem.rsplit("-", 1)[1]))
-            if r.returncode != 0 or len(drawn) != len(pages):
-                raise ValueError(f"{label}: the PDF's pages could not be drawn (pdftoppm)")
-            pictures = ["data:image/png;base64," + base64.b64encode(f.read_bytes()).decode("ascii") for f in drawn]
-    return pages, pictures
-
-
-def _pdf_python(data: bytes, label: str, vision: bool, page_side: int | None = None,
-                max_pages: int | None = None) -> tuple[list, list]:
-    """A PDF read with the Python packages (Windows' 7z carries them): pypdf's text page by page and pypdfium2's
-    pages, their longer side `page_side` -> (texts, PNG data: URLs or None)."""
-    side = page_side if page_side is not None else PDF_PAGE_SIDE
-    try:
-        import pypdf
-    except ImportError:
-        raise ValueError("reading a PDF needs poppler's pdftotext and pdftoppm (Linux: poppler-utils) or the "
-                         "Python packages pypdf and pypdfium2") from None
-    try:
-        reader = pypdf.PdfReader(io.BytesIO(data))
-        if reader.is_encrypted and not reader.decrypt(""):
-            raise ValueError(f"{label}: the PDF is encrypted")
-        pages = [page.extract_text() or "" for page in reader.pages]
-    except ValueError:
-        raise
-    except Exception as e:  # noqa: BLE001 - pypdf's errors are many: a PDF it cannot read is the request's fault
-        raise ValueError(f"{label}: the PDF could not be read ({type(e).__name__}: {e})") from None
-    if len(pages) > PDF_PAGES_MAX:
-        raise ValueError(f"{label}: the PDF has {len(pages)} pages; at most {PDF_PAGES_MAX} are read")
-    if vision and max_pages is not None and len(pages) > max_pages:
-        raise ValueError(f"{label}: the PDF has {len(pages)} pages; at this image detail setting at most "
-                         f"{max_pages} pages fit in one request (lower image detail or split the PDF)")
-    pictures: list = [None] * len(pages)
-    try:
-        import pypdfium2
-    except ImportError:                  # pypdf alone: the text alone
-        if vision and not getattr(read_file, "said", False):
-            read_file.said = True        # type: ignore[attr-defined]
-            print("[xestrata] a PDF's pages are read as text only: drawing them as pictures needs poppler's pdftoppm "
-                  "(Linux: poppler-utils) or the Python package pypdfium2", flush=True)
-        vision = False
-    if vision:
-        try:
-            pdf = pypdfium2.PdfDocument(data)
-            for k in range(len(pdf)):
-                page = pdf[k]
-                image = page.render(scale=side / max(page.get_size())).to_pil()
-                png = io.BytesIO()
-                image.save(png, "PNG")
-                pictures[k] = "data:image/png;base64," + base64.b64encode(png.getvalue()).decode("ascii")
-            pdf.close()
-        except Exception as e:  # noqa: BLE001 - as above
-            raise ValueError(f"{label}: the PDF's pages could not be drawn ({type(e).__name__}: {e})") from None
-    return pages, pictures
+        all_pages = r.stdout.decode("utf-8", errors="replace").split("\f")[:-1]
+        total = len(all_pages)
+        chosen, read_range = documents_api.parse_page_spec(pages, total, label)
+        if len(chosen) > PDF_PAGES_MAX:
+            raise ValueError(
+                f"{label}: {len(chosen)} pages; at most {PDF_PAGES_MAX} are read per document "
+                '(name the ones to read with "pages")'
+            )
+        rows: list[tuple[int, str, str | None]] = []
+        img_count = 0
+        has_ppm = vision and shutil.which("pdftoppm") is not None
+        for k in chosen:
+            body = documents_api.clean_text(all_pages[k])
+            picture: str | None = None
+            if has_ppm and len(body) < documents_api.PDF_SPARSE_TEXT:
+                img_count += 1
+                if max_pages is not None and img_count > max_pages:
+                    raise ValueError(
+                        f"{label}: the PDF has more than {max_pages} scanned/image pages; "
+                        'at this image detail setting lower image detail or select a subset with "pages"'
+                    )
+                pno = k + 1
+                stem = Path(d) / f"p_{pno}"
+                rr = subprocess.run(
+                    ["pdftoppm", "-png", "-scale-to", str(side), "-f", str(pno), "-l", str(pno), str(src), str(stem)],
+                    capture_output=True, timeout=PDF_TOOL_S,
+                )
+                drawn = sorted(Path(d).glob(f"p_{pno}-*.png"))
+                if rr.returncode == 0 and drawn:
+                    picture = "data:image/png;base64," + base64.b64encode(drawn[0].read_bytes()).decode("ascii")
+            rows.append((k + 1, body, picture))
+    return total, read_range, rows
 
 
 def read_file(data: bytes, mime: str | None, name: str, vision: bool, *, page_side: int | None = None,
-              max_pages: int | None = None) -> list[dict]:
-    """A file -> the template's content items.  A PDF: its text page by page and, when the model reads pictures,
-    each page as one, in page order - as OpenAI and Anthropic give a PDF to their models; read with poppler's
-    programs when they are there (Linux), else with the Python packages (Windows).  A text file (text/*, JSON, XML,
-    YAML, ...; or no type and UTF-8): its text.  Anything else, an encrypted or broken PDF, or more than
-    PDF_PAGES_MAX / max_pages pages is a ValueError (a 400)."""
+              max_pages: int | None = None, pages: Any = None) -> list[dict]:
+    """A file -> the template's content items.  A PDF: its text layer page by page (optionally restricted by `pages`)
+    and, when the model reads pictures, embedded images only on textless or sparse-text pages.  Office files (.docx,
+    .pptx, .xlsx): extracted with the standard library under zip-bomb limits.  Plain text (text/*, JSON, XML, YAML,
+    ...; or no type and UTF-8): its text.  Anything else is a ValueError (a 400)."""
     label = f"File: {name}" if name else "File"
-    if data[:5] == b"%PDF-" or mime == "application/pdf":
-        poppler = shutil.which("pdftotext") is not None and shutil.which("pdftoppm") is not None
+    clean_mime = (mime or "").split(";")[0].strip().lower()
+    is_pdf = data[:1024].lstrip().startswith(b"%PDF-")
+    if clean_mime == "application/pdf" or (is_pdf and clean_mime in ("", "application/octet-stream")):
+        if not is_pdf:
+            raise ValueError(f"{label}: the file is not a PDF (it does not start with %PDF-)")
         try:
-            pages, pictures = (_pdf_poppler if poppler else _pdf_python)(data, label, vision, page_side, max_pages)
+            try:
+                total, read_range, rows = documents_api.read_pdf_embedded(
+                    data, label, vision, pages=pages, max_pages=PDF_PAGES_MAX, max_images=max_pages,
+                )
+            except ImportError:
+                if shutil.which("pdftotext") is None:
+                    raise ValueError(
+                        "reading a PDF needs the Python package pypdf or poppler's pdftotext (Linux: poppler-utils)"
+                    ) from None
+                total, read_range, rows = _pdf_poppler(
+                    data, label, vision, page_side=page_side, max_pages=max_pages, pages=pages,
+                )
         except subprocess.TimeoutExpired:
             raise ValueError(f"{label}: reading the PDF took more than {PDF_TOOL_S} s") from None
-        items: list = [{"type": "text", "text": f"{label} ({len(pages)} pages)\n"}]
-        for k, (text, picture) in enumerate(zip(pages, pictures)):
-            items.append({"type": "text", "text": f"\n--- page {k + 1} ---\n{text.strip()}\n"})
+        head = f"{label} ({total} pages" + (f", read {read_range}" if read_range else "") + ")\n"
+        items: list = [{"type": "text", "text": head}]
+        for pno, body, picture in rows:
             if picture is not None:
+                tag = f"[page {pno}, with its image]\n{body}\n" if body else f"[page {pno}: scanned, as an image]\n"
+                items.append({"type": "text", "text": f"\n{tag}"})
                 items.append({"type": "image", "source": picture})
+            else:
+                tag = f"[page {pno}]\n{body}\n" if body else f"[page {pno}: no text]\n"
+                items.append({"type": "text", "text": f"\n{tag}"})
         return items
-    if mime and not (mime.startswith("text/") or mime in TEXT_TYPES):
-        raise ValueError(f"{label}: files of type {mime} are not read (text files and PDFs are)")
+    if pages is not None:
+        raise ValueError(f"{label}: pages are supported for PDF documents only")
+    office = (
+        documents_api.office_kind(data)
+        if clean_mime in documents_api.OFFICE_TYPES or clean_mime in ("", "application/octet-stream")
+        else None
+    )
+    if office:
+        body, meta = documents_api.read_office(data, label, office)
+        head = f"{label} ({meta})" if meta else label
+        return [{"type": "text", "text": f"{head}\n\n{body}\n"}]
+    if clean_mime in documents_api.OFFICE_TYPES:
+        raise ValueError(f"{label}: the file is not a valid {documents_api.OFFICE_TYPES[clean_mime]} archive")
+    if clean_mime and not (
+        clean_mime.startswith("text/") or clean_mime in TEXT_TYPES or clean_mime == "application/octet-stream"
+    ):
+        raise ValueError(
+            f"{label}: files of type {clean_mime} are not read (PDF, Word, PowerPoint, Excel and text files are)"
+        )
     try:
-        text = data.decode("utf-8")
+        text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
-        raise ValueError(f"{label}: the file is not UTF-8 text (text files and PDFs are read)") from None
+        raise ValueError(
+            f"{label}: the file is not UTF-8 text (PDF, Word, PowerPoint, Excel and text files are read)"
+        ) from None
     return [{"type": "text", "text": f"{label}\n\n{text}\n"}]
 
 
@@ -9852,11 +9996,12 @@ def legacy_chunks(chunks):
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
-                  auto_ctx=None):
+                  auto_ctx=None, live: live_mod.LiveRequest | None = None, rid: str | None = None):
     """With `logprobs` asked (upstream's Intel port 4ba35fd), each chunk carries the log-probabilities of the tokens
     the engine wrote since the last one (the model's, before sampling, temperature and penalties; the stop token is
     not listed), under `content` or, while it thinks, `reasoning_content`."""
-    chunks = _openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run, force, auto_ctx=auto_ctx)
+    chunks = _openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run, force, auto_ctx=auto_ctx,
+                            live=live, rid=rid)
     if top_logprobs(req) is None:
         yield from chunks
         return
@@ -9921,10 +10066,10 @@ def _auto_safe_boundary(parser, harmony: bool) -> bool:
 
 
 def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
-                   auto_ctx=None):
+                   auto_ctx=None, live: live_mod.LiveRequest | None = None, rid: str | None = None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
-    cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+    cid, created = rid or ("chatcmpl-" + uuid.uuid4().hex[:24]), int(time.time())
     model = svc.model_for(req)
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
     # that does not.  Strata already sends a keep-alive comment on every PP line, so this only fills that line in.
@@ -9951,7 +10096,9 @@ def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cance
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came (#211)
-    run_kw = {"auto_ctx": auto_ctx} if auto_ctx is not None else {}
+    run_kw: dict[str, Any] = {"auto_ctx": auto_ctx} if auto_ctx is not None else {}
+    if live is not None:
+        run_kw["live"] = live
     for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                                        declared_only=True, **run_kw):
         if kind == "ping":
@@ -10292,10 +10439,11 @@ def anthropic_search_blocks(x: dict, calls: dict) -> list[dict]:
 
 
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, run=None,
-                     deferred=False, auto_ctx=None):
+                     deferred=False, auto_ctx=None, live: live_mod.LiveRequest | None = None,
+                     rid: str | None = None):
     """`run`: the events to send instead of Service.run's (run_with_mcp with the web search tools): their activity
     becomes Anthropic's server tool blocks (anthropic_search_blocks) and usage.server_tool_use."""
-    mid = "msg_" + uuid.uuid4().hex[:24]
+    mid = rid or ("msg_" + uuid.uuid4().hex[:24])
 
     def start(reused):
         # sent with the reply's first piece, once the engine has said how much of the prompt its cache held (its
@@ -10317,7 +10465,9 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     server_calls: dict = {}                        # the web search calls run here: id -> web_search / web_fetch
-    run_kw = {"auto_ctx": auto_ctx} if auto_ctx is not None else {}
+    run_kw: dict[str, Any] = {"auto_ctx": auto_ctx} if auto_ctx is not None else {}
+    if live is not None:
+        run_kw["live"] = live
     for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                                        declared_only=True, deferred=deferred, **run_kw):
         if kind == "ping":
@@ -10596,8 +10746,38 @@ def make_handler(svc: Service):
         record = None                                       # #332: this request's monitor record, if kept
         debug = None                                        # this request's debug chat log record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
+        live: live_mod.LiveRequest | None = None            # active live request for POST /v1/answer_now
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
+        SESSION_HEADERS = (
+            "x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+            "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id",
+        )
+
+        def _session_id(self, req=None) -> str | None:
+            """Conversation/session identity from standard session headers, then body session_id / prompt_cache_key."""
+            for h in self.SESSION_HEADERS:
+                v = (self.headers.get(h) or "").strip()
+                if v:
+                    return v
+            if isinstance(req, dict):
+                for key in ("session_id", "prompt_cache_key"):
+                    val = req.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+            return None
+
+        def _client_request_id(self) -> str | None:
+            return (self.headers.get("x-client-request-id") or "").strip()[:256] or None
+
+        def _open_live(self, rid: str, req: dict) -> live_mod.LiveRequest:
+            self.live = svc.live_requests.open(rid, self._session_id(req), self._client_request_id())
+            return self.live
+
+        def _image_access(self) -> image_source.ImageSources | None:
+            if svc.image_sources is None:
+                return None
+            return image_source.policy_for_request(svc.image_sources, self.client_address, self.headers)
 
         def log_message(self, fmt, *args):
             pass
@@ -10767,6 +10947,8 @@ def make_handler(svc: Service):
             # before the close reaches it, and that request fails with "response ended prematurely" without the
             # server ever reading it (a .NET agent app, 2026-10-03: 25 of ~1000 requests, 1-24 ms after the previous
             # answer).
+            if self.live is not None:
+                self.send_header("X-Request-Id", self.live.id)
             self.send_header("Connection", "close")
             super().end_headers()
 
@@ -10821,6 +11003,7 @@ def make_handler(svc: Service):
             asked = self.headers.get("Access-Control-Request-Headers")
             self.send_header("Access-Control-Allow-Headers",
                              asked or "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta")
+            self.send_header("Access-Control-Expose-Headers", "X-Request-Id")
             self.send_header("Access-Control-Max-Age", "600")
 
         def do_DELETE(self):
@@ -11561,7 +11744,12 @@ def make_handler(svc: Service):
             if path == "/v1/images/loras" or path.startswith("/v1/images/loras/"):   # the Images view's adapters:
                 self._loras_post(path)                   # its own page checks (an upload is not JSON)
                 return
-            if path.startswith("/v1/") and self._foreign_page():
+            if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
+                return
+            if path == "/metrics/reset":
+                if self._control_body() and self._own_page("the metrics totals can be reset"):
+                    prev = svc.reset_totals()
+                    self._json(200, {"status": "reset", "previous": prev})
                 return
             if path == "/settings":
                 self._settings()
@@ -11690,6 +11878,10 @@ def make_handler(svc: Service):
                     return
                 self._json(409 if r_wake.get("status") == "busy" else 200, r_wake)
                 return
+            with image_source.sources_context(self._image_access()):
+                self._post_dispatch(path)
+
+        def _post_dispatch(self, path: str):
             try:
                 if path == "/v1/images/edits":                # a form (OpenAI's multipart) or JSON: read there
                     self._images_edit()
@@ -11818,6 +12010,25 @@ def make_handler(svc: Service):
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
+                if path == "/v1/answer_now":
+                    rid = req.get("request_id")
+                    if rid is not None and not isinstance(rid, str):
+                        raise ValueError("request_id: a string")
+                    try:
+                        self._json(200, svc.live_requests.answer_now(rid, None if rid else self._session_id(req)))
+                    except live_mod.AnswerNowRefused as e:
+                        self._json(e.status, e.body())
+                    return
+                if path in ("/tokenize", "/detokenize"):
+                    if svc.image_only:
+                        msg = "This XeStrata server is running in image-generation-only mode (no LLM loaded)."
+                        self._json(503, {"error": {"message": msg, "type": "server_error", "code": "image_only_mode"}})
+                        return
+                    if path == "/tokenize":
+                        self._tokenize(req)
+                    else:
+                        self._detokenize(req)
+                    return
                 if path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses",
                             "/v1/messages/count_tokens"):
                     if svc.image_only:
@@ -11836,6 +12047,10 @@ def make_handler(svc: Service):
                         sg_header = self.headers.get("X-XeStrata-Script-Guard")
                         if sg_header and isinstance(req, dict) and req.get("script_guard") is None:
                             req["script_guard"] = script_guard.parse(sg_header, "X-XeStrata-Script-Guard")
+                        if not (isinstance(req.get("prompt_cache_key"), str) and req["prompt_cache_key"]):
+                            sid = self._session_id(req)
+                            if sid:
+                                req["prompt_cache_key"] = sid
                     self.record = svc.begin_request(path, req)
                     self.debug = svc.debug_begin(path, req)
                 if path == "/v1/responses":
@@ -11869,6 +12084,12 @@ def make_handler(svc: Service):
                 print(f"[xestrata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
+            except image_source.ImageRefused as e:
+                print(f"[xestrata] error: {e.log_line}", flush=True)
+                if path == "/v1/responses":
+                    self._json(400, responses_error_body(str(e)))
+                else:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ValueError as e:
                 print(f"[xestrata] 400 invalid request: {e}", flush=True)
                 if path == "/v1/responses":
@@ -11926,6 +12147,9 @@ def make_handler(svc: Service):
                 self._json(500, {"error": {"type": "server_error", "message": "the server could not read or write a "
                                            f"file of its own: {e.strerror or type(e).__name__}"}})
             finally:
+                if self.live is not None:
+                    svc.live_requests.close(self.live)
+                    self.live = None
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
                 if self.watch_done is not None:
                     self.watch_done.set()
@@ -11947,11 +12171,34 @@ def make_handler(svc: Service):
                                        "message": images_api.not_set_up_message()}})
             return False
 
+        def _tokenize(self, req: dict) -> None:
+            """POST /tokenize (llama.cpp compatible): encode `content` into model token IDs."""
+            content = req.get("content")
+            parse_special = req.get("parse_special", True)
+            if not isinstance(content, str):
+                raise ValueError("content: a string")
+            if not isinstance(parse_special, bool):
+                raise ValueError("parse_special: true or false")
+            self._json(200, {"tokens": svc.tok.encode(content, parse_special=parse_special)})
+
+        def _detokenize(self, req: dict) -> None:
+            """POST /detokenize (llama.cpp compatible): decode a list of model token IDs to text."""
+            ids = req.get("tokens")
+            if not isinstance(ids, list) or not all(
+                isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in ids
+            ):
+                raise ValueError("tokens: a list of token ids")
+            try:
+                text = svc.tok.decode(ids)
+            except (IndexError, KeyError, ValueError):
+                raise ValueError("tokens: an id outside the model's vocabulary") from None
+            self._json(200, {"content": text})
+
         def _load_image_source(self, source: str) -> bytes:
             """A picture a request names: one this server kept, asked for by its own link, is read from the store that
             kept it (images_api.kept_link) - a chain hands the link a previous result gave straight back as the next
-            input, and fetching one's own address is what the #28 guard refuses.  Any other http(s) URL goes through
-            svc.download, a data: URL or a path through Vision.load."""
+            input, and fetching one's own address is what the #28 guard refuses.  Any other source follows the active
+            image_source policy when set, else svc.download / Vision.load."""
             name = images_api.kept_link(source, self.headers.get("Host") or "") if svc.images is not None else None
             if name is not None:
                 kept = svc.images.file(name)
@@ -11959,6 +12206,9 @@ def make_handler(svc: Service):
                     raise ValueError("the image link names no picture kept here (the server keeps the newest "
                                      f"images only): {source}")
                 return kept.read_bytes()
+            allowed = image_source.current_sources()
+            if allowed is not None:
+                return image_source.load_image(source, allowed, kind=image_source.IMAGE)
             return svc.download(source) if source.startswith(("http://", "https://")) else Vision.load(source)
 
         def _images(self, req):
@@ -12771,6 +13021,10 @@ def make_handler(svc: Service):
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
                 props["build_info"] = "XeStrata " + str(version)
+            props["xestrata"] = {
+                "version": str(version or ""),
+                "capabilities": ["answer_now", "documents", "tokenize", "logprobs"],
+            }
             self._json(200, props)
 
         def _control_body(self) -> bool:
@@ -13401,6 +13655,7 @@ def make_handler(svc: Service):
                 raise ValueError("n above 1 with MCP or image tools is not supported")
             cancel = threading.Event()
             rid = reply_id(req)
+            live_req = self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             if rid is None:                                  # a kept reply is cancelled by its own cancel alone
                 self._watch_client(cancel)                   # #430 #431 (#1999: before prepare, which can take long)
             # prepare writes the resolved prefix back into req, or {} when it cannot mark one. Keep the words the
@@ -13432,7 +13687,7 @@ def make_handler(svc: Service):
             # here the forced call of a thinking reply never opened, and the model wrote whatever it liked
             run = run_with_mcp(svc, hubs[0] if len(hubs) == 1 else ToolHubs(hubs), messages, tools, kw, ids,
                                thinking, max_new, max_req, req, cancel, {t["name"] for t in extra},
-                               force=force) if use_mcp else None
+                               force=force, live=live_req) if use_mcp else None
             if n > 1:
                 first = (ids, thinking, max_new)
 
@@ -13444,12 +13699,13 @@ def make_handler(svc: Service):
                         sub = {**sub, "strata_prefix": prefix_spec}
                     got = first if k == 0 else svc.prepare(messages, prepare_tools, kw, max_req, force=force, req=sub,
                                                            cancel=cancel)
-                    c = openai_chunks(svc, sub, *got[:2], tools, got[2], cancel, force=force, auto_ctx=auto_ctx)
+                    c = openai_chunks(svc, sub, *got[:2], tools, got[2], cancel, force=force, auto_ctx=auto_ctx,
+                                      live=live_req if k == 0 else None, rid=live_req.id)
                     return structured_chunks(c, validator) if validator is not None else c
                 chunks = openai_choices(n, choice)
             else:
                 chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force,
-                                       auto_ctx=auto_ctx)
+                                       auto_ctx=auto_ctx, live=live_req, rid=live_req.id)
                 if validator is not None:
                     chunks = structured_chunks(chunks, validator)
                 if search_tools is not None:
@@ -13480,10 +13736,12 @@ def make_handler(svc: Service):
                                 if event and not event.startswith(b":"):   # a keep-alive is _stream_reply's own
                                     reply.put(event + b"\n\n")
                     finally:
+                        svc.live_requests.close(live_req)
                         svc.drop_embeddings()            # when the reply ended before run() took them
                         reply.finish()
                 threading.Thread(target=make, daemon=True, name="xestrata-reply").start()
                 self._sse()
+                self.live = None                         # ownership transferred to background make() thread
                 self._stream_reply(reply, 0)
                 return
             self._sse()
@@ -13572,6 +13830,7 @@ def make_handler(svc: Service):
                 return self._responses_ready(req, title)
             req = responses_api.with_strict_defaults(req)    # a function tool without strict: strict where possible
             cancel = threading.Event()
+            live_req = self._open_live(responses_api.new_id("resp"), req)
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
@@ -13611,12 +13870,13 @@ def make_handler(svc: Service):
                     messages, kw = self.prepared
                     source = run_with_mcp(svc, hub, messages, tools, kw, ids, thinking, max_new,
                                           int(req.get("max_output_tokens") or 0), req, cancel,
-                                          set(hub.routes()), force=force)
+                                          set(hub.routes()), force=force, live=live_req)
                 else:
                     # Compaction may replay undeclared calls, but an explicit none still forbids calls, just as
                     # it does on the other routes.  Do not promote a quoted call to an executable output item.
                     resp_auto = getattr(self, "auto_ctx", None)
-                    resp_kw = {"auto_ctx": resp_auto} if resp_auto is not None else {}
+                    resp_kw: dict[str, Any] = {"auto_ctx": resp_auto} if resp_auto is not None else {}
+                    resp_kw["live"] = live_req
                     source = svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                      declared_only=not responses_api.codex_compaction(req)
                                      or tool_choice_of(req.get("tool_choice"))[0] == "none",
@@ -13897,7 +14157,8 @@ def make_handler(svc: Service):
             svc.check_strict(req, tools, strict)
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
-                                          "reasoning.encrypted_content" in include, validator is not None)
+                                          "reasoning.encrypted_content" in include, validator is not None,
+                                          response_id=self.live.id if self.live is not None else None)
             if self.search_tools is not None:
                 asm.sources = self.search_tools.sources      # the same list: what the searches find, as they run
             self.prepared = (messages, kw)
@@ -13965,6 +14226,7 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = threading.Event()
+            live_req = self._open_live("msg_" + uuid.uuid4().hex[:24], req)
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req,
@@ -13992,9 +14254,10 @@ def make_handler(svc: Service):
                     raise ValueError("output_config.format with the web search tools is not supported")
                 run = run_with_mcp(svc, search_tools, messages, tools, kw, ids, thinking, max_new,
                                    int(req.get("max_tokens") or 0), req, cancel,
-                                   {t["name"] for t in tools} & set(search_tools.routes()), force=force)
+                                   {t["name"] for t in tools} & set(search_tools.routes()), force=force,
+                                   live=live_req)
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force, run=run,
-                                      deferred=deferred, auto_ctx=auto_ctx)
+                                      deferred=deferred, auto_ctx=auto_ctx, live=live_req, rid=live_req.id)
             if validator is not None:
                 events = anthropic_structured(events, validator)
             events = self._capture(events, "anthropic")
@@ -15359,6 +15622,11 @@ def _shutdown_resources(state: dict[str, Any], *, shutdown_images: bool = False)
             _force_kill_engines(engine, vision)
         except Exception as e:              # noqa: BLE001 - keep closing the remaining children
             print(f"[xestrata] warning while stopping: {e}", flush=True)
+    try:
+        from serve import lifeline
+        lifeline.reap()
+    except Exception as e:                  # noqa: BLE001 - never block the exit
+        print(f"[xestrata] warning while reaping children: {e}", flush=True)
     if engine is not None:
         try:
             from serve import cache_drop
@@ -15469,6 +15737,21 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                     help="after a thinking-budget wrap-up, ban the template's single-token thinking opener via "
                          "logit_bias on later passes of that reply (also \"reasoning_no_reopen\": true in the config "
                          "or XESTRATA_REASONING_NO_REOPEN=1; off by default)")
+    ap.add_argument("--thinking-max-codeblocks", type=int, default=None, metavar="N",
+                    help="close thinking once it completes N fenced code blocks (```); 0 turns it off "
+                         "(also \"thinking_max_codeblocks\" in the config; default: 0)")
+    ap.add_argument("--image-dir", action="append", default=[], metavar="DIR",
+                    help="directory remote clients may read image/document paths from (repeatable; also "
+                         "\"image_dirs\" in the config)")
+    ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]",
+                    help="host[:port] remote clients may fetch image/document URLs from (repeatable, no wildcards; "
+                         "also \"image_url_hosts\" in the config)")
+    ap.add_argument("--image-remote-only", action="store_true",
+                    help="treat every client as remote for image/document source access (use behind local forwarders "
+                         "such as nginx, ssh -L, or LiteLLM; also \"image_remote_only\": true in the config)")
+    ap.add_argument("--totals-file", default=None, metavar="FILE",
+                    help="JSON file for persisting lifetime /metrics totals across restarts (default: "
+                         "<config>.totals.json when --config is given; \"none\" or \"off\" disables)")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests, so other programs (games, other "
                          "model servers) can use the VRAM; the next request loads it again (also \"idle_unload_s\" "
@@ -15784,6 +16067,48 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     svc.reasoning_no_reopen = bool(svc.reasoning_no_reopen or a.reasoning_no_reopen
                                    or cfg.get("reasoning_no_reopen") is True)
+    tmc = a.thinking_max_codeblocks if a.thinking_max_codeblocks is not None else cfg.get("thinking_max_codeblocks", 0)
+    if isinstance(tmc, bool) or not isinstance(tmc, int) or tmc < 0:
+        raise SystemExit("[xestrata] config \"thinking_max_codeblocks\" must be a whole number >= 0 (0: off), "
+                         f"not {tmc!r}")
+    svc.thinking_max_codeblocks = tmc
+    if svc.thinking_max_codeblocks:
+        print(f"[xestrata] thinking code-block limit: {svc.thinking_max_codeblocks} fenced blocks", flush=True)
+    raw_dirs = cfg.get("image_dirs") or cfg.get("image_dir") or []
+    raw_hosts = cfg.get("image_url_hosts") or cfg.get("image_url_host") or []
+    cfg_dirs = [raw_dirs] if isinstance(raw_dirs, str) else list(raw_dirs) if isinstance(raw_dirs, list) else None
+    cfg_hosts = [raw_hosts] if isinstance(raw_hosts, str) else list(raw_hosts) if isinstance(raw_hosts, list) else None
+    if cfg_dirs is None:
+        raise SystemExit('[xestrata] config "image_dirs" must be a directory path or list of paths')
+    if cfg_hosts is None:
+        raise SystemExit('[xestrata] config "image_url_hosts" must be a host or list of hosts')
+    try:
+        svc.image_sources = image_source.image_sources_of(
+            [*cfg_hosts, *a.image_url_host],
+            [*cfg_dirs, *a.image_dir],
+            remote_only=bool(a.image_remote_only or cfg.get("image_remote_only") is True),
+        )
+    except ValueError as e:
+        raise SystemExit(f"[xestrata] {e}") from None
+    totals_given = a.totals_file if a.totals_file is not None else cfg.get("totals_file")
+    if totals_given is not None and not isinstance(totals_given, str):
+        raise SystemExit(f'[xestrata] config "totals_file" must be a path or "off", not {totals_given!r}')
+    cost_keys = (
+        "cost_input_per_million", "cost_output_per_million",
+        "cost_cache_write_per_million", "cost_cache_hit_per_million",
+    )
+    if any(cfg.get(k) is not None for k in cost_keys):
+        rates: list[float | None] = []
+        for k in cost_keys:
+            v = cfg.get(k)
+            if v is None:
+                rates.append(None)
+            elif isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+                raise SystemExit(f'[xestrata] config "{k}" must be a non-negative number, not {v!r}')
+            else:
+                rates.append(float(v))
+        svc.cost_rates = (rates[0] or 0.0, rates[1] or 0.0, rates[2], rates[3])
+    svc.load_totals(totals_api.totals_path_of(totals_given, a.config))
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         # the default image model ("images") and the others a request can name ("image_models")
         extra = cfg.get("image_models") or []

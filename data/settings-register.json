@@ -42,12 +42,12 @@
   },
   "ADMIT_SHORT_FIRST": {
    "reads": [
-    "serve/server.py:402"
+    "serve/server.py:405"
    ]
   },
   "ALLOWED_HOSTS": {
    "reads": [
-    "serve/server.py:15905"
+    "serve/server.py:16230"
    ]
   },
   "ALLOW_UNPINNED": {
@@ -58,8 +58,8 @@
   },
   "API_KEY": {
    "reads": [
-    "serve/server.py:15450",
-    "serve/server.py:15873",
+    "serve/server.py:15718",
+    "serve/server.py:16198",
     "setup.py:11149",
     "tools/diagnose.py:170",
     "tools/image/lora_caption.py:103",
@@ -184,7 +184,7 @@
   },
   "BATCH_MTP": {
    "reads": [
-    "serve/server.py:5032",
+    "serve/server.py:5043",
     "src/program/generate.cpp:6104",
     "src/program/plain_generate.cpp:3817"
    ]
@@ -197,7 +197,7 @@
   },
   "BATCH_TRACE": {
    "reads": [
-    "serve/server.py:1113"
+    "serve/server.py:1116"
    ]
   },
   "BDRAFT_SHEAD": {
@@ -257,7 +257,7 @@
   },
   "BLOCKING_CONSOLE": {
    "reads": [
-    "serve/server.py:15375"
+    "serve/server.py:15643"
    ]
   },
   "CACHE_DIR": {
@@ -432,9 +432,9 @@
   },
   "DEBUG": {
    "reads": [
-    "serve/mcp.py:161",
-    "serve/server.py:8725",
-    "serve/server.py:8918"
+    "serve/mcp.py:162",
+    "serve/server.py:8859",
+    "serve/server.py:9054"
    ]
   },
   "DECODE_TIMING": {
@@ -590,7 +590,7 @@
   },
   "DRAFT_COSTS_DIR": {
    "reads": [
-    "serve/server.py:5084"
+    "serve/server.py:5095"
    ]
   },
   "DRAFT_INT2": {
@@ -696,7 +696,7 @@
   },
   "ENGINE_NICE": {
    "reads": [
-    "serve/server.py:1291"
+    "serve/server.py:1294"
    ]
   },
   "ERNIE_NO_LOOKAHEAD": {
@@ -906,13 +906,13 @@
     "serve/images.py:2973",
     "serve/images.py:6661",
     "serve/lora_train.py:400",
-    "serve/server.py:15617",
-    "serve/server.py:15806",
-    "serve/server.py:15811",
-    "serve/server.py:15814",
-    "serve/server.py:16012",
-    "serve/server.py:4566",
-    "serve/server.py:5297",
+    "serve/server.py:15900",
+    "serve/server.py:16131",
+    "serve/server.py:16136",
+    "serve/server.py:16139",
+    "serve/server.py:16337",
+    "serve/server.py:4577",
+    "serve/server.py:5308",
     "src/core/device.cpp:216",
     "src/program/plain_generate.cpp:286"
    ]
@@ -929,7 +929,7 @@
   },
   "GRAMMAR": {
    "reads": [
-    "serve/server.py:5894"
+    "serve/server.py:5960"
    ]
   },
   "GROUPED_BENCH": {
@@ -1039,7 +1039,7 @@
   },
   "HTTP_BACKLOG": {
    "reads": [
-    "serve/server.py:14062"
+    "serve/server.py:14325"
    ]
   },
   "HUNYUANIMAGE3_HOST_ENDS": {
@@ -1100,12 +1100,12 @@
   },
   "IMAGE_URL_PRIVATE": {
    "reads": [
-    "serve/server.py:3507"
+    "serve/server.py:3510"
    ]
   },
   "INKLING_BUDGET_CAP": {
    "reads": [
-    "serve/server.py:5734"
+    "serve/server.py:5752"
    ]
   },
   "INKLING_EFFORT": {
@@ -1121,27 +1121,27 @@
   },
   "INKLING_KEEP_CHATS": {
    "reads": [
-    "serve/server.py:2496"
+    "serve/server.py:2499"
    ]
   },
   "INKLING_KEEP_IDLE_S": {
    "reads": [
-    "serve/server.py:2489"
+    "serve/server.py:2492"
    ]
   },
   "INKLING_PROMPT_CKPT": {
    "reads": [
-    "serve/server.py:8189"
+    "serve/server.py:8280"
    ]
   },
   "INKLING_SHARED_PREFIX": {
    "reads": [
-    "serve/server.py:7418"
+    "serve/server.py:7499"
    ]
   },
   "INKLING_THINKING_BUDGET": {
    "reads": [
-    "serve/server.py:5729"
+    "serve/server.py:5747"
    ]
   },
   "INTRA_HYBRID": {
@@ -1529,10 +1529,10 @@
   },
   "LAYER_SPLIT": {
    "reads": [
-    "serve/server.py:15647",
-    "serve/server.py:4933",
-    "serve/server.py:5243",
-    "serve/server.py:5369"
+    "serve/server.py:15930",
+    "serve/server.py:4944",
+    "serve/server.py:5254",
+    "serve/server.py:5380"
    ]
   },
   "LAZY_PRESTAGE_MAX_ROWS": {
@@ -1627,7 +1627,7 @@
   },
   "LOOP_GUARD": {
    "reads": [
-    "serve/server.py:14736"
+    "serve/server.py:14999"
    ]
   },
   "LOOP_GUARD_THINK_PENALTIES": {
@@ -1657,7 +1657,7 @@
   },
   "MAX_BODY_MIB": {
    "reads": [
-    "serve/server.py:10542"
+    "serve/server.py:10692"
    ]
   },
   "MEMORY_LIMIT_MIB": {
@@ -1674,7 +1674,7 @@
   },
   "MID_EDIT_PIN": {
    "reads": [
-    "serve/server.py:7463"
+    "serve/server.py:7544"
    ]
   },
   "MIRROR_MIB": {
@@ -2041,9 +2041,9 @@
   "ORPHAN_IMG_SPLICE": {
    "reads": [
     "include/strata/core/conversation_cache.hpp:48",
-    "serve/server.py:15654",
-    "serve/server.py:3672",
-    "serve/server.py:7353"
+    "serve/server.py:15937",
+    "serve/server.py:3675",
+    "serve/server.py:7434"
    ]
   },
   "OTHER_PREFILL_OPT": {
@@ -2053,7 +2053,7 @@
   },
   "PARALLEL_SOLO": {
    "reads": [
-    "serve/server.py:2476"
+    "serve/server.py:2479"
    ]
   },
   "PARK_ASYNC": {
@@ -2735,12 +2735,12 @@
   },
   "REASONING_LOOP_RECOVERY": {
    "reads": [
-    "serve/server.py:16002"
+    "serve/server.py:16327"
    ]
   },
   "REASONING_NO_REOPEN": {
    "reads": [
-    "serve/server.py:5603"
+    "serve/server.py:5614"
    ]
   },
   "RELPOS_FLASH": {
@@ -2765,12 +2765,12 @@
   },
   "REPLICA_START": {
    "reads": [
-    "serve/server.py:14843"
+    "serve/server.py:15106"
    ]
   },
   "REQUEST_LINES": {
    "reads": [
-    "serve/server.py:1376"
+    "serve/server.py:1379"
    ]
   },
   "RESIDENT_PIN": {
@@ -2918,7 +2918,7 @@
   },
   "SLOT0_PREFIX": {
    "reads": [
-    "serve/server.py:3050"
+    "serve/server.py:3053"
    ]
   },
   "SM70_TABLE": {
@@ -3150,7 +3150,7 @@
   },
   "START_RETRIES": {
    "reads": [
-    "serve/server.py:978"
+    "serve/server.py:981"
    ]
   },
   "STATE_HASH": {
@@ -3167,7 +3167,7 @@
   },
   "STOP_ON_STDIN_EOF": {
    "reads": [
-    "serve/server.py:15293"
+    "serve/server.py:15556"
    ]
   },
   "STREAM_EXPERTS": {
@@ -3388,7 +3388,7 @@
   },
   "UNDECLARED_TOOL_CALLS": {
    "reads": [
-    "serve/server.py:15249"
+    "serve/server.py:15512"
    ]
   },
   "UPDATE_CHECK": {
@@ -3451,13 +3451,13 @@
   },
   "VISION_CPU_I8": {
    "reads": [
-    "serve/server.py:3688",
+    "serve/server.py:3691",
     "src/core/vision.cpp:337"
    ]
   },
   "VISION_SYNC_STARTUP": {
    "reads": [
-    "serve/server.py:15664"
+    "serve/server.py:15947"
    ]
   },
   "VMM_HOME_PIN": {
@@ -3467,7 +3467,7 @@
   },
   "VRAM_LIMIT_MIB": {
    "reads": [
-    "serve/server.py:4576",
+    "serve/server.py:4587",
     "src/core/device.cpp:1438"
    ]
   },
@@ -3512,7 +3512,7 @@
   "WIDE_WINDOW": {
    "reads": [
     "include/strata/core/window_rows.hpp:26",
-    "serve/server.py:5007"
+    "serve/server.py:5018"
    ]
   },
   "WINDOW_REDO": {
