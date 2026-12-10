@@ -36,7 +36,7 @@ using conversation_detail::add;
 using conversation_detail::product;
 
 constexpr char kMagic[4] = {'X', 'S', 'C', 'V'};
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 1, kVersionLoop = 2;
 constexpr uint8_t kCodecNone = 0, kCodecBlosc2 = 1;
 // A compressed part is a run of chunks of this many raw bytes (the last one shorter), each its compressed size and
 // one c-blosc2 chunk.  It is a ConversationBuffer segment, so a freshly sized buffer takes a chunk in one piece.
@@ -186,6 +186,7 @@ bool decompress_chunk(Blosc2Context& c, const uint8_t* packed, uint64_t bytes, u
 struct Header {
     std::string fingerprint;
     bool cvec = true;
+    uint64_t loop_tag = 0;
     std::array<int64_t, 18> geometry{};
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
@@ -199,11 +200,12 @@ template<class T> void put(std::vector<uint8_t>& out, const T& v) {
     out.insert(out.end(), p, p + sizeof v);
 }
 
-std::vector<uint8_t> encode(const Header& h) {
+std::vector<uint8_t> encode(const Header& h, uint32_t version) {
     std::vector<uint8_t> out;
     put(out, (uint32_t) h.fingerprint.size());
     out.insert(out.end(), h.fingerprint.begin(), h.fingerprint.end());
     put(out, (uint8_t) h.cvec);
+    if (version == kVersionLoop) put(out, h.loop_tag);
     for (int64_t v : h.geometry) put(out, v);
     put(out, (uint64_t) h.ids.size());
     for (int32_t v : h.ids) put(out, v);
@@ -238,7 +240,7 @@ private:
     size_t n_, at_ = 0;
 };
 
-bool decode(const std::vector<uint8_t>& raw, Header& h) {
+bool decode(const std::vector<uint8_t>& raw, uint32_t version, Header& h) {
     Reader r(raw.data(), raw.size());
     uint32_t fp = 0;
     uint8_t cvec = 0;
@@ -247,6 +249,8 @@ bool decode(const std::vector<uint8_t>& raw, Header& h) {
     h.fingerprint.resize(fp);
     if (!r.bytes(h.fingerprint.data(), fp) || !r.get(cvec) || cvec > 1) return false;
     h.cvec = cvec != 0;
+    h.loop_tag = 0;
+    if (version == kVersionLoop && !r.get(h.loop_tag)) return false;
     for (int64_t& v : h.geometry) if (!r.get(v)) return false;
     if (!r.get(n) || n > r.left() / sizeof(int32_t)) return false;
     h.ids.resize((size_t) n);
@@ -473,7 +477,7 @@ bool read_header(DirectStreamReader& r, Header& h) {
     uint64_t length = 0, stored = 0;
     std::string io_err;
     if (!r.read_exact(magic, 4, io_err) || std::memcmp(magic, kMagic, 4) != 0 ||
-        !r.read_exact(&version, sizeof version, io_err) || version != kVersion ||
+        !r.read_exact(&version, sizeof version, io_err) || (version != kVersion && version != kVersionLoop) ||
         !r.read_exact(&length, sizeof length, io_err) || length == 0 || length > kMaxHeader) return false;
     // the header and its checksum, in one read
     std::vector<uint8_t> raw((size_t) length + sizeof stored);
@@ -482,10 +486,10 @@ bool read_header(DirectStreamReader& r, Header& h) {
     raw.resize((size_t) length);
     Hash hash;
     hash.update(raw.data(), raw.size());
-    return hash.digest() == stored && decode(raw, h);
+    return hash.digest() == stored && decode(raw, version, h);
 }
 
-std::vector<uint8_t> build_prefix_frame(const std::vector<uint8_t>& header) {
+std::vector<uint8_t> build_prefix_frame(const std::vector<uint8_t>& header, uint32_t version) {
     const uint64_t length = header.size();
     Hash hh;
     hh.update(header.data(), header.size());
@@ -493,7 +497,7 @@ std::vector<uint8_t> build_prefix_frame(const std::vector<uint8_t>& header) {
     std::vector<uint8_t> frame;
     frame.reserve(4 + 4 + 8 + header.size() + 8);
     frame.insert(frame.end(), kMagic, kMagic + 4);
-    put(frame, kVersion);
+    put(frame, version);
     put(frame, length);
     frame.insert(frame.end(), header.begin(), header.end());
     put(frame, header_hash);
@@ -631,6 +635,7 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
         e.live.ids = std::move(h.ids);
         e.live.imgs = std::move(h.imgs);
         e.cvec = h.cvec;
+        e.loop_tag = h.loop_tag;
         e.payload = (size_t) h.payload;
         entries_.push_back(std::move(e));
     }
@@ -740,6 +745,7 @@ bool ConversationDisk::load(size_t index, SavedConversation& image, std::string&
     SavedConversation out;
     out.geometry = h.geometry;
     out.cvec = h.cvec;
+    out.loop_tag = h.loop_tag;
     out.live.ids = h.ids;
     out.live.imgs = h.imgs;
     for (const auto& c : h.checkpoints) out.checkpoints.push_back(prefix_of(h, c));
@@ -783,6 +789,8 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     Header h;
     h.fingerprint = options_.fingerprint;
     h.cvec = image.cvec;
+    h.loop_tag = image.loop_tag;
+    const uint32_t version = h.loop_tag == 0 ? kVersion : kVersionLoop;
     h.geometry = image.geometry;
     h.ids = image.live.ids;
     h.imgs = image.live.imgs;
@@ -822,7 +830,7 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     }
     sized = sized && add(body, payload);
     h.payload = payload;
-    std::vector<uint8_t> header = encode(h);
+    std::vector<uint8_t> header = encode(h, version);
     size_t total = 4 + 4 + 8 + header.size() + 8;
     if (!sized || !add(total, body)) {
         error = "conversation size overflow";
@@ -839,11 +847,12 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     for (const auto& k : h.imgs) { name.update(&k.start, 8); name.update(&k.hash, 8); }
     const uint8_t cvec = h.cvec;
     name.update(&cvec, 1);
+    if (h.loop_tag != 0) name.update(&h.loop_tag, sizeof h.loop_tag);
     const fs::path path = options_.dir / (hex(name.digest()) + kExtension);
     DirectStreamWriter dw;
     if (!dw.open(path, error)) return false;
     const uint64_t length = header.size();
-    std::vector<uint8_t> prefix_frame = build_prefix_frame(header);
+    std::vector<uint8_t> prefix_frame = build_prefix_frame(header, version);
     // the body's checksum is in the header: write the placeholder header, the body, then rewrite the header at 0
 #ifdef STRATA_HAVE_BLOSC2
     std::optional<WideAffinity> wide;
@@ -877,10 +886,10 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     bool ok = w.ok && end > 0;
     if (ok) {
         h.body_hash = w.hash.digest();
-        header = encode(h);
+        header = encode(h, version);
         ok = header.size() == length;
         if (ok) {
-            prefix_frame = build_prefix_frame(header);
+            prefix_frame = build_prefix_frame(header, version);
             ok = dw.finish_and_publish(error, prefix_frame.data(), prefix_frame.size());
         }
     }
@@ -898,7 +907,7 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
         const ConversationCheckpoint* deepest = nullptr;
         for (const auto& c : e.checkpoints)
             if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-        if (e.path != path && e.cvec == image.cvec && deepest &&
+        if (e.path != path && e.cvec == image.cvec && e.loop_tag == image.loop_tag && deepest &&
             conversation_keeps_images(e.live, image.live.ids, image.live.imgs) &&
             conversation_chain_holds(*deepest, image.live.ids, image.live.imgs, image.checkpoints)) {
             remove_file(e.path);
@@ -914,6 +923,7 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     e.live.imgs = h.imgs;
     for (const auto& c : h.checkpoints) e.checkpoints.push_back(prefix_of(h, c));
     e.cvec = h.cvec;
+    e.loop_tag = h.loop_tag;
     e.payload = payload;
     entries_.push_back(std::move(e));
     expire();

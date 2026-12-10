@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -124,6 +125,30 @@ struct Adapter {
 
 /// Global loaded loop adapter (unloaded by default).
 const Adapter& adapter();
+
+/// Cache-compatibility tag for a request's loop settings (0 = no loop / pass-1 bypass).
+/// Two requests with different tags must not reuse each other's cached KV or GDN state.
+inline uint64_t state_tag(int passes, float cd_omega, bool cd_thinking) {
+    const Adapter& la = adapter();
+    if (!la.loaded() || passes <= 1) return 0;
+    uint32_t omega_bits = 0;
+    if (!la.dual_coda) {
+        const float w = cd_omega == 0.0f ? 0.0f : cd_omega;
+        std::memcpy(&omega_bits, &w, sizeof(omega_bits));
+    }
+    const uint64_t flags = la.dual_coda ? 1ull : (cd_thinking ? 2ull : 0ull);
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        h = (h ^ v) * 1099511628211ull;
+        h ^= h >> 30;
+    };
+    mix((uint64_t) (uint32_t) passes);
+    mix((uint64_t) omega_bits);
+    mix(flags);
+    mix((uint64_t) (uint32_t) la.core_start);
+    mix((uint64_t) (uint32_t) la.core_end);
+    return h == 0 ? 1ull : h;
+}
 
 /// strata_dual_coda_loop_v1 files only: select which coda LoRA set to load ("universal" for Ultra / Balanced / GGUF
 /// quants, "compact" for the Compact tier).  Call before load().  Default "universal".

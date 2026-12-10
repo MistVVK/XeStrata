@@ -6,6 +6,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/kernels/flash_loop_adapter.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -465,11 +466,15 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
     if (!conversation_state_sizes(g, z, error)) return false;
     const int64_t n_gdn = g.n_gdn_layers(), n_qsa = g.n_qsa_layers();
     if (!carved(ss)) return true;   // every layer
-    if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
-        ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
+    const int64_t extra_g = strata::kernels::flash_loop::extra_gdn_slots(ss.layer_lo, ss.layer_hi, g.qsa_interval);
+    const int64_t extra_q = strata::kernels::flash_loop::extra_qsa_slots(ss.layer_lo, ss.layer_hi, g.qsa_interval);
+    if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn + extra_g || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
+        ss.qsa_ord0 > n_qsa || ss.qsa_alloc > (n_qsa - ss.qsa_ord0) + extra_q)
         return fail(error, "invalid session layer carve");
-    // z.gdn is n_gdn whole rows; the session holds gdn_alloc of them (all of them for the default full range)
-    z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) ss.gdn_alloc : 0;
+    // z.gdn is n_gdn whole rows; the session holds gdn_alloc of them (including per-pass loop slots)
+    const size_t row_gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn : 0;
+    if (!product(z.gdn, {(uint64_t) ss.gdn_alloc, row_gdn}))
+        return fail(error, "running-state byte count overflow");
     return true;
 }
 
@@ -777,7 +782,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     captured.geometry = geometry_key(g);
     captured.live.ids = view.ids; captured.live.imgs = view.images;
     const auto p1 = Steady::now();
-    captured.cvec = view.cvec; captured.checkpoints = copy_checkpoints_beating(view.checkpoints);
+    captured.cvec = view.cvec; captured.loop_tag = view.loop_tag; captured.checkpoints = copy_checkpoints_beating(view.checkpoints);
     if (moved != nullptr)
         for (auto& c : *moved) {
             conversation_checkpoint_join(c.gdn.data());
@@ -867,7 +872,7 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
-    captured.cvec = view.cvec; captured.checkpoints = copy_checkpoints_beating(view.checkpoints);
+    captured.cvec = view.cvec; captured.loop_tag = view.loop_tag; captured.checkpoints = copy_checkpoints_beating(view.checkpoints);
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     // STRATA_CKPT_ASYNC: the caller writes `meta` to the session file at once, so the running state's copy lands first
     conversation_checkpoint_join(captured.live.gdn.data());
@@ -917,7 +922,7 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
                                     const ModelGeometry& g, const QsaState& draft, std::string& error) {
     if (!image.live.stage_parts.empty()) return fail(error, "layer-split parking is not supported");
     if (image.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
-    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
+    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_tag};
     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
     const size_t layers = owned_qsa(ss, g);
     if (image.kv.size() != layers + 1) return fail(error, "invalid K/V layer count");
@@ -1038,6 +1043,7 @@ bool conversation_split_save(SavedConversation& image, const ConversationView& v
     captured.live.ids = view.ids;
     captured.live.imgs = view.images;
     captured.cvec = view.cvec;
+    captured.loop_tag = view.loop_tag;
     captured.checkpoints = copy_checkpoints_beating(view.checkpoints);
     for (size_t i = 0; i < stages.size(); ++i) {
         const OnDevice on(stages[i].device);
@@ -1066,7 +1072,7 @@ bool conversation_split_save(SavedConversation& image, const ConversationView& v
 bool conversation_split_validate(const SavedConversation& image, const std::vector<ConversationStage>& stages,
                                  const ModelGeometry& g, const QsaState& draft, std::string& error) {
     if (image.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
-    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
+    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_tag};
     if (!split_view_validate(view, &image.live, stages, g, error)) return false;
     const auto qsa = split_layers(stages, g);
     if (image.kv.size() != qsa.size() + 1) return fail(error, "invalid K/V layer count");

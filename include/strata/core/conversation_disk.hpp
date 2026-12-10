@@ -80,12 +80,13 @@ public:
     size_t folder_bytes() const { return folder_bytes_; }
 
     template<class Token>
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+               uint64_t loop_tag = 0) const {
         Match best;
         // ties prefer the most recently written or restored file
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
-            if (e.cvec != cvec) continue;
+            if (e.cvec != cvec || e.loop_tag != loop_tag) continue;
             const int64_t n = conversation_prefix(e.live, prompt, images);
             if (n > best.tokens) best = {i, n, true};
             for (const auto& c : e.checkpoints) {
@@ -118,6 +119,7 @@ private:
         ConversationCheckpoint live;              // ids and image keys only
         std::vector<ConversationCheckpoint> checkpoints;
         bool cvec = true;
+        uint64_t loop_tag = 0;
         size_t payload = 0;
     };
     bool remove_file(const std::filesystem::path& path);
