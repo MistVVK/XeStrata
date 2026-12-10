@@ -736,6 +736,7 @@ struct PlainModel::LoopState {
     int32_t pending_tok = -1;
     int64_t pending_pos = 0;
     std::vector<int32_t> pending_drafts;
+    std::vector<strata::spec::DraftDist> pending_draft_dists;
     int64_t spec_windows = 0, spec_drafted = 0, spec_accepted = 0;
     double spec_ms_check = 0.0, spec_ms_draft = 0.0;
 
@@ -889,6 +890,10 @@ struct PlainModel::LoopState {
     k::SamplerParams sampler;
     k::SamplerParams bonus_sampler;
     bool bonus_sampler_on = false;
+    bool capture_cands = false;
+    k::SampleCandidates* d_cand = nullptr;
+    k::SampleCandidates* h_cand = nullptr;
+    int cand_cap = 0;
     float* logit_bias_dev = nullptr;
     uint32_t* allowed_dev = nullptr;
     int allowed_rows = 0;
@@ -928,6 +933,8 @@ struct PlainModel::LoopState {
         strata::gpu::free(logit_bias_dev);
         strata::gpu::free(allowed_dev);
         strata::gpu::free(hist_dev);
+        strata::gpu::free(d_cand);
+        strata::gpu::free(h_cand);
         for (float* p : slot_bias_dev) strata::gpu::free(p);
     }
 
@@ -3867,6 +3874,7 @@ bool PlainModel::loop_reset(std::string& err) {
     L.pending_tok = -1;
     L.pending_pos = 0;
     L.pending_drafts.clear();
+    L.pending_draft_dists.clear();
     L.last_ver_slot = -1;
     if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("plain loop: reset: ") + strata::gpu::last_error();
@@ -5773,9 +5781,17 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                         p.counter = (uint64_t) positions[r0];
                         p.logit_bias = L.logit_bias_dev;
                         p.allowed = L.allowed_dev;
+                        const bool cap_cands = L.capture_cands && L.d_cand != nullptr && L.h_cand != nullptr &&
+                                               r0 + rc <= L.cand_cap && !p.greedy && p.temperature > 0.0f;
                         if (L.bonus_sampler_on && M >= 2 && r0 + rc == M) {
                             if (rc > 1) {
-                                k::sample_tokens(L.b_logits, rc - 1, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok, cs);
+                                if (cap_cands) {
+                                    k::sample_candidates(L.b_logits, rc - 1, V_un, L.hist_dev, L.hist_len, p,
+                                                         L.d_cand + r0, L.b_out_tok, cs);
+                                } else {
+                                    k::sample_tokens(L.b_logits, rc - 1, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok,
+                                                     cs);
+                                }
                             }
                             k::SamplerParams bp = L.bonus_sampler;
                             bp.counter = (uint64_t) positions[M - 1];
@@ -5786,10 +5802,22 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                                              : L.allowed_dev;
                             const int32_t* b_hist = (bp.penalty_last_n > 0) ? L.hist_dev : nullptr;
                             const int b_hlen = b_hist != nullptr ? L.hist_len : 0;
-                            k::sample_tokens(L.b_logits + (size_t) (rc - 1) * (size_t) V_un, 1, V_un, b_hist, b_hlen,
-                                             bp, L.b_out_tok + (rc - 1), cs);
+                            if (cap_cands) {
+                                k::sample_candidates(L.b_logits + (size_t) (rc - 1) * (size_t) V_un, 1, V_un, b_hist,
+                                                     b_hlen, bp, L.d_cand + (r0 + rc - 1), L.b_out_tok + (rc - 1), cs);
+                            } else {
+                                k::sample_tokens(L.b_logits + (size_t) (rc - 1) * (size_t) V_un, 1, V_un, b_hist,
+                                                 b_hlen, bp, L.b_out_tok + (rc - 1), cs);
+                            }
+                        } else if (cap_cands) {
+                            k::sample_candidates(L.b_logits, rc, V_un, L.hist_dev, L.hist_len, p, L.d_cand + r0,
+                                                 L.b_out_tok, cs);
                         } else {
                             k::sample_tokens(L.b_logits, rc, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok, cs);
+                        }
+                        if (cap_cands) {
+                            strata::gpu::copy_async(L.h_cand + r0, L.d_cand + r0,
+                                                    (size_t) rc * sizeof(k::SampleCandidates), cs);
                         }
                     }
                     strata::gpu::copy_async(out_toks + r0, L.b_out_tok, (size_t) rc * 4, cs);
@@ -5953,11 +5981,13 @@ bool PlainModel::loop_spec_start(int32_t first, int64_t pos, std::string& err, b
     L.pending_tok = first;
     L.pending_pos = pos;
     L.pending_drafts.clear();
+    L.pending_draft_dists.clear();
     if (L.dspark_shortlist && L.dspark_shortlist->active() && L.dspark_unemb_dev != nullptr) {
         L.dspark_shortlist->observe_tokens(&first, 1, L.dspark_unemb_dev, cs_);
     }
     if (!no_mtp && L.dspark.loaded() && pos > 0 && pos + L.dspark.config().block_rows < L.max_ctx) {
         const auto t0 = Clock::now();
+        L.dspark.set_draft_sampling(L.sampler, opt_.coupled_draft);
         const int max_d = opt_.spec >= 2 ? std::min(L.dspark.config().block_rows - 1, opt_.spec - 1)
                                          : (L.dspark.config().block_rows - 1);
         float min_p = 0.0f, min_cum_p = 0.0f;
@@ -5966,6 +5996,10 @@ bool PlainModel::loop_spec_start(int32_t first, int64_t pos, std::string& err, b
         const int nd = L.dspark.draft_block(0, first, (int) pos, d.data(), max_d, min_p, min_cum_p);
         L.spec_ms_draft += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         L.pending_drafts.assign(d.begin(), d.begin() + nd);
+        if (L.dspark.n_draft_dists() > 0 && L.dspark.draft_dists() != nullptr) {
+            const int nc = std::min(nd, L.dspark.n_draft_dists());
+            L.pending_draft_dists.assign(L.dspark.draft_dists(), L.dspark.draft_dists() + nc);
+        }
     }
     (void) err;
     return true;
@@ -6026,12 +6060,63 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
         }
     }
 
+    const bool sampled = !L.sampler.greedy && L.sampler.temperature > 0.0f;
+    const bool from_dspark = (ext == nullptr || n_ext <= 0) && !no_mtp && !L.pending_draft_dists.empty();
+    int valid_trav_nd = 0;
+    if (sampled && opt_.coupled_draft && strata::core::draft_verify_traversal_active() && from_dspark &&
+        follow == nullptr && nd > 0) {
+        const int cap_d = std::min(nd, (int) L.pending_draft_dists.size());
+        while (valid_trav_nd < cap_d &&
+               strata::spec::draft_dist_binds(L.pending_draft_dists[(size_t) valid_trav_nd], L.sampler.seed,
+                                              (uint64_t) (L.pending_pos + valid_trav_nd), win[(size_t) valid_trav_nd + 1u],
+                                              L.V_un)) {
+            ++valid_trav_nd;
+        }
+        if (valid_trav_nd > 0 && L.cand_cap < M) {
+            strata::gpu::free(L.d_cand);
+            strata::gpu::free(L.h_cand);
+            L.d_cand = nullptr;
+            L.h_cand = nullptr;
+            L.cand_cap = 0;
+            const int want = std::max(M, (int) k::kWindowMaxT);
+            if (!strata::gpu::alloc_device(&L.d_cand, (size_t) want * sizeof(k::SampleCandidates)) ||
+                !strata::gpu::alloc_host(&L.h_cand, (size_t) want * sizeof(k::SampleCandidates))) {
+                strata::gpu::free(L.d_cand);
+                strata::gpu::free(L.h_cand);
+                L.d_cand = nullptr;
+                L.h_cand = nullptr;
+                loop_set_bonus_sampler(nullptr);
+                err = "plain loop: traversal candidate staging allocation failed";
+                return false;
+            }
+            L.cand_cap = want;
+        }
+    }
+
     const auto t0 = Clock::now();
-    const bool fwd_ok = run_loop_forward(*this, L, spec_, cache_, res_, src_, pool_, emb_rows_, cs_, step_form_,
-                                         /*allow_timing=*/true, win.data(), sids.data(), posv.data(), M, 2, out.data(),
-                                         logits, L.dspark.loaded(), nullptr, {}, err);
+    bool fwd_ok = false;
+    {
+        struct LoopCandGuard {
+            bool& flag;
+            ~LoopCandGuard() { flag = false; }
+        } guard{L.capture_cands};
+        L.capture_cands = (valid_trav_nd > 0);
+        fwd_ok = run_loop_forward(*this, L, spec_, cache_, res_, src_, pool_, emb_rows_, cs_, step_form_,
+                                  /*allow_timing=*/true, win.data(), sids.data(), posv.data(), M, 2, out.data(),
+                                  logits, L.dspark.loaded(), nullptr, {}, err);
+    }
     loop_set_bonus_sampler(nullptr);
     if (!fwd_ok) return false;
+    if (valid_trav_nd > 0 && L.h_cand != nullptr && M <= strata::spec::kTravMaxRows) {
+        strata::spec::TargetRowView rows[strata::spec::kTravMaxRows];
+        for (int t = 0; t < M; ++t) {
+            rows[t].ids = L.h_cand[t].ids;
+            rows[t].val = L.h_cand[t].val;
+            rows[t].n = L.h_cand[t].count;
+        }
+        (void) strata::spec::trav_verify_chain(win.data(), M, L.pending_draft_dists.data(), valid_trav_nd, rows,
+                                               L.V_un, L.sampler.seed, (uint64_t) L.pending_pos, out.data());
+    }
     L.spec_ms_check += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
     auto is_stop = [&](int32_t t) { return std::find(stop.begin(), stop.end(), t) != stop.end(); };
@@ -6072,6 +6157,7 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
     L.pending_pos += kept;
     L.pending_tok = emitted[kept - 1];
     L.pending_drafts.clear();
+    L.pending_draft_dists.clear();
     if (L.dspark_shortlist && L.dspark_shortlist->active() && L.dspark_unemb_dev != nullptr && kept > 0) {
         L.dspark_shortlist->observe_tokens(emitted, kept, L.dspark_unemb_dev, cs_);
     }
@@ -6079,6 +6165,7 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
                             L.pending_pos + L.dspark.config().block_rows < L.max_ctx;
     if (will_draft) {
         const auto td0 = Clock::now();
+        L.dspark.set_draft_sampling(L.sampler, opt_.coupled_draft);
         const int max_d = opt_.spec >= 2 ? std::min(L.dspark.config().block_rows - 1, opt_.spec - 1)
                                          : (L.dspark.config().block_rows - 1);
         float min_p = 0.0f, min_cum_p = 0.0f;
@@ -6087,6 +6174,10 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
         const int nnew = L.dspark.draft_block(0, L.pending_tok, (int) L.pending_pos, d.data(), max_d, min_p, min_cum_p);
         L.spec_ms_draft += std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
         L.pending_drafts.assign(d.begin(), d.begin() + nnew);
+        if (L.dspark.n_draft_dists() > 0 && L.dspark.draft_dists() != nullptr) {
+            const int nc = std::min(nnew, L.dspark.n_draft_dists());
+            L.pending_draft_dists.assign(L.dspark.draft_dists(), L.dspark.draft_dists() + nc);
+        }
     } else if (nd > 0 && kept <= nd) {
         strata::gpu::stream_sync(cs_);
     }
@@ -6151,6 +6242,7 @@ bool PlainModel::loop_restore_state(const Snapshot& snap, std::string& err) {
     }
     L.pending_tok = -1;
     L.pending_drafts.clear();
+    L.pending_draft_dists.clear();
     return true;
 }
 

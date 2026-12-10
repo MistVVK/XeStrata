@@ -8,6 +8,7 @@
 // entries (<= 2,051 tokens per layer) through the shared `qsa_decode_attn` kernels.
 #pragma once
 
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/draft_head.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/layer.hpp"
@@ -107,14 +108,24 @@ public:
     bool draft(const SessionState& ss, const ModelGeometry& g, const float* prev_hidden_dev,
                const int32_t* const* sel_ids_devs, const int32_t* step_dev, int32_t anchor_tok, int32_t rope_pos0,
                int32_t* out_toks, float* out_probs, std::string& err, int n_drafts = 0,
-               float* out_corr_hidden_host = nullptr, const More& more = {});
+               float* out_corr_hidden_host = nullptr, const More& more = {}, int64_t verify_pos0 = -1);
 
     /// Parity/testing entry point accepting explicit per-layer `QsaState` pointers (length `shape_.layers`).
     bool draft_with_states(const QsaState* const* states, const ModelGeometry& g, const float* prev_hidden_dev,
                            const int32_t* const* sel_ids_devs, const int32_t* step_dev, int32_t anchor_tok,
                            int32_t rope_pos0, int32_t* out_toks, float* out_probs, std::string& err, int n_drafts = 0,
                            float* out_corr_hidden_host = nullptr, const More& more = {},
-                           const SessionState* ple_ss = nullptr);
+                           const SessionState* ple_ss = nullptr, int64_t verify_pos0 = -1);
+
+    /// Synchronize request sampling parameters for exact Traversal Verification (`temperature > 0` + coupled draft).
+    void set_draft_sampling(const strata::kernels::SamplerParams& sp, bool coupled) {
+        draft_sp_ = sp;
+        coupled_draft_ = coupled;
+        if (!coupled || sp.greedy || !(sp.temperature > 0.0f)) n_draft_dists_ = 0;
+    }
+    const strata::spec::DraftDist* draft_dists() const { return draft_dists_; }
+    int n_draft_dists() const { return n_draft_dists_; }
+    void clear_draft_dists() { n_draft_dists_ = 0; }
 
     int64_t rounds = 0;
     int64_t slots_computed = 0;
@@ -163,10 +174,13 @@ private:
     void project_multi(const Mat* mats, float* const* ys, int n_mats, const float* x, int rows, bool x_quantized = false) const;
     void pick_slot_token(const float* h_corr, int32_t* d_tok_out, float* d_prob_out, bool xq_ready = false,
                          int32_t* m_tok_out = nullptr, float* m_prob_out = nullptr) const;
+    bool sample_slot_token(const float* h_corr, int slot, uint64_t base_pos, bool xq_ready, int32_t& out_tok,
+                           float& out_prob, strata::spec::DraftDist& out_dist, std::string& err);
     bool record_backbone(const QsaState* const* states, const ModelGeometry& g, const float* prev_hidden,
                          const int32_t* const* sel_ids, const int32_t* step, bool do_resolve, std::string& err);
     bool record_slot(int slot, const QsaState& st_last, const ModelGeometry& g, const int32_t* sel_last,
-                     const int32_t* step, float* out_corr_hidden_host, bool write_mapped, std::string& err);
+                     const int32_t* step, float* out_corr_hidden_host, bool write_mapped, std::string& err,
+                     bool do_pick = true);
     bool ensure_graphs(const QsaState* const* states, const ModelGeometry& g, std::string& err);
 
     int device_ = -1;
@@ -274,6 +288,17 @@ private:
     float* h_probs_ = nullptr;
     int32_t* m_toks_ = nullptr;
     float* m_probs_ = nullptr;
+    strata::kernels::SampleCandidates* d_cand_ = nullptr;
+    strata::kernels::SampleCandidates* h_cand_ = nullptr;
+    strata::spec::DraftDist draft_dists_[kMaxBlockSlots] = {};
+    int n_draft_dists_ = 0;
+    strata::kernels::SamplerParams draft_sp_ = [] {
+        strata::kernels::SamplerParams s;
+        s.greedy = true;
+        s.temperature = 0.0f;
+        return s;
+    }();
+    bool coupled_draft_ = false;
 
     // Target head / embedding bindings
     bool bound_ = false;

@@ -369,7 +369,7 @@ void Bdraft2Weights::block(const float* anchor_embedding, const float* mask_embe
     }
     strata::kernels::rms_norm_rows(w.h + H, static_cast<const float*>(vector("bdraft2.norm")), 1, w.final, nullptr,
                                   H, B - 1, model().eps, stream);
-    select(w.final, B - 1, anchor, w.hp, w.ids, w.scores, out, probabilities, stream);
+    select(w.final, B - 1, anchor, w.hp, w.ids, w.scores, out, probabilities, stream, w.draw, w.out_dists);
 }
 
 bool Bdraft2Weights::release_shead(std::string& err) {
@@ -383,7 +383,8 @@ void Bdraft2Weights::top512(const float* h, int rows, int32_t* ids, float* value
 }
 
 void Bdraft2Weights::select(const float* h, int rows, const int32_t* anchor, float* hp, int32_t* ids, float* values,
-                            int32_t* out, float* probabilities, void* stream) {
+                            int32_t* out, float* probabilities, void* stream,
+                            const strata::kernels::Df2SelectDraw* draw, strata::spec::DraftDeviceOut* out_dists) {
     if (!loaded() || rows < 1 || rows >= model().block || !h || !anchor || !hp || !ids || !values || !out || !probabilities)
         throw std::invalid_argument("bdraft2: invalid selector arguments");
     const OnDevice on(device_);
@@ -430,7 +431,8 @@ void Bdraft2Weights::select(const float* h, int rows, const int32_t* anchor, flo
             throw std::runtime_error("bdraft2: the full target head and its scratch are required");
         }
     }
-    strata::kernels::df2_select(hp, values, ids, pred, succ, model().rank, rows, anchor, out, probabilities, stream);
+    strata::kernels::df2_select(hp, values, ids, pred, succ, model().rank, rows, anchor, out, probabilities, stream,
+                                false, draw, out_dists);
 }
 
 }  // namespace strata::core

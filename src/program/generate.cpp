@@ -15493,6 +15493,10 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp && mtp.loaded()) mtp.set_draft_sampling(req_sp);
+            if (df2_loaded) {
+                if (dfly2_mode) dfly2.set_draft_sampling(req_sp, o.coupled_draft);
+                else df2.set_draft_sampling(req_sp, o.coupled_draft);
+            }
             {   // aux_cpus=0|1: where the non-pool, non-host threads run for this request (-1 = the start-up --aux-cpus); moves
                 // threads only.  An enabled placement is swept at every request: it catches threads created since.
                 static const bool aux_start = strata::aux_cpus::enabled();
@@ -16921,8 +16925,24 @@ int main(int argc, char** argv) {
                                 drive.d.res_dirty = false;
                             }
                         }
-                        if (!from_sfx && !first_window && cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0)
-                            ver.set_draft_dists(mtp.draft_dists(), mtp.n_draft_dists());
+                        const strata::spec::DraftDist* active_dists = nullptr;
+                        int active_dists_n = 0;
+                        if (!from_sfx && !first_window && neural_ran_this_round) {
+                            if (cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0) {
+                                active_dists = mtp.draft_dists();
+                                active_dists_n = mtp.n_draft_dists();
+                            } else if (cur_df2 && !static_window) {
+                                if (dfly2_mode && dfly2.n_draft_dists() > 0) {
+                                    active_dists = dfly2.draft_dists();
+                                    active_dists_n = dfly2.n_draft_dists();
+                                } else if (!dfly2_mode && df2.n_draft_dists() > 0) {
+                                    active_dists = df2.draft_dists();
+                                    active_dists_n = df2.n_draft_dists();
+                                }
+                            }
+                        }
+                        if (active_dists != nullptr && active_dists_n > 0)
+                            ver.set_draft_dists(active_dists, active_dists_n);
                         else
                             ver.set_draft_dists(nullptr, 0);
                         const bool ok_win = ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err);
@@ -17326,6 +17346,10 @@ int main(int argc, char** argv) {
                                                                      hist_n);
                     ver.set_sampling(req_sp);
                     if (use_mtp && mtp.loaded()) mtp.set_draft_sampling(req_sp);
+                    if (df2_loaded) {
+                        if (dfly2_mode) dfly2.set_draft_sampling(req_sp, o.coupled_draft);
+                        else df2.set_draft_sampling(req_sp, o.coupled_draft);
+                    }
                 }
                 // Online MTP auto-skip (Solo non-regression guard / Solo calibration probe): when speculative
                 // throughput lags Solo T=1 (e.g. external Loop lowering acceptance), skip MTP drafting completely.
@@ -17400,7 +17424,7 @@ int main(int argc, char** argv) {
                             }
                             drafted = dfly2.draft(ss, g, ver.head_mixed_row_dev(a), sel_ptrs, ver.step_row_dev(a),
                                                   outv[(size_t) a], rope_pos0, dd, pp, err, want_d, nullptr,
-                                                  dfly2_more);
+                                                  dfly2_more, next_pos);
                             for (size_t i = 0; i < drafts.size() && i < (size_t) want_d; ++i) {
                                 drafts[(size_t) i] = dd[i];
                                 dprob[(size_t) i] = pp[i];
@@ -18889,6 +18913,10 @@ int main(int argc, char** argv) {
             sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
         }
         if (use_mtp) mtp.set_draft_sampling(sp);
+        if (df2_loaded) {
+            if (dfly2_mode) dfly2.set_draft_sampling(sp, o.coupled_draft);
+            else df2.set_draft_sampling(sp, o.coupled_draft);
+        }
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (const auto& la_cli = strata::kernels::flash_loop::adapter(); la_cli.loaded()) {
             const bool prompt_think = strata::kernels::flash_loop::think_state_after(
@@ -19493,9 +19521,24 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    if (!from_sfx && !first_window && cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0 &&
-                        o.spec_corrupt == 0)
-                        ver.set_draft_dists(mtp.draft_dists(), mtp.n_draft_dists());
+                    const strata::spec::DraftDist* active_dists = nullptr;
+                    int active_dists_n = 0;
+                    if (!from_sfx && !first_window && neural_ran_this_round && o.spec_corrupt == 0) {
+                        if (cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0) {
+                            active_dists = mtp.draft_dists();
+                            active_dists_n = mtp.n_draft_dists();
+                        } else if (cur_df2 && !cli_static_window) {
+                            if (dfly2_mode && dfly2.n_draft_dists() > 0) {
+                                active_dists = dfly2.draft_dists();
+                                active_dists_n = dfly2.n_draft_dists();
+                            } else if (!dfly2_mode && df2.n_draft_dists() > 0) {
+                                active_dists = df2.draft_dists();
+                                active_dists_n = df2.n_draft_dists();
+                            }
+                        }
+                    }
+                    if (active_dists != nullptr && active_dists_n > 0)
+                        ver.set_draft_dists(active_dists, active_dists_n);
                     else
                         ver.set_draft_dists(nullptr, 0);
                     if (ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
@@ -19765,6 +19808,10 @@ int main(int argc, char** argv) {
                 sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
                 ver.set_sampling(sp);
                 if (use_mtp) mtp.set_draft_sampling(sp);
+                if (df2_loaded) {
+                    if (dfly2_mode) dfly2.set_draft_sampling(sp, o.coupled_draft);
+                    else df2.set_draft_sampling(sp, o.coupled_draft);
+                }
             }
             bool skip_neural_next = false;
             if (copy_hybrid_on && (int64_t) produced.size() < max_new && (cur_df2 || cur_mtp)) {
@@ -19861,7 +19908,8 @@ int main(int argc, char** argv) {
                             };
                         }
                         drafted = dfly2.draft(ss, g, ver.head_mixed_row_dev(a), sel_ptrs, ver.step_row_dev(a),
-                                              outv[(size_t) a], rope_pos0, dd, pp, err, want_d, nullptr, dfly2_more);
+                                              outv[(size_t) a], rope_pos0, dd, pp, err, want_d, nullptr, dfly2_more,
+                                              next_pos);
                         for (size_t i = 0; i < drafts.size() && i < (size_t) want_d; ++i) {
                             drafts[(size_t) i] = dd[i];
                             dprob[(size_t) i] = pp[i];

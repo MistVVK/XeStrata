@@ -13,6 +13,7 @@
 //     Step 5 VramCopybackQueue (full-duplex D2H on VRAM eviction) + IdlePreloader
 #include "plain_ernie_internal.hpp"
 #include "../prefill/other_prefill.hpp"
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/vram_budget.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -3212,7 +3213,14 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
                         gpu::copy_async(d_hist, h_hist, static_cast<size_t>(hlen) * 4, cs);
                         hist_dev = d_hist;
                     }
-                    k::sample_tokens(logits, 1, static_cast<int>(d.vocab), hist_dev, hlen, smp, d_sample_out, cs);
+                    if (capture_cands && d_cand != nullptr && !sampler.greedy && sampler.temperature > 0.0f) {
+                        if (h_cands.size() < static_cast<size_t>(T)) h_cands.resize(static_cast<size_t>(T));
+                        k::sample_candidates(logits, 1, static_cast<int>(d.vocab), hist_dev, hlen, smp, d_cand,
+                                             d_sample_out, cs);
+                        download(&h_cands[static_cast<size_t>(ri)], d_cand, sizeof(k::SampleCandidates));
+                    } else {
+                        k::sample_tokens(logits, 1, static_cast<int>(d.vocab), hist_dev, hlen, smp, d_sample_out, cs);
+                    }
                     int32_t picked = 0;
                     download(&picked, d_sample_out, sizeof picked);
                     out_toks[want_all_logits ? ri : 0] = picked;
@@ -4261,13 +4269,17 @@ bool try_load_ernie_drafter(PlainModel::ErnieState& E, const PlainOptions& opt) 
 
 /// Produce up to `n_draft` speculative tokens using the loaded DSpark drafter's feature projection + Markov head
 /// anchored on the last verified token's tapped hidden states.
-void draft_tokens_dspark(PlainModel::ErnieState& E, int32_t anchor_tok, int n_draft, std::vector<int32_t>& out) {
+void draft_tokens_dspark(PlainModel::ErnieState& E, int32_t anchor_tok, int64_t anchor_pos, int n_draft, bool coupled,
+                         std::vector<int32_t>& out, std::vector<strata::spec::DraftDist>& out_dists) {
     out.clear();
+    out_dists.clear();
     if (!E.drafter.loaded || n_draft <= 0 || !E.drafter.feature_proj.valid()) return;
     auto& D = E.drafter;
     const int64_t N = E.d.hidden;
     const int64_t n_taps = static_cast<int64_t>(D.target_layer_ids.size());
     const int k_draft = std::min(n_draft, std::max(1, D.block_size - 1));
+    const bool trav_draw = coupled && !E.sampler.greedy && E.sampler.temperature > 0.0f &&
+                           strata::core::draft_verify_traversal_active() && E.d_cand != nullptr;
     // Project last verified row's tapped hidden states into context feature and apply feature_norm (N elems)
     float* tap_row = D.tap_buf + static_cast<int64_t>(D.last_tap_row) * n_taps * N;
     E.mv(D.feature_proj, tap_row, N * n_taps, D.ctx_feat, N, 1);
@@ -4279,24 +4291,41 @@ void draft_tokens_dspark(PlainModel::ErnieState& E, int32_t anchor_tok, int n_dr
     k::ernie5_5_multimax(D.draft_logits, E.d.vocab, E.mm_ranges, E.mm_ts, E.cs);
     int32_t prev = anchor_tok;
     for (int i = 0; i < k_draft; ++i) {
-        if (D.markov_w1.valid() && D.markov_w2.valid() && prev >= 0 && prev < E.d.vocab) {
+        const float* src_logits = D.draft_logits;
+        if (D.markov_w1.valid() && D.markov_w2.valid() && prev >= 0 && prev < E.d.vocab &&
+            D.markov_w1.kind == ErnieLin::Kind::Bf16 && D.markov_w1.n_in == D.markov_rank &&
+            prev < D.markov_w1.n_out) {
             // Add Markov bigram transition row: markov_w2 @ markov_w1[prev]
-            if (D.markov_w1.kind == ErnieLin::Kind::Bf16 && D.markov_w1.n_in == D.markov_rank &&
-                prev < D.markov_w1.n_out) {
-                k::dequant_f32(kBF16, D.markov_w1.bf16, prev, 1, D.markov_rank, D.draft_markov, E.cs);
-                E.mv(D.markov_w2, D.draft_markov, D.markov_rank, E.logits, E.d.vocab, 1);
-                k::add_inplace(E.logits, D.draft_logits, E.d.vocab, E.cs);
-                k::sample_tokens(E.logits, 1, static_cast<int>(E.d.vocab), nullptr, 0, E.sampler, E.d_sample_out, E.cs);
-            } else {
-                k::sample_tokens(D.draft_logits, 1, static_cast<int>(E.d.vocab), nullptr, 0, E.sampler, E.d_sample_out,
-                                 E.cs);
-            }
-        } else {
-            k::sample_tokens(D.draft_logits, 1, static_cast<int>(E.d.vocab), nullptr, 0, E.sampler, E.d_sample_out,
-                             E.cs);
+            k::dequant_f32(kBF16, D.markov_w1.bf16, prev, 1, D.markov_rank, D.draft_markov, E.cs);
+            E.mv(D.markov_w2, D.draft_markov, D.markov_rank, E.logits, E.d.vocab, 1);
+            k::add_inplace(E.logits, D.draft_logits, E.d.vocab, E.cs);
+            src_logits = E.logits;
         }
         int32_t tok = 0;
-        E.download(&tok, E.d_sample_out, sizeof tok);
+        if (trav_draw) {
+            k::SamplerParams sp = E.sampler;
+            sp.counter = static_cast<uint64_t>(anchor_pos + i);
+            sp.logit_bias = nullptr;
+            sp.allowed = nullptr;
+            sp.penalty_last_n = 0;
+            k::sample_candidates(src_logits, 1, static_cast<int>(E.d.vocab), nullptr, 0, sp, E.d_cand, nullptr, E.cs);
+            k::SampleCandidates hc{};
+            E.download(&hc, E.d_cand, sizeof hc);
+            const int cnt = std::clamp(static_cast<int>(hc.count), 0, k::SampleCandidates::kMaxCand);
+            strata::spec::DraftDist dist;
+            if (strata::spec::draft_dist_sample_chain(hc.ids, hc.val, cnt, E.d.vocab, sp.seed,
+                                                      static_cast<uint64_t>(anchor_pos),
+                                                      static_cast<uint64_t>(anchor_pos + i), i + 1, &dist)) {
+                tok = dist.x;
+            } else {
+                dist.status = -1;
+                tok = cnt > 0 && hc.ids[0] >= 0 ? hc.ids[0] : 0;
+            }
+            out_dists.push_back(dist);
+        } else {
+            k::sample_tokens(src_logits, 1, static_cast<int>(E.d.vocab), nullptr, 0, E.sampler, E.d_sample_out, E.cs);
+            E.download(&tok, E.d_sample_out, sizeof tok);
+        }
         out.push_back(tok);
         prev = tok;
     }
@@ -4961,6 +4990,7 @@ bool PlainModel::load_ernie(std::string& err) {
         E.logits = E.dev<float>(static_cast<size_t>(E.d.vocab), &E.scratch_bytes);
         E.d_hist = E.dev<int32_t>(static_cast<size_t>(k::kPenaltyWindowCap), &E.scratch_bytes);
         E.d_sample_out = E.dev<int32_t>(1, &E.scratch_bytes);
+        E.d_cand = E.dev<k::SampleCandidates>(1, &E.scratch_bytes);
 
         E.gemm.settle();
         if (!E.dump_dir.empty()) {
@@ -5106,6 +5136,7 @@ bool PlainModel::ernie_reset(std::string& err) {
         E.pending_tok = -1;
         E.pending_pos = 0;
         E.pending_drafts.clear();
+        E.pending_draft_dists.clear();
         for (auto& L : E.layers) L.tail_len = 0;
         E.drafter.ctx_pos = 0;
         return true;
@@ -5125,10 +5156,11 @@ bool PlainModel::ernie_spec_start(int32_t first, int64_t pos, std::string& err, 
     E.pending_tok = first;
     E.pending_pos = pos;
     E.pending_drafts.clear();
+    E.pending_draft_dists.clear();
     if (!no_mtp && E.drafter.loaded && opt_.spec > 1) {
         const auto td0 = Clock::now();
-        draft_tokens_dspark(E, first, std::min(opt_.spec - 1, std::max(1, E.drafter.block_size - 1)),
-                            E.pending_drafts);
+        draft_tokens_dspark(E, first, pos, std::min(opt_.spec - 1, std::max(1, E.drafter.block_size - 1)),
+                            opt_.coupled_draft, E.pending_drafts, E.pending_draft_dists);
         E.spec_ms_draft += ms_since(td0);
     }
     (void) err;
@@ -5176,10 +5208,41 @@ bool PlainModel::ernie_spec_step(const std::vector<int32_t>& stop, int64_t limit
         tmp_logits.resize(static_cast<size_t>(T) * static_cast<size_t>(E.d.vocab));
         log_dst = tmp_logits.data();
     }
+    const bool sampled = !E.sampler.greedy && E.sampler.temperature > 0.0f;
+    const bool from_dspark = (ext == nullptr || n_ext <= 0) && !ext_only && !E.pending_draft_dists.empty();
+    int valid_trav_nd = 0;
+    if (sampled && opt_.coupled_draft && strata::core::draft_verify_traversal_active() && from_dspark &&
+        follow == nullptr && T > 1) {
+        const int cap_d = std::min(T - 1, static_cast<int>(E.pending_draft_dists.size()));
+        while (valid_trav_nd < cap_d &&
+               strata::spec::draft_dist_binds(E.pending_draft_dists[static_cast<size_t>(valid_trav_nd)], E.sampler.seed,
+                                              static_cast<uint64_t>(pos0 + valid_trav_nd),
+                                              win[static_cast<size_t>(valid_trav_nd) + 1u], E.d.vocab)) {
+            ++valid_trav_nd;
+        }
+    }
     const auto tc0 = Clock::now();
-    const bool fwd_ok = E.forward_window(win.data(), T, pos0, /*want_all_logits=*/true, picked.data(), log_dst, err);
+    bool fwd_ok = false;
+    {
+        struct ErnieCandGuard {
+            bool& flag;
+            ~ErnieCandGuard() { flag = false; }
+        } guard{E.capture_cands};
+        E.capture_cands = (valid_trav_nd > 0);
+        fwd_ok = E.forward_window(win.data(), T, pos0, /*want_all_logits=*/true, picked.data(), log_dst, err);
+    }
     ernie_set_bonus_sampler(nullptr);
     if (!fwd_ok) return false;
+    if (valid_trav_nd > 0 && static_cast<int>(E.h_cands.size()) >= T && T <= strata::spec::kTravMaxRows) {
+        strata::spec::TargetRowView rows[strata::spec::kTravMaxRows];
+        for (int t = 0; t < T; ++t) {
+            rows[t].ids = E.h_cands[static_cast<size_t>(t)].ids;
+            rows[t].val = E.h_cands[static_cast<size_t>(t)].val;
+            rows[t].n = E.h_cands[static_cast<size_t>(t)].count;
+        }
+        (void) strata::spec::trav_verify_chain(win.data(), T, E.pending_draft_dists.data(), valid_trav_nd, rows,
+                                               E.d.vocab, E.sampler.seed, static_cast<uint64_t>(pos0), picked.data());
+    }
     E.spec_ms_check += ms_since(tc0);
 
     // Accept prefix matching drafted tokens
@@ -5219,10 +5282,11 @@ bool PlainModel::ernie_spec_step(const std::vector<int32_t>& stop, int64_t limit
     E.pending_pos = pos0 + accepted + 1;
     E.pending_tok = emitted[n_emit - 1];
     E.pending_drafts.clear();
+    E.pending_draft_dists.clear();
     if (!ext_only && E.drafter.loaded && opt_.spec > 1) {
         const auto td0 = Clock::now();
-        draft_tokens_dspark(E, E.pending_tok, std::min(opt_.spec - 1, std::max(1, E.drafter.block_size - 1)),
-                            E.pending_drafts);
+        draft_tokens_dspark(E, E.pending_tok, E.pending_pos, std::min(opt_.spec - 1, std::max(1, E.drafter.block_size - 1)),
+                            opt_.coupled_draft, E.pending_drafts, E.pending_draft_dists);
         E.spec_ms_draft += ms_since(td0);
     }
     return true;
@@ -5347,6 +5411,7 @@ bool PlainModel::ernie_restore_state(const Snapshot& snap, std::string& err) {
         E.cur_pos = n;
         E.pending_tok = -1;
         E.pending_drafts.clear();
+        E.pending_draft_dists.clear();
         return true;
     } catch (const std::exception& e) {
         err = e.what();

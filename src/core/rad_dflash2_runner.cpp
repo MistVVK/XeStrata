@@ -246,6 +246,11 @@ void RadDflash2Runner::release() {
     h_prob_ = nullptr;
     h_log_scales_ = nullptr;
     h_log_q_ = nullptr;
+    d_draw_ = nullptr;
+    h_draw_ = nullptr;
+    d_dists_ = nullptr;
+    h_dists_ = nullptr;
+    n_draft_dists_ = 0;
     last_epoch_ = -1;
     context_graph_.clear();
     ctx_warm_.clear();
@@ -538,6 +543,8 @@ bool RadDflash2Runner::load(const std::string& path, PlainModel& model, int devi
         alloc(blk_tok32_, static_cast<size_t>(B - 1) * static_cast<size_t>(kernels::rad_ops::kRadDraftTopCands));
         alloc(blk_scores_, static_cast<size_t>(B - 1) * static_cast<size_t>(kernels::kDf2TopK));
         alloc(blk_ids_, static_cast<size_t>(B - 1) * static_cast<size_t>(kernels::kDf2TopK));
+        alloc(d_draw_, 1u);
+        alloc(d_dists_, static_cast<size_t>(B - 1));
         const int max_q8_k = std::max({H, FF, Q, n_taps * H});
         alloc(blk_xq_, static_cast<size_t>(B) * static_cast<size_t>(max_q8_k));
         alloc(blk_xs_, static_cast<size_t>(B) * static_cast<size_t>(max_q8_k / 32));
@@ -559,6 +566,10 @@ bool RadDflash2Runner::load(const std::string& path, PlainModel& model, int devi
         alloc_h(h_prob_, static_cast<size_t>(B - 1));
         alloc_h(h_log_q_, static_cast<size_t>(B) * static_cast<size_t>(H));
         alloc_h(h_log_scales_, static_cast<size_t>(B) * static_cast<size_t>(H / 512));
+        alloc_h(h_draw_, 1u);
+        alloc_h(h_dists_, static_cast<size_t>(B - 1));
+        std::memset(h_draw_, 0, sizeof(*h_draw_));
+        std::memset(h_dists_, 0, static_cast<size_t>(B - 1) * sizeof(*h_dists_));
 
         context_graph_.assign(static_cast<size_t>(B), nullptr);
         ctx_warm_.assign(static_cast<size_t>(B), false);
@@ -576,6 +587,8 @@ bool RadDflash2Runner::load(const std::string& path, PlainModel& model, int devi
         if (!model.embed_token(cfg_.mask_token, h_emb_) ||
             !gpu::copy_async(mask_embedding_, h_emb_, static_cast<size_t>(H) * sizeof(float), stream_,
                              "rad df2 mask") ||
+            !gpu::memset_async(d_draw_, 0, sizeof(*d_draw_), stream_) ||
+            !gpu::memset_async(d_dists_, 0, static_cast<size_t>(B - 1) * sizeof(*d_dists_), stream_) ||
             !gpu::memset_async(tags_, 0xff, static_cast<size_t>(cfg_.slots) * sizeof(int64_t), stream_) ||
             !epoch(history_.epoch(), err) || !gpu::stream_sync(stream_)) {
             throw std::runtime_error("rad dflash2: initial buffer setup failed");
@@ -716,7 +729,7 @@ void RadDflash2Runner::run_block() {
     }
 
     kernels::df2_select(blk_hp_, blk_scores_, blk_ids_, sel_pred_, sel_succ_, cfg_.rank, n_pred, anchor_, out_,
-                        probabilities_, stream_);
+                        probabilities_, stream_, false, d_draw_, d_dists_);
 }
 
 void RadDflash2Runner::ensure_block_graph() {
@@ -1022,6 +1035,9 @@ bool RadDflash2Runner::draft(const float* taps, int rows, int64_t pos0, int32_t 
             ctx_warm_[ci] = true;
             ctx_graph_taps_ = taps;
         }
+        const bool draw_on = coupled_draft_ && !draft_sp_.greedy && draft_sp_.temperature > 0.0f &&
+                             draft_verify_traversal_active();
+        *h_draw_ = kernels::make_df2_select_draw(draft_sp_, static_cast<uint64_t>(bpos0), cfg_.vocab, draw_on);
         const size_t q_bytes = static_cast<size_t>(rows) * static_cast<size_t>(H);
         const size_t s_bytes = static_cast<size_t>(rows) * static_cast<size_t>(H / 512) * sizeof(float);
         if (!gpu::copy_async(h_log_q_, ctx_q_, q_bytes, stream_, "rad df2 log") ||
@@ -1029,7 +1045,8 @@ bool RadDflash2Runner::draft(const float* taps, int rows, int64_t pos0, int32_t 
             !stage_positions(bpos, B, h_pos_, h_rope_, positions_, rope_, err) ||
             !gpu::copy_async(anchor_embedding_, h_emb_, static_cast<size_t>(H) * sizeof(float), stream_,
                              "rad df2 anchor") ||
-            !gpu::copy_async(anchor_, h_anchor_, sizeof(anchor), stream_, "rad df2 anchor id")) {
+            !gpu::copy_async(anchor_, h_anchor_, sizeof(anchor), stream_, "rad df2 anchor id") ||
+            !gpu::copy_async(d_draw_, h_draw_, sizeof(*h_draw_), stream_, "rad df2 draw")) {
             throw std::runtime_error("rad dflash2: draft staging");
         }
         if (block_graph_ != nullptr) {
@@ -1041,12 +1058,21 @@ bool RadDflash2Runner::draft(const float* taps, int rows, int64_t pos0, int32_t 
         if (!gpu::copy_async(h_out_, out_, static_cast<size_t>(B - 1) * sizeof(int32_t), stream_, "rad df2 out") ||
             !gpu::copy_async(h_prob_, probabilities_, static_cast<size_t>(B - 1) * sizeof(float), stream_,
                              "rad df2 prob") ||
+            (draw_on && !gpu::copy_async(h_dists_, d_dists_, static_cast<size_t>(B - 1) * sizeof(*h_dists_), stream_,
+                                         "rad df2 dists")) ||
             !gpu::stream_sync(stream_)) {
             throw std::runtime_error("rad dflash2: draft sync");
         }
         history_.commit(pos0, rows, h_log_q_, h_log_scales_);
         std::memcpy(drafts, h_out_, static_cast<size_t>(B - 1) * sizeof(int32_t));
         std::memcpy(probabilities, h_prob_, static_cast<size_t>(B - 1) * sizeof(float));
+        n_draft_dists_ = 0;
+        if (draw_on) {
+            for (int i = 0; i < B - 1; ++i) {
+                strata::spec::draft_dist_from_device(h_dists_[i], draft_dists_[i]);
+                if (draft_dists_[i].status == 1 && i == n_draft_dists_) ++n_draft_dists_;
+            }
+        }
         return true;
     } catch (const std::exception& e) {
         gpu::stream_sync(stream_);
@@ -1070,11 +1096,15 @@ bool RadDflash2Runner::draft(int32_t anchor, int64_t position, int32_t* drafts, 
         int32_t positions[kernels::kDf2Rows];
         for (int i = 0; i < B; ++i) positions[i] = static_cast<int32_t>(position + i);
         *h_anchor_ = anchor;
+        const bool draw_on = coupled_draft_ && !draft_sp_.greedy && draft_sp_.temperature > 0.0f &&
+                             draft_verify_traversal_active();
+        *h_draw_ = kernels::make_df2_select_draw(draft_sp_, static_cast<uint64_t>(position), cfg_.vocab, draw_on);
         if (!model_->embed_token(anchor, h_emb_) ||
             !stage_positions(positions, B, h_pos_, h_rope_, positions_, rope_, err) ||
             !gpu::copy_async(anchor_embedding_, h_emb_, static_cast<size_t>(H) * sizeof(float), stream_,
                              "rad df2 anchor") ||
-            !gpu::copy_async(anchor_, h_anchor_, sizeof(anchor), stream_, "rad df2 anchor id")) {
+            !gpu::copy_async(anchor_, h_anchor_, sizeof(anchor), stream_, "rad df2 anchor id") ||
+            !gpu::copy_async(d_draw_, h_draw_, sizeof(*h_draw_), stream_, "rad df2 draw")) {
             throw std::runtime_error("rad dflash2: anchor staging");
         }
         if (block_graph_ != nullptr) {
@@ -1086,11 +1116,20 @@ bool RadDflash2Runner::draft(int32_t anchor, int64_t position, int32_t* drafts, 
         if (!gpu::copy_async(h_out_, out_, static_cast<size_t>(B - 1) * sizeof(int32_t), stream_, "rad df2 out") ||
             !gpu::copy_async(h_prob_, probabilities_, static_cast<size_t>(B - 1) * sizeof(float), stream_,
                              "rad df2 prob") ||
+            (draw_on && !gpu::copy_async(h_dists_, d_dists_, static_cast<size_t>(B - 1) * sizeof(*h_dists_), stream_,
+                                         "rad df2 dists")) ||
             !gpu::stream_sync(stream_)) {
             throw std::runtime_error("rad dflash2: draft sync");
         }
         std::memcpy(drafts, h_out_, static_cast<size_t>(B - 1) * sizeof(int32_t));
         std::memcpy(probabilities, h_prob_, static_cast<size_t>(B - 1) * sizeof(float));
+        n_draft_dists_ = 0;
+        if (draw_on) {
+            for (int i = 0; i < B - 1; ++i) {
+                strata::spec::draft_dist_from_device(h_dists_[i], draft_dists_[i]);
+                if (draft_dists_[i].status == 1 && i == n_draft_dists_) ++n_draft_dists_;
+            }
+        }
         return true;
     } catch (const std::exception& e) {
         gpu::stream_sync(stream_);

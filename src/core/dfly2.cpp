@@ -252,8 +252,11 @@ void Dfly2Drafter::release() {
         if (h_rope_ != nullptr) { strata::gpu::free(h_rope_); h_rope_ = nullptr; }
         if (h_toks_ != nullptr) { strata::gpu::free(h_toks_); h_toks_ = nullptr; }
         if (h_probs_ != nullptr) { strata::gpu::free(h_probs_); h_probs_ = nullptr; }
+        if (h_cand_ != nullptr) { strata::gpu::free(h_cand_); h_cand_ = nullptr; }
         m_toks_ = nullptr;
         m_probs_ = nullptr;
+        d_cand_ = nullptr;
+        n_draft_dists_ = 0;
         rope_inv_freq_dev_ = nullptr;
         subset_.reset();
         sketch_.reset();
@@ -608,6 +611,7 @@ bool Dfly2Drafter::alloc_work(std::string& err) {
         take(&step_buf_, (size_t) strata::kernels::kStepCount);
         take(&d_toks_, (size_t) kMaxBlockSlots);
         take(&d_probs_, (size_t) kMaxBlockSlots);
+        take(&d_cand_, 1);
         take(&xqp_, B * in_max + 4096);
         take(&xdp_, B * (in_max / 32) + 64);
         take(&xq_head_, strata::kernels::native_q8_1_rows_bytes((int) N, 1) + 256);
@@ -625,12 +629,14 @@ bool Dfly2Drafter::alloc_work(std::string& err) {
 
     if (!strata::gpu::alloc_host(&h_rope_, B * (size_t) shape_.rotary_dim * sizeof(float)) ||
         !strata::gpu::alloc_host(&h_toks_, (size_t) kMaxBlockSlots * sizeof(int32_t) + 64) ||
-        !strata::gpu::alloc_host(&h_probs_, (size_t) kMaxBlockSlots * sizeof(float) + 64)) {
+        !strata::gpu::alloc_host(&h_probs_, (size_t) kMaxBlockSlots * sizeof(float) + 64) ||
+        !strata::gpu::alloc_host(&h_cand_, sizeof(strata::kernels::SampleCandidates))) {
         err = "dfly2: host staging allocation failed";
         return false;
     }
     std::memset(h_toks_, 0, (size_t) kMaxBlockSlots * sizeof(int32_t) + 64);
     std::memset(h_probs_, 0, (size_t) kMaxBlockSlots * sizeof(float) + 64);
+    std::memset(h_cand_, 0, sizeof(strata::kernels::SampleCandidates));
     mapped_out_ = strata::gpu::device_pointer((void**) &m_toks_, h_toks_) &&
                   strata::gpu::device_pointer((void**) &m_probs_, h_probs_);
     if (!mapped_out_) {
@@ -1013,6 +1019,75 @@ void Dfly2Drafter::pick_slot_token(const float* h_corr, int32_t* d_tok_out, floa
     }
 }
 
+bool Dfly2Drafter::sample_slot_token(const float* h_corr, int slot, uint64_t base_pos, bool xq_ready, int32_t& out_tok,
+                                     float& out_prob, strata::spec::DraftDist& out_dist, std::string& err) {
+    using namespace strata::kernels;
+    const int N = shape_.hidden;
+    SamplerParams sp = draft_sp_;
+    sp.counter = base_pos + (uint64_t) (slot - 1);
+    sp.logit_bias = nullptr;
+    sp.allowed = nullptr;
+    sp.penalty_last_n = 0;
+    if (!strata::gpu::memset_async(d_cand_->ids, 0, SampleCandidates::kMaxCand * sizeof(int32_t), cs_)) {
+        err = "dfly2: candidate id clear failed";
+        return false;
+    }
+    if (sketch_ && native_head_ != nullptr && native_head_->iqr_weight() != nullptr) {
+        const auto* iq_w = native_head_->iqr_weight();
+        const DraftHeadSketch::Exact exact_fn{};
+        const DraftHeadSketch::ExactIndexed exact_idx = [iq_w, h_corr](const uint8_t*, const int32_t* cand,
+                                                                       const int32_t* vmap, int n, float* y, void* s) {
+            iqr::logits_i8_indexed(*iq_w, h_corr, cand, vmap, n, y, s);
+            return true;
+        };
+        sketch_->score_candidates(h_corr, nullptr, exact_fn, dvocab_, cs_, head_is_full_vocab_, exact_idx);
+        sample_candidates(sketch_->cand_logits(), 1, sketch_->num_candidates(), nullptr, 0, sp, d_cand_, nullptr, cs_);
+        map_ids(d_cand_->ids, sketch_->cand_indices(), SampleCandidates::kMaxCand, cs_);
+        if (dvocab_ != nullptr) map_ids(d_cand_->ids, dvocab_, SampleCandidates::kMaxCand, cs_);
+    } else if (raw_head_logits_) {
+        raw_head_logits_(h_corr, logits_, cs_);
+        sample_candidates(logits_, 1, (int) n_dvocab_, nullptr, 0, sp, d_cand_, nullptr, cs_);
+    } else {
+        if (!xq_ready) quantize_q8_1(h_corr, xq_head_, N, 1, Q81Rule::Decode, cs_);
+        if (sketch_) {
+            const DraftHeadSketch::Exact exact_fn = [this, N](const uint8_t* r, int n, float* y, void* s) {
+                native_mmvq(head_type_, r, xq_head_, y, N, n, 1, s);
+            };
+            const DraftHeadSketch::ExactIndexed exact_idx = [this, N](const uint8_t* w, const int32_t* cand,
+                                                                      const int32_t* vmap, int n, float* y, void* s) {
+                return native_mmvq_indexed(head_type_, w, xq_head_, y, N, n, cand, vmap, s);
+            };
+            sketch_->score_candidates(h_corr, head_w_, exact_fn, dvocab_, cs_, head_is_full_vocab_, exact_idx);
+            sample_candidates(sketch_->cand_logits(), 1, sketch_->num_candidates(), nullptr, 0, sp, d_cand_, nullptr,
+                              cs_);
+            map_ids(d_cand_->ids, sketch_->cand_indices(), SampleCandidates::kMaxCand, cs_);
+            if (dvocab_ != nullptr) map_ids(d_cand_->ids, dvocab_, SampleCandidates::kMaxCand, cs_);
+        } else {
+            native_mmvq(head_type_, head_w_, xq_head_, logits_, N, (int) n_dvocab_, 1, cs_);
+            sample_candidates(logits_, 1, (int) n_dvocab_, nullptr, 0, sp, d_cand_, nullptr, cs_);
+            if (dvocab_ != nullptr) map_ids(d_cand_->ids, dvocab_, SampleCandidates::kMaxCand, cs_);
+        }
+    }
+    if (!strata::gpu::copy_async(h_cand_, d_cand_, sizeof(SampleCandidates), cs_) || !strata::gpu::stream_sync(cs_)) {
+        err = "dfly2: sampled candidate readback failed";
+        return false;
+    }
+    const int cnt = std::clamp((int) h_cand_->count, 0, SampleCandidates::kMaxCand);
+    const uint64_t verify_pos = base_pos + (uint64_t) (slot - 1);
+    float picked_p = 1.0f;
+    if (strata::spec::draft_dist_sample_chain(h_cand_->ids, h_cand_->val, cnt, shape_.vocab, sp.seed, base_pos,
+                                              verify_pos, slot, &out_dist, &picked_p)) {
+        out_tok = out_dist.x;
+        out_prob = (float) *std::max_element(out_dist.q, out_dist.q + out_dist.count);
+    } else {
+        out_dist = strata::spec::DraftDist{};
+        out_dist.status = -1;
+        out_tok = cnt > 0 && h_cand_->ids[0] >= 0 ? h_cand_->ids[0] : 0;
+        out_prob = 0.0f;
+    }
+    return true;
+}
+
 bool Dfly2Drafter::record_backbone(const QsaState* const* states, const ModelGeometry& g, const float* prev_hidden,
                                    const int32_t* const* sel_ids, const int32_t* step, bool do_resolve,
                                    std::string& err) {
@@ -1145,7 +1220,8 @@ bool Dfly2Drafter::record_backbone(const QsaState* const* states, const ModelGeo
 }
 
 bool Dfly2Drafter::record_slot(int slot, const QsaState& st_last, const ModelGeometry& g, const int32_t* sel_last,
-                               const int32_t* step, float* out_corr_hidden_host, bool write_mapped, std::string& err) {
+                               const int32_t* step, float* out_corr_hidden_host, bool write_mapped, std::string& err,
+                               bool do_pick) {
     using namespace strata::kernels;
     const int N = shape_.hidden;
     const int NH = shape_.n_head;
@@ -1263,9 +1339,11 @@ bool Dfly2Drafter::record_slot(int slot, const QsaState& st_last, const ModelGeo
         }
     }
 
-    pick_slot_token(hc_delta_, d_toks_ + slot, d_probs_ + slot, fuse_q8_1,
-                    write_mapped ? (m_toks_ + slot) : nullptr,
-                    write_mapped ? (m_probs_ + slot) : nullptr);
+    if (do_pick) {
+        pick_slot_token(hc_delta_, d_toks_ + slot, d_probs_ + slot, fuse_q8_1,
+                        write_mapped ? (m_toks_ + slot) : nullptr,
+                        write_mapped ? (m_probs_ + slot) : nullptr);
+    }
     return true;
 }
 
@@ -1342,7 +1420,7 @@ bool Dfly2Drafter::ensure_graphs(const QsaState* const* states, const ModelGeome
 bool Dfly2Drafter::draft(const SessionState& ss, const ModelGeometry& g, const float* prev_hidden_dev,
                          const int32_t* const* sel_ids_devs, const int32_t* step_dev, int32_t anchor_tok,
                          int32_t rope_pos0, int32_t* out_toks, float* out_probs, std::string& err, int n_drafts,
-                         float* out_corr_hidden_host, const More& more) {
+                         float* out_corr_hidden_host, const More& more, int64_t verify_pos0) {
     if (ss.qsa_states == nullptr) {
         err = "dfly2: session has no QSA states";
         return false;
@@ -1360,7 +1438,7 @@ bool Dfly2Drafter::draft(const SessionState& ss, const ModelGeometry& g, const f
         states[(size_t) i] = &ss.qsa_states[qi];
     }
     return draft_with_states(states.data(), g, prev_hidden_dev, sel_ids_devs, step_dev, anchor_tok, rope_pos0,
-                             out_toks, out_probs, err, n_drafts, out_corr_hidden_host, more, &ss);
+                             out_toks, out_probs, err, n_drafts, out_corr_hidden_host, more, &ss, verify_pos0);
 }
 
 bool Dfly2Drafter::draft_with_states(const QsaState* const* states, const ModelGeometry& g,
@@ -1368,7 +1446,7 @@ bool Dfly2Drafter::draft_with_states(const QsaState* const* states, const ModelG
                                      const int32_t* step_dev, int32_t anchor_tok, int32_t rope_pos0,
                                      int32_t* out_toks, float* out_probs, std::string& err, int n_drafts,
                                      float* out_corr_hidden_host, const More& more,
-                                     const SessionState* ple_ss) {
+                                     const SessionState* ple_ss, int64_t verify_pos0) {
     using namespace strata::kernels;
     using Clock = std::chrono::steady_clock;
     if (!loaded() || !bound_) {
@@ -1385,6 +1463,9 @@ bool Dfly2Drafter::draft_with_states(const QsaState* const* states, const ModelG
     const int N = shape_.hidden;
     const int RD = shape_.rotary_dim;
     const int want_drafts = n_drafts <= 0 ? (B - 1) : std::clamp(n_drafts, 1, B - 1);
+    const bool trav_draw = coupled_draft_ && !draft_sp_.greedy && draft_sp_.temperature > 0.0f &&
+                           draft_verify_traversal_active();
+    n_draft_dists_ = 0;
 
     bool any_streamed = false;
     for (int li = 0; li < shape_.layers; ++li)
@@ -1395,7 +1476,7 @@ bool Dfly2Drafter::draft_with_states(const QsaState* const* states, const ModelG
     const bool uses_raw_head_cb = raw_head_logits_ &&
                                   !(sketch_ != nullptr && native_head_ != nullptr &&
                                     native_head_->iqr_weight() != nullptr);
-    const bool can_graph = !graph_env_off && !graphs_disabled_ && !any_streamed &&
+    const bool can_graph = !trav_draw && !graph_env_off && !graphs_disabled_ && !any_streamed &&
                            !uses_raw_head_cb && out_corr_hidden_host == nullptr;
 
     // Warm up one eager pass before capturing graphs so df2_gemm autotunes all shapes outside graph capture.
@@ -1584,7 +1665,40 @@ bool Dfly2Drafter::draft_with_states(const QsaState* const* states, const ModelG
             prof_bb_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         }
 
-        if (more && graph_warmed_) {
+        if (trav_draw) {
+            const uint64_t base_pos = verify_pos0 >= 0 ? (uint64_t) verify_pos0
+                                                       : (uint64_t) std::max<int32_t>(0, rope_pos0);
+            prefetch_ple(anchor_tok);
+            for (int slot = 1; slot <= want_drafts; ++slot) {
+                if (more && slot >= 2 && !more(slot - 1, h_probs_ + 1)) break;
+                const Clock::time_point ts = prof_on ? Clock::now() : Clock::time_point{};
+                if (!record_slot(slot, st_last, g, sel_last, step_dev, out_corr_hidden_host, false, err,
+                                 /*do_pick=*/false)) {
+                    return false;
+                }
+                int32_t tok = 0;
+                float prob = 0.0f;
+                strata::spec::DraftDist dist;
+                if (!sample_slot_token(hc_delta_, slot, base_pos, !raw_head_logits_, tok, prob, dist, err)) {
+                    return false;
+                }
+                h_toks_[slot] = tok;
+                h_probs_[slot] = prob;
+                draft_dists_[slot - 1] = dist;
+                if (dist.status == 1 && (slot - 1) == n_draft_dists_) ++n_draft_dists_;
+                if (slot < want_drafts &&
+                    !strata::gpu::copy_async(d_toks_ + slot, h_toks_ + slot, sizeof(int32_t), cs_)) {
+                    err = "dfly2: sampled token stage copy failed";
+                    return false;
+                }
+                prefetch_ple(tok);
+                if (prof_on) {
+                    prof_slot_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - ts).count();
+                    ++prof_slots_;
+                }
+                made = slot;
+            }
+        } else if (more && graph_warmed_) {
             for (int slot = 1; slot <= want_drafts; ++slot) {
                 if (slot >= 2 && !more(slot - 1, h_probs_ + 1)) break;
                 const Clock::time_point ts = prof_on ? Clock::now() : Clock::time_point{};

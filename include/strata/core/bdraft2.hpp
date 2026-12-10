@@ -6,6 +6,7 @@
 
 #include "strata/artifact/yskn.hpp"
 #include "strata/core/shead.hpp"
+#include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/yskn.hpp"
 
 #include <memory>
@@ -73,6 +74,8 @@ public:
         float *part = nullptr, *scores = nullptr;
         int32_t* ids = nullptr;
         void* projection = nullptr;
+        const strata::kernels::Df2SelectDraw* draw = nullptr;
+        strata::spec::DraftDeviceOut* out_dists = nullptr;
     };
     // One eight-row block. Embedding rows and all other arguments are device buffers. The ring holds committed
     // context only; this block never writes it. The caller owns and sizes every workspace buffer.
@@ -110,7 +113,9 @@ public:
     // The selector projects the normalized rows, scores the selected head's candidates, and walks from anchor.
     // hp is [rows][rank], ids and values are [rows][16]; all pointers are device buffers on stream.
     void select(const float* h, int rows, const int32_t* anchor, float* hp, int32_t* ids, float* values,
-                int32_t* out, float* probabilities, void* stream);
+                int32_t* out, float* probabilities, void* stream,
+                const strata::kernels::Df2SelectDraw* draw = nullptr,
+                strata::spec::DraftDeviceOut* out_dists = nullptr);
     uint64_t bytes() const { return bytes_ + head_.bytes(); }
 
 private:

@@ -7,6 +7,7 @@
 // exactly.  Skipped (77) without a GPU.
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/draft_head.hpp"
+#include "strata/spec/traversal_verify.hpp"
 #include "../kernels/parity_device.hpp"
 
 #include <algorithm>
@@ -640,6 +641,230 @@ void test_select(void* s, bool q4) {
     report(q4 ? "select_q4" : "select_bf16", bad, worst);
 }
 
+void test_select_sampled(void* s) {
+    const int rows = 7, rank = 256, vocab = 4096;
+    std::vector<float> hp((size_t) rows * rank), unary((size_t) rows * k::kDf2TopK);
+    for (auto& v : hp) v = rnd(-0.4f, 0.4f);
+    for (auto& v : unary) v = rnd(-1.5f, 1.5f);
+    // Distinct per-row candidate IDs (matching df2_topk output contract).
+    std::vector<int32_t> tok((size_t) rows * k::kDf2TopK);
+    for (int r = 0; r < rows; ++r)
+        for (int j = 0; j < k::kDf2TopK; ++j) tok[(size_t) r * k::kDf2TopK + j] = (r * 37 + j * 13 + 5) % vocab;
+    std::vector<float> pred_w((size_t) vocab * rank), succ_w((size_t) vocab * rank);
+    for (auto& v : pred_w) v = rnd(-0.3f, 0.3f);
+    for (auto& v : succ_w) v = rnd(-0.3f, 0.3f);
+    std::vector<uint16_t> pred_cb((size_t) vocab * rank), succ_cb((size_t) vocab * rank);
+    for (size_t i = 0; i < pred_w.size(); ++i) {
+        pred_cb[i] = bf16bits(pred_w[i]);
+        succ_cb[i] = bf16bits(succ_w[i]);
+        pred_w[i] = bf16f(pred_cb[i]);
+        succ_w[i] = bf16f(succ_cb[i]);
+    }
+    const int32_t anchor = 19;
+    parity::Device dev;
+    const float *dhp = dev.upload(hp), *dunary = dev.upload(unary);
+    const int32_t* dtok = dev.upload(tok);
+    const uint16_t *dpred = dev.upload(pred_cb), *dsucc = dev.upload(succ_cb);
+    auto* danchor = dev.alloc<int32_t>(1);
+    parity::copy_in(danchor, &anchor, 1);
+    auto* dout_tok = dev.alloc<int32_t>(rows);
+    auto* dout_prob = dev.alloc<float>(rows);
+    auto* ddraw = dev.alloc<k::Df2SelectDraw>(1);
+    auto* ddists = dev.alloc<strata::spec::DraftDeviceOut>(rows);
+
+    // 1. Greedy parity: active == 0 with draw/out_dists must match null draw/out_dists bit-for-bit.
+    k::df2_select(dhp, dunary, dtok, dpred, dsucc, rank, rows, danchor, dout_tok, dout_prob, s, false);
+    parity::sync();
+    std::vector<int32_t> g_tok_ref(rows), g_tok(rows);
+    std::vector<float> g_prob_ref(rows), g_prob(rows);
+    parity::copy_out(g_tok_ref.data(), dout_tok, rows);
+    parity::copy_out(g_prob_ref.data(), dout_prob, rows);
+
+    k::SamplerParams gsp;
+    gsp.greedy = true;
+    const k::Df2SelectDraw gdraw = k::make_df2_select_draw(gsp, 100, vocab, true);
+    parity::copy_in(ddraw, &gdraw, 1);
+    k::df2_select(dhp, dunary, dtok, dpred, dsucc, rank, rows, danchor, dout_tok, dout_prob, s, false, ddraw, ddists);
+    parity::sync();
+    parity::copy_out(g_tok.data(), dout_tok, rows);
+    parity::copy_out(g_prob.data(), dout_prob, rows);
+    std::vector<strata::spec::DraftDeviceOut> h_dists(rows);
+    parity::copy_out(h_dists.data(), ddists, rows);
+    int64_t g_bad = g_tok != g_tok_ref ? 1 : 0;
+    for (int i = 0; i < rows; ++i) {
+        uint32_t ba = 0, bb = 0;
+        std::memcpy(&ba, &g_prob[(size_t) i], sizeof(uint32_t));
+        std::memcpy(&bb, &g_prob_ref[(size_t) i], sizeof(uint32_t));
+        if (ba != bb) ++g_bad;
+        if (h_dists[(size_t) i].status != 0) ++g_bad;
+    }
+    report("select_sampled_greedy", g_bad, (double) g_bad);
+
+    // Helper: compute exact temperature-1 selector confidence for a realized chain `out_tok`.
+    auto check_sampled = [&](const char* label, const k::SamplerParams& sp, uint64_t base_pos,
+                             std::vector<int32_t>& out_tok, std::vector<strata::spec::DraftDist>& out_dist) {
+        const k::Df2SelectDraw draw = k::make_df2_select_draw(sp, base_pos, vocab, true);
+        parity::copy_in(ddraw, &draw, 1);
+        k::df2_select(dhp, dunary, dtok, dpred, dsucc, rank, rows, danchor, dout_tok, dout_prob, s, false, ddraw,
+                      ddists);
+        parity::sync();
+        out_tok.assign(rows, -1);
+        std::vector<float> out_prob(rows, 0.0f);
+        parity::copy_out(out_tok.data(), dout_tok, rows);
+        parity::copy_out(out_prob.data(), dout_prob, rows);
+        parity::copy_out(h_dists.data(), ddists, rows);
+        out_dist.resize(rows);
+        int64_t bad = 0;
+        double worst = 0.0;
+        int prev = anchor;
+        for (int i = 0; i < rows; ++i) {
+            if (h_dists[(size_t) i].q_is_fp64 != 0) ++bad;
+            strata::spec::draft_dist_from_device(h_dists[(size_t) i], out_dist[(size_t) i]);
+            if (!strata::spec::draft_dist_binds(out_dist[(size_t) i], sp.seed, base_pos + (uint64_t) i,
+                                                out_tok[(size_t) i], vocab))
+                ++bad;
+            // Verify temperature-1 selector confidence `out_prob[i]` against CPU reference on the realized `prev`.
+            float sc[k::kDf2TopK];
+            for (int j = 0; j < k::kDf2TopK; ++j) {
+                const int t = tok[(size_t) i * k::kDf2TopK + j];
+                double acc = 0.0;
+                for (int v = 0; v < rank; ++v)
+                    acc += (double) succ_w[(size_t) t * rank + v] *
+                           (pred_w[(size_t) prev * rank + v] * hp[(size_t) i * rank + v]);
+                sc[j] = unary[(size_t) i * k::kDf2TopK + j] + (float) acc;
+            }
+            int bj = 0;
+            for (int j = 1; j < k::kDf2TopK; ++j)
+                if (sc[j] > sc[bj]) bj = j;
+            double z = 0.0;
+            for (int j = 0; j < k::kDf2TopK; ++j) z += std::exp((double) sc[j] - sc[bj]);
+            const float pref = (float) (1.0 / z);
+            const double err = std::fabs((double) out_prob[(size_t) i] - pref) / std::max(1.0, (double) pref);
+            worst = std::max(worst, err);
+            if (err > 1e-4) ++bad;
+            prev = out_tok[(size_t) i];
+        }
+        report(label, bad, worst);
+    };
+
+    k::SamplerParams sp_plain;
+    sp_plain.greedy = false;
+    sp_plain.temperature = 0.8f;
+    sp_plain.top_k = 12;
+    sp_plain.top_p = 0.95f;
+    sp_plain.min_p = 0.02f;
+    sp_plain.edt = false;
+    sp_plain.seed = 20261210ULL;
+    std::vector<int32_t> s_tok_plain;
+    std::vector<strata::spec::DraftDist> s_dist_plain;
+    check_sampled("select_sampled_no_edt", sp_plain, 128, s_tok_plain, s_dist_plain);
+
+    k::SamplerParams sp_edt = sp_plain;
+    sp_edt.edt = true;
+    sp_edt.edt_min = 0.30f;
+    sp_edt.edt_max = 0.90f;
+    sp_edt.edt_kref = 8.0f;
+    sp_edt.seed = 20261211ULL;
+    std::vector<int32_t> s_tok_edt;
+    std::vector<strata::spec::DraftDist> s_dist_edt;
+    check_sampled("select_sampled_edt", sp_edt, 256, s_tok_edt, s_dist_edt);
+
+    // 2. Traversal verify bonus-row isolation using the GPU-produced DraftDist chain.
+    {
+        const int T = rows + 1;
+        std::vector<int32_t> chain((size_t) T);
+        chain[0] = anchor;
+        for (int i = 0; i < rows; ++i) chain[(size_t) i + 1] = s_tok_plain[(size_t) i];
+        std::vector<std::vector<int32_t>> r_ids((size_t) T);
+        std::vector<std::vector<float>> r_val((size_t) T);
+        std::vector<strata::spec::TargetRowView> views((size_t) T);
+        for (int i = 0; i < rows; ++i) {
+            const auto& d = s_dist_plain[(size_t) i];
+            r_ids[(size_t) i].assign(d.ids, d.ids + d.count);
+            r_val[(size_t) i].resize((size_t) d.count);
+            for (int m = 0; m < d.count; ++m) r_val[(size_t) i][(size_t) m] = (float) std::log(d.q[m]);
+            views[(size_t) i] = {r_ids[(size_t) i].data(), r_val[(size_t) i].data(), d.count};
+        }
+        const int32_t bonus_tok = vocab - 1;
+        r_ids[(size_t) rows] = {bonus_tok, bonus_tok - 1};
+        r_val[(size_t) rows] = {30.0f, -30.0f};
+        views[(size_t) rows] = {r_ids[(size_t) rows].data(), r_val[(size_t) rows].data(), 2};
+
+        std::vector<int32_t> vout((size_t) T, -1);
+        const bool ok_all = strata::spec::trav_verify_chain(chain.data(), T, s_dist_plain.data(), rows, views.data(),
+                                                            vocab, sp_plain.seed, 128, vout.data());
+        int acc = 0;
+        while (acc < T - 1 && chain[(size_t) acc + 1] == vout[(size_t) acc]) ++acc;
+        int64_t bad = (!ok_all || acc != rows || vout[(size_t) rows] != bonus_tok) ? 1 : 0;
+
+        // Disjoint target at row 0 must reject at step 0 and never leak the bonus row.
+        const int32_t rej_tok = vocab - 2;
+        r_ids[0] = {rej_tok};
+        r_val[0] = {0.0f};
+        views[0] = {r_ids[0].data(), r_val[0].data(), 1};
+        const bool ok_rej = strata::spec::trav_verify_chain(chain.data(), T, s_dist_plain.data(), rows, views.data(),
+                                                            vocab, sp_plain.seed, 128, vout.data());
+        bad += (!ok_rej || vout[0] != rej_tok) ? 1 : 0;
+        report("select_trav_bonus", bad, (double) bad);
+    }
+
+    // 3. Exact Leviathan rejection-sampling equivalence: multi-seed empirical distribution == target law P (Q != P).
+    {
+        const auto& base_q = s_dist_plain[0];
+        // Build a 5-token target support overlapping base_q plus one out-of-support token.
+        std::vector<int32_t> p_ids;
+        for (int m = 0; m < std::min(base_q.count, 4); ++m) p_ids.push_back(base_q.ids[m]);
+        int32_t extra = vocab - 3;
+        while (std::find(p_ids.begin(), p_ids.end(), extra) != p_ids.end()) --extra;
+        p_ids.push_back(extra);
+        const int np = (int) p_ids.size();
+        std::vector<float> p_logits(np);
+        for (int m = 0; m < np; ++m) p_logits[(size_t) m] = 0.6f - 0.55f * (float) m;
+        // Exact target probabilities P.
+        std::vector<double> p_exact(np, 0.0);
+        double mx = p_logits[0], sum = 0.0;
+        for (float v : p_logits) mx = std::max(mx, (double) v);
+        for (int m = 0; m < np; ++m) { p_exact[(size_t) m] = std::exp((double) p_logits[(size_t) m] - mx); sum += p_exact[(size_t) m]; }
+        for (double& v : p_exact) v /= sum;
+
+        std::vector<float> q_logits((size_t) base_q.count);
+        for (int m = 0; m < base_q.count; ++m) q_logits[(size_t) m] = (float) std::log(base_q.q[m]);
+        const int32_t b_id[1] = {vocab - 1};
+        const float b_val[1] = {0.0f};
+        const strata::spec::TargetRowView views[2] = {{p_ids.data(), p_logits.data(), np}, {b_id, b_val, 1}};
+        std::vector<int64_t> counts(np, 0);
+        const int N = 4000;
+        int64_t bad = 0;
+        for (int trial = 0; trial < N; ++trial) {
+            const uint64_t seed = 100000ULL + (uint64_t) trial;
+            const uint64_t pos0 = 512ULL;
+            strata::spec::DraftDist d;
+            if (!strata::spec::draft_dist_sample_chain(base_q.ids, q_logits.data(), base_q.count, vocab, seed, pos0,
+                                                       pos0, 1, &d)) {
+                ++bad;
+                continue;
+            }
+            const int32_t chain[2] = {anchor, d.x};
+            int32_t out[2] = {-1, -1};
+            if (!strata::spec::trav_verify_chain(chain, 2, &d, 1, views, vocab, seed, pos0, out)) {
+                ++bad;
+                continue;
+            }
+            const auto it = std::find(p_ids.begin(), p_ids.end(), out[0]);
+            if (it == p_ids.end()) ++bad;
+            else ++counts[(size_t) (it - p_ids.begin())];
+        }
+        double worst = 0.0;
+        for (int m = 0; m < np; ++m) {
+            const double emp = (double) counts[(size_t) m] / (double) N;
+            const double diff = std::fabs(emp - p_exact[(size_t) m]);
+            worst = std::max(worst, diff);
+            if (diff > 0.025) ++bad;
+        }
+        report("select_trav_exact", bad, worst);
+    }
+}
+
 void test_taps(void* s) {
     const int rows = 8, hc = 4;
     const int64_t N = 2560;
@@ -696,6 +921,7 @@ int main() {
     test_shared_topk(s);
     test_select(s, false);
     test_select(s, true);
+    test_select_sampled(s);
     test_taps(s);
     std::printf("dflash2_parity: %s\n", g_failed ? "FAILED" : "all within bound");
     return g_failed ? 1 : 0;

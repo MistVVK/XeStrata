@@ -7,6 +7,7 @@
 // round-trips across draft steps.
 #pragma once
 
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/draft_head.hpp"
 #include "strata/prefill/gemm.hpp"
 
@@ -108,6 +109,16 @@ public:
     int draft_block(int slot, int32_t anchor_tok, int anchor_pos, int32_t* out_drafts, int max_drafts = -1,
                     float min_prob = 0.0f, float min_cum_prob = 0.0f);
 
+    /// Synchronize request sampling parameters for exact Traversal Verification (`temperature > 0` + coupled draft).
+    void set_draft_sampling(const strata::kernels::SamplerParams& sp, bool coupled) {
+        draft_sp_ = sp;
+        coupled_draft_ = coupled;
+        if (!coupled || sp.greedy || !(sp.temperature > 0.0f)) draft_dists_.clear();
+    }
+    const strata::spec::DraftDist* draft_dists() const { return draft_dists_.empty() ? nullptr : draft_dists_.data(); }
+    int n_draft_dists() const { return (int) draft_dists_.size(); }
+    void clear_draft_dists() { draft_dists_.clear(); }
+
     void reset_slot(int slot);
     void rollback_slot(int slot, int step_idx);
 
@@ -177,6 +188,16 @@ private:
     int32_t *part_i_ = nullptr, *tok_chain_ = nullptr, *d_step_tok_ = nullptr;
     int32_t* h_step_tok_ = nullptr;
     float* h_step_prob_ = nullptr;
+    strata::kernels::SampleCandidates* d_cand_ = nullptr;
+    strata::kernels::SampleCandidates* h_cand_ = nullptr;
+    std::vector<strata::spec::DraftDist> draft_dists_;
+    strata::kernels::SamplerParams draft_sp_ = [] {
+        strata::kernels::SamplerParams s;
+        s.greedy = true;
+        s.temperature = 0.0f;
+        return s;
+    }();
+    bool coupled_draft_ = false;
 };
 
 }  // namespace strata::core

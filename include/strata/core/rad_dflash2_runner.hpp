@@ -4,8 +4,10 @@
 // BF16 dynamic convs and selector, 2-bit asymmetric draft head with exact target vhead/i8 rescoring).
 #pragma once
 
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/draft_ring_log.hpp"
 #include "strata/core/gpu.hpp"
+#include "strata/kernels/dflash2.hpp"
 
 #include <cstdint>
 #include <string>
@@ -43,6 +45,15 @@ public:
                std::string& err);
     bool draft(int32_t anchor, int64_t position, int32_t* drafts, float* probabilities, std::string& err);
     bool epoch(int32_t value, std::string& err);
+    /// Synchronize request sampling parameters for exact Traversal Verification (`temperature > 0` + coupled draft).
+    void set_draft_sampling(const strata::kernels::SamplerParams& sp, bool coupled) {
+        draft_sp_ = sp;
+        coupled_draft_ = coupled;
+        if (!coupled || sp.greedy || !(sp.temperature > 0.0f)) n_draft_dists_ = 0;
+    }
+    const strata::spec::DraftDist* draft_dists() const { return draft_dists_; }
+    int n_draft_dists() const { return n_draft_dists_; }
+    void clear_draft_dists() { n_draft_dists_ = 0; }
 
 private:
     struct Config {
@@ -149,6 +160,19 @@ private:
     int32_t *h_pos_ = nullptr, *h_ctx_pos_ = nullptr, *h_anchor_ = nullptr, *h_epoch_ = nullptr, *h_out_ = nullptr;
     float *h_rope_ = nullptr, *h_ctx_rope_ = nullptr, *h_emb_ = nullptr, *h_prob_ = nullptr, *h_log_scales_ = nullptr;
     int8_t* h_log_q_ = nullptr;
+    strata::kernels::Df2SelectDraw* d_draw_ = nullptr;
+    strata::kernels::Df2SelectDraw* h_draw_ = nullptr;
+    strata::spec::DraftDeviceOut* d_dists_ = nullptr;
+    strata::spec::DraftDeviceOut* h_dists_ = nullptr;
+    strata::spec::DraftDist draft_dists_[strata::kernels::kDf2Rows - 1] = {};
+    int n_draft_dists_ = 0;
+    strata::kernels::SamplerParams draft_sp_ = [] {
+        strata::kernels::SamplerParams s;
+        s.greedy = true;
+        s.temperature = 0.0f;
+        return s;
+    }();
+    bool coupled_draft_ = false;
     int32_t last_epoch_ = -1;
 
     gpu::Graph* block_graph_ = nullptr;

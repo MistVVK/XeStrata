@@ -131,7 +131,8 @@ void Bdraft2Runner::release() {
     probabilities_ = nullptr;
     h_pos_ = nullptr; h_ctx_pos_ = nullptr; h_anchor_ = nullptr; h_epoch_ = nullptr; h_out_ = nullptr;
     h_rope_ = nullptr; h_ctx_rope_ = nullptr; h_emb_ = nullptr; h_prob_ = nullptr; h_log_scales_ = nullptr;
-    h_log_q_ = nullptr; last_epoch_ = -1;
+    h_log_q_ = nullptr; d_draw_ = nullptr; h_draw_ = nullptr; d_dists_ = nullptr; h_dists_ = nullptr;
+    n_draft_dists_ = 0; last_epoch_ = -1;
     block_warm_[0] = block_warm_[1] = false;
     block_graph_failed_[0] = block_graph_failed_[1] = false;
     ctx_graph_taps_ = nullptr;
@@ -244,6 +245,9 @@ bool Bdraft2Runner::load(const std::string& path, const std::string& head, Plain
         alloc(block_.gate, (size_t) B * FF); alloc(block_.up, (size_t) B * FF); alloc(block_.glu, (size_t) B * FF); alloc(block_.final, (size_t) (B - 1) * H);
         alloc(block_.hp, (size_t) (B - 1) * RANK); alloc(block_.part, (size_t) kernels::kDf2PartChunks * 8 * 32 * 130);
         alloc(block_.scores, (size_t) (B - 1) * 16); alloc(block_.ids, (size_t) (B - 1) * 16);
+        alloc(d_draw_, 1); alloc(d_dists_, B - 1);
+        block_.draw = d_draw_;
+        block_.out_dists = d_dists_;
         auto alloc_h = [&](auto*& p, size_t n) {
             using T = std::remove_pointer_t<std::decay_t<decltype(p)>>;
             if (!gpu::alloc_host(&p, n * sizeof(T))) throw std::runtime_error("bdraft2: host staging allocation failed");
@@ -252,6 +256,9 @@ bool Bdraft2Runner::load(const std::string& path, const std::string& head, Plain
         alloc_h(h_pos_, B); alloc_h(h_ctx_pos_, B); alloc_h(h_rope_, (size_t) B * 128); alloc_h(h_ctx_rope_, (size_t) B * 128);
         alloc_h(h_emb_, H); alloc_h(h_anchor_, 1); alloc_h(h_epoch_, 1); alloc_h(h_out_, B - 1);
         alloc_h(h_prob_, B - 1); alloc_h(h_log_q_, (size_t) B * H); alloc_h(h_log_scales_, (size_t) B * H / 512);
+        alloc_h(h_draw_, 1); alloc_h(h_dists_, B - 1);
+        std::memset(h_draw_, 0, sizeof(*h_draw_));
+        std::memset(h_dists_, 0, (size_t) (B - 1) * sizeof(*h_dists_));
         history_.init(H, 512, SLOTS, weights_.model().window);
         bool log_on = true;
         if (const char* e = strata::env_get("DF2_RING_LOG"); e && e[0] == '0') log_on = false;
@@ -261,6 +268,8 @@ bool Bdraft2Runner::load(const std::string& path, const std::string& head, Plain
         history_.configure(log_on, budget);
         if (!model.embed_token(weights_.model().mask_token, h_emb_) ||
             !gpu::copy_async(mask_embedding_, h_emb_, H * sizeof(float), stream_, "bdraft2 mask") ||
+            !gpu::memset_async(d_draw_, 0, sizeof(*d_draw_), stream_) ||
+            !gpu::memset_async(d_dists_, 0, (size_t) (B - 1) * sizeof(*d_dists_), stream_) ||
             !gpu::memset_async(tags_, 0xff, SLOTS * sizeof(int64_t), stream_) || !epoch(history_.epoch(), err) ||
             !gpu::stream_sync(stream_)) throw std::runtime_error("bdraft2: initial buffers");
         strata::kernels::df2_select_path_cutoff(bdraft2_path_cutoff_env());
@@ -457,13 +466,17 @@ bool Bdraft2Runner::draft(const float* taps, int rows, int64_t pos0, int32_t anc
             ctx_warm_[ci] = true;
             ctx_graph_taps_ = taps;
         }
+        const bool draw_on = coupled_draft_ && !draft_sp_.greedy && draft_sp_.temperature > 0.0f &&
+                             draft_verify_traversal_active();
+        *h_draw_ = kernels::make_df2_select_draw(draft_sp_, (uint64_t) bpos0, weights_.model().vocab, draw_on);
         const size_t q_bytes = (size_t) rows * H;
         const size_t s_bytes = (size_t) rows * (H / 512) * sizeof(float);
         if (!gpu::copy_async(h_log_q_, context_.quantized, q_bytes, stream_, "bdraft2 log") ||
             !gpu::copy_async(h_log_scales_, context_.scales, s_bytes, stream_, "bdraft2 log") ||
             !stage_positions(bpos, B, h_pos_, h_rope_, positions_, rope_, err) ||
             !gpu::copy_async(anchor_embedding_, h_emb_, H * sizeof(float), stream_, "bdraft2 anchor") ||
-            !gpu::copy_async(anchor_, h_anchor_, sizeof anchor, stream_, "bdraft2 anchor"))
+            !gpu::copy_async(anchor_, h_anchor_, sizeof anchor, stream_, "bdraft2 anchor") ||
+            !gpu::copy_async(d_draw_, h_draw_, sizeof(*h_draw_), stream_, "bdraft2 draw"))
             throw std::runtime_error("bdraft2: draft staging");
         if (block_graph_[gi] != nullptr) {
             if (!gpu::graph_launch(block_graph_[gi], stream_)) throw std::runtime_error("bdraft2: graph launch");
@@ -474,10 +487,19 @@ bool Bdraft2Runner::draft(const float* taps, int rows, int64_t pos0, int32_t anc
         }
         if (!gpu::copy_async(h_out_, out_, (B - 1) * sizeof(int32_t), stream_, "bdraft2 result") ||
             !gpu::copy_async(h_prob_, probabilities_, (B - 1) * sizeof(float), stream_, "bdraft2 result") ||
+            (draw_on && !gpu::copy_async(h_dists_, d_dists_, (size_t) (B - 1) * sizeof(*h_dists_), stream_,
+                                         "bdraft2 dists")) ||
             !gpu::stream_sync(stream_)) throw std::runtime_error("bdraft2: draft result");
         history_.commit(pos0, rows, h_log_q_, h_log_scales_);
         std::memcpy(drafts, h_out_, (B - 1) * sizeof(int32_t));
         std::memcpy(probabilities, h_prob_, (B - 1) * sizeof(float));
+        n_draft_dists_ = 0;
+        if (draw_on) {
+            for (int i = 0; i < B - 1; ++i) {
+                strata::spec::draft_dist_from_device(h_dists_[i], draft_dists_[i]);
+                if (draft_dists_[i].status == 1 && i == n_draft_dists_) ++n_draft_dists_;
+            }
+        }
         return true;
     } catch (const std::exception& e) { gpu::stream_sync(stream_); err = e.what(); return false; }
 }
@@ -552,10 +574,14 @@ bool Bdraft2Runner::draft(int32_t anchor, int64_t position, int32_t* drafts, flo
         int32_t positions[B];
         for (int i = 0; i < B; ++i) positions[i] = (int32_t) position + i;
         *h_anchor_ = anchor;
+        const bool draw_on = coupled_draft_ && !draft_sp_.greedy && draft_sp_.temperature > 0.0f &&
+                             draft_verify_traversal_active();
+        *h_draw_ = kernels::make_df2_select_draw(draft_sp_, (uint64_t) position, weights_.model().vocab, draw_on);
         if (!model_->embed_token(anchor, h_emb_) ||
             !stage_positions(positions, B, h_pos_, h_rope_, positions_, rope_, err) ||
             !gpu::copy_async(anchor_embedding_, h_emb_, H * sizeof(float), stream_, "bdraft2 anchor") ||
-            !gpu::copy_async(anchor_, h_anchor_, sizeof anchor, stream_, "bdraft2 anchor"))
+            !gpu::copy_async(anchor_, h_anchor_, sizeof anchor, stream_, "bdraft2 anchor") ||
+            !gpu::copy_async(d_draw_, h_draw_, sizeof(*h_draw_), stream_, "bdraft2 draw"))
             throw std::runtime_error("bdraft2: anchor staging");
         if (block_graph_[gi] != nullptr) {
             if (!gpu::graph_launch(block_graph_[gi], stream_)) throw std::runtime_error("bdraft2: graph launch");
@@ -566,9 +592,18 @@ bool Bdraft2Runner::draft(int32_t anchor, int64_t position, int32_t* drafts, flo
         }
         if (!gpu::copy_async(h_out_, out_, (B - 1) * sizeof(int32_t), stream_, "bdraft2 result") ||
             !gpu::copy_async(h_prob_, probabilities_, (B - 1) * sizeof(float), stream_, "bdraft2 result") ||
+            (draw_on && !gpu::copy_async(h_dists_, d_dists_, (size_t) (B - 1) * sizeof(*h_dists_), stream_,
+                                         "bdraft2 dists")) ||
             !gpu::stream_sync(stream_)) throw std::runtime_error("bdraft2: draft result");
         std::memcpy(drafts, h_out_, (B - 1) * sizeof(int32_t));
         std::memcpy(probabilities, h_prob_, (B - 1) * sizeof(float));
+        n_draft_dists_ = 0;
+        if (draw_on) {
+            for (int i = 0; i < B - 1; ++i) {
+                strata::spec::draft_dist_from_device(h_dists_[i], draft_dists_[i]);
+                if (draft_dists_[i].status == 1 && i == n_draft_dists_) ++n_draft_dists_;
+            }
+        }
         return true;
     } catch (const std::exception& e) { gpu::stream_sync(stream_); err = e.what(); return false; }
 }

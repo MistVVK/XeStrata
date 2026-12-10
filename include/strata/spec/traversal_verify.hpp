@@ -279,6 +279,10 @@ STRATA_TRAV_HD inline bool draft_dist_sample_chain(const int32_t* ids, const flo
     }
     const double u = trav_uniform(seed, base, kTravKeyDraft + (uint64_t) round);
     const int idx = draft_dist_pick(*s, u);
+    if (idx < 0 || idx >= kTravMaxK) {
+        s->status = -1;
+        return false;
+    }
     s->x = s->ids[idx];
     s->status = 1;
     if (picked_prob != nullptr) *picked_prob = (float) s->q[idx];

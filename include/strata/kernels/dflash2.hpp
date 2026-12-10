@@ -12,6 +12,8 @@
 // computed on the host (df2_rope_table_cpu) - a device FP64 kernel slows every later kernel on an Arc Alchemist.
 #pragma once
 
+#include "strata/kernels/sampler.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -99,14 +101,58 @@ void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok,
               void* stream);
 
+/// Device-resident sampling controls for `df2_select` (copied H2D per round so captured graphs stay invariant).
+/// When `active == 0` (or pointer is null), `df2_select` executes the exact bit-identical greedy walk.
+struct Df2SelectDraw {
+    uint64_t seed = 0;
+    uint64_t base_pos = 0;   ///< verify window start position (row i verifies at base_pos + i)
+    int32_t active = 0;      ///< 1 = exact traversal draw into out_dists, 0 = greedy argmax
+    int32_t top_k = 0;       ///< <= 0 or >= 16 keeps all 16 candidates
+    int32_t min_keep = 1;
+    int32_t edt = 0;         ///< 1 = fixed-reference EDT matching sampler.cpp
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float edt_min = 0.30f;
+    float edt_max = 0.80f;
+    float edt_kref = 8.0f;
+    int32_t vocab = 0;       ///< target vocabulary size (for valid token ID checks)
+    int32_t pad = 0;
+};
+
+/// Build `Df2SelectDraw` from request `SamplerParams` and verify window start `base_pos`.
+inline Df2SelectDraw make_df2_select_draw(const SamplerParams& sp, uint64_t base_pos, int64_t vocab, bool enable) {
+    Df2SelectDraw d;
+    if (!enable || sp.greedy || !(sp.temperature > 0.0f)) return d;
+    d.seed = sp.seed;
+    d.base_pos = base_pos;
+    d.active = 1;
+    d.top_k = sp.top_k;
+    d.min_keep = sp.min_keep > 0 ? sp.min_keep : 1;
+    d.edt = sp.edt ? 1 : 0;
+    d.temperature = sp.temperature;
+    d.top_p = sp.top_p;
+    d.min_p = sp.min_p;
+    d.edt_min = sp.edt_min;
+    d.edt_max = sp.edt_max;
+    d.edt_kref = sp.edt_kref;
+    d.vocab = vocab > 0 ? (int32_t) vocab : 0;
+    return d;
+}
+
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values, the pick is the argmax, prev = the pick.  Writes out_tok[i] and out_prob[i]
 /// (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.  The codebooks
 /// are bf16 rows of `rank`, or with `cb_q4` ggml Q4_0 rows in block order (rank / 32 blocks of 18 bytes a row, NOT
 /// tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot.
+/// When `draw != nullptr && out_dists != nullptr && draw->active != 0`, applies the sampler chain
+/// (top_k -> top_p -> min_p -> EDT -> temperature) to the 16 scores, samples a draft token from an independent
+/// SplitMix64 stream, writes the normalized top-K (K <= 8) distribution to `out_dists[i]`, and keeps `out_prob[i]`
+/// as the temperature-1 top-1 selector confidence for online window calibration.
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb,
                 int rank, int rows, const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream,
-                bool cb_q4 = false);
+                bool cb_q4 = false, const Df2SelectDraw* draw = nullptr,
+                strata::spec::DraftDeviceOut* out_dists = nullptr);
 
 /// The block's input rows from two embedding rows (a host-embedded target, the plain engine's): h[0] = anchor,
 /// h[1..rows-1] = mask, each of N floats.

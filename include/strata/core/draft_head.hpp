@@ -167,6 +167,13 @@ public:
                      bool head_is_full_vocab = false, const ExactIndexed& exact_indexed = {},
                      int32_t* mapped_id = nullptr, float* mapped_prob = nullptr) const;
 
+    /// Stage 1 + Stage 2 exact candidate scoring without final argmax: populates `cand_indices()[0..num_candidates())`
+    /// and `cand_logits()[0..num_candidates())` on device for downstream candidate sampling (Traversal Verification).
+    void score_candidates(const float* x, const uint8_t* head_rows, const Exact& exact, const int32_t* vocab_map,
+                          void* stream, bool head_is_full_vocab = false, const ExactIndexed& exact_indexed = {}) const;
+    const float* cand_logits() const { return cand_y_; }
+    const int32_t* cand_indices() const { return cand_; }
+
     /// Full-logits form (populates `out[0..n_rows)` with sketch scores and scatters all verified exact logits over
     /// them), for diagnostics (`XESTRATA_MTP_TOP2=1`) or callers requiring a full logit vector.
     void logits(const float* x, const uint8_t* head_rows, const Exact& exact, float* out, void* stream,
