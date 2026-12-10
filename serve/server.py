@@ -99,6 +99,7 @@ from serve import loop_guard  # noqa: E402
 from serve import debuglog  # noqa: E402
 from serve import script_guard  # noqa: E402
 from serve import context_compress  # noqa: E402
+from serve import cache_telemetry  # noqa: E402
 from serve.structured import (StructuredOutputError, answer_grammar, checked_calls, constrained_tools,  # noqa: E402
                               call_names_grammar, extract_json, prepare_format, strict_schemas, tool_grammar,
                               validated_json)
@@ -6001,6 +6002,10 @@ class Service:
         # context compression (serve/context_compress.py, BETA): opt-in deterministic tool-output compression
         self.context_compress: dict | str | None = None
         self.context_compress_counts = {"requests": 0, "compressed": 0, "chars_saved": 0, "errors": 0}
+        self.cache_inspector = cache_telemetry.CacheInspector()
+        self._last_cache_prompt: list[int] | None = None
+        self._last_cache_images: tuple | None = None
+        self._req_cache_info = threading.local()
         self._cc_tok_cache: OrderedDict[str, int] = OrderedDict()
         self._cc_tok_cache_bytes = 0
         self._cc_tok_lock = threading.Lock()
@@ -7180,6 +7185,7 @@ class Service:
                 "script_guard": dict(self.script_guard_counts, default=script_guard_name(self.script_guard)),
                 "context_compress": dict(self.context_compress_counts,
                                          default=context_compress.name(self.context_compress)),
+                "cache_inspector": self.cache_inspector.snapshot(),
                 # the image tools' weights downloading (or failed): the page waits on them and asks again once done
                 "image_aux": image_aux.every(),
                 "hardware_static":
@@ -7242,6 +7248,45 @@ class Service:
                         for name, kind, help_, value in rows) +
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
                 "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
+
+    def last_cache_info(self) -> dict | None:
+        """Classified prefix-cache outcome for the most recent finished request on this thread."""
+        return getattr(self._req_cache_info, "value", None)
+
+    def v1_capabilities(self) -> dict:
+        """GET /v1/capabilities: machine-readable endpoint and feature advertisement for clients and agent launchers."""
+        info = getattr(self.engine, "info", {}) or {}
+        ctx = self.reported_ctx()
+        endpoints = [
+            "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens",
+            "/v1/responses", "/v1/models", "/v1/capabilities", "/v1/status", "/v1/skills",
+            "/tokenize", "/detokenize", "/health", "/metrics", "/metrics/prometheus",
+        ]
+        if self.images is not None:
+            endpoints.extend(["/v1/images/generations", "/v1/images/edits", "/v1/images/upscale",
+                              "/v1/images/vectorize", "/v1/videos"])
+        if self.translation is not None:
+            endpoints.extend(["/v2/translate", "/v2/languages", "/translate"])
+        return {
+            "service": "xestrata",
+            "model": self.model,
+            "loaded": self.loaded(),
+            "max_context": ctx,
+            "max_concurrent": max(1, int(getattr(self.engine, "batch", 0) or 0)),
+            "endpoints": endpoints,
+            "features": {
+                "streaming": True,
+                "tools": True,
+                "structured_output": True,
+                "vision": self.has_vision(),
+                "logit_bias": info.get("logit_bias") == 1,
+                "thinking_budget": True,
+                "prefix_cache": bool(getattr(self.engine, "prompt_cache", 1) != 0),
+                "cache_headers": list(cache_telemetry.EXPOSE_CACHE_HEADERS),
+                "anthropic_messages": True,
+                "openai_responses": True,
+            },
+        }
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -8068,6 +8113,10 @@ class Service:
             return None
         return tid
 
+    def _thinking_closer_token(self, parser: Any, inkling: bool = False) -> int | None:
+        """Single-token thinking closer ID to suppress when thinking is pre-closed (off), or None."""
+        return cache_telemetry.think_close_token_id(self.tok, parser, self.template, inkling=inkling)
+
     def _reasoning_no_reopen_id(self, parser: Any, inkling: bool = False) -> int | None:
         """Token id to ban via per-request logit_bias after a thinking-budget wrap-up, or None."""
         info = getattr(self.engine, "info", {}) or {}
@@ -8499,9 +8548,12 @@ class Service:
                     answer_now_done = False                        # POST /v1/answer_now already applied once
                     asked_answer_now, codeblock_capped = False, False
                     reopen_ban_id: int | None = None               # reasoning_no_reopen: banned opener token after wrap
-                    if (not thinking and tools and not harmony
+                    close_ban_id: int | None = None                # thinking-off: veto stray </think> control token
+                    if (not thinking and not harmony
                             and (getattr(self.engine, "info", {}) or {}).get("logit_bias") == 1):
-                        reopen_ban_id = self._thinking_opener_token(parser, inkling)
+                        if tools or isinstance((sampling or {}).get("strata_grammar"), dict):
+                            reopen_ban_id = self._thinking_opener_token(parser, inkling)
+                        close_ban_id = self._thinking_closer_token(parser, inkling)
                     tool_ban_ids: list[int] = self._tool_call_opener_ids() if kind == "none" else []
                     for ev in opening:
                         yield "event", ev
@@ -8549,10 +8601,12 @@ class Service:
                             sg.active = sg.active or parser.state not in ("reasoning", "rcall")
                             sg.restart = False
                             smp_call, n_call = sg.sampling(smp_call, n_call, raw_ids)
-                        if reopen_ban_id is not None or tool_ban_ids:
+                        if reopen_ban_id is not None or close_ban_id is not None or tool_ban_ids:
                             merged_bias = bias_api.normalize((smp_call or {}).get("logit_bias"))
-                            if reopen_ban_id is not None:
+                            if reopen_ban_id is not None and reopen_ban_id not in merged_bias:
                                 merged_bias[reopen_ban_id] = -100.0
+                            if close_ban_id is not None and close_ban_id not in merged_bias:
+                                merged_bias[close_ban_id] = -100.0
                             for tid in tool_ban_ids:
                                 merged_bias[tid] = -100.0
                             smp_call = {**(smp_call or {}), "logit_bias": merged_bias}
@@ -9088,12 +9142,25 @@ class Service:
                                 if last.get("offloaded") is not None and routed else None
                             # #471: < len(ids) when cancelled mid-read; a refused admission read nothing (b3c633868)
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)
+                            cinfo = cache_telemetry.classify_cache_outcome(
+                                ids, last.get("reused"),
+                                prev_ids=self._last_cache_prompt,
+                                prompt_cache_enabled=getattr(self.engine, "prompt_cache", 1) != 0,
+                                image_keys=tuple(img_keys) if img_keys else None,
+                                prev_image_keys=self._last_cache_images,
+                            )
+                            self._req_cache_info.value = cinfo
+                            if not admission_rejected:
+                                self.cache_inspector.record(cinfo)
+                                self._last_cache_prompt = list(ids)
+                                self._last_cache_images = tuple(img_keys) if img_keys else None
                             self.history.append({
                                 "projection": ((sampling or {}).get("refusal_removal") is not False
                                                and (sampling or {}).get("experimental_speed_projection") is not False)
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+                                "cache_status": cinfo["status"], "cache_miss_reason": cinfo["miss_reason"],
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
@@ -11294,7 +11361,8 @@ def make_handler(svc: Service):
             asked = self.headers.get("Access-Control-Request-Headers")
             self.send_header("Access-Control-Allow-Headers",
                              asked or "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta")
-            self.send_header("Access-Control-Expose-Headers", "X-Request-Id")
+            self.send_header("Access-Control-Expose-Headers",
+                             "X-Request-Id, " + ", ".join(cache_telemetry.EXPOSE_CACHE_HEADERS))
             self.send_header("Access-Control-Max-Age", "600")
 
         def do_DELETE(self):
@@ -11724,6 +11792,9 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/capabilities":
+                if self._authorized():
+                    self._json(200, svc.v1_capabilities())
             else:
                 self._json(404, {"error": {"message": f"Invalid URL (GET {path})", "type": "invalid_request_error"}})
 
@@ -13791,7 +13862,7 @@ def make_handler(svc: Service):
                            completion_tokens=usage.get("completion_tokens"),
                            finish_reason=choice.get("finish_reason"),
                            outcome="completed")
-            self._json(200, out)
+            self._json(200, out, headers=cache_telemetry.cache_headers(svc.last_cache_info()))
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
@@ -14006,7 +14077,7 @@ def make_handler(svc: Service):
                 body = openai_collect_choices(chunks) if n > 1 else openai_collect(chunks)
                 for c in body["choices"] if legacy else ():
                     legacy_function_call(c)
-                return self._json(200, body)
+                return self._json(200, body, headers=cache_telemetry.cache_headers(svc.last_cache_info()))
             if legacy:
                 chunks = legacy_chunks(chunks)
             lines = self._openai_sse(chunks, req.get("stream_options"))
@@ -14224,7 +14295,7 @@ def make_handler(svc: Service):
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
                 except ValueError as e:                      # the engine's ERR line
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
-                return self._json(200, result)
+                return self._json(200, result, headers=cache_telemetry.cache_headers(svc.last_cache_info()))
             self._sse()
             last = time.monotonic()
 
@@ -14554,7 +14625,8 @@ def make_handler(svc: Service):
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 try:
-                    return self._json(200, anthropic_collect(events))
+                    return self._json(200, anthropic_collect(events),
+                                      headers=cache_telemetry.cache_headers(svc.last_cache_info()))
                 except StructuredOutputError as exc:
                     return self._json(502, {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
             self._sse()

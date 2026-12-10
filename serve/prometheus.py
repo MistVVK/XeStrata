@@ -177,6 +177,14 @@ def strata(m: dict, out: list, lab: str):
                         "Characters saved by context compression (BETA) (context_compress.chars_saved)."),
                        ("errors", "Context compression failures fell back fail-open (context_compress.errors).")):
         metric(f"context_compress_{key}_total", "counter", help_, ccomp.get(key))
+    cinsp = m.get("cache_inspector") or {}
+    for status, cnt in (cinsp.get("status") or {}).items():
+        metric("cache_status_total", "counter", "Requests by prefix-cache status (cache_inspector.status).",
+               cnt, f',status="{status}"')
+    for reason, cnt in (cinsp.get("miss_reasons") or {}).items():
+        metric("cache_miss_reason_total", "counter",
+               "Requests by prefix-cache miss reason (cache_inspector.miss_reasons).",
+               cnt, f',reason="{reason}"')
     metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
     metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))
     metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))
