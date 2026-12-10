@@ -739,7 +739,8 @@ class TrainJobs:
         if model_skill:
             cmd += ["--model-skill", model_skill]
         with tempfile.TemporaryFile(mode="w+b") as output:
-            proc = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT, text=True)
+            from serve import lifeline
+            proc = lifeline.popen(cmd, stdout=output, stderr=subprocess.STDOUT, text=True)
             self._proc = proc
             from serve.vram_ledger import process_start
             rec.update(pid=proc.pid, pid_start=process_start(proc.pid))
@@ -1165,8 +1166,9 @@ class TrainJobs:
             raise TrainError("the continuation state is missing")
         env = card_env(self.svc, pci)
         self._write_control(self.dir_of(rec["id"]), budget, False)
-        proc = subprocess.Popen(self.train_argv(rec, budget, resume), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, env=env)
+        from serve import lifeline
+        proc = lifeline.popen(self.train_argv(rec, budget, resume), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, env=env)
         self._proc = proc
         self._state_saved.clear()
         self._train_state = {}

@@ -133,9 +133,10 @@ class StdioTransport:
         else:
             extra["start_new_session"] = True           # its own process group, so close() ends its children too
         try:
-            self.proc = subprocess.Popen([exe, *[str(a) for a in self.cfg.get("args") or []]], stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         cwd=self.cfg.get("cwd") or None, env=env, **extra)
+            from serve import lifeline
+            self.proc = lifeline.popen([exe, *[str(a) for a in self.cfg.get("args") or []]], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       cwd=self.cfg.get("cwd") or None, env=env, **extra)
         except OSError as e:
             raise McpError(f"could not start {command!r}: {e}") from None
         self._err_reader = threading.Thread(target=self._read_stderr, daemon=True)
