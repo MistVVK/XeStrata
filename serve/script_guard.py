@@ -688,11 +688,12 @@ def _auto_sc_tc() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     return _AUTO_SC_STRICT_CACHE, _AUTO_SC_CACHE, _AUTO_TC_CACHE
 
 
-def _strip_auto_noise(text: str) -> str:
+def _strip_auto_noise(text: str, *, keep_headings: bool = False) -> str:
     s = unicodedata.normalize("NFC", text)
     s = _FENCE_RE.sub(" ", s)
     s = _INLINE_CODE_RE.sub(" ", s)
-    s = _HEADING_RE.sub(" ", s)
+    if not keep_headings:
+        s = _HEADING_RE.sub(" ", s)
     s = _URL_RE.sub(" ", s)
     return s
 
@@ -764,6 +765,7 @@ class AutoState:
         self.state = "pending"
         self.lang: str | None = None
         self.seen_ids = 0
+        self.prose_ids = 0
         self.started = False
         self._window: list[str] = []
 
@@ -777,7 +779,12 @@ class AutoState:
         self.seen_ids += 1
         if content_chunks:
             self._window.extend(content_chunks)
-        prose = _strip_auto_noise("".join(self._window))
+        raw = "".join(self._window)
+        prose = _strip_auto_noise(raw)
+        # Do not burn the prose probe budget on a leading Markdown heading before body text starts.
+        in_leading_heading = not prose.strip() and bool(_HEADING_RE.search(raw)) and not _FENCE_RE.search(raw)
+        if not in_leading_heading:
+            self.prose_ids += 1
         kana, hangul, han, han_sc_strict, han_sc, han_tc, vi = _count_scripts(prose)
         if (kana > 0 and hangul > 0) or (vi >= 1 and (kana > 0 or hangul > 0 or han > 0)):
             self.state = "off"
@@ -792,7 +799,13 @@ class AutoState:
             if han >= 4 and kana == 0 and hangul == 0 and han_sc_strict >= 1 and han_tc == 0:
                 self.lang, self.state = "zh-cn", "armed"
                 return
-        if self.seen_ids >= self.max_ids:
+        if self.prose_ids >= self.max_ids or self.seen_ids >= self.max_ids * 3:
+            if in_leading_heading:
+                prose = _strip_auto_noise(raw, keep_headings=True)
+                kana, hangul, han, han_sc_strict, han_sc, han_tc, vi = _count_scripts(prose)
+                if (kana > 0 and hangul > 0) or (vi >= 1 and (kana > 0 or hangul > 0 or han > 0)):
+                    self.state = "off"
+                    return
             if vi == 0 and kana >= 1:
                 self.lang, self.state = "ja", "armed"
             elif vi == 0 and hangul >= 1:
