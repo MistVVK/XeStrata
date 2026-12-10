@@ -86,6 +86,10 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 
 bool lend_prompt_refill_enabled();
 
+/// Whether `(layer, expert)` has a non-transient RAM copy in `source` so a temporarily borrowed VRAM slot can be
+/// refilled from RAM without disk I/O or data loss.
+bool expert_ram_backed(const class ExpertSource& source, int64_t layer, int64_t expert);
+
 /// One reserved slot and the index (layer * experts + expert) of the expert it displaced.
 using LendSlot = std::pair<int32_t, int32_t>;
 /// Keep the original per-layer slot budget. Replace only when a hotter, nonresident expert fits and has RAM backing.
@@ -168,6 +172,10 @@ public:
     bool usm_slot_mapped(int64_t slot) const;
     void collect_usm_borrow_pieces(int64_t first_slot,
                                    std::vector<std::pair<uint8_t*, uint64_t>>& out) const;
+    /// Collects contiguous device memory spans covering `[first_slot, live_slots_)` across all ExpertCache layouts:
+    /// Tier 2/3 USM elastic pieces, set_max_piece / best-effort split pieces, Tier 1 VMM, and single contiguous arenas.
+    void collect_borrow_pieces(int64_t first_slot,
+                               std::vector<std::pair<uint8_t*, uint64_t>>& out) const;
     /// Segmented, and the runtime gives an unmapped segment's VRAM back to the device, as `open` saw it with its last
     /// segment: some keep it in the process until the whole range goes (ROCm 7.1 and 7.2's HIP did; 10.1's gives it
     /// back), and then `shrink` refuses - nothing it unmaps would reach another program.
@@ -295,6 +303,7 @@ private:
     bool skip_initial_zero_ = false;      ///< set_skip_initial_zero
     bool alloc_refused_ = false;          ///< the last open()'s failure was the allocation, not the pre-check
     std::vector<void*> pieces_;           ///< the pieces after the first (base_), when allocated in pieces
+    std::vector<std::pair<int64_t, int64_t>> piece_ranges_;   ///< [lo, hi) slot ranges per piece in alloc_pieces
     std::vector<uint64_t> size_off_;      ///< in pieces: each slot's offset by size (off_ holds the addresses)
     int64_t last_piece_first_ = 0;
     void release_segmented();
