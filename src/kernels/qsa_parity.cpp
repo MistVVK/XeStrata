@@ -1232,6 +1232,92 @@ int main(int argc, char** argv) try {
         }
     }
 
+    // Long-context split-WG top-k parity (max_blocks >= 8192): verifies static + captured
+    // command_graph replay and multi-query random/tied scores bit-exact against qsa_block_topk_ref.
+    {
+        const int64_t max_n = 36864;
+        const int64_t max_blocks = max_n / R + 2;   // 9218 >= 8192 -> triggers launch_topk_split
+        const int64_t cap = strata::kernels::qsa_selection_width(MAXC, S);
+        Dev<float> pooled, dead, query, scores((size_t) max_blocks);
+        Dev<int32_t> ids((size_t) cap), step(strata::kernels::kStepCount);
+        pooled.put(std::vector<float>((size_t) max_blocks * IDXD, 0.0f));
+        dead.put(std::vector<float>((size_t) IDXD, 0.0f));
+        query.put(std::vector<float>((size_t) IDXN * IDXD, 0.0f));
+
+        namespace sx = sycl::ext::oneapi::experimental;
+        auto& cq = strata::core::Runtime::get().compute();
+        void* stream = &cq;
+        sx::command_graph graph(cq.get_context(), cq.get_device());
+        graph.begin_recording(cq);
+        strata::kernels::qsa_block_scores(pooled.p, dead.p, query.p, step.p, 1, max_blocks, S, scores.p, stream);
+        strata::kernels::qsa_block_topk(scores.p, step.p, 1, max_blocks, cap, S, ids.p, stream);
+        graph.end_recording(cq);
+        auto exec = graph.finalize();
+
+        const std::vector<int64_t> counts = {1, 2051, 2052, 32767, 32768, 32769, 36863, 36864};
+        for (const int64_t n : counts) {
+            const int64_t width = strata::kernels::qsa_selection_width(n, S);
+            const int64_t tail = n % R;
+            std::vector<int32_t> want;
+            want.reserve((size_t) width);
+            for (int64_t j = 0; j < width - tail; ++j) want.push_back((int32_t) j);
+            for (int64_t j = n - tail; j < n; ++j) want.push_back((int32_t) j);
+
+            std::vector<int32_t> values(strata::kernels::kStepCount);
+            strata::kernels::qsa_step_fill(values.data(), n - 1, S);
+            step.put(values);
+            strata::kernels::qsa_block_scores(pooled.p, dead.p, query.p, step.p, 1, max_blocks, S, scores.p, stream);
+            strata::kernels::qsa_block_topk(scores.p, step.p, 1, max_blocks, cap, S, ids.p, stream);
+            strata::parity::sync();
+            require("split tail static n=" + std::to_string(n), ids.get((size_t) width) == want);
+
+            cq.ext_oneapi_graph(exec);
+            strata::parity::sync();
+            require("split tail captured n=" + std::to_string(n), ids.get((size_t) width) == want);
+        }
+
+        // Multi-query random + forced-tie bit-exact parity vs qsa_block_topk_ref at max_blocks = 9218.
+        const std::vector<int64_t> nq_lens = {1024, 32767, 32768, 36863};
+        const int64_t nq = (int64_t) nq_lens.size();
+        std::vector<float> h_scores((size_t) (nq * max_blocks), 0.0f);
+        std::vector<int32_t> h_steps((size_t) (nq * strata::kernels::kStepCount), 0);
+        uint64_t rng = 0x51a7a59117c0deULL;
+        auto next_f = [&]() -> float {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            return (float) ((int32_t) (rng >> 40) - (1 << 23)) / (float) (1 << 21);
+        };
+        for (int64_t qi = 0; qi < nq; ++qi) {
+            const int64_t n = nq_lens[(size_t) qi];
+            strata::kernels::qsa_step_fill(h_steps.data() + qi * strata::kernels::kStepCount, n - 1, S);
+            const int64_t nb = n / R + 1;
+            for (int64_t b = 0; b < nb; ++b) {
+                // Inject periodic ties on query 2 so tie-quota splitting across WGs is exercised.
+                h_scores[(size_t) (qi * max_blocks + b)] = (qi == 2 && (b % 7 == 0)) ? 1.5f : next_f();
+            }
+            if (n % R != 0) h_scores[(size_t) (qi * max_blocks + n / R)] = 1e9f;
+        }
+        Dev<float> d_sc;
+        Dev<int32_t> d_st, d_got((size_t) (nq * cap)), d_ref((size_t) (nq * cap));
+        d_sc.put(h_scores);
+        d_st.put(h_steps);
+        strata::kernels::qsa_block_topk(d_sc.p, d_st.p, nq, max_blocks, cap, S, d_got.p, stream);
+        strata::kernels::qsa_block_topk_ref(d_sc.p, d_st.p, nq, max_blocks, cap, S, d_ref.p, stream);
+        strata::parity::sync();
+        const auto got = d_got.get((size_t) (nq * cap));
+        const auto ref = d_ref.get((size_t) (nq * cap));
+        bool all_exact = true;
+        for (int64_t qi = 0; qi < nq; ++qi) {
+            const int64_t width = strata::kernels::qsa_selection_width(nq_lens[(size_t) qi], S);
+            for (int64_t j = 0; j < width; ++j) {
+                if (got[(size_t) (qi * cap + j)] != ref[(size_t) (qi * cap + j)]) {
+                    all_exact = false;
+                    break;
+                }
+            }
+        }
+        require("split multi-query random+ties vs ref (max_blocks=9218)", all_exact);
+    }
+
     // ================= 5. qsa_attend on the loud-cell fixture =================
     // `ref/qsa.py` PROPERTY 8's own numbers: a key with 100 in its first dim against zeros, a value of 10
     // against 1, and q[:,0] = 1.  The logit gap is 100/sqrt(256) = 6.25, so the loud cell takes ~99% of its
