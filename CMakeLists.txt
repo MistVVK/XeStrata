@@ -2114,6 +2114,17 @@ if(STRATA_BUILD_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+  # --conversation-save async disk queue (host only): enqueue, flush, zero-I/O pending hit, supersede drop, limits
+  add_executable(conversation_disk_test src/core/conversation_disk_test.cpp src/core/conversation_disk.cpp
+                                        src/core/prefix_cache.cpp)
+  target_include_directories(conversation_disk_test PRIVATE include)
+  target_link_libraries(conversation_disk_test PRIVATE strata_platform)
+  if(STRATA_BLOSC2_INCLUDE AND STRATA_BLOSC2_LIB)
+    target_include_directories(conversation_disk_test PRIVATE ${STRATA_BLOSC2_INCLUDE})
+    target_compile_definitions(conversation_disk_test PRIVATE STRATA_HAVE_BLOSC2=1)
+    target_link_libraries(conversation_disk_test PRIVATE ${STRATA_BLOSC2_LIB})
+  endif()
+  add_test(NAME conversation_disk_test COMMAND conversation_disk_test)
   # SAVE's opt-in reclaim (--session-save-reclaim, upstream 73ed39ae): which host caches go, in which order, and that
   # the RAM check runs again after each step
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)

@@ -210,6 +210,8 @@ struct SharedOptionFields {
     int* conversation_save_checkpoints = nullptr;
     int64_t* conversation_save_mib = nullptr;
     int64_t* conversation_save_hours = nullptr;
+    int64_t* conversation_save_queue_mib = nullptr;
+    int64_t* conversation_save_min_tokens = nullptr;
     int64_t* session_min_free_mib = nullptr;
     int64_t* memory_limit_mib = nullptr;
     int64_t* ram_reserve_mib = nullptr;
@@ -749,7 +751,8 @@ int parse_conversation_option(const std::string& a, Next&& next, const SharedOpt
     if (a != "--conversation-cache-mib" && a != "--conversation-cache-slots" &&
         a != "--conversation-cache-min-free-mib" && a != "--conversation-cache-min-tokens" &&
         a != "--conversation-save-checkpoints" && a != "--conversation-save-mib" &&
-        a != "--conversation-save-hours" && a != "--session-min-free-mib" &&
+        a != "--conversation-save-hours" && a != "--conversation-save-queue-mib" &&
+        a != "--conversation-save-min-tokens" && a != "--session-min-free-mib" &&
         a != "--conversation-cache-park-gain" && a != "--memory-limit-mib" && a != "--ram-reserve-mib")
         return 0;
     int64_t parsed = 0;
@@ -757,7 +760,8 @@ int parse_conversation_option(const std::string& a, Next&& next, const SharedOpt
         const std::string value = next(a.c_str());
         const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
         const int64_t limit = a == "--conversation-cache-slots" || a == "--conversation-save-checkpoints" ||
-                                      a == "--conversation-cache-min-tokens" || a == "--conversation-cache-park-gain"
+                                      a == "--conversation-cache-min-tokens" ||
+                                      a == "--conversation-save-min-tokens" || a == "--conversation-cache-park-gain"
                                   ? INT32_MAX
                               : a == "--conversation-save-hours" ? INT64_MAX / 3600
                                                                  : INT64_MAX / (int64_t{1024} * 1024);
@@ -775,6 +779,8 @@ int parse_conversation_option(const std::string& a, Next&& next, const SharedOpt
     else if (a == "--conversation-save-checkpoints" && f.conversation_save_checkpoints) *f.conversation_save_checkpoints = (int) parsed;
     else if (a == "--conversation-save-mib" && f.conversation_save_mib) *f.conversation_save_mib = parsed;
     else if (a == "--conversation-save-hours" && f.conversation_save_hours) *f.conversation_save_hours = parsed;
+    else if (a == "--conversation-save-queue-mib" && f.conversation_save_queue_mib) *f.conversation_save_queue_mib = parsed;
+    else if (a == "--conversation-save-min-tokens" && f.conversation_save_min_tokens) *f.conversation_save_min_tokens = parsed;
     else if (a == "--session-min-free-mib" && f.session_min_free_mib) *f.session_min_free_mib = parsed;
     else if (a == "--memory-limit-mib" && f.memory_limit_mib) *f.memory_limit_mib = parsed;
     else if (a == "--ram-reserve-mib" && f.ram_reserve_mib) *f.ram_reserve_mib = parsed;

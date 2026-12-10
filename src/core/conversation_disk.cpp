@@ -4,6 +4,7 @@
 #include "conversation_checked.hpp"
 #include "strata/core/prefix_cache.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/platform/thread_name.hpp"
 
 #ifdef STRATA_HAVE_BLOSC2
 #include <blosc2.h>
@@ -93,18 +94,10 @@ private:
     uint64_t total_ = 0;
 };
 
-#ifdef STRATA_HAVE_BLOSC2
-#if defined(_WIN32)
-// A thread Windows starts takes the process's CPU Sets, not its creator's selection (SessionLoopScratch's pin), so
-// c-blosc2's threads already have every CPU.
-struct WideAffinity {
-    WideAffinity() {}
-};
-
-int16_t blosc2_threads() { return (int16_t) std::clamp((int) std::thread::hardware_concurrency(), 1, 256); }
-#else
+#if !defined(_WIN32)
 // The CPUs the process may use, taken before main: the serve loop pins its own thread to one core
-// (SessionLoopScratch), and c-blosc2's threads, started from that thread, would all inherit that one core.
+// (SessionLoopScratch), and threads spawned from that thread (c-blosc2 or the background disk writer) would
+// otherwise inherit that single core.
 struct StartAffinity {
     cpu_set_t set;
     bool ok;
@@ -115,7 +108,29 @@ struct StartAffinity {
 };
 const StartAffinity g_start_affinity;
 
-// While c-blosc2 runs, the calling thread (and the threads it starts) may use those CPUs; then its pin comes back.
+void restore_start_affinity() noexcept {
+    if (g_start_affinity.ok)
+        pthread_setaffinity_np(pthread_self(), sizeof g_start_affinity.set, &g_start_affinity.set);
+}
+#else
+void restore_start_affinity() noexcept {}
+#endif
+
+#ifdef STRATA_HAVE_BLOSC2
+#if defined(_WIN32)
+// A thread Windows starts takes the process's CPU Sets, not its creator's selection (SessionLoopScratch's pin), so
+// c-blosc2's threads already have every CPU.
+struct WideAffinity {
+    WideAffinity() {}
+};
+
+int16_t blosc2_threads(bool background = false) {
+    const int n = std::clamp((int) std::thread::hardware_concurrency(), 1, 256);
+    return (int16_t) (background ? std::clamp(n / 4, 1, 4) : n);
+}
+#else
+// While c-blosc2 runs synchronously, the calling thread (and the threads it starts) may use those CPUs; then its pin
+// comes back.
 class WideAffinity {
 public:
     WideAffinity() {
@@ -131,10 +146,12 @@ private:
     bool restore_ = false;
 };
 
-// Every CPU the process may use: the expert pool is idle while a conversation is written or read.
-int16_t blosc2_threads() {
+// Every CPU the process may use during synchronous save/load; capped to 1..4 on the background writer thread so
+// compression does not contend with the active CPU expert pool.
+int16_t blosc2_threads(bool background = false) {
     const int n = g_start_affinity.ok ? CPU_COUNT(&g_start_affinity.set) : (int) std::thread::hardware_concurrency();
-    return (int16_t) std::clamp(n, 1, 256);
+    const int all = std::clamp(n, 1, 256);
+    return (int16_t) (background ? std::clamp(all / 4, 1, 4) : all);
 }
 #endif
 
@@ -153,13 +170,14 @@ void blosc2_once() {
 
 // One chunk of a compressed part, as both engines' files store it: ZSTD at level 1 after a byte shuffle by the
 // element size (`c` is that size's context).  The compressed size, or -1.
-int compress_chunk(Blosc2Context& c, const uint8_t* src, size_t len, int typesize, std::vector<uint8_t>& packed) {
+int compress_chunk(Blosc2Context& c, const uint8_t* src, size_t len, int typesize, std::vector<uint8_t>& packed,
+                   bool background = false) {
     if (c.ctx == nullptr) {
         blosc2_cparams cp = BLOSC2_CPARAMS_DEFAULTS;   // its one filter is the byte shuffle
         cp.compcode = BLOSC_ZSTD;
         cp.clevel = 1;
         cp.typesize = typesize;
-        cp.nthreads = blosc2_threads();
+        cp.nthreads = blosc2_threads(background);
         c.ctx = blosc2_create_cctx(cp);
     }
     packed.resize(len + BLOSC2_MAX_OVERHEAD);
@@ -306,6 +324,7 @@ struct Writer {
     Hash hash;
     bool ok = true;
     bool compress = false;
+    bool background = false;
     std::vector<uint8_t> stage, packed;   // a chunk gathered from a buffer's segments, and its compressed form
 #ifdef STRATA_HAVE_BLOSC2
     Blosc2Context cctx[5];                // by element size
@@ -351,7 +370,7 @@ struct Writer {
     }
     void chunk(const uint8_t* src, size_t len, int typesize) {
 #ifdef STRATA_HAVE_BLOSC2
-        const int n = compress_chunk(cctx[typesize], src, len, typesize, packed);
+        const int n = compress_chunk(cctx[typesize], src, len, typesize, packed, background);
         if (n <= 0) {
             ok = false;
             return;
@@ -521,17 +540,19 @@ bool conversation_disk_can_compress() {
 #endif
 }
 
-bool conversation_compress(const void* src, size_t n, int typesize, std::vector<uint8_t>& out) {
+bool conversation_compress(const void* src, size_t n, int typesize, std::vector<uint8_t>& out, bool background) {
     out.clear();
 #ifdef STRATA_HAVE_BLOSC2
     if (typesize != 1 && typesize != 2 && typesize != 4) return false;
     blosc2_once();
-    const WideAffinity wide;
+    std::optional<WideAffinity> wide;
+    if (!background) wide.emplace();
     thread_local Blosc2Context cctx[5];   // by element size
     std::vector<uint8_t> packed;
     for (size_t at = 0; at < n; at += kChunk) {
         const size_t len = std::min(kChunk, n - at);
-        const int k = compress_chunk(cctx[typesize], static_cast<const uint8_t*>(src) + at, len, typesize, packed);
+        const int k = compress_chunk(cctx[typesize], static_cast<const uint8_t*>(src) + at, len, typesize, packed,
+                                     background);
         if (k <= 0) return false;
         const uint64_t bytes = (uint64_t) k;
         const auto* b = reinterpret_cast<const uint8_t*>(&bytes);
@@ -540,7 +561,7 @@ bool conversation_compress(const void* src, size_t n, int typesize, std::vector<
     }
     return true;
 #else
-    (void) src; (void) n; (void) typesize;
+    (void) src; (void) n; (void) typesize; (void) background;
     return false;
 #endif
 }
@@ -594,9 +615,73 @@ std::string conversation_file_identity(const std::string& path) {
     return out + "}";
 }
 
-bool ConversationDisk::open(ConversationDiskOptions options, std::string& error) {
-    enabled_ = false;
+ConversationDisk::~ConversationDisk() { close(); }
+
+void ConversationDisk::close() {
+    flush();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    if (writer_.joinable()) writer_.join();
+    std::lock_guard<std::mutex> lk(mu_);
+    enabled_.store(false, std::memory_order_release);
     entries_.clear();
+    queue_.clear();
+    in_flight_.reset();
+    finished_paths_.clear();
+    queued_bytes_ = 0;
+    folder_bytes_ = 0;
+    stats_ = {};
+    stop_ = false;
+}
+
+size_t ConversationDisk::size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.size();
+}
+
+size_t ConversationDisk::folder_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return folder_bytes_;
+}
+
+uint64_t ConversationDisk::queued_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return queued_bytes_;
+}
+
+ConversationDisk::Stats ConversationDisk::stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    Stats s = stats_;
+    s.queued_bytes = queued_bytes_;
+    return s;
+}
+
+ConversationDisk::PendingMeta ConversationDisk::make_meta(uint64_t job_id, const SavedConversation& image,
+                                                          size_t max_checkpoints, size_t bytes) {
+    PendingMeta m;
+    m.job_id = job_id;
+    m.live.ids = image.live.ids;
+    m.live.imgs = image.live.imgs;
+    const auto kept = kept_checkpoints(image.checkpoints, max_checkpoints);
+    m.checkpoints.reserve(kept.size());
+    for (size_t i : kept) {
+        ConversationCheckpoint cp;
+        cp.ids = image.checkpoints[i].ids;
+        cp.imgs = image.checkpoints[i].imgs;
+        cp.used = image.checkpoints[i].used;
+        m.checkpoints.push_back(std::move(cp));
+    }
+    m.cvec = image.cvec;
+    m.loop_tag = image.loop_tag;
+    m.bytes = bytes;
+    return m;
+}
+
+bool ConversationDisk::open(ConversationDiskOptions options, std::string& error) {
+    close();
     options_ = std::move(options);
     if (!ensure_secure_cache_dir(options_.dir, error)) return false;
     std::error_code ec;
@@ -618,31 +703,34 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
         error = "compression needs c-blosc2, which this build lacks";
         return false;
     }
-    enabled_ = true;
-    expire();
-    for (const Found& found : scan(options_.dir)) {
-        DirectStreamReader reader;
-        std::string io_err;
-        if (!reader.open(found.path, io_err, /*header_only=*/true)) continue;
-        Header h;
-        const bool ok = read_header(reader, h);
-        reader.close();
-        // another model, engine or setting (kept until it expires: its own engine may still use it), or damaged
-        if (!ok || h.fingerprint != options_.fingerprint) continue;
-        Entry e;
-        e.path = found.path;
-        for (const auto& c : h.checkpoints) e.checkpoints.push_back(prefix_of(h, c));
-        e.live.ids = std::move(h.ids);
-        e.live.imgs = std::move(h.imgs);
-        e.cvec = h.cvec;
-        e.loop_tag = h.loop_tag;
-        e.payload = (size_t) h.payload;
-        entries_.push_back(std::move(e));
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        enabled_.store(true, std::memory_order_release);
+        expire_locked();
+        for (const Found& found : scan(options_.dir)) {
+            DirectStreamReader reader;
+            std::string io_err;
+            if (!reader.open(found.path, io_err, /*header_only=*/true)) continue;
+            Header h;
+            const bool ok = read_header(reader, h);
+            reader.close();
+            // another model, engine or setting (kept until it expires: its own engine may still use it), or damaged
+            if (!ok || h.fingerprint != options_.fingerprint) continue;
+            Entry e;
+            e.path = found.path;
+            for (const auto& c : h.checkpoints) e.checkpoints.push_back(prefix_of(h, c));
+            e.live.ids = std::move(h.ids);
+            e.live.imgs = std::move(h.imgs);
+            e.cvec = h.cvec;
+            e.loop_tag = h.loop_tag;
+            e.payload = (size_t) h.payload;
+            entries_.push_back(std::move(e));
+        }
     }
     return true;
 }
 
-bool ConversationDisk::remove_file(const fs::path& path) {
+bool ConversationDisk::remove_file_locked(const fs::path& path) {
     std::error_code ec;
     const bool removed = fs::remove(path, ec);
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.path == path; }),
@@ -690,8 +778,8 @@ bool conversation_folder_room(const fs::path& dir, uint64_t bytes, uint64_t min_
     return true;
 }
 
-size_t ConversationDisk::expire() {
-    if (!enabled_) return 0;
+size_t ConversationDisk::expire_locked() {
+    if (!enabled_.load(std::memory_order_acquire)) return 0;
     return conversation_folder_expire(options_.dir, options_.max_age, options_.budget, folder_bytes_,
                                       [&](const fs::path& p) {
         entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.path == p; }),
@@ -699,7 +787,23 @@ size_t ConversationDisk::expire() {
     });
 }
 
+size_t ConversationDisk::expire() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return expire_locked();
+}
+
+void ConversationDisk::touch_path_locked(const fs::path& path) {
+    auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.path == path; });
+    if (it == entries_.end()) return;
+    Entry e = std::move(*it);
+    entries_.erase(it);
+    std::error_code ec;
+    fs::last_write_time(e.path, fs::file_time_type::clock::now(), ec);
+    entries_.push_back(std::move(e));
+}
+
 void ConversationDisk::touch(size_t index) {
+    std::lock_guard<std::mutex> lk(mu_);
     Entry e = std::move(entries_.at(index));
     entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
     std::error_code ec;
@@ -707,11 +811,46 @@ void ConversationDisk::touch(size_t index) {
     entries_.push_back(std::move(e));
 }
 
-std::shared_ptr<const ConversationDiskOrigin> ConversationDisk::origin(size_t index) const {
-    const auto& path = entries_.at(index).path;
+void ConversationDisk::touch(const Match& m) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!m.queued) {
+        if (!m.path.empty()) {
+            touch_path_locked(m.path);
+        } else if (m.index < entries_.size()) {
+            const fs::path p = entries_[m.index].path;
+            touch_path_locked(p);
+        }
+        return;
+    }
+    for (const auto& [id, p] : finished_paths_) {
+        if (id == m.job_id && !p.empty()) {
+            touch_path_locked(p);
+            return;
+        }
+    }
+}
+
+std::shared_ptr<const ConversationDiskOrigin> ConversationDisk::origin_path_locked(const fs::path& path) const {
     std::error_code ec;
     const auto modified = fs::last_write_time(path, ec);
     return ec ? nullptr : std::make_shared<ConversationDiskOrigin>(ConversationDiskOrigin{path, modified});
+}
+
+std::shared_ptr<const ConversationDiskOrigin> ConversationDisk::origin(size_t index) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return origin_path_locked(entries_.at(index).path);
+}
+
+std::shared_ptr<const ConversationDiskOrigin> ConversationDisk::origin(const Match& m) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!m.queued) {
+        if (!m.path.empty()) return origin_path_locked(m.path);
+        return m.index < entries_.size() ? origin_path_locked(entries_[m.index].path) : nullptr;
+    }
+    for (const auto& [id, p] : finished_paths_) {
+        if (id == m.job_id && !p.empty()) return origin_path_locked(p);
+    }
+    return nullptr;
 }
 
 void ConversationDisk::discard_bad(const std::shared_ptr<const ConversationDiskOrigin>& origin) {
@@ -719,16 +858,44 @@ void ConversationDisk::discard_bad(const std::shared_ptr<const ConversationDiskO
     std::error_code ec;
     if (fs::last_write_time(origin->path, ec) != origin->modified || ec) return;
     const auto name = origin->path.filename().string();
-    const bool removed = remove_file(origin->path);
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        removed = remove_file_locked(origin->path);
+    }
     std::fprintf(stderr, "xestrata: non-finite logits: %s conversation checkpoint %s\n",
                  removed ? "deleted" : "dropped from the index but could not delete", name.c_str());
 }
 
-bool ConversationDisk::load(size_t index, SavedConversation& image, std::string& error) {
-    const fs::path path = entries_.at(index).path;
+size_t ConversationDisk::load_bytes(size_t index) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.at(index).payload;
+}
+
+size_t ConversationDisk::load_bytes(const Match& m) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!m.queued) {
+        if (!m.path.empty()) {
+            for (const auto& e : entries_) if (e.path == m.path) return e.payload;
+        }
+        return m.index < entries_.size() ? entries_[m.index].payload : 0;
+    }
+    // A pending queued job is moved out of RAM with 0 additional allocation.
+    for (const auto& job : queue_) if (job.meta.job_id == m.job_id) return 0;
+    if (in_flight_.has_value() && in_flight_->job_id == m.job_id) return in_flight_->bytes;
+    for (const auto& [id, p] : finished_paths_) {
+        if (id == m.job_id && !p.empty()) {
+            for (const auto& e : entries_) if (e.path == p) return e.payload;
+        }
+    }
+    return 0;
+}
+
+bool ConversationDisk::load_path_unlocked(const fs::path& path, SavedConversation& image, std::string& error) {
     auto reject = [&](const char* why) {
         error = path.filename().string() + ": " + why + " (deleted)";
-        remove_file(path);
+        std::lock_guard<std::mutex> lk(mu_);
+        remove_file_locked(path);
         return false;
     };
     DirectStreamReader reader;
@@ -776,15 +943,242 @@ bool ConversationDisk::load(size_t index, SavedConversation& image, std::string&
     if (!ok) return reject(r.why != nullptr ? r.why : "short or damaged body");
     if (r.left != 0 || !reader.at_eof()) return reject("unexpected length");
     if (r.hash.digest() != h.body_hash) return reject("checksum differs");
-    last_io_direct_ = reader.used_direct();
+    last_io_direct_.store(reader.used_direct(), std::memory_order_release);
     reader.close();
     image = std::move(out);
     return true;
 }
 
+bool ConversationDisk::load(size_t index, SavedConversation& image, std::string& error) {
+    fs::path path;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        path = entries_.at(index).path;
+    }
+    return load_path_unlocked(path, image, error);
+}
+
+bool ConversationDisk::load(const Match& m, SavedConversation& image, std::string& error) {
+    if (!m.queued) {
+        fs::path path = m.path;
+        if (path.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (m.index >= entries_.size()) {
+                error = "conversation entry no longer exists";
+                return false;
+            }
+            path = entries_[m.index].path;
+        }
+        return load_path_unlocked(path, image, error);
+    }
+    fs::path published;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+            if (it->meta.job_id == m.job_id) {
+                image = std::move(it->image);
+                const size_t bytes = it->meta.bytes;
+                queue_.erase(it);
+                queued_bytes_ = queued_bytes_ >= bytes ? queued_bytes_ - bytes : 0;
+                stats_.queued_bytes = queued_bytes_;
+                cv_.notify_all();
+                return true;
+            }
+        }
+        if (in_flight_.has_value() && in_flight_->job_id == m.job_id) {
+            cv_.wait(lk, [&] { return !in_flight_.has_value() || in_flight_->job_id != m.job_id; });
+        }
+        for (const auto& [id, p] : finished_paths_) {
+            if (id == m.job_id && !p.empty()) {
+                published = p;
+                break;
+            }
+        }
+    }
+    if (published.empty()) {
+        error = "queued conversation is no longer available";
+        return false;
+    }
+    return load_path_unlocked(published, image, error);
+}
+
+bool ConversationDisk::can_enqueue(size_t est_bytes, int64_t tokens, std::string* why) const {
+    if (!enabled_.load(std::memory_order_acquire)) return false;
+    if (options_.min_tokens > 0 && tokens < options_.min_tokens) {
+        if (why) *why = "shorter than conversation-save-min-tokens";
+        return false;
+    }
+    if (est_bytes > options_.budget) {
+        if (why) *why = "exceeds the folder's budget";
+        return false;
+    }
+    if (options_.queue_budget > 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!conversation_queue_takes(queued_bytes_, est_bytes, options_.queue_budget)) {
+            if (why) *why = "async disk queue full";
+            return false;
+        }
+    }
+    std::string room_err;
+    if (!conversation_folder_room(options_.dir, est_bytes, options_.min_free, room_err)) {
+        if (why) *why = std::move(room_err);
+        return false;
+    }
+    return true;
+}
+
+bool ConversationDisk::enqueue(SavedConversation&& image, const char* why, std::string& error, bool flush_if_full) {
+    if (!enabled_.load(std::memory_order_acquire)) return true;
+    const int64_t tokens = (int64_t) image.live.ids.size();
+    if (options_.min_tokens > 0 && tokens < options_.min_tokens) {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++stats_.skipped_short;
+        error = "shorter than conversation-save-min-tokens (" + std::to_string(tokens) + " < " +
+                std::to_string(options_.min_tokens) + ")";
+        return false;
+    }
+    const size_t est_bytes = image.bytes();
+    if (est_bytes > options_.budget) {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++stats_.refused_budget;
+        error = "the conversation (" + std::to_string(est_bytes >> 20) + " MiB) exceeds the folder's budget";
+        return false;
+    }
+    auto run_sync = [&]() {
+        if (options_.before_async_write) options_.before_async_write();
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t written = 0;
+        const bool ok = save_impl(image, /*background=*/false, written, nullptr, error);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        size_t files = 0, fbytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (ok) ++stats_.written; else ++stats_.failed;
+            files = entries_.size();
+            fbytes = folder_bytes_;
+        }
+        if (ok && options_.on_async_done)
+            options_.on_async_done(image.live.ids.size(), why ? why : "", written, ms, files, fbytes, {});
+        return ok;
+    };
+    if (options_.queue_budget == 0) return run_sync();
+    if (!conversation_folder_room(options_.dir, est_bytes, options_.min_free, error)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++stats_.refused_volume;
+        return false;
+    }
+    bool sync_fallback = false;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        // Drop superseded or duplicate pending queue items before applying the queue cap.
+        for (auto it = queue_.begin(); it != queue_.end();) {
+            const PendingMeta& m = it->meta;
+            const ConversationCheckpoint* deepest = nullptr;
+            for (const auto& c : m.checkpoints)
+                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+            const bool same = m.cvec == image.cvec && m.loop_tag == image.loop_tag &&
+                              m.live.ids == image.live.ids && m.live.imgs == image.live.imgs;
+            const bool superseded = m.cvec == image.cvec && m.loop_tag == image.loop_tag && deepest &&
+                                    conversation_keeps_images(m.live, image.live.ids, image.live.imgs) &&
+                                    conversation_chain_holds(*deepest, image.live.ids, image.live.imgs,
+                                                             image.checkpoints);
+            if (same || superseded) {
+                queued_bytes_ = queued_bytes_ >= m.bytes ? queued_bytes_ - m.bytes : 0;
+                it = queue_.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        if (!conversation_queue_takes(queued_bytes_, est_bytes, options_.queue_budget)) {
+            if (!flush_if_full) {
+                ++stats_.refused_queue;
+                stats_.queued_bytes = queued_bytes_;
+                error = "async disk queue full (" + std::to_string(queued_bytes_ >> 20) + " / " +
+                        std::to_string(options_.queue_budget >> 20) + " MiB)";
+                return false;
+            }
+            cv_.wait(lk, [&] { return queue_.empty() && !in_flight_.has_value(); });
+            if (!conversation_queue_takes(queued_bytes_, est_bytes, options_.queue_budget)) sync_fallback = true;
+        }
+        if (!sync_fallback) {
+            const uint64_t job_id = next_job_id_++;
+            PendingJob job;
+            job.meta = make_meta(job_id, image, options_.checkpoints, est_bytes);
+            job.image = std::move(image);
+            job.why = why ? why : "";
+            queued_bytes_ += est_bytes;
+            queue_.push_back(std::move(job));
+            ++stats_.queued;
+            stats_.queued_bytes = queued_bytes_;
+            if (!writer_.joinable() && !stop_) writer_ = std::thread([this] { writer_loop(); });
+        }
+    }
+    if (sync_fallback) return run_sync();
+    cv_.notify_one();
+    return true;
+}
+
+void ConversationDisk::flush() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return queue_.empty() && !in_flight_.has_value(); });
+}
+
+void ConversationDisk::writer_loop() {
+    strata::platform::name_this_thread("xestrata-disk");
+    restore_start_affinity();
+    for (;;) {
+        PendingJob job;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+            if (stop_ && queue_.empty()) break;
+            job = std::move(queue_.front());
+            queue_.pop_front();
+            in_flight_ = job.meta;
+        }
+        if (options_.before_async_write) options_.before_async_write();
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t written = 0;
+        fs::path published;
+        std::string err;
+        const bool ok = save_impl(job.image, /*background=*/true, written, &published, err);
+        const size_t tokens = job.meta.live.ids.size();
+        const size_t bytes = job.meta.bytes;
+        const uint64_t job_id = job.meta.job_id;
+        std::string why = std::move(job.why);
+        // Release host memory before publishing completion so flush() guarantees RAM is freed.
+        job.image = SavedConversation{};
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        size_t files = 0, fbytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            in_flight_.reset();
+            queued_bytes_ = queued_bytes_ >= bytes ? queued_bytes_ - bytes : 0;
+            stats_.queued_bytes = queued_bytes_;
+            if (ok) {
+                ++stats_.written;
+                finished_paths_.push_back({job_id, std::move(published)});
+                if (finished_paths_.size() > 64) finished_paths_.pop_front();
+            } else {
+                ++stats_.failed;
+            }
+            files = entries_.size();
+            fbytes = folder_bytes_;
+        }
+        cv_.notify_all();
+        if (options_.on_async_done)
+            options_.on_async_done(tokens, why, written, ms, files, fbytes, ok ? std::string{} : err);
+    }
+}
+
 bool ConversationDisk::save(const SavedConversation& image, size_t& written, std::string& error) {
+    return save_impl(image, /*background=*/false, written, nullptr, error);
+}
+
+bool ConversationDisk::save_impl(const SavedConversation& image, bool background, size_t& written,
+                                 fs::path* published_path, std::string& error) {
     written = 0;
-    if (!enabled_) return true;
+    if (!enabled_.load(std::memory_order_acquire)) return true;
     const auto kept = kept_checkpoints(image.checkpoints, options_.checkpoints);
     Header h;
     h.fingerprint = options_.fingerprint;
@@ -856,11 +1250,12 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     // the body's checksum is in the header: write the placeholder header, the body, then rewrite the header at 0
 #ifdef STRATA_HAVE_BLOSC2
     std::optional<WideAffinity> wide;
-    if (options_.compress) wide.emplace();
+    if (options_.compress && !background) wide.emplace();
 #endif
     Writer w;
     w.out = &dw;
     w.compress = options_.compress;
+    w.background = background;
     w.ok = dw.write(prefix_frame.data(), prefix_frame.size(), w.io_err);
     auto write_one = [&](const ConversationCheckpoint& c) {
         w.part(c.gdn.data(), c.gdn.size(), sizeof(float));   // the DeltaNet states; the rest is about 1 MiB
@@ -898,10 +1293,12 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
         dw.abort();
         return false;
     }
-    last_io_direct_ = dw.used_direct();
+    last_io_direct_.store(dw.used_direct(), std::memory_order_release);
     written = (size_t) end;
+    if (published_path != nullptr) *published_path = path;
     // #342 as the RAM cache applies it: a file whose deepest checkpoint this conversation's chain holds is the same
     // chat a turn (or a restart) back
+    std::lock_guard<std::mutex> lk(mu_);
     for (size_t i = 0; i < entries_.size();) {
         const Entry& e = entries_[i];
         const ConversationCheckpoint* deepest = nullptr;
@@ -910,7 +1307,7 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
         if (e.path != path && e.cvec == image.cvec && e.loop_tag == image.loop_tag && deepest &&
             conversation_keeps_images(e.live, image.live.ids, image.live.imgs) &&
             conversation_chain_holds(*deepest, image.live.ids, image.live.imgs, image.checkpoints)) {
-            remove_file(e.path);
+            remove_file_locked(e.path);
             continue;
         }
         ++i;
@@ -926,7 +1323,7 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     e.loop_tag = h.loop_tag;
     e.payload = payload;
     entries_.push_back(std::move(e));
-    expire();
+    expire_locked();
     return true;
 }
 
