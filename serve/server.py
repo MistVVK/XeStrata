@@ -2186,6 +2186,7 @@ class StrataEngine:
             keys += f" script_allow={sgt['allow']}" if sgt.get("allow") else ""
             keys += f" script_pending={sgt['pending']}" if sgt.get("pending") else ""
             keys += " script_code=1" if sgt.get("code") else ""
+            keys += " script_alt=1" if sgt.get("alt") else ""
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -8047,7 +8048,7 @@ class Service:
         st_ver = int(info.get("script_table") or 0)
         tver = 0
         if st_ver >= 1 and voc.n_vocab and (voc.token_chars or voc.soft):   # the engine bans and masks itself
-            tver = min(st_ver, 2)
+            tver = min(st_ver, 3)
             try:
                 table = voc.table(places.user_dir("state") / "script-tables", version=tver)
             except OSError as e:
@@ -8056,18 +8057,20 @@ class Service:
         return script_guard.Guard(voc, ids, want["allow_context"], table, table_version=tver), None
 
     def _build_auto_guard(self, lang: str, want: dict, ids) -> script_guard.Guard | None:
-        """Build a soft-only v2 Guard once `auto` resolves to a CJK language; None disables auto cleanly."""
+        """Build a soft-only v2/v3 Guard once `auto` resolves to a CJK language; None disables auto cleanly."""
         soft = script_guard.resolve_soft_bias(lang, want.get("soft_bias"))
         if soft == "off":
             return None
         info = getattr(self.engine, "info", {}) or {}
-        if int(info.get("script_table") or 0) < 2:
+        st_ver = int(info.get("script_table") or 0)
+        if st_ver < 2:
             return None
         voc = script_guard.vocab(self.tok, lang, soft, soft_only=True)
         if not voc.n_vocab or not voc.soft:
             return None
+        tver = min(st_ver, 3)
         try:
-            table = voc.table(places.user_dir("state") / "script-tables", version=2)
+            table = voc.table(places.user_dir("state") / "script-tables", version=tver)
         except OSError as e:
             print(f"[xestrata] script guard (auto): cannot write its table ({e}); skipping", flush=True)
             return None
@@ -8075,7 +8078,7 @@ class Service:
             return None
         with self.status_lock:
             self.script_guard_counts["requests"] += 1
-        return script_guard.Guard(voc, ids, want["allow_context"], table, table_version=2)
+        return script_guard.Guard(voc, ids, want["allow_context"], table, table_version=tver)
 
     def _guard_pieces(self):
         """A fresh token-text reader for the loop guard's markers (a character split across tokens whole)."""

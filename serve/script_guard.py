@@ -58,16 +58,25 @@ DEFAULT_SOFT = {lang: option_values.GUARD_SOFT_DEFAULTS.get(lang, option_values.
 SOFT_MILD_BOOST = 1.0
 SOFT_STRONG_BOOST = 0.5
 SOFT_STRONG_EN = -1.3
+SOFT_STRONG_EN_BASIC = -1.3
+SOFT_STRONG_EN_OTHER = -1.0
+SOFT_STRONG_EN_AFTER_JA_BASIC_DELTA = -0.9
+SOFT_STRONG_EN_AFTER_JA_OTHER_DELTA = -0.5
 SOFT_STRONG_HAN = -1.3
 SOFT_AUTO_FOREIGN = -1.3
 AUTO_PROBE_MAX_IDS = 24
-_EN_WORD_RE = re.compile(r" ?[A-Za-z]{2,}")
+_EN_PROSE_RE = re.compile(
+    r"""(?:[ \r\n]|\*\*|-[ ]|[“‘—–、。！？「『（【])*([A-Za-z][a-z]+(?:'[a-z]+)?)(?:[ ,.!?“”’—–]|\*\*)*"""
+)
+_JA_CTX_PUNCT = frozenset("、。！？…・，．")
 _FENCE_RE = re.compile(r"```[\s\S]*?(?:```|$)")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*(?:`|$)")
 _HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+[^\n]*(?:\n|$)")
 _URL_RE = re.compile(r"https?://\S+")
 _JA_KANJI_DIC_PATH = (Path(__file__).resolve().parents[1]
                       / "third_party" / "main" / "sudachidict" / "ja_kanji_words.txt.gz")
+_EN_BASIC_DIC_PATH = (Path(__file__).resolve().parents[1]
+                      / "third_party" / "main" / "scowl" / "en_basic_words.txt.gz")
 REWIND_MAX = 8
 BAN = -100.0
 USAGE = ('script_guard: "off", "auto", "ja", "en", "ko", "zh-cn", "zh-tw", or {"lang": one of them, "allow_context": '
@@ -142,6 +151,15 @@ def _is_kana(ch: str) -> bool:
     return (0x3041 <= o <= 0x3096) or (0x30A1 <= o <= 0x30FA) or o == 0x30FC
 
 
+def _is_hiragana(ch: str) -> bool:
+    o = ord(ch)
+    return 0x3041 <= o <= 0x3096
+
+
+def _is_ja_ctx_end(s: str) -> bool:
+    return bool(s) and (_is_hiragana(s[-1]) or s[-1] in _JA_CTX_PUNCT)
+
+
 def _is_hangul(ch: str) -> bool:
     o = ord(ch)
     return (0xAC00 <= o <= 0xD7A3) or (0x1100 <= o <= 0x11FF) or (0x3130 <= o <= 0x318F)
@@ -169,6 +187,7 @@ def _han_in_codec_range(codec: str, lo_code: int, hi_code: int) -> frozenset[str
 _SOFT_HAN_CACHE: dict[str, frozenset[str]] = {}
 _SOFT_PEN_HAN_CACHE: dict[str, frozenset[str]] = {}
 _JA_KANJI_DIC_CACHE: frozenset[str] | None = None
+_EN_BASIC_DIC_CACHE: frozenset[str] | None = None
 
 
 def _soft_han(lang: str) -> frozenset[str]:
@@ -227,6 +246,19 @@ def _ja_kanji_dic() -> frozenset[str]:
         except OSError:
             _JA_KANJI_DIC_CACHE = frozenset()
     return _JA_KANJI_DIC_CACHE
+
+
+def _en_basic_dic() -> frozenset[str]:
+    """Common lowercase English basic words/contractions extracted from SCOWL levels 10-20 (loaded once)."""
+    global _EN_BASIC_DIC_CACHE
+    if _EN_BASIC_DIC_CACHE is None:
+        try:
+            _EN_BASIC_DIC_CACHE = frozenset(
+                gzip.decompress(_EN_BASIC_DIC_PATH.read_bytes()).decode("ascii").splitlines()
+            )
+        except OSError:
+            _EN_BASIC_DIC_CACHE = frozenset()
+    return _EN_BASIC_DIC_CACHE
 
 
 def default_soft_bias(lang: str) -> str:
@@ -351,6 +383,8 @@ class Vocab:
         self.token_chars: dict[int, frozenset] = {}
         self.partial: dict[int, bytes] = {}             # the tokens that split a character: their bytes
         self.soft: dict[int, float] = {}                # soft biases outside fenced code blocks (CJK)
+        self.soft_alt: dict[int, float] = {}            # v3 extra soft deltas after ctx_tokens (ja strong*)
+        self.ctx_tokens: set[int] = set()               # v3 context-trigger tokens (hiragana / full-width punct)
         self.ticks: dict[int, bytes] = {}               # tokens containing '`' (for ``` fence tracking)
         want_soft = ((lang in SOFT_LANGS or (self.soft_only and lang == AUTO_NON_CJK))
                      and self.soft_bias != "off" and self.soft_bias in SOFT_MODES)
@@ -360,6 +394,7 @@ class Vocab:
         han_set = _soft_han(lang) if want_soft else frozenset()
         pen_han = _soft_pen_han(lang) if (want_soft and is_strong) else frozenset()
         ja_dic = _ja_kanji_dic() if (want_soft and use_dic) else frozenset()
+        en_dic = _en_basic_dic() if (want_soft and is_strong and lang == "ja") else frozenset()
         boost_val = SOFT_MILD_BOOST if self.soft_bias == "mild" else SOFT_STRONG_BOOST
         token_bytes = getattr(tok, "token_bytes", None)
         if token_bytes is not None:
@@ -387,6 +422,8 @@ class Vocab:
                         except UnicodeDecodeError:
                             s = ""
                         if s:
+                            if lang == "ja" and is_strong and _is_ja_ctx_end(s):
+                                self.ctx_tokens.add(i)
                             if pen_han and any(c in pen_han for c in s):
                                 self.soft[i] = SOFT_STRONG_HAN
                             elif lang == "ja" and len(s) >= 2 and all(_is_han(c) for c in s):
@@ -407,8 +444,18 @@ class Vocab:
                                     boosted = all(c in han_set for c in s)
                                 if boosted:
                                     self.soft[i] = boost_val
-                                elif is_strong and _EN_WORD_RE.fullmatch(s) and not s.strip().isupper():
-                                    self.soft[i] = SOFT_STRONG_EN
+                                elif is_strong:
+                                    m = _EN_PROSE_RE.fullmatch(s)
+                                    if m:
+                                        if lang == "ja":
+                                            if en_dic and m.group(1).lower() in en_dic:
+                                                self.soft[i] = SOFT_STRONG_EN_BASIC
+                                                self.soft_alt[i] = SOFT_STRONG_EN_AFTER_JA_BASIC_DELTA
+                                            else:
+                                                self.soft[i] = SOFT_STRONG_EN_OTHER
+                                                self.soft_alt[i] = SOFT_STRONG_EN_AFTER_JA_OTHER_DELTA
+                                        else:
+                                            self.soft[i] = SOFT_STRONG_EN
         self.bias = dict(self.soft) if self.soft_only else {**self.soft, **{i: BAN for i in self.token_chars}}
         self._tables: dict[int, str] = {}
         self._table_lock = threading.Lock()
@@ -417,7 +464,8 @@ class Vocab:
         """The engine's table (include/strata/core/script_guard.hpp has the format) in `folder`, written once: path."""
         if self.soft_only and (version < 2 or not self.soft):
             return ""
-        ver = 2 if (version >= 2 and self.soft) else 1
+        has_v3 = bool(self.soft_alt and self.ctx_tokens)
+        ver = 3 if (version >= 3 and has_v3) else (2 if (version >= 2 and self.soft) else 1)
         with self._table_lock:
             cached = self._tables.get(ver)
             if cached is not None:
@@ -447,6 +495,13 @@ class Vocab:
                 for val, ids in sorted(by_val.items()):
                     lines.append(f"s {val:g} " + ",".join(map(str, ids)))
                 lines += [f"q {i} {raw.hex()}" for i, raw in sorted(self.ticks.items())]
+            if ver >= 3:
+                alt_by_val: dict[float, list[int]] = defaultdict(list)
+                for i, val in sorted(self.soft_alt.items()):
+                    alt_by_val[val].append(i)
+                for val, ids in sorted(alt_by_val.items()):
+                    lines.append(f"a {val:g} " + ",".join(map(str, ids)))
+                lines.append("c " + ",".join(map(str, sorted(self.ctx_tokens))))
             text = "\n".join(lines) + "\n"
             tag = self.lang if ver == 1 else (
                 f"{self.lang}-{self.soft_bias}-soft" if self.soft_only else f"{self.lang}-{self.soft_bias}"
@@ -574,6 +629,8 @@ class Guard:
                          "allow": ",".join(f"{ord(c):x}" for c in sorted(self.seen))}
             if self.table_version >= 2 and self.voc.soft and self._in_code(reply_ids):
                 sgt["code"] = True
+            if self.table_version >= 3 and self.voc.soft_alt and reply_ids and reply_ids[-1] in self.voc.ctx_tokens:
+                sgt["alt"] = True
             out["strata_script"] = sgt
         bans = self.bias
         if self.ban_next is not None:
