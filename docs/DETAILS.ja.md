@@ -58,6 +58,8 @@ API・Web 検索・MCP・画像入力・拒否除去・手元 GGUF・省 RAM・�
 `[画像入力対応]` モデル（Qwen3.8-Flash-Next、Edge0、Inkling-2-Mini、Usuzumi-Inkling-2-Mini-A2.5B (v2)、Qwen3.8-27B、Ornith-1.5、Qwen3.6-35B-A3B、Qwen3.5-9B/2B/0.8B、SenseNova-Loop-9B）は、Web UI・端末（`/image <パス>`）・OpenAI/Anthropic API の画像ブロック経由で画像を読み取れます（CPU 専用時はテキスト限定）。
 
 - **精細さ（`--vision-detail`）**: `low` / `high` / `xhigh` から選びます（既定は文脈 128K 以上で `high`、それ以外は `low`）。Web UI や API のリクエストごとに既定以下へ下げることも可能です。
+- **Dynamic Vision Loan（`--vision dynamic`）**: 画像待機時の VRAM 消費を 0 に抑え、テキストエンジンのエキスパートキャッシュへ GPU VRAM を全量割り当てます。画像付きリクエスト時のみ RAM に複製がある末尾スロット（または分割 USM ピース）を一時借用して GPU で画像エンコードを実行し、完了直後に RAM から復元します。VRAM が不足する環境では CPU 画像エンコーダへ自動でフォールバックします。
+- **画像エンベッドとビジュアルプレフィックスの再利用**: エンコード済みの画像埋め込みをリクエスト間でキャッシュ（エンジン内ハンドルによる `SVM1` マニフェスト対応）し、会話チェックポイントを最終画像の直前・直後にも配置することで、画像差し替え時に置換前の画像プレフィックスを再計算せずに再利用します。
 
 ## 拒否の方向の除去（`--refusal-removal`）
 

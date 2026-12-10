@@ -3914,6 +3914,7 @@ ABLITERATED_FAMILIES = tuple(f for f, d in FAMILIES.items() if d.get("abliterate
 # the image encoder on the GPU (~1.2 GB at 1024 image tokens) warms up before the engine starts, so the engine
 # sizes its expert slots around it and the default reserve (700 MiB) is enough; engines before 0.1.2 need more
 VISION = {"gpu": {"max_tokens": 1024, "reserve_mib": 700},
+          "dynamic": {"max_tokens": 1024, "reserve_mib": 0},
           "cpu": {"max_tokens": 300, "reserve_mib": 700}}
 # Image detail presets: (max_tokens, min_tokens) per reader kind.  Kept identical to serve/server.py's
 # VISION_DETAIL_TIERS (checked by tools/test_vision_detail.py).
@@ -9001,7 +9002,8 @@ IMAGES_GPU_ENCODER_MIN_VRAM_GB = 23.5   # upstream 45752724 (#2406): below this 
 def images_encoder(asked: str, gpu: dict) -> str:
     """Which encoder an images answer gets: "yes" (the question's y, or --vision yes) means the GPU encoder on a card of
     24 GB and more and the CPU encoder below that (a picture then takes a few seconds, the text keeps the ~1 GB of VRAM
-    for experts).  --vision gpu is always kept (with a note on a small card); --vision cpu is kept."""
+    for experts).  --vision gpu is always kept (with a note on a small card); --vision dynamic runs the GPU encoder on
+    demand inside the engine by borrowing ExpertCache slots (0 idle VRAM, CPU fallback); --vision cpu is kept."""
     vram = gpu_expert_vram(gpu or {"vram_gb": 0.0})
     small = 0 < vram < IMAGES_GPU_ENCODER_MIN_VRAM_GB
     if asked == "gpu" and small:
@@ -10487,6 +10489,7 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
       4. Default from context: high from 128K context for both GPU and CPU readers, else low.
     """
     detail_arg = (asked_detail or "").strip().lower()
+    tier_key = "cpu" if vision == "cpu" else "gpu"
     has_existing = earlier.is_file()
     old_vis = None
     if has_existing:
@@ -10511,7 +10514,7 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
                 "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
 
     if detail_arg in VISION_DETAIL_TIERS:
-        max_tok, min_tok = VISION_DETAIL_TIERS[detail_arg][vision]
+        max_tok, min_tok = VISION_DETAIL_TIERS[detail_arg][tier_key]
         cpu_max, cpu_min = VISION_DETAIL_TIERS[detail_arg]["cpu"]
         if vision == "cpu" and detail_arg == "xhigh":
             ok(f"images detail: {detail_arg} (capped at {max_tok} tokens on the CPU, same as high)")
@@ -10522,9 +10525,9 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
 
     if has_existing:
         old_detail = old_vis.get("detail") if old_vis else None
-        same_dev = old_vis is not None and bool(old_vis.get("gpu")) == (vision == "gpu")
+        same_dev = old_vis is not None and bool(old_vis.get("gpu")) == (vision != "cpu")
         if old_detail in VISION_DETAIL_TIERS:
-            table_max, table_min = VISION_DETAIL_TIERS[old_detail][vision]
+            table_max, table_min = VISION_DETAIL_TIERS[old_detail][tier_key]
             cpu_max, cpu_min = VISION_DETAIL_TIERS[old_detail]["cpu"]
             if same_dev and old_vis is not None:
                 old_mt = _whole_int(old_vis.get("max_tokens"), 1)
@@ -10532,7 +10535,7 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
                 if (old_mt is not None and old_mt != table_max) or (old_mn is not None and old_mn != table_min):
                     edit_max = old_mt if old_mt is not None else table_max
                     edit_min = old_mn if old_mn is not None else table_min
-                    fb = old_vis.get("fallback") if vision == "gpu" else None
+                    fb = old_vis.get("fallback") if vision != "cpu" else None
                     if isinstance(fb, dict):
                         if (fb_mt := _whole_int(fb.get("max_tokens"), 1)) is not None:
                             cpu_max = fb_mt
@@ -10547,7 +10550,7 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
             return {"detail": old_detail, "max_tokens": table_max, "min_tokens": table_min,
                     "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
 
-        low_max, low_min = VISION_DETAIL_TIERS["low"][vision]
+        low_max, low_min = VISION_DETAIL_TIERS["low"][tier_key]
         cpu_max, cpu_min = VISION_DETAIL_TIERS["low"]["cpu"]
         if same_dev and old_vis is not None:
             old_mt = _whole_int(old_vis.get("max_tokens"), 1)
@@ -10557,7 +10560,7 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
                 cust_min: int | None = old_mn
                 cust_cpu_max: int = cpu_max
                 cust_cpu_min: int | None = cpu_min
-                fb = old_vis.get("fallback") if vision == "gpu" else None
+                fb = old_vis.get("fallback") if vision != "cpu" else None
                 if isinstance(fb, dict):
                     if (fb_mt := _whole_int(fb.get("max_tokens"), 1)) is not None:
                         cust_cpu_max = fb_mt
@@ -10570,7 +10573,7 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
                         "cpu_max_tokens": cust_cpu_max, "cpu_min_tokens": cust_cpu_min}
 
     detail = "high" if ctx >= VISION_HIGH_MIN_CTX else "low"
-    max_tok, min_tok = VISION_DETAIL_TIERS[detail][vision]
+    max_tok, min_tok = VISION_DETAIL_TIERS[detail][tier_key]
     cpu_max, cpu_min = VISION_DETAIL_TIERS[detail]["cpu"]
     why = f"; default for {ctx // 1024}K context" if detail == "high" else ""
     ok(f"images detail: {detail} (up to {max_tok} image tokens per picture{why})")
@@ -10618,6 +10621,8 @@ def build_vision_config(eng: Path, mmproj: Path, model_path: Path, vision: str, 
         return out
     out = {"mmproj": str(mmproj), "model": str(model_path), "exe": str(eng / VISION_EXE), "gpu": True,
            "gpu_pci": gpu["pci"], "max_tokens": budget["max_tokens"]}
+    if vision == "dynamic":
+        out["mode"] = "dynamic"
     if budget["min_tokens"] is not None:
         out["min_tokens"] = budget["min_tokens"]
     if budget["detail"] is not None:
@@ -11346,8 +11351,8 @@ def parallel_note(asked: int | None, vram_gb: float, arena_gb: float, ctx: int, 
 SETUP_KEYS = frozenset({"exe", "args", "cwd", "tokenizer", "model_name", "family", "log", "lib_dirs", "port",
                         "gpu_pci", "draft_vocab", "ple_io", "vision", "custom"})
 SPLIT_KEYS = frozenset({"split_pci", "layer_split"})
-SETUP_VISION = frozenset({"exe", "mmproj", "model", "gpu", "gpu_pci", "max_tokens", "min_tokens", "detail", "threads",
-                          "onednn", "fallback"})
+SETUP_VISION = frozenset({"exe", "mmproj", "model", "gpu", "gpu_pci", "mode", "max_tokens", "min_tokens", "detail",
+                          "threads", "onednn", "fallback"})
 
 
 def keep_old_names(cfg: dict, old_path: Path | None) -> None:
@@ -11799,6 +11804,7 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         vision = "none" if asked == "no" else images_encoder(asked, gpu)
     if has_vision and not on_cpu:
         ok("images: " + {"none": "off", "gpu": "on (encoder on the GPU, the CPU encoder as fallback)",
+                         "dynamic": "on (dynamic GPU loan, 0 idle VRAM, CPU encoder as fallback)",
                          "cpu": "on (encoder on the CPU)"}[vision])
     # the context: up to the model's trained length, recommended by the smallest card's memory as for
     # Qwen3.8-Flash-Next; past it by rope scaling where the model's rotation takes it (the 384K and 512K steps too)
@@ -12160,6 +12166,12 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         ok(f"drafting: {drafting}")
     if vision != "none":   # the GPU encoder warms up before the engine, which then sizes itself around it
         args += ["--vision"]
+        if vision == "dynamic" and mmproj is not None:
+            args += ["--vision-mmproj", str(mmproj)]
+            if vis_budget and vis_budget.get("max_tokens"):
+                args += ["--vision-max-tokens", str(vis_budget["max_tokens"])]
+            if vis_budget and vis_budget.get("min_tokens") is not None:
+                args += ["--vision-min-tokens", str(vis_budget["min_tokens"])]
     if a.vram_reserve_mib is not None:
         if vision == "gpu" and a.vram_reserve_mib < VISION[vision]["reserve_mib"]:
             need_mib = vision_vram_mib(vis_budget["max_tokens"]) if vis_budget else VISION_VRAM_BASE_MIB
@@ -12167,7 +12179,7 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
                  f"setup keeps {VISION[vision]['reserve_mib']} MiB free beside it; kept as you chose (it may run out "
                  "of VRAM when it reads a picture)")
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
-    elif vision != "none":
+    elif vision != "none" and VISION[vision]["reserve_mib"] > 0:
         args += ["--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
     args += ram_reserve_args(a)
     # --kv: the KV cache's precision, as far as the model's engine path takes it
@@ -12370,13 +12382,15 @@ OPTIONS = [
     _option("vision", "Read pictures too (screenshots, photos, scanned pages; a 0.9 GB download)",
             "let the model read images (on by default where the model can; yes = the reader for this card: the CPU "
             "under 24 GB of VRAM, the GPU from 24 GB; gpu = the encoder on the GPU, the CPU encoder taking over when "
-            "it cannot start; cpu = on the CPU only; no = text only)",
+            "it cannot start; dynamic = GPU encoder run on demand inside the engine by borrowing expert cache slots "
+            "(0 idle VRAM, CPU fallback); cpu = on the CPU only; no = text only)",
             choices=[["yes", "On: the reader for this GPU (on the GPU from 24 GB of VRAM, else on the CPU)"],
                      ["gpu", "On, the reader on the GPU (the CPU when it cannot start there)"],
+                     ["dynamic", "On, dynamic GPU loan (0 idle VRAM; borrows expert cache on demand, CPU fallback)"],
                      ["cpu", "On, the reader on the CPU"],
                      ["no", "Off: text only"]],
             default="yes", when=["vision"], question="Do you want images?",
-            cli={"choices": ["yes", "no", "none", "gpu", "cpu"]}),
+            cli={"choices": ["yes", "no", "none", "gpu", "dynamic", "cpu"]}),
     _option("vision-detail", "Image detail (higher reads small text and scanned pages better, uses more VRAM and "
             "context)",
             "image detail preset: low (up to 1024 tokens on GPU, 300 on CPU), high (up to 4096 on GPU, 1024 on CPU), "
@@ -13167,7 +13181,9 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
                                            vision, ctx or vram_ctx([gpu]), CONF / f"xestrata-{tag.lower()}.json")
         warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     if vision != "none":
-        args += ["--vision", "--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
+        args += ["--vision"]
+        if VISION[vision]["reserve_mib"] > 0:
+            args += ["--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
     if a.vram_reserve_mib is not None:
         if "--vram-reserve-mib" in args:
             i = args.index("--vram-reserve-mib") + 1
@@ -13213,6 +13229,12 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
         size, sha = file_pin(fam["mmproj_hf"] + fam["mmproj"])
         verify_sync_file(mmproj, size, sha)
         assert vis_budget is not None
+        if vision == "dynamic":
+            args += ["--vision-mmproj", str(mmproj)]
+            if vis_budget.get("max_tokens"):
+                args += ["--vision-max-tokens", str(vis_budget["max_tokens"])]
+            if vis_budget.get("min_tokens") is not None:
+                args += ["--vision-min-tokens", str(vis_budget["min_tokens"])]
         cfg["vision"] = build_vision_config(eng, mmproj, native, vision, gpu, vis_budget)
     else:
         if getattr(a, "vision_tokens", None) is not None:
@@ -13257,6 +13279,7 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         asked = ask_option("vision", a.yes)
         vision = "none" if asked == "no" else images_encoder(asked, gpu)
     ok("images: " + {"none": "off", "gpu": "on (encoder on the GPU, the CPU encoder as fallback)",
+                     "dynamic": "on (dynamic GPU loan, 0 idle VRAM, CPU encoder as fallback)",
                      "cpu": "on (encoder on the CPU)"}[vision])
     tag = model.lower()
     vis_budget = None
@@ -13323,7 +13346,15 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         else:
             args.append(tok)
     if vision != "none" and "--vision" not in args:
-        args += ["--vision", "--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
+        args += ["--vision"]
+        if vision == "dynamic" and mmproj.exists():
+            args += ["--vision-mmproj", str(mmproj)]
+            if vis_budget and vis_budget.get("max_tokens"):
+                args += ["--vision-max-tokens", str(vis_budget["max_tokens"])]
+            if vis_budget and vis_budget.get("min_tokens") is not None:
+                args += ["--vision-min-tokens", str(vis_budget["min_tokens"])]
+        elif VISION[vision]["reserve_mib"] > 0:
+            args += ["--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
     if cvec_path is not None and cvec_key is not None:
         append_refusal_cvec_args(args, cvec_path, cvec_key)
     fetch_twindex(Path(a.data_folder), fam.get("twindex"))
@@ -14226,6 +14257,7 @@ def main() -> int:
         asked = ask_option("vision", a.yes)
         vision = "none" if asked == "no" else images_encoder(asked, gpu)
     ok("images: " + {"none": "off", "gpu": "on (encoder on the GPU, the CPU encoder as fallback)",
+                     "dynamic": "on (dynamic GPU loan, 0 idle VRAM, CPU encoder as fallback)",
                      "cpu": "on (encoder on the CPU)"}[vision])
     vis_budget = None
     if vision != "none":
@@ -14603,7 +14635,15 @@ def main() -> int:
                 where = f"the {carve:.0f} GB BIOS carve-out" if carve else "the shared memory"
                 ok(f"expert cache: sized from {where}, not from the RAM (the GTT pool is the RAM)")
     if vision != "none":
-        args += ["--vision", "--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
+        args += ["--vision"]
+        if vision == "dynamic":
+            args += ["--vision-mmproj", str(mmproj)]
+            if vis_budget and vis_budget.get("max_tokens"):
+                args += ["--vision-max-tokens", str(vis_budget["max_tokens"])]
+            if vis_budget and vis_budget.get("min_tokens") is not None:
+                args += ["--vision-min-tokens", str(vis_budget["min_tokens"])]
+        elif VISION[vision]["reserve_mib"] > 0:
+            args += ["--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
     if a.vram_reserve_mib is not None:                 # #493: VRAM left free for other programs (only when given)
         if "--vram-reserve-mib" in args:
             i = args.index("--vram-reserve-mib") + 1

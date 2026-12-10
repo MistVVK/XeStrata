@@ -211,9 +211,10 @@ To install a `contrib-llvm` package directly on Ubuntu 26.04 or Fedora 44 / 45, 
 
 - **The model and its size:** see [Choosing a model](../README.md#choosing-a-model).
 - **The context:** how much text it keeps in mind at once. It suggests one for your GPU.
-- **Images:** whether it should also read pictures. Detail is chosen with `--vision-detail low|high|xhigh` (defaults to
-  `high` from 128K context and `low` below; the Web UI and API can lower detail per image below the model's default;
-  see [details](DETAILS.md#images)).
+- **Images:** whether it should also read pictures (`--vision yes|gpu|dynamic|cpu|no`). `--vision dynamic` keeps idle
+  vision VRAM at 0 by borrowing expert-cache tail slots on demand and falling back to CPU when VRAM cannot fit. Detail
+  is chosen with `--vision-detail low|high|xhigh` (defaults to `high` from 128K context and `low` below; the Web UI and
+  API can lower detail per image below the model's default; see [details](DETAILS.md#images)).
 - **Image models:** which image-generation models to install: three models by default (about 60 GB total), `none` for
   none ([Image generation](IMAGE.md)).
 - **Translation model:** `auto` by default (PLaMo 3 Translate 2B or 0.8B based on RAM), `no` for none

@@ -320,6 +320,7 @@
   "setup.vision-tokens.label": "每张图片最多转换成的图像 token 数（越多越能读清小字，也越慢）",
   "setup.vision-tokens.takes": "图像 token 数，1 或以上",
   "setup.vision.choice.cpu": "开，在 CPU 上读取",
+  "setup.vision.choice.dynamic": "开，动态 GPU 借用（空闲时 0 VRAM；按需借用专家缓存，不支持时回退 CPU）",
   "setup.vision.choice.gpu": "开，在 GPU 上读取（无法在 GPU 上启动时用 CPU）",
   "setup.vision.choice.no": "关：仅文本",
   "setup.vision.choice.yes": "开：适合这块 GPU 的读取方式（VRAM 24 GB 及以上时在 GPU 上，否则在 CPU 上）",

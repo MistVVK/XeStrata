@@ -70,6 +70,13 @@ Ornith-1.5, Qwen3.6-35B-A3B, Qwen3.5-9B/2B/0.8B, SenseNova-Loop-9B) accept image
 
 - **Vision detail (`--vision-detail`):** choose `low`, `high`, or `xhigh` (defaults to `high` at 128K+ context, `low`
   below). Web UI and API requests can lower detail per image below the model's default.
+- **Dynamic Vision Loan (`--vision dynamic`):** keeps vision VRAM at 0 while idle so the text engine can devote all
+  available VRAM to its expert cache. When a request includes images, the engine temporarily borrows RAM-backed tail
+  slots (or split USM pieces) from the expert cache to run the GPU vision encoder and restores the displaced experts
+  from RAM immediately afterward, falling back to the CPU vision encoder when VRAM cannot fit.
+- **Image embedding and visual prefix reuse:** encoded image embeddings are cached across requests (including in-engine
+  handles for `SVM1` manifests), and conversation checkpoints are placed before and after the final image so replacing
+  an image reuses the prefix of earlier images without re-prefilling them.
 
 ## Refusal-direction removal (`--refusal-removal`)
 

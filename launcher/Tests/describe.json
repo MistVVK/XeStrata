@@ -2886,6 +2886,10 @@
           "On, the reader on the GPU (the CPU when it cannot start there)"
         ],
         [
+          "dynamic",
+          "On, dynamic GPU loan (0 idle VRAM; borrows expert cache on demand, CPU fallback)"
+        ],
+        [
           "cpu",
           "On, the reader on the CPU"
         ],
