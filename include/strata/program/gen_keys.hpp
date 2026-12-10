@@ -62,6 +62,7 @@ struct GenKeyFields {
     std::string* script_allow = nullptr;
     std::string* script_pending = nullptr;
     bool* script_code = nullptr;
+    bool* script_alt = nullptr;
     int* cvec_int = nullptr;              ///< generate's int
     bool* cvec_bool = nullptr;            ///< plain's bool
     int* aux_cpus_deferred = nullptr;     ///< generate: 0|1 for the request (-1 = the start-up value)
@@ -142,6 +143,7 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
             else if (key == "script_allow" && f.script_allow) *f.script_allow = val;
             else if (key == "script_pending" && f.script_pending) *f.script_pending = val;
             else if (key == "script_code" && f.script_code) *f.script_code = std::strtol(v, nullptr, 10) != 0;
+            else if (key == "script_alt" && f.script_alt) *f.script_alt = std::strtol(v, nullptr, 10) != 0;
             else if (key == "cvec") {
                 const long on = std::strtol(v, nullptr, 10);
                 if (f.cvec_int) *f.cvec_int = (int) on;

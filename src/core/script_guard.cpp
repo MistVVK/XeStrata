@@ -24,8 +24,11 @@ struct ScriptTable {
     std::unordered_map<std::string, std::vector<std::pair<uint32_t, std::vector<int32_t>>>> after;
     std::vector<float> bans;                                         // n_vocab: -inf at every k token
     std::vector<float> bans_soft;                                    // n_vocab: bans + soft biases (when soft non-empty)
-    std::vector<std::pair<int32_t, float>> soft;                     // s (v2): soft logit biases outside code blocks
-    std::unordered_map<int32_t, std::string> ticks;                  // q (v2): tokens whose bytes contain '`'
+    std::vector<float> bans_soft_alt;                                // n_vocab: bans_soft + soft_alt deltas (v3)
+    std::vector<std::pair<int32_t, float>> soft;                     // s (v2+): soft logit biases outside code blocks
+    std::vector<std::pair<int32_t, float>> soft_alt;                 // a (v3): extra soft deltas after ctx_tokens
+    std::unordered_map<int32_t, std::string> ticks;                  // q (v2+): tokens whose bytes contain '`'
+    std::vector<int32_t> ctx_tokens;                                 // c (v3): sorted context-trigger token ids
 };
 
 namespace {
@@ -70,8 +73,8 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
         std::string magic;
         int vocab = 0;
         head >> magic >> version >> vocab;
-        if (magic != "xestrata-script-table" || (version != 1 && version != 2) || vocab != n_vocab) {
-            err = "script guard: " + path + " is not a table (version 1 or 2) of this vocabulary";
+        if (magic != "xestrata-script-table" || (version != 1 && version != 2 && version != 3) || vocab != n_vocab) {
+            err = "script guard: " + path + " is not a table (version 1, 2 or 3) of this vocabulary";
             return nullptr;
         }
     }
@@ -118,6 +121,22 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
             std::string bytes;
             ok = !*end && id >= 0 && id < n_vocab && hex_bytes(b, bytes) && !bytes.empty();
             if (ok) t->ticks[(int32_t) id] = std::move(bytes);
+        } else if (version >= 3 && kind == "a") {
+            const float val = std::strtof(a.c_str(), &end);
+            std::vector<int32_t> ids;
+            ok = !*end && std::isfinite(val) && list_of(b, 10, ids) && !ids.empty();
+            for (int32_t id : ids) ok = ok && id >= 0 && id < n_vocab;
+            if (ok) {
+                t->soft_alt.reserve(t->soft_alt.size() + ids.size());
+                for (int32_t id : ids) t->soft_alt.emplace_back(id, val);
+            }
+        } else if (version >= 3 && kind == "c") {
+            std::vector<int32_t> ids;
+            ok = list_of(a, 10, ids) && !ids.empty();
+            for (int32_t id : ids) ok = ok && id >= 0 && id < n_vocab;
+            if (ok) {
+                t->ctx_tokens.insert(t->ctx_tokens.end(), ids.begin(), ids.end());
+            }
         } else {
             ok = false;
         }
@@ -126,10 +145,20 @@ std::unique_ptr<ScriptTable> read_table(const std::string& path, int n_vocab, st
             return nullptr;
         }
     }
+    if (!t->ctx_tokens.empty()) {
+        std::sort(t->ctx_tokens.begin(), t->ctx_tokens.end());
+        t->ctx_tokens.erase(std::unique(t->ctx_tokens.begin(), t->ctx_tokens.end()), t->ctx_tokens.end());
+    }
     if (!t->soft.empty()) {
         t->bans_soft = t->bans;
         for (const auto& [id, val] : t->soft) {
             if (std::isfinite(t->bans_soft[(size_t) id])) t->bans_soft[(size_t) id] += val;
+        }
+    }
+    if (!t->soft_alt.empty() && !t->ctx_tokens.empty()) {
+        t->bans_soft_alt = t->bans_soft.empty() ? t->bans : t->bans_soft;
+        for (const auto& [id, val] : t->soft_alt) {
+            if (std::isfinite(t->bans_soft_alt[(size_t) id])) t->bans_soft_alt[(size_t) id] += val;
         }
     }
     return t;
@@ -163,9 +192,10 @@ const ScriptTable* table_at(const std::string& path, int n_vocab, std::string& e
 }  // namespace
 
 bool ScriptGuard::start(const std::string& path, const std::string& allow, const std::string& pending, int n_vocab,
-                        std::string& err, bool in_code) {
+                        std::string& err, bool in_code, bool in_alt) {
     table_ = nullptr;
     in_code_ = in_code;
+    in_alt_ = in_alt;
     code_toggled_ = false;
     tick_run_ = 0;
     words_ = (n_vocab + 31) / 32;
@@ -185,17 +215,29 @@ bool ScriptGuard::has_soft_bias() const {
     return table_ != nullptr && !table_->soft.empty();
 }
 
+bool ScriptGuard::has_alt_soft_bias() const {
+    return table_ != nullptr && !table_->soft_alt.empty() && !table_->ctx_tokens.empty();
+}
+
 bool ScriptGuard::consume_code_toggle() {
     const bool t = code_toggled_;
     code_toggled_ = false;
     return t;
 }
 
-void ScriptGuard::apply_bans(std::vector<float>& bias, int n_vocab) const {
-    if (!table_) return;
+void ScriptGuard::apply_bans(std::vector<float>& bias, int n_vocab, std::vector<float>* alt_bias) const {
+    if (!table_) {
+        if (alt_bias != nullptr) alt_bias->clear();
+        return;
+    }
     const bool want_soft = !in_code_ && !table_->soft.empty();
+    const bool want_alt = alt_bias != nullptr && !in_code_ && has_alt_soft_bias();
     if (bias.empty() && allow_.empty()) {
         bias = want_soft ? table_->bans_soft : table_->bans;
+        if (alt_bias != nullptr) {
+            if (want_alt) *alt_bias = table_->bans_soft_alt;
+            else alt_bias->clear();
+        }
         return;
     }
     if (bias.empty()) bias.assign((size_t) n_vocab, 0.0f);
@@ -211,6 +253,53 @@ void ScriptGuard::apply_bans(std::vector<float>& bias, int n_vocab) const {
         });
         if (!held) bias[(size_t) id] = ban;
     }
+    if (alt_bias != nullptr) {
+        if (want_alt) {
+            *alt_bias = bias;
+            for (const auto& [id, val] : table_->soft_alt) {
+                if (std::isfinite((*alt_bias)[(size_t) id])) (*alt_bias)[(size_t) id] += val;
+            }
+        } else {
+            alt_bias->clear();
+        }
+    }
+}
+
+uint64_t ScriptGuard::alt_mask_single() const {
+    return (!in_code_ && in_alt_ && has_alt_soft_bias()) ? 1ull : 0ull;
+}
+
+uint64_t ScriptGuard::alt_mask(const int32_t* window, int T) const {
+    if (!table_ || !has_alt_soft_bias() || T <= 0) return 0ull;
+    const int n = std::min(T, 64);
+    const bool track_code = !table_->ticks.empty();
+    bool code = in_code_;
+    int run = tick_run_;
+    bool alt = in_alt_;
+    uint64_t mask = 0ull;
+    for (int t = 0; t < n; ++t) {
+        if (t > 0 && window != nullptr) {
+            const int32_t tok = window[t];
+            alt = std::binary_search(table_->ctx_tokens.begin(), table_->ctx_tokens.end(), tok);
+            if (track_code) {
+                const auto it = table_->ticks.find(tok);
+                if (it == table_->ticks.end()) {
+                    run = 0;
+                } else {
+                    for (const char c : it->second) {
+                        if (c == '`') {
+                            ++run;
+                            if (run == 3) code = !code;
+                        } else {
+                            run = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if (!code && alt) mask |= (1ull << t);
+    }
+    return mask;
 }
 
 std::string ScriptGuard::step(const std::string& pending, int32_t token) const {
@@ -258,9 +347,13 @@ bool ScriptGuard::fill(const int32_t* window, int T, uint32_t* rows, bool and_in
 void ScriptGuard::commit(const int32_t* kept, int n) {
     if (!table_) return;
     const bool before = in_code_;
-    const bool track_code = !table_->soft.empty() && !table_->ticks.empty();
+    const bool track_code = (!table_->soft.empty() || !table_->soft_alt.empty()) && !table_->ticks.empty();
+    const bool track_alt = !table_->ctx_tokens.empty();
     for (int i = 0; i < n; ++i) {
         pending_ = step(pending_, kept[i]);
+        if (track_alt) {
+            in_alt_ = std::binary_search(table_->ctx_tokens.begin(), table_->ctx_tokens.end(), kept[i]);
+        }
         if (!track_code) continue;
         const auto it = table_->ticks.find(kept[i]);
         if (it == table_->ticks.end()) {

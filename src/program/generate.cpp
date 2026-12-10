@@ -12015,7 +12015,7 @@ int main(int argc, char** argv) {
                     .add("igc_workaround", igc_workaround)
                     .add("svm_workaround", svm.empty() ? "none" : svm)
                     .add("grammar", strata::core::grammar_built() && (o.batch == 0 || o.batch_groups <= 1) ? 1 : 0)
-                    .add("script_table", o.batch == 0 ? 2 : 0)
+                    .add("script_table", o.batch == 0 ? 3 : 0)
                     .add("helper_pci", drive.d.remote_count > 0
                                            ? strata::core::device_info(drive.d.remote[0]->device()).pci.c_str() : "none")
                     .add("helper_mib", drive.d.remote_count > 0 ? (long long) (drive.d.remote[0]->gib() * 1024.0) : 0LL)
@@ -14235,6 +14235,7 @@ int main(int argc, char** argv) {
             // script_table=, script_allow=, script_pending=, script_code=: the script guard's (src/core/script_guard.cpp)
             std::string req_script, req_script_allow, req_script_pending;
             bool req_script_code = false;
+            bool req_script_alt = false;
             const auto& la_req = strata::kernels::flash_loop::adapter();
             int req_loop_passes = la_req.loaded() ? la_req.num_passes : 0;
             float req_loop_cd_omega = la_req.loaded() ? la_req.cd_omega : o.loop_cd_omega;
@@ -14280,6 +14281,7 @@ int main(int argc, char** argv) {
                 kf.logit_bias = &req_bias_text; kf.logit_bias_present = &req_bias_present;
                 kf.script_table = &req_script; kf.script_allow = &req_script_allow; kf.script_pending = &req_script_pending;
                 kf.script_code = &req_script_code;
+                kf.script_alt = &req_script_alt;
                 kf.cvec_int = &req_cvec; kf.aux_cpus_deferred = &req_aux_cpus;
                 kf.pcie_frac = &req_pcie_frac; kf.pcie_set = &req_pcie_set; kf.pcie_float = true;
                 kf.spec_min_p = &req_spec_min_p; kf.minp_rule = &req_minp_rule; kf.spec_float = true;
@@ -14318,14 +14320,16 @@ int main(int argc, char** argv) {
             static strata::core::ScriptGuard script;   // one request at a time (not with --batch), as the grammar
             script.stop();
             std::vector<float> req_user_bias;
+            std::vector<float> req_bias_alt;
             if (!req_script.empty()) {
                 if (o.batch > 0) { std::printf("ERR script_table: continuous batching is not supported\n"); continue; }
-                if (!script.start(req_script, req_script_allow, req_script_pending, (int) n_vocab, err, req_script_code)) {
+                if (!script.start(req_script, req_script_allow, req_script_pending, (int) n_vocab, err,
+                                  req_script_code, req_script_alt)) {
                     std::printf("ERR %s\n", err.c_str());
                     continue;
                 }
                 req_user_bias = req_bias;
-                script.apply_bans(req_bias, (int) n_vocab);
+                script.apply_bans(req_bias, (int) n_vocab, &req_bias_alt);
                 grammar_rows.resize((size_t) win_rows * (size_t) script.words());
             }
             strata::core::NoRepeatNgram no_repeat;
@@ -14336,8 +14340,12 @@ int main(int argc, char** argv) {
             auto refresh_script_bias = [&]() -> bool {
                 if (!script.consume_code_toggle()) return true;
                 req_bias = req_user_bias;
-                script.apply_bans(req_bias, (int) n_vocab);
-                return ver.set_logit_bias(req_bias, err) && (!pipe || ver_b.set_logit_bias(req_bias, err));
+                script.apply_bans(req_bias, (int) n_vocab, &req_bias_alt);
+                const uint64_t am = script.alt_mask_single();
+                ver.set_logit_bias_alt_mask(am);
+                if (pipe) ver_b.set_logit_bias_alt_mask(am);
+                return ver.set_logit_bias(req_bias, err) && ver.set_logit_bias_alt(req_bias_alt, err) &&
+                       (!pipe || (ver_b.set_logit_bias(req_bias, err) && ver_b.set_logit_bias_alt(req_bias_alt, err)));
             };
             std::vector<int64_t> ids;
             std::string pe;
@@ -15634,7 +15642,10 @@ int main(int argc, char** argv) {
                 strata::program::phase_after_tokens(req_ps, ids.data(), (size_t) n);
             req_sp = strata::program::resolve_phase_sampling(req_base_sp, req_ps, cur_phase, !req_grammar.empty(),
                                                              hist_n);
-            if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err)) ||
+            ver.set_logit_bias_alt_mask(script.alt_mask_single());
+            if (pipe) ver_b.set_logit_bias_alt_mask(script.alt_mask_single());
+            if (!ver.set_logit_bias(req_bias, err) || !ver.set_logit_bias_alt(req_bias_alt, err) ||
+                (pipe && (!ver_b.set_logit_bias(req_bias, err) || !ver_b.set_logit_bias_alt(req_bias_alt, err))) ||
                 !ver.set_allowed(nullptr, 0, err) ||   // a grammar's masks are set window by window
                 !ver.set_route_prior(req_route_prior, err) || (pipe && !ver_b.set_route_prior(req_route_prior, err))) {
                 std::printf("ERR %s\n", err.c_str());
@@ -16512,6 +16523,7 @@ int main(int argc, char** argv) {
                     if (A.finished && !A.s1) {
                         if (chain_kind == 1 && !B.ready) ++pl_late;   // stage 0 idles until the chain has B
                         if (ajob) a_gap(1);   // --adapt-async: stage 1 is idle until this launch
+                        if (script.has_alt_soft_bias()) V1(A).set_logit_bias_alt_mask(script.alt_mask(A.tok, A.T));
                         if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
                         A.s1 = true;
                         A.t_back = ms_now();
@@ -16988,7 +17000,10 @@ int main(int argc, char** argv) {
                 // row t samples only what the grammar allows after the window's drafts 1..t; the script guard takes
                 // out what would complete a banned character the rows are in the middle of (most windows: none)
                 bool masked = grammar.active();
-                if (script.active()) masked = script.fill(window.data(), T, grammar_rows.data(), masked) || masked;
+                if (script.active()) {
+                    masked = script.fill(window.data(), T, grammar_rows.data(), masked) || masked;
+                    if (script.has_alt_soft_bias()) ver.set_logit_bias_alt_mask(script.alt_mask(window.data(), T));
+                }
                 if (no_repeat.active()) masked = no_repeat.fill(window.data(), T, grammar_rows.data(), masked) || masked;
                 if (masked || script.active() || no_repeat.active()) {
                     if (!ver.set_allowed(masked ? grammar_rows.data() : nullptr, T, err)) {

@@ -1784,7 +1784,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 .add("igc_workaround", igc.empty() ? "none" : igc.c_str())
                 .add("svm_workaround", svm.empty() ? "none" : svm)
                 .add("grammar", strata::core::grammar_built() ? 1 : 0)
-                .add("script_table", 2)
+                .add("script_table", 3)
                 .add("cvec", cvecs.summary)
                 .add("vision_dynamic", vision_dyn_ready ? 1 : 0)
                 .add("media_cache", opt.vision ? 1 : 0);
@@ -2288,6 +2288,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         std::vector<int32_t> req_allowed;
         std::string req_grammar, req_bias_text, req_script, req_script_allow, req_script_pending;
         bool req_script_code = false;
+        bool req_script_alt = false;
         bool req_bias = false;
         double req_spec_min_p = -1.0, req_pcie_frac = -1.0;
         std::string req_draft;   // draft=mtp|dflash2|off: this request's drafter (both kept: else the learned choice)
@@ -2349,6 +2350,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             kf.logit_bias = &req_bias_text; kf.logit_bias_present = &req_bias;
             kf.script_table = &req_script; kf.script_allow = &req_script_allow; kf.script_pending = &req_script_pending;
             kf.script_code = &req_script_code;
+            kf.script_alt = &req_script_alt;
             kf.cvec_bool = &req_cvec; kf.aux_cpus_immediate = true;
             kf.pcie_frac = &req_pcie_frac; kf.spec_min_p = &req_spec_min_p;
             kf.draft = &req_draft;
@@ -2495,14 +2497,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         static strata::core::ScriptGuard script;   // one request at a time, as the grammar
         script.stop();
         std::vector<float> user_bias;
+        std::vector<float> bias_alt;
         if (!req_script.empty()) {
-            if (!script.start(req_script, req_script_allow, req_script_pending, (int) V, cerr, req_script_code)) {
+            if (!script.start(req_script, req_script_allow, req_script_pending, (int) V, cerr,
+                              req_script_code, req_script_alt)) {
                 std::printf("ERR %s\n", cerr.c_str());
                 std::fflush(stdout);
                 continue;
             }
             user_bias = bias;
-            script.apply_bans(bias, (int) V);
+            script.apply_bans(bias, (int) V, &bias_alt);
             grammar_row.resize(std::max(grammar_row.size(), (size_t) script.words()));
         }
         strata::core::NoRepeatNgram no_repeat;
@@ -2514,10 +2518,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         auto refresh_script_bias = [&](std::string& e) -> bool {
             if (!script.consume_code_toggle()) return true;
             bias = user_bias;
-            script.apply_bans(bias, (int) V);
-            return model.set_logit_bias(bias, e);
+            script.apply_bans(bias, (int) V, &bias_alt);
+            model.set_logit_bias_alt_mask(script.alt_mask_single());
+            return model.set_logit_bias(bias, e) && model.set_logit_bias_alt(bias_alt, e);
         };
-        if (!model.set_logit_bias(bias, cerr) || !model.set_allowed(nullptr, cerr) || !model.set_history(nullptr, 0, cerr)) {
+        model.set_logit_bias_alt_mask(script.alt_mask_single());
+        if (!model.set_logit_bias(bias, cerr) || !model.set_logit_bias_alt(bias_alt, cerr) ||
+            !model.set_allowed(nullptr, cerr) || !model.set_history(nullptr, 0, cerr)) {
             std::printf("ERR %s\n", cerr.c_str());
             std::fflush(stdout);
             continue;
@@ -2562,7 +2569,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     grammar.stop();
                 }
             }
-            if (script.active()) masked = script.fill(&fed, 1, grammar_row.data(), masked) || masked;
+            if (script.active()) {
+                masked = script.fill(&fed, 1, grammar_row.data(), masked) || masked;
+                if (script.has_alt_soft_bias()) model.set_logit_bias_alt_mask(script.alt_mask(&fed, 1));
+            }
             if (no_repeat.active()) masked = no_repeat.fill_after_history(grammar_row.data(), masked) || masked;
             return model.set_allowed(masked ? grammar_row.data() : nullptr, cerr);
         };
@@ -3455,7 +3465,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         model.set_phase_grammar(false);
                     }
                 }
-                if (script.active()) masked = script.fill(win, T, script_rows.data(), masked) || masked;
+                if (script.active()) {
+                    masked = script.fill(win, T, script_rows.data(), masked) || masked;
+                    if (script.has_alt_soft_bias()) model.set_logit_bias_alt_mask(script.alt_mask(win, T));
+                }
                 return model.set_allowed_rows(masked ? script_rows.data() : nullptr, T, e);
             });
         int64_t reply_ck = (int64_t) live.size();   // --reply-checkpoint-every: where the last one was taken
