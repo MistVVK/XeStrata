@@ -88,6 +88,11 @@ void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, co
                         uint16_t* k_scratch, uint16_t* v_scratch, void* stream,
                         const uint16_t* k_sink = nullptr, const uint16_t* v_sink = nullptr);
 
+/// Re-populate BF16 attention-sink rows for pos in [0, min(upto, kKvSinkTokens)) from an i4r/i6r pool
+/// (used after snapshot restore so sink buffers never hold stale rows from a previous conversation).
+void kv_i4r_refresh_sink(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, const int32_t* page_table,
+                         int64_t upto, const QsaShapes& s, uint16_t* k_sink, uint16_t* v_sink, void* stream);
+
 /// Single-pass fused Q/K RMSNorm + NeoX RoPE + signed Sylvester FWHT + i4r/i6r KV quantization store (F3, W0-2).
 /// Promotes Q/K/V inputs to FP32 immediately on load and executes RMSNorm, RoPE, FWHT, and 16-candidate MSE KV
 /// quantization in FP32 registers without intermediate narrowing; only `q_out` converts on final store if narrow.

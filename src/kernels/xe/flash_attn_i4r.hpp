@@ -1020,7 +1020,7 @@ bool launch_jm(sycl::queue& q, const FlashAttnArgs& a) {
 template<int D>
 bool run(sycl::queue& q, const FlashAttnArgs& a, int p, bool ptx_ok) {
     if (!a.out_f32 || a.lse != nullptr || a.pools.k_i4r == nullptr || a.pools.v_i4r == nullptr ||
-        !kv_i4r_bits_ok(a.pools.i4r_bits))
+        a.pools.k_sink != nullptr || a.pools.v_sink != nullptr || !kv_i4r_bits_ok(a.pools.i4r_bits))
         return false;
     const int bits = a.pools.i4r_bits;
     if (p == 2 && ptx_ok) return bits == 6 ? launch_nv<D, 6>(q, a) : launch_nv<D, 4>(q, a);

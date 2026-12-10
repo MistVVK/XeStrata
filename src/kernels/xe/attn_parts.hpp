@@ -11,6 +11,7 @@
 #include "kv_i4r_parts.hpp"
 #include "kv_tcq_parts.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_sink.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 
@@ -221,6 +222,22 @@ inline h8 i4r_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
 #endif
     const sycl::vec<sycl::half, 8> v = (c * sycl::vec<sycl::half, 8>(sycl::half(0.5f))) * sycl::vec<sycl::half, 8>(sc);
     return v.template as<h8>();
+}
+
+template<int HD>
+inline h8 i4r_or_sink_row8(const uint8_t* pool, int bits, const uint16_t* sink, int64_t pos, int64_t kv_head,
+                           int64_t n_kv, int64_t row, int dd) {
+    if (kv_is_sink_pos(pos) && sink != nullptr) {
+        const uint16_t* sp = sink + kv_sink_row_offset(pos, kv_head, n_kv, HD) + dd;
+        h8 r;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float f = sycl::bit_cast<float>(static_cast<uint32_t>(sp[e]) << 16);
+            r[e] = sycl::bit_cast<uint16_t>(sycl::half(f));
+        }
+        return r;
+    }
+    return i4r_row8<HD>(pool, bits, row, dd);
 }
 
 // ... a whole block of 32 of a Q4_0 row into dst (4 x 8 values): one scale and 16 bytes read for 32 values

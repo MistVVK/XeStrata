@@ -568,6 +568,40 @@ void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, co
     finish(stream, e, "kv_gather_i4r_step");
 }
 
+void kv_i4r_refresh_sink(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, const int32_t* page_table,
+                         int64_t upto, const QsaShapes& s, uint16_t* k_sink, uint16_t* v_sink, void* stream) {
+    if (!k_sink || !v_sink || !k_i4r || !v_i4r || upto <= 0) return;
+    if (!kv_i4r_hd_ok(s.head_dim) || !kv_i4r_bits_ok(bits) || s.n_head_kv <= 0 || s.page_size <= 0)
+        throw core::DeviceError("kv_i4r_refresh_sink: unsupported geometry or bits");
+    const int64_t n_pos = upto < kKvSinkTokens ? upto : kKvSinkTokens;
+    const int kv_heads = (int) s.n_head_kv;
+    const int head_dim = (int) s.head_dim;
+    const int page_size = (int) s.page_size;
+    const int row_b = i4r::row_bytes(head_dim, bits);
+    const int64_t total = n_pos * (int64_t) kv_heads * (int64_t) head_dim;
+    constexpr int WG = 256;
+    const size_t global = (size_t) ((total + WG - 1) / WG) * WG;
+    const auto e = queue_for(stream).parallel_for(sycl::nd_range<1>(global, WG), [=](sycl::nd_item<1> it) {
+        const int64_t i = (int64_t) it.get_global_id(0);
+        if (i >= total) return;
+        const int d = (int) (i % head_dim);
+        const int64_t ih = i / head_dim;
+        const int h = (int) (ih % kv_heads);
+        const int64_t pos = ih / kv_heads;
+        const int64_t page = page_table != nullptr ? (int64_t) page_table[pos / page_size] : (pos / page_size);
+        const int64_t soff = kv_sink_row_offset(pos, h, kv_heads, head_dim) + d;
+        if (page < 0) {
+            k_sink[soff] = 0;
+            v_sink[soff] = 0;
+            return;
+        }
+        const int64_t row = (page * kv_heads + h) * page_size + (pos % page_size);
+        k_sink[soff] = bf16_from_f32(i4r::value(k_i4r + row * (int64_t) row_b, head_dim, bits, d));
+        v_sink[soff] = bf16_from_f32(i4r::value(v_i4r + row * (int64_t) row_b, head_dim, bits, d));
+    });
+    finish(stream, e, "kv_i4r_refresh_sink");
+}
+
 void qk_norm_rope_fwht_kv_i4r(const QkNormRopeFwhtKvI4r& a, const QsaShapes& s, void* stream) {
     if (a.n_tok < 1) return;
     if (!kv_i4r_hd_ok(s.head_dim) || s.n_head_kv <= 0 || s.page_size <= 0)

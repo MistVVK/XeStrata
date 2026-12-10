@@ -137,8 +137,8 @@
   },
   "ATTN_MERGE_PREFETCH": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:2981",
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:3018"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:3015",
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:3052"
    ]
   },
   "ATTN_TRAIN_FWD": {
@@ -2542,13 +2542,13 @@
   "PROMPT_ATTN_MMA": {
    "reads": [
     "src/kernels/prompt_attn_parity.cpp:251",
-    "src/kernels/xe/prompt_attn.cpp:556",
-    "src/kernels/xe/prompt_attn.cpp:615"
+    "src/kernels/xe/prompt_attn.cpp:557",
+    "src/kernels/xe/prompt_attn.cpp:616"
    ]
   },
   "PROMPT_ATTN_PICK": {
    "reads": [
-    "src/kernels/xe/prompt_attn.cpp:534"
+    "src/kernels/xe/prompt_attn.cpp:535"
    ]
   },
   "PROMPT_ATTN_PTX": {
@@ -2633,7 +2633,7 @@
   },
   "QSA_MIN_CHUNK": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:2711"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:2745"
    ]
   },
   "QSA_MODE": {
@@ -2644,12 +2644,12 @@
   },
   "QSA_NC": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:2703"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:2737"
    ]
   },
   "QSA_PERCELL": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:3001"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:3035"
    ]
   },
   "QSA_ROWS": {
@@ -2672,7 +2672,7 @@
   "QSA_SPLIT": {
    "reads": [
     "src/kernels/xe/qsa_decode_attn.cpp:59",
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:2707"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:2741"
    ]
   },
   "QSA_UNION": {

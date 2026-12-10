@@ -11,6 +11,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_sink.hpp"
 #include "kv_i4r_parts.hpp"
 #include "kv_tcq_parts.hpp"
 #include "hadamard_device.hpp"
@@ -253,6 +254,8 @@ inline CompactPools pack_compact_pools(const QsaAttnPools& p) {
     } else if constexpr (KV_MODE == 5) {
         c.k = p.k_i4r; c.v = p.v_i4r; c.bits = p.i4r_bits;
         c.hk = p.host.k_i4r; c.hv = p.host.v_i4r;
+        // Reuse unused scale pointer slots for optional exact BF16 attention sinks (pos 0..3).
+        c.k_scale = p.k_sink; c.v_scale = p.v_sink;
     }
     c.page_table = p.page_table;
     c.tree_mask = p.tree_mask;
@@ -295,6 +298,8 @@ STRATA_QSA_ALWAYS_INLINE float load_v1_compact(const CompactPools& c, bool use_h
         const float sc = h2f(vs[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]);
         return (float) vq[row * HD + d] * sc;
     } else if constexpr (KV_MODE == 5) {
+        if (ring >= 0 && c.v_scale != nullptr)
+            return sycl::bit_cast<float>(static_cast<uint32_t>(c.v_scale[(long long) ring * HD + d]) << 16);
         const auto* vi = static_cast<const uint8_t*>(use_host ? c.hv : c.v);
         return i4r::value(vi + row * (long long) i4r::row_bytes(HD, c.bits), HD, c.bits, d);
     } else if constexpr (KV_MODE == 4) {
@@ -323,6 +328,13 @@ STRATA_QSA_ALWAYS_INLINE void loadn_compact(const CompactPools& c, bool use_host
                                             float* out, const float* tab, int ring) {
     constexpr int N = HD / WARP;
     if constexpr (KV_MODE == 5) {
+        const uint16_t* sp = value ? c.v_scale : c.k_scale;
+        if (ring >= 0 && sp != nullptr) {
+            const uint16_t* rowp = sp + (long long) ring * HD + d0;
+#pragma unroll
+            for (int j = 0; j < N; ++j) out[j] = sycl::bit_cast<float>(static_cast<uint32_t>(rowp[j]) << 16);
+            return;
+        }
         const auto* ptr = static_cast<const uint8_t*>(use_host ? (value ? c.hv : c.hk) : (value ? c.v : c.k));
         i4r::values<N>(ptr + row * (long long) i4r::row_bytes(HD, c.bits), HD, c.bits, d0, out);
     } else if constexpr (KV_MODE == 4) {
@@ -437,7 +449,7 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
         sycl::local_accessor<sycl::float4, 1> spt(sycl::range<1>(CHUNK * GP / 4), hd);
         sycl::local_accessor<long long, 1> srow(sycl::range<1>(CHUNK), hd);     // pool row of each cell
         // KV_MODE 4, deferred coding: each cell's K row in the ring (a cell not coded yet), else -1
-        sycl::local_accessor<int, 1> sring(sycl::range<1>(KV_MODE == 4 ? CHUNK : 1), hd);
+        sycl::local_accessor<int, 1> sring(sycl::range<1>((KV_MODE == 4 || KV_MODE == 5) ? CHUNK : 1), hd);
         sycl::local_accessor<uint8_t, 1> shost(sycl::range<1>(CHUNK), hd);      // 1: the cell's row is in the host copy
         // LOOP: [0..G) running max, [G..2G) running sum, [2G..3G) rescale alpha (fused into softmax, no extra barrier
         // or per-thread run_m/run_l/acc arrays); !LOOP: [0..G) chunk max, [G..2G) chunk sum
@@ -492,9 +504,9 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
             // the cells below `coded` are trellis-coded, the rest still in the ring (kv_tcq.hpp); V's rows follow K's
             const int coded =
                 KV_MODE == 4 && cp.tc_ring != nullptr ? tcq::ring_coded(cp.tc_ring, HD, cp.tc_ring_kv) : 1 << 30;
-            const int v_ring = kTcqRing * cp.tc_ring_kv;
+            const int v_ring = KV_MODE == 4 ? kTcqRing * cp.tc_ring_kv : 0;
             const auto ring_of = [&](int c) -> int {
-                if constexpr (KV_MODE == 4) return sring[c];
+                if constexpr (KV_MODE == 4 || KV_MODE == 5) return sring[c];
                 else return -1;
             };
             // chunks first, first + n_slots, ... in turn, each folded into the running max, sum and values (online
@@ -532,10 +544,15 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                             // -FLT_MAX, weight 0) instead of being read from before the pool (upstream f3925cf)
                             if (page >= 0) r = (page * n_kv_real + kv_real) * page_size + (cell % page_size);
                         }
-                        if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kv_real, cp.tc_ring_kv);
+                        if constexpr (KV_MODE == 4) {
+                            if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kv_real, cp.tc_ring_kv);
+                        } else if constexpr (KV_MODE == 5) {
+                            if (r >= 0 && kv_is_sink_pos(cell) && cp.k_scale != nullptr && cp.v_scale != nullptr)
+                                rr = cell * n_kv_real + kv_real;
+                        }
                     }
                     srow[t] = r;
-                    if constexpr (KV_MODE == 4) sring[t] = rr;
+                    if constexpr (KV_MODE == 4 || KV_MODE == 5) sring[t] = rr;
                     shost[t] = host;
                 }
                 sycl::group_barrier(grp);
@@ -826,7 +843,7 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
         sycl::local_accessor<sycl::float4, 1> spt(sycl::range<1>((size_t) CHUNK * (QHP / 4)), hd);
         sycl::local_accessor<float, 1> sk(sycl::range<1>((size_t) KTILE * HD), hd);
         sycl::local_accessor<long long, 1> srow(sycl::range<1>(CHUNK), hd);
-        sycl::local_accessor<int, 1> sring(sycl::range<1>(KV_MODE == 4 ? CHUNK : 1), hd);
+        sycl::local_accessor<int, 1> sring(sycl::range<1>((KV_MODE == 4 || KV_MODE == 5) ? CHUNK : 1), hd);
         sycl::local_accessor<int, 1> shost(sycl::range<1>(CHUNK), hd);
         sycl::local_accessor<int, 1> snall(sycl::range<1>(QB), hd);
         sycl::local_accessor<float, 1> srm(sycl::range<1>(QH), hd);
@@ -876,9 +893,9 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                 const int coded = KV_MODE == 4 && cp.tc_ring != nullptr
                                       ? tcq::ring_coded(cp.tc_ring, HD, cp.tc_ring_kv)
                                       : 1 << 30;
-                const int v_ring = kTcqRing * cp.tc_ring_kv;
+                const int v_ring = KV_MODE == 4 ? kTcqRing * cp.tc_ring_kv : 0;
                 const auto ring_of = [&](int c) -> int {
-                    if constexpr (KV_MODE == 4) return sring[c];
+                    if constexpr (KV_MODE == 4 || KV_MODE == 5) return sring[c];
                     else return -1;
                 };
                 float run_acc[QHP];
@@ -904,10 +921,15 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                                 const long long page = (long long) cp.page_table[cell / page_size];
                                 if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
                             }
-                            if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kvh, cp.tc_ring_kv);
+                            if constexpr (KV_MODE == 4) {
+                                if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kvh, cp.tc_ring_kv);
+                            } else if constexpr (KV_MODE == 5) {
+                                if (r >= 0 && kv_is_sink_pos(cell) && cp.k_scale != nullptr && cp.v_scale != nullptr)
+                                    rr = cell * n_kv_heads + kvh;
+                            }
                         }
                         srow[t] = r;
-                        if constexpr (KV_MODE == 4) sring[t] = rr;
+                        if constexpr (KV_MODE == 4 || KV_MODE == 5) sring[t] = rr;
                         shost[t] = host;
                     }
                     sycl::group_barrier(grp);
@@ -1604,8 +1626,15 @@ inline sycl::vec<uint32_t, 4> load_kv8_h16(const QsaAttnPools& p, bool value, lo
         return out;
     } else if constexpr (KV_MODE == 5) {
         float vals[8];
-        const int bits = p.i4r_bits;
-        i4r::values<8>((value ? p.v_i4r : p.k_i4r) + row * (long long) i4r::row_bytes(HD, bits), HD, bits, d0, vals);
+        const uint16_t* sp = value ? p.v_sink : p.k_sink;
+        if (ring >= 0 && sp != nullptr) {
+            const uint16_t* rowp = sp + (long long) ring * HD + d0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vals[j] = sycl::bit_cast<float>(static_cast<uint32_t>(rowp[j]) << 16);
+        } else {
+            const int bits = p.i4r_bits;
+            i4r::values<8>((value ? p.v_i4r : p.k_i4r) + row * (long long) i4r::row_bytes(HD, bits), HD, bits, d0, vals);
+        }
         u32x4 out;
 #pragma unroll
         for (int k = 0; k < 4; ++k) out[k] = pack_h2_attn(vals[2 * k], vals[2 * k + 1]);
@@ -1723,9 +1752,9 @@ struct ChunkMqNvKernel {
         const int coded = KV_MODE == 4 && pools.tc_ring != nullptr
                               ? tcq::ring_coded(pools.tc_ring, HD, pools.tc_ring_kv)
                               : 1 << 30;
-        const int v_ring = kTcqRing * pools.tc_ring_kv;
+        const int v_ring = KV_MODE == 4 ? kTcqRing * pools.tc_ring_kv : 0;
         const auto ring_of = [&](int c) -> int {
-            if constexpr (KV_MODE == 4) return sring[c];
+            if constexpr (KV_MODE == 4 || KV_MODE == 5) return sring[c];
             else return -1;
         };
         // Load this warp's [dim0, dim0 + D_WARP) slice of Q into m16n8k16 A fragments
@@ -1841,10 +1870,15 @@ struct ChunkMqNvKernel {
                         const long long page = (long long) pools.page_table[cell / page_size];
                         if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
                     }
-                    if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kvh, pools.tc_ring_kv);
+                    if constexpr (KV_MODE == 4) {
+                        if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kvh, pools.tc_ring_kv);
+                    } else if constexpr (KV_MODE == 5) {
+                        if (r >= 0 && kv_is_sink_pos(cell) && pools.k_sink != nullptr && pools.v_sink != nullptr)
+                            rr = cell * n_kv_heads + kvh;
+                    }
                 }
                 srow[t] = r;
-                if constexpr (KV_MODE == 4) sring[t] = rr;
+                if constexpr (KV_MODE == 4 || KV_MODE == 5) sring[t] = rr;
                 shost[t] = host;
             }
             sycl::group_barrier(grp);
@@ -2048,7 +2082,7 @@ sycl::event launch_chunk_mq_nv(sycl::queue& queue, const float* q_all, const Qsa
             sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) K::QHM * K::KV_CH), hd),
             sycl::local_accessor<long long, 1>(sycl::range<1>(CHUNK), hd),
             sycl::local_accessor<uint8_t, 1>(sycl::range<1>(CHUNK), hd),
-            sycl::local_accessor<int, 1>(sycl::range<1>(KV_MODE == 4 ? CHUNK : 1), hd),
+            sycl::local_accessor<int, 1>(sycl::range<1>((KV_MODE == 4 || KV_MODE == 5) ? CHUNK : 1), hd),
             sycl::local_accessor<float, 1>(sycl::range<1>(KV_MODE == 4 ? 256 : 1), hd),
             sycl::local_accessor<int, 1>(sycl::range<1>(K::QB), hd),
             sycl::local_accessor<float, 1>(sycl::range<1>(K::QHM), hd),
