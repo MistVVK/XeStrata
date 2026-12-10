@@ -100,6 +100,9 @@ ROWS: list[dict[str, Any]] = [
     {"name": "SudachiDict core (Japanese kanji wordlist for script guard)", "version": "20261015",
      "license": "Apache-2.0 AND BSD-3-Clause", "source": "https://github.com/WorksApplications/SudachiDict",
      "texts": ["src:third_party/main/sudachidict/LICENSE-2.0.txt", "src:third_party/main/sudachidict/LEGAL"]},
+    {"name": "SCOWL (common English wordlist for script guard)", "version": "2020.12.07",
+     "license": "MIT-CMU AND LicenseRef-PublicDomain", "source": "http://wordlist.aspell.net/",
+     "texts": ["src:third_party/main/scowl/Copyright"]},
     # what the contrib mode's engine opens where the user installed it: never carried, not free software
     {"name": "Intel oneMKL (Intel GPUs' dense products)", "version": "the one installed",
      "license": "Intel Simplified Software License", "source": "https://www.intel.com/content/www/us/en/developer/"

@@ -222,6 +222,10 @@ Every copyright holder whose work is in this repository, its license and where t
   character pure-Han headwords), which serve/script_guard.py uses in Japanese dictionary modes -
   third_party/main/sudachidict/LICENSE-2.0.txt, third_party/main/sudachidict/LEGAL, LICENSES/Apache-2.0.txt,
   LICENSES/BSD-3-Clause.txt
+- Copyright 2000-2018 Kevin Atkinson (with Public Domain Moby Words II and Brian Kelk UK English Wordlist parts)
+  MIT-CMU and Public Domain - third_party/main/scowl/ (SCOWL 2020.12.07 levels 10-20, extracted lowercase common
+  English words and contractions), which serve/script_guard.py uses for Japanese English-leak two-tier soft bias -
+  third_party/main/scowl/Copyright, LICENSES/MIT-CMU.txt, LICENSES/LicenseRef-PublicDomain.txt
 - Copyright 2021 The Outfit Project Authors (https://github.com/Outfitio/Outfit-Fonts)
   SIL Open Font License 1.1 - third_party/main/outfit/, the web app's font - third_party/main/outfit/OFL.txt
 - Copyright (c) 2013-2020 Khan Academy and other contributors

@@ -221,3 +221,8 @@ path = ["third_party/main/sudachidict/ja_kanji_words.txt.gz", "third_party/main/
         "third_party/main/sudachidict/LEGAL"]
 SPDX-FileCopyrightText = ["Works Applications Co., Ltd.", "2011-2013 The UniDic Consortium"]
 SPDX-License-Identifier = "Apache-2.0 AND BSD-3-Clause"
+
+[[annotations]]
+path = ["third_party/main/scowl/en_basic_words.txt.gz", "third_party/main/scowl/Copyright"]
+SPDX-FileCopyrightText = "2000-2018 Kevin Atkinson"
+SPDX-License-Identifier = "MIT-CMU AND LicenseRef-PublicDomain"
