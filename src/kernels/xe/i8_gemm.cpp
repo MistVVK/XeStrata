@@ -1303,6 +1303,14 @@ void onednn_dense_warm_wait() {
 #endif
 }
 
+void onednn_release() {
+#if STRATA_ONEDNN_I8
+    g_dnnl_warm.join();
+    std::lock_guard<std::mutex> lock(g_dnnl_mu);
+    g_dnnl.clear();
+#endif
+}
+
 bool onednn_dense_ex([[maybe_unused]] bool bf16, [[maybe_unused]] bool x_t, [[maybe_unused]] bool w_nk,
                      [[maybe_unused]] const uint16_t* X, [[maybe_unused]] const uint16_t* W, [[maybe_unused]] float* Y,
                      int64_t T, int64_t N, [[maybe_unused]] int64_t K, int64_t batch, [[maybe_unused]] int64_t sx,

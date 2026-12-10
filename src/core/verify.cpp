@@ -518,6 +518,7 @@ void Verifier::qsa_sel_taps_off() {
 }
 
 Verifier::~Verifier() {
+    const OnDevice on_device(device_);
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     Verifier* self_mut = this;

@@ -137,6 +137,10 @@ void onednn_dense_warm_async(const std::vector<DenseWarmShape>& shapes, const st
 /// Waits for any in-flight `onednn_dense_warm_async` background job to finish.
 void onednn_dense_warm_wait();
 
+/// Joins background oneDNN warm-up threads and releases cached oneDNN engines/primitives while SYCL runtimes are
+/// still alive (before static teardown at process exit, issue #101).
+void onednn_release();
+
 /// Batched / transposed form of onednn_dense (prefill::Gemm::f16_batch and f16_batch_ex):
 /// Y [batch][T][N] (FP32, stride sy, row stride ldy) = op(X) . op(W) + beta * Y, where X is [T][K] (!x_t, row stride
 /// ldx) or [K][T] (x_t, row stride ldx) with batch stride sx, and W is [N][K] (w_nk, row stride ldw) or [K][N] (!w_nk,
