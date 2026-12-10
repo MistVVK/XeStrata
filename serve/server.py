@@ -9667,19 +9667,19 @@ def _pdf_poppler(
                 f"{label}: {len(chosen)} pages; at most {PDF_PAGES_MAX} are read per document "
                 '(name the ones to read with "pages")'
             )
-        rows: list[tuple[int, str, str | None]] = []
-        img_count = 0
+        cleaned = [(k, documents_api.clean_text(all_pages[k])) for k in chosen]
         has_ppm = vision and shutil.which("pdftoppm") is not None
-        for k in chosen:
-            body = documents_api.clean_text(all_pages[k])
+        if vision and max_pages is not None:
+            sparse_count = sum(1 for _, body in cleaned if len(body) < documents_api.PDF_SPARSE_TEXT)
+            if sparse_count > max_pages:
+                raise ValueError(
+                    f"{label}: the PDF has {sparse_count} scanned/image pages; at this image detail setting at most "
+                    f'{max_pages} pages fit in one request (lower image detail or select a subset with "pages")'
+                )
+        rows: list[tuple[int, str, str | None]] = []
+        for k, body in cleaned:
             picture: str | None = None
             if has_ppm and len(body) < documents_api.PDF_SPARSE_TEXT:
-                img_count += 1
-                if max_pages is not None and img_count > max_pages:
-                    raise ValueError(
-                        f"{label}: the PDF has more than {max_pages} scanned/image pages; "
-                        'at this image detail setting lower image detail or select a subset with "pages"'
-                    )
                 pno = k + 1
                 stem = Path(d) / f"p_{pno}"
                 rr = subprocess.run(
