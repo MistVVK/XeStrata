@@ -1265,7 +1265,7 @@
   },
   "IQR_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_mma.cpp:6010"
+    "src/kernels/xe/iqr_mma.cpp:6080"
    ]
   },
   "IQ_GATHER": {
@@ -1578,15 +1578,15 @@
   },
   "LLM_FP8": {
    "reads": [
-    "src/prefill/gemm.cpp:1676"
+    "src/prefill/gemm.cpp:1678"
    ]
   },
   "LLM_W8A8": {
    "reads": [
-    "src/prefill/gemm.cpp:1427",
-    "src/prefill/gemm.cpp:1548",
-    "src/prefill/gemm.cpp:1682",
-    "src/prefill/gemm.cpp:1712"
+    "src/prefill/gemm.cpp:1429",
+    "src/prefill/gemm.cpp:1550",
+    "src/prefill/gemm.cpp:1684",
+    "src/prefill/gemm.cpp:1714"
    ]
   },
   "LLVM_BIN": {
@@ -1768,18 +1768,18 @@
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:9173"
+    "src/kernels/xe/iqr_moe.cpp:9535"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:9193"
+    "src/kernels/xe/iqr_moe.cpp:9555"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:9188",
+    "src/kernels/xe/iqr_moe.cpp:9550",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
@@ -3514,7 +3514,7 @@
    "reads": [
     "src/image/p_h3_image_vae.cpp:1188",
     "src/image/p_h3_image_vae.cpp:1494",
-    "src/prefill/gemm.cpp:1331"
+    "src/prefill/gemm.cpp:1333"
    ]
   },
   "WATCHDOG_IO_S": {

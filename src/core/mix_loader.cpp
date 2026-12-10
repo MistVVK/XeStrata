@@ -16,6 +16,7 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -48,14 +49,16 @@ struct FormKey {
     int fwht_block = 0;
     uint32_t mad_a = 0;
     uint32_t mad_b = 0;
+    std::array<uint32_t, 4> mad_a_g = {0u, 0u, 0u, 0u};
+    std::array<uint32_t, 4> mad_b_g = {0u, 0u, 0u, 0u};
     uint64_t xform_id = 0;
     bool has_col_factor = false;
 
     bool operator<(const FormKey& o) const noexcept {
         return std::tie(family, kind, scale, bits, g, state_bits, run_rows, rotated, fwht_block, mad_a, mad_b,
-                        xform_id, has_col_factor) <
+                        mad_a_g, mad_b_g, xform_id, has_col_factor) <
                std::tie(o.family, o.kind, o.scale, o.bits, o.g, o.state_bits, o.run_rows, o.rotated, o.fwht_block,
-                        o.mad_a, o.mad_b, o.xform_id, o.has_col_factor);
+                        o.mad_a, o.mad_b, o.mad_a_g, o.mad_b_g, o.xform_id, o.has_col_factor);
     }
 };
 
@@ -72,6 +75,10 @@ FormKey make_form_key(const strata::kernels::iqr::Form& f, bool has_col_factor) 
     k.fwht_block = f.fwht_block;
     k.mad_a = f.mad_a;
     k.mad_b = f.mad_b;
+    for (int j = 0; j < 4; ++j) {
+        k.mad_a_g[static_cast<size_t>(j)] = (j < f.g) ? f.mad_a_g[j] : 0u;
+        k.mad_b_g[static_cast<size_t>(j)] = (j < f.g) ? f.mad_b_g[j] : 0u;
+    }
     k.xform_id = f.xform_id;
     k.has_col_factor = has_col_factor;
     return k;

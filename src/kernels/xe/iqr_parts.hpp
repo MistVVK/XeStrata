@@ -31,6 +31,10 @@ struct DevCtx {
     uint32_t run_tiles = 1;            ///< run_rows / 16
     uint32_t mad_a24 = kDefaultMadA;
     uint32_t mad_b = kDefaultMadB;
+    uint32_t mad_a_g[4] = {kDefaultMadA, 0u, 0u, 0u};
+    uint32_t mad_b_g[4] = {kDefaultMadB, 0u, 0u, 0u};
+    uint32_t g = 1;
+    uint32_t bits = 0;
     uint32_t state_bits = 16;          ///< L
     uint32_t scale_kind = 0;           ///< static_cast<uint32_t>(ScaleKind)
     uint32_t kind = 0;                 ///< static_cast<uint32_t>(Kind)
@@ -53,6 +57,12 @@ inline DevCtx make_dev_ctx(const WeightDev& w) noexcept {
     c.run_tiles = is_trellis(w.form.kind) ? static_cast<uint32_t>(w.form.run_rows / kTileRows) : 1u;
     c.mad_a24 = w.form.mad_a;
     c.mad_b = w.form.mad_b;
+    for (int j = 0; j < 4; ++j) {
+        c.mad_a_g[j] = w.form.mad_a_g[j] & 0xFFFFFFu;
+        c.mad_b_g[j] = w.form.mad_b_g[j];
+    }
+    c.g = static_cast<uint32_t>(w.form.g);
+    c.bits = static_cast<uint32_t>(w.form.bits);
     c.state_bits = static_cast<uint32_t>(w.form.state_bits);
     c.scale_kind = static_cast<uint32_t>(w.form.scale);
     c.kind = static_cast<uint32_t>(w.form.kind);
@@ -442,6 +452,103 @@ inline void decode_trellis_unit_i8(const RawUnit<B, true>& r, const DevCtx& c, c
             }
         }
         w[15 - q] = pack4_i8(v[0], v[1], v[2], v[3]);
+    }
+}
+
+/// Decode all 16 rows x 4 columns (packed int8x4 in `w[0..15]`, top-down row order) for a MIX2 v2 mix.madg unit.
+/// Step-major tile layout (plan §3.1): each tile has `S = 16 / G` steps, each step is `16 * KBITS` bytes (`4 * KBITS`
+/// uint32 words, exact 16B multiple). Virtual lane `lane` (0..31) reads 4 consecutive `KBITS`-bit codes (`4 * KBITS
+/// <= 28` bits) strictly inside the step's aligned uint32 range without out-of-bounds reads, seeds its 12-bit state
+/// shift register from the run-closed previous tile `rp`, and decodes `G` output rows per step using `(mad_a_g[j],
+/// mad_b_g[j])`.
+template<int KBITS>
+inline uint32_t madg_read_lane4(const uint32_t* step_u32, uint32_t lane) noexcept {
+    constexpr uint32_t kWidth = static_cast<uint32_t>(4 * KBITS);
+    const uint32_t bit0 = lane * kWidth;
+    const uint32_t qi = bit0 >> 5;
+    const uint32_t sb = bit0 & 31u;
+    const uint32_t lo = step_u32[qi];
+    if (sb + kWidth > 32u) {
+        return funnel_shr(step_u32[qi + 1u], lo, sb);
+    }
+    return lo >> sb;
+}
+
+template<int G, int KBITS>
+struct MadgRawUnit {
+    static constexpr int kS = 16 / G;
+    static constexpr int kSpan = (12 + KBITS - 1) / KBITS;
+    static constexpr int kPrev = kSpan - 1;  // 1 (k=7), 2 (k=5), 3 (k=3)
+    uint32_t prev[kPrev];
+    uint32_t cur[kS];
+};
+
+template<int G, int KBITS>
+inline MadgRawUnit<G, KBITS> fetch_madg_unit(const uint32_t* w_u32, uint32_t nkb, uint32_t run_tiles, uint32_t rt,
+                                             uint32_t kb, uint32_t lane, bool live) noexcept {
+    MadgRawUnit<G, KBITS> r{};
+    if (!live) return r;
+    constexpr int kS = MadgRawUnit<G, KBITS>::kS;
+    constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
+    constexpr int kStepU32 = 4 * KBITS;
+    constexpr int kTileU32 = kS * kStepU32;
+    const uint32_t rp = (rt % run_tiles == 0u) ? (rt + run_tiles - 1u) : (rt - 1u);
+    const uint32_t* tile_cur =
+        w_u32 + (static_cast<size_t>(rt) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
+                    static_cast<size_t>(kTileU32);
+    const uint32_t* tile_prev =
+        w_u32 + (static_cast<size_t>(rp) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
+                    static_cast<size_t>(kTileU32);
+#pragma unroll
+    for (int p = 0; p < kPrev; ++p) {
+        r.prev[p] = madg_read_lane4<KBITS>(tile_prev + static_cast<size_t>(kS - kPrev + p) * kStepU32, lane);
+    }
+#pragma unroll
+    for (int s = 0; s < kS; ++s) {
+        r.cur[s] = madg_read_lane4<KBITS>(tile_cur + static_cast<size_t>(s) * kStepU32, lane);
+    }
+    return r;
+}
+
+template<int G, int KBITS>
+inline void decode_madg_unit_i8(const DevCtx& c, uint32_t rt, uint32_t kb, uint32_t lane,
+                                uint32_t (&w)[16]) noexcept {
+    constexpr int kS = MadgRawUnit<G, KBITS>::kS;
+    constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
+    constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
+    constexpr uint32_t kStMask = 0xFFFu;
+
+    const MadgRawUnit<G, KBITS> raw = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, lane, true);
+    uint32_t st[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int p = 0; p < kPrev; ++p) {
+        const uint32_t pk = raw.prev[p];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t code = (pk >> static_cast<unsigned>(e * KBITS)) & kCodeMask;
+            st[e] = ((st[e] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < kS; ++s) {
+        const uint32_t pk = raw.cur[s];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t code = (pk >> static_cast<unsigned>(e * KBITS)) & kCodeMask;
+            st[e] = ((st[e] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+        }
+#pragma unroll
+        for (int j = 0; j < G; ++j) {
+            const uint32_t aj = c.mad_a_g[j];
+            const uint32_t bj = c.mad_b_g[j];
+            uint32_t v[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t h = mad_hash24(st[e], aj, bj);
+                v[e] = static_cast<uint32_t>(strata::kernels::xe::dp4a(static_cast<int>(h), 0x01010101, -126));
+            }
+            w[s * G + j] = pack4_i8(v[0], v[1], v[2], v[3]);
+        }
     }
 }
 

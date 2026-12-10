@@ -828,7 +828,8 @@ bool Gemm::iqr_bf16(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev
     if (!scratch_ || scratch_elems_ / K < 16) return false;
     const bool mma_kind = (w.form.kind == k::iqr::Kind::TrellisMad && w.form.bits >= 2 && w.form.bits <= 7) ||
                           w.form.kind == k::iqr::Kind::SignedI8 ||
-                          (is_v2 && w.form.kind == k::iqr::Kind::TrellisLut);
+                          (is_v2 && (w.form.kind == k::iqr::Kind::TrellisLut ||
+                                     w.form.kind == k::iqr::Kind::TrellisMadG));
     const bool g256 = !is_v2 && (w.form.scale == k::iqr::ScaleKind::U8Group256RowBf16);
     if (prefill_fp32_ref_enabled() || !mma_kind || (K % k::iqr::kBlockK) != 0 ||
         (g256 && (K % 256) != 0) || (!is_v2 && (T < 2 || !k::iqr::mma_usable(stream_)))) {
@@ -896,7 +897,8 @@ bool Gemm::iqr_pair(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev
     auto is_mma_kind = [&](const k::iqr::WeightDev& w) noexcept {
         return (w.form.kind == k::iqr::Kind::TrellisMad && w.form.bits >= 2 && w.form.bits <= 7) ||
                w.form.kind == k::iqr::Kind::SignedI8 ||
-               (is_v2 && w.form.kind == k::iqr::Kind::TrellisLut);
+               (is_v2 && (w.form.kind == k::iqr::Kind::TrellisLut ||
+                          w.form.kind == k::iqr::Kind::TrellisMadG));
     };
     const bool g256 = !is_v2 && w0.form.has_256_group();
     if (prefill_fp32_ref_enabled() || !is_mma_kind(w0) || !is_mma_kind(w1) || (K % k::iqr::kBlockK) != 0 ||
