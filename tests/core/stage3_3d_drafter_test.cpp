@@ -325,6 +325,33 @@ void test_dspark_drafter_e2e() {
     std::printf("  DsparkDrafter e2e 7-step drafts: [%d,%d,%d,%d,%d,%d,%d] (vram=%.2f MiB)\n",
                 d1[0], d1[1], d1[2], d1[3], d1[4], d1[5], d1[6], (double) dr.vram_bytes() / (1024.0 * 1024.0));
 
+    // Exact speculative sampling path: produces valid bound DraftDist[0..6], and switching back to greedy is
+    // bit-identical to the initial greedy chain with 0 draft distributions.
+    K::SamplerParams sp;
+    sp.greedy = false;
+    sp.temperature = 0.8f;
+    sp.top_k = 16;
+    sp.top_p = 0.9f;
+    sp.min_p = 0.05f;
+    sp.seed = 4242;
+    dr.set_draft_sampling(sp, true);
+    int32_t ds[7]{};
+    const int ns = dr.draft_block(0, 7, 4, ds);
+    check(ns == 7 && dr.n_draft_dists() == 7, "DsparkDrafter sampled draft_block populates 7 DraftDist entries");
+    bool dist_ok = dr.draft_dists() != nullptr && dr.n_draft_dists() == 7;
+    for (int i = 0; i < 7 && dist_ok; ++i)
+        dist_ok = S::draft_dist_binds(dr.draft_dists()[i], sp.seed, 4ULL + (uint64_t) i, ds[i], V);
+    check(dist_ok, "DsparkDrafter sampled DraftDist entries bind to seed, pos, and drafted token");
+
+    K::SamplerParams greedy_sp;
+    greedy_sp.greedy = true;
+    dr.set_draft_sampling(greedy_sp, false);
+    int32_t d3[7]{};
+    const int n3 = dr.draft_block(0, 7, 4, d3);
+    bool g_same = n3 == 7 && dr.n_draft_dists() == 0;
+    for (int i = 0; i < 7; ++i) g_same = g_same && d3[i] == d1[i];
+    check(g_same, "DsparkDrafter greedy restore is bit-identical with 0 DraftDist");
+
     for (const void* p : {(const void*) d_anchor, (const void*) d_unemb, (const void*) d_x16,
                           (const void*) d_taps, (const void*) d_slots, (const void*) d_pos})
         strata::gpu::free(p);

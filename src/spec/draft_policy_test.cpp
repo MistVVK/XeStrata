@@ -396,6 +396,18 @@ int main() {
         const float dip_p[5] = {0.48f, 0.99f, 0.99f, 0.05f, 0.05f};
         check(dip.block_window(dip_p, 6, 0.70) == 4,
               "block_window global argmax: bridges a Dip-then-Deterministic block proposal to T=4");
+
+        // Sampled rejection-sampling stats supply: feeding temperature-1 selector confidences alongside partial/zero
+        // acceptance from rejection sampling updates df2_dq_* independently of MTP.
+        DraftPolicy rej(8);
+        const float sel_conf[7] = {0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f};
+        for (int i = 0; i < 16; ++i) {
+            rej.observe_df2_drafts(sel_conf, 5, 1);
+            rej.observe(false, 5, 1, 0, 14.0 + 3.0 * 4, /*draft_steps=*/1);
+            rej.observe_mtp_drafts(sel_conf, 5, 4);
+        }
+        check(rej.df2_draft_q_at(0.85f, 0) > 0.75 && rej.df2_draft_q_at(0.85f, 1) < 0.30,
+              "rejection-sampling stats: step-1 rejections calibrate df2_dq_* without MTP cross-talk");
     }
     std::filesystem::remove_all(std::filesystem::path(path).parent_path());
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
