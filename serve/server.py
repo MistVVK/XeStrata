@@ -5379,7 +5379,13 @@ def conversation_save_args(cfg: dict, args: list[str]) -> list[str]:
         raise ValueError(f'"conversation_save_compress" must be true or false, not {compress!r}')
     if compress and "--conversation-save-compress" not in args:
         args += ["--conversation-save-compress"]
-    for key in ("conversation_save_checkpoints", "conversation_save_mib", "conversation_save_hours"):
+    for key in (
+        "conversation_save_checkpoints",
+        "conversation_save_mib",
+        "conversation_save_hours",
+        "conversation_save_queue_mib",
+        "conversation_save_min_tokens",
+    ):
         v = cfg.get(key)
         if v is None:
             continue

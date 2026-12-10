@@ -79,6 +79,7 @@
 #include "strata/platform/env.hpp"
 #include "strata/platform/process.hpp"
 #include "strata/platform/replace.hpp"
+#include "strata/platform/thread_name.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -442,6 +443,12 @@ struct ConversationCache {
         unlock_entry(parked.back());
         parked.pop_back();
     }
+    Entry take_parked_back() {
+        unlock_entry(parked.back());
+        Entry out = std::move(parked.back());
+        parked.pop_back();
+        return out;
+    }
     std::list<Entry>::iterator erase_parked(std::list<Entry>::iterator it) {
         unlock_entry(*it);
         return parked.erase(it);
@@ -474,16 +481,16 @@ struct ConversationCache {
         if (head) n += entry_bytes(*head);
         return n;
     }
-    bool put_head(Entry&& e, const std::function<void(const Entry&)>& on_evict = {}) {
+    bool put_head(Entry&& e, const std::function<void(Entry&&)>& on_evict = {}) {
         if (budget <= 0) return false;
         const int64_t need = entry_bytes(e);
         if (need > budget) return false;
         int64_t cur = used() - (head ? entry_bytes(*head) : 0);
         bool dropped = false;
         while (!parked.empty() && cur + need > budget) {
-            if (on_evict) on_evict(parked.back());
             cur -= entry_bytes(parked.back());
-            pop_parked_back();
+            Entry ev = take_parked_back();
+            if (on_evict) on_evict(std::move(ev));
             ++evictions;
             dropped = true;
         }
@@ -509,7 +516,8 @@ constexpr uint8_t kPartRaw = 0, kPartBlosc2 = 1;
 
 bool session_write(const std::string& path, const std::string& model_id, const std::vector<int32_t>& ids,
                    const strata::core::PlainModel::Snapshot& snap, const std::vector<Checkpoint>& checks,
-                   size_t& bytes, std::string& err, bool compress = false, bool* used_direct = nullptr) {
+                   size_t& bytes, std::string& err, bool compress = false, bool* used_direct = nullptr,
+                   bool background = false) {
     strata::core::DirectStreamWriter dw;
     if (!dw.open(path, err)) return false;
     uint64_t digest = 1469598103934665603ull;
@@ -532,7 +540,8 @@ bool session_write(const std::string& path, const std::string& model_id, const s
                 const uint64_t n = part.size();
                 const uint8_t ts = i < typesize.size() ? typesize[i] : 0;
                 // a part that does not shrink is stored as it is
-                const bool z = compress && ts > 0 && n > 0 && strata::core::conversation_compress(part.data(), n, ts, packed) &&
+                const bool z = compress && ts > 0 && n > 0 &&
+                               strata::core::conversation_compress(part.data(), n, ts, packed, background) &&
                                packed.size() < n;
                 const uint8_t codec = z ? kPartBlosc2 : kPartRaw;
                 ok = put(&n, 8) && put(&ts, 1) && put(&codec, 1);
@@ -676,6 +685,11 @@ bool session_read(const std::string& path, const std::string& model_id, std::vec
 // computation cache: one written by another model, engine or setting (`id`) is left alone until it expires, a damaged
 // one is deleted.  The folder's age limit and budget count both engines' files (conversation_folder_expire).
 struct ConversationFolder {
+    ConversationFolder() = default;
+    ~ConversationFolder() { close(); }
+    ConversationFolder(const ConversationFolder&) = delete;
+    ConversationFolder& operator=(const ConversationFolder&) = delete;
+
     std::filesystem::path dir;            // empty: off
     std::string id;                       // the model, engine and settings a file must have been written with
     int64_t budget_mib = 32768;           // --conversation-save-mib
@@ -683,29 +697,77 @@ struct ConversationFolder {
     int64_t min_free_mib = 4096;          // --session-min-free-mib: the disk space a file must leave free
     int checkpoints = 2;                  // --conversation-save-checkpoints: a file's (the root, the longest)
     bool compress = false;                // --conversation-save-compress: the floating-point parts through c-blosc2
-    bool last_io_direct = false;
+    int64_t queue_mib = 4096;             // --conversation-save-queue-mib (0: synchronous)
+    int64_t min_tokens = 0;               // --conversation-save-min-tokens (0: no floor)
+    std::atomic<bool> last_io_direct{false};
+    std::function<void(size_t tokens, const std::string& why, size_t bytes, double ms, const std::string& err)>
+        on_async_done;
     struct Entry {
         std::filesystem::path path;
         std::vector<int32_t> ids;
         std::vector<Checkpoint> checks;   // their lengths and kinds (no states)
         size_t bytes = 0;
     };
-    std::vector<Entry> entries;           // least recently used first
+    struct Match {
+        int64_t tokens = 0;
+        int ck = -1;
+        std::filesystem::path path;
+        bool queued = false;
+        uint64_t job_id = 0;
+    };
+    std::vector<Entry> entries;           // least recently used first (protected by mu_ once writer starts)
 
     bool on() const { return !dir.empty(); }
 
-    void forget(const std::filesystem::path& p) {
+    size_t entry_count() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return entries.size();
+    }
+    uint64_t queued_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return queued_bytes_;
+    }
+    void flush() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return queue_.empty() && !in_flight_.has_value(); });
+    }
+    void close() {
+        flush();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (writer_.joinable()) writer_.join();
+        std::lock_guard<std::mutex> lk(mu_);
+        entries.clear();
+        queue_.clear();
+        in_flight_.reset();
+        finished_paths_.clear();
+        queued_bytes_ = 0;
+        stop_ = false;
+    }
+    void forget_locked(const std::filesystem::path& p) {
         entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const Entry& e) { return e.path == p; }),
                       entries.end());
     }
-    size_t expire() {
+    void forget(const std::filesystem::path& p) {
+        std::lock_guard<std::mutex> lk(mu_);
+        forget_locked(p);
+    }
+    size_t expire_locked() {
         size_t left = 0;
         return strata::core::conversation_folder_expire(dir, std::chrono::hours(hours), (size_t) budget_mib << 20,
-                                                        left, [&](const std::filesystem::path& p) { forget(p); });
+                                                        left, [&](const std::filesystem::path& p) { forget_locked(p); });
+    }
+    size_t expire() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return expire_locked();
     }
     // Makes the folder (its owner's only), drops the writes a crash cut short, expires and indexes the usable files.
     bool open(std::string& err) {
         namespace fs = std::filesystem;
+        close();
         if (!strata::core::ensure_secure_cache_dir(dir, err)) return false;
         std::error_code ec;
         std::vector<fs::path> files;
@@ -720,7 +782,8 @@ struct ConversationFolder {
                 fs::remove(p, e);
             else if (p.extension() == strata::core::kConversationPlainExtension) files.push_back(p);
         }
-        expire();
+        std::lock_guard<std::mutex> lk(mu_);
+        expire_locked();
         std::vector<std::pair<fs::file_time_type, Entry>> found;
         for (const fs::path& p : files) {
             std::error_code e;
@@ -737,10 +800,235 @@ struct ConversationFolder {
         for (auto& f : found) entries.push_back(std::move(f.second));
         return true;
     }
+    bool can_enqueue(size_t need, int64_t tokens, std::string* why = nullptr) const {
+        if (!on()) return false;
+        if (min_tokens > 0 && tokens < min_tokens) {
+            if (why) *why = "shorter than conversation-save-min-tokens";
+            return false;
+        }
+        if (need > ((size_t) budget_mib << 20)) {
+            if (why) *why = "exceeds the folder's budget";
+            return false;
+        }
+        if (queue_mib > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!strata::core::conversation_queue_takes(queued_bytes_, need, (uint64_t) queue_mib << 20)) {
+                if (why) *why = "async disk queue full";
+                return false;
+            }
+        }
+        std::string rerr;
+        if (!strata::core::conversation_folder_room(dir, need, (uint64_t) min_free_mib << 20, rerr)) {
+            if (why) *why = std::move(rerr);
+            return false;
+        }
+        return true;
+    }
+    bool enqueue(std::vector<int32_t>&& ids, strata::core::PlainModel::Snapshot&& snap,
+                 std::vector<Checkpoint>&& all_checks, const char* why, std::string& err, bool flush_if_full = false) {
+        if (!on() || ids.empty()) return true;
+        if (min_tokens > 0 && (int64_t) ids.size() < min_tokens) {
+            err = "shorter than conversation-save-min-tokens (" + std::to_string(ids.size()) + " < " +
+                  std::to_string(min_tokens) + ")";
+            return false;
+        }
+        std::vector<Checkpoint> checks = all_checks;
+        std::sort(checks.begin(), checks.end(), [](const Checkpoint& a, const Checkpoint& b) {
+            return a.root != b.root ? a.root : a.len > b.len;
+        });
+        checks.resize(std::min(checks.size(), (size_t) checkpoints));
+        size_t need = snap.bytes() + ids.size() * 4 + id.size() + 64;
+        for (const Checkpoint& c : checks) need += c.snap->bytes() + 64;
+        if (need > ((size_t) budget_mib << 20)) {
+            err = "the conversation (" + std::to_string(need >> 20) + " MiB) exceeds the folder's budget";
+            return false;
+        }
+        auto run_sync = [&]() {
+            const auto t0 = std::chrono::steady_clock::now();
+            size_t written = 0;
+            const bool ok = save_impl(ids, snap, checks, /*background=*/false, written, nullptr, err);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ok && on_async_done) on_async_done(ids.size(), why ? why : "", written, ms, {});
+            return ok;
+        };
+        if (queue_mib <= 0) return run_sync();
+        if (!strata::core::conversation_folder_room(dir, need, (uint64_t) min_free_mib << 20, err)) return false;
+        bool sync_fallback = false;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            // Drop earlier turns or duplicates still waiting in the queue before enforcing queue_mib.
+            for (auto it = queue_.begin(); it != queue_.end();) {
+                const auto& m = it->meta;
+                if (m.ids.size() <= ids.size() && std::equal(m.ids.begin(), m.ids.end(), ids.begin())) {
+                    queued_bytes_ = queued_bytes_ >= m.bytes ? queued_bytes_ - m.bytes : 0;
+                    it = queue_.erase(it);
+                    continue;
+                }
+                ++it;
+            }
+            const uint64_t cap = (uint64_t) queue_mib << 20;
+            if (!strata::core::conversation_queue_takes(queued_bytes_, need, cap)) {
+                if (!flush_if_full) {
+                    err = "async disk queue full (" + std::to_string(queued_bytes_ >> 20) + " / " +
+                          std::to_string(queue_mib) + " MiB)";
+                    return false;
+                }
+                cv_.wait(lk, [&] { return queue_.empty() && !in_flight_.has_value(); });
+                if (!strata::core::conversation_queue_takes(queued_bytes_, need, cap)) sync_fallback = true;
+            }
+            if (!sync_fallback) {
+                PendingJob job;
+                job.meta.job_id = next_job_id_++;
+                job.meta.ids = ids;
+                job.meta.checks.reserve(checks.size());
+                for (const Checkpoint& c : checks) {
+                    Checkpoint meta_c = c;
+                    meta_c.snap.reset();
+                    job.meta.checks.push_back(std::move(meta_c));
+                }
+                job.meta.bytes = need;
+                job.ids = std::move(ids);
+                job.snap = std::move(snap);
+                job.checks = std::move(checks);
+                job.why = why ? why : "";
+                queued_bytes_ += need;
+                queue_.push_back(std::move(job));
+                if (!writer_.joinable() && !stop_) writer_ = std::thread([this] { writer_loop(); });
+            }
+        }
+        if (sync_fallback) return run_sync();
+        cv_.notify_one();
+        return true;
+    }
     // Writes the conversation `ids` with its state, then deletes the files of its earlier turns (whose tokens it
     // starts with) and the oldest over the budget.  `bytes`: the file's.
     bool save(const std::vector<int32_t>& ids, const strata::core::PlainModel::Snapshot& snap,
               const std::vector<Checkpoint>& all_checks, size_t& bytes, std::string& err) {
+        return save_impl(ids, snap, all_checks, /*background=*/false, bytes, nullptr, err);
+    }
+    // Reads entry i back; a file that fails is deleted.  A file used starts its age again and becomes the newest.
+    bool load(size_t i, std::vector<int32_t>& ids, strata::core::PlainModel::Snapshot& snap,
+              std::vector<Checkpoint>& checks, std::string& err) {
+        std::filesystem::path path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            path = entries.at(i).path;
+        }
+        return load_path(path, ids, snap, checks, err);
+    }
+    template<class TakesFn>
+    Match best_match(int64_t best_r, const std::optional<uint64_t>& avail, int64_t min_free, TakesFn&& takes_at) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        Match best;
+        best.tokens = best_r;
+        for (const Entry& e : entries) {
+            if (!avail || (int64_t) *avail - (int64_t) e.bytes <= min_free) continue;
+            int ck = -1;
+            const int64_t r = takes_at(e.ids, e.checks, ck);
+            if (r > best.tokens && (r == (int64_t) e.ids.size() || ck >= 0))
+                best = {r, ck, e.path, false, 0};
+        }
+        if (in_flight_.has_value() && avail && (int64_t) *avail - (int64_t) in_flight_->bytes > min_free) {
+            int ck = -1;
+            const int64_t r = takes_at(in_flight_->ids, in_flight_->checks, ck);
+            if ((r > best.tokens || (r > best_r && r == best.tokens)) &&
+                (r == (int64_t) in_flight_->ids.size() || ck >= 0))
+                best = {r, ck, {}, true, in_flight_->job_id};
+        }
+        // Pending queue jobs can be reclaimed directly from RAM with 0 additional host allocation.
+        for (const PendingJob& job : queue_) {
+            int ck = -1;
+            const int64_t r = takes_at(job.meta.ids, job.meta.checks, ck);
+            if ((r > best.tokens || (r > best_r && r == best.tokens)) &&
+                (r == (int64_t) job.meta.ids.size() || ck >= 0))
+                best = {r, ck, {}, true, job.meta.job_id};
+        }
+        return best;
+    }
+    bool load_match(const Match& m, std::vector<int32_t>& ids, strata::core::PlainModel::Snapshot& snap,
+                    std::vector<Checkpoint>& checks, std::filesystem::path& source_out, bool& from_queue_out,
+                    std::string& err) {
+        from_queue_out = false;
+        source_out.clear();
+        if (!m.queued) {
+            if (!load_path(m.path, ids, snap, checks, err)) return false;
+            source_out = m.path;
+            return true;
+        }
+        std::filesystem::path published;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+                if (it->meta.job_id == m.job_id) {
+                    ids = std::move(it->ids);
+                    snap = std::move(it->snap);
+                    checks = std::move(it->checks);
+                    const size_t bytes = it->meta.bytes;
+                    queue_.erase(it);
+                    queued_bytes_ = queued_bytes_ >= bytes ? queued_bytes_ - bytes : 0;
+                    from_queue_out = true;
+                    cv_.notify_all();
+                    return true;
+                }
+            }
+            if (in_flight_.has_value() && in_flight_->job_id == m.job_id) {
+                cv_.wait(lk, [&] { return !in_flight_.has_value() || in_flight_->job_id != m.job_id; });
+            }
+            for (const auto& [jid, p] : finished_paths_) {
+                if (jid == m.job_id && !p.empty()) {
+                    published = p;
+                    break;
+                }
+            }
+        }
+        if (published.empty()) {
+            err = "queued conversation is no longer available";
+            return false;
+        }
+        if (!load_path(published, ids, snap, checks, err)) return false;
+        source_out = published;
+        return true;
+    }
+
+private:
+    struct PendingMeta {
+        uint64_t job_id = 0;
+        std::vector<int32_t> ids;
+        std::vector<Checkpoint> checks;
+        size_t bytes = 0;
+    };
+    struct PendingJob {
+        PendingMeta meta;
+        std::vector<int32_t> ids;
+        strata::core::PlainModel::Snapshot snap;
+        std::vector<Checkpoint> checks;
+        std::string why;
+    };
+
+    bool load_path(const std::filesystem::path& path, std::vector<int32_t>& ids,
+                   strata::core::PlainModel::Snapshot& snap, std::vector<Checkpoint>& checks, std::string& err) {
+        size_t bytes = 0;
+        bool used_direct = false;
+        std::error_code ec;
+        if (!session_read(path.string(), id, ids, &snap, checks, bytes, err, &used_direct)) {
+            std::filesystem::remove(path, ec);
+            forget(path);
+            return false;
+        }
+        last_io_direct.store(used_direct, std::memory_order_release);
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = std::find_if(entries.begin(), entries.end(), [&](const Entry& e) { return e.path == path; });
+        if (it != entries.end()) {
+            Entry e = std::move(*it);
+            entries.erase(it);
+            entries.push_back(std::move(e));
+        }
+        return true;
+    }
+    bool save_impl(const std::vector<int32_t>& ids, const strata::core::PlainModel::Snapshot& snap,
+                   const std::vector<Checkpoint>& all_checks, bool background, size_t& bytes,
+                   std::filesystem::path* published_path, std::string& err) {
         namespace fs = std::filesystem;
         std::vector<Checkpoint> checks = all_checks;
         // the system prompt's first (the next new chat of the client after a restart starts there), then the longest
@@ -760,7 +1048,13 @@ struct ConversationFolder {
         char name[32];
         std::snprintf(name, sizeof name, "%016llx", (unsigned long long) h);
         const fs::path path = dir / (std::string(name) + strata::core::kConversationPlainExtension);
-        if (!session_write(path.string(), id, ids, snap, checks, bytes, err, compress, &last_io_direct)) return false;
+        bool used_direct = false;
+        if (!session_write(path.string(), id, ids, snap, checks, bytes, err, compress, &used_direct, background))
+            return false;
+        last_io_direct.store(used_direct, std::memory_order_release);
+        if (published_path != nullptr) *published_path = path;
+        for (Checkpoint& c : checks) c.snap.reset();
+        std::lock_guard<std::mutex> lk(mu_);
         for (size_t i = 0; i < entries.size();) {
             const Entry& e = entries[i];
             if (e.path != path && e.ids.size() < ids.size() && std::equal(e.ids.begin(), e.ids.end(), ids.begin())) {
@@ -771,28 +1065,60 @@ struct ConversationFolder {
             }
             ++i;
         }
-        forget(path);
-        for (Checkpoint& c : checks) c.snap.reset();
+        forget_locked(path);
         entries.push_back({path, ids, std::move(checks), bytes});
-        expire();
+        expire_locked();
         return true;
     }
-    // Reads entry i back; a file that fails is deleted.  A file used starts its age again and becomes the newest.
-    bool load(size_t i, std::vector<int32_t>& ids, strata::core::PlainModel::Snapshot& snap,
-              std::vector<Checkpoint>& checks, std::string& err) {
-        const Entry e = entries.at(i);
-        size_t bytes = 0;
-        std::error_code ec;
-        if (!session_read(e.path.string(), id, ids, &snap, checks, bytes, err, &last_io_direct)) {
-            std::filesystem::remove(e.path, ec);
-            forget(e.path);
-            return false;
+    void writer_loop() {
+        strata::platform::name_this_thread("xestrata-disk");
+        for (;;) {
+            PendingJob job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) break;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                in_flight_ = job.meta;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            size_t bytes = 0;
+            std::filesystem::path published;
+            std::string ferr;
+            const bool ok = save_impl(job.ids, job.snap, job.checks, /*background=*/true, bytes, &published, ferr);
+            const size_t tokens = job.meta.ids.size();
+            const size_t qbytes = job.meta.bytes;
+            const uint64_t jid = job.meta.job_id;
+            std::string why = std::move(job.why);
+            // Release host buffers before marking done so flush() guarantees RAM is back.
+            job.ids.clear();
+            job.snap = {};
+            job.checks.clear();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                in_flight_.reset();
+                queued_bytes_ = queued_bytes_ >= qbytes ? queued_bytes_ - qbytes : 0;
+                if (ok) {
+                    finished_paths_.push_back({jid, std::move(published)});
+                    if (finished_paths_.size() > 64) finished_paths_.pop_front();
+                }
+            }
+            cv_.notify_all();
+            if (on_async_done) on_async_done(tokens, why, bytes, ms, ok ? std::string{} : ferr);
         }
-        std::filesystem::last_write_time(e.path, std::filesystem::file_time_type::clock::now(), ec);
-        entries.erase(entries.begin() + (std::ptrdiff_t) i);
-        entries.push_back(e);
-        return true;
     }
+
+    mutable std::mutex mu_;
+    mutable std::condition_variable cv_;
+    std::deque<PendingJob> queue_;
+    std::optional<PendingMeta> in_flight_;
+    std::deque<std::pair<uint64_t, std::filesystem::path>> finished_paths_;
+    uint64_t next_job_id_ = 1;
+    uint64_t queued_bytes_ = 0;
+    bool stop_ = false;
+    std::thread writer_;
 };
 
 // --control-vector-scaled FILE:SCALE[,...] (and --control-vector FILE), --control-vector-layer-range A B, --cvec-mode,
@@ -1349,41 +1675,56 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     " cvec=" + std::to_string((unsigned long long) cvecs.digest) +
                     " split=";
         for (const int64_t k : model.split_points()) folder.id += std::to_string((long long) k) + ",";
+        folder.on_async_done = [arch](size_t tokens, const std::string& why, size_t bytes, double ms,
+                                      const std::string& ferr) {
+            if (ferr.empty())
+                std::fprintf(stderr, "xestrata (%s): conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms\n",
+                             arch.c_str(), tokens, why.c_str(), bytes >> 20, ms);
+            else
+                std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), ferr.c_str());
+        };
         std::string ferr;
         if (folder.open(ferr))
-            std::fprintf(stderr, "xestrata (%s): conversation save: %s holds %zu usable conversations%s\n", arch.c_str(),
-                         folder.dir.string().c_str(), folder.entries.size(), folder.compress ? "; writing compressed" : "");
+            std::fprintf(stderr, "xestrata (%s): conversation save: %s holds %zu usable conversations (queue=%lld MiB)%s\n",
+                         arch.c_str(), folder.dir.string().c_str(), folder.entry_count(), (long long) folder.queue_mib,
+                         folder.compress ? "; writing compressed" : "");
         else {
             std::fprintf(stderr, "xestrata (%s): conversation save: %s; not saving conversations\n", arch.c_str(),
                          ferr.c_str());
             folder.dir.clear();
         }
     }
-    // a conversation the RAM cache lets go, to the folder (when it has one): failures are said and the request goes on
-    auto to_folder = [&](const std::vector<int32_t>& ids, const strata::core::PlainModel::Snapshot& snap,
-                         const std::vector<Checkpoint>& cks, const char* why) {
+    // a conversation the RAM cache lets go, to the folder (when it has one): queued asynchronously so serve stays non-blocking
+    auto to_folder = [&](std::vector<int32_t>&& fids, strata::core::PlainModel::Snapshot&& snap,
+                         std::vector<Checkpoint>&& cks, const char* why, bool flush_if_full = false) {
         // (the files hold states made with a loaded control vector on, the start's setting)
-        if (!folder.on() || ids.empty() || (strata::kernels::cvec().loaded() && !strata::kernels::cvec_enabled())) return;
-        const auto t0 = Clock::now();
-        size_t bytes = 0;
+        if (!folder.on() || fids.empty() || (strata::kernels::cvec().loaded() && !strata::kernels::cvec_enabled())) return;
         std::string ferr;
-        if (folder.save(ids, snap, cks, bytes, ferr))
-            std::fprintf(stderr, "xestrata (%s): conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms\n",
-                         arch.c_str(), ids.size(), why, bytes >> 20,
-                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-        else
+        if (!folder.enqueue(std::move(fids), std::move(snap), std::move(cks), why, ferr, flush_if_full))
             std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), ferr.c_str());
     };
-    // the live conversation itself to the folder, when the RAM cache cannot take it (its copy is freed after)
-    auto live_to_folder = [&](const char* why) {
+    // the live conversation itself to the folder, when the RAM cache cannot take it (queued asynchronously)
+    auto live_to_folder = [&](const char* why, bool flush_if_full = false) {
         if (!folder.on() || live.empty()) return;
-        const int64_t need = (int64_t) model.state_bytes((int64_t) live.size());
-        const auto avail = strata::core::available_host_bytes();
+        int64_t need = (int64_t) model.state_bytes((int64_t) live.size());
+        for (const Checkpoint& c : checks) need += (int64_t) c.snap->bytes();
+        if (!flush_if_full && !folder.can_enqueue((size_t) need, (int64_t) live.size())) return;
+        auto avail = strata::core::available_host_bytes();
+        if ((!avail || (int64_t) *avail - need <= cache.min_free) && folder.queued_bytes() > 0) {
+            folder.flush();
+            strata::core::release_free_heap();
+            avail = strata::core::available_host_bytes();
+        }
         if (!avail || (int64_t) *avail - need <= cache.min_free) return;
         strata::core::PlainModel::Snapshot snap;
         std::string serr;
-        if (model.save_state((int64_t) live.size(), snap, serr)) to_folder(live, snap, checks, why);
-        else std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), serr.c_str());
+        if (model.save_state((int64_t) live.size(), snap, serr)) {
+            std::vector<int32_t> fids = live;
+            std::vector<Checkpoint> fcks = checks;
+            to_folder(std::move(fids), std::move(snap), std::move(fcks), why, flush_if_full);
+        } else {
+            std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), serr.c_str());
+        }
     };
     auto folder_expired_at = Clock::now();
     std::vector<int32_t> out((size_t) std::max(opt.max_t, strata::spec::kWideCopyMaxTokens) + 2);
@@ -2388,7 +2729,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             }
             int64_t need = (int64_t) model.state_bytes((int64_t) live.size());
             for (const Checkpoint& c : checks) need += (int64_t) c.snap->bytes();
-            const auto avail = strata::core::available_host_bytes();
+            auto avail = strata::core::available_host_bytes();
+            if ((!avail || (int64_t) *avail - need <= cache.min_free) && folder.queued_bytes() > 0) {
+                folder.flush();
+                strata::core::release_free_heap();
+                avail = strata::core::available_host_bytes();
+            }
             if (need > cache.budget || !avail || (int64_t) *avail - need <= cache.min_free) {
                 live_to_folder("too large for the RAM cache");
                 return;
@@ -2397,8 +2743,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             while (!cache.parked.empty() &&
                    ((int) cache.parked.size() >= cache.slots || cache.used() + need > cache.budget)) {
                 if (std::prev(cache.parked.end()) == keep) break;
-                to_folder(cache.parked.back().ids, cache.parked.back().snap, cache.parked.back().checks, "evicted");
-                cache.pop_parked_back();
+                auto ev = cache.take_parked_back();
+                to_folder(std::move(ev.ids), std::move(ev.snap), std::move(ev.checks), "evicted");
                 ++cache.evictions;
                 dropped = true;
             }
@@ -2434,13 +2780,18 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 return;
             int64_t need = (int64_t) model.state_bytes((int64_t) sl.ids.size());
             for (const Checkpoint& c : sl.checks) need += (int64_t) c.snap->bytes();
-            const auto avail = strata::core::available_host_bytes();
+            auto avail = strata::core::available_host_bytes();
+            if ((!avail || (int64_t) *avail - need <= cache.min_free) && folder.queued_bytes() > 0) {
+                folder.flush();
+                strata::core::release_free_heap();
+                avail = strata::core::available_host_bytes();
+            }
             if (need > cache.budget || !avail || (int64_t) *avail - need <= cache.min_free) return;
             bool dropped = false;
             while (!cache.parked.empty() &&
                    ((int) cache.parked.size() >= cache.slots || cache.used() + need > cache.budget)) {
-                to_folder(cache.parked.back().ids, cache.parked.back().snap, cache.parked.back().checks, "evicted");
-                cache.pop_parked_back();
+                auto ev = cache.take_parked_back();
+                to_folder(std::move(ev.ids), std::move(ev.snap), std::move(ev.checks), "evicted");
                 ++cache.evictions;
                 dropped = true;
             }
@@ -2534,50 +2885,52 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     best_ck = ck;
                 }
             }
-            // --conversation-save: a file that serves more of it than the live state and every parked one, as far as
-            // the RAM it is read into leaves the floor free
-            size_t from_file = folder.entries.size();
-            int file_ck = -1;
+            // --conversation-save: a file (or pending async-write entry) that serves more of it than the live state
+            // and every parked one, as far as the RAM it is read into leaves the floor free
             const auto avail = strata::core::available_host_bytes();
             const bool files_ok = !strata::kernels::cvec().loaded() || strata::kernels::cvec_enabled();
-            for (size_t i = 0; avail && files_ok && i < folder.entries.size(); ++i) {
-                const auto& e = folder.entries[i];
-                if ((int64_t) *avail - (int64_t) e.bytes <= cache.min_free) continue;
-                int ck = -1;
-                const int64_t r = takes_at(e.ids, e.checks, ck);
-                if (r > best_r && (r == (int64_t) e.ids.size() || ck >= 0)) {
-                    from_file = i;
-                    file_ck = ck;
-                    best_r = r;
+            ConversationFolder::Match file_match;
+            if (folder.on() && files_ok) {
+                file_match = folder.best_match(best_r, avail, cache.min_free, takes_at);
+                if (file_match.tokens > best_r) {
+                    best_r = file_match.tokens;
                     best = cache.parked.end();
                     from_head = false;
                     best_ck = -1;
+                } else {
+                    file_match = {};
                 }
             }
-            if (from_file < folder.entries.size()) {
+            if (file_match.tokens > 0) {
                 const auto f0 = Clock::now();
                 std::vector<int32_t> fids;
                 strata::core::PlainModel::Snapshot snap;
                 std::vector<Checkpoint> fchecks;
+                std::filesystem::path source;
+                bool from_queue = false;
                 std::string ferr;
-                if (folder.load(from_file, fids, snap, fchecks, ferr) &&
-                    (file_ck < 0 || (size_t) file_ck < fchecks.size())) {
-                    const auto& source = folder.entries.back().path;
-                    std::error_code ec;
-                    const auto modified = std::filesystem::last_write_time(source, ec);
-                    const auto origin = ec ? nullptr : std::make_shared<strata::core::ConversationDiskOrigin>(
-                        strata::core::ConversationDiskOrigin{source, modified});
+                if (folder.load_match(file_match, fids, snap, fchecks, source, from_queue, ferr) &&
+                    (file_match.ck < 0 || (size_t) file_match.ck < fchecks.size())) {
+                    std::shared_ptr<const strata::core::ConversationDiskOrigin> origin;
+                    if (!source.empty()) {
+                        std::error_code ec;
+                        const auto modified = std::filesystem::last_write_time(source, ec);
+                        if (!ec)
+                            origin = std::make_shared<strata::core::ConversationDiskOrigin>(
+                                strata::core::ConversationDiskOrigin{source, modified});
+                    }
                     park_live(cache.parked.end());   // the live conversation first
                     if (!model.restore_state(snap, err) ||
-                        (file_ck >= 0 && !model.restore_recurrent(*fchecks[(size_t) file_ck].snap, err))) {
+                        (file_match.ck >= 0 && !model.restore_recurrent(*fchecks[(size_t) file_match.ck].snap, err))) {
                         std::printf("FATAL %s\n", err.c_str());
                         std::fflush(stdout);
                         return 1;
                     }
-                    std::fprintf(stderr, "xestrata (%s): conversation save: read %zu tokens (%zu MiB) in %.1f ms%s\n",
-                                 arch.c_str(), fids.size(), snap.bytes() >> 20,
+                    std::fprintf(stderr, "xestrata (%s): conversation save: %s %zu tokens (%zu MiB) in %.1f ms%s\n",
+                                 arch.c_str(), from_queue ? "reclaimed queued" : "read", fids.size(),
+                                 snap.bytes() >> 20,
                                  std::chrono::duration<double, std::milli>(Clock::now() - f0).count(),
-                                 file_ck >= 0 ? ", from its checkpoint" : "");
+                                 file_match.ck >= 0 ? ", from its checkpoint" : "");
                     live_origin = origin;
                     live = std::move(fids);
                     checks = std::move(fchecks);
@@ -2773,8 +3126,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (!model.freeze_state(L, false, he.snap, herr)) return;
             he.disk_origin = live_origin;
             he.ids.assign(keys.begin(), keys.begin() + (std::ptrdiff_t) L);
-            if (cache.put_head(std::move(he), [&](const ConversationCache::Entry& ev) {
-                    to_folder(ev.ids, ev.snap, ev.checks, "evicted");
+            if (cache.put_head(std::move(he), [&](ConversationCache::Entry&& ev) {
+                    to_folder(std::move(ev.ids), std::move(ev.snap), std::move(ev.checks), "evicted");
                 })) {
                 std::fprintf(stderr, "xestrata (%s): protected head snapshot at %lld tokens (%zu MiB, locked_bytes=%zu)\n",
                              arch.c_str(), (long long) L, cache.head ? cache.head->snap.bytes() >> 20 : 0u, cache.locked);
@@ -3785,17 +4138,23 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
     }
     // --conversation-save: the parked conversations, the least recently used first, and the live one, for the next
-    // start
+    // start; drain the background writer before exiting
     if (folder.on()) {
-        for (auto it = cache.parked.rbegin(); it != cache.parked.rend(); ++it)
-            to_folder(it->ids, it->snap, it->checks, "at the end");
+        while (!cache.parked.empty()) {
+            auto ev = cache.take_parked_back();
+            to_folder(std::move(ev.ids), std::move(ev.snap), std::move(ev.checks), "at the end", /*flush_if_full=*/true);
+        }
         for (size_t b = 0; b < bs.size(); ++b) {   // the slots' conversations as well
             strata::core::PlainModel::Snapshot snap;
             std::string serr;
-            if ((bs[b].held || bs[b].active) && model.save_slot((int) b, (int64_t) bs[b].ids.size(), snap, serr))
-                to_folder(bs[b].ids, snap, bs[b].checks, "at the end");
+            if ((bs[b].held || bs[b].active) && model.save_slot((int) b, (int64_t) bs[b].ids.size(), snap, serr)) {
+                std::vector<int32_t> fids = bs[b].ids;
+                std::vector<Checkpoint> fcks = bs[b].checks;
+                to_folder(std::move(fids), std::move(snap), std::move(fcks), "at the end", /*flush_if_full=*/true);
+            }
         }
-        live_to_folder("at the end");
+        live_to_folder("at the end", /*flush_if_full=*/true);
+        folder.flush();
     }
     if (const std::string ca = model.idle_arena_report(); !ca.empty())
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
@@ -3978,6 +4337,10 @@ static void plain_usage(const std::string& arch) {
                  "                       (default 2)\n"
                  "  --conversation-save-compress  --serve: compress the files' floating-point parts (c-blosc2 ZSTD;\n"
                  "                       only in a build that found libblosc2)\n"
+                 "  --conversation-save-queue-mib N  --serve: RAM budget in MiB for the background disk writer queue\n"
+                 "                       (default 4096; 0 = write synchronously on the serve thread)\n"
+                 "  --conversation-save-min-tokens N  --serve: only persist conversations at least N tokens long\n"
+                 "                       (default 0 = no floor)\n"
                  "  --session-min-free-mib N  --serve: disk space a saved conversation must leave free (default 4096;\n"
                  "                       0 = no check)\n"
                  "  --ram-reserve-mib N  leave N MiB of RAM free for other programs (setup's --ram-reserve-gib): the\n"
@@ -4103,7 +4466,8 @@ int plain_main(int argc, char** argv) {
     // the rest of the common options (the ranges are plain's own; the conversation group's values are
     // parsed into these and converted to plain's units below)
     int64_t conv_mib = 0, conv_min_free = 0, conv_min_tokens = 0, conv_park_gain = 0, conv_save_mib = 0,
-            conv_hours = 0, conv_session_min_free = 0, conv_memory_limit = 0, conv_ram_reserve = 0;
+            conv_hours = 0, conv_save_queue_mib = 4096, conv_save_min_tokens = 0, conv_session_min_free = 0,
+            conv_memory_limit = 0, conv_ram_reserve = 0;
     int conv_slots = 0, conv_checkpoints = 0;
     const std::string pool_tasks_msg = who + ": --pool-tasks takes 0..4096";
     shared.serve = &serve;
@@ -4191,6 +4555,8 @@ int plain_main(int argc, char** argv) {
     shared.conversation_save_checkpoints = &conv_checkpoints;
     shared.conversation_save_mib = &conv_save_mib;
     shared.conversation_save_hours = &conv_hours;
+    shared.conversation_save_queue_mib = &conv_save_queue_mib;
+    shared.conversation_save_min_tokens = &conv_save_min_tokens;
     shared.session_min_free_mib = &conv_session_min_free;
     shared.memory_limit_mib = &conv_memory_limit;
     shared.ram_reserve_mib = &conv_ram_reserve;
@@ -4224,6 +4590,8 @@ int plain_main(int argc, char** argv) {
             else if (a == "--conversation-save-checkpoints") folder.checkpoints = conv_checkpoints;
             else if (a == "--conversation-save-mib") folder.budget_mib = conv_save_mib;
             else if (a == "--conversation-save-hours") folder.hours = conv_hours;
+            else if (a == "--conversation-save-queue-mib") folder.queue_mib = conv_save_queue_mib;
+            else if (a == "--conversation-save-min-tokens") folder.min_tokens = conv_save_min_tokens;
             else if (a == "--session-min-free-mib") folder.min_free_mib = conv_session_min_free;
             else if (a == "--memory-limit-mib") memory_limit_mib = conv_memory_limit;
             else if (a == "--ram-reserve-mib")

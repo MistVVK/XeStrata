@@ -554,6 +554,8 @@ struct Options {
     int64_t conversation_save_mib = 32768;
     int64_t conversation_save_hours = 48;
     bool conversation_save_compress = false;   // the floating-point parts through c-blosc2 (built only when found)
+    int64_t conversation_save_queue_mib = 4096;  // async disk write queue RAM cap (0 = synchronous)
+    int64_t conversation_save_min_tokens = 0;    // skip writing conversations shorter than this many tokens (0 = off)
     /// --serve: park only after the conversation has advanced this many tokens past the copy it would supersede.
     /// A conversation that moved a few hundred tokens writes a full snapshot again, and the turn after that drops it
     /// (drop_superseded) after writing the same bytes once more, so on a long single conversation every turn pays a
@@ -783,6 +785,10 @@ void usage() {
                  "  --conversation-save-hours N  --serve: delete a file N hours after its last use (default 48)\n"
                  "  --conversation-save-compress  --serve: compress the files' floating-point parts (c-blosc2 ZSTD;\n"
                  "                       10-15%% smaller; only in a build that found libblosc2)\n"
+                 "  --conversation-save-queue-mib N  --serve: RAM budget in MiB for the background disk writer queue\n"
+                 "                       (default 4096; 0 = write synchronously on the serve thread)\n"
+                 "  --conversation-save-min-tokens N  --serve: only persist conversations at least N tokens long\n"
+                 "                       (default 0 = no floor)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
                  "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 16384, 0 = off)\n"
                  "  --reply-checkpoint-every N  --serve: a checkpoint every N tokens of a reply, the newest kept (default\n"
@@ -3147,6 +3153,8 @@ int main(int argc, char** argv) {
     shared.conversation_save_checkpoints = &o.conversation_save_checkpoints;
     shared.conversation_save_mib = &o.conversation_save_mib;
     shared.conversation_save_hours = &o.conversation_save_hours;
+    shared.conversation_save_queue_mib = &o.conversation_save_queue_mib;
+    shared.conversation_save_min_tokens = &o.conversation_save_min_tokens;
     shared.session_min_free_mib = &o.session_min_free_mib;
     shared.memory_limit_mib = &o.memory_limit_mib;
     shared.ram_reserve_mib = &o.ram_reserve_mib;
@@ -10565,35 +10573,44 @@ int main(int argc, char** argv) {
             dopt.checkpoints = (size_t) o.conversation_save_checkpoints;
             dopt.compress = o.conversation_save_compress;
             dopt.stage_parts = multi_gpu ? stages.size() : 0;
+            dopt.queue_budget = (size_t) o.conversation_save_queue_mib << 20;
+            dopt.min_tokens = o.conversation_save_min_tokens;
+            dopt.before_async_write = [] {
+                strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC
+                strata::core::conversation_park_join();                // STRATA_PARK_ASYNC
+            };
+            dopt.on_async_done = [](size_t tokens, const std::string& why, size_t written, double ms, size_t files,
+                                    size_t folder_bytes, const std::string& err) {
+                if (err.empty())
+                    std::fprintf(stderr, "xestrata serve: conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms; "
+                                         "files=%zu folder=%zu MiB\n",
+                                 tokens, why.c_str(), written >> 20, ms, files, folder_bytes >> 20);
+                else
+                    std::fprintf(stderr, "xestrata serve: conversation save: %zu tokens not written (%s)\n",
+                                 tokens, err.c_str());
+            };
             std::string de;
             if (disk.open(std::move(dopt), de))
                 std::fprintf(stderr, "xestrata serve: conversation save: %s holds %zu usable conversations (%zu MiB in "
-                                     "the folder)%s\n", o.conversation_save.c_str(), disk.size(),
-                             disk.folder_bytes() >> 20, o.conversation_save_compress ? "; writing compressed" : "");
+                                     "the folder; queue=%lld MiB)%s\n", o.conversation_save.c_str(), disk.size(),
+                             disk.folder_bytes() >> 20, (long long) o.conversation_save_queue_mib,
+                             o.conversation_save_compress ? "; writing compressed" : "");
             else
                 std::fprintf(stderr, "xestrata serve: conversation save: off (%s)\n", de.c_str());
         }
         Clock::time_point disk_expired_at = Clock::now();
         // a failed write loses only the saved copy: the conversation is read again when it comes back
-        auto save_one = [&](const strata::core::SavedConversation& image, const char* why) {
+        auto enqueue_one = [&](strata::core::SavedConversation&& image, const char* why) {
             if (!disk.enabled() || nan_flush) return;
-            strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: its running states have landed
-            strata::core::conversation_park_join();                // STRATA_PARK_ASYNC: and its K/V
-            const auto t0 = Clock::now();
-            size_t written = 0;
+            const size_t tokens = image.live.ids.size();
             std::string de;
-            if (disk.save(image, written, de))
-                std::fprintf(stderr, "xestrata serve: conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms; "
-                                     "files=%zu folder=%zu MiB\n", image.live.ids.size(), why, written >> 20,
-                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), disk.size(),
-                             disk.folder_bytes() >> 20);
-            else
+            if (!disk.enqueue(std::move(image), why, de))
                 std::fprintf(stderr, "xestrata serve: conversation save: %zu tokens not written (%s)\n",
-                             image.live.ids.size(), de.c_str());
+                             tokens, de.c_str());
         };
-        std::vector<strata::core::SavedConversation> evicted;   // what the RAM cache pushed out, until written
+        std::vector<strata::core::SavedConversation> evicted;   // what the RAM cache pushed out, until queued
         auto save_evicted = [&]() {
-            for (const auto& image : evicted) save_one(image, "evicted");
+            for (auto& image : evicted) enqueue_one(std::move(image), "evicted");
             evicted.clear();
         };
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
@@ -10753,8 +10770,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata serve: conversation cache: dropped %zu superseded cop%s of this "
                              "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
             const bool room = conversations.make_room(estimate, held, disk.enabled() ? &evicted : nullptr);
-            save_evicted();   // before the capture allocates: the pushed-out images are freed once written
-            if (!room) {
+            save_evicted();   // hand pushed-out images to the async disk writer (non-blocking)
+            const bool direct_disk = !room && disk.enabled() && !nan_flush &&
+                                     disk.can_enqueue(estimate, (int64_t) src.ids.size());
+            if (!room && !direct_disk) {
                 std::fprintf(stderr, "xestrata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available "
                                      "budget)\n", estimate >> 20);
                 return true;
@@ -10779,15 +10798,21 @@ int main(int argc, char** argv) {
                     return strata::core::conversation_memory_admit(
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
+                auto flush_queue_for_ram = [&] {
+                    if (disk.queued_bytes() == 0) return false;
+                    disk.flush();
+                    strata::core::release_free_heap();
+                    return admit();
+                };
                 // upstream 8c71c492 (#5697): freed memory can stay in the C library's heap, which MemAvailable does not
                 // count (make_room's evictions, dropped checkpoints): a failed check hands it back first, and
                 // evict_oldest() hands back each entry it drops, so the next check reads it from /proc/meminfo.
-                bool fits = admit() || (strata::core::release_free_heap() && admit());
+                bool fits = admit() || (strata::core::release_free_heap() && admit()) || flush_queue_for_ram();
                 while (!fits && conversations.size() > 0 && freed < conversations.slots() &&
                        conversations.evict_oldest(disk.enabled() ? &evicted : nullptr)) {
                     ++freed;
                     save_evicted();
-                    fits = admit();
+                    fits = admit() || flush_queue_for_ram();
                 }
                 if (!fits) {
                     std::fprintf(stderr, "xestrata serve: conversation cache: skip parking (physical RAM admission; need "
@@ -10842,14 +10867,28 @@ int main(int argc, char** argv) {
                 }
                 image.disk_origin = src.disk_origin;
                 const size_t snapshot_bytes = image.bytes();
-                const bool stored = conversations.put(std::move(image), held, disk.enabled() ? &evicted : nullptr);
-                std::fprintf(stderr, "xestrata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu "
-                                     "bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu locked_bytes=%zu\n",
-                             stored ? "parked" : "skipped", src.ids.size(), src.what,
-                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes,
-                             reused_bytes, conversations.locked_bytes());
-                save_evicted();
+                const bool fit_ram = !direct_disk &&
+                                     conversations.make_room(snapshot_bytes, held, disk.enabled() ? &evicted : nullptr);
+                if (!direct_disk) save_evicted();
+                if (!fit_ram) {
+                    const bool offloaded = disk.enabled() && !nan_flush;
+                    if (offloaded) enqueue_one(std::move(image), "direct-disk");
+                    std::fprintf(stderr, "xestrata serve: conversation cache: %s %zu tokens%s in %.1f ms; "
+                                         "parked=%zu bytes=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
+                                 offloaded ? "offloaded" : "skipped", src.ids.size(), src.what,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.size(), conversations.bytes(), snapshot_bytes, reused_bytes);
+                } else {
+                    const bool stored = conversations.put(std::move(image), held, disk.enabled() ? &evicted : nullptr);
+                    std::fprintf(stderr, "xestrata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu "
+                                         "bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu locked_bytes=%zu\n",
+                                 stored ? "parked" : "skipped",
+                                 src.ids.size(), src.what,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes,
+                                 reused_bytes, conversations.locked_bytes());
+                    save_evicted();
+                }
             } catch (const std::bad_alloc&) {
                 evicted.clear();
                 // the live session is untouched: read the prompt the ordinary way instead of ending the server
@@ -14635,9 +14674,15 @@ int main(int argc, char** argv) {
                                               : strata::core::ConversationDisk::Match{};
             if (saved.tokens > std::max(resume, slot_tokens) && saved.tokens > parked.tokens) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
-                const size_t need = disk.load_bytes(saved.index);
-                if (!strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need,
-                                                             floor)) {
+                const size_t need = disk.load_bytes(saved);
+                bool mem_ok = strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need,
+                                                                      floor);
+                if (!mem_ok && !saved.queued && disk.queued_bytes() > 0) {
+                    disk.flush();
+                    strata::core::release_free_heap();
+                    mem_ok = strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, floor);
+                }
+                if (!mem_ok) {
                     std::fprintf(stderr, "xestrata serve: conversation save: skip reading %zu MiB (physical RAM "
                                          "admission)\n", need >> 20);
                 } else {
@@ -14645,15 +14690,17 @@ int main(int argc, char** argv) {
                     std::string de;
                     try {
                         strata::core::SavedConversation image;
-                        if (disk.load(saved.index, image, de)) {
-                            disk.touch(saved.index);
-                            image.disk_origin = disk.origin(disk.size() - 1);
+                        if (disk.load(saved, image, de)) {
+                            disk.touch(saved);
+                            image.disk_origin = disk.origin(saved);
+                            const size_t loaded_bytes = image.bytes();
                             incoming.emplace(std::move(image));
                             in_tokens = saved.tokens;
                             in_live = saved.live;
-                            in_source = "disk";
-                            std::fprintf(stderr, "xestrata serve: conversation save: read %zu MiB in %.1f ms\n",
-                                         need >> 20,
+                            in_source = saved.queued ? "disk-queue" : "disk";
+                            std::fprintf(stderr, "xestrata serve: conversation save: %s %zu MiB in %.1f ms\n",
+                                         saved.queued && need == 0 ? "reclaimed queued" : "read",
+                                         (need > 0 ? need : loaded_bytes) >> 20,
                                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                         } else {
                             std::fprintf(stderr, "xestrata serve: conversation save: %s\n", de.c_str());
@@ -18066,9 +18113,17 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
-        // --conversation-save: the parked conversations, then the live one (the newest file)
+        // --conversation-save: the parked conversations, then the live one (the newest file), draining the async writer
         if (disk.enabled()) {
-            for (const auto& image : conversations.entries()) save_one(image, "exit");
+            auto save_exit = [&](strata::core::SavedConversation&& image) {
+                if (!disk.enabled() || nan_flush) return;
+                const size_t tokens = image.live.ids.size();
+                std::string de;
+                if (!disk.enqueue(std::move(image), "exit", de, /*flush_if_full=*/true))
+                    std::fprintf(stderr, "xestrata serve: conversation save: %zu tokens not written (%s)\n",
+                                 tokens, de.c_str());
+            };
+            while (conversations.size() > 0) save_exit(conversations.take(0));
             if (live_ok && !live.empty()) {
                 (void) conversations.take_reuse();   // its RAM goes before the live session's capture
                 const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, loop_cached};
@@ -18077,8 +18132,15 @@ int main(int argc, char** argv) {
                     const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                     size_t estimate = 0;
                     if (!ver.wait_commit(de) || !snapshot_bytes(view, estimate, de)) return false;
-                    if (!strata::core::conversation_memory_admit(strata::core::available_host_bytes(),
-                                                                 estimate, floor)) {
+                    bool mem_ok = strata::core::conversation_memory_admit(strata::core::available_host_bytes(),
+                                                                          estimate, floor);
+                    if (!mem_ok && disk.queued_bytes() > 0) {
+                        disk.flush();
+                        strata::core::release_free_heap();
+                        mem_ok = strata::core::conversation_memory_admit(strata::core::available_host_bytes(),
+                                                                         estimate, floor);
+                    }
+                    if (!mem_ok) {
                         de = "physical RAM admission";
                         return false;
                     }
@@ -18088,7 +18150,7 @@ int main(int argc, char** argv) {
                 };
                 try {
                     strata::core::SavedConversation image;
-                    if (capture(image)) save_one(image, "exit");
+                    if (capture(image)) save_exit(std::move(image));
                     else std::fprintf(stderr, "xestrata serve: conversation save: live session not written (%s)\n",
                                       de.c_str());
                 } catch (const std::bad_alloc&) {
@@ -18096,6 +18158,7 @@ int main(int argc, char** argv) {
                                          "failed)\n");
                 }
             }
+            disk.flush();
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
         // the GPUs' queues drained before main's locals free their memory, as on SIGTERM (route_stop_signals): a
