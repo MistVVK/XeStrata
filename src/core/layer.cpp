@@ -679,8 +679,26 @@ bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChu
         }
         return strata::gpu::device_sync();
     }
-    for (auto& p : pools())
-        if (!pool_grow(*p, cells, take)) return false;
+    const int64_t prev_cells = qsa_kv_elastic_cells();
+    for (size_t i = 0; i < pools().size(); ++i) {
+        if (!pool_grow(*pools()[i], cells, take)) {
+            // Roll back any newly mapped chunks across all pools so failure leaves pool state atomic.
+            if (prev_cells < std::numeric_limits<int64_t>::max()) {
+                const uint64_t G = strata::core::vmm_granularity();
+                for (size_t j = 0; j <= i; ++j) {
+                    auto& rp = *pools()[j];
+                    const int64_t keep = pool_slots(rp, prev_cells);
+                    for (size_t a = 0; a < rp.off.size(); ++a) {
+                        const int64_t c0 = (int64_t) (rp.off[a] / G), c1 = c0 + pool_chunks(rp, a, keep);
+                        const int64_t end = a + 1 < rp.off.size() ? (int64_t) (rp.off[a + 1] / G) : rp.range.chunks();
+                        strata::core::kv_elastic_unmap(rp.range, c1, end,
+                                                       [](strata::core::VmmChunk h) { strata::core::vmm_chunk_free(h); });
+                    }
+                }
+            }
+            return false;
+        }
+    }
     return strata::gpu::device_sync();
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
@@ -726,6 +744,23 @@ uint64_t qsa_kv_elastic_full_bytes() {
         else n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
     }
     return n;
+}
+int64_t qsa_kv_elastic_max_cells(uint64_t max_chunks, int64_t max_cells) {
+    if (pools().empty() || max_cells <= 0) return std::max<int64_t>(0, max_cells);
+    const uint64_t unit = qsa_kv_elastic_unit_bytes();
+    if (unit == 0) return max_cells;
+    std::vector<strata::core::KvRangeShape> ranges;
+    for (const auto& p : pools()) {
+        const uint64_t pt = static_cast<uint64_t>(std::max<int64_t>(1, p->page_size));
+        for (uint64_t per : p->per_slot) ranges.push_back({pt, per});
+    }
+    return static_cast<int64_t>(strata::core::kv_max_tokens_alone(ranges, unit, max_chunks,
+                                                                  static_cast<uint64_t>(max_cells)));
+}
+strata::core::KvAdmitVerdict qsa_kv_elastic_admit(int64_t cells, uint64_t free_chunks, uint64_t total_chunks) {
+    const uint64_t need = static_cast<uint64_t>(std::max<int64_t>(0, qsa_kv_elastic_need(cells)));
+    const uint64_t committed = total_chunks > free_chunks ? total_chunks - free_chunks : 0;
+    return strata::core::kv_admit(committed, need, total_chunks);
 }
 namespace {
 

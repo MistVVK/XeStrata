@@ -47,6 +47,7 @@
 #include <cstdio>
 #include <functional>
 
+#include "strata/core/kv_admission.hpp"
 #include "strata/core/vmm.hpp"
 #include <cstdlib>
 #include <cstdint>
@@ -314,6 +315,10 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+/// Largest cell count in [0, max_cells] whose per-range chunk rounding fits within `max_chunks`.
+int64_t qsa_kv_elastic_max_cells(uint64_t max_chunks, int64_t max_cells);
+/// Chunk-exact admission verdict for growing elastic pools to `cells` given `free_chunks` and `total_chunks`.
+KvAdmitVerdict qsa_kv_elastic_admit(int64_t cells, uint64_t free_chunks, uint64_t total_chunks);
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
