@@ -17,6 +17,9 @@ let chatPy = Path.Combine(app, "chat.py")
 /// An installed model's image generation changed (setup.py's setup_images, the config's "images" rewritten).
 let imageInstallPy = Path.Combine(app, "tools", "image", "install.py")
 
+/// Thin coding-agent harness launcher (`xestrata agent <harness>`).
+let agentLauncherPy = Path.Combine(app, "serve", "agent_launcher.py")
+
 let python = Platform.current.Python
 
 /// The launcher's own log of the errors that stop it (#50: a crash left no trace).

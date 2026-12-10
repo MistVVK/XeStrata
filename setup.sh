@@ -14,7 +14,7 @@ ok_py() { "$1" -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >
 # .venv and install nothing (a user ran --help to look, on a work machine, and apt installed Python's packages)
 for arg in "$@"; do
   case $1:$arg in
-    chat:*|images:*) ;;                # their own --help, once the venv is there
+    chat:*|images:*|agent:*) ;;        # their own --help, once the venv is there
     *:-h|*:--help|*:--check)
       for c in .venv/bin/python python3 python; do
         if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null
@@ -79,5 +79,6 @@ case $1 in
   chat) shift; exec .venv/bin/python chat.py "$@" ;;
   gui) shift; exec .venv/bin/python setup.py --gui "$@" ;;
   images) shift; exec .venv/bin/python tools/image/install.py "$@" ;;
+  agent) shift; exec .venv/bin/python -m serve.agent_launcher "$@" ;;
 esac
 exec .venv/bin/python setup.py "$@"

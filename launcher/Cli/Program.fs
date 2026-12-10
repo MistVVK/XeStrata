@@ -17,6 +17,7 @@ let main argv =
         match List.ofArray argv with
         | "chat" :: rest -> Setup.runOnConsole Places.chatPy rest
         | "images" :: rest -> Setup.runOnConsole Places.imageInstallPy rest
+        | "agent" :: rest -> Setup.runOnConsole Places.agentLauncherPy rest
         | "gui" :: rest ->
             let si = System.Diagnostics.ProcessStartInfo(System.IO.Path.Combine(System.AppContext.BaseDirectory, "xestrata.exe"))
             for a in rest do

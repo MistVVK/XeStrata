@@ -13466,6 +13466,9 @@ def setup_image_only(a, gpu: dict, found: list, gpu_chosen: bool, port: int, ado
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "agent":
+        from serve import agent_launcher
+        return agent_launcher.main(sys.argv[2:])
     # Windows: the 7z's prebuilt engine only (PACKAGED); this folder compiles one on Linux only
     if sys.platform != "linux" and not (WIN and PACKAGED):
         fail("XeStrata runs on Linux, and on Windows from its 7z" if WIN else "XeStrata runs on Linux and Windows")

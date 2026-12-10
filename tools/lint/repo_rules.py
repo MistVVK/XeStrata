@@ -316,12 +316,12 @@ def check_platform_and_cmake(root: Path, files: list[str]) -> list[str]:
         sh_txt = setup_sh.read_text(encoding="utf-8", errors="replace")
         if "setup.py" not in sh_txt or '"$@"' not in sh_txt:
             problems.append('setup.sh: must forward "$@" verbatim to setup.py')
-        for sub in ("chat)", "images)", "gui)"):
+        for sub in ("chat)", "images)", "gui)", "agent)"):
             if sub not in sh_txt:
                 problems.append(f"setup.sh: missing '{sub[:-1]}' subcommand forwarding")
     if cli_fs.is_file():
         fs_txt = cli_fs.read_text(encoding="utf-8", errors="replace")
-        for sub in ("chat", "images", "gui"):
+        for sub in ("chat", "images", "gui", "agent"):
             if f'"{sub}"' not in fs_txt:
                 problems.append(f"launcher/Cli/Program.fs: missing '{sub}' subcommand forwarding")
     return problems

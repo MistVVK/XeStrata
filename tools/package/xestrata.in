@@ -20,4 +20,8 @@ if [ "$1" = images ]; then
   shift
   exec python3 "@CMAKE_INSTALL_FULL_DATADIR@/xestrata/tools/image/install.py" "$@"
 fi
+if [ "$1" = agent ]; then
+  shift
+  exec python3 "@CMAKE_INSTALL_FULL_DATADIR@/xestrata/serve/agent_launcher.py" "$@"
+fi
 exec python3 "@CMAKE_INSTALL_FULL_DATADIR@/xestrata/setup.py" "$@"
