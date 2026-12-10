@@ -571,8 +571,44 @@ bool classify_encoding_mix_v2(const rad::RadEncoding& enc, Form& out_form, std::
     }
 
     if (rad::rad_enc_is(enc, "mix.madg")) {
-        set_err(err, "iqr v2: mix.madg is not yet supported in Phase 1");
-        return false;
+        if (!out_form.rotated) {
+            set_err(err, "iqr v2: mix.madg requires fwht128/256/512 transform");
+            return false;
+        }
+        const int g = static_cast<int>(cp.block[0]);
+        const int k = unsigned_bits(cp.dtype);
+        if ((g != 2 && g != 4) || cp.block[1] != 1 || k < 2 || k > 7) {
+            set_err(err, "iqr v2: invalid mix.madg codes plane");
+            return false;
+        }
+        if (enc.n_planes < 3) {
+            set_err(err, "iqr v2: mix.madg missing trellis.madg or scale plane");
+            return false;
+        }
+        const rad::RadEncPlane& mp = enc.plane[1];
+        if (std::strncmp(mp.role, "trellis.madg", rad::kRadEncStr) != 0 || mp.kind != rad::kRadPlaneTable ||
+            mp.dtype != rad::kRadU32 || static_cast<int>(mp.extent[0]) != g || mp.extent[1] != 2) {
+            set_err(err, "iqr v2: invalid trellis.madg table plane for mix.madg");
+            return false;
+        }
+        const int run_rows = static_cast<int>(mp.block[0]);
+        const int L = static_cast<int>(mp.block[1]);
+        if (!madg_recipe_valid(g, k, L, run_rows)) {
+            set_err(err, "iqr v2: unsupported mix.madg (g,k,L,run) tuple");
+            return false;
+        }
+        ScaleKind sc = ScaleKind::RowF32;
+        if (!classify_v2_scale_tail(enc, 2, sc)) {
+            set_err(err, "iqr v2: unsupported scale plane configuration for mix.madg");
+            return false;
+        }
+        out_form.kind = Kind::TrellisMadG;
+        out_form.scale = sc;
+        out_form.g = g;
+        out_form.bits = k;
+        out_form.state_bits = L;
+        out_form.run_rows = run_rows;
+        return true;
     }
 
     set_err(err, "iqr v2: unsupported encoding scheme");
@@ -799,19 +835,42 @@ bool extract_canonical_planes(const rad::RadReader& reader, const rad::RadFileEn
         out_form.mad_a = ab[0];
         out_form.mad_b = ab[1];
     } else if (const uint8_t* mg = reader.find_plane(entry, "trellis.madg", &p, &ep)) {
-        if (!p || p->bytes < 2 * sizeof(uint32_t)) {
-            set_err(err, "iqr: trellis.madg plane too short");
+        const int g = (out_form.kind == Kind::TrellisMadG) ? out_form.g : 1;
+        const size_t need_mad_bytes = static_cast<size_t>(g) * 2u * sizeof(uint32_t);
+        if (!p || p->bytes < need_mad_bytes || (out_form.kind == Kind::TrellisMadG && p->bytes != need_mad_bytes)) {
+            set_err(err, "iqr: trellis.madg plane size mismatch");
             return false;
         }
         out_planes.mad = reinterpret_cast<const uint32_t*>(mg);
-        uint32_t ab[2] = {};
-        std::memcpy(ab, mg, sizeof(ab));
+        uint32_t ab[8] = {};
+        std::memcpy(ab, mg, need_mad_bytes);
         out_form.mad_a = ab[0];
         out_form.mad_b = ab[1];
+        for (size_t j = 0; j < 4; ++j) {
+            const bool live = j < static_cast<size_t>(g);
+            out_form.mad_a_g[j] = live ? ab[2u * j] : 0u;
+            out_form.mad_b_g[j] = live ? ab[2u * j + 1u] : 0u;
+        }
         if (out_form.is_mix_v2() && out_form.kind == Kind::TrellisMad && out_form.g == 1) {
             if (out_form.mad_a != kDefaultMadA || out_form.mad_b != kDefaultMadB) {
                 set_err(err, "iqr v2: mix.mad1 requires default (A, B) constants");
                 return false;
+            }
+        }
+        if (out_form.kind == Kind::TrellisMadG) {
+            const uint32_t n_states = 1u << static_cast<unsigned>(out_form.state_bits);
+            for (int j = 0; j < g; ++j) {
+                bool nonzero = false;
+                for (uint32_t st = 0; st < n_states; ++st) {
+                    if (mad_value(st, out_form.mad_a_g[j], out_form.mad_b_g[j]) != 0) {
+                        nonzero = true;
+                        break;
+                    }
+                }
+                if (!nonzero) {
+                    set_err(err, "iqr v2: mix.madg lane codebook cannot be all-zero");
+                    return false;
+                }
             }
         }
     }
@@ -893,6 +952,51 @@ bool repack_weight(const Form& f, int rows, int cols, const CanonicalPlanes& src
             }
         }
         std::memcpy(dst_codes, src.codes, nbytes);
+    } else if (f.kind == Kind::TrellisMadG) {
+        if (!madg_recipe_valid(f.g, f.bits, f.state_bits, f.run_rows)) {
+            set_err(err, "iqr v2 repack: unsupported mix.madg tuple");
+            return false;
+        }
+        const uint32_t n_states = 1u << static_cast<unsigned>(f.state_bits);
+        for (int j = 0; j < f.g; ++j) {
+            bool nonzero = false;
+            for (uint32_t st = 0; st < n_states; ++st) {
+                if (mad_value(st, f.mad_a_g[j], f.mad_b_g[j]) != 0) {
+                    nonzero = true;
+                    break;
+                }
+            }
+            if (!nonzero) {
+                set_err(err, "iqr v2 repack: mix.madg lane codebook cannot be all-zero");
+                return false;
+            }
+        }
+        const int g = f.g;
+        const int k = f.bits;
+        const int steps_per_tile = kTileRows / g;
+        const size_t step_block_bytes = static_cast<size_t>(kBlockK / 8) * static_cast<size_t>(k);  // 16 * k
+        const size_t tile_stride = madg_tile_bytes(g, k);
+        const size_t code_row_bytes = static_cast<size_t>(nkb) * step_block_bytes;
+        const int n_steps = rows / g;
+        if (src.codes_bytes < static_cast<size_t>(n_steps) * code_row_bytes) {
+            set_err(err, "iqr v2 repack: mix.madg canonical codes buffer too short");
+            return false;
+        }
+        const int ntiles = rows / kTileRows;
+        for (int rt = 0; rt < ntiles; ++rt) {
+            for (int kb = 0; kb < nkb; ++kb) {
+                uint8_t* dst_tile =
+                    dst_codes + (static_cast<size_t>(rt) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
+                                    tile_stride;
+                for (int s = 0; s < steps_per_tile; ++s) {
+                    const size_t step_idx =
+                        static_cast<size_t>(rt) * static_cast<size_t>(steps_per_tile) + static_cast<size_t>(s);
+                    const uint8_t* src_step =
+                        src.codes + step_idx * code_row_bytes + static_cast<size_t>(kb) * step_block_bytes;
+                    std::memcpy(dst_tile + static_cast<size_t>(s) * step_block_bytes, src_step, step_block_bytes);
+                }
+            }
+        }
     } else {
         const int B = f.bits;
         const int64_t code_row_bytes = (static_cast<int64_t>(cols) * B + 7) / 8;
@@ -1137,6 +1241,37 @@ bool unrepack_weight(const Form& f, int rows, int cols, const uint8_t* src_codes
             return false;
         }
         std::memcpy(dst_codes, src_codes, nbytes);
+    } else if (f.kind == Kind::TrellisMadG) {
+        if (!madg_recipe_valid(f.g, f.bits, f.state_bits, f.run_rows)) {
+            set_err(err, "iqr unrepack: unsupported mix.madg tuple");
+            return false;
+        }
+        const int g = f.g;
+        const int k = f.bits;
+        const int steps_per_tile = kTileRows / g;
+        const size_t step_block_bytes = static_cast<size_t>(kBlockK / 8) * static_cast<size_t>(k);
+        const size_t tile_stride = madg_tile_bytes(g, k);
+        const size_t code_row_bytes = static_cast<size_t>(nkb) * step_block_bytes;
+        const size_t need_dst = static_cast<size_t>(rows / g) * code_row_bytes;
+        if (dst_codes_bytes < need_dst) {
+            set_err(err, "iqr unrepack: dst_codes too small for mix.madg");
+            return false;
+        }
+        const int ntiles = rows / kTileRows;
+        for (int rt = 0; rt < ntiles; ++rt) {
+            for (int kb = 0; kb < nkb; ++kb) {
+                const uint8_t* src_tile =
+                    src_codes + (static_cast<size_t>(rt) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) *
+                                    tile_stride;
+                for (int s = 0; s < steps_per_tile; ++s) {
+                    const size_t step_idx =
+                        static_cast<size_t>(rt) * static_cast<size_t>(steps_per_tile) + static_cast<size_t>(s);
+                    uint8_t* dst_step =
+                        dst_codes + step_idx * code_row_bytes + static_cast<size_t>(kb) * step_block_bytes;
+                    std::memcpy(dst_step, src_tile + static_cast<size_t>(s) * step_block_bytes, step_block_bytes);
+                }
+            }
+        }
     } else {
         const int B = f.bits;
         const int64_t code_row_bytes = (static_cast<int64_t>(cols) * B + 7) / 8;
@@ -1672,6 +1807,50 @@ void dequant_row_i8(const WeightDev& w, int row, int8_t* out_i8) {
     if (w.form.kind == Kind::SignedI8) {
         std::memcpy(out_i8, w.codes + static_cast<size_t>(row) * static_cast<size_t>(w.cols),
                     static_cast<size_t>(w.cols));
+        return;
+    }
+    if (w.form.kind == Kind::TrellisMadG) {
+        const int g = w.form.g;
+        const int k = w.form.bits;
+        const int L = w.form.state_bits;
+        const int run_rows = w.form.run_rows;
+        const int U = run_rows / g;
+        const int S = kTileRows / g;
+        const int run_tiles = run_rows / kTileRows;
+        const int span = trellis_span(L, k);
+        const uint32_t st_mask = (1u << static_cast<unsigned>(L)) - 1u;
+        const int nkb = w.cols / kBlockK;
+        const size_t step_block_bytes = static_cast<size_t>(kBlockK / 8) * static_cast<size_t>(k);
+        const size_t tile_stride = madg_tile_bytes(g, k);
+
+        const int run_idx = row / run_rows;
+        const int row_in_run = row % run_rows;
+        const int t_step = row_in_run / g;
+        const int lane_j = row_in_run % g;
+        const uint32_t a_j = w.form.mad_a_g[lane_j];
+        const uint32_t b_j = w.form.mad_b_g[lane_j];
+
+        for (int kb = 0; kb < nkb; ++kb) {
+            for (int c_loc = 0; c_loc < kBlockK; ++c_loc) {
+                uint32_t st = 0;
+                for (int m = 0; m < span; ++m) {
+                    const int prev_t = (t_step - m + U) % U;
+                    const int prev_rt_loc = prev_t / S;
+                    const int prev_s = prev_t % S;
+                    const size_t prev_tile =
+                        (static_cast<size_t>(run_idx) * static_cast<size_t>(run_tiles) +
+                         static_cast<size_t>(prev_rt_loc)) *
+                            static_cast<size_t>(nkb) +
+                        static_cast<size_t>(kb);
+                    const uint8_t* step_ptr =
+                        w.codes + prev_tile * tile_stride + static_cast<size_t>(prev_s) * step_block_bytes;
+                    const uint32_t code = get_bits(step_ptr, static_cast<int64_t>(c_loc) * k, k);
+                    st |= code << static_cast<unsigned>(m * k);
+                }
+                st &= st_mask;
+                out_i8[static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(c_loc)] = mad_value(st, a_j, b_j);
+            }
+        }
         return;
     }
     const int B = w.form.bits;
@@ -5115,8 +5294,9 @@ void gemm_rows(const WeightDev& w, const int8_t* xq, const float* xs, int M, int
         return;
     }
 
-    // Fast path 2: TrellisMad / TrellisLut tile-at-a-time (16 rows per unit fetch, decoded once for all M tokens).
-    if (is_trellis(w.form.kind) && (r0 % kTileRows) == 0 && (r1 % kTileRows) == 0 && !g256) {
+    // Fast path 2: TrellisMad / TrellisLut (g == 1) tile-at-a-time (16 rows per unit fetch, decoded once for all M tokens).
+    if ((w.form.kind == Kind::TrellisMad || w.form.kind == Kind::TrellisLut) && (r0 % kTileRows) == 0 &&
+        (r1 % kTileRows) == 0 && !g256) {
 #if STRATA_IQR_X86_SIMD
         thread_local std::vector<float> tl_acc;
         if (M > 1) tl_acc.resize(static_cast<size_t>(M) * kTileRows);
@@ -5266,6 +5446,29 @@ void gemm_canonical(const Form& f, int rows, int cols, const CanonicalPlanes& pl
         if (f.kind == Kind::SignedI8) {
             std::memcpy(wrow.data(), planes.codes + static_cast<size_t>(r) * static_cast<size_t>(cols),
                         static_cast<size_t>(cols));
+        } else if (f.kind == Kind::TrellisMadG) {
+            const int g = f.g;
+            const int U = f.run_rows / g;
+            const int run_idx = r / f.run_rows;
+            const int r_in_run = r - run_idx * f.run_rows;
+            const int t_step = r_in_run / g;
+            const int lane_j = r_in_run % g;
+            const int span = trellis_span(f.state_bits, B);
+            const uint32_t st_mask = (1u << static_cast<unsigned>(f.state_bits)) - 1u;
+            const uint32_t a_j = f.mad_a_g[lane_j];
+            const uint32_t b_j = f.mad_b_g[lane_j];
+            for (int k = 0; k < cols; ++k) {
+                uint32_t st = 0;
+                for (int m = 0; m < span; ++m) {
+                    const int prev_step = run_idx * U + ((t_step - m + U) % U);
+                    const uint32_t c =
+                        get_bits(planes.codes + static_cast<size_t>(prev_step) * static_cast<size_t>(code_row_bytes),
+                                 static_cast<int64_t>(k) * B, B);
+                    st |= c << static_cast<unsigned>(m * B);
+                }
+                st &= st_mask;
+                wrow[static_cast<size_t>(k)] = mad_value(st, a_j, b_j);
+            }
         } else if (is_trellis(f.kind)) {
             const int run0 = (r / f.run_rows) * f.run_rows;
             const int r_in_run = r - run0;

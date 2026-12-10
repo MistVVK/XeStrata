@@ -34,6 +34,7 @@ enum class Kind : uint32_t {
     SignedI8 = 3,     ///< int8 codes (rotated fwht128 or unrotated)
     ScalarTable = 4,  ///< uB codes indexing an int8 scalar codebook
     Zero = 5,         ///< uB codes minus a per-(row, 128) unsigned zero point
+    TrellisMadG = 6,  ///< MIX2 v2 multi-row step computed trellis (mix.madg, g in {2, 4})
 };
 
 enum class ScaleKind : uint32_t {
@@ -64,6 +65,8 @@ struct Form {
     bool rotated = true;
     uint32_t mad_a = kDefaultMadA;
     uint32_t mad_b = kDefaultMadB;
+    uint32_t mad_a_g[4] = {kDefaultMadA, 0u, 0u, 0u};
+    uint32_t mad_b_g[4] = {kDefaultMadB, 0u, 0u, 0u};
     rad::ContainerFamily family = rad::ContainerFamily::RadV2;
     int fwht_block = 0;   ///< 0=unrotated, 128/256/512 for rotated (v1 uses 128 when rotated)
     int g = 1;            ///< 1 for mad1/trellis/i8, 2 or 4 for MIX2 v2 mix.madg
@@ -80,7 +83,22 @@ struct Form {
     }
 };
 
-constexpr bool is_trellis(Kind k) noexcept { return k == Kind::TrellisMad || k == Kind::TrellisLut; }
+constexpr bool is_trellis(Kind k) noexcept {
+    return k == Kind::TrellisMad || k == Kind::TrellisLut || k == Kind::TrellisMadG;
+}
+
+/// Exact MIX2 v2 mix.madg recipe allowlist (plan §3.1): (g, k, L, run).
+constexpr bool madg_recipe_valid(int g, int bits, int state_bits, int run_rows) noexcept {
+    if (state_bits != 12 || run_rows != 256) return false;
+    return (g == 4 && bits == 5) || (g == 2 && bits == 3) || (g == 4 && bits == 7) || (g == 2 && bits == 5);
+}
+
+/// Exact step-major 16x128 tile byte stride for MIX2 v2 mix.madg (320 / 384 / 448 / 640 B).
+constexpr size_t madg_tile_bytes(int g, int bits) noexcept {
+    return (g > 0 && bits > 0) ? (static_cast<size_t>(kTileRows / g) * static_cast<size_t>(kBlockK / 8) *
+                                  static_cast<size_t>(bits))
+                               : 0u;
+}
 
 constexpr int trellis_span(int state_bits, int bits) noexcept {
     return bits > 0 ? (state_bits + bits - 1) / bits : 0;
@@ -147,6 +165,10 @@ constexpr size_t tile_major_index(int r, int kb, int nkb) noexcept {
 constexpr size_t repacked_codes_bytes(const Form& f, int rows, int cols) noexcept {
     if (rows <= 0 || cols <= 0) return 0;
     if (f.kind == Kind::SignedI8) return align256(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+    if (f.kind == Kind::TrellisMadG) {
+        return align256(static_cast<size_t>(rows / kTileRows) * static_cast<size_t>(cols / kBlockK) *
+                        madg_tile_bytes(f.g, f.bits));
+    }
     return align256(static_cast<size_t>(rows / kTileRows) * static_cast<size_t>(cols / kBlockK) *
                     unit_bytes(f.bits));
 }
@@ -185,6 +207,7 @@ constexpr size_t repacked_aux_bytes(const Form& f, int rows, int cols) noexcept 
         case Kind::Zero: return align256(static_cast<size_t>(rows) * static_cast<size_t>(cols / kBlockK));
         case Kind::None:
         case Kind::TrellisMad:
+        case Kind::TrellisMadG:
         case Kind::SignedI8: return 0;
     }
     return 0;

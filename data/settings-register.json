@@ -1255,7 +1255,7 @@
   },
   "IQR_CPU_ISA": {
    "reads": [
-    "src/kernels/cpu/iqr_cpu.cpp:1761"
+    "src/kernels/cpu/iqr_cpu.cpp:1940"
    ]
   },
   "IQR_CPU_THREADS": {
