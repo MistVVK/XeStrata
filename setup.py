@@ -3451,15 +3451,31 @@ BASE_ABOUT = {"qwen3.8-flash-next": "Qwen's model, the one XeStrata is made for"
 # Signal-2's RAM at its peak (GiB, the engine's resident set): 58.6 to 64.4 in the runs of 2026-11-22 (Arc Pro B70,
 # its n-gram table in RAM: --ple-io ram, 1K and 4K prompts, 512 tokens of decode), the largest kept
 SIGNAL2_PEAK_RAM_GB = 64.4
+# Qwen4-35B-A3B MIX1 fit thresholds: (resident_vram_gb, hybrid_ram_gb, hybrid_vram_gb).
+# Nominal GPU/RAM classes use -0.5 GB VRAM / -1.0 GB RAM tolerance so real hardware (e.g. Arc Pro B70 at
+# 31.89 GB, RTX 4070 at 11.99 GB, 32 GB RAM at ~31.2 GB) lands in its intended tier.
+MIX1_VRAM_MARGIN_GB = 0.5
+MIX1_RAM_MARGIN_GB = 1.0
+QWEN4_35B_MIX1_FIT: dict[str, tuple[float, float | None, float | None]] = {
+    "mix-xl": (32.0, None, None),
+    "mix-l": (24.0, 40.0, 16.0),
+    "mix-m": (20.0, 32.0, 12.0),
+    "mix-s": (16.0, 28.0, 8.0),
+    "mix-xs": (12.0, 24.0, 4.0),
+}
+# SenseNova-Loop-9B (QSA) defaults to --kv i6r (~0.71 GB at 32K vs ~1.88 GB FP16), so Q4_K_M (~7.68 GB) fits 8 GB GPUs.
+SENSENOVA_QSA_VRAM_GB: dict[str, float] = {
+    "Q8_0": 13.0,
+    "Q5_K_M": 10.0,
+    "Q4_K_M": 8.0,
+}
 # First-install recommendation ladder (first_choice).
 # Each entry: (family, sizes_best_first_or_None, peak_ram_gb_or_None, gpu_holds_most, min_gpus).
-# Multi-GPU (n_gpus >= 2 and fits): sc117-swift (IQ3_S / IQ3_XXS) first.
-# Standard (single GPU etc.): 1) Sync, 2) Qwen3.8-27B YASAKANI Loop QSA, 3) SenseNova-Loop-9B (QSA), 4) Qwen3.5-2B.
-# Manual-select only (never in FIRST_CHOICE): signal2, ERNIE-5.5, GigaChat 4 37B-A4B, Edge0, Usuzumi v2, image-only.
+# 1) Qwen4-35B-A3B (MIX1), 2) SenseNova-Loop-9B (QSA), 3) Qwen3.5-2B.
+# Manual-select only (never in FIRST_CHOICE): sync, sc117-swift, signal2, qwen38-yasakani-loop-qsa, ERNIE-5.5,
+# GigaChat 4 37B-A4B, Edge0, Usuzumi v2, image-only.
 FIRST_CHOICE = (
-    ("sc117-swift", ("IQ3_S", "IQ3_XXS"), None, True, 2),
-    ("sync", None, None, False, 1),
-    ("qwen38-yasakani-loop-qsa", None, None, False, 1),
+    ("qwen4-35b-a3b-mix1", None, None, False, 1),
     ("sensenova-loop-qsa", None, None, False, 1),
     ("qwen35-2b", None, None, False, 1),
 )
@@ -4481,8 +4497,6 @@ def strix_halo_notes(gpu, ram) -> list:
         notes.append(f"!the BIOS carve-out is {gpu['carve_gb']:.0f} GB: that memory is taken from the OS, while the "
                      "GPU reaches the RAM through the GTT anyway. A small carve-out (512 MB - 2 GB) leaves the RAM "
                      "to the model")
-    if ram + gpu.get("carve_gb", 0.0) >= STRIX_HALO_MIN_GB:
-        notes.append(f"  Recommended model: {STRIX_HALO_MODEL} (Unsloth); the menus list the others.")
     return notes
 
 
@@ -9189,6 +9203,7 @@ class Room(NamedTuple):
     ctx: int = 32768
     on_cpu: bool = False
     n_gpus: int = 1
+    uma_gb: float = 0.0
 
 
 def room_of(ram: float, cards: list) -> Room:
@@ -9197,7 +9212,8 @@ def room_of(ram: float, cards: list) -> Room:
         return Room(ram, on_cpu=True, n_gpus=0)
     return Room(ram, gpu_expert_vram(cards[0]) + sum(max(0.0, gpu_expert_vram(c) - 5) for c in cards[1:]),
                 sum(max(0.0, c.get("vram_gb", 0.0) - 5) for c in cards), sum(gpu_expert_vram(c) for c in cards),
-                vram_ctx(cards), n_gpus=len(cards))
+                vram_ctx(cards), n_gpus=len(cards),
+                uma_gb=max((c.get("uma_gb", 0.0) for c in cards), default=0.0))
 
 
 def size_quality(family: str, size: str) -> tuple:
@@ -9231,11 +9247,23 @@ def size_fits(family: str, size: str, room: Room) -> bool:
         if room.on_cpu:
             return bool(fam.get("cpu")) and cpu_ram_gb(fam, cpu_ctx(fam, room.ram)) <= room.ram
         if fam.get("dense"):
+            if family == "sensenova-loop-qsa" and size in SENSENOVA_QSA_VRAM_GB:
+                return max(room.gpu_gb, room.uma_gb) >= SENSENOVA_QSA_VRAM_GB[size] - MIX1_VRAM_MARGIN_GB
             return room.gpu_gb >= dense_vram_gb(fam, d, min(DENSE_MIN_CTX, fam["max_context"]))
         if d.get("card_gb"):    # Inkling-2-Mini: every expert on one card (INKLING_CARD_GB; plain_vram is its less 5)
             return room.plain_vram + 5 >= d["card_gb"] and room.ram >= 8
         return room.ram + room.plain_vram >= d["size"] / 1e9 + 8
     d = model_spec(size, family)
+    if family == "qwen4-35b-a3b-mix1" and size in QWEN4_35B_MIX1_FIT:
+        if room.on_cpu:
+            return False
+        res_vram, hyb_ram, hyb_vram = QWEN4_35B_MIX1_FIT[size]
+        eff_vram = max(room.vram, room.uma_gb)
+        if eff_vram >= res_vram - MIX1_VRAM_MARGIN_GB:
+            return True
+        return (hyb_ram is not None and hyb_vram is not None
+                and room.ram >= hyb_ram - MIX1_RAM_MARGIN_GB
+                and eff_vram >= hyb_vram - MIX1_VRAM_MARGIN_GB)
     if family == "sync":
         return room.ram >= d["ram_gb"] and (size != "Sync-S" or room.vram >= 12 or room.ram >= 48)
     if d.get("budget"):
@@ -9344,8 +9372,8 @@ def gpu_holds_most(size: str, room: Room) -> bool:
 
 
 def first_choice(fams: list, room: Room) -> tuple:
-    """(family, size) a first install is offered: on the CPU Qwen3.5-2B; on multi-GPU (n_gpus >= 2) sc117-swift
-    first where it fits; else Sync -> Qwen3.8-27B YASAKANI Loop QSA -> SenseNova-Loop-9B (QSA) -> Qwen3.5-2B."""
+    """(family, size) a first install is offered: on the CPU Qwen3.5-2B; with a GPU,
+    Qwen4-35B-A3B (MIX1) -> SenseNova-Loop-9B (QSA) -> Qwen3.5-2B."""
     last = (LAST_CHOICE if LAST_CHOICE in fams else fams[0], None)
     if room.on_cpu:
         return last
@@ -12989,7 +13017,7 @@ def describe() -> dict:
             for m in names:
                 d = model_spec(m, f)
                 low = not d.get("budget") and low_ram_needed(m, ram, f) and low_ram_fits(m, ram, vram, f)
-                fits = (("yes" if size_fits(f, m, room) else "no") if f == "sync" else
+                fits = (("yes" if size_fits(f, m, room) else "no") if f in ("sync", "qwen4-35b-a3b-mix1") else
                         "budget" if d.get("budget") else "yes" if ram >= d["ram_gb"] else "low-ram" if low else
                         "no")
                 models.append({"id": m, "about": d["about"], "download_gb": round(files_gb(f, m), 1),
@@ -13952,10 +13980,11 @@ def main() -> int:
                            for f in ([a.family] if a.family else PLAIN_FAMILIES) if f in PLAIN_FAMILIES))
         image_only_ok = (not a.family and not a.check and "image-only" in FAMILIES
                          and runs_here("image-only", step1_room))
+        mix1_ok = (a.family == "qwen4-35b-a3b-mix1" and runs_here("qwen4-35b-a3b-mix1", step1_room))
         flash_next_ssd_ok = (ram >= 8 and bool(a.family) and not image_only_req
                              and a.family not in PLAIN_FAMILIES and not FAMILIES.get(a.family, {}).get("edge0"))
         if (not image_only_req and ram < need - 4 and not a.check and not low_ok
-                and not plain_ok and not image_only_ok and not flash_next_ssd_ok):
+                and not plain_ok and not image_only_ok and not mix1_ok and not flash_next_ssd_ok):
             setup_ram_stop(a.family, ram, need)
         if image_only_req:
             ok(f"RAM: {ram:.0f} GB")
@@ -14042,18 +14071,14 @@ def main() -> int:
         fail("a model of your own files needs a GPU: without one the CPU runs " +
              " and ".join(PLAIN_FAMILIES[f]["title"] for f in cpu_fams))
     fams = cpu_fams if on_cpu else [f for f in FAMILIES if f != CUSTOM]
-    # a Strix Halo with the memory for it: UD-IQ4_XS is the recommendation, the menus list the rest (upstream c4a329fe)
-    halo = gpu.get("gfx") == STRIX_HALO_GFX and "uma_gb" in gpu and ram + gpu.get("carve_gb", 0.0) >= STRIX_HALO_MIN_GB
-    halo_fam = (next((f for f in fams if f in MODELS.get(STRIX_HALO_MODEL, {}).get("families", ())), None)
-                if halo else None)
+    step2_room = room_of(ram, [] if on_cpu else [gpu] + [gpu_info(i) for i in sel[1:]])
     first: tuple = (None, None)
     if a.family:
         family = a.family
     else:
         # the first this PC runs of FIRST_CHOICE (without a GPU: the 2B, the better answers), asked by its levels
-        room = room_of(ram, [gpu] + [gpu_info(i) for i in sel[1:]])
-        first = first_offered(fams, room)
-        family, a.quantizer = ask_tiers(fams, halo_fam or first[0], room, halo_fam, a.yes)
+        first = first_offered(fams, step2_room)
+        family, a.quantizer = ask_tiers(fams, first[0], step2_room, None, a.yes)
     # The hidden variants keep their historical add-ons when named directly on the command line.
     if not a.yes and not JSON_OUT:
         base_fam = FAMILIES[family]
@@ -14069,8 +14094,9 @@ def main() -> int:
     if fam.get("image_only"):
         ok(f"model: {fam['title']}")
         return setup_image_only(a, gpu, found, gpu_chosen, port, adopted)
+    mix1_gpu_ok = family == "qwen4-35b-a3b-mix1" and runs_here(family, step2_room)
     if not on_cpu and family not in PLAIN_FAMILIES and not fam.get("edge0") and not fam.get("image_only") \
-            and ram < minimum_setup_ram(family) - 4 and not low_ok:
+            and not mix1_gpu_ok and ram < minimum_setup_ram(family) - 4 and not low_ok:
         need_fam = minimum_setup_ram(family)
         if ram < 8:
             setup_ram_stop(family, ram, need_fam)
@@ -14124,8 +14150,6 @@ def main() -> int:
     rec = str(names.index(recommend_size(family, room_of(ram, [gpu] + [gpu_info(i) for i in sel[1:]]), names)) + 1)
     if family == first[0] and first[1] in names:     # the first install's offer (first_choice): its size
         rec = str(names.index(first[1]) + 1)
-    if family == halo_fam and STRIX_HALO_MODEL in names:
-        rec = str(names.index(STRIX_HALO_MODEL) + 1)
     if have_size is not None:   # setup run again: the installed size, whatever is recommended for a first install
         rec = str(names.index(have_size) + 1)
     model = a.model or names[int(ask("Which size?", [str(i) for i in range(1, len(names) + 1)], rec, a.yes)) - 1]

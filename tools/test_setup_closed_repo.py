@@ -67,13 +67,13 @@ class FirstOffered(unittest.TestCase):
                 self.assertEqual(said, "")
 
     def test_a_closed_step_is_passed_over_for_the_next(self):
-        # 20 GB of RAM and a 16 GB card: Qwen3.8-27B YASAKANI (Looped + QSA), else SenseNova-Loop-9B (QSA),
-        # else Qwen3.5-2B
-        self.assertEqual(setup.first_choice(FAMS, room(20, 16))[0], "qwen38-yasakani-loop-qsa")
-        got, said = self.offered(closed(setup.QWEN38_QSA_REPO), 20, 16)
+        # 20 GB of RAM and a 16 GB card: Qwen4-35B-A3B (MIX1), else SenseNova-Loop-9B (QSA), else Qwen3.5-2B
+        mix1_repo = model_repo("qwen4-35b-a3b-mix1")
+        self.assertEqual(setup.first_choice(FAMS, room(20, 16))[0], "qwen4-35b-a3b-mix1")
+        got, said = self.offered(closed(mix1_repo), 20, 16)
         self.assertEqual(got, ("sensenova-loop-qsa", None))
-        self.assertIn(setup.FAMILIES["qwen38-yasakani-loop-qsa"]["title"], said)
-        got, said = self.offered(closed(setup.QWEN38_QSA_REPO, setup.SENSENOVA_QSA_REPO), 20, 16)
+        self.assertIn(setup.FAMILIES["qwen4-35b-a3b-mix1"]["title"], said)
+        got, said = self.offered(closed(mix1_repo, setup.SENSENOVA_QSA_REPO), 20, 16)
         self.assertEqual(got, ("qwen35-2b", None))
         self.assertIn(setup.FAMILIES["sensenova-loop-qsa"]["title"], said)
         self.assertIn(setup.SENSENOVA_QSA_REPO, said)
@@ -81,25 +81,27 @@ class FirstOffered(unittest.TestCase):
         self.assertIn("passed over", said)
 
     def test_each_closed_step_in_turn(self):
-        # 32 GB of RAM and a 16 GB card: Sync-S; Sync's, Qwen3.8-27B YASAKANI's and SenseNova's closed -> Qwen3.5-2B
+        # 32 GB of RAM and a 16 GB card: Qwen4-35B-A3B (MIX1); MIX1's and SenseNova's closed -> Qwen3.5-2B
+        mix1_repo = model_repo("qwen4-35b-a3b-mix1")
         r = room(32, 16)
-        self.assertEqual(setup.first_choice(FAMS, r), ("sync", None))
-        self.assertEqual(setup.first_choice([f for f in FAMS if f != "sync"], r)[0], "qwen38-yasakani-loop-qsa")
-        got, said = self.offered(closed(setup.SYNC_REPOS["Sync-S"], setup.QWEN38_QSA_REPO,
-                                        setup.SENSENOVA_QSA_REPO), 32, 16)
+        self.assertEqual(setup.first_choice(FAMS, r), ("qwen4-35b-a3b-mix1", None))
+        self.assertEqual(setup.first_choice([f for f in FAMS if f != "qwen4-35b-a3b-mix1"], r)[0],
+                         "sensenova-loop-qsa")
+        got, said = self.offered(closed(mix1_repo, setup.SENSENOVA_QSA_REPO), 32, 16)
         self.assertEqual(got[0], "qwen35-2b")
-        self.assertIn(setup.SYNC_REPOS["Sync-S"], said)
+        self.assertIn(mix1_repo, said)
         self.assertIn(setup.SENSENOVA_QSA_REPO, said)
 
     def test_no_step_left_stops_with_the_reason(self):
+        mix1_repo = model_repo("qwen4-35b-a3b-mix1")
         last = model_repo(setup.LAST_CHOICE)
         for ram, vram in ((20, 16), (32, None)):      # the last step after a closed one; on the CPU, the only one
             with self.subTest(ram=ram, vram=vram):
                 with self.assertRaises(SystemExit) as stop:
-                    self.offered(closed(setup.QWEN38_QSA_REPO, setup.SENSENOVA_QSA_REPO, last), ram, vram)
+                    self.offered(closed(mix1_repo, setup.SENSENOVA_QSA_REPO, last), ram, vram)
                 self.assertEqual(stop.exception.code, 1)
         out = io.StringIO()
-        with closed(setup.QWEN38_QSA_REPO, setup.SENSENOVA_QSA_REPO, last), contextlib.redirect_stdout(out), \
+        with closed(mix1_repo, setup.SENSENOVA_QSA_REPO, last), contextlib.redirect_stdout(out), \
                 self.assertRaises(SystemExit):
             setup.first_offered(FAMS, room(20, 16))
         said = out.getvalue()
@@ -114,7 +116,7 @@ class FirstOffered(unittest.TestCase):
         for err in (urllib.error.URLError("no DNS"), TimeoutError(), missing):
             with self.subTest(err=err):
                 got, said = self.offered(closed(other=err), 20, 16)
-                self.assertEqual(got, ("qwen38-yasakani-loop-qsa", None))
+                self.assertEqual(got, ("qwen4-35b-a3b-mix1", None))
                 self.assertEqual(said, "")
 
     def test_the_probe_is_a_head_without_a_login(self):
