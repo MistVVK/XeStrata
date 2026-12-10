@@ -13,6 +13,7 @@
 #include <winternl.h>
 #include <d3dkmthk.h>
 #include <dxgi1_4.h>
+#include "strata/platform/working_set.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -23,15 +24,18 @@
 #include <system_error>
 #else
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <system_error>
 #include <thread>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -72,42 +76,105 @@ std::vector<MemSpan> merge_page_spans(const std::pair<const void*, uint64_t>* ra
 }  // namespace
 
 #if defined(_WIN32)
+namespace {
+// Enables one privilege in this process's token (assigned privileges start disabled on interactive tokens).
+void enable_privilege(LPCWSTR name) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
+    TOKEN_PRIVILEGES tp{};
+    tp.PrivilegeCount = 1;
+    if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid)) {
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        (void) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+    }
+    CloseHandle(tok);
+}
+
+// One process-wide ledger for the hard working-set minimum so released regions return their room instead of
+// monotonically growing the minimum across every park/restore.
+struct WorkingSetQuota {
+    std::mutex mu;
+    bool read = false;
+    bool usable = false;
+    std::string read_note;
+    SIZE_T max0 = 0;
+    DWORD flags0 = 0;
+    WorkingSetLedger ledger;
+};
+
+WorkingSetQuota& working_set_quota() {
+    static WorkingSetQuota* q = new WorkingSetQuota;   // outlives static destructors that unlock resident buffers
+    return *q;
+}
+
+// Applies the ledger's minimum as a hard minimum while any region is held (soft maximum so the process can grow
+// past it), restoring the process's original flags once held bytes return to zero. Caller holds `q.mu`.
+std::string apply_working_set(WorkingSetQuota& q, uint64_t previous) {
+    const uint64_t min_ws = q.ledger.minimum();
+    const uint64_t min_plus = min_ws > (std::numeric_limits<uint64_t>::max)() - WorkingSetLedger::kSlack
+                                  ? (std::numeric_limits<uint64_t>::max)()
+                                  : min_ws + WorkingSetLedger::kSlack;
+    const SIZE_T max_ws = (std::max)(q.max0, static_cast<SIZE_T>(min_plus));
+    const DWORD flags =
+        q.ledger.held() == 0 ? q.flags0 : (QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(min_ws), max_ws, flags)) return {};
+    q.ledger.refused(previous);
+    return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (min_ws >> 20)) +
+           " MiB) failed (error " + std::to_string(GetLastError()) + ")";
+}
+
+std::string hold_working_set(uint64_t bytes) {
+    WorkingSetQuota& q = working_set_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (!q.read) {
+        q.read = true;
+        enable_privilege(L"SeIncreaseWorkingSetPrivilege");
+        enable_privilege(L"SeLockMemoryPrivilege");
+        SIZE_T min_ws = 0;
+        q.usable = GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min_ws, &q.max0, &q.flags0) != 0;
+        if (q.usable) q.ledger = WorkingSetLedger(static_cast<uint64_t>(min_ws));
+        else q.read_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
+    }
+    if (!q.usable) return q.read_note;
+    const uint64_t previous = q.ledger.minimum();
+    return q.ledger.hold(bytes) ? apply_working_set(q, previous) : std::string();
+}
+
+void release_working_set(uint64_t bytes) {
+    if (bytes == 0) return;
+    WorkingSetQuota& q = working_set_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (!q.usable) return;
+    const uint64_t previous = q.ledger.minimum();
+    if (q.ledger.release(bytes)) (void) apply_working_set(q, previous);
+}
+}  // namespace
+
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
-    HANDLE self = GetCurrentProcess();
-    SIZE_T min_ws = 0, max_ws = 0;
-    DWORD flags = 0;
-    if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags)) {
-        r.note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
-        return r;
-    }
-    // Locked pages count against the minimum working set, so it must grow by the region plus headroom for the
-    // rest of the process. Soft limits: the maximum is not enforced, only the minimum is raised.
-    const SIZE_T margin = (SIZE_T) 512 << 20;
-    const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
-    const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
-    if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
-                                    QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
-        r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
-                 " MiB) failed (error " + std::to_string(GetLastError()) + ")";
-        return r;
-    }
+    // Locked pages count against the minimum working set; if raising the quota fails, try VirtualLock anyway so
+    // whatever the existing quota covers can still be locked.
+    const std::string quota_note = hold_working_set(bytes);
     const uint64_t chunk = 1ull << 30;
-    uint8_t* base = (uint8_t*) p;
+    uint8_t* base = static_cast<uint8_t*>(p);
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
-        if (!VirtualLock(base + off, (SIZE_T) n)) {
-            r.note = "VirtualLock stopped at " + std::to_string((unsigned long long) (off >> 20)) + " of " +
+        if (!VirtualLock(base + off, static_cast<SIZE_T>(n))) {
+            r.note = (quota_note.empty() ? "" : quota_note + "; ") + "VirtualLock stopped at " +
+                     std::to_string((unsigned long long) (off >> 20)) + " of " +
                      std::to_string((unsigned long long) (bytes >> 20)) + " MiB (error " +
                      std::to_string(GetLastError()) + ")";
             r.ok = off > 0;
+            release_working_set(bytes - r.locked_bytes);
             return r;
         }
         r.locked_bytes = off + n;
     }
     r.ok = true;
-    r.note = "locked " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB via working-set minimum + VirtualLock";
+    const std::string locked = std::to_string((unsigned long long) (bytes >> 20)) + " MiB";
+    r.note = quota_note.empty() ? "locked " + locked + " via working-set minimum + VirtualLock"
+                                : quota_note + "; locked " + locked + " with the quota already in place";
     return r;
 }
 
@@ -115,7 +182,8 @@ void unlock_resident(void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0) return;
     const uint64_t chunk = 1ull << 30;
     for (uint64_t off = 0; off < bytes; off += chunk)
-        VirtualUnlock((uint8_t*) p + off, (SIZE_T) (bytes - off < chunk ? bytes - off : chunk));
+        VirtualUnlock(static_cast<uint8_t*>(p) + off, static_cast<SIZE_T>(bytes - off < chunk ? bytes - off : chunk));
+    release_working_set(bytes);
 }
 
 bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why) {
@@ -314,10 +382,45 @@ double settle_page_migration(double, double, double, double& peak) { peak = 0.0;
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
-    if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
+    // Chunked so a refusal preserves the exact locked prefix; raise the soft RLIMIT_MEMLOCK to the hard limit once on
+    // first refusal so only a hard limit below the region needs operator intervention.
+    const uint64_t chunk = 256ull << 20;
+    bool raised = false;
+    for (uint64_t off = 0; off < bytes; off += chunk) {
+        const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
+        int rc = mlock(static_cast<uint8_t*>(p) + off, static_cast<size_t>(n));
+        if (rc != 0 && (errno == ENOMEM || errno == EPERM) && !raised) {
+            raised = true;
+            struct rlimit rl {};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < rl.rlim_max) {
+                rl.rlim_cur = rl.rlim_max;
+                if (setrlimit(RLIMIT_MEMLOCK, &rl) == 0)
+                    rc = mlock(static_cast<uint8_t*>(p) + off, static_cast<size_t>(n));
+            }
+        }
+        if (rc != 0) {
+            const int err = errno;
+            r.ok = off > 0;
+            std::ostringstream o;
+            o << "mlock locked " << (r.locked_bytes >> 20) << " of " << (bytes >> 20) << " MiB: ";
+            struct rlimit rl {};
+            auto mib = [](rlim_t v) {
+                return v == RLIM_INFINITY ? std::string("unlimited")
+                                          : std::to_string((unsigned long long) (v >> 20)) + " MiB";
+            };
+            if ((err == ENOMEM || err == EPERM) && getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+                o << "RLIMIT_MEMLOCK is " << mib(rl.rlim_cur) << " (hard " << mib(rl.rlim_max)
+                  << "); raise it with `ulimit -l unlimited`, systemd LimitMEMLOCK=infinity, or memlock in "
+                     "/etc/security/limits.conf";
+            else
+                o << std::strerror(err);
+            r.note = o.str();
+            return r;
+        }
+        r.locked_bytes = off + n;
+    }
     r.ok = true;
-    r.locked_bytes = bytes;
-    r.note = "mlock";
+    r.note = raised ? "mlock, soft limit raised to the hard limit" : "mlock";
     return r;
 }
 
@@ -557,25 +660,26 @@ struct LockerBackgroundMode {
     }
 };
 
-void raise_ws_for_async_lock(uint64_t extra) {
-    SIZE_T mn = 0, mx = 0;
-    DWORD fl = 0;
-    if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mn, &mx, &fl)) return;
-    const SIZE_T req = static_cast<SIZE_T>(extra);
-    if (req == 0 || req > static_cast<SIZE_T>(-1) - mn) return;
-    const SIZE_T want_min = std::max<SIZE_T>(mn, mn + req);
-    if (want_min <= mn) return;
-    const SIZE_T want_max = std::max<SIZE_T>(mx, want_min + (static_cast<SIZE_T>(64) << 20));
-    SetProcessWorkingSetSizeEx(GetCurrentProcess(), want_min, want_max,
-                               QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
-}
+struct AsyncWsReservation {
+    uint64_t reserved = 0;
+    uint64_t locked = 0;
+    explicit AsyncWsReservation(uint64_t bytes) : reserved(bytes) {
+        if (bytes > 0) (void) hold_working_set(bytes);
+    }
+    ~AsyncWsReservation() {
+        if (reserved > locked) release_working_set(reserved - locked);
+    }
+};
 
 bool lock_one_span(const void* p, uint64_t n) {
     return VirtualLock(const_cast<void*>(p), static_cast<SIZE_T>(n)) != 0;
 }
 #else
 struct LockerBackgroundMode {};
-void raise_ws_for_async_lock(uint64_t) {}
+struct AsyncWsReservation {
+    uint64_t locked = 0;
+    explicit AsyncWsReservation(uint64_t) {}
+};
 bool lock_one_span(const void* p, uint64_t n) { return mlock(p, static_cast<size_t>(n)) == 0; }
 #endif
 }  // namespace
@@ -676,7 +780,7 @@ void AsyncMemoryLocker::worker_entry(const std::vector<std::pair<const void*, ui
             done_.store(true, std::memory_order_release);
             return;
         }
-        raise_ws_for_async_lock(total_req + (256ull << 20));
+        AsyncWsReservation ws_res(total_req);
 
         constexpr uint64_t kSubChunk = 4ull << 20;
         std::vector<std::pair<const void*, uint64_t>> subs;
@@ -705,6 +809,7 @@ void AsyncMemoryLocker::worker_entry(const std::vector<std::pair<const void*, ui
             for (size_t k = i; k < j; ++k) {
                 if (!wait_runnable()) { stopped = true; break; }
                 if (!lock_one_span(subs[k].first, subs[k].second)) { refused = true; break; }
+                ws_res.locked += subs[k].second;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     locks_.push_back(subs[k]);

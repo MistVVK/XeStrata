@@ -519,5 +519,75 @@ int main() {
         check(cache.clear() == 3 && !cache.has_head() && cache.bytes() == 0,
               "clear() drops normal entries and protected head");
     }
+    {   // Parked K/V page locking: dynamic cap re-read on each park, partial-lock fallback, and immediate unlock
+        // across take / evict_oldest / drop_superseded / put_head replacement / clear / destructor.
+        struct MockLock {
+            std::map<const void*, size_t> held;
+            size_t total = 0, max_per_call = SIZE_MAX, lock_calls = 0, unlock_calls = 0;
+        };
+        static MockLock* mock = nullptr;
+        static const HostRangeLock kMock = {
+            [](const void* p, size_t n) -> size_t {
+                ++mock->lock_calls;
+                const size_t got = std::min(n, mock->max_per_call);
+                if (got == 0) return 0;
+                check(mock->held.emplace(p, got).second, "mock range is not locked twice");
+                mock->total += got;
+                return got;
+            },
+            [](const void* p, size_t n) {
+                ++mock->unlock_calls;
+                const auto it = mock->held.find(p);
+                check(it != mock->held.end() && it->second == n, "unlock matches exact locked range");
+                mock->total -= n;
+                mock->held.erase(it);
+            }
+        };
+        auto kv_image = [](std::initializer_list<int32_t> ids, size_t kv_bytes) {
+            SavedConversation s = image(ids);
+            ConversationKv layer;
+            layer.k.resize(kv_bytes, 1);
+            s.kv.push_back(std::move(layer));
+            return s;
+        };
+        MockLock ml;
+        mock = &ml;
+        size_t dynamic_cap = 4096;
+        {
+            ConversationCache cache(1 << 20, 4);
+            cache.set_lock(&kMock, [&] { return dynamic_cap; });
+            // Tight cap on first park (e.g., startup beside an outgoing engine): only 4 KiB locked.
+            check(cache.put(kv_image({1, 2, 3}, 8192)), "park A under tight cap");
+            check(cache.locked_bytes() == 4096 && ml.total == 4096, "first park respects tight dynamic cap");
+            // Cap recovers on subsequent park; partial OS grant (2 KiB) keeps remaining bytes pageable.
+            dynamic_cap = 32768;
+            ml.max_per_call = 2048;
+            check(cache.put(kv_image({4, 5, 6}, 8192)), "park B with partial OS grant");
+            check(cache.locked_bytes() == 6144 && ml.total == 6144, "partial grant records actual locked bytes");
+            ml.max_per_call = SIZE_MAX;
+            // take() unlocks immediately.
+            auto taken = cache.take(0);
+            check(taken.live.ids == std::vector<int32_t>({1, 2, 3}), "taken A matches");
+            check(cache.locked_bytes() == 2048 && ml.total == 2048, "take unlocks removed entry immediately");
+            // put_head() locks and replacing head unlocks the previous head immediately.
+            check(cache.put_head(kv_image({10, 11}, 4096)), "put_head locks head K/V");
+            check(cache.locked_bytes() == 6144 && ml.total == 6144, "head K/V counted in locked_bytes");
+            check(cache.put_head(kv_image({10, 12}, 3072)), "replacing head unlocks previous head");
+            check(cache.locked_bytes() == 5120 && ml.total == 5120, "replaced head updates locked_bytes");
+            // drop_superseded() unlocks superseded entry immediately.
+            check(cache.put(kv_image({4, 5, 6, 7}, 4096)), "superseding B unlocks old B and locks new B");
+            check(cache.locked_bytes() == 7168 && ml.total == 7168, "drop_superseded swaps lock cleanly");
+            // evict_oldest() unlocks evicted entry immediately.
+            check(cache.evict_oldest(), "evict_oldest drops remaining normal entry");
+            check(cache.locked_bytes() == 3072 && ml.total == 3072, "evict_oldest unlocks evicted entry");
+            // clear() unlocks head too, and destructor unlocks anything parked afterwards.
+            check(cache.clear() == 1 && cache.locked_bytes() == 0 && ml.total == 0 && ml.held.empty(),
+                  "clear unlocks every parked and head range");
+            check(cache.put(kv_image({20, 21}, 4096)) && cache.locked_bytes() == 4096, "park before destructor");
+        }
+        check(ml.total == 0 && ml.held.empty() && ml.lock_calls > 0 && ml.unlock_calls == ml.lock_calls,
+              "destructor unlocks remaining parked ranges");
+        mock = nullptr;
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

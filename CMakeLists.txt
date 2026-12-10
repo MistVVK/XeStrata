@@ -787,6 +787,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/twindex_capture.cpp
                                    src/core/draft_ring_log.cpp
                                    src/core/conversation_memory.cpp src/core/conversation_disk.cpp
+                                   src/core/host_range_lock.cpp
                                    src/core/conversation_file.cpp src/core/control_vector.cpp
                                    src/core/vmm.cpp src/core/draft_head.cpp
                                    src/core/grammar.cpp src/core/script_guard.cpp src/core/plain_cpu.cpp

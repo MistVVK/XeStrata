@@ -92,6 +92,7 @@
 #include <fstream>
 #include <iterator>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -356,6 +357,10 @@ struct Checkpoint {
 };
 
 struct ConversationCache {
+    ConversationCache() = default;
+    ~ConversationCache() { clear_all(); }
+    ConversationCache(const ConversationCache&) = delete;
+    ConversationCache& operator=(const ConversationCache&) = delete;
     int64_t budget = -1;          // bytes; 0: off, -1: not given (plain_main sizes it, core's auto_conversation_cache_mib)
     int slots = 9999;             // --conversation-cache-slots; the default leaves it to the budget
     int64_t min_free = 2560ll << 20;
@@ -379,6 +384,75 @@ struct ConversationCache {
     };
     std::list<Entry> parked;      // most recent first
     std::optional<Entry> head;    // Candidate 8: protected system-prompt/tools snapshot outside LRU slots
+    size_t evictions = 0;
+    size_t locked = 0;
+    std::map<const void*, size_t> locked_ranges;
+    template <class Fn>
+    static void each_snap_range(const strata::core::PlainModel::Snapshot& s, Fn fn) {
+        if (s.frozen.empty()) {
+            for (const auto& part : s.parts)
+                if (!part.empty()) fn(part.data(), part.size());
+            return;
+        }
+        // Only lock handles whose background D2H copy has published ReadyHost; FrozenInVram handles are still being
+        // resized/filled by the worker thread and are picked up by lock_ready() once ready.
+        for (const auto& h : s.frozen) {
+            if (h.state() != strata::core::FreezeState::ReadyHost) continue;
+            for (const auto& part : h.host_parts())
+                if (!part.empty()) fn(part.data(), part.size());
+        }
+    }
+    void lock_entry(const Entry& e) {
+        if (budget <= 0) return;
+        const size_t cap = strata::core::conversation_lock_cap(
+            static_cast<size_t>(budget), locked, static_cast<uint64_t>(std::max<int64_t>(0, min_free)));
+        each_snap_range(e.snap, [&](const void* p, size_t n) {
+            if (locked >= cap || locked_ranges.count(p) != 0) return;
+            const size_t ask = std::min(n, cap - locked);
+            const size_t got = strata::core::kMlockRange.lock(p, ask);
+            if (got == 0) return;
+            locked_ranges[p] = got;
+            locked += got;
+        });
+    }
+    void unlock_entry(const Entry& e) {
+        each_snap_range(e.snap, [&](const void* p, size_t) {
+            const auto it = locked_ranges.find(p);
+            if (it == locked_ranges.end()) return;
+            strata::core::kMlockRange.unlock(p, it->second);
+            locked = locked > it->second ? locked - it->second : 0;
+            locked_ranges.erase(it);
+        });
+    }
+    void lock_ready() {
+        if (budget <= 0) return;
+        for (const Entry& e : parked) lock_entry(e);
+        if (head) lock_entry(*head);
+    }
+    void push_parked(Entry&& e) {
+        parked.push_front(std::move(e));
+        lock_entry(parked.front());
+    }
+    void pop_parked_back() {
+        if (parked.empty()) return;
+        unlock_entry(parked.back());
+        parked.pop_back();
+    }
+    std::list<Entry>::iterator erase_parked(std::list<Entry>::iterator it) {
+        unlock_entry(*it);
+        return parked.erase(it);
+    }
+    void clear_head() {
+        if (head) {
+            unlock_entry(*head);
+            head.reset();
+        }
+    }
+    void clear_all() {
+        for (const Entry& e : parked) unlock_entry(e);
+        parked.clear();
+        clear_head();
+    }
     static int64_t entry_bytes(const Entry& e) {
         int64_t n = (int64_t) e.snap.bytes();
         for (const Checkpoint& c : e.checks) n += (int64_t) c.snap->bytes();
@@ -405,12 +479,15 @@ struct ConversationCache {
         while (!parked.empty() && cur + need > budget) {
             if (on_evict) on_evict(parked.back());
             cur -= entry_bytes(parked.back());
-            parked.pop_back();
+            pop_parked_back();
+            ++evictions;
             dropped = true;
         }
         if (dropped) strata::core::release_free_heap();
         if (cur + need > budget) return false;
+        clear_head();
         head = std::move(e);
+        lock_entry(*head);
         return true;
     }
 };
@@ -1194,8 +1271,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         live.clear();
         live_prompt = 0;
         checks.clear();
-        cache.parked.clear();
-        cache.head.reset();
+        cache.clear_all();
         std::fprintf(stderr, "xestrata (%s): non-finite logits: repairing L1 and clearing conversation state\n",
                      arch.c_str());
         std::fflush(stdout);
@@ -1689,7 +1765,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     if (cache.save_reclaim)
                         strata::core::session_reclaim_until(short_of, [] { return false; }, [&] {
                             if (cache.parked.empty()) return false;
-                            cache.parked.pop_back();
+                            cache.pop_parked_back();
+                            ++cache.evictions;
                             return true;
                         }, [] { return false; });
                     if (short_of()) {
@@ -1991,8 +2068,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             strata::kernels::cvec_set_enabled(req_cvec);
             live.clear();
             checks.clear();
-            cache.parked.clear();
-            cache.head.reset();
+            cache.clear_all();
             for (BSlot& b : bs) b.held = false;
         }
         // the picks' constraints of this request (constrain, below): its bias, its grammar, its penalties' history
@@ -2230,9 +2306,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         };
         drop_failed_checks(checks);
         for (auto& b : bs) drop_failed_checks(b.checks);
-        for (auto& e : cache.parked) drop_failed_checks(e.checks);
-        std::erase_if(cache.parked, [](const auto& e) { return !e.snap.usable(); });
-        if (cache.head && !cache.head->snap.usable()) cache.head.reset();
+        for (auto it = cache.parked.begin(); it != cache.parked.end();) {
+            drop_failed_checks(it->checks);
+            if (!it->snap.usable()) it = cache.erase_parked(it);
+            else ++it;
+        }
+        if (cache.head && !cache.head->snap.usable()) cache.clear_head();
+        cache.lock_ready();
         int live_ck = -1;
         int64_t resume = takes_at(live, checks, live_ck);
         // the checkpoint the request starts from, put back once the live conversation is parked (below)
@@ -2260,7 +2340,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         for (const Checkpoint& c : it->checks)
                             if (std::none_of(checks.begin(), checks.end(), [&](const Checkpoint& d) { return d.len == c.len; }))
                                 carried.push_back(c);
-                        it = cache.parked.erase(it);
+                        it = cache.erase_parked(it);
                     } else {
                         ++it;
                     }
@@ -2277,7 +2357,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                    ((int) cache.parked.size() >= cache.slots || cache.used() + need > cache.budget)) {
                 if (std::prev(cache.parked.end()) == keep) break;
                 to_folder(cache.parked.back().ids, cache.parked.back().snap, cache.parked.back().checks, "evicted");
-                cache.parked.pop_back();
+                cache.pop_parked_back();
+                ++cache.evictions;
                 dropped = true;
             }
             // upstream 8c71c492 (#5697): the next admission reads MemAvailable, and a dropped image's memory may sit in
@@ -2287,13 +2368,21 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 live_to_folder("no room in the RAM cache");
                 return;
             }
+            const auto tpark = Clock::now();
             ConversationCache::Entry e;
             if (!model.freeze_state((int64_t) live.size(), false, e.snap, err)) return;
             e.ids = live;
             e.disk_origin = live_origin;
             e.checks = checks;
             e.checks.insert(e.checks.end(), carried.begin(), carried.end());
-            cache.parked.push_front(std::move(e));
+            const size_t snap_bytes = static_cast<size_t>(ConversationCache::entry_bytes(e));
+            const size_t park_tokens = e.ids.size();
+            cache.push_parked(std::move(e));
+            std::fprintf(stderr, "xestrata (%s): conversation cache: parked %zu tokens in %.1f ms; parked=%zu "
+                                 "bytes=%lld evictions=%zu snapshot_bytes=%zu locked_bytes=%zu\n",
+                         arch.c_str(), park_tokens,
+                         std::chrono::duration<double, std::milli>(Clock::now() - tpark).count(),
+                         cache.parked.size(), (long long) cache.used(), cache.evictions, snap_bytes, cache.locked);
         };
         // --batch: slot b's conversation set aside in the RAM cache before an admission overwrites it, unless the
         // request goes on from it (as park_live)
@@ -2310,17 +2399,26 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             while (!cache.parked.empty() &&
                    ((int) cache.parked.size() >= cache.slots || cache.used() + need > cache.budget)) {
                 to_folder(cache.parked.back().ids, cache.parked.back().snap, cache.parked.back().checks, "evicted");
-                cache.parked.pop_back();
+                cache.pop_parked_back();
+                ++cache.evictions;
                 dropped = true;
             }
             if (dropped) strata::core::release_free_heap();
+            const auto tpark = Clock::now();
             ConversationCache::Entry e;
             std::string perr;
             if (!model.freeze_state((int64_t) sl.ids.size(), false, e.snap, perr, b)) return;
             e.ids = sl.ids;
             e.disk_origin = sl.disk_origin;
             e.checks = sl.checks;
-            cache.parked.push_front(std::move(e));
+            const size_t snap_bytes = static_cast<size_t>(ConversationCache::entry_bytes(e));
+            const size_t park_tokens = e.ids.size();
+            cache.push_parked(std::move(e));
+            std::fprintf(stderr, "xestrata (%s): conversation cache: parked %zu tokens (slot %d) in %.1f ms; "
+                                 "parked=%zu bytes=%lld evictions=%zu snapshot_bytes=%zu locked_bytes=%zu\n",
+                         arch.c_str(), park_tokens, b,
+                         std::chrono::duration<double, std::milli>(Clock::now() - tpark).count(),
+                         cache.parked.size(), (long long) cache.used(), cache.evictions, snap_bytes, cache.locked);
         };
         auto rejected_snapshot = [&]() {
             std::fprintf(stderr, "xestrata (%s): snapshot rejected: %s; reading from token 0\n", arch.c_str(), err.c_str());
@@ -2453,7 +2551,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 park_live(cache.parked.end());
                 if (!model.restore_state(cache.head->snap, err) ||
                     (best_ck >= 0 && !model.restore_recurrent(*cache.head->checks[(size_t) best_ck].snap, err))) {
-                    cache.head.reset();
+                    cache.clear_head();
                     rejected_snapshot();
                 } else {
                     from_check.reset();
@@ -2468,7 +2566,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 park_live(best);
                 if (!model.restore_state(best->snap, err) ||
                     (best_ck >= 0 && !model.restore_recurrent(*best->checks[(size_t) best_ck].snap, err))) {
-                    cache.parked.erase(best);
+                    cache.erase_parked(best);
                     rejected_snapshot();
                 } else {
                     from_check.reset();
@@ -2483,7 +2581,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         live = std::move(best->ids);
                         live_origin = best->disk_origin;
                         checks = std::move(best->checks);
-                        cache.parked.erase(best);
+                        cache.erase_parked(best);
                     }
                     resume = best_r;
                 }
@@ -2628,8 +2726,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (cache.put_head(std::move(he), [&](const ConversationCache::Entry& ev) {
                     to_folder(ev.ids, ev.snap, ev.checks, "evicted");
                 })) {
-                std::fprintf(stderr, "xestrata (%s): protected head snapshot at %lld tokens (%zu MiB)\n", arch.c_str(),
-                             (long long) L, cache.head ? cache.head->snap.bytes() >> 20 : 0u);
+                std::fprintf(stderr, "xestrata (%s): protected head snapshot at %lld tokens (%zu MiB, locked_bytes=%zu)\n",
+                             arch.c_str(), (long long) L, cache.head ? cache.head->snap.bytes() >> 20 : 0u, cache.locked);
             }
         };
         if (want_head && req_head == resume) save_head_at(req_head);
