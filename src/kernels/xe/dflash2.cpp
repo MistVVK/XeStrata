@@ -2417,7 +2417,7 @@ void df2_select_path_cutoff(float min_p) {
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb,
                 int rank, int rows, const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream,
-                bool cb_q4) {
+                bool cb_q4, const Df2SelectDraw* draw, strata::spec::DraftDeviceOut* out_dists) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     const float path_min_p = g_select_path_min_p.load(std::memory_order_relaxed);
     Q(stream).submit([&](sycl::handler& hd) {
@@ -2432,6 +2432,7 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                 path_p[0] = 1.0f;
             }
             sycl::group_barrier(it.get_group());
+            const bool has_draw = draw != nullptr && out_dists != nullptr;
             for (int i = 0; i < rows; ++i) {
                 if (prev[1] == 0) break;
                 vp[tid] = cb_val(pred_cb, prev[0], tid, rank, cb_q4) * hp[(size_t) i * rank + tid];
@@ -2460,9 +2461,159 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                         for (int k = i; k < rows; ++k) {
                             out_tok[k] = -1;
                             out_prob[k] = 0.0f;
+                            if (has_draw) {
+                                out_dists[k].status = 0;
+                                out_dists[k].count = 0;
+                            }
                         }
                         prev[1] = 0;
+                    } else if (has_draw && draw->active != 0 && draw->temperature > 0.0f) {
+                        const Df2SelectDraw d = *draw;
+                        const float neg_inf = -INFINITY;
+                        const float pos_inf = INFINITY;
+                        int32_t s_ids[kDf2TopK];
+                        float s_val[kDf2TopK];
+                        int nv = 0;
+                        for (int j = 0; j < kDf2TopK; ++j) {
+                            const int32_t id = tok[i * kDf2TopK + j];
+                            const float sv = sc[j];
+                            if (id < 0 || (d.vocab > 0 && id >= d.vocab)) continue;
+                            if (!(sv > neg_inf && sv < pos_inf) || sv != sv) continue;
+                            bool dup = false;
+                            for (int m = 0; m < nv; ++m) {
+                                if (s_ids[m] == id) { dup = true; break; }
+                            }
+                            if (dup) continue;
+                            int pos = nv++;
+                            while (pos > 0 && s_val[pos - 1] < sv) {
+                                s_ids[pos] = s_ids[pos - 1];
+                                s_val[pos] = s_val[pos - 1];
+                                --pos;
+                            }
+                            s_ids[pos] = id;
+                            s_val[pos] = sv;
+                        }
+                        if (nv == 0) {
+                            s_ids[0] = tok[i * kDf2TopK + bj];
+                            s_val[0] = 0.0f;
+                            nv = 1;
+                        }
+                        int n_keep = (d.top_k > 0 && d.top_k < nv) ? d.top_k : nv;
+                        if (d.top_p < 1.0f && n_keep > 1) {
+                            float psum = 0.0f;
+                            for (int m = 0; m < n_keep; ++m) psum += sycl::exp(s_val[m] - s_val[0]);
+                            if (psum > 0.0f) {
+                                float cum = 0.0f;
+                                int cut = n_keep;
+                                for (int m = 0; m < n_keep; ++m) {
+                                    cum += sycl::exp(s_val[m] - s_val[0]) / psum;
+                                    if (cum >= d.top_p) { cut = m + 1; break; }
+                                }
+                                const int mk = d.min_keep > 0 ? d.min_keep : 1;
+                                if (cut < mk) cut = mk < n_keep ? mk : n_keep;
+                                n_keep = cut;
+                            }
+                        }
+                        if (d.min_p > 0.0f && n_keep > 1) {
+                            const float thresh = s_val[0] + sycl::log(d.min_p);
+                            for (int m = 0; m < n_keep; ++m) {
+                                if (s_val[m] < thresh) { n_keep = m; break; }
+                            }
+                        }
+                        if (n_keep < 1) n_keep = 1;
+                        float inv_t = 1.0f / d.temperature;
+                        if (d.edt != 0) {
+                            float alpha = 0.0f;
+                            if (n_keep >= 2) {
+                                float sum_w = 0.0f;
+                                for (int m = 0; m < n_keep; ++m) sum_w += sycl::exp(s_val[m] - s_val[0]);
+                                if (sum_w > 0.0f) {
+                                    const float inv_sum = 1.0f / sum_w;
+                                    float entropy = 0.0f;
+                                    for (int m = 0; m < n_keep; ++m) {
+                                        const float pm = sycl::exp(s_val[m] - s_val[0]) * inv_sum;
+                                        if (pm > 0.0f) entropy -= pm * sycl::log(pm);
+                                    }
+                                    const float kref = sycl::fmax(d.edt_kref, 1.000001f);
+                                    alpha = sycl::clamp(entropy / sycl::log(kref), 0.0f, 1.0f);
+                                }
+                            }
+                            const float raw_t = d.edt_min + (d.edt_max - d.edt_min) * alpha;
+                            inv_t = 1.0f / sycl::fmax(raw_t, 1.0e-6f);
+                        }
+                        const int ntop = n_keep < spec::kTravMaxK ? n_keep : spec::kTravMaxK;
+                        float cval[spec::kTravMaxK];
+                        float ctop = s_val[0] * inv_t;
+                        for (int m = 0; m < ntop; ++m) {
+                            cval[m] = s_val[m] * inv_t;
+                            if (cval[m] > ctop) ctop = cval[m];
+                        }
+                        float cw[spec::kTravMaxK];
+                        float wsum = 0.0f;
+                        for (int m = 0; m < ntop; ++m) {
+                            cw[m] = sycl::exp(cval[m] - ctop);
+                            wsum += cw[m];
+                        }
+                        int32_t q_id[spec::kTravMaxK];
+                        float q_val[spec::kTravMaxK];
+                        int cnt = 0;
+                        float qsum = 0.0f;
+                        if (wsum > 0.0f) {
+                            for (int m = 0; m < ntop; ++m) {
+                                const float qm = cw[m] / wsum;
+                                if (qm > 0.0f) {
+                                    q_id[cnt] = s_ids[m];
+                                    q_val[cnt] = qm;
+                                    qsum += qm;
+                                    ++cnt;
+                                }
+                            }
+                        }
+                        if (cnt == 0) {
+                            q_id[0] = s_ids[0];
+                            q_val[0] = 1.0f;
+                            qsum = 1.0f;
+                            cnt = 1;
+                        } else if (qsum > 0.0f && qsum != 1.0f) {
+                            for (int m = 0; m < cnt; ++m) q_val[m] /= qsum;
+                        }
+                        const int32_t round = i + 1;
+                        const uint64_t key = spec::kTravKeyDraft + (uint64_t) round;
+                        uint64_t rz = (d.seed ^ key) * 0x9e3779b97f4a7c15ull + d.base_pos + 0x9e3779b97f4a7c15ull;
+                        rz = (rz ^ (rz >> 30)) * 0xbf58476d1ce4e5b9ull;
+                        rz = (rz ^ (rz >> 27)) * 0x94d049bb133111ebull;
+                        rz ^= rz >> 31;
+                        const float u = (float) (uint32_t) (rz >> 40) * (1.0f / 16777216.0f);
+                        float total = 0.0f;
+                        for (int m = 0; m < cnt; ++m) total += q_val[m];
+                        float c = u * total;
+                        int sel = cnt - 1;
+                        for (int m = 0; m < cnt; ++m) {
+                            c -= q_val[m];
+                            if (c < 0.0f) { sel = m; break; }
+                        }
+                        spec::DraftDeviceOut& od = out_dists[i];
+                        od.seed = d.seed;
+                        od.base = d.base_pos;
+                        od.pos = d.base_pos + (uint64_t) i;
+                        od.status = 1;
+                        od.round = round;
+                        od.x = q_id[sel];
+                        od.count = cnt;
+                        od.q_is_fp64 = 0;
+                        od.pad = 0;
+                        for (int m = 0; m < spec::kTravMaxK; ++m) {
+                            od.ids[m] = m < cnt ? q_id[m] : -1;
+                            od.q_bits[m] = m < cnt ? (uint64_t) sycl::bit_cast<uint32_t>(q_val[m]) : 0ull;
+                        }
+                        out_tok[i] = q_id[sel];
+                        out_prob[i] = p;
+                        prev[0] = out_tok[i];
                     } else {
+                        if (has_draw) {
+                            out_dists[i].status = 0;
+                            out_dists[i].count = 0;
+                        }
                         out_tok[i] = tok[i * kDf2TopK + bj];
                         out_prob[i] = p;
                         prev[0] = out_tok[i];
