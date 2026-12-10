@@ -1049,6 +1049,12 @@ void Runtime::preload_kernels() {
     preload_ = std::thread([this] {
         int built = 0, skipped = 0;
         for (const sycl::kernel_id& id : sycl::get_kernel_ids()) {
+            const char* name = id.get_name();
+            // Only preload XeStrata's own kernels (Itanium-mangled in SPIR-V/SYCL device code on all platforms):
+            // external libraries (oneMKL, oneDNN) manage their own compilation, and oneMKL device binaries contain
+            // entryless dependency images that crash libsycl's PersistentDeviceCodeCache::getSortedImages() via
+            // strcmp on EntriesBegin (issue #61).
+            if (name == nullptr || std::strstr(name, "6strata") == nullptr) continue;
             {
                 std::unique_lock<std::mutex> lock(preload_mutex_);
                 preload_cv_.wait(lock, [this] {
