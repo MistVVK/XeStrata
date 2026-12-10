@@ -838,7 +838,7 @@ arch=('x86_64')
 url="{HOMEPAGE}"
 license=('LGPL-3.0-or-later' 'MIT' 'BSD-3-Clause' 'Apache-2.0')
 depends=('dotnet-runtime-10.0' "xestrata-engine={upstream}-{rev}" 'libx11' 'libice' 'libsm' 'fontconfig')
-makedepends=('dotnet-sdk-10.0' 'python')
+makedepends=('dotnet-sdk-10.0' 'aspnet-targeting-pack-10.0' 'aspnet-runtime-10.0' 'python')
 optdepends=('noto-fonts-cjk: CJK font rendering')
 options=('!strip' '!debug')
 source=(

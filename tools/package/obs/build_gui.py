@@ -98,9 +98,11 @@ def main() -> None:
 
     fsproj = work_launcher / "Gui" / "Gui.fsproj"
     run(["dotnet", "restore", str(fsproj), "--configfile", str(cfg), "-r", rid,
-         "-p:RestorePackagesWithLockFile=false", "-p:RuntimeIdentifiers=", "-p:SelfContained=false"], env=env)
+         "-p:RestorePackagesWithLockFile=false", "-p:RuntimeIdentifiers=", "-p:SelfContained=false",
+         "-p:EnableRuntimePackDownload=false", "-p:EnableTargetingPackDownload=false"], env=env)
     run(["dotnet", "publish", str(fsproj), "--no-restore", "-c", "Release", "-r", rid,
          "--self-contained", "false", "-p:RestorePackagesWithLockFile=false", "-p:RuntimeIdentifiers=",
+         "-p:EnableRuntimePackDownload=false", "-p:EnableTargetingPackDownload=false",
          "-p:DebugType=none", "-o", str(lib)], env=env)
 
     run(["python3", str(src / "tools" / "package" / "launcher_notices.py"),
