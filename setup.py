@@ -71,7 +71,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
@@ -892,13 +891,6 @@ def ms_meta(repo: str, path: str):
 
 
 HF = hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
-LLAMA_CPP_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
-LLAMA_CPP_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_CPP_COMMIT}.zip"
-# #32: what the zip holds at that commit (tree_sha256: every file's path and SHA-256, in path order), checked before the
-# source is used and compiled.  The zip's own bytes are not pinned: GitHub makes archives on request and does not
-# promise the same compression; the files in it are the commit's.  A new LLAMA_CPP_COMMIT takes its own value:
-# tree_sha256() of the zip unpacked with zipfile.
-LLAMA_CPP_TREE_SHA256 = "87b1443f593e9b9159a61fa933e0fd4a2bc29e95f5ad6da422789d1c7cc515ae"
 # KV bytes per context token and attention layer: rotated 6-bit 784 (the default), rotated 4-bit 528, 8-bit 1056,
 # rotated Q4_0 576, hybrid K8V4 (8-bit K, 4-bit V) 816, 16-bit 2112 (8K and less, and --kv fp16)
 KV_CELL_BYTES = {"i6r": 784, "i4r": 528, "q4_0": 576, "k8v4": 816, "fp16": 2112}
@@ -4083,9 +4075,6 @@ def ask(question, choices, default, yes, free=False):
 
 
 def run(cmd, cwd=None, env=None, check=True, quiet=False):
-    gguf_py = (env or {}).get("XESTRATA_GGUF_PY")
-    if gguf_py and not Path(gguf_py).is_dir() and Path(gguf_py).parent == ROOT / "third_party" / "main" / "llama.cpp":
-        get_llama_cpp()                                # the preparation tools read GGUF files with it: fetched now
     env = dict(os.environ if env is None else env)
     envvars.put_default(env, "EXIT_WITH_PARENT", "1")   # mtp_fetch.py ends with setup (upstream #3257)
     say("  > " + " ".join(str(c) for c in cmd))
@@ -7460,60 +7449,6 @@ def flash_loop_args(a, fam: dict) -> list[str]:
     return ["--loop-ckpt", str(ckpt), "--loop-passes", str(resolved_loop_passes(a, 2))]
 
 
-def tree_sha256(top: Path) -> str:
-    """#32: a folder's files as one SHA-256 - each file's path (relative, with /) and its SHA-256, in path order."""
-    items = []
-    for root, _dirs, files in os.walk(top):
-        for f in files:
-            p = Path(root) / f
-            h = hashlib.sha256()
-            with open(p, "rb") as fh:
-                for block in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(block)
-            items.append((p.relative_to(top).as_posix(), h.hexdigest()))
-    total = hashlib.sha256()
-    for rel, digest in sorted(items):
-        total.update(f"{rel}\0{digest}\n".encode())
-    return total.hexdigest()
-
-
-def get_llama_cpp():
-    """llama.cpp at the pinned commit (ggml for the build, gguf-py for the tools), as a zip: no git."""
-    llama = ROOT / "third_party" / "main" / "llama.cpp"
-    if (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir():
-        return llama
-    z = ROOT / "third_party" / "main" / f"llama.cpp-{LLAMA_CPP_COMMIT[:7]}.zip"
-    download(LLAMA_CPP_ZIP, z, "llama.cpp source")
-    tmp = ROOT / "third_party" / "main" / "_unpack"
-    shutil.rmtree(tmp, ignore_errors=True)
-    try:
-        with zipfile.ZipFile(z) as f:
-            f.extractall(tmp)
-    except zipfile.BadZipFile:
-        # upstream #1797: do not let the .done mark make every later run reuse a damaged source archive.
-        try:
-            z.unlink(missing_ok=True)
-            z.with_name(z.name + ".done").unlink(missing_ok=True)
-        except OSError as e:
-            warn(f"cannot remove damaged {z.name} ({e}): delete it and its .done mark before running setup again")
-        raise
-    top = next(tmp.iterdir())
-    if (got := tree_sha256(top)) != LLAMA_CPP_TREE_SHA256:   # #32: before anything of it is used or compiled
-        shutil.rmtree(tmp, ignore_errors=True)
-        z.unlink(missing_ok=True)
-        z.with_name(z.name + ".done").unlink(missing_ok=True)
-        fail(f"the llama.cpp source from {LLAMA_CPP_ZIP.split('/')[2]} is not the pinned commit's (its files' "
-             f"SHA-256 {got[:16]}..., expected {LLAMA_CPP_TREE_SHA256[:16]}...)",
-             "run setup again; if it says so again, the download is being changed on its way: update XeStrata")
-    if llama.exists():
-        shutil.rmtree(llama)
-    top.replace(llama)
-    shutil.rmtree(tmp, ignore_errors=True)
-    z.unlink(missing_ok=True)
-    z.with_name(z.name + ".done").unlink(missing_ok=True)
-    return llama
-
-
 def req_name(line: str) -> str:
     """The distribution name of a requirement line ("numpy==2.5.5; python_version >= '3.12'" -> "numpy")."""
     return re.split(r"[\s<>=!~;\[]", line.strip(), maxsplit=1)[0].lower().replace("_", "-")
@@ -8045,8 +7980,8 @@ def cmake_build(src, bdir, target, defs, env=None):
              "run: .venv python -m pip install -r requirements-build.txt")
     conf = [cmake, "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}", "-S", str(src), "-B", str(bdir),
             "-DCMAKE_BUILD_TYPE=Release", *defs]
-    # the tools on PATH too: llama.cpp's ggml configures its CPU build as a separate CMake project (ExternalProject)
-    # that asks for Ninja by name, which fails on a clean system where only pip's ninja exists
+    # the tools on PATH too: sub-builds (ExternalProject / FetchContent) ask for Ninja by name, which fails on a
+    # clean system where only pip's ninja exists
     env = dict(env or os.environ)
     env["PATH"] = os.pathsep.join(dict.fromkeys([str(Path(ninja).parent), str(Path(cmake).parent),
                                                  env.get("PATH", "")]))
@@ -8064,7 +7999,7 @@ ENGINE_SOURCES = ("CMakeLists.txt", "cmake", "src", "include", "third_party/main
 def source_hash(parts) -> str:
     """A fingerprint of the files a compiled engine is built from, kept in engine/BUILD.json: when a `git pull`
     changes them, the engine is compiled again (issue #31)."""
-    h = hashlib.sha256(LLAMA_CPP_COMMIT.encode())
+    h = hashlib.sha256()
     for part in parts:
         base = ROOT / part
         for f in [base] if base.is_file() else sorted(x for x in base.rglob("*") if x.is_file()):
@@ -8113,7 +8048,7 @@ def engine_cmake_args() -> list:
     return keep
 
 
-def build_engine(llama, comp: dict, data: Path) -> Path:
+def build_engine(comp: dict, data: Path) -> Path:
     """Compile the engine with `comp` (choose_compiler), its image engine and its picture reader (the engine's own
     vision encoder, on the GPU or the CPU); the results go to engine/.  A compiled engine whose source files or compiler
     changed since (a `git pull`, another intel/llvm) is compiled again."""
@@ -8159,7 +8094,7 @@ def build_engine(llama, comp: dict, data: Path) -> Path:
                  f"-DSTRATA_ONEMKL={'ON' if comp['onemkl'] else 'OFF'}",
                  *([f"-DMKL_ROOT={mkl_root()}"] if comp["onemkl"] else []), "-DSTRATA_ENABLE_XE=ON",
                  "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_PORTABLE=ON",
-                 f"-DSTRATA_GGML_DIR={llama}", *(f"-D{x}" for x in used.get("cmake_args", [])),
+                 *(f"-D{x}" for x in used.get("cmake_args", [])),
                  *([f"-DSTRATA_CUDNN_ROOT={used['cudnn_root']}"] if "cudnn_root" in used else [])], comp["env"])
     libs = (bdir / "device-libraries.txt").read_text(encoding="utf-8").splitlines()
     if not engine_has_device_libs(bdir, {"device_libs": libs}) or len(libs) != len(set(libs)):
@@ -8230,7 +8165,7 @@ def update_installed_engine() -> None:
         return
 
     try:
-        build_engine(get_llama_cpp(), recorded_compiler(meta), data_folder_path(None, load_settings()))
+        build_engine(recorded_compiler(meta), data_folder_path(None, load_settings()))
     except (Exception, SystemExit) as e:
         why = "" if isinstance(e, SystemExit) else f" ({e})"
         if not engine_is_xe(meta) or not (eng / EXE).exists():
@@ -11572,9 +11507,9 @@ def resolve_rope(ctx: int, scaling, scale, trained: int = 262144):
     return scaling or "yarn", scale if scale is not None else derived_factor(ctx, trained)
 
 
-def prepare_engine(a, gpu: dict) -> tuple[Path, Path, list]:
+def prepare_engine(a, gpu: dict) -> tuple[Path, list]:
     """Steps 3 and 4: the Python packages, and the engine (the package's, or compiled here with its image engine and
-    picture reader) -> (llama.cpp's folder, the engine's folder, the engine's library folders)."""
+    picture reader) -> (the engine's folder, the engine's library folders)."""
     # ---- 3. python packages
     step(3, "Python packages")
     if PACKAGED:                                       # the distribution's, which the package depends on
@@ -11586,7 +11521,6 @@ def prepare_engine(a, gpu: dict) -> tuple[Path, Path, list]:
     # ---- 4. the engine
     step(4, "the XeStrata engine")
     if PACKAGED:                                       # the package's: nothing is compiled
-        llama = ROOT / "third_party" / "main" / "llama.cpp"   # gguf-py, for the tools below
         eng = packaged_engine_dir()
         meta = packaged_engine()
         # the engine's SYCL runtime, and oneMKL's folder when it is installed (oneMath opens its backend at run time;
@@ -11606,16 +11540,14 @@ def prepare_engine(a, gpu: dict) -> tuple[Path, Path, list]:
             ok(amd_rocm_line(rocm))
         ok(f"engine: {eng / EXE} ({meta.get('package', 'package')})")
     else:
-        llama = get_llama_cpp()
-        ok(f"llama.cpp {LLAMA_CPP_COMMIT[:7]} (gguf-py, ggml)")
         comp = choose_compiler(a, gpu)
         data = data_folder_path(a.data_dir, load_settings())
-        eng = build_engine(llama, comp, data)
+        eng = build_engine(comp, data)
         # the runtime of the compiler the engine was built with (none for the distribution's), and pip's NVIDIA ones
         nvidia_libs = nvidia_lib_dirs(data) if comp["license"] == "contrib" else []
         lib_dirs = list(dict.fromkeys(comp["lib_dirs"] + nvidia_libs))
         ok(f"engine: {eng / EXE}")
-    return llama, eng, lib_dirs
+    return eng, lib_dirs
 
 
 # A dense model's VRAM beside its weights and K/V cache: the prompt's buffers (Qwen3.5-9B's for 4096-token chunks are
@@ -11983,7 +11915,7 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     # Resolve refusal-removal control vector before step 5 (Layer-1 double-abliteration prevention).
     cvec_path, cvec_key = resolve_refusal_removal(a, family, fam, Path(a.data_folder))
 
-    llama, eng, lib_dirs = prepare_engine(a, gpu)
+    eng, lib_dirs = prepare_engine(a, gpu)
     if d.get("custom"):                                # the engine's verdict before anything is made
         check_model(eng / EXE, lib_dirs, gguf)
         ok(f"the engine runs {gguf.name}")
@@ -12088,9 +12020,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         ok(f"tokenizer: embedded in {gguf.name}")
     else:
         if not (tok_dir / "tokenizer" / "vocab.json").exists():
-            env = dict(os.environ, XESTRATA_GGUF_PY=str(llama / "gguf-py"))
             run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out",
-                 str(tok_dir)], env=env)
+                 str(tok_dir)])
         ok(f"tokenizer: {tok_dir / 'tokenizer'}")
 
     # ---- 7. the settings
@@ -13179,7 +13110,7 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
         fail(f"--drafting {a.drafting} is not available for Sync", "choose auto, mtp or off")
     fam = FAMILIES[family]
     tag = fam["tag"] + model
-    _, eng, lib_dirs = prepare_engine(a, gpu)
+    eng, lib_dirs = prepare_engine(a, gpu)
     step(5, f"downloading {model}")
     pack, shared = fetch_sync_files(Path(a.models_dir), model)
     model_terms.fetch([SYNC_REPOS[model], "hiru2005/Sync-shared"], say=warn, timeout=30, terms=MODEL_TERMS)
@@ -13349,7 +13280,7 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         download_file(f"{hf_endpoint()}/{repo}/resolve/{rev}/{path}", dst, path)
         verify_sha256(dst, size, sha, own=True)
     ok(f"model files present: {pack}")
-    llama, eng, lib_dirs = prepare_engine(a, gpu)
+    eng, lib_dirs = prepare_engine(a, gpu)
     mmproj_local = fam.get("mmproj_file", fam["mmproj"])
     mmproj = Path(a.models_dir) / mmproj_local
     if not mmproj.exists():
@@ -13440,7 +13371,7 @@ def setup_image_only(a, gpu: dict, found: list, gpu_chosen: bool, port: int, ado
     if not a.images or str(a.images).strip().lower() == "no":
         fail("image-generation-only mode needs at least one image model",
              "choose one or more image models with --images (e.g. --images " + ",".join(QI.SETUP_DEFAULT) + ")")
-    _, eng, lib_dirs = prepare_engine(a, gpu)
+    eng, lib_dirs = prepare_engine(a, gpu)
     got = setup_images(a, gpu, Path(a.models_dir), eng, 0.0)
     if got is None:
         fail("no image models were configured for image-generation-only mode")
@@ -14384,7 +14315,7 @@ def main() -> int:
         warn(f"little free disk space in {models_dir}: {free_now:.0f} GB free for about {real:.0f} GB of files. "
              "Setup goes on and should fit; free up space if it stops")
 
-    llama, eng, lib_dirs = prepare_engine(a, gpu)
+    eng, lib_dirs = prepare_engine(a, gpu)
     if a.custom:                                       # the engine's verdict before anything is made
         check_model(eng / EXE, lib_dirs, shards[0])
         ok(f"the engine runs {shards[0].name}")
@@ -14466,7 +14397,7 @@ def main() -> int:
     # ---- 6. the pack and the MTP draft layer
     step(6, "preparing the model for XeStrata")
     pack = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
-    env = dict(os.environ, XESTRATA_GGUF_PY=str(llama / "gguf-py"))
+    env = dict(os.environ)
     if is_mix1:
         ok(f"MIX1 container ready (no pack conversion needed; PLE: {mix1_ple.name if mix1_ple else 'auto'})")
     elif model == "Q2_0" and avx512 and family == "qwen":

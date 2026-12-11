@@ -48,7 +48,7 @@ class SyncFiles(unittest.TestCase):
                             resident_budget_gib=None, ple_io=None, vram_reserve_mib=None, ram_reserve_gib=None,
                             host=None, api_key=None, browser=None, parallel=None, images=None)
         gpu = {"pci": "0000:01:00.0"}
-        with (mock.patch.object(setup, "prepare_engine", return_value=(Path("/llama"), Path("/engine"), [])),
+        with (mock.patch.object(setup, "prepare_engine", return_value=(Path("/engine"), [])),
               mock.patch.object(setup, "fetch_sync_files", return_value=(Path("/pack"), Path("/shared"))),
               mock.patch.object(setup.model_terms, "fetch"), mock.patch.object(setup, "setup_translate"),
               mock.patch.object(setup, "replicas_config"),
@@ -63,7 +63,7 @@ class SyncFiles(unittest.TestCase):
         self.assertEqual(cfg["args"][cfg["args"].index("--pack") + 1], "/pack")
         self.assertEqual(cfg["tokenizer"], "/shared/tokenizer")
         for model in ("Sync-S", "Sync-M"):
-            with (mock.patch.object(setup, "prepare_engine", return_value=(Path("/llama"), Path("/engine"), [])),
+            with (mock.patch.object(setup, "prepare_engine", return_value=(Path("/engine"), [])),
                   mock.patch.object(setup, "fetch_sync_files", return_value=(Path("/pack"), Path("/shared"))),
                   mock.patch.object(setup.model_terms, "fetch"), mock.patch.object(setup, "setup_translate"),
                   mock.patch.object(setup, "replicas_config"), mock.patch.object(setup, "finish_setup") as other):

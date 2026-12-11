@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Finish marks of a model folder that cannot be written are kept in XeStrata's own folder (so a big model file is
-hashed once, not on every launch); a pinned file copied in by hand is checked here, without the network; and a
-preparation tool fetches llama.cpp only when it runs without it (upstream b3c390914).
+hashed once, not on every launch); and a pinned file copied in by hand is checked here, without the network.
 
     python -m unittest tools.test_setup_marks
 """
@@ -73,26 +72,6 @@ class LocalPin(unittest.TestCase):
             setup.download_file("https://example.invalid/m.gguf", dst)
         self.assertTrue(setup.done(dst))
         self.assertIn(f"sha256 {pin[1]}", setup.mark_text(dst))
-
-
-class PreparationFetch(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="xestrata-llama-"))
-        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
-
-    def test_a_preparation_tool_fetches_llama_cpp_when_it_is_missing(self):
-        llama = self.tmp / "third_party" / "main" / "llama.cpp"
-        with mock.patch.object(setup, "ROOT", self.tmp), mock.patch.object(setup, "get_llama_cpp") as fetch, \
-                mock.patch.object(setup, "say"):
-            setup.run([sys.executable, "-c", "pass"], env={"XESTRATA_GGUF_PY": str(llama / "gguf-py")})
-        fetch.assert_called_once()
-
-    def test_a_gguf_py_of_the_person_s_own_asks_for_nothing(self):
-        mine = self.tmp / "my-llama" / "gguf-py"
-        with mock.patch.object(setup, "ROOT", self.tmp), mock.patch.object(setup, "get_llama_cpp") as fetch, \
-                mock.patch.object(setup, "say"):
-            setup.run([sys.executable, "-c", "pass"], env={"XESTRATA_GGUF_PY": str(mine)})
-        fetch.assert_not_called()
 
 
 if __name__ == "__main__":
