@@ -442,6 +442,8 @@ struct IqrDequantMadgToI8Kernel {
     static constexpr int kLocal = kWaves * kTrDwords * 4;
     DevCtx c;
     int8_t* dst;
+    float* ws_kn;  // optional [K/group_k, ws_ld] float weight scales for oneDNN group-K INT8 matmul
+    uint32_t ws_ld;
     sycl::local_accessor<uint8_t, 1> lm;
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
@@ -480,6 +482,21 @@ struct IqrDequantMadgToI8Kernel {
             *reinterpret_cast<u32x4*>(dst + static_cast<size_t>(row0 + static_cast<uint32_t>(rr + dr)) *
                                                 static_cast<size_t>(c.K) +
                                       k0 + static_cast<size_t>(c16) * 16u) = v;
+        }
+        if (ws_kn != nullptr && lane < 16) {
+            const uint32_t r = row0 + static_cast<uint32_t>(lane);
+            const size_t wld = static_cast<size_t>(ws_ld > 0u ? ws_ld : c.N);
+            if (r < c.N) {
+                if (c.scale_kind == static_cast<uint32_t>(ScaleKind::U8Group256RowBf16)) {
+                    if ((kb & 1u) == 0u) {
+                        ws_kn[static_cast<size_t>(kb >> 1) * wld + static_cast<size_t>(r)] =
+                            eval_fold_scale_dyn(c, r, kb) * eval_row_scale_dyn(c, r);
+                    }
+                } else {
+                    ws_kn[static_cast<size_t>(kb) * wld + static_cast<size_t>(r)] =
+                        eval_fold_scale_dyn(c, r, kb) * eval_row_scale_dyn(c, r);
+                }
+            }
         }
     }
 };
@@ -5976,8 +5993,38 @@ sycl::event launch_dequant_i8(sycl::queue& q, const DevCtx& c, int8_t* dst, floa
     });
 }
 
+template<int G, int KBITS>
+sycl::event launch_dequant_madg_i8(sycl::queue& q, const DevCtx& c, int8_t* dst, float* ws_kn = nullptr,
+                                   uint32_t ws_ld = 0u) {
+    using K_t = IqrDequantMadgToI8Kernel<G, KBITS>;
+    const size_t total = static_cast<size_t>(c.N / 16u) * static_cast<size_t>(c.nkb);
+    const size_t groups = (total + static_cast<size_t>(K_t::kWaves) - 1u) / static_cast<size_t>(K_t::kWaves);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(K_t::kLocal)), h);
+        h.parallel_for(sycl::nd_range<1>(groups * K_t::kLanes, K_t::kLanes), K_t{c, dst, ws_kn, ws_ld, lm});
+    });
+}
+
+sycl::event dispatch_dequant_madg_i8(sycl::queue& q, const DevCtx& c, int8_t* dst, float* ws_kn = nullptr,
+                                     uint32_t ws_ld = 0u) {
+    if (c.g == 4u && c.bits == 5u) return launch_dequant_madg_i8<4, 5>(q, c, dst, ws_kn, ws_ld);
+    if (c.g == 2u && c.bits == 3u) return launch_dequant_madg_i8<2, 3>(q, c, dst, ws_kn, ws_ld);
+    if (c.g == 4u && c.bits == 7u) return launch_dequant_madg_i8<4, 7>(q, c, dst, ws_kn, ws_ld);
+    if (c.g == 2u && c.bits == 5u) return launch_dequant_madg_i8<2, 5>(q, c, dst, ws_kn, ws_ld);
+    throw core::DeviceError("iqr_mma: unsupported mix.madg (g, k) tuple");
+}
+
+inline int madg_b_code_mma(int g, int kbits) noexcept {
+    if (g == 4 && kbits == 5) return 10;
+    if (g == 2 && kbits == 3) return 11;
+    if (g == 4 && kbits == 7) return 12;
+    if (g == 2 && kbits == 5) return 13;
+    return 0;
+}
+
 sycl::event dispatch_dequant_i8(sycl::queue& q, const DevCtx& c, int b, int8_t* dst, float* ws_kn,
                                 uint32_t ws_ld = 0u) {
+    if (b >= 10) return dispatch_dequant_madg_i8(q, c, dst, ws_kn, ws_ld);
     switch (b) {
         case 2: return launch_dequant_i8<2>(q, c, dst, ws_kn, ws_ld);
         case 3: return launch_dequant_i8<3>(q, c, dst, ws_kn, ws_ld);
@@ -5986,25 +6033,6 @@ sycl::event dispatch_dequant_i8(sycl::queue& q, const DevCtx& c, int b, int8_t* 
         case 6: return launch_dequant_i8<6>(q, c, dst, ws_kn, ws_ld);
         default: return launch_dequant_i8<7>(q, c, dst, ws_kn, ws_ld);
     }
-}
-
-template<int G, int KBITS>
-sycl::event launch_dequant_madg_i8(sycl::queue& q, const DevCtx& c, int8_t* dst) {
-    using K_t = IqrDequantMadgToI8Kernel<G, KBITS>;
-    const size_t total = static_cast<size_t>(c.N / 16u) * static_cast<size_t>(c.nkb);
-    const size_t groups = (total + static_cast<size_t>(K_t::kWaves) - 1u) / static_cast<size_t>(K_t::kWaves);
-    return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(K_t::kLocal)), h);
-        h.parallel_for(sycl::nd_range<1>(groups * K_t::kLanes, K_t::kLanes), K_t{c, dst, lm});
-    });
-}
-
-sycl::event dispatch_dequant_madg_i8(sycl::queue& q, const DevCtx& c, int8_t* dst) {
-    if (c.g == 4u && c.bits == 5u) return launch_dequant_madg_i8<4, 5>(q, c, dst);
-    if (c.g == 2u && c.bits == 3u) return launch_dequant_madg_i8<2, 3>(q, c, dst);
-    if (c.g == 4u && c.bits == 7u) return launch_dequant_madg_i8<4, 7>(q, c, dst);
-    if (c.g == 2u && c.bits == 5u) return launch_dequant_madg_i8<2, 5>(q, c, dst);
-    throw core::DeviceError("iqr_mma: unsupported mix.madg (g, k) tuple");
 }
 
 sycl::event launch_extract_scales(sycl::queue& q, const DevCtx& c, float* ws_kn) {
@@ -6377,7 +6405,7 @@ bool exec_single_mma_choice(sycl::queue& q, void* stream, int backend, const Mma
         if (b == 8) {
             w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
         } else {
-            if (a.M <= 64) return false;
+            if (b < 8 && a.M <= 64) return false;
             const size_t w_bytes = align256(static_cast<size_t>(a.c.N) * static_cast<size_t>(a.c.K));
             int8_t* scr = acquire_i8_scratch(q, stream, w_bytes);
             if (!scr) return false;
@@ -6406,8 +6434,8 @@ bool exec_single_mma_choice(sycl::queue& q, void* stream, int backend, const Mma
             else ev = launch_i8_gemm<WmI8Gemm64>(q, a, w8);
         } else {
             const bool aligned16 = ((reinterpret_cast<uintptr_t>(a.xq) | reinterpret_cast<uintptr_t>(w8)) & 15u) == 0u;
-            // Dequanted w8 (b < 8) lives hot in L2 so 2-stage BM=128x128 wins; cold SignedI8 (b == 8) prefers 3-stage BM=64x128.
-            const bool use_m128 = (a.M >= 96) && (b < 8) && aligned16 && nv_i8_128_ok<false>(q);
+            // Dequanted w8 (b != 8) lives hot in L2 so 2-stage BM=128x128 wins; cold SignedI8 (b == 8) prefers 3-stage BM=64x128.
+            const bool use_m128 = (a.M >= 96) && (b != 8) && aligned16 && nv_i8_128_ok<false>(q);
             ev = use_m128 ? launch_i8_gemm<IqrNvI8Gemm128Kernel<false>>(q, a, w8)
                           : launch_i8_gemm<IqrNvI8GemmKernel<false>>(q, a, w8);
         }
@@ -6497,7 +6525,7 @@ bool try_tuned_large_prefill(sycl::queue& q, void* stream, int backend, const Mm
     }
 
     if (a.M < 128 || stream == nullptr || a.add || recording) {
-        return run_with_fallback(b == 8 ? (esimd_on ? 0 : 1) : 0);
+        return run_with_fallback(b >= 10 ? 1 : (b == 8 ? (esimd_on ? 0 : 1) : 0));
     }
 
     int cands[3];
@@ -6602,7 +6630,7 @@ bool exec_pair_mma_choice(sycl::queue& q, void* stream, int backend, const MmaAr
             w8_0 = reinterpret_cast<const int8_t*>(a0.c.w_u32);
             pr_loc.w8_1 = reinterpret_cast<const int8_t*>(pr.c1.w_u32);
         } else {
-            if (a0.M <= 64) return false;
+            if (b < 8 && a0.M <= 64) return false;
             const size_t w0_b = align256(static_cast<size_t>(a0.c.N) * static_cast<size_t>(a0.c.K));
             const size_t w1_b = align256(static_cast<size_t>(pr.c1.N) * static_cast<size_t>(pr.c1.K));
             int8_t* scr = acquire_i8_scratch(q, stream, w0_b + w1_b);
@@ -6638,7 +6666,7 @@ bool exec_pair_mma_choice(sycl::queue& q, void* stream, int backend, const MmaAr
             const bool aligned16 = ((reinterpret_cast<uintptr_t>(a0.xq) | reinterpret_cast<uintptr_t>(w8_0) |
                                      reinterpret_cast<uintptr_t>(pr_loc.w8_1)) &
                                     15u) == 0u;
-            const bool use_m128 = (a0.M >= 96) && (b < 8) && aligned16 && nv_i8_128_ok<true>(q);
+            const bool use_m128 = (a0.M >= 96) && (b != 8) && aligned16 && nv_i8_128_ok<true>(q);
             ev = use_m128 ? launch_i8_gemm_pair<IqrNvI8Gemm128Kernel<true>>(q, a0, w8_0, pr_loc)
                           : launch_i8_gemm_pair<IqrNvI8GemmKernel<true>>(q, a0, w8_0, pr_loc);
         }
@@ -6649,7 +6677,7 @@ bool exec_pair_mma_choice(sycl::queue& q, void* stream, int backend, const MmaAr
                                 strata::kernels::onednn_dense_ok(stream);
         if (!try_onednn) return false;
         const uint32_t n_tot = a0.c.N + pr.c1.N;
-        if (b < 8 && y_packed && a0.M > 64) {
+        if (b != 8 && y_packed && a0.M > 64) {
             const size_t w0_raw = static_cast<size_t>(a0.c.N) * static_cast<size_t>(a0.c.K);
             const size_t w_tot_b = align256(static_cast<size_t>(n_tot) * static_cast<size_t>(a0.c.K));
             const size_t ws_tot_b = align256(n_grp * static_cast<size_t>(n_tot) * sizeof(float));
@@ -6819,11 +6847,8 @@ bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const fl
 
     if (w.form.kind == Kind::TrellisMadG) {
         if (!madg_recipe_valid(w.form.g, w.form.bits, w.form.state_bits, w.form.run_rows)) return false;
-        if (M < 4 || !own_i8_supported(q, backend, false)) return false;
-        const size_t w_bytes = align256(static_cast<size_t>(w.rows) * static_cast<size_t>(w.cols));
-        int8_t* scr = acquire_i8_scratch(q, stream, w_bytes);
-        if (!scr) return false;
-
+        const int b = madg_b_code_mma(w.form.g, w.form.bits);
+        if (b == 0 || M < 4) return false;
         MmaArgs a{};
         a.c = make_dev_ctx(w);
         a.xq = xq;
@@ -6834,36 +6859,8 @@ bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const fl
         a.ldy = ldy;
         a.M = M;
         a.add = add;
-
-        (void) dispatch_dequant_madg_i8(q, a.c, scr);
-        const int8_t* w8 = scr;
-        if (backend == 1) {
-            const sycl::device d = q.get_device();
-            if (iqr_esimd_enabled() && mma_esimd_usable(d) && mma_esimd_xq_ok(a.xq) && mma_esimd_w8_ok(w8, a.c) &&
-                mma_esimd_fits<Xmx128Esimd64<8>>(d)) {
-                const bool use_m128 = (a.M >= 96) && mma_esimd_fits<Xmx128Esimd128<8>>(d);
-                ev = use_m128 ? launch_esimd_gemm<Xmx128Esimd128<8>>(q, a, w8)
-                              : launch_esimd_gemm<Xmx128Esimd64<8>>(q, a, w8);
-            } else {
-                ev = launch_i8_gemm<IqrXmx16I8GemmKernel<false>>(q, a, w8);
-            }
-        } else if (backend == 2) {
-            const sycl::device d = q.get_device();
-            if (!iqr_esimd_enabled() || !mma_esimd8_usable(d) || !mma_esimd_xq_ok(a.xq) ||
-                !mma_esimd8_w8_ok(w8, a.c) || !mma_esimd_fits<Xmx8Esimd64<8>>(d)) {
-                return false;
-            }
-            ev = launch_esimd_gemm<Xmx8Esimd64<8>>(q, a, w8);
-        } else if (backend == 3) {
-            if (a.M >= 128 && i8_kernel_ok<WmI8Gemm128>(q)) ev = launch_i8_gemm<WmI8Gemm128>(q, a, w8);
-            else ev = launch_i8_gemm<WmI8Gemm64>(q, a, w8);
-        } else {
-            const bool aligned16 = ((reinterpret_cast<uintptr_t>(a.xq) | reinterpret_cast<uintptr_t>(w8)) & 15u) == 0u;
-            const bool use_m128 = (a.M >= 96) && aligned16 && nv_i8_128_ok<false>(q);
-            ev = use_m128 ? launch_i8_gemm<IqrNvI8Gemm128Kernel<false>>(q, a, w8)
-                          : launch_i8_gemm<IqrNvI8GemmKernel<false>>(q, a, w8);
-        }
-        return true;
+        if (try_tuned_large_prefill(q, stream, backend, a, b, ev)) return true;
+        return exec_single_mma_choice(q, stream, backend, a, b, 1, ev);
     }
 
     int b = 0;
@@ -6903,13 +6900,21 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
         b = w0.form.bits;
     } else if (w0.form.kind == Kind::SignedI8) {
         b = 8;
+    } else if (w0.form.kind == Kind::TrellisMadG) {
+        if (w0.form.g != w1.form.g || w0.form.state_bits != w1.form.state_bits ||
+            !madg_recipe_valid(w0.form.g, w0.form.bits, w0.form.state_bits, w0.form.run_rows) ||
+            !madg_recipe_valid(w1.form.g, w1.form.bits, w1.form.state_bits, w1.form.run_rows)) {
+            return false;
+        }
+        b = madg_b_code_mma(w0.form.g, w0.form.bits);
+        if (b == 0) return false;
     } else {
         return false;
     }
     const int backend = detect_backend(q);
     if (backend == 0) return false;
 
-    const bool small = (M <= 16);
+    const bool small = (b <= 8) && (M <= 16);
     const int64_t row_align = small ? ((backend == 2 || backend == 5) ? 64 : 16) : 128;
     if ((w0.rows % row_align) != 0) return false;
     if (small) {
@@ -6917,7 +6922,7 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
         // RDNA WMMA small-tile pair also wins on M=2..3 TrellisMad and accepts M >= 2 (M=1 stays on DP4a unless tuned).
         const int min_m = (backend == 3) ? 2 : ((b < 8) ? 4 : 2);
         if (M < min_m) return false;
-    } else if (b < 8 && M <= 32) {
+    } else if ((b < 8 && M <= 32) || (b >= 10 && M < 4)) {
         return false;
     }
 
@@ -7000,7 +7005,7 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
     }
 
     if (M < 128 || stream == nullptr || recording) {
-        return run_with_fallback(b == 8 ? (esimd_on ? 0 : 1) : 0);
+        return run_with_fallback(b >= 10 ? 1 : (b == 8 ? (esimd_on ? 0 : 1) : 0));
     }
 
     int cands[3];

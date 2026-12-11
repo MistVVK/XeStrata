@@ -3237,9 +3237,12 @@ int64_t hc_strip_tokens(strata::gpu::Stream cs, int64_t n_embd) {
         const long v = std::strtol(env, nullptr, 10);
         return v > 0 ? (int64_t) v : 0;
     }
-    const uint64_t l2 =
-        core::Runtime::get().stream(cs).get_device().get_info<sycl::info::device::global_mem_cache_size>();
-    if (l2 >= 22ull * 1024ull * 1024ull) return n_embd <= 2048 ? 2048 : 1536;
+    const sycl::device dev = core::Runtime::get().stream(cs).get_device();
+    const uint64_t l2 = dev.get_info<sycl::info::device::global_mem_cache_size>();
+    // RDNA3/RDNA4 (gfx11/gfx12) report only the per-chiplet L2 (4-6 MiB) and omit their 32-96 MiB Infinity Cache.
+    if (l2 >= 22ull * 1024ull * 1024ull || strata::kernels::wmma_gfx(dev) >= 11) {
+        return n_embd <= 2048 ? 2048 : 1536;
+    }
     if (l2 >= 12ull * 1024ull * 1024ull) return 1024;
     return 0;
 }
@@ -3967,7 +3970,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                       wsg_chk->iq->form.bits >= 2 && wsg_chk->iq->form.bits <= 7) ||
                      wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::SignedI8 ||
                      (wsg_chk->iq->form.is_mix_v2() &&
-                      wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::TrellisLut)) &&
+                      (wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::TrellisLut ||
+                       wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::TrellisMadG))) &&
                     (wsg_chk->iq->form.is_mix_v2() || strata::kernels::iqr::mma_usable(m.cs))) {
                     const bool v2_sh = wsg_chk->iq->form.is_mix_v2();
                     const bool r_sh = wsg_chk->iq->form.rotated;
@@ -4797,7 +4801,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 ((wsd->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad &&
                                   wsd->iq->form.bits >= 2 && wsd->iq->form.bits <= 7) ||
                                  wsd->iq->form.kind == strata::kernels::iqr::Kind::SignedI8 ||
-                                 (d_v2 && wsd->iq->form.kind == strata::kernels::iqr::Kind::TrellisLut)) &&
+                                 (d_v2 && (wsd->iq->form.kind == strata::kernels::iqr::Kind::TrellisLut ||
+                                           wsd->iq->form.kind == strata::kernels::iqr::Kind::TrellisMadG))) &&
                                 (!d_g256 || (FF % 256) == 0);
                             const size_t scr_bytes = static_cast<size_t>(m.gemm.scratch_elems()) * sizeof(uint16_t);
                             const size_t c_ngrp =

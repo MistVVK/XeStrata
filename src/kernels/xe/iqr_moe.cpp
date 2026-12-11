@@ -1059,6 +1059,11 @@ struct IqrMoeDirectMadKernel {
                 const float as = eval_act_scale(c, xs, static_cast<int>(tok), kb);
                 const float cf_as = ROW_F32 ? (eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) * as)
                                             : as;
+                float ws_lane = cf_as;
+                if constexpr (!ROW_F32) {
+                    const uint32_t lr = static_cast<uint32_t>(lane & 15);
+                    ws_lane = eval_fold_scale_dyn(c, row0 + lr, kb) * as;
+                }
 
 #pragma unroll
                 for (int vl = 0; vl < kVlanesPerLane; ++vl) {
@@ -1086,7 +1091,7 @@ struct IqrMoeDirectMadKernel {
                             d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
                         }
                         const float sc =
-                            ROW_F32 ? cf_as : (eval_fold_scale_dyn(c, row0 + static_cast<uint32_t>(r_loc), kb) * as);
+                            ROW_F32 ? cf_as : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
                         acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
                     }
                     cur[vl] = nxt[vl];
@@ -1748,6 +1753,11 @@ struct IqrMoeDirectMadFusedCombineKernel {
                     const float as = eval_act_scale(c, xs, static_cast<int>(s), kb);
                     const float cf_as =
                         ROW_F32 ? (eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) * as) : (as * rw_k);
+                    float ws_lane = cf_as;
+                    if constexpr (!ROW_F32) {
+                        const uint32_t lr = static_cast<uint32_t>(lane & 15);
+                        ws_lane = eval_fold_scale_dyn(c, row0 + lr, kb) * cf_as;
+                    }
 
 #pragma unroll
                     for (int vl = 0; vl < kVlanesPerLane; ++vl) {
@@ -1776,8 +1786,7 @@ struct IqrMoeDirectMadFusedCombineKernel {
                                 d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
                             }
                             const float sc =
-                                ROW_F32 ? cf_as
-                                        : (eval_fold_scale_dyn(c, row0 + static_cast<uint32_t>(r_loc), kb) * cf_as);
+                                ROW_F32 ? cf_as : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
                             acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
                         }
                         cur[vl] = nxt[vl];
@@ -2089,6 +2098,11 @@ struct IqrMoeDirectMadgKernel {
                     ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
                 const float as = eval_act_scale(c, xs, static_cast<int>(tok), kb);
                 const float cf_as = ROW_F32 ? (fold_kb * as) : as;
+                float ws_lane = cf_as;
+                if constexpr (!ROW_F32) {
+                    const uint32_t lr = static_cast<uint32_t>(lane & 15);
+                    ws_lane = eval_fold_scale_dyn(c, row0 + lr, kb) * as;
+                }
 #pragma unroll
                 for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                     const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
@@ -2129,10 +2143,9 @@ struct IqrMoeDirectMadgKernel {
                                 const uint32_t h = mad_hash24(st[e4], aj, bj);
                                 d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
                             }
-                            const float fold_r =
-                                ROW_F32 ? 1.0f : eval_fold_scale_dyn(c, row0 + static_cast<uint32_t>(r_loc), kb);
-                            acc[r_loc] =
-                                sycl::fma(static_cast<float>(d), ROW_F32 ? cf_as : (fold_r * as), acc[r_loc]);
+                            const float sc =
+                                ROW_F32 ? cf_as : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
+                            acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
                         }
                     }
                     cur[vl] = nxt[vl];
@@ -2335,15 +2348,18 @@ template<int BI>
 }
 
 template<int B, int KW, int SG>
-inline void accum_direct_expert_mad(const DevCtx& c, const int8_t* xq, const float* xs, uint32_t tok, uint32_t rt,
-                                    uint32_t row0, int wave, int lane, float rw_scale, bool apply_row_scale,
-                                    float (&acc)[16]) noexcept {
+inline void accum_direct_expert_mad(const sycl::sub_group& sg, const DevCtx& c, const int8_t* xq, const float* xs,
+                                    uint32_t tok, uint32_t rt, uint32_t row0, int wave, int lane, float rw_scale,
+                                    bool apply_row_scale, float (&acc)[16]) noexcept {
     constexpr int kVlanesPerLane = 32 / SG;
     const uint32_t st_mask = (1u << c.state_bits) - 1u;
     const uint32_t a24 = c.mad_a24;
     const uint32_t mb = c.mad_b;
+    const uint32_t lr = static_cast<uint32_t>(lane & 15);
+    const float rs_lane = apply_row_scale ? eval_row_scale_dyn(c, row0 + lr) : 1.0f;
     for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
         const float as_rw = eval_act_scale(c, xs, static_cast<int>(tok), kb) * rw_scale;
+        const float ws_lane = eval_fold_scale_dyn(c, row0 + lr, kb) * as_rw * rs_lane;
 #pragma unroll
         for (int vl = 0; vl < kVlanesPerLane; ++vl) {
             const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
@@ -2370,9 +2386,7 @@ inline void accum_direct_expert_mad(const DevCtx& c, const int8_t* xq, const flo
                     const uint32_t h = mad_hash24(trellis_state_fast<B>(cw, mw, q, e4, st_mask), a24, mb);
                     d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
                 }
-                const uint32_t r = row0 + static_cast<uint32_t>(r_loc);
-                float sc = eval_fold_scale_dyn(c, r, kb) * as_rw;
-                if (apply_row_scale) sc *= eval_row_scale_dyn(c, r);
+                const float sc = sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
                 acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
             }
         }
@@ -2380,16 +2394,19 @@ inline void accum_direct_expert_mad(const DevCtx& c, const int8_t* xq, const flo
 }
 
 template<int G, int KBITS, int KW, int SG>
-inline void accum_direct_expert_madg(const DevCtx& c, const int8_t* xq, const float* xs, uint32_t tok, uint32_t rt,
-                                     uint32_t row0, int wave, int lane, float rw_scale, bool apply_row_scale,
-                                     float (&acc)[16]) noexcept {
+inline void accum_direct_expert_madg(const sycl::sub_group& sg, const DevCtx& c, const int8_t* xq, const float* xs,
+                                     uint32_t tok, uint32_t rt, uint32_t row0, int wave, int lane, float rw_scale,
+                                     bool apply_row_scale, float (&acc)[16]) noexcept {
     constexpr int kVlanesPerLane = 32 / SG;
     constexpr int kS = MadgRawUnit<G, KBITS>::kS;
     constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
     constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
     constexpr uint32_t kStMask = 0xFFFu;
+    const uint32_t lr = static_cast<uint32_t>(lane & 15);
+    const float rs_lane = apply_row_scale ? eval_row_scale_dyn(c, row0 + lr) : 1.0f;
     for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
         const float as_rw = eval_act_scale(c, xs, static_cast<int>(tok), kb) * rw_scale;
+        const float ws_lane = eval_fold_scale_dyn(c, row0 + lr, kb) * as_rw * rs_lane;
 #pragma unroll
         for (int vl = 0; vl < kVlanesPerLane; ++vl) {
             const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
@@ -2432,9 +2449,7 @@ inline void accum_direct_expert_madg(const DevCtx& c, const int8_t* xq, const fl
                         const uint32_t h = mad_hash24(st[e4], aj, bj);
                         d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
                     }
-                    const uint32_t r = row0 + static_cast<uint32_t>(r_loc);
-                    float sc = eval_fold_scale_dyn(c, r, kb) * as_rw;
-                    if (apply_row_scale) sc *= eval_row_scale_dyn(c, r);
+                    const float sc = sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
                     acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
                 }
             }
@@ -2443,13 +2458,16 @@ inline void accum_direct_expert_madg(const DevCtx& c, const int8_t* xq, const fl
 }
 
 template<int KW, int SG>
-inline void accum_direct_expert_i8(const DevCtx& c, const int8_t* xq, const float* xs, uint32_t tok, uint32_t row0,
-                                   int wave, int lane, float rw_scale, bool apply_row_scale,
-                                   float (&acc)[16]) noexcept {
+inline void accum_direct_expert_i8(const sycl::sub_group& sg, const DevCtx& c, const int8_t* xq, const float* xs,
+                                   uint32_t tok, uint32_t row0, int wave, int lane, float rw_scale,
+                                   bool apply_row_scale, float (&acc)[16]) noexcept {
     constexpr int kVlanesPerLane = 32 / SG;
     const auto* w8 = reinterpret_cast<const int8_t*>(c.w_u32);
+    const uint32_t lr = static_cast<uint32_t>(lane & 15);
+    const float rs_lane = apply_row_scale ? eval_row_scale_dyn(c, row0 + lr) : 1.0f;
     for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
         const float as_rw = eval_act_scale(c, xs, static_cast<int>(tok), kb) * rw_scale;
+        const float ws_lane = eval_fold_scale_dyn(c, row0 + lr, kb) * as_rw * rs_lane;
 #pragma unroll
         for (int vl = 0; vl < kVlanesPerLane; ++vl) {
             const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
@@ -2460,8 +2478,7 @@ inline void accum_direct_expert_i8(const DevCtx& c, const int8_t* xq, const floa
                 const uint32_t r = row0 + static_cast<uint32_t>(r_loc);
                 const int wv = *reinterpret_cast<const int*>(w8 + static_cast<size_t>(r) * static_cast<size_t>(c.K) + k_off);
                 const int d = xe::dp4a(wv, xv, 0);
-                float sc = eval_fold_scale_dyn(c, r, kb) * as_rw;
-                if (apply_row_scale) sc *= eval_row_scale_dyn(c, r);
+                const float sc = sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
                 acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
             }
         }
@@ -2470,23 +2487,23 @@ inline void accum_direct_expert_i8(const DevCtx& c, const int8_t* xq, const floa
 
 // FMT_MODE: 0 = TrellisMad B=2..5, 1 = TrellisMad B=2..7, 2 = TrellisMad B=2..5 + TrellisMadG, 3 = All
 template<int KW, int SG, int FMT_MODE>
-inline void accum_direct_expert_dispatch(const DevCtx& c, const int8_t* xq, const float* xs, uint32_t tok, uint32_t rt,
-                                         uint32_t row0, int wave, int lane, float rw_scale, bool apply_row_scale,
-                                         float (&acc)[16]) noexcept {
+inline void accum_direct_expert_dispatch(const sycl::sub_group& sg, const DevCtx& c, const int8_t* xq, const float* xs,
+                                         uint32_t tok, uint32_t rt, uint32_t row0, int wave, int lane, float rw_scale,
+                                         bool apply_row_scale, float (&acc)[16]) noexcept {
     if (c.kind == static_cast<uint32_t>(Kind::TrellisMad)) {
         switch (c.bits) {
-            case 2: accum_direct_expert_mad<2, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc); break;
-            case 3: accum_direct_expert_mad<3, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc); break;
-            case 4: accum_direct_expert_mad<4, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc); break;
-            case 5: accum_direct_expert_mad<5, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc); break;
+            case 2: accum_direct_expert_mad<2, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc); break;
+            case 3: accum_direct_expert_mad<3, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc); break;
+            case 4: accum_direct_expert_mad<4, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc); break;
+            case 5: accum_direct_expert_mad<5, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc); break;
             case 6:
                 if constexpr (FMT_MODE == 1 || FMT_MODE == 3) {
-                    accum_direct_expert_mad<6, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
+                    accum_direct_expert_mad<6, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
                 }
                 break;
             case 7:
                 if constexpr (FMT_MODE == 1 || FMT_MODE == 3) {
-                    accum_direct_expert_mad<7, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
+                    accum_direct_expert_mad<7, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
                 }
                 break;
             default: break;
@@ -2494,17 +2511,17 @@ inline void accum_direct_expert_dispatch(const DevCtx& c, const int8_t* xq, cons
     } else if constexpr (FMT_MODE >= 2) {
         if (c.kind == static_cast<uint32_t>(Kind::TrellisMadG)) {
             if (c.g == 4u && c.bits == 5u) {
-                accum_direct_expert_madg<4, 5, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
+                accum_direct_expert_madg<4, 5, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
             } else if (c.g == 2u && c.bits == 3u) {
-                accum_direct_expert_madg<2, 3, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
+                accum_direct_expert_madg<2, 3, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
             } else if (c.g == 4u && c.bits == 7u) {
-                accum_direct_expert_madg<4, 7, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
+                accum_direct_expert_madg<4, 7, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
             } else if (c.g == 2u && c.bits == 5u) {
-                accum_direct_expert_madg<2, 5, KW, SG>(c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
+                accum_direct_expert_madg<2, 5, KW, SG>(sg, c, xq, xs, tok, rt, row0, wave, lane, rw_scale, apply_row_scale, acc);
             }
         } else if constexpr (FMT_MODE == 3) {
             if (c.kind == static_cast<uint32_t>(Kind::SignedI8)) {
-                accum_direct_expert_i8<KW, SG>(c, xq, xs, tok, row0, wave, lane, rw_scale, apply_row_scale, acc);
+                accum_direct_expert_i8<KW, SG>(sg, c, xq, xs, tok, row0, wave, lane, rw_scale, apply_row_scale, acc);
             }
         }
     }
@@ -2561,7 +2578,7 @@ struct IqrMoeDirectMultiKernel {
 #pragma unroll
             for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
 
-            accum_direct_expert_dispatch<KW, SG, FMT_MODE>(c, xq, xs, tok, rt, row0, wave, lane, 1.0f, false, acc);
+            accum_direct_expert_dispatch<KW, SG, FMT_MODE>(sg, c, xq, xs, tok, rt, row0, wave, lane, 1.0f, false, acc);
 
             const float rv = reduce16_rows<SG>(sg, lane, acc);
             if constexpr (KW == 1) {
@@ -2643,7 +2660,7 @@ struct IqrMoeDirectMultiFusedCombineKernel {
                 DevCtx c{};
                 if (!resolve_direct_multi_dev(tbl, e, c)) continue;
                 const float rw_k = router_w[s];
-                accum_direct_expert_dispatch<KW, SG, FMT_MODE>(c, xq, xs, s, rt, row0, wave, lane, rw_k, true, acc);
+                accum_direct_expert_dispatch<KW, SG, FMT_MODE>(sg, c, xq, xs, s, rt, row0, wave, lane, rw_k, true, acc);
             }
 
             const float rv = reduce16_rows<SG>(sg, lane, acc);
@@ -4596,7 +4613,7 @@ struct IqrMoeXmx128EsimdKernel {
     static constexpr uint32_t kSbOff = kSaOff + kSaBytes;
     static constexpr uint32_t kSbBytes = (B == 8) ? 0u : (static_cast<uint32_t>(BN / 16) * 4u * 512u);  // 0 / 16 / 32 KiB
     static constexpr uint32_t kSpOff = kSbOff + kSbBytes;
-    static constexpr uint32_t kSpBytes = (B == 8) ? 0u : (static_cast<uint32_t>(kThreads) * 256u);  // 0 / 4 KiB
+    static constexpr uint32_t kSpBytes = (B < 8) ? (static_cast<uint32_t>(kThreads) * 256u) : 0u;  // 4 KiB (TrellisMad) / 0
     static constexpr uint32_t kLocal = kSpOff + kSpBytes;                               // <= 36 KiB (BN=128)
     MoeMmaArgs a;
 
@@ -4834,22 +4851,24 @@ struct IqrMoeXmx128EsimdKernel {
                 publish_p_to_slm<B>(raw_a, sp_my);
             }
             barrier();
-        } else if (c.nkb > 0u) {
-            if (my_a0_live) {
-                if constexpr (kA2Row) issue_a2(my_tok2, 0u, cur_ra0);
-                else issue_a4(my_tok0, 0u, cur_ra0);
-            }
-            if constexpr (kAPasses >= 2) {
-                if (my_a1_live) issue_a4(my_tok1, 0u, cur_ra1);
-            }
-            const int x_dw = wm * 8;
-            if (n0_live) {
-                exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, exp::cache_hint::cached, exp::cache_hint::cached>(
-                    w8_u32, w8_sw, w8_sh, w8_sw, x_dw, static_cast<int>(col0));
-            }
-            if (n1_live) {
-                exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, exp::cache_hint::cached, exp::cache_hint::cached>(
-                    w8_u32, w8_sw, w8_sh, w8_sw, x_dw, static_cast<int>(col1));
+        } else if constexpr (B == 8) {
+            if (c.nkb > 0u) {
+                if (my_a0_live) {
+                    if constexpr (kA2Row) issue_a2(my_tok2, 0u, cur_ra0);
+                    else issue_a4(my_tok0, 0u, cur_ra0);
+                }
+                if constexpr (kAPasses >= 2) {
+                    if (my_a1_live) issue_a4(my_tok1, 0u, cur_ra1);
+                }
+                const int x_dw = wm * 8;
+                if (n0_live) {
+                    exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, exp::cache_hint::cached, exp::cache_hint::cached>(
+                        w8_u32, w8_sw, w8_sh, w8_sw, x_dw, static_cast<int>(col0));
+                }
+                if (n1_live) {
+                    exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, exp::cache_hint::cached, exp::cache_hint::cached>(
+                        w8_u32, w8_sw, w8_sh, w8_sw, x_dw, static_cast<int>(col1));
+                }
             }
         }
 
@@ -5027,7 +5046,7 @@ struct IqrMoeXmx128EsimdKernel {
                     }
                 }
             }
-            if constexpr (B < 8) {
+            if constexpr (B != 8) {
                 if constexpr (BM == 128 && B <= 5) {
                     if (FAST || (m0_live && n0_live)) {
                         if (m1_live) {
@@ -5247,7 +5266,7 @@ struct IqrMoeXmx128GuActEsimdKernel {
     static constexpr uint32_t kSbOff = kSaOff + kSaBytes;
     static constexpr uint32_t kSbBytes = (B == 8) ? 0u : (16u * 4u * 512u);          // 0 or 32 KiB (gate 16 + up 16)
     static constexpr uint32_t kSpOff = kSbOff + kSbBytes;
-    static constexpr uint32_t kSpBytes = (B == 8) ? 0u : (static_cast<uint32_t>(kThreads) * 256u);  // 0 or 8 KiB
+    static constexpr uint32_t kSpBytes = (B < 8) ? (static_cast<uint32_t>(kThreads) * 256u) : 0u;  // 8 KiB (TrellisMad) / 0
     static constexpr uint32_t kEpiGateOff = 0u;       // 64 rows x 128 BF16 = 16 KiB (reuses Sa/Sb after K loop)
     static constexpr uint32_t kEpiUpOff = 16384u;     // 64 rows x 128 BF16 = 16 KiB
     static constexpr uint32_t kEpiBytes = 32768u;
@@ -5423,13 +5442,15 @@ struct IqrMoeXmx128GuActEsimdKernel {
                 publish_p_to_slm<B>(raw_a, sp_my);
             }
             barrier();
-        } else if (c.nkb > 0u) {
-            if (my_a0_live) issue_a4(my_tok0, 0u, cur_ra0);
-            const int x_dw = wm * 8;
-            exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, exp::cache_hint::cached, exp::cache_hint::cached>(
-                w8_u32, w8_sw, w8_sh, w8_sw, x_dw, static_cast<int>(col0));
-            exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, exp::cache_hint::cached, exp::cache_hint::cached>(
-                w8_u32, w8_sw, w8_sh, w8_sw, x_dw, static_cast<int>(col1));
+        } else if constexpr (B == 8) {
+            if (c.nkb > 0u) {
+                if (my_a0_live) issue_a4(my_tok0, 0u, cur_ra0);
+                const int x_dw = wm * 8;
+                exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, exp::cache_hint::cached, exp::cache_hint::cached>(
+                    w8_u32, w8_sw, w8_sh, w8_sw, x_dw, static_cast<int>(col0));
+                exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, exp::cache_hint::cached, exp::cache_hint::cached>(
+                    w8_u32, w8_sw, w8_sh, w8_sw, x_dw, static_cast<int>(col1));
+            }
         }
 
         auto fold_acc64 = [&](const simd<float, 16>& xs16, simd<int, 128>& ci00, simd<int, 128>& ci01,
@@ -5575,7 +5596,7 @@ struct IqrMoeXmx128GuActEsimdKernel {
                     }
                 }
             }
-            if constexpr (B < 8) {
+            if constexpr (B != 8) {
                 if constexpr (B <= 5) {
                     if (FAST || m0_live) {
                         if (m1_live) {
@@ -10229,10 +10250,13 @@ int direct_multi_fmt_mode(const MoeExpertWeights* buckets, int n_b) noexcept {
     return 0;
 }
 
-bool can_direct_multi_buckets(const MoeExpertWeights* buckets, int n_b, bool is_hip = false) noexcept {
+bool can_direct_multi_buckets(const MoeExpertWeights* buckets, int n_b, bool is_hip = false,
+                              bool is_intel = false) noexcept {
     const int mode = iqr_moe_direct_multi_mode();
     if (mode == 0 || (mode < 0 && is_hip)) return false;
     if (n_b <= 0 || n_b > kMaxDirectMultiBuckets) return false;
+    // Intel 128-GRF Xe2 spills catastrophically in FMT_MODE >= 2 (all 4 TrellisMadG decoders in one kernel).
+    if (mode < 0 && is_intel && direct_multi_fmt_mode(buckets, n_b) >= 2) return false;
     const int64_t rows0 = buckets[0].mat.rows;
     const int64_t cols0 = buckets[0].mat.cols;
     const int n_exp0 = buckets[0].n_expert;
@@ -10378,8 +10402,9 @@ bool can_fuse_moe_gu_act_esimd(sycl::queue& q, const MoeExpertWeights* gu_bucket
         const bool ok_i8 = (w.mat.form.kind == Kind::SignedI8);
         if (!ok_mad && !ok_i8) return false;
         need_local = std::max<size_t>(
-            need_local, ok_i8 ? static_cast<size_t>(MoeXmx128GuActEsimd<8>::kLocal)
-                              : static_cast<size_t>(MoeXmx128GuActEsimd<2>::kLocal));
+            need_local,
+            ok_i8 ? static_cast<size_t>(MoeXmx128GuActEsimd<8>::kLocal)
+                  : static_cast<size_t>(MoeXmx128GuActEsimd<2>::kLocal));
     }
     if (dev.get_info<sycl::info::device::local_mem_size>() < need_local ||
         dev.get_info<sycl::info::device::max_work_group_size>() < static_cast<size_t>(MoeXmx128GuActEsimd<8>::kThreads)) {
@@ -11178,12 +11203,14 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
         const uint32_t cu_eff = (gemv_sg == 16 && cu >= 128u) ? (cu / 8u) : cu;
         const uint32_t fused_groups = static_cast<uint32_t>(T) * static_cast<uint32_t>(hidden / 16);
         const bool is_hip = (dev.get_backend() == sycl::backend::ext_oneapi_hip);
+        const bool is_intel =
+            (dev.get_backend() == sycl::backend::ext_oneapi_level_zero || dev.get_backend() == sycl::backend::opencl);
         const int multi_mode = iqr_moe_direct_multi_mode();
         const bool fuse_w2_single = n_dn == 1 && !live_res_slot && dn.mat.form.kind == Kind::TrellisMad &&
                                     dn.mat.form.bits >= 2 && dn.mat.form.bits <= 7 &&
                                     (top_k == 1 || fused_groups >= 8u * cu_eff);
         const bool fuse_w2_multi = !fuse_w2_single && !live_res_slot && (multi_mode != 1) &&
-                                   can_direct_multi_buckets(dn_buckets, n_dn, is_hip) &&
+                                   can_direct_multi_buckets(dn_buckets, n_dn, is_hip, is_intel) &&
                                    (top_k == 1 || fused_groups >= 8u * cu_eff);
         const bool fuse_w2 = fuse_w2_single || fuse_w2_multi;
 
@@ -11283,9 +11310,10 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
             }
         };
 
-        const bool use_direct_multi_gu = !use_dedup && (n_gu >= 2) && can_direct_multi_buckets(gu_buckets, n_gu, is_hip);
+        const bool use_direct_multi_gu =
+            !use_dedup && (n_gu >= 2) && can_direct_multi_buckets(gu_buckets, n_gu, is_hip, is_intel);
         const bool use_direct_multi_dn =
-            !use_dedup && !fuse_w2 && (n_dn >= 2) && can_direct_multi_buckets(dn_buckets, n_dn, is_hip);
+            !use_dedup && !fuse_w2 && (n_dn >= 2) && can_direct_multi_buckets(dn_buckets, n_dn, is_hip, is_intel);
 
         if constexpr (BF16_IO) {
             if (use_direct_multi_gu) {

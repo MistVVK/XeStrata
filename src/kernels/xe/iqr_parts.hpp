@@ -161,13 +161,8 @@ inline float dev_f32_from_e4m3(uint8_t u) noexcept {
         if (man == 0u) {
             out = sign;
         } else {
-            uint32_t m = man;
-            int e = -6;
-            while ((m & 0x08u) == 0u) {
-                m <<= 1;
-                --e;
-            }
-            out = sign | (static_cast<uint32_t>(e + 127) << 23) | ((m & 0x07u) << 20);
+            const uint32_t sh = (man >= 4u) ? 1u : ((man >= 2u) ? 2u : 3u);
+            out = sign | ((121u - sh) << 23) | (((man << sh) & 0x07u) << 20);
         }
     } else if (exp == 15u && man == 7u) {
         out = sign | 0x7FC00000u;
