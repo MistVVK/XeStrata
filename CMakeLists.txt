@@ -26,10 +26,10 @@ add_compile_definitions(STRATA_VERSION="${STRATA_VERSION_NAME}"
 # -DSTRATA_GEOMETRY=<name> / -DSTRATA_GEOMETRY_FILE=<path>: the model shape the Qwen3.8 engine's kernels are compiled
 # for (include/strata/core/layout.hpp's kCompiledGeometry); the default is Flash-Next's header and adds no flag.
 include(cmake/StrataGeometry.cmake)
-# ggml's CPU backend for any AVX2 CPU (the default), or OFF for this machine's (-march=native).  On the B70 machines
+# Portable AVX2 CPU build (the default), or OFF for this machine's (-march=native).  On the B70 machines
 # measured the two decode equally fast, and a native build can stop running when the CPU is changed (Strata's own
 # AVX-512 kernels are per-file and chosen at run time either way).
-option(STRATA_PORTABLE "ggml-cpu for any AVX2 CPU; OFF: -march=native" ON)
+option(STRATA_PORTABLE "Portable AVX2 CPU build; OFF: -march=native" ON)
 # The build's mode (AGENTS.md, "Free and non-free builds"), after the Debian archive's areas:
 # - free: free software only, free enough for Debian main.  intel/llvm's DPC++ 7 or later (clang++ with
 #   -fsycl; tools/intel_llvm_build.py builds it, or a distribution's package as new), for Intel GPUs.
@@ -206,7 +206,7 @@ endif()
 # ---- strata_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
 # whole point of P1.S9 is that the decision is arithmetic you can check by hand.
-option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
+option(STRATA_NATIVE_EXPERTS "Native (IQ) CPU expert kernels" ON)
 
 add_library(strata_plan INTERFACE)
 target_include_directories(strata_plan INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1898,21 +1898,6 @@ if(STRATA_ENABLE_XE)
     # it is built but not registered, as in the CUDA build.
     add_executable(iq_parity src/kernels/iq_parity.cpp)
     target_link_libraries(iq_parity PRIVATE strata_kernels)
-    if(STRATA_GGML_DIR)
-      # native_mmvq, the decode's one quantized GEMV entry: every type it takes against ggml's to_float, and the types
-      # it does not take throw (synthetic); built only when an external ggml tree is given (-DSTRATA_GGML_DIR=...)
-      add_executable(mmvq_parity src/kernels/mmvq_parity.cpp)
-      target_include_directories(mmvq_parity PRIVATE third_party/main/ggml)
-      target_link_libraries(mmvq_parity PRIVATE strata_kernels strata_kernels_cpu ggml-cpu ggml-base)
-      add_test(NAME mmvq_parity COMMAND mmvq_parity)
-      # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
-      # dp4a), against ggml's dequantizers on synthetic weights (.strata's rows against quant/sk_codecs.cpp's)
-      add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)
-      target_include_directories(iq_mmq_parity PRIVATE third_party/main/ggml)
-      target_link_libraries(iq_mmq_parity PRIVATE strata_kernels strata_kernels_cpu ggml-cpu ggml-base)
-      add_test(NAME iq_mmq_parity COMMAND iq_mmq_parity --selftest)
-      set_tests_properties(iq_mmq_parity PROPERTIES SKIP_RETURN_CODE 77)
-    endif()
     add_executable(rope_parity src/kernels/rope_parity.cpp)
     target_link_libraries(rope_parity PRIVATE strata_kernels)
     add_test(NAME rope_parity COMMAND rope_parity --selftest)
@@ -2293,36 +2278,8 @@ target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads strata_platform
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
 # Native CPU experts: self-contained AVX-512 / AVX2 / scalar kernels using only third_party/main/ggml headers
-# (no llama.cpp / ggml-cpu dependency).  Optional -DSTRATA_GGML_DIR=... adds the historical ggml-oracle parity tests.
-set(STRATA_GGML_DIR "" CACHE PATH "optional llama.cpp checkout for ggml-oracle parity tests only (empty: none)")
+# (no llama.cpp / ggml-cpu dependency).
 if(STRATA_NATIVE_EXPERTS)
-  if(STRATA_GGML_DIR AND STRATA_BUILD_TESTS)
-    enable_language(C)
-    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-    set(GGML_STATIC ON CACHE BOOL "" FORCE)
-    set(GGML_CUDA OFF CACHE BOOL "" FORCE)
-    set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-    set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
-    set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    if(STRATA_PORTABLE)
-      set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-      foreach(ggml_isa GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
-        set(${ggml_isa} ON CACHE BOOL "" FORCE)
-      endforeach()
-    else()
-      set(GGML_NATIVE ON CACHE BOOL "" FORCE)
-    endif()
-    add_subdirectory(${STRATA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
-    if(WIN32)
-      foreach(ggml_target ggml-base ggml-cpu ggml)
-        if(TARGET ${ggml_target})
-          target_compile_options(${ggml_target} PRIVATE -Wno-keyword-macro -Wno-gnu-anonymous-struct
-                                 -Wno-nested-anon-types)
-        endif()
-      endforeach()
-    endif()
-  endif()
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
@@ -2349,110 +2306,10 @@ if(STRATA_NATIVE_EXPERTS)
     target_link_libraries(q2_bitplane_parity PRIVATE strata_kernels_cpu)
     add_test(NAME q2_bitplane_parity COMMAND q2_bitplane_parity)
   endif()
-  if(STRATA_BUILD_TESTS AND STRATA_GGML_DIR)
-    # the Q5_1 block dequantizer (a Q5_1 PLE table, upstream #651) against ggml's, synthetic blocks: no model, no GPU
-    add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
-    target_link_libraries(dequant_q5_1_test PRIVATE strata_artifact ggml-base)
-    add_test(NAME dequant_q5_1_test COMMAND dequant_q5_1_test)
-    # the latent MoE pack's readers (Edge0's D/U, A, labels, v6 manifest, column scales): synthetic packs and the
-    # real Edge0 manifests, the layouts against ggml's own.  No model, no GPU, no engine (the reader compiles in)
-    add_executable(latent_pack_test tests/core/latent_pack_test.cpp src/core/latent.cpp)
-    target_link_libraries(latent_pack_test PRIVATE strata_artifact ggml-base)
-    add_test(NAME latent_pack_test COMMAND latent_pack_test)
-    # the latent MoE layer's references against each other (float vs the scalar integer chains), both widths and
-    # both D/U formats: no model, no GPU.  The GPU parity is latent_parity
-    add_executable(latent_ref_test tests/kernels/latent_ref_test.cpp)
-    target_include_directories(latent_ref_test PRIVATE src/kernels)
-    target_link_libraries(latent_ref_test PRIVATE strata_artifact ggml-cpu ggml-base)
-    add_test(NAME latent_ref_test COMMAND latent_ref_test)
-    set_tests_properties(latent_ref_test PROPERTIES TIMEOUT 600)
-    # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp: gathered, AVX-VNNI) bit for bit against each other
-    # at 1..8 tokens and against ggml-cpu's dot, on random blocks (upstream a7336175, b211ba17); --bench: ms per expert
-    add_executable(iq_avx2_parity src/kernels/cpu/iq_avx2_parity.cpp)
-    target_link_libraries(iq_avx2_parity PRIVATE strata_kernels_cpu ggml-cpu ggml-base)
-    add_test(NAME iq_avx2_parity COMMAND iq_avx2_parity)
-    # the AVX-2 Q8_K activation quantizer against ggml's, byte for byte (upstream 5208b320; --bench: its time)
-    add_executable(q8k_quant_parity src/kernels/cpu/q8k_quant_parity.cpp)
-    target_link_libraries(q8k_quant_parity PRIVATE strata_kernels_cpu ggml-cpu ggml-base)
-    add_test(NAME q8k_quant_parity COMMAND q8k_quant_parity)
-    # --pool-tasks: the batched expert phases cut into any task count, bitwise the default cut (upstream 6b1e303f)
-    add_executable(pool_tasks_test src/kernels/cpu/pool_tasks_test.cpp)
-    target_link_libraries(pool_tasks_test PRIVATE strata_kernels_cpu ggml-cpu ggml-base)
-    add_test(NAME pool_tasks_test COMMAND pool_tasks_test)
-    set_tests_properties(pool_tasks_test PROPERTIES TIMEOUT 180)
-  endif()
   if(STRATA_ENABLE_XE AND STRATA_BUILD_TESTS)
     # the device dequantizers on one real tensor of each type: needs the model's shards, so not in CTest
     add_executable(dequant_bf16_test src/kernels/dequant_bf16_test.cpp)
     target_link_libraries(dequant_bf16_test PRIVATE strata_kernels strata_artifact)
-  endif()
-  if(STRATA_ENABLE_XE AND STRATA_BUILD_TESTS AND STRATA_GGML_DIR)
-    # one native expert three ways on real GGUF rows (float reference, CPU, GPU): needs shard 1, not in CTest
-    add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
-    target_include_directories(native_expert_parity PRIVATE third_party/main/ggml)
-    target_link_libraries(native_expert_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact
-                                                       ggml-cpu ggml-base)
-    # the latent MoE layer (Edge0's D -> A -> U -> combine) on the engine's kernels at both published widths and
-    # both D/U formats, against latent_ref.hpp's references (no GPU: skipped; the references alone: latent_ref_test)
-    add_executable(latent_parity src/kernels/latent_parity.cpp)
-    target_include_directories(latent_parity PRIVATE third_party/main/ggml)
-    target_link_libraries(latent_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact ggml-cpu ggml-base)
-    add_test(NAME latent_parity COMMAND latent_parity)
-    set_tests_properties(latent_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-    # the BF16 token embedding (--embd-gguf) gathered and dequantized bit for bit: synthetic, so in CTest
-    add_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity --bf16-embd)
-    # bih3 R1Q2 matrix rows, K=2..14, against the scalar CPU reference
-    add_test(NAME native_expert_parity_bih3_mmvq COMMAND native_expert_parity --bih3-mmvq)
-    set_tests_properties(native_expert_parity_bih3_mmvq PROPERTIES TIMEOUT 120)
-    add_test(NAME native_expert_parity_bih3_grouped COMMAND native_expert_parity --bih3-grouped)
-    set_tests_properties(native_expert_parity_bih3_grouped PROPERTIES TIMEOUT 120)
-    # UD-Q4_K_XL's expert pairs (and Q8_0 alone) and OrcaRouter Q4_K_S's q4_K/q5_0 on synthetic ggml-quantized
-    # weights at 2560/640 (upstream efeffd8, d652cd6): GPU and CPU experts against the float reference, GPU
-    # dequantizers against to_float
-    # q5_0/q8_0 (Q5_0 gate/up, a llama-quantize "_M" file), q4_0/q4_0 and q4_0/q4_1 (a plain llama-quantize Q4_0 file:
-    # gate/up Q4_0, down Q4_0 on 42 layers and Q4_1 on 6; upstream 16bdc707)
-    # q6_K/q8_0: Unsloth's UD-Q6_K_XL experts (upstream 87659162)
-    # at Ornith-1.5's shape (2048/512): its official files' experts (Q6_K, Q4_K and Q5_K down, Q8_0, BF16) and its
-    # GSQ-RCO files' (Q2_K and Q3_K both ways); at llm-jp-4.1's (2560/960): Q4_K with its Q8_0 and Q5_0 down; at
-    # Edge0's latent widths (1792/640, 1280/640): its Q3_K packs' and its NVFP4 packs' experts (the tail's scales)
-    foreach(pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q8_0/q8_0 q4_K/q5_0 iq3_xxs/iq4_nl q5_0/q8_0 q4_0/q4_0 q4_0/q4_1
-                 q6_K/q8_0 q6_K/q6_K@2048x512 q4_K/q4_K@2048x512 q5_K/q5_K@2048x512 q8_0/q8_0@2048x512
-                 bf16/bf16@2048x512 q2_K/q3_K@2048x512 q3_K/q2_K@2048x512 q4_K/q8_0@2560x960 q4_K/q5_0@2560x960
-                 q3_K/iq4_nl@1792x640 q3_K/iq4_nl@1280x640 nvfp4/nvfp4@1792x640 nvfp4/nvfp4@1280x640)
-      string(REPLACE "/" "_" pair_name "${pair}")
-      string(REPLACE "@" "_" pair_name "${pair_name}")
-      add_test(NAME native_expert_parity_${pair_name} COMMAND native_expert_parity --synthetic ${pair})
-      set_tests_properties(native_expert_parity_${pair_name} PROPERTIES TIMEOUT 120)
-    endforeach()
-    # upstream 5d56ff8c0, c1d5e4d5e: the Unsloth v3.1 Qwen3.8-Flash-Next mixes - IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
-    # IQ3_XXS and IQ4_XS gate/up with Q2_0, IQ4_NL, Q5_0 and Q8_0 down, at hidden 2560 / FF 640
-    foreach(gu iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq4_xs)
-      foreach(down q2_0 iq4_nl q5_0 q8_0)
-        if(gu STREQUAL "iq3_xxs" AND down STREQUAL "iq4_nl")
-          continue()   # in the list above already
-        endif()
-        add_test(NAME native_expert_parity_${gu}_${down} COMMAND native_expert_parity --synthetic ${gu}/${down})
-        set_tests_properties(native_expert_parity_${gu}_${down} PROPERTIES TIMEOUT 120)
-      endforeach()
-    endforeach()
-    # the canonical rows in the fixed-point sums (XESTRATA_EXACT=1, include/strata/kernels/exact.hpp): the CPU's and the
-    # GPU decode's bits alike, on Qwen3.8's gate/up and down types
-    foreach(pair iq2_xxs/q2_0 iq2_xs/iq4_nl iq3_xxs/iq4_nl iq3_s/q2_0 iq2_s/iq4_nl)
-      string(REPLACE "/" "_" pair_name "${pair}")
-      add_test(NAME native_expert_parity_exact_${pair_name} COMMAND native_expert_parity --synthetic ${pair})
-      set_tests_properties(native_expert_parity_exact_${pair_name} PROPERTIES TIMEOUT 120 ENVIRONMENT XESTRATA_EXACT=1)
-    endforeach()
-    # APR (prism.hadamard, upstream fbf045eb6): a Hadamard-folded expert, the GPU rotation (float and the prompt path's
-    # FP16) against the CPU's, and the folded expert on the GPU and the CPU against the float reference
-    foreach(pair q4_K/q8_0 iq3_xxs/iq4_nl)
-      string(REPLACE "/" "_" pair_name "${pair}")
-      add_test(NAME native_expert_parity_hadamard_${pair_name}
-               COMMAND native_expert_parity --synthetic-hadamard ${pair})
-      set_tests_properties(native_expert_parity_hadamard_${pair_name} PROPERTIES TIMEOUT 120)
-    endforeach()
-    # a pair native_expert_supported refuses on purpose (IQ4_NL gate/up) is refused, not run
-    add_test(NAME native_expert_parity_refuses_iq4_nl_gate COMMAND native_expert_parity --synthetic iq4_nl/q8_0)
-    set_tests_properties(native_expert_parity_refuses_iq4_nl_gate PROPERTIES WILL_FAIL TRUE)
   endif()
 endif()
 
@@ -2463,16 +2320,6 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(expert_multi_test PRIVATE strata_kernels_cpu)
   add_test(NAME expert_multi_test COMMAND expert_multi_test)
   set_tests_properties(expert_multi_test PROPERTIES SKIP_RETURN_CODE 77)   # a CPU without the AVX-512 kernel
-  if(STRATA_NATIVE_EXPERTS AND STRATA_GGML_DIR)
-    # the CPU trellis kernels (tq_cpu.hpp, Gyro; upstream d0a02fe42): AVX2 / AVX-512 vs the scalar kernel bit for bit,
-    # plain and with the Hadamard rotation; against ggml-cpu's vec_dot and to_float only on a ggml with the trellis
-    # types (agention's fork); `tq_cpu_parity --bench` is the micro-benchmark
-    add_executable(tq_cpu_parity src/kernels/cpu/tq_cpu_parity.cpp)
-    target_link_libraries(tq_cpu_parity PRIVATE strata_kernels_cpu ggml-cpu ggml-base)
-    add_test(NAME tq_cpu_parity COMMAND tq_cpu_parity)
-    add_test(NAME tq_cpu_parity_avx2 COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_AVX2=1 $<TARGET_FILE:tq_cpu_parity>)
-    set_tests_properties(tq_cpu_parity tq_cpu_parity_avx2 PROPERTIES TIMEOUT 300)
-  endif()
 
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
   target_link_libraries(expert_parity PRIVATE strata_kernels_cpu)

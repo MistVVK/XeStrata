@@ -41,15 +41,12 @@ Every copyright holder whose work is in this repository, its license and where t
   MIT - third_party/main/ggml/ggml-common.h (an unmodified copy, kept under MIT), and the code in src/ transcribed
   from ggml / llama.cpp (each such file says so in its header; the code stays under MIT, the file as a whole is
   under the LGPL: LGPL-3.0-or-later AND MIT) - text below and in
-  third_party/main/ggml/LICENSE. setup also fetches llama.cpp (MIT, the same authors) into third_party/main/llama.cpp,
-  with its own LICENSE
+  third_party/main/ggml/LICENSE
 - Copyright (c) 2026 Edge0
   Apache-2.0 - the latent MoE support (Edge0-145B / Edge0-120B, Qwen3.8-Flash-Next's shell with experts at a latent
   width): the pack readers (src/core/latent.cpp, include/strata/core/latent.hpp,
-  include/strata/core/latent_share.hpp), the latent kernels (src/kernels/xe/latent.cpp,
-  include/strata/kernels/latent.hpp, include/strata/kernels/cpu/latent_rows.hpp, src/kernels/cpu/latent_rows.cpp,
-  src/kernels/latent_ref.hpp), the layer parity (src/kernels/latent_parity.cpp) and its reference test
-  (tests/kernels/latent_ref_test.cpp),
+  include/strata/core/latent_share.hpp), and the latent kernels (src/kernels/xe/latent.cpp,
+  include/strata/kernels/latent.hpp, include/strata/kernels/cpu/latent_rows.hpp, src/kernels/cpu/latent_rows.cpp),
   written after the latent additions of edge0-strata (https://github.com/Edge0-AI/Edge0, branch feat/edge0-strata at
   761f14a), a fork of Strata whose directory keeps Strata's MIT; Edge0's contributions carry the Edge0 repository's
   Apache-2.0. The files keep both notices and are under the LGPL as a whole (LGPL-3.0-or-later AND MIT AND

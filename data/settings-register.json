@@ -926,11 +926,6 @@
     "serve/server.py:6232"
    ]
   },
-  "GROUPED_BENCH": {
-   "reads": [
-    "src/kernels/native_expert_parity.cpp:404"
-   ]
-  },
   "GR_FAST": {
    "reads": [
     "src/kernels/xe/fused_gr.cpp:79"

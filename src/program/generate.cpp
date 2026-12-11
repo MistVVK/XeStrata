@@ -4157,7 +4157,7 @@ int main(int argc, char** argv) {
     } else if (!strata::kernels::cpu::cpu_avx512_ok())
         std::fprintf(stderr, "xestrata generate: this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)\n",
-                     strata::env_get("NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (XESTRATA_NO_IQ256 set)");
+                     strata::env_get("NO_IQ256") == nullptr ? "AVX-2" : "scalar vec_dot (XESTRATA_NO_IQ256 set)");
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
