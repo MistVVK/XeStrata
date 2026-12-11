@@ -6324,7 +6324,7 @@ int main(int argc, char** argv) {
     int block_selected = strata::core::wide_window() == strata::core::WideWindow::On ? 1 : 0;
     strata::core::NativeHead native_head;
     if (is_mix) {
-        if (!wo->iq || !native_head.load_iqr(*wo->iq, wo->bytes, err)) {
+        if (!wo->iq || !native_head.load_iqr(*wo->iq, wo->bytes, err, wo->iq_xq, wo->iq_xs)) {
             std::fprintf(stderr, "xestrata generate: MIX1 head: %s\n", err.c_str());
             return 1;
         }
