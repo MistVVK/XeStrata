@@ -393,8 +393,10 @@ void verify_iqr_proj(const WeightRef* w, const float* x_f32, float* y, int64_t n
                      void* stream, bool xq_ready) {
     namespace iqr = strata::kernels::iqr;
     if (w->iq->form.is_mix_v2()) {
-        iqr::had_quant_act_v2_i8(x_f32, n_in, n_tok, (int) n_in, w->iq->form.fwht_block, w->iq->xform_smooth_inv,
-                                 w->iq->xform_sign, w->iq_xq, w->iq_xs, stream);
+        if (!xq_ready) {
+            iqr::had_quant_act_v2_i8(x_f32, n_in, n_tok, (int) n_in, w->iq->form.fwht_block, w->iq->xform_smooth_inv,
+                                     w->iq->xform_sign, w->iq_xq, w->iq_xs, stream);
+        }
         iqr::gemm(*w->iq, w->iq_xq, w->iq_xs, n_tok, y, n_out, stream);
         return;
     }
@@ -421,8 +423,10 @@ bool verify_iqr_pair(const WeightRef* w0, const WeightRef* w1, const float* x_f3
         return false;
     }
     if (w0->iq->form.is_mix_v2()) {
-        iqr::had_quant_act_v2_i8(x_f32, n_in, n_tok, (int) n_in, w0->iq->form.fwht_block, w0->iq->xform_smooth_inv,
-                                 w0->iq->xform_sign, w0->iq_xq, w0->iq_xs, stream);
+        if (!xq_ready) {
+            iqr::had_quant_act_v2_i8(x_f32, n_in, n_tok, (int) n_in, w0->iq->form.fwht_block, w0->iq->xform_smooth_inv,
+                                     w0->iq->xform_sign, w0->iq_xq, w0->iq_xs, stream);
+        }
     } else {
         if (!w0->iq->form.rotated) return false;
         const auto sm = w0->iq->form.has_256_group() ? iqr::ActScaleMode::Group256 : iqr::ActScaleMode::Group128;
@@ -1426,8 +1430,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     stamp(l, 4, grp);
                     if (!qkv_z_paired) {
                         if (wg->iq) {
-                            const bool xq_ok = wqkv->iq && wqkv->iq->form.rotated && wg->iq->form.rotated &&
-                                               wqkv->iq->form.has_256_group() == wg->iq->form.has_256_group() &&
+                            const bool xq_ok = wqkv->iq && (wqkv->iq->form.is_mix_v2() || wqkv->iq->form.rotated) &&
+                                               wqkv->iq->form.same_act_contract(wg->iq->form) &&
                                                wqkv->iq_xq == wg->iq_xq && wqkv->iq_xs == wg->iq_xs;
                             verify_iqr_proj(wg, xm, z_ + (size_t) tb * ZV, N, ZV, n, cs, xq_ok);
                         } else {
@@ -1600,23 +1604,20 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
                 // K and V in one launch where the pair's layout applies (including heterogeneous quant pairs)
-                bool kv_iqr_xq_ready = false;
-                bool kv_iqr_g256 = false;
+                const strata::kernels::iqr::Form* kv_iqr_form = nullptr;
                 const int8_t* kv_iqr_xq_ptr = nullptr;
                 const float* kv_iqr_xs_ptr = nullptr;
                 if (wk->iq || wv->iq) {
                     if (verify_iqr_pair(wk, wv, xm, kcur_ + tb * NKV * HD, NKV * HD, vcur_ + tb * NKV * HD, NKV * HD,
                                         N, n, cs, false)) {
-                        kv_iqr_xq_ready = true;
-                        kv_iqr_g256 = wk->iq->form.has_256_group();
+                        kv_iqr_form = &wk->iq->form;
                         kv_iqr_xq_ptr = wk->iq_xq;
                         kv_iqr_xs_ptr = wk->iq_xs;
                     } else {
                         if (wk->iq) {
                             verify_iqr_proj(wk, xm, kcur_ + tb * NKV * HD, N, NKV * HD, n, cs, false);
-                            if (wk->iq->form.rotated) {
-                                kv_iqr_xq_ready = true;
-                                kv_iqr_g256 = wk->iq->form.has_256_group();
+                            if (wk->iq->form.is_mix_v2() || wk->iq->form.rotated) {
+                                kv_iqr_form = &wk->iq->form;
                                 kv_iqr_xq_ptr = wk->iq_xq;
                                 kv_iqr_xs_ptr = wk->iq_xs;
                             }
@@ -1625,13 +1626,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                         (int) (NKV * HD), n, cs);
                         }
                         if (wv->iq) {
-                            const bool reuse_k = kv_iqr_xq_ready && wv->iq->form.rotated &&
-                                                 wv->iq->form.has_256_group() == kv_iqr_g256 &&
+                            const bool reuse_k = kv_iqr_form != nullptr &&
+                                                 kv_iqr_form->same_act_contract(wv->iq->form) &&
                                                  wv->iq_xq == kv_iqr_xq_ptr && wv->iq_xs == kv_iqr_xs_ptr;
                             verify_iqr_proj(wv, xm, vcur_ + tb * NKV * HD, N, NKV * HD, n, cs, reuse_k);
-                            if (wv->iq->form.rotated) {
-                                kv_iqr_xq_ready = true;
-                                kv_iqr_g256 = wv->iq->form.has_256_group();
+                            if (wv->iq->form.is_mix_v2() || wv->iq->form.rotated) {
+                                kv_iqr_form = &wv->iq->form;
                                 kv_iqr_xq_ptr = wv->iq_xq;
                                 kv_iqr_xs_ptr = wv->iq_xs;
                             }
@@ -1743,8 +1743,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 stamp(l, 9, grp);
                 if (!qbr) {
                     if (wq->iq) {
-                        const bool reuse_kv = kv_iqr_xq_ready && wq->iq->form.rotated &&
-                                              wq->iq->form.has_256_group() == kv_iqr_g256 &&
+                        const bool reuse_kv = kv_iqr_form != nullptr &&
+                                              kv_iqr_form->same_act_contract(wq->iq->form) &&
                                               wq->iq_xq == kv_iqr_xq_ptr && wq->iq_xs == kv_iqr_xs_ptr;
                         verify_iqr_proj(wq, xm, qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, n, cs, reuse_kv);
                     } else {
