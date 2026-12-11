@@ -4,12 +4,12 @@
 """tools/package/windows_bundle.py - the Windows 7z's folder and archive, from what tools/package/windows.sh built.
 
     windows_bundle.py --src DIR --engine DIR --sycl DIR --launcher DIR --nuget DIR --python-zip ZIP --wheels DIR
-                      --llama DIR --jxl DIR --version V --cuda-archs A;B --out DIR
+                      --jxl DIR --version V --cuda-archs A;B --out DIR
 
 The folder (XeStrata-<version>-windows-x64/):
 
     xestrata.exe, xestrata-cli.exe and their .NET libraries   the launchers (launcher)
-    app/                  setup.py, serve/, tools/, data/ and gguf-py, read-only, with the PACKAGED record
+    app/                  setup.py, serve/, tools/ and data/, read-only, with the PACKAGED record
     app/engine/           the engine, its SYCL runtime (intel/llvm's), libjxl's cjxl.exe and djxl.exe, and BUILD.json
     python/               Python's embeddable distribution with the packages setup and the server use
     NOTICE, COPYING, COPYING.LESSER, THIRD-PARTY-NOTICES.md, licenses/
@@ -135,7 +135,7 @@ def unbundle_runtime(site: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ("src", "engine", "sycl", "launcher", "nuget", "wheels", "llama", "rocm", "jxl", "out"):
+    for name in ("src", "engine", "sycl", "launcher", "nuget", "wheels", "rocm", "jxl", "out"):
         ap.add_argument(f"--{name}", type=Path, required=True)
     ap.add_argument("--python-zip", type=Path, required=True)
     ap.add_argument("--version", required=True)
@@ -164,9 +164,6 @@ def main() -> None:
     for d in APP_DIRS:
         copy_tree(a.src / d, app / d, APP_SKIP)
     copy_tree(a.src / "serve" / "web", app / "serve" / "web")
-    gguf = app / "third_party" / "main" / "llama.cpp"
-    copy_tree(a.llama / "gguf-py", gguf / "gguf-py", ("__pycache__", "tests"))
-    shutil.copy2(a.llama / "LICENSE", gguf / "LICENSE")
     (app / "PACKAGED").write_text(json.dumps({"engine": "engine", "version": a.version}) + "\n")
 
     # ---- the engine
@@ -227,7 +224,10 @@ def main() -> None:
         shutil.copy2(a.src / name, top / name)
     lic = top / "licenses"
     lic.mkdir()
-    versions = {"version": a.version, "dotnet": "10", "llama.cpp": "the commit setup.py pins",
+    ggml_ver_line = (a.src / "third_party" / "main" / "ggml" / "VERSION.txt").read_text(
+        encoding="utf-8").splitlines()[0]
+    ggml_ver = ggml_ver_line.split()[0] if ggml_ver_line.split() else "vendored"
+    versions = {"version": a.version, "dotnet": "10", "ggml_headers": ggml_ver,
                 "outfit": "third_party/main/outfit", "quantscope": "bfdf205", "py3langid": "0.4.0",
                 "gguf-radar": "0.1.3", "ernie-5.5": "ace1100d", "sudachidict": "20261015", "scowl": "2020.12.07",
                 "python": a.python_zip.stem.split("-")[1],
@@ -239,7 +239,7 @@ def main() -> None:
     m = re.search(r"tags/([\w.-]+)\.tar\.gz", (a.engine / "CMakeCache.txt").read_text())
     versions["onemath"] = m.group(1) if m else "the archive CMakeLists.txt pins"
     versions.update(launcher_notices.nuget_versions(a.nuget, "win-x64", a.launcher))
-    roots = {"sycl": a.sycl, "python": py, "llama": a.llama, "src": a.src, "nuget": a.nuget, "rocm": a.rocm,
+    roots = {"sycl": a.sycl, "python": py, "src": a.src, "nuget": a.nuget, "rocm": a.rocm,
              "jxl": a.jxl, "onemath": a.engine / "_deps" / "strata_onemath-src"}
     rows = []
     covered: set = set()

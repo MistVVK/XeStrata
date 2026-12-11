@@ -239,13 +239,6 @@ def parse_cmake_pins(cmake_text: str) -> dict[str, object]:
     }
 
 
-def parse_llama_commit(setup_text: str) -> str:
-    m = re.search(r'^LLAMA_CPP_COMMIT\s*=\s*"([0-9a-f]{40})"', setup_text, re.M)
-    if not m:
-        raise SystemExit("prepare: could not parse LLAMA_CPP_COMMIT from setup.py")
-    return m.group(1)
-
-
 # ---- 1. xestrata-rocm7-stubs ----
 
 def prepare_rocm7_stubs(out_root: Path, cache: Path, project: str, version: str) -> None:
@@ -446,7 +439,6 @@ def prepare_free(
     project: str,
     commit: str,
     pins: dict[str, object],
-    llama_commit: str,
 ) -> None:
     upstream = str(pins["upstream"])
     rev = str(pins["rev"])
@@ -471,11 +463,6 @@ def prepare_free(
     orig_deps = pkg_dir / f"xestrata-free_{upstream}.orig-deps.tar.gz"
     with tempfile.TemporaryDirectory(prefix="obs-free-deps-") as td:
         droot = Path(td)
-        llama_tar = download(
-            f"https://github.com/ggml-org/llama.cpp/archive/{llama_commit}.tar.gz",
-            cache / "free-deps" / f"llama.cpp-{llama_commit[:12]}.tar.gz",
-        )
-        shutil.copy2(llama_tar, droot / llama_tar.name)
         for name, (url, sha) in deps_map.items():
             fname = f"{name}-{Path(url).name}"
             p = download(url, cache / "free-deps" / fname, expected_sha256=sha)
@@ -643,7 +630,6 @@ def main() -> None:
 
     commit = git_rev_parse(a.ref)
     pins = parse_cmake_pins(git_show(commit, "CMakeLists.txt"))
-    llama_commit = parse_llama_commit(git_show(commit, "setup.py"))
 
     (out / "project.meta.xml").write_text(
         recipes.render_project_meta(a.project, a.user, repos=a.repos), encoding="utf-8"
@@ -655,7 +641,7 @@ def main() -> None:
     if "intel-llvm" in wanted:
         prepare_intel_llvm(out, cache, a.project, commit, a.llvm_rev)
     if "free" in wanted:
-        prepare_free(out, cache, a.project, commit, pins, llama_commit)
+        prepare_free(out, cache, a.project, commit, pins)
     if "gui" in wanted:
         prepare_gui(out, cache, a.project, commit, pins)
 

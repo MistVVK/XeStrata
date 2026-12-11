@@ -21,14 +21,14 @@ from pathlib import Path
 from typing import Any
 
 # A row: name, version (a key of the versions given, or the text), license, source, the texts (ROOT:glob; roots:
-# src the source tree, llama llama.cpp's, onemath oneMath's, sycl intel/llvm's install, rocm the ROCm BLAS packages'
+# src the source tree, onemath oneMath's, sycl intel/llvm's install, rocm the ROCm BLAS packages'
 # texts (tools/package/win_rocm.sh's on Windows), or a URL), the Windows 7z's files it covers (globs), the build's part
 # it goes with (PARTS.json's "parts"; None: every build), the texts on Linux where they differ, and whether it is free
 # software and carried (False: opened where the user installed it, never in a package).
 ROWS: list[dict[str, Any]] = [
-    {"name": "ggml and gguf-py (llama.cpp: ggml compiled into the engine, the image engine and the picture reader; "
-             "the tools' GGUF reader)", "version": "llama.cpp", "license": "MIT",
-     "source": "https://github.com/ggml-org/llama.cpp", "texts": ["llama:LICENSE"]},
+    {"name": "ggml block layouts and codebook headers (ggml-common.h, ggml-common-tq.h; compiled into the engine, "
+             "the image engine and the picture reader)", "version": "ggml_headers", "license": "MIT",
+     "source": "https://github.com/ggml-org/llama.cpp", "texts": ["src:third_party/main/ggml/LICENSE"]},
     {"name": "oneMath (XeStrata's fork)", "version": "onemath", "license": "Apache-2.0",
      "source": "https://github.com/MistVVK/oneMath", "texts": ["onemath:LICENSE"],
      "linux_texts": ["src:third_party/main/oneMath/LICENSE"], "part": "onemath",
@@ -152,9 +152,9 @@ def build_notices(src: Path, build: Path, rocm: Path | None = None) -> list[dict
     the build's own folders."""
     rec = json.loads((build / "PARTS.json").read_text(encoding="utf-8"))
     parts = set(rec.get("parts", []))
-    roots = {"src": src, "llama": rec.get("llama_cpp_dir") or None, "onemath": rec.get("onemath_dir") or None,
-             "rocm": rocm}
-    versions = {"llama.cpp": rec.get("llama_cpp") or "", "onemath": rec.get("onemath") or "",
+    roots = {"src": src, "onemath": rec.get("onemath_dir") or None, "rocm": rocm}
+    versions = {"ggml_headers": rec.get("ggml_headers") or rec.get("llama_cpp") or "",
+                "onemath": rec.get("onemath") or "",
                 "intel-llvm": rec.get("intel_llvm") or "", "rocm": rec.get("rocm") or "the build's"}
     if rocm is None and "onemath_rocblas" in parts:
         parts.discard("onemath_rocblas")   # a build from source: the distribution's ROCm packages carry their texts

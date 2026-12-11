@@ -4,7 +4,7 @@
 # container and passes the distribution's package names).  One package comes out of a build, named for the engine
 # (STRATA_PACKAGE_NAME, e.g. xestrata-free or xestrata-contrib-cuda13.1), with:
 #
-# - the program XeStrata's users run (setup.py as `xestrata`, the server, the web app, the tools setup runs, gguf-py,
+# - the program XeStrata's users run (setup.py as `xestrata`, the server, the web app, the tools setup runs,
 #   the data files), in <datadir>/xestrata, read-only; the user's files go to the XDG folders (setup.py, PACKAGED).
 # - the engine: xestrata-engine, the image encoders and the SYCL runtime it was built with (intel/llvm's, which no
 #   distribution has as new: libsycl 9), with oneMath (its rocBLAS backend for AMD GPUs; oneMKL's and cuBLAS's in the
@@ -32,7 +32,7 @@ if(NOT STRATA_PACKAGE_NAME)
 endif()
 # A package runs on other PCs: nothing may come from this one's CPU or GPUs
 if(NOT STRATA_PORTABLE)
-  message(FATAL_ERROR "STRATA_PACKAGE needs STRATA_PORTABLE=ON (ggml for any AVX2 CPU)")
+  message(FATAL_ERROR "STRATA_PACKAGE needs STRATA_PORTABLE=ON (portable x86-64/AVX2 CPU kernels)")
 endif()
 if(STRATA_HIP_ARCHS STREQUAL "auto")
   message(FATAL_ERROR "STRATA_PACKAGE: STRATA_HIP_ARCHS=auto takes this PC's; a package names it")
@@ -238,9 +238,6 @@ install(DIRECTORY third_party/main/ernie-5.5 DESTINATION ${_pkg_share}/third_par
 install(DIRECTORY third_party/main/sudachidict DESTINATION ${_pkg_share}/third_party/main)
 # SCOWL levels 10-20 common English wordlist (serve/script_guard.py)
 install(DIRECTORY third_party/main/scowl DESTINATION ${_pkg_share}/third_party/main)
-install(DIRECTORY ${STRATA_GGML_DIR}/gguf-py DESTINATION ${_pkg_share}/third_party/main/llama.cpp
-        PATTERN "__pycache__" EXCLUDE PATTERN "tests" EXCLUDE)
-install(FILES ${STRATA_GGML_DIR}/LICENSE DESTINATION ${_pkg_share}/third_party/main/llama.cpp)
 file(WRITE ${CMAKE_BINARY_DIR}/package/PACKAGED
      "{\"engine\": \"${_pkg_engine_abs}\", \"version\": \"${XESTRATA_VERSION}\"}\n")
 install(FILES ${CMAKE_BINARY_DIR}/package/PACKAGED DESTINATION ${_pkg_share})

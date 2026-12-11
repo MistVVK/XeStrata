@@ -104,19 +104,6 @@ def main() -> None:
     # Validate runtime JSON early
     json.loads(a.runtime_json)
 
-    # Unpack llama.cpp into build/llama.cpp
-    llama_dir = build / "llama.cpp"
-    if not (llama_dir / "CMakeLists.txt").is_file():
-        llama_tar = next(deps.glob("llama.cpp-*.tar.*"))
-        tmp = build / "llama-unpack"
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
-        with tarfile.open(llama_tar) as tf:
-            tf.extractall(tmp)
-        unpacked = next(p for p in tmp.iterdir() if p.is_dir())
-        shutil.move(str(unpacked), str(llama_dir))
-        shutil.rmtree(tmp, ignore_errors=True)
-
     # Unpack AOTriton MIT runtime + MIT GPU kernel images
     aot_shared_tar = next(deps.glob("aotriton-*-shared.tar.gz"))
     img_tars = sorted(deps.glob("aotriton-*-images-amd-*.tar.gz"))
@@ -144,7 +131,6 @@ def main() -> None:
         "-DSTRATA_NATIVE_EXPERTS=ON",
         "-DSTRATA_BUILD_TESTS=OFF",
         "-DSTRATA_PORTABLE=ON",
-        f"-DSTRATA_GGML_DIR={llama_dir}",
         "-DSTRATA_PACKAGE=ON",
         "-DSTRATA_PACKAGE_NAME=xestrata-free",
         f"-DSTRATA_HIP_ARCHS={hip_archs}",

@@ -155,14 +155,6 @@ if [ "$license" = contrib ]; then
   [ -x "$cuda_path/bin/nvcc" ] || export PATH="/usr/bin:$PATH"   # Debian's toolkit: /usr/lib/cuda, nvcc in /usr/bin
 fi
 
-# llama.cpp at the commit setup.py pins: ggml for the engine, gguf-py for the tools
-commit=$(sed -n 's/^LLAMA_CPP_COMMIT = "\([0-9a-f]*\)"$/\1/p' "$src/setup.py")
-curl -fsSL -o /tmp/llama.zip "https://github.com/ggml-org/llama.cpp/archive/$commit.zip"
-unzip -q /tmp/llama.zip -d /tmp/llama
-mv "/tmp/llama/llama.cpp-$commit" "$src/third_party/main/llama.cpp"
-llama=$src/third_party/main/llama.cpp
-lap llama.cpp
-
 # intel/llvm, with its CUDA target for the contrib packages (or the one an earlier build on this PC kept: reuse.sh)
 key=$(llvm_key "$license" "$cuda_ver")
 llvm_restore "$distro-$variant" "$llvm" "$key"
@@ -179,9 +171,10 @@ jobs=${XESTRATA_JOBS:-$(nproc)}
 set -- -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
   -DCMAKE_CXX_COMPILER="$llvm/install/bin/clang++" -DCMAKE_C_COMPILER="$llvm/install/bin/clang" \
   -DSTRATA_LICENSE="$license" -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
-  -DSTRATA_PORTABLE=ON -DSTRATA_GGML_DIR="$llama" -DSTRATA_PACKAGE=ON -DSTRATA_PACKAGE_NAME="$pkgname" \
+  -DSTRATA_PORTABLE=ON -DSTRATA_PACKAGE=ON -DSTRATA_PACKAGE_NAME="$pkgname" \
   -DSTRATA_HIP_ARCHS=rocblas
 # the device links' outputs, kept across variants of the same distribution (keyed per target family and toolchain)
+# shellcheck disable=SC2154   # reuse: reuse.sh's
 if [ "$reuse" = 1 ]; then
   set -- "$@" -DSTRATA_DEVICE_LINK_CACHE="/cache/devlink/common"
 fi
@@ -296,7 +289,6 @@ lap package
   echo "reuse: $([ "$reuse" = 1 ] && echo "the packages and intel/llvm of earlier builds" ||
     echo "none (XESTRATA_PKG_CLEAN=1)")"
   echo "time:$laps"
-  echo "llama.cpp: $commit"
   echo "jobs: ${XESTRATA_JOBS:-default}"
   [ -z "${CCACHE_DIR:-}" ] || ccache --print-stats | awk -F'\t' '/^(direct|preprocessed)_cache_hit\t/ { h += $2 }
     /^cache_miss\t/ { m = $2 } END { print "ccache: " h + 0 " hits, " m + 0 " misses" }'
