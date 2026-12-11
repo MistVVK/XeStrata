@@ -16,27 +16,33 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # runnable from the repo root too
 
-from _paths import add_gguf_py  # noqa: E402
-add_gguf_py()
-from gguf import GGUFWriter, GGMLQuantizationType as Q, quants  # noqa: E402
+import gguf_quants as quants  # noqa: E402
+from gguf_writer import GGUFWriter  # noqa: E402
 import iq_pack  # noqa: E402
+
+
+class Q:
+    F32 = "F32"
+    F16 = "F16"
+    BF16 = "BF16"
+    Q8_0 = "Q8_0"
+    IQ3_XXS = "IQ3_XXS"
+    IQ4_XS = "IQ4_XS"
 
 
 def write_gguf(path, tensors, split=None, arch=True):
     """`split` = (no, count, tensors): llama.cpp's gguf-split keys (0-based split.no)."""
-    writer = GGUFWriter(path, "qwen4exp")
-    if not arch:                                   # a later shard of a split: no model metadata
-        writer.kv_data[0].pop("general.architecture", None)
+    writer = GGUFWriter()
+    if arch:                                       # a later shard of a split: no model metadata
+        writer.add("general.architecture", "qwen4exp")
     if split is not None:
-        writer.add_uint16("split.no", split[0])
-        writer.add_uint16("split.count", split[1])
-        writer.add_int32("split.tensors.count", split[2])
+        writer.add("split.no", split[0], "u16")
+        writer.add("split.count", split[1], "u16")
+        writer.add("split.tensors.count", split[2], "i32")
     for name, values, kind in tensors:
-        writer.add_tensor(name, quants.quantize(values, kind), raw_dtype=kind)
-    writer.write_header_to_file()
-    writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
-    writer.close()
+        raw = quants.quantize(values, kind).tobytes()
+        writer.add_raw(name, list(reversed(values.shape)), kind, raw)
+    writer.write(path)
 
 
 class CompatibilityTests(unittest.TestCase):
@@ -137,13 +143,10 @@ class CompatibilityTests(unittest.TestCase):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 root = Path(tmp)
                 source = root / "model.gguf"
-                writer = GGUFWriter(source, "qwen4exp")
-                writer.add_tensor("blk.1.ple_key.weight", np.zeros((2, block_bytes), dtype=np.uint8),
-                                  raw_dtype=kind)
-                writer.write_header_to_file()
-                writer.write_kv_data_to_file()
-                writer.write_tensors_to_file()
-                writer.close()
+                writer = GGUFWriter()
+                writer.add("general.architecture", "qwen4exp")
+                writer.add_raw("blk.1.ple_key.weight", [256, 2], kind, bytes(2 * block_bytes))
+                writer.write(source)
                 before = source.read_bytes()
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(iq_pack.index_standalone(source, root, iq_pack.Model(source)), 0)

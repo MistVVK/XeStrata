@@ -108,35 +108,19 @@ def needs_bf16(name: str, type_name: str) -> bool:
 
 
 def dequantize(raw: np.ndarray, type_name: str) -> np.ndarray:
-    """The tensor's values as float32 (float types exactly, quantized ones through gguf-py's dequantizer)."""
-    if type_name == "F32":
-        return raw.view(np.float32)
-    if type_name == "F16":
-        return raw.view(np.float16).astype(np.float32)
-    if type_name == "BF16":
-        return (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
-    from _paths import add_gguf_py
-    add_gguf_py()
-    from gguf import GGMLQuantizationType as Q, quants
-    return quants.dequantize(raw, Q[type_name]).astype(np.float32).reshape(-1)
+    """The tensor's values as float32 (pure-NumPy GGUF dequantizer; no llama.cpp / gguf-py)."""
+    import gguf_quants
+    return gguf_quants.dequantize(raw, type_name)
 
 
 def f32_to_bf16_bytes(values: np.ndarray) -> bytes:
-    from _paths import add_gguf_py
-    add_gguf_py()
-    from gguf import GGMLQuantizationType as Q, quants
-    if not np.isfinite(values).all():
-        raise ValueError("cannot convert non-finite weights to BF16")
-    # ggml's round-to-nearest-even conversion, including correct halfway rounding.
-    return quants.quantize(values, Q.BF16).tobytes()
+    import gguf_quants
+    return gguf_quants.f32_to_bf16_bytes(values)
 
 
 def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
-    from _paths import add_gguf_py
-    add_gguf_py()
-    from gguf import GGMLQuantizationType as Q, quants
-    values = quants.dequantize(raw, Q[type_name])
-    return f32_to_bf16_bytes(values)
+    import gguf_quants
+    return gguf_quants.f32_to_bf16_bytes(gguf_quants.dequantize(raw, type_name))
 
 
 def f16_values(values: np.ndarray, name: str) -> np.ndarray:

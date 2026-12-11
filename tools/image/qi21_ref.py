@@ -18,8 +18,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # the checkout, for serve/envvars.py
-from serve import envvars  # noqa: E402
 
 HEAD = 128
 AXES = (16, 56, 56)            # the rotary embedding's dims per axis: frame / text position, height, width
@@ -34,16 +32,23 @@ def load(d: Path, name: str) -> np.ndarray:
 
 class Weights:
     def __init__(self, path: str):
-        sys.path.insert(0, envvars.get("GGUF_PY", ""))
-        from gguf import GGUFReader
-        from gguf.quants import dequantize
-        self.r, self.deq = GGUFReader(path), dequantize
+        tools_dir = str(Path(__file__).resolve().parents[1])
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from gguf_reader import GGUFFile
+        import gguf_quants
+        self.r = GGUFFile(Path(path))
+        self.mm = np.memmap(path, dtype=np.uint8, mode="r")
+        self.deq = gguf_quants.dequantize
         self.by = {t.name.removeprefix("model.diffusion_model."): t for t in self.r.tensors}
 
     def __call__(self, name: str) -> np.ndarray:
         t = self.by[name]
-        w = self.deq(t.data, t.tensor_type).astype(np.float32)
-        return w.reshape([int(x) for x in reversed(t.shape)]) if w.ndim == 1 and len(t.shape) > 1 else w
+        n = t.expected_bytes()
+        assert n is not None
+        s = self.r.data_start + t.offset
+        w = self.deq(self.mm[s:s + n], t.type_name).astype(np.float32)
+        return w.reshape([int(x) for x in reversed(t.shape)]) if len(t.shape) > 1 else w
 
 
 def layer_norm(x):

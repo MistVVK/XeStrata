@@ -24,9 +24,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _paths import add_gguf_py  # noqa: E402
-add_gguf_py()
-import gguf  # noqa: E402
+import gguf_quants as gq  # noqa: E402
+from gguf_reader import GGUFFile, TensorInfo  # noqa: E402
 
 H, FF, NE = 2560, 640, 512
 BLOB = 3 * (H * FF * 18 // 64)
@@ -80,61 +79,52 @@ def blob_of(gu: np.ndarray, dn: np.ndarray, h: int = H, ff: int = FF) -> bytes:
     return out
 
 
-def _dequant_tensor(t) -> np.ndarray:
+def _raw_bytes(mm: np.memmap, r: GGUFFile, t: TensorInfo) -> np.ndarray:
+    n = t.expected_bytes()
+    if n is None:
+        raise ValueError(f"unsupported tensor type {t.type_name} for {t.name}")
+    s = r.data_start + t.offset
+    return mm[s:s + n]
+
+
+def _dequant_tensor(mm: np.memmap, r: GGUFFile, t: TensorInfo) -> np.ndarray:
     """GGUF tensor -> float32 array shaped (ne_last, ..., ne0) (row-major)."""
-    data = np.asarray(t.data)
-    qtype = t.tensor_type
-    if qtype == gguf.GGMLQuantizationType.F32:
-        vals = data.astype(np.float32)
-    elif qtype == gguf.GGMLQuantizationType.F16:
-        vals = data.astype(np.float32)
-    elif qtype == gguf.GGMLQuantizationType.BF16:
-        vals = (data.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
-    else:
-        vals = gguf.quants.dequantize(data, qtype).astype(np.float32)
+    vals = gq.dequantize(_raw_bytes(mm, r, t), t.type_name)
     shape = tuple(int(x) for x in reversed(t.shape))
     return vals.reshape(shape)
 
 
 def _to_bf16_bytes(x: np.ndarray) -> bytes:
-    return gguf.quants.quantize(np.ascontiguousarray(x, dtype=np.float32), gguf.GGMLQuantizationType.BF16).tobytes()
+    return gq.f32_to_bf16_bytes(x)
 
 
-def _write_qwen4_gguf(r: gguf.GGUFReader, tens: dict, blk: int, out: Path) -> int:
+def _write_qwen4_gguf(r: GGUFFile, mm: np.memmap, tens: dict[str, TensorInfo], blk: int, out: Path) -> int:
     """Build runtime MTP files from a qwen4exp GGUF carrying blk.<blk>.* (e.g. Qwen4-35B-A3B MTP GGUF or trunk+MTP).
     GGUF norm weights already include the Gemma +1 fold, so they are copied verbatim as F32."""
-    arch = str(r.fields["general.architecture"].contents()) if "general.architecture" in r.fields else "qwen4exp"
-    h = int(r.fields[f"{arch}.embedding_length"].contents())
-    ff = int(r.fields[f"{arch}.expert_feed_forward_length"].contents())
-    ne = int(r.fields[f"{arch}.expert_count"].contents())
-    hc = int(r.fields[f"{arch}.hyper_connection.count"].contents())
-    hc_lr = int(r.fields[f"{arch}.hyper_connection.low_rank"].contents())
+    arch = str(r.metadata.get("general.architecture", "qwen4exp"))
+    h = int(r.metadata[f"{arch}.embedding_length"])
+    ff = int(r.metadata[f"{arch}.expert_feed_forward_length"])
+    ne = int(r.metadata[f"{arch}.expert_count"])
+    hc = int(r.metadata[f"{arch}.hyper_connection.count"])
+    hc_lr = int(r.metadata[f"{arch}.hyper_connection.low_rank"])
     pfx = f"blk.{blk}."
 
     t_gate = tens[pfx + "ffn_gate_exps.weight"]
     t_up = tens[pfx + "ffn_up_exps.weight"]
     t_dn = tens[pfx + "ffn_down_exps.weight"]
-    g_raw = np.asarray(t_gate.data)
-    u_raw = np.asarray(t_up.data)
-    d_raw = np.asarray(t_dn.data)
-    assert g_raw.shape[0] == ne and u_raw.shape[0] == ne and d_raw.shape[0] == ne, (
-        g_raw.shape, u_raw.shape, d_raw.shape)
+    g_raw = _raw_bytes(mm, r, t_gate).reshape(ne, -1)
+    u_raw = _raw_bytes(mm, r, t_up).reshape(ne, -1)
+    d_raw = _raw_bytes(mm, r, t_dn).reshape(ne, -1)
 
-    def dequant_slice(raw_slice: np.ndarray, qtype, shape: tuple[int, int]) -> np.ndarray:
-        if qtype == gguf.GGMLQuantizationType.F32:
-            return raw_slice.astype(np.float32).reshape(shape)
-        if qtype == gguf.GGMLQuantizationType.F16:
-            return raw_slice.astype(np.float32).reshape(shape)
-        if qtype == gguf.GGMLQuantizationType.BF16:
-            return (raw_slice.view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(shape)
-        return gguf.quants.dequantize(raw_slice, qtype).astype(np.float32).reshape(shape)
+    def dequant_slice(raw_slice: np.ndarray, qtype: str, shape: tuple[int, int]) -> np.ndarray:
+        return gq.dequantize(raw_slice, qtype).reshape(shape)
 
     blob_bytes = 3 * (h * ff * 18 // 64)
     with open(out / "experts.bin", "wb") as f:
         for e in range(ne):
-            g_q = quantize_q2_0_rows(dequant_slice(g_raw[e], t_gate.tensor_type, (ff, h)))
-            u_q = quantize_q2_0_rows(dequant_slice(u_raw[e], t_up.tensor_type, (ff, h)))
-            d_q = quantize_q2_0_rows(dequant_slice(d_raw[e], t_dn.tensor_type, (h, ff)))
+            g_q = quantize_q2_0_rows(dequant_slice(g_raw[e], t_gate.type_name, (ff, h)))
+            u_q = quantize_q2_0_rows(dequant_slice(u_raw[e], t_up.type_name, (ff, h)))
+            d_q = quantize_q2_0_rows(dequant_slice(d_raw[e], t_dn.type_name, (h, ff)))
             gu = np.concatenate([g_q, u_q], axis=0).reshape(2 * ff, (h // 64) * 18)
             f.write(blob_of(gu, d_q.reshape(h, (ff // 64) * 18), h, ff))
 
@@ -174,7 +164,7 @@ def _write_qwen4_gguf(r: gguf.GGUFReader, tens: dict, blk: int, out: Path) -> in
 
     with open(out / "dense.bin", "wb") as f:
         # eh_proj [2*H, H] in GGUF -> (H, 2*H) row-major: cols [:H] = fc_embedding, cols [H:] = fc_hidden
-        eh = _dequant_tensor(tens[pfx + "nextn.eh_proj.weight"])
+        eh = _dequant_tensor(mm, r, tens[pfx + "nextn.eh_proj.weight"])
         assert eh.shape == (h, 2 * h), eh.shape
         emit(f, "fc_embedding.weight", "q8_0", h, h, q8_0(np.ascontiguousarray(eh[:, :h])))
         emit(f, "fc_hidden.weight", "q8_0", h, h, q8_0(np.ascontiguousarray(eh[:, h:])))
@@ -182,7 +172,7 @@ def _write_qwen4_gguf(r: gguf.GGUFReader, tens: dict, blk: int, out: Path) -> in
         # Fused hc_{attn,ffn}_down_inject [HC*H, HC_LR+HC] -> down [:HC_LR] + inject [HC_LR:]
         for src_tail, dst_pfx in (("hc_attn_down_inject.weight", "attn_hyper_connection"),
                                   ("hc_ffn_down_inject.weight", "mlp_hyper_connection")):
-            di = _dequant_tensor(tens[pfx + src_tail])
+            di = _dequant_tensor(mm, r, tens[pfx + src_tail])
             assert di.shape == (hc_lr + hc, hc * h), di.shape
             emit(f, f"{dst_pfx}.input_mix_weight_down.weight", "bf16", hc_lr, hc * h, _to_bf16_bytes(di[:hc_lr]))
             emit(f, f"{dst_pfx}.block_inject_weight.weight", "bf16", hc, hc * h, _to_bf16_bytes(di[hc_lr:]))
@@ -190,23 +180,23 @@ def _write_qwen4_gguf(r: gguf.GGUFReader, tens: dict, blk: int, out: Path) -> in
         for src_tail, dst_name, want_kind in direct:
             t = tens[pfx + src_tail]
             if want_kind == "f32":
-                arr = _dequant_tensor(t).reshape(-1)
+                arr = _dequant_tensor(mm, r, t).reshape(-1)
                 emit(f, dst_name, "f32", 1, arr.size, arr.astype("<f4").tobytes())
             elif want_kind == "q8_0":
                 rows, cols = int(t.shape[1]), int(t.shape[0])
-                if t.tensor_type == gguf.GGMLQuantizationType.Q8_0:
-                    raw = np.asarray(t.data).tobytes()
+                if t.type_name == "Q8_0":
+                    raw = _raw_bytes(mm, r, t).tobytes()
                 else:
-                    raw = q8_0(_dequant_tensor(t))
+                    raw = q8_0(_dequant_tensor(mm, r, t))
                 emit(f, dst_name, "q8_0", rows, cols, raw)
             else:
-                arr = _dequant_tensor(t)
+                arr = _dequant_tensor(mm, r, t)
                 if arr.ndim == 1:
                     rows, cols = 1, arr.shape[0]
                 else:
                     rows, cols = arr.shape
-                if t.tensor_type == gguf.GGMLQuantizationType.BF16:
-                    raw = np.asarray(t.data).tobytes()
+                if t.type_name == "BF16":
+                    raw = _raw_bytes(mm, r, t).tobytes()
                 else:
                     raw = _to_bf16_bytes(arr)
                 emit(f, dst_name, "bf16", rows, cols, raw)
@@ -225,17 +215,17 @@ def main() -> int:
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    r = gguf.GGUFReader(a.gguf)
+    r = GGUFFile(Path(a.gguf))
+    mm = np.memmap(a.gguf, dtype=np.uint8, mode="r")
     tens = {t.name: t for t in r.tensors}
     if "mtp.layers.0.mlp.experts.gate_up_proj" not in tens:
         m_blk = next((re.match(r"^blk\.(\d+)\.nextn\.eh_proj\.weight$", n) for n in tens
                       if re.match(r"^blk\.(\d+)\.nextn\.eh_proj\.weight$", n)), None)
         if m_blk is None:
             raise SystemExit(f"unrecognized MTP GGUF layout in {a.gguf}")
-        return _write_qwen4_gguf(r, tens, int(m_blk.group(1)), out)
-    gu = np.asarray(tens["mtp.layers.0.mlp.experts.gate_up_proj"].data)
-    dn = np.asarray(tens["mtp.layers.0.mlp.experts.down_proj"].data)
-    assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+        return _write_qwen4_gguf(r, mm, tens, int(m_blk.group(1)), out)
+    gu = _raw_bytes(mm, r, tens["mtp.layers.0.mlp.experts.gate_up_proj"]).reshape(NE, 2 * FF, 720)
+    dn = _raw_bytes(mm, r, tens["mtp.layers.0.mlp.experts.down_proj"]).reshape(NE, H, 180)
     with open(out / "experts.bin", "wb") as f:
         for e in range(NE):
             f.write(blob_of(gu[e], dn[e]))
@@ -247,13 +237,13 @@ def main() -> int:
                 continue
             short = name[len("mtp."):]
             short = short[len("layers.0."):] if short.startswith("layers.0.") else short
-            data = np.asarray(t.data)
-            if int(t.tensor_type) == 0:        # F32 norm weights: raw GemmaRMSNorm w -> 1 + w
-                arr = (data.astype(np.float32) + 1.0)
+            raw_b = _raw_bytes(mm, r, t)
+            if t.type_id == 0:                 # F32 norm weights: raw GemmaRMSNorm w -> 1 + w
+                arr = raw_b.view("<f4").astype(np.float32) + 1.0
                 raw, kind, rows, cols = arr.tobytes(), "f32", 1, arr.size
             else:                              # BF16
-                u16 = data.view(np.uint16) if data.dtype != np.uint16 else data
-                u16 = u16.reshape(data.shape[0], -1)
+                shape_rm = tuple(int(x) for x in reversed(t.shape))
+                u16 = raw_b.view("<u2").reshape(shape_rm[0], -1)
                 rows, cols = u16.shape
                 if short in Q8:
                     f32 = (u16.astype(np.uint32) << 16).view(np.float32)

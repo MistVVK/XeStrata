@@ -17,29 +17,31 @@ import sys
 from pathlib import Path
 
 import numpy as np
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # the checkout, for serve/envvars.py
-from serve import envvars  # noqa: E402
-
-sys.path.insert(0, envvars.get("GGUF_PY", ""))
-import gguf  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import gguf_quants  # noqa: E402
+from gguf_reader import GGUFFile  # noqa: E402
 
 
 def main() -> int:
     if len(sys.argv) < 3:
         print(__doc__)
         return 2
-    r = gguf.GGUFReader(sys.argv[1])
+    r = GGUFFile(Path(sys.argv[1]))
+    mm = np.memmap(sys.argv[1], dtype=np.uint8, mode="r")
     dump = Path(sys.argv[2])
     out_dir = Path(sys.argv[3]) if len(sys.argv) > 3 else None
     t = {x.name: x for x in r.tensors}
 
     def w(name):   # a weight as float64, in GGUF's row order ([rows][cols] for a matrix)
         x = t[name]
-        return np.asarray(x.data, dtype=np.float64).reshape([int(d) for d in reversed(x.shape)])
+        n = x.expected_bytes()
+        assert n is not None
+        s = r.data_start + x.offset
+        vals = gguf_quants.dequantize(mm[s:s + n], x.type_name).astype(np.float64)
+        return vals.reshape([int(d) for d in reversed(x.shape)])
 
     def field(key, default):
-        f = r.fields.get(key)
-        return default if f is None else f.parts[f.data[0]][0].item()
+        return r.metadata.get(key, default)
 
     C = int(field("clip.vision.embedding_length", 1152))
     heads = int(field("clip.vision.attention.head_count", 16))

@@ -23,7 +23,7 @@ import sys
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _paths  # noqa: E402
+import gguf_quants as gq  # noqa: E402
 from gguf_reader import BLOCK_GEOMETRY, GGUFFile  # noqa: E402
 
 REPO = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
@@ -70,9 +70,7 @@ def main() -> int:
     ap.add_argument("--out", default="logs/iq_fixture")
     ap.add_argument("--rows", type=int, default=32)
     a = ap.parse_args()
-    _paths.add_gguf_py()
     import numpy as np
-    from gguf import GGMLQuantizationType, quants
 
     out = pathlib.Path(a.out)
     cache = out / "headers"
@@ -100,11 +98,7 @@ def main() -> int:
         row_bytes = cols // block_elems * block_bytes
         start = heads[q].data_start + t.offset
         raw = fetch(files[q], start, a.rows * row_bytes)
-        if name == "Q2_0":
-            ref = q2_0_reference(raw, a.rows * cols)
-        else:
-            qt = GGMLQuantizationType[name]
-            ref = quants.dequantize(np.frombuffer(raw, dtype=np.uint8), qt).astype(np.float32).reshape(-1)
+        ref = gq.dequantize(np.frombuffer(raw, dtype=np.uint8), name).astype(np.float32).reshape(-1)
         if ref.size != a.rows * cols or not np.isfinite(ref).all():
             raise RuntimeError(f"{name}: reference has {ref.size} values (expected {a.rows * cols}) or non-finite ones")
         (out / f"{name}.bin").write_bytes(np.array([t.type_id, a.rows, cols], dtype=np.int32).tobytes() + raw)

@@ -31,10 +31,10 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from gguf_reader import GGUF_MAGIC, GGUFFile  # noqa: E402
+from gguf_reader import GGML_TYPES, GGUF_MAGIC, GGUFFile  # noqa: E402
 
 # ggml_type ids we can write. Values match GGML_TYPES in gguf_reader.py.
-TYPE_IDS = {"F32": 0, "F16": 1, "Q2_0": 42}
+TYPE_IDS = {name: tid for tid, name in GGML_TYPES.items()}
 DEFAULT_ALIGNMENT = 32
 
 _META_IDS = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6,
@@ -116,6 +116,10 @@ class GGUFWriter:
         tiny synthetic DiT holds: its products take F16 rows and its files carry no quantization)."""
         a = np.ascontiguousarray(arr, dtype="<f2")
         self.tensors.append(_Tensor(name, list(a.shape), "F16", a.tobytes()))
+
+    def add_raw(self, name: str, shape: list[int], type_name: str, data: bytes) -> None:
+        """Append pre-encoded tensor bytes with explicit GGUF element shape (dim 0 varies fastest)."""
+        self.tensors.append(_Tensor(name, list(shape), type_name, data))
 
     def add_q2_0(self, name: str, arr: np.ndarray, shape: list[int]) -> None:
         """`arr` is (rows, in_features) row-major with every row `shape[0]` long; `shape` is the FULL

@@ -889,13 +889,6 @@
     "src/kernels/xe/verify_kernels.cpp:668"
    ]
   },
-  "GGUF_PY": {
-   "reads": [
-    "tools/_paths.py:20",
-    "tools/image/qi21_ref.py:37",
-    "tools/image/qi21_vit_ref.py:23"
-   ]
-  },
   "GPU_FAULT_TEST": {
    "reads": [
     "src/core/watchdog.cpp:760"
