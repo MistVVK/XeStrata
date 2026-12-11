@@ -506,14 +506,12 @@ inline MadgRawUnit<G, KBITS> fetch_madg_unit(const uint32_t* w_u32, uint32_t nkb
 }
 
 template<int G, int KBITS>
-inline void decode_madg_unit_i8(const DevCtx& c, uint32_t rt, uint32_t kb, uint32_t lane,
-                                uint32_t (&w)[16]) noexcept {
+inline void decode_madg_raw_i8(const MadgRawUnit<G, KBITS>& raw, const DevCtx& c, uint32_t (&w)[16]) noexcept {
     constexpr int kS = MadgRawUnit<G, KBITS>::kS;
     constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
     constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
     constexpr uint32_t kStMask = 0xFFFu;
 
-    const MadgRawUnit<G, KBITS> raw = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, lane, true);
     uint32_t st[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
     for (int p = 0; p < kPrev; ++p) {
@@ -545,6 +543,13 @@ inline void decode_madg_unit_i8(const DevCtx& c, uint32_t rt, uint32_t kb, uint3
             w[s * G + j] = pack4_i8(v[0], v[1], v[2], v[3]);
         }
     }
+}
+
+template<int G, int KBITS>
+inline void decode_madg_unit_i8(const DevCtx& c, uint32_t rt, uint32_t kb, uint32_t lane,
+                                uint32_t (&w)[16]) noexcept {
+    const MadgRawUnit<G, KBITS> raw = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, lane, true);
+    decode_madg_raw_i8<G, KBITS>(raw, c, w);
 }
 
 /// Decode all 16 rows x 4 columns for ScalarTable or Zero unit.

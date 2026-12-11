@@ -1761,23 +1761,23 @@
   },
   "MOE_DIRECT_MULTI": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10232"
+    "src/kernels/xe/iqr_moe.cpp:10547"
    ]
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10206"
+    "src/kernels/xe/iqr_moe.cpp:10521"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10226"
+    "src/kernels/xe/iqr_moe.cpp:10541"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:10221",
+    "src/kernels/xe/iqr_moe.cpp:10536",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
@@ -1797,6 +1797,11 @@
   "MOE_TOPK_PREFILL": {
    "reads": [
     "include/strata/program/shared_options.hpp:261"
+   ]
+  },
+  "MOE_WM_GU_BM128": {
+   "reads": [
+    "src/kernels/xe/iqr_moe.cpp:10864"
    ]
   },
   "MOSS_EDIT": {

@@ -901,8 +901,12 @@ struct IqrGemvMadKernel {
                 }
 
                 float cf_val = 1.0f;
+                float ws_lane = 1.0f;
                 if constexpr (SC == static_cast<int>(ScaleKind::RowF32)) {
                     cf_val = eval_fold_scale<SC>(c_use, row0, kb);
+                } else {
+                    ws_lane = eval_fold_scale<SC>(c_use, row0 + static_cast<uint32_t>(lane & 15), kb);
+                    if constexpr (MT == 1) ws_lane *= as[0];
                 }
                 float sc_m[MT];
 #pragma unroll
@@ -941,7 +945,7 @@ struct IqrGemvMadKernel {
                         }
                         const float ws = (SC == static_cast<int>(ScaleKind::RowF32))
                                              ? 1.0f
-                                             : eval_fold_scale<SC>(c_use, row0 + static_cast<uint32_t>(r_loc), kb);
+                                             : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
 #pragma unroll
                         for (int m = 0; m < MT; ++m) {
                             if (MT == 1 || m < m_cnt) {
@@ -950,8 +954,9 @@ struct IqrGemvMadKernel {
                                 for (int e = 0; e < 4; ++e) {
                                     d = xe::dp4a(static_cast<int>(h[e]), static_cast<int>(xs_rep[m][e]), d);
                                 }
-                                const float scale_q =
-                                    (SC == static_cast<int>(ScaleKind::RowF32)) ? sc_m[m] : (ws * as[m]);
+                                const float scale_q = (SC == static_cast<int>(ScaleKind::RowF32))
+                                                          ? sc_m[m]
+                                                          : ((MT == 1) ? ws : (ws * as[m]));
                                 acc[r_loc][m] = sycl::fma(static_cast<float>(d), scale_q, acc[r_loc][m]);
                             }
                         }
@@ -1104,11 +1109,12 @@ struct IqrGemvLutKernel {
                                     static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(lane) * 4u;
                 const int xv = *reinterpret_cast<const int*>(xq + xoff);
                 const float as = xs[static_cast<size_t>(m) * static_cast<size_t>(c.nkb) + static_cast<size_t>(kb)];
+                const float ws_lane = eval_fold_scale<SC>(c, row0 + static_cast<uint32_t>(lane & 15), kb) * as;
 #pragma unroll
                 for (int q = 0; q < 16; ++q) {
                     const int d = xe::dp4a(static_cast<int>(w[q]), xv, 0);
-                    const float ws = eval_fold_scale<SC>(c, row0 + static_cast<uint32_t>(q), kb);
-                    acc[q] = sycl::fma(static_cast<float>(d), ws * as, acc[q]);
+                    const float ws_as = sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(q));
+                    acc[q] = sycl::fma(static_cast<float>(d), ws_as, acc[q]);
                 }
             }
             const float rv = reduce16_rows<32>(sg, lane, acc);
@@ -1202,8 +1208,12 @@ struct IqrGemvMadgKernel {
                                 : 0.0f;
                 }
                 float cf_val = 1.0f;
+                float ws_lane = 1.0f;
                 if constexpr (SC == static_cast<int>(ScaleKind::RowF32)) {
                     cf_val = eval_fold_scale<SC>(c, row0, kb);
+                } else {
+                    ws_lane = eval_fold_scale<SC>(c, row0 + static_cast<uint32_t>(lane & 15), kb);
+                    if constexpr (MT == 1) ws_lane *= as[0];
                 }
                 float sc_m[MT];
 #pragma unroll
@@ -1257,7 +1267,7 @@ struct IqrGemvMadgKernel {
                             }
                             const float ws = (SC == static_cast<int>(ScaleKind::RowF32))
                                                  ? 1.0f
-                                                 : eval_fold_scale<SC>(c, row0 + static_cast<uint32_t>(r_loc), kb);
+                                                 : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
 #pragma unroll
                             for (int m = 0; m < MT; ++m) {
                                 if (MT == 1 || m < m_cnt) {
@@ -1266,8 +1276,9 @@ struct IqrGemvMadgKernel {
                                     for (int e = 0; e < 4; ++e) {
                                         d = xe::dp4a(static_cast<int>(h[e]), static_cast<int>(xs_rep[m][e]), d);
                                     }
-                                    const float scale_q =
-                                        (SC == static_cast<int>(ScaleKind::RowF32)) ? sc_m[m] : (ws * as[m]);
+                                    const float scale_q = (SC == static_cast<int>(ScaleKind::RowF32))
+                                                              ? sc_m[m]
+                                                              : ((MT == 1) ? ws : (ws * as[m]));
                                     acc[r_loc][m] = sycl::fma(static_cast<float>(d), scale_q, acc[r_loc][m]);
                                 }
                             }
