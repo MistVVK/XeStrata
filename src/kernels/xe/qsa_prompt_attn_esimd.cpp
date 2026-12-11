@@ -549,7 +549,7 @@ template <bool FAST, int PL, int I4R_BITS = 0, bool PRE_EXP = false>
 
 // Head-major 16-bit u8+u8 (2-byte-plane) P.V step: S_OFF holds [4 st][16 heads][32 cells] FP16 probabilities, so each
 // head is quantized in one SIMD32 pass with contiguous 32-byte hi/lo extracts into DPAS A tiles (replacing split_lv).
-template <bool FAST, int I4R_BITS>
+template <bool FAST, int I4R_BITS, bool ONE_PLANE = false>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_hmajor_u8_step(const Args& a, simd<float, 1024>& O,
                                                                    uint32_t s_st_off, const simd<float, 32>& vf,
                                                                    const simd<int, 32>& rowsV, int t) {
@@ -562,26 +562,34 @@ template <bool FAST, int I4R_BITS>
         }
     }
     simd<float, 16> osv;
-    simd<uint8_t, 256> aq_hi[2], aq_lo[2];
+    simd<uint8_t, 256> aq_hi[2];
+    [[maybe_unused]] simd<uint8_t, 256> aq_lo[2];
 #pragma unroll
     for (int h = 0; h < 16; ++h) {
         const simd<float, 32> p32 = slm_block_load<sycl::half, 32>(s_st_off + (uint32_t) h * 64u);
         const simd<float, 32> ph = p32 * vf;
         const float pm = hmax<float>(ph);
-        const float pinv = pm > 0.0f ? (65280.0f / pm) : 0.0f;
-        osv[h] = pm * (1.0f / 65280.0f);
-        simd<uint32_t, 32> q32 = rnde<float>(ph * pinv);
-        simd<uint16_t, 32> q16 = q32;
-        auto qb = q16.template bit_cast_view<uint8_t>();
         const int half = h >> 3;
         const int row = h & 7;
-        aq_hi[half].template select<32, 1>(row * 32) = qb.template select<32, 2>(1);
-        aq_lo[half].template select<32, 1>(row * 32) = qb.template select<32, 2>(0);
+        if constexpr (ONE_PLANE) {
+            const float pinv = pm > 0.0f ? (255.0f / pm) : 0.0f;
+            osv[h] = pm * (1.0f / 255.0f);
+            simd<uint32_t, 32> q32 = rnde<float>(ph * pinv);
+            aq_hi[half].template select<32, 1>(row * 32) = simd<uint8_t, 32>(q32);
+        } else {
+            const float pinv = pm > 0.0f ? (65280.0f / pm) : 0.0f;
+            osv[h] = pm * (1.0f / 65280.0f);
+            simd<uint32_t, 32> q32 = rnde<float>(ph * pinv);
+            simd<uint16_t, 32> q16 = q32;
+            auto qb = q16.template bit_cast_view<uint8_t>();
+            aq_hi[half].template select<32, 1>(row * 32) = qb.template select<32, 2>(1);
+            aq_lo[half].template select<32, 1>(row * 32) = qb.template select<32, 2>(0);
+        }
     }
     auto ahi0 = aq_hi[0].template bit_cast_view<int>();
     auto ahi1 = aq_hi[1].template bit_cast_view<int>();
-    auto alo0 = aq_lo[0].template bit_cast_view<int>();
-    auto alo1 = aq_lo[1].template bit_cast_view<int>();
+    [[maybe_unused]] auto alo0 = aq_lo[0].template bit_cast_view<int>();
+    [[maybe_unused]] auto alo1 = aq_lo[1].template bit_cast_view<int>();
 
     simd<int, 512> vt;
     v_tile<FAST, I4R_BITS>(a, rowsV, t, vt);
@@ -593,9 +601,15 @@ template <bool FAST, int I4R_BITS>
             B.template select<16, 1>(16 * k4) = vt.template select<16, 1>(64 * k4 + 16 * nt);
         simd<int, 128> z = 0;
         const simd<int, 128> d00 = dpas8_s8_u8(z, B, ahi0), d10 = dpas8_s8_u8(z, B, ahi1);
-        const simd<int, 128> d01 = dpas8_s8_u8(z, B, alo0), d11 = dpas8_s8_u8(z, B, alo1);
-        simd<float, 128> f0 = simd<int, 128>((d00 << 8) + d01);
-        simd<float, 128> f1 = simd<int, 128>((d10 << 8) + d11);
+        simd<float, 128> f0, f1;
+        if constexpr (ONE_PLANE) {
+            f0 = d00;
+            f1 = d10;
+        } else {
+            const simd<int, 128> d01 = dpas8_s8_u8(z, B, alo0), d11 = dpas8_s8_u8(z, B, alo1);
+            f0 = simd<int, 128>((d00 << 8) + d01);
+            f1 = simd<int, 128>((d10 << 8) + d11);
+        }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const float s0 = osv[i], s1 = osv[8 + i];
@@ -658,7 +672,8 @@ struct EsimdAttn {
         const simd<uint32_t, 16> lane16(0, 1);
         simd<float, 16> sqv = 0.0f;   // lane h: the head's scale (largest |q| / 127)
         {
-            simd<int, 128> bq[QL][2];   // [level][step 2t, 2t + 1]
+            constexpr int QL_ARR = QL < 2 ? 2 : QL;
+            simd<int, 128> bq[QL_ARR][2];   // [level][step 2t, 2t + 1]
 #pragma unroll
             for (int l = 0; l < QL; ++l) { bq[l][0] = 0; bq[l][1] = 0; }
 #pragma unroll
@@ -880,7 +895,8 @@ struct EsimdUnionAttn {
         const simd<uint32_t, 16> lane16(0, 1);
         simd<float, 16> sqv = 0.0f;
         {
-            simd<int, 128> bq[QL][2];
+            constexpr int QL_ARR = QL < 2 ? 2 : QL;
+            simd<int, 128> bq[QL_ARR][2];
 #pragma unroll
             for (int l = 0; l < QL; ++l) { bq[l][0] = 0; bq[l][1] = 0; }
             {
@@ -1094,19 +1110,20 @@ template <int QL, int PL, int I4R_BITS, int GH, int QG, int EPI = 0>
 struct EsimdGqaUnionAttn {
     static_assert(GH * QG <= 16, "packed query*head rows fit one 16-lane DPAS tile");
     static constexpr int ACTIVE = GH * QG;
-    // Fast 16-bit 2-byte-plane mode (QL=2, PL=2): exact 16-bit s8+u8 Q.K + head-major FP16 S_OFF + 16-bit u8+u8 P.V.
-    // Cuts SLM from 21,504 B (6 WGs/Xe-core) to 13,312 B (8 WGs/Xe-core = 100% 256-GRF occupancy on Xe2) and removes
-    // split_lv + S_OFF score round-trip while keeping <= 1e-4 relative accuracy vs FP64.
+    // Fast 1-plane (QL=1, PL=1, default for 4/6-bit rotated KV) and 2-plane (QL=2, PL=2) modes share the head-major
+    // FP16 S_OFF + register sacc_reg layout; FAST_1P halves Q.K and P.V DPAS instructions while staying <= 2e-5 KL on i4r/i6r.
+    static constexpr bool FAST_1P = (QL == 1 && PL == 1);
     static constexpr bool FAST_2P = (QL == 2 && PL == 2);
+    static constexpr bool FAST_REG = (FAST_1P || FAST_2P);
     static constexpr uint32_t S_OFF = 8u * (uint32_t) QL * 512u;
-    static constexpr uint32_t S_BYTES = FAST_2P ? ((uint32_t) SS * 32u) : ((uint32_t) SS * 64u);
+    static constexpr uint32_t S_BYTES = FAST_REG ? ((uint32_t) SS * 32u) : ((uint32_t) SS * 64u);
     static constexpr uint32_t M_OFF = S_OFF + S_BYTES;
     static constexpr uint32_t L_OFF = M_OFF + (uint32_t) NTH * 64u;
     // Pack physical KV row index (bits 0..29), !okK (bit 31), and per-thread contig4 fastv flag (bit 30 of lane 0)
-    // into R_OFF (SLM_BYTES = 13,312 B in FAST_2P, 21,504 B in 3-level fallback).
+    // into R_OFF (SLM_BYTES = 9,216 B in FAST_1P, 13,312 B in FAST_2P, 21,504 B in 3-level fallback).
     static constexpr uint32_t R_OFF = L_OFF + (uint32_t) NTH * 64u;
     static constexpr uint32_t SLM_BYTES = R_OFF + (uint32_t) SS * 4u;
-    static constexpr float COEF0Q = FAST_2P ? 256.0f : (QL == 2 ? 254.0f : 64516.0f);
+    static constexpr float COEF0Q = FAST_1P ? 1.0f : (FAST_2P ? 256.0f : (QL == 2 ? 254.0f : 64516.0f));
     static constexpr float M_FLOOR = -1.0e30f;
     Args a;
 
@@ -1128,7 +1145,8 @@ struct EsimdGqaUnionAttn {
         for (int hh = 0; hh < 16; ++hh) qshift[hh] = hh < ACTIVE ? (uint32_t) (hh / GH) : 31u;
         simd<float, 16> sqv = 0.0f;
         {
-            simd<int, 128> bq[QL][2];
+            constexpr int QL_ARR = QL < 2 ? 2 : QL;
+            simd<int, 128> bq[QL_ARR][2];
 #pragma unroll
             for (int l = 0; l < QL; ++l) { bq[l][0] = 0; bq[l][1] = 0; }
 #pragma unroll
@@ -1146,7 +1164,13 @@ struct EsimdGqaUnionAttn {
                 const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
                 sqv.merge(simd<float, 16>(amax * (1.0f / 127.0f)), lane16 == (uint32_t) hh);
                 simd<float, 64> mine = (t == 0) ? r0 : ((t == 1) ? r1 : ((t == 2) ? r2 : r3));
-                if constexpr (FAST_2P) {
+                if constexpr (FAST_1P) {
+                    simd<int32_t, 64> q32 = rnde<float>(mine * inv);
+                    simd<int8_t, 64> q8 = q32;
+                    simd<int, 16> qd = q8.template bit_cast_view<int>();
+                    bq[0][0].template select<8, 16>(hh) = qd.template select<8, 1>(0);
+                    bq[0][1].template select<8, 16>(hh) = qd.template select<8, 1>(8);
+                } else if constexpr (FAST_2P) {
                     simd<int16_t, 64> q16 = rnde<float>(mine * (inv * 256.0f));
                     auto qb = q16.template bit_cast_view<uint8_t>();
                     simd<uint8_t, 64> lo = qb.template select<64, 2>(0);
@@ -1222,7 +1246,7 @@ struct EsimdGqaUnionAttn {
             slm_block_store<uint32_t, 32>(R_OFF + (uint32_t) t * 128u, rpack);
 
             simd<float, 16> mx_loc = -INFINITY;
-            simd<float, 128> sacc_reg[FAST_2P ? 4 : 1];
+            simd<float, 128> sacc_reg[FAST_REG ? 4 : 1];
 #pragma unroll
             for (int tl = 0; tl < 4; ++tl) {
                 const simd<int, 8> r8 = rowsK.template select<8, 1>(8 * tl);
@@ -1239,7 +1263,8 @@ struct EsimdGqaUnionAttn {
                         ksf[jj] = 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
                         kall.template select<64, 1>(64 * jj) = unpack_i4r_256<I4R_BITS>(rp);
                     }
-                    simd<int, 128> acc[QL];
+                    constexpr int QL_ARR = QL < 2 ? 2 : QL;
+                    simd<int, 128> acc[QL_ARR];
 #pragma unroll
                     for (int lv = 0; lv < QL; ++lv) acc[lv] = 0;
 #pragma unroll
@@ -1248,7 +1273,10 @@ struct EsimdGqaUnionAttn {
 #pragma unroll
                         for (int jj = 0; jj < 8; ++jj)
                             A.template select<8, 1>(8 * jj) = kall.template select<8, 1>(64 * jj + 8 * s);
-                        if constexpr (FAST_2P) {
+                        if constexpr (FAST_1P) {
+                            const simd<int, 128> bq0 = slm_block_load<int, 128>(QT_OFF + (uint32_t) s * 512u);
+                            acc[0] = dpas8(acc[0], bq0, A);
+                        } else if constexpr (FAST_2P) {
                             const simd<int, 128> bq0 = slm_block_load<int, 128>(QT_OFF + (uint32_t) (s * 2 + 0) * 512u);
                             const simd<int, 128> bq1 = slm_block_load<int, 128>(QT_OFF + (uint32_t) (s * 2 + 1) * 512u);
                             acc[0] = dpas8(acc[0], bq0, A);
@@ -1262,7 +1290,9 @@ struct EsimdGqaUnionAttn {
                         }
                     }
                     simd<float, 128> tf;
-                    if constexpr (FAST_2P) {
+                    if constexpr (FAST_1P) {
+                        tf = acc[0];
+                    } else if constexpr (FAST_2P) {
                         tf = simd<int, 128>((acc[0] << 8) + acc[1]);
                     } else if constexpr (QL == 2) {
                         simd<int, 128> ti = acc[0] * 254 + acc[1];
@@ -1346,7 +1376,11 @@ struct EsimdGqaUnionAttn {
                         }
                         const simd<int, 128> z = 0;
                         simd<float, 128> tf;
-                        if constexpr (FAST_2P) {
+                        if constexpr (FAST_1P) {
+                            const simd<int, 128> bq00 = slm_block_load<int, 128>(QT_OFF + (uint32_t) (2 * g) * 512u);
+                            const simd<int, 128> bq10 = slm_block_load<int, 128>(QT_OFF + (uint32_t) (2 * g + 1) * 512u);
+                            tf = dpas8(dpas8(z, bq00, A0), bq10, A1);
+                        } else if constexpr (FAST_2P) {
                             const simd<int, 128> bq00 =
                                 slm_block_load<int, 128>(QT_OFF + (uint32_t) ((2 * g) * 2 + 0) * 512u);
                             const simd<int, 128> bq10 =
@@ -1404,7 +1438,7 @@ struct EsimdGqaUnionAttn {
                         sacc.template select<16, 1>(16 * jj) = row;
                     }
                 }
-                if constexpr (FAST_2P) sacc_reg[tl] = sacc;
+                if constexpr (FAST_REG) sacc_reg[tl] = sacc;
                 else slm_block_store<float, 128>(dst, sacc);
             }
             slm_block_store<float, 16>(M_OFF + (uint32_t) t * 64u, mx_loc);
@@ -1431,7 +1465,7 @@ struct EsimdGqaUnionAttn {
             }
             // Each thread converts its own 32 cells from scores to p = exp2(s - m_new) once (4x fewer exp2 ops).
             simd<float, 16> lsum_loc = 0.0f;
-            if constexpr (FAST_2P) {
+            if constexpr (FAST_REG) {
                 simd<float, 128> m128;
 #pragma unroll
                 for (int jj = 0; jj < 8; ++jj) m128.template select<16, 1>(16 * jj) = m_new;
@@ -1491,14 +1525,14 @@ struct EsimdGqaUnionAttn {
                     vf = vh;
                 }
                 vf.merge(simd<float, 32>(0.0f), !okV);
-                if constexpr (FAST_2P) {
+                if constexpr (FAST_REG) {
                     const uint32_t s_st_off = S_OFF + (uint32_t) st * 1024u;
                     if constexpr (I4R_BITS > 0) {
-                        pv_hmajor_u8_step<false, I4R_BITS>(a, O, s_st_off, vf, rowsV, t);
+                        pv_hmajor_u8_step<false, I4R_BITS, FAST_1P>(a, O, s_st_off, vf, rowsV, t);
                     } else {
                         const bool fastv = (rpack[0] & 0x40000000u) != 0u;
-                        if (fastv) pv_hmajor_u8_step<true, 0>(a, O, s_st_off, vf, rowsV, t);
-                        else pv_hmajor_u8_step<false, 0>(a, O, s_st_off, vf, rowsV, t);
+                        if (fastv) pv_hmajor_u8_step<true, 0, FAST_1P>(a, O, s_st_off, vf, rowsV, t);
+                        else pv_hmajor_u8_step<false, 0, FAST_1P>(a, O, s_st_off, vf, rowsV, t);
                     }
                 } else if constexpr (I4R_BITS > 0) {
                     pv_step<false, PL, I4R_BITS, true>(a, O, lsum_unused, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
@@ -4979,6 +5013,14 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
                                  int g_heads, int64_t page_size, float* attn, int64_t n_q, sycl::event& e,
                                  const QsaAttnEpilogue* epilogue) {
     if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
+    static const int qsa_planes_env = [] {
+        const char* v = strata::env_get("QSA_PLANES");
+        if (v != nullptr) {
+            const long p = std::strtol(v, nullptr, 10);
+            if (p >= 1 && p <= 3) return (int) p;
+        }
+        return 0;
+    }();
     static const int gqa_pl = [] {
         const char* v = strata::env_get("QSA_GQA_PL");
         return (v != nullptr && std::strtol(v, nullptr, 10) == 3) ? 3 : 2;
@@ -4987,18 +5029,6 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
         const char* v = strata::env_get("QSA_GQA_QL");
         return (v != nullptr && std::strtol(v, nullptr, 10) == 3) ? 3 : 2;
     }();
-    const bool fast_2p = (gqa_ql == 2 && gqa_pl == 2);
-    const sycl::device dev = q.get_device();
-    const bool use_xe1 = !int8_dpas16(dev) && int8_dpas8(dev);
-    const size_t need_slm =
-        use_xe1 ? (fast_2p ? EsimdGqaUnionAttnXe1<2, 2, 0, 4, 4>::SLM_BYTES
-                           : EsimdGqaUnionAttnXe1<3, 3, 6, 4, 4>::SLM_BYTES)
-                : (fast_2p ? EsimdGqaUnionAttn<2, 2, 0, 4, 4>::SLM_BYTES
-                           : EsimdGqaUnionAttn<3, 3, 6, 4, 4>::SLM_BYTES);
-    if ((g_heads != 4 && g_heads != 6 && g_heads != 8) || n_q <= 0 || page_size <= 0 ||
-        (page_size & (page_size - 1)) != 0 ||
-        dev.get_info<sycl::info::device::local_mem_size>() < need_slm)
-        return false;
     const int i4r_bits = pools.k_i4r != nullptr ? pools.i4r_bits : 0;
     if (i4r_bits != 0) {
         if (pools.v_i4r == nullptr || (i4r_bits != 4 && i4r_bits != 6)) return false;
@@ -5006,9 +5036,24 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
                pools.v_q4 != nullptr) {
         return false;
     }
+    const sycl::device dev = q.get_device();
+    const bool use_xe1 = !int8_dpas16(dev) && int8_dpas8(dev);
+    const int eff_planes = qsa_planes_env > 0 ? qsa_planes_env : ((gqa_ql == 3 || gqa_pl == 3) ? 3 : (i4r_bits > 0 ? 1 : 2));
+    const bool fast_1p = (!use_xe1 && eff_planes == 1);
+    const bool fast_2p = (!fast_1p && (eff_planes == 2 || (use_xe1 && eff_planes == 1)) && gqa_ql == 2 && gqa_pl == 2);
+    const size_t need_slm =
+        use_xe1 ? (fast_2p ? EsimdGqaUnionAttnXe1<2, 2, 0, 4, 4>::SLM_BYTES
+                           : EsimdGqaUnionAttnXe1<3, 3, 6, 4, 4>::SLM_BYTES)
+                : (fast_1p ? EsimdGqaUnionAttn<1, 1, 0, 4, 4>::SLM_BYTES
+                           : (fast_2p ? EsimdGqaUnionAttn<2, 2, 0, 4, 4>::SLM_BYTES
+                                      : EsimdGqaUnionAttn<3, 3, 6, 4, 4>::SLM_BYTES));
+    if ((g_heads != 4 && g_heads != 6 && g_heads != 8) || n_q <= 0 || page_size <= 0 ||
+        (page_size & (page_size - 1)) != 0 ||
+        dev.get_info<sycl::info::device::local_mem_size>() < need_slm)
+        return false;
     int epi_mode = 0;
     int epi_flags = 0;
-    if (epilogue != nullptr && fast_2p && i4r_bits == 0 && epilogue->q_gate != nullptr &&
+    if (epilogue != nullptr && (fast_1p || fast_2p) && i4r_bits == 0 && epilogue->q_gate != nullptr &&
         ((reinterpret_cast<uintptr_t>(epilogue->q_gate) & 15u) == 0u)) {
         if (epilogue->out_xq != nullptr && epilogue->out_xs != nullptr &&
             ((reinterpret_cast<uintptr_t>(epilogue->out_xq) & 31u) == 0u)) {
@@ -5059,6 +5104,12 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
                       : i4r_bits == 4 ? launch_gqa_union_xe1<3, 3, 4, GH, QG>(q, a, ng)
                                       : launch_gqa_union_xe1<3, 3, 0, GH, QG>(q, a, ng);
                 }
+            } else if (fast_1p) {
+                if (epi_mode == 2) e = launch_gqa_union<1, 1, 0, GH, QG, 2>(q, a, ng);
+                else if (epi_mode == 1) e = launch_gqa_union<1, 1, 0, GH, QG, 1>(q, a, ng);
+                else e = i4r_bits == 6 ? launch_gqa_union<1, 1, 6, GH, QG, 0>(q, a, ng)
+                       : i4r_bits == 4 ? launch_gqa_union<1, 1, 4, GH, QG, 0>(q, a, ng)
+                                       : launch_gqa_union<1, 1, 0, GH, QG, 0>(q, a, ng);
             } else if (fast_2p) {
                 if (epi_mode == 2) e = launch_gqa_union<2, 2, 0, GH, QG, 2>(q, a, ng);
                 else if (epi_mode == 1) e = launch_gqa_union<2, 2, 0, GH, QG, 1>(q, a, ng);

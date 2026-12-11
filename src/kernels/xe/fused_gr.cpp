@@ -2657,6 +2657,144 @@ void launch_fused_gr_down_silu_xe1(sycl::queue& q, const uint16_t* xn16, const u
     if (!stream) core::Runtime::get().wait(ev, "fused_gr_down_silu_xe1");
 }
 
+// Model-agnostic 3-stage cp.async + mma.sync BF16 fused HC down+silu kernel for NVIDIA SM80+ (BM=128, BN=64, BK=32,
+// 8 warps = 256 threads, 36 KiB SMEM, 0 bank conflicts, zero-SMEM epilogue). Works for any D % 32 == 0, LR % 64 == 0.
+struct FusedGrDownSiluNvKernel {
+    static constexpr int BM = 128;
+    static constexpr int BN = 64;
+    static constexpr int BK = 32;
+    static constexpr int WG = 256;
+    static constexpr int kStages = 3;
+    static constexpr int kRowBytes = BK * 2;                                      // 64 B
+    static constexpr int kSaBytes = BM * kRowBytes;                               // 8192 B
+    static constexpr int kSbBytes = BN * kRowBytes;                               // 4096 B
+    static constexpr int kStageBytes = kSaBytes + kSbBytes;                       // 12288 B
+    static constexpr size_t kSmemBytes = (size_t) kStages * (size_t) kStageBytes; // 36864 B <= 48 KiB
+    static constexpr size_t kSmemV4 = kSmemBytes / 16u;
+
+    const uint16_t* xn16;
+    const uint16_t* w_down;
+    uint16_t* lo16;
+    int64_t T;
+    int64_t D;
+    int64_t LR;
+    sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
+
+    [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<2> it) const {
+#if STRATA_NV_MMA
+        const auto grp = it.get_group();
+        const int64_t t0 = (int64_t) it.get_group(0) * BM;
+        const int64_t n0 = (int64_t) it.get_group(1) * BN;
+        const int lid = (int) it.get_local_id(1);
+        const int warp = lid >> 5;
+        const int lane = lid & 31;
+        const int wm = warp >> 1;  // 0..3 (32 tokens/warp)
+        const int wn = warp & 1;   // 0..1 (32 cols/warp)
+        const int l_row = lane & 15;
+        const int l_hi = lane >> 4;
+        const int gi = lane >> 2;
+        const int tig = lane & 3;
+
+        auto* base_u8 = reinterpret_cast<uint8_t*>(
+            smem.template get_multi_ptr<sycl::access::decorated::no>().get());
+
+        const int ld_r = lid >> 2;  // 0..63
+        const int ld_c16 = lid & 3;
+        const int ld_sw = ld_c16 ^ (ld_r & 3);
+        const int64_t ld_tok0 = t0 + ld_r;
+        const int64_t ld_tok1 = t0 + ld_r + 64;
+        const bool a0_ok = ld_tok0 < T;
+        const bool a1_ok = ld_tok1 < T;
+
+        auto issue_stage = [&](int64_t step, int stage) {
+            const int64_t k0 = step * BK + (int64_t) ld_c16 * 8;
+            uint8_t* st = base_u8 + (size_t) stage * kStageBytes;
+            uint8_t* sA = st;
+            uint8_t* sB = st + kSaBytes;
+            xe::nv::cp_async_cg(sA + (size_t) (ld_r * kRowBytes + ld_sw * 16),
+                                a0_ok ? (xn16 + ld_tok0 * D + k0) : xn16, a0_ok);
+            xe::nv::cp_async_cg(sA + (size_t) ((ld_r + 64) * kRowBytes + ld_sw * 16),
+                                a1_ok ? (xn16 + ld_tok1 * D + k0) : xn16, a1_ok);
+            xe::nv::cp_async_cg(sB + (size_t) (ld_r * kRowBytes + ld_sw * 16),
+                                w_down + (n0 + ld_r) * D + k0, true);
+            xe::nv::cp_async_commit();
+        };
+
+        float acc[2][4][4] = {};
+        const int64_t n_steps = D / BK;
+        const int preload = (n_steps < kStages - 1) ? (int) n_steps : (kStages - 1);
+        for (int s = 0; s < preload; ++s) issue_stage(s, s);
+
+        for (int64_t step = 0; step < n_steps; ++step) {
+            const int cur = (int) (step % kStages);
+            if (step + (kStages - 1) < n_steps) {
+                issue_stage(step + (kStages - 1), (int) ((step + (kStages - 1)) % kStages));
+                xe::nv::cp_async_wait<kStages - 1>();
+            } else if (step + 1 < n_steps) {
+                xe::nv::cp_async_wait<1>();
+            } else {
+                xe::nv::cp_async_wait<0>();
+            }
+            sycl::group_barrier(grp);
+
+            const uint8_t* st = base_u8 + (size_t) cur * kStageBytes;
+            const uint8_t* sA = st;
+            const uint8_t* sB = st + kSaBytes;
+
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const int col_c = kk * 2 + l_hi;
+                uint32_t af[2][4];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int ar = wm * 32 + mt * 16 + l_row;
+                    const int sw = col_c ^ (ar & 3);
+                    xe::nv::ldsm4(af[mt], xe::nv::smem_addr(sA + (size_t) (ar * kRowBytes + sw * 16)));
+                }
+#pragma unroll
+                for (int nb = 0; nb < 2; ++nb) {
+                    const int br = wn * 32 + nb * 16 + l_row;
+                    const int sw = col_c ^ (br & 3);
+                    uint32_t bf[4];
+                    xe::nv::ldsm4(bf, xe::nv::smem_addr(sB + (size_t) (br * kRowBytes + sw * 16)));
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        xe::nv::mma_f16<true>(acc[mt][nb * 2 + 0], af[mt], bf[0], bf[2]);
+                        xe::nv::mma_f16<true>(acc[mt][nb * 2 + 1], af[mt], bf[1], bf[3]);
+                    }
+                }
+            }
+            if (step + 1 < n_steps) sycl::group_barrier(grp);
+        }
+
+        constexpr float kInvHc = 1.0f / (float) HC;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int64_t r0 = t0 + static_cast<int64_t>(wm) * 32 + static_cast<int64_t>(mt) * 16 + gi;
+            const int64_t r1 = r0 + 8;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int64_t col0 =
+                    n0 + static_cast<int64_t>(wn) * 32 + static_cast<int64_t>(nt) * 8 + static_cast<int64_t>(tig) * 2;
+                auto store_pair = [&](int64_t row, int off) {
+                    if (row >= T) return;
+                    const float x0 = acc[mt][nt][off + 0] * kInvHc;
+                    const float x1 = acc[mt][nt][off + 1] * kInvHc;
+                    const uint16_t h0 = bf16_from_f32(x0 * sigmoidf_(x0));
+                    const uint16_t h1 = bf16_from_f32(x1 * sigmoidf_(x1));
+                    *reinterpret_cast<uint32_t*>(lo16 + row * LR + col0) = (uint32_t) h0 | ((uint32_t) h1 << 16);
+                };
+                store_pair(r0, 0);
+                store_pair(r1, 2);
+            }
+        }
+#else
+        (void) it;
+#endif
+    }
+};
+
 // ---- Xe1 (SIMD8, 128-GRF, <1 KiB SLM, 0 B spill) SYCL HC norm / write / MoE-combine + next-half RMSNorm + inj ----
 // MODE: 0 = GrNormRsInj (read-only R), 1 = GrWriteNormRsInj (F32 bo), 2 = MoeCombine(F32 Dm, F32 sh),
 //       3 = MoeCombine(BF16 Dm, F32 sh), 4 = MoeCombine(BF16 Dm, BF16 sh), 5 = GrWriteNormRsInj (BF16 bo).
@@ -3002,7 +3140,29 @@ bool fused_gr_down_silu_bf16(const uint16_t* xn16, const uint16_t* w_down, uint1
         return true;
     }
     const sycl::device d = q.get_device();
-    if (detect_bf16_path(d) == 1 &&
+    const int p = detect_bf16_path(d);
+    static const bool down_fuse_on = strata::env_auto("HC_DOWN_FUSE") != 0;
+    const int64_t D = (int64_t) HC * n;
+    if (down_fuse_on && (D % 32 == 0) && (lr % 64 == 0) &&
+        ((reinterpret_cast<uintptr_t>(xn16) | reinterpret_cast<uintptr_t>(w_down)) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(lo16) & 3u) == 0u) {
+        if (p == 2 && d.get_info<sycl::info::device::local_mem_size>() >= FusedGrDownSiluNvKernel::kSmemBytes &&
+            d.get_info<sycl::info::device::max_work_group_size>() >= (size_t) FusedGrDownSiluNvKernel::WG &&
+            fused_gr_nv_mma_built(q)) {
+            using K = FusedGrDownSiluNvKernel;
+            const size_t t_tiles = (size_t) ((T + K::BM - 1) / K::BM);
+            const size_t n_tiles = (size_t) (lr / K::BN);
+            const auto ev_nv = q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem(sycl::range<1>(K::kSmemV4), h);
+                h.parallel_for(sycl::nd_range<2>(sycl::range<2>(t_tiles, n_tiles * (size_t) K::WG),
+                                                 sycl::range<2>(1, (size_t) K::WG)),
+                               K{xn16, w_down, lo16, T, D, lr, smem});
+            });
+            if (!stream) core::Runtime::get().wait(ev_nv, "fused_gr_down_silu_nv");
+            return true;
+        }
+    }
+    if (p == 1 &&
         d.get_info<sycl::info::device::local_mem_size>() >= FusedGrDownSiluXe1Kernel<2560, 320>::kSmemBytes &&
         d.get_info<sycl::info::device::max_work_group_size>() >= (size_t) FusedGrDownSiluXe1Kernel<2560, 320>::WG) {
         if (n == 2560 && lr == 320) {
