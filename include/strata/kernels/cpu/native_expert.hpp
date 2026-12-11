@@ -73,8 +73,10 @@ struct NativeFmt {
 /// way leaves up_type at -1: the gate's).
 inline bool native_mixed_gu(const NativeFmt& f) { return f.has_gate && f.up_type >= 0 && f.up_type != f.gu_type; }
 
-/// Whether this build has the ggml-cpu path.
+/// Whether this build has the native CPU expert kernels.
 bool native_experts_available() noexcept;
+/// Quantize `n` floats (multiple of 32) into Q8_0 blocks (34 B per 32 values).
+void native_quant_q8_0(const float* x, void* dst, int64_t n);
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.  `up_type` (-1: the gate's)
 /// is the up rows' when they differ, which must quantize the activation the same way.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,

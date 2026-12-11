@@ -27,7 +27,6 @@
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/latent_rows.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
-#include "ggml-cpu.h"
 #include "strata/core/latent.hpp"
 
 #include "strata/core/gpu.hpp"
@@ -4810,9 +4809,8 @@ static void latent_cpu_run(ExpertDispatch& d, const int32_t* ids, int64_t n_tok,
         const size_t q8_row = (size_t) (ELL / 32) * 34;
         static thread_local std::vector<uint8_t> hq8;
         hq8.resize(ent_t.size() * q8_row);
-        const auto* tr = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
         for (size_t j = 0; j < ent_t.size(); ++j)
-            tr->from_float(lh.data() + j * (size_t) ELL, hq8.data() + j * q8_row, ELL);
+            native_quant_q8_0(lh.data() + j * (size_t) ELL, hq8.data() + j * q8_row, ELL);
         const uint8_t* const hq8_rows = hq8.data();
         d.pool->run((int) ent_t.size(), [&](int j) {
             const void* act[1] = {hq8_rows + (size_t) j * q8_row};

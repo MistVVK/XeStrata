@@ -1898,19 +1898,21 @@ if(STRATA_ENABLE_XE)
     # it is built but not registered, as in the CUDA build.
     add_executable(iq_parity src/kernels/iq_parity.cpp)
     target_link_libraries(iq_parity PRIVATE strata_kernels)
-    # native_mmvq, the decode's one quantized GEMV entry: every type it takes against ggml's to_float, and the types
-    # it does not take throw (synthetic)
-    add_executable(mmvq_parity src/kernels/mmvq_parity.cpp)
-    target_include_directories(mmvq_parity PRIVATE third_party/main/ggml)
-    target_link_libraries(mmvq_parity PRIVATE strata_kernels strata_kernels_cpu)
-    add_test(NAME mmvq_parity COMMAND mmvq_parity)
-    # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
-    # dp4a), against ggml's dequantizers on synthetic weights (.strata's rows against quant/sk_codecs.cpp's)
-    add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)
-    target_include_directories(iq_mmq_parity PRIVATE third_party/main/ggml)
-    target_link_libraries(iq_mmq_parity PRIVATE strata_kernels strata_kernels_cpu)
-    add_test(NAME iq_mmq_parity COMMAND iq_mmq_parity --selftest)
-    set_tests_properties(iq_mmq_parity PROPERTIES SKIP_RETURN_CODE 77)
+    if(STRATA_GGML_DIR)
+      # native_mmvq, the decode's one quantized GEMV entry: every type it takes against ggml's to_float, and the types
+      # it does not take throw (synthetic); built only when an external ggml tree is given (-DSTRATA_GGML_DIR=...)
+      add_executable(mmvq_parity src/kernels/mmvq_parity.cpp)
+      target_include_directories(mmvq_parity PRIVATE third_party/main/ggml)
+      target_link_libraries(mmvq_parity PRIVATE strata_kernels strata_kernels_cpu ggml-cpu ggml-base)
+      add_test(NAME mmvq_parity COMMAND mmvq_parity)
+      # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
+      # dp4a), against ggml's dequantizers on synthetic weights (.strata's rows against quant/sk_codecs.cpp's)
+      add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)
+      target_include_directories(iq_mmq_parity PRIVATE third_party/main/ggml)
+      target_link_libraries(iq_mmq_parity PRIVATE strata_kernels strata_kernels_cpu ggml-cpu ggml-base)
+      add_test(NAME iq_mmq_parity COMMAND iq_mmq_parity --selftest)
+      set_tests_properties(iq_mmq_parity PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     add_executable(rope_parity src/kernels/rope_parity.cpp)
     target_link_libraries(rope_parity PRIVATE strata_kernels)
     add_test(NAME rope_parity COMMAND rope_parity --selftest)
@@ -2290,51 +2292,36 @@ target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads strata_platform
 
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
-# The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
-# weight means exactly what it means in llama.cpp.  ggml is built static from a llama.cpp checkout: a local one
-# with -DSTRATA_GGML_DIR=..., otherwise the pinned upstream commit (third_party/main/ggml/VERSION.txt).
-set(STRATA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: fetch the pinned commit)")
+# Native CPU experts: self-contained AVX-512 / AVX2 / scalar kernels using only third_party/main/ggml headers
+# (no llama.cpp / ggml-cpu dependency).  Optional -DSTRATA_GGML_DIR=... adds the historical ggml-oracle parity tests.
+set(STRATA_GGML_DIR "" CACHE PATH "optional llama.cpp checkout for ggml-oracle parity tests only (empty: none)")
 if(STRATA_NATIVE_EXPERTS)
-  enable_language(C)
-  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-  set(GGML_STATIC ON CACHE BOOL "" FORCE)
-  set(GGML_CUDA OFF CACHE BOOL "" FORCE)
-  set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-  set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
-  set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  if(STRATA_PORTABLE)
-    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
-    foreach(ggml_isa GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
-      set(${ggml_isa} ON CACHE BOOL "" FORCE)
-    endforeach()
-  else()
-    set(GGML_NATIVE ON CACHE BOOL "" FORCE)
-  endif()
-  if(STRATA_GGML_DIR)
-    add_subdirectory(${STRATA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
-  else()
-    include(FetchContent)
-    FetchContent_Declare(strata_llamacpp
-      GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-      GIT_TAG 3cf03257f219afbe7334045ff7c6a06ac68c627d
-      GIT_SHALLOW FALSE)
-    FetchContent_GetProperties(strata_llamacpp)
-    if(NOT strata_llamacpp_POPULATED)
-      FetchContent_Populate(strata_llamacpp)
+  if(STRATA_GGML_DIR AND STRATA_BUILD_TESTS)
+    enable_language(C)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(GGML_STATIC ON CACHE BOOL "" FORCE)
+    set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+    set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+    set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+    set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    if(STRATA_PORTABLE)
+      set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+      foreach(ggml_isa GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
+        set(${ggml_isa} ON CACHE BOOL "" FORCE)
+      endforeach()
+    else()
+      set(GGML_NATIVE ON CACHE BOOL "" FORCE)
     endif()
-    add_subdirectory(${strata_llamacpp_SOURCE_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
-  endif()
-  # ggml's own C sources, built by clang for the MSVC ABI, redefine static_assert as a macro and use anonymous
-  # structs in unions on purpose (ggml-common.h, ggml-impl.h); clang warns of both there and nowhere else.  ggml's
-  # targets alone, on Windows alone, so XeStrata's files keep the warnings
-  if(WIN32)
-    foreach(ggml_target ggml-base ggml-cpu ggml)
-      if(TARGET ${ggml_target})
-        target_compile_options(${ggml_target} PRIVATE -Wno-keyword-macro -Wno-gnu-anonymous-struct
-                               -Wno-nested-anon-types)
-      endif()
-    endforeach()
+    add_subdirectory(${STRATA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+    if(WIN32)
+      foreach(ggml_target ggml-base ggml-cpu ggml)
+        if(TARGET ${ggml_target})
+          target_compile_options(${ggml_target} PRIVATE -Wno-keyword-macro -Wno-gnu-anonymous-struct
+                                 -Wno-nested-anon-types)
+        endif()
+      endforeach()
+    endif()
   endif()
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
@@ -2355,9 +2342,14 @@ if(STRATA_NATIVE_EXPERTS)
                               PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp
                APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
-  target_link_libraries(strata_kernels_cpu PUBLIC ggml-cpu ggml-base)
   target_compile_definitions(strata_kernels_cpu PUBLIC STRATA_NATIVE_EXPERTS=1)
   if(STRATA_BUILD_TESTS)
+    # the AVX-2 Q2_0 bit-plane kernel (the default; upstream 2467bb68: opt-in) against the plain one
+    add_executable(q2_bitplane_parity src/kernels/cpu/q2_bitplane_parity.cpp)
+    target_link_libraries(q2_bitplane_parity PRIVATE strata_kernels_cpu)
+    add_test(NAME q2_bitplane_parity COMMAND q2_bitplane_parity)
+  endif()
+  if(STRATA_BUILD_TESTS AND STRATA_GGML_DIR)
     # the Q5_1 block dequantizer (a Q5_1 PLE table, upstream #651) against ggml's, synthetic blocks: no model, no GPU
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
     target_link_libraries(dequant_q5_1_test PRIVATE strata_artifact ggml-base)
@@ -2377,32 +2369,34 @@ if(STRATA_NATIVE_EXPERTS)
     # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp: gathered, AVX-VNNI) bit for bit against each other
     # at 1..8 tokens and against ggml-cpu's dot, on random blocks (upstream a7336175, b211ba17); --bench: ms per expert
     add_executable(iq_avx2_parity src/kernels/cpu/iq_avx2_parity.cpp)
-    target_link_libraries(iq_avx2_parity PRIVATE strata_kernels_cpu)
+    target_link_libraries(iq_avx2_parity PRIVATE strata_kernels_cpu ggml-cpu ggml-base)
     add_test(NAME iq_avx2_parity COMMAND iq_avx2_parity)
     # the AVX-2 Q8_K activation quantizer against ggml's, byte for byte (upstream 5208b320; --bench: its time)
     add_executable(q8k_quant_parity src/kernels/cpu/q8k_quant_parity.cpp)
-    target_link_libraries(q8k_quant_parity PRIVATE strata_kernels_cpu)
+    target_link_libraries(q8k_quant_parity PRIVATE strata_kernels_cpu ggml-cpu ggml-base)
     add_test(NAME q8k_quant_parity COMMAND q8k_quant_parity)
-    # the AVX-2 Q2_0 bit-plane kernel (the default; upstream 2467bb68: opt-in) against the plain one
-    add_executable(q2_bitplane_parity src/kernels/cpu/q2_bitplane_parity.cpp)
-    target_link_libraries(q2_bitplane_parity PRIVATE strata_kernels_cpu)
-    add_test(NAME q2_bitplane_parity COMMAND q2_bitplane_parity)
     # --pool-tasks: the batched expert phases cut into any task count, bitwise the default cut (upstream 6b1e303f)
     add_executable(pool_tasks_test src/kernels/cpu/pool_tasks_test.cpp)
-    target_link_libraries(pool_tasks_test PRIVATE strata_kernels_cpu)
+    target_link_libraries(pool_tasks_test PRIVATE strata_kernels_cpu ggml-cpu ggml-base)
     add_test(NAME pool_tasks_test COMMAND pool_tasks_test)
     set_tests_properties(pool_tasks_test PROPERTIES TIMEOUT 180)
   endif()
   if(STRATA_ENABLE_XE AND STRATA_BUILD_TESTS)
+    # the device dequantizers on one real tensor of each type: needs the model's shards, so not in CTest
+    add_executable(dequant_bf16_test src/kernels/dequant_bf16_test.cpp)
+    target_link_libraries(dequant_bf16_test PRIVATE strata_kernels strata_artifact)
+  endif()
+  if(STRATA_ENABLE_XE AND STRATA_BUILD_TESTS AND STRATA_GGML_DIR)
     # one native expert three ways on real GGUF rows (float reference, CPU, GPU): needs shard 1, not in CTest
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE third_party/main/ggml)
-    target_link_libraries(native_expert_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact)
+    target_link_libraries(native_expert_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact
+                                                       ggml-cpu ggml-base)
     # the latent MoE layer (Edge0's D -> A -> U -> combine) on the engine's kernels at both published widths and
     # both D/U formats, against latent_ref.hpp's references (no GPU: skipped; the references alone: latent_ref_test)
     add_executable(latent_parity src/kernels/latent_parity.cpp)
     target_include_directories(latent_parity PRIVATE third_party/main/ggml)
-    target_link_libraries(latent_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact)
+    target_link_libraries(latent_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact ggml-cpu ggml-base)
     add_test(NAME latent_parity COMMAND latent_parity)
     set_tests_properties(latent_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     # the BF16 token embedding (--embd-gguf) gathered and dequantized bit for bit: synthetic, so in CTest
@@ -2459,9 +2453,6 @@ if(STRATA_NATIVE_EXPERTS)
     # a pair native_expert_supported refuses on purpose (IQ4_NL gate/up) is refused, not run
     add_test(NAME native_expert_parity_refuses_iq4_nl_gate COMMAND native_expert_parity --synthetic iq4_nl/q8_0)
     set_tests_properties(native_expert_parity_refuses_iq4_nl_gate PROPERTIES WILL_FAIL TRUE)
-    # the device dequantizers on one real tensor of each type: needs the model's shards, so not in CTest
-    add_executable(dequant_bf16_test src/kernels/dequant_bf16_test.cpp)
-    target_link_libraries(dequant_bf16_test PRIVATE strata_kernels strata_artifact)
   endif()
 endif()
 
@@ -2472,12 +2463,12 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(expert_multi_test PRIVATE strata_kernels_cpu)
   add_test(NAME expert_multi_test COMMAND expert_multi_test)
   set_tests_properties(expert_multi_test PROPERTIES SKIP_RETURN_CODE 77)   # a CPU without the AVX-512 kernel
-  if(STRATA_NATIVE_EXPERTS)
+  if(STRATA_NATIVE_EXPERTS AND STRATA_GGML_DIR)
     # the CPU trellis kernels (tq_cpu.hpp, Gyro; upstream d0a02fe42): AVX2 / AVX-512 vs the scalar kernel bit for bit,
     # plain and with the Hadamard rotation; against ggml-cpu's vec_dot and to_float only on a ggml with the trellis
     # types (agention's fork); `tq_cpu_parity --bench` is the micro-benchmark
     add_executable(tq_cpu_parity src/kernels/cpu/tq_cpu_parity.cpp)
-    target_link_libraries(tq_cpu_parity PRIVATE strata_kernels_cpu)
+    target_link_libraries(tq_cpu_parity PRIVATE strata_kernels_cpu ggml-cpu ggml-base)
     add_test(NAME tq_cpu_parity COMMAND tq_cpu_parity)
     add_test(NAME tq_cpu_parity_avx2 COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_AVX2=1 $<TARGET_FILE:tq_cpu_parity>)
     set_tests_properties(tq_cpu_parity tq_cpu_parity_avx2 PROPERTIES TIMEOUT 300)
@@ -2633,16 +2624,8 @@ foreach(part_cond
   endif()
 endforeach()
 list(JOIN _strata_parts ", " _strata_parts)
-set(_strata_llama_dir "${STRATA_GGML_DIR}")
-if(NOT _strata_llama_dir)
-  set(_strata_llama_dir "${strata_llamacpp_SOURCE_DIR}")
-endif()
 file(STRINGS third_party/main/ggml/VERSION.txt _strata_llama_ver LIMIT_COUNT 1)
 string(REGEX MATCH "^[0-9a-f]+" _strata_llama_ver "${_strata_llama_ver}")
-if(STRATA_GGML_DIR)
-  execute_process(COMMAND git -C ${STRATA_GGML_DIR} rev-parse HEAD OUTPUT_VARIABLE _strata_llama_ver
-                  OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-endif()
 string(REGEX MATCH "tags/([A-Za-z0-9_.-]+)\\.tar\\.gz" _strata_onemath_tag "${_strata_onemath_url}")
 set(_strata_onemath_tag "${CMAKE_MATCH_1}")
 get_filename_component(_strata_llvm_rec "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -2655,8 +2638,7 @@ file(WRITE ${CMAKE_BINARY_DIR}/PARTS.json
 "{
  \"license\": \"${STRATA_LICENSE}\",
  \"parts\": [${_strata_parts}],
- \"llama_cpp\": \"${_strata_llama_ver}\",
- \"llama_cpp_dir\": \"${_strata_llama_dir}\",
+ \"ggml_headers\": \"${_strata_llama_ver}\",
  \"onemath\": \"${_strata_onemath_tag}\",
  \"onemath_dir\": \"${strata_onemath_SOURCE_DIR}\",
  \"intel_llvm\": \"${_strata_llvm_tag}\"
