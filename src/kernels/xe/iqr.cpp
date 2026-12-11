@@ -50,9 +50,13 @@ void finish_launch(void* stream, const sycl::event& e, const char* what) {
 // 1. Fused fwht128 + int8 activation quantization kernels
 // ============================================================================
 
-template<int IN_FMT, int B>
-struct HadQuantV2Kernel {
-    static constexpr int kWg = 128;
+template<int SG, int IN_FMT, int B>
+struct HadQuantV2SgKernel {
+    static constexpr int kWg = 64;
+    static constexpr int kBlk = (B == 0) ? kBlockK : B;
+    static constexpr int kNvTot = kBlk / SG;
+    static constexpr int kNvGrp = kBlockK / SG;
+    static constexpr int kGrps = kBlk / kBlockK;
     const void* x;
     int64_t ldx;
     const float* smooth_inv;
@@ -61,88 +65,77 @@ struct HadQuantV2Kernel {
     float* s;
     int M, K;
     float inv_sqrt_b;
-    sycl::local_accessor<float, 1> smem;
 
-    [[sycl::reqd_work_group_size(kWg)]]
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
     void operator()(sycl::nd_item<1> it) const {
-        constexpr float kInv127 = 1.0f / 127.0f;
-        const auto grp = it.get_group();
-        const int lid = static_cast<int>(it.get_local_id(0));
-        const int64_t gid = static_cast<int64_t>(it.get_group(0));
-        const int ngrp = K / kBlockK;
-
-        auto load_el = [&](int m, int col) -> float {
-            const size_t off = static_cast<size_t>(m) * static_cast<size_t>(ldx) + static_cast<size_t>(col);
-            if constexpr (IN_FMT == 1) {
-                return dev_f32_from_bf16(static_cast<const uint16_t*>(x)[off]);
-            } else if constexpr (IN_FMT == 2) {
-                return static_cast<float>(reinterpret_cast<const sycl::half*>(x)[off]);
-            } else {
-                return static_cast<const float*>(x)[off];
-            }
-        };
-
-        if constexpr (B == 0) {
-            const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(ngrp);
-            if (gid >= total) return;
-            const int m = static_cast<int>(gid / ngrp);
-            const int g = static_cast<int>(gid - static_cast<int64_t>(m) * ngrp);
-            const int col = g * kBlockK + lid;
-            const float val = load_el(m, col);
-            const float amax = sycl::reduce_over_group(grp, sycl::fabs(val), sycl::maximum<float>());
-            const float sx = amax * kInv127;
-            if (lid == 0) {
-                s[static_cast<size_t>(m) * static_cast<size_t>(ngrp) + static_cast<size_t>(g)] =
-                    (sx == 0.0f) ? 0.0f : sx;
-            }
-            const int8_t qv = (sx == 0.0f) ? int8_t{0} : dev_quant_i8(val / sx);
-            q[static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(col)] = qv;
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
         } else {
-            const int nblk = K / B;
+            constexpr float kInv127 = 1.0f / 127.0f;
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) +
+                                static_cast<int64_t>(sg.get_group_linear_id());
+            const int nblk = K / kBlk;
             const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(nblk);
             if (gid >= total) return;
             const int m = static_cast<int>(gid / nblk);
             const int blk = static_cast<int>(gid - static_cast<int64_t>(m) * nblk);
-            const int bbase = blk * B;
-            constexpr int kReps = B / kWg;
+            const int bbase = blk * kBlk;
+
+            auto load_el = [&](int col) -> float {
+                const size_t off = static_cast<size_t>(m) * static_cast<size_t>(ldx) + static_cast<size_t>(col);
+                if constexpr (IN_FMT == 1) {
+                    return dev_f32_from_bf16(static_cast<const uint16_t*>(x)[off]);
+                } else if constexpr (IN_FMT == 2) {
+                    return static_cast<float>(reinterpret_cast<const sycl::half*>(x)[off]);
+                } else {
+                    return static_cast<const float*>(x)[off];
+                }
+            };
+
+            float v[kNvTot];
 #pragma unroll
-            for (int r = 0; r < kReps; ++r) {
-                const int idx = r * kWg + lid;
-                const int col = bbase + idx;
-                float v = load_el(m, col);
-                if (smooth_inv != nullptr) v = v * smooth_inv[col];
-                if (sign_u8 != nullptr) {
-                    const bool neg = ((sign_u8[col >> 3] >> (col & 7)) & 1u) != 0u;
-                    if (neg) v = -v;
+            for (int j = 0; j < kNvTot; ++j) {
+                const int col = bbase + j * SG + lane;
+                float val = load_el(col);
+                if constexpr (B > 0) {
+                    if (smooth_inv != nullptr) val = val * smooth_inv[col];
+                    if (sign_u8 != nullptr) {
+                        const bool neg = ((sign_u8[col >> 3] >> (col & 7)) & 1u) != 0u;
+                        if (neg) val = -val;
+                    }
                 }
-                smem[static_cast<size_t>(idx)] = v;
+                v[j] = val;
             }
-            for (int len = 1; len < B; len <<= 1) {
-                sycl::group_barrier(grp);
-                for (int p = lid; p < B / 2; p += kWg) {
-                    const int i = (p / len) * 2 * len + (p % len);
-                    const size_t i0 = static_cast<size_t>(i);
-                    const size_t i1 = i0 + static_cast<size_t>(len);
-                    const float a = smem[i0];
-                    const float b = smem[i1];
-                    smem[i0] = a + b;
-                    smem[i1] = a - b;
-                }
+            if constexpr (B > 0) {
+                xe::hadamard_sub_group_block<kBlk, SG>(sg, lane, v);
             }
-            sycl::group_barrier(grp);
-            constexpr int kGrps = B / kBlockK;
+            const int ngrp = K / kBlockK;
+            int8_t* qr = q + static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(bbase);
+#pragma unroll
             for (int sg_i = 0; sg_i < kGrps; ++sg_i) {
-                const int off = sg_i * kBlockK + lid;
-                const float val = smem[static_cast<size_t>(off)] * inv_sqrt_b;
-                const float amax = sycl::reduce_over_group(grp, sycl::fabs(val), sycl::maximum<float>());
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kNvGrp; ++j) {
+                    float val = v[sg_i * kNvGrp + j];
+                    if constexpr (B > 0) val *= inv_sqrt_b;
+                    v[sg_i * kNvGrp + j] = val;
+                    amax = sycl::fmax(amax, sycl::fabs(val));
+                }
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
                 const float sx = amax * kInv127;
+                const float inv = (sx == 0.0f) ? 0.0f : (1.0f / sx);
                 const int g = blk * kGrps + sg_i;
-                if (lid == 0) {
+                if (lane == 0) {
                     s[static_cast<size_t>(m) * static_cast<size_t>(ngrp) + static_cast<size_t>(g)] =
                         (sx == 0.0f) ? 0.0f : sx;
                 }
-                const int8_t qv = (sx == 0.0f) ? int8_t{0} : dev_quant_i8(val / sx);
-                q[static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(bbase + off)] = qv;
+#pragma unroll
+                for (int j = 0; j < kNvGrp; ++j) {
+                    qr[sg_i * kBlockK + j * SG + lane] =
+                        (sx == 0.0f) ? int8_t{0} : dev_quant_i8(v[sg_i * kNvGrp + j] * inv);
+                }
             }
         }
     }
@@ -2762,18 +2755,22 @@ void launch_had_quant_v2(const void* x, int64_t ldx, int M, int K, int fwht_bloc
         throw core::DeviceError("iqr::had_quant_act_v2_i8: K not divisible by fwht_block");
     }
     auto& queue = queue_for(stream);
+    const int sg = pick_fwht_sg(queue.get_device());
     const float inv_sqrt_b = (fwht_block > 0) ? (1.0f / std::sqrt(static_cast<float>(fwht_block))) : 1.0f;
-    auto go = [&](auto b_tag) {
+    auto go_sg = [&](auto sg_tag, auto b_tag) {
+        constexpr int S = decltype(sg_tag)::value;
         constexpr int kB = decltype(b_tag)::value;
-        using K_t = HadQuantV2Kernel<IN_FMT, kB>;
-        const size_t groups = (kB == 0) ? (static_cast<size_t>(M) * static_cast<size_t>(K / kBlockK))
-                                        : (static_cast<size_t>(M) * static_cast<size_t>(K / kB));
-        const size_t slm_len = (kB == 0) ? 1u : static_cast<size_t>(kB);
-        return queue.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> smem(sycl::range<1>(slm_len), h);
-            h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
-                           K_t{x, ldx, smooth_inv, sign_u8, q, s, M, K, inv_sqrt_b, smem});
-        });
+        using K_t = HadQuantV2SgKernel<S, IN_FMT, kB>;
+        const int64_t nblk = static_cast<int64_t>(M) * static_cast<int64_t>(K / K_t::kBlk);
+        constexpr int64_t per_wg = K_t::kWg / S;
+        const size_t groups = static_cast<size_t>((nblk + per_wg - 1) / per_wg);
+        return queue.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                  K_t{x, ldx, smooth_inv, sign_u8, q, s, M, K, inv_sqrt_b});
+    };
+    auto go = [&](auto b_tag) {
+        if (sg == 16) return go_sg(std::integral_constant<int, 16>{}, b_tag);
+        if (sg == 64) return go_sg(std::integral_constant<int, 64>{}, b_tag);
+        return go_sg(std::integral_constant<int, 32>{}, b_tag);
     };
     sycl::event ev;
     if (fwht_block == 0) ev = go(std::integral_constant<int, 0>{});
