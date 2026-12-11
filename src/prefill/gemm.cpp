@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/prefill/gemm.cpp - see include/strata/prefill/gemm.hpp.  The CUDA build ran these products through
-// cublasGemmEx (FP32 compute).  The contrib modes run them through oneMath (STRATA_ONEMATH: oneMKL on Intel GPUs,
-// cuBLAS on NVIDIA ones), the free mode through XeStrata's own kernels, which also take a GPU oneMath has no backend
-// for.
+// cublasGemmEx (FP32 compute).  oneMath runs them on AMD GPUs (rocBLAS) and in the contrib mode on NVIDIA GPUs
+// (cuBLAS); Intel GPUs use oneDNN and XeStrata's own XMX kernels in both modes, and XeStrata's own kernels also take
+// any GPU oneMath has no backend for.
 #include "strata/prefill/gemm.hpp"
 #include "strata/platform/downgrade.hpp"
 #include "strata/prefill/kernels.hpp"
@@ -89,10 +89,11 @@ struct Trial {
     std::string why;   // empty when oneMath took the products
     bool bf16 = true;
 };
-// Per GPU (a layer split drives GPUs of different makers, so oneMKL on one and cuBLAS on the next): whether oneMath
-// takes the products - not once it had no backend for the GPU, nor with STRATA_NO_BLAS=1 (XeStrata's own kernels, to
-// compare) - and BF16 ones too - not when the trial product failed (a GPU whose library has no BF16 product), nor with
-// STRATA_NO_BF16_MMA=1, which imitates a GPU without BF16 matrix engines.
+// Per GPU (a layer split can drive GPUs of different makers, e.g. Intel oneDNN on one and cuBLAS/rocBLAS on the next):
+// whether oneMath takes the products - not on Intel GPUs (which use oneDNN + XeStrata's own kernels), not once oneMath
+// had no backend for the GPU, nor with STRATA_NO_BLAS=1 (XeStrata's own kernels, to compare) - and BF16 ones too - not
+// when the trial product failed (a GPU whose library has no BF16 product), nor with STRATA_NO_BF16_MMA=1, which
+// imitates a GPU without BF16 matrix engines.
 struct Backend {
     bool blas = !env_on("NO_BLAS");
     bool bf16 = !strata::kernels::no_bf16_mma();
@@ -103,40 +104,21 @@ std::mutex g_mutex;
 std::unordered_map<sycl::device, Backend> g_backends;
 
 // Windows: the GPU makers' libraries the 7z does not carry, where their installers put them, for oneMath's backends to
-// load: before the PATH the user set, oneMKL of the series the engine was built with (the Library\bin pip's oneMKL makes
-// in the Python the 7z carries, <7z>\python beside <7z>\app\engine, and oneAPI's mkl folder of the series, under
-// ONEAPI_ROOT, which the installer sets, else its default folder); after it oneAPI's tbb folder and MKLROOT's for
-// oneMKL; the CUDA toolkit's (CUDA_PATH) and the folders pip's nvidia-cublas-cu12 and nvidia-cuda-runtime-cu12 make in
-// that Python for cuBLAS; the folder AMD's rocm-sdk-libraries-<family> makes in that Python for rocBLAS and
-// hipBLASLt (free software, but built for each GPU family; the import libraries name its DLLs,
+// load: the CUDA toolkit's (CUDA_PATH) and the folders pip's nvidia-cublas-cu12 and nvidia-cuda-runtime-cu12 make in
+// the Python the 7z carries for cuBLAS; the folder AMD's rocm-sdk-libraries-<family> makes in that Python for rocBLAS
+// and hipBLASLt (free software, but built for each GPU family; the import libraries name its DLLs,
 // tools/package/win_rocm.sh).  Without them the backend does not load and the products take XeStrata's own kernels.
 void add_library_dirs() {
 #if defined(_WIN32)
     static std::once_flag once;
     std::call_once(once, [] {
-        std::vector<std::string> roots;
-        if (const char* r = std::getenv("ONEAPI_ROOT")) roots.emplace_back(r);
-        roots.emplace_back("C:\\Program Files (x86)\\Intel\\oneAPI");
-        // oneMKL of the series the engine was built with first, before the PATH's (another series's SYCL library may
-        // not load on the engine's SYCL runtime: setup.py's ONEMKL_SERIES): pip's in the Python the 7z carries and
-        // oneAPI's folder of the series
-        std::vector<std::string> first;
         std::vector<std::string> dirs;
-        for (const std::string& r : roots) {
-#if defined(STRATA_ONEMKL_SERIES)
-            first.push_back(r + "\\mkl\\" + std::string(STRATA_ONEMKL_SERIES) + "\\bin");
-#endif
-            dirs.push_back(r + "\\tbb\\latest\\bin");
-        }
-        if (const char* m = std::getenv("MKLROOT")) dirs.push_back(std::string(m) + "\\bin");
         if (const char* c = std::getenv("CUDA_PATH")) dirs.push_back(std::string(c) + "\\bin");
         char exe[MAX_PATH] = {};
         if (GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0) {
             const std::filesystem::path site =
                 std::filesystem::path(exe).parent_path().parent_path().parent_path() / "python" / "Lib" / "site-packages";
             for (const char* sub : {"cublas", "cuda_runtime"}) dirs.push_back((site / "nvidia" / sub / "bin").string());
-            // pip's oneMKL (onemkl-sycl-blas, mkl, tbb): their DLLs in the Python's Library\bin
-            first.insert(first.begin(), (site.parent_path().parent_path() / "Library" / "bin").string());
             // AMD's rocm-sdk-libraries-<family> (rocBLAS and hipBLASLt): one folder for the GPU family it was made for
             std::error_code ec;
             for (const auto& e : std::filesystem::directory_iterator(site, ec))
@@ -144,11 +126,8 @@ void add_library_dirs() {
                     dirs.push_back((e.path() / "bin").string());
         }
         const char* old = std::getenv("PATH");
-        std::string path;
+        std::string path = old != nullptr ? old : "";
         std::error_code ec;
-        for (const std::string& d : first)
-            if (std::filesystem::is_directory(d, ec)) path += d + ";";
-        path += old != nullptr ? old : "";
         for (const std::string& d : dirs)
             if (std::filesystem::is_directory(d, ec)) path += ";" + d;
         _putenv_s("PATH", path.c_str());
@@ -156,8 +135,18 @@ void add_library_dirs() {
 #endif
 }
 
+bool onemath_device_eligible(const sycl::device& dev) {
+    const sycl::backend be = dev.get_backend();
+    return be == sycl::backend::ext_oneapi_cuda || be == sycl::backend::ext_oneapi_hip;
+}
+
 // The backend of `dev`, its trial's outcome taken in (waited for) the first time
 Backend backend(const sycl::device& dev) {
+    if (!onemath_device_eligible(dev)) {
+        Backend b;
+        b.blas = false;
+        return b;
+    }
     add_library_dirs();
     std::shared_future<Trial> ready;
     {
@@ -280,13 +269,11 @@ std::atomic<int64_t> g_last_trial_ns{0};
 // trial failed, or XESTRATA_NO_BLAS=1) the products take the own kernels anyway.
 //
 // On an Intel GPU in a build with oneDNN, oneDNN's matmul (`dnn`, false where it does not take the shape) is timed in
-// the same trial at every row size: the free mode's one library for these products (none before it: its products took
-// the own kernels throughout), and beside oneMath's library both where the own kernels are timed (mma_gemm's GPUs:
-// three-way) and where they are not (Intel's XMX GPUs with oneMKL: two-way oneMKL vs oneDNN).  On ties (within 5%),
-// oneDNN is preferred over oneMath; oneMath wins when 5% faster or more, and the own kernels win when 5% faster or more
-// than the best library.  Before timing after an idle gap, the trial warms up the GPU clock so cold P-states do not
-// bias or jitter the measurement.  XESTRATA_BLAS=1 takes oneDNN's in the free mode and oneMath's where oneMath is
-// present; XESTRATA_NO_BLAS=1 takes neither library.
+// the same trial at every row size alongside XeStrata's own XMX/MMA kernels (Intel GPUs do not use oneMath).  On ties
+// (within 5%), oneDNN is preferred over oneMath; oneMath wins when 5% faster or more, and the own kernels win when 5%
+// faster or more than the best library.  Before timing after an idle gap, the trial warms up the GPU clock so cold
+// P-states do not bias or jitter the measurement.  XESTRATA_BLAS=1 takes oneDNN's on Intel GPUs and oneMath's on
+// NVIDIA/AMD GPUs; XESTRATA_NO_BLAS=1 takes neither library.
 //
 // The choice is made per start, and the library's speed moves between starts: on the RX 9060 XT the same BF16 product
 // (4096 x 320 x 10240) measured 13.1 to 25.5 TFLOPS through rocBLAS while XeStrata's kernels held at 16.8-21.3, and a
@@ -391,7 +378,7 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, int64_t scr
         const sycl::backend be = dev.get_backend();
         const char* name = be == sycl::backend::ext_oneapi_hip    ? "rocBLAS"
                            : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
-                                                                  : "oneMKL";
+                                                                  : "oneMath";
         const double flop = 2.0 * (double) trial_rows * (double) N * (double) K;
         static const char* const kName[3] = {"FP16", "BF16", "FP16 (W as it is)"};
         static const char* const kPick[3] = {"XeStrata's own kernels", "oneMath", "oneDNN"};
@@ -467,7 +454,7 @@ Pick batch_ex_pick(void* stream, bool x_t, bool w_nk, int64_t T, int64_t N, int6
         const double flop = 2.0 * (double) batch * (double) T * (double) N * (double) K;
         static const char* const kForm[4] = {"NN", "NT", "TN", "TT"};
         std::fprintf(stderr,
-                     "xestrata: batched FP16 %s products (%lld x %lld x %lld x %lld%s: oneMKL %.1f TFLOPS, oneDNN %.1f: %s)\n",
+                     "xestrata: batched FP16 %s products (%lld x %lld x %lld x %lld%s: oneMath %.1f TFLOPS, oneDNN %.1f: %s)\n",
                      kForm[kind_bits], (long long) batch, (long long) T, (long long) N, (long long) K,
                      interleaved ? " interleaved" : "", flop / lib_s / 1e12, flop / dnn_s / 1e12,
                      kept == Pick::dnn ? "oneDNN" : "oneMath");
@@ -558,6 +545,7 @@ void Gemm::prepare() {
     // first prompt): one small product of each type on a queue of its own, beside the model's loading.  An error of the
     // BF16 one (thrown, or reported by the queue afterwards) leaves the BF16 products to XeStrata's own kernels.
     sycl::queue& c = core::Runtime::get().compute();
+    if (!onemath_device_eligible(c.get_device())) return;
     add_library_dirs();
     std::lock_guard<std::mutex> lock(g_mutex);
     Backend& b = g_backends[c.get_device()];
@@ -628,7 +616,7 @@ const char* Gemm::path() {
     const char* lib = be == sycl::backend::ext_oneapi_hip    ? "rocBLAS"
                       : be == sycl::backend::ext_oneapi_cuda
                           ? (strata::kernels::cublaslt_usable(nullptr) ? "cuBLASLt/cuBLAS" : "cuBLAS")
-                          : "oneMKL";
+                          : "oneMath";
     if (backend(dev).blas && strata::kernels::mma_products(XmxType::f16)) {
         text = own + " or oneMath (" + lib + ")" + or_dnn() + ", the faster a product's shape";
     } else if (!backend(dev).blas) {

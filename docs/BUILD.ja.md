@@ -25,8 +25,8 @@ CMake オプション `STRATA_LICENSE` で Debian のアーカイブ区分にな
 
 | 方式 | `STRATA_LICENSE` | Intel Arc | AMD Radeon | NVIDIA |
 | --- | --- | --- | --- | --- |
-| **free**（Debian main 相当・自由ソフトウェアのみ） | `free` | XeStrata 独自カーネル | rocBLAS（oneMath） | 対象外 |
-| **contrib-llvm**（既定） | `contrib` | oneMKL（導入時） / 独自カーネル | rocBLAS（oneMath） | cuBLAS（oneMath） |
+| **free**（Debian main 相当・自由ソフトウェアのみ） | `free` | oneDNN / 独自カーネル | rocBLAS（oneMath） | 対象外 |
+| **contrib-llvm**（既定・NVIDIA 有効） | `contrib` | oneDNN / 独自カーネル | rocBLAS（oneMath） | cuBLAS（oneMath） |
 
 ```bash
 # free ビルドの例
@@ -39,7 +39,7 @@ cmake -B build/contrib-llvm -G Ninja -DSTRATA_LICENSE=contrib -DCMAKE_CXX_COMPIL
 cmake --build build/contrib-llvm
 ```
 
-- **主な CMake オプション**: `STRATA_CUDA_ARCHS`、`STRATA_HIP_ARCHS`、`STRATA_ONEMKL`、`STRATA_WERROR=ON`、`STRATA_SANITIZE=address,undefined`、`STRATA_PORTABLE=ON`。
+- **主な CMake オプション**: `STRATA_CUDA_ARCHS`、`STRATA_HIP_ARCHS`、`STRATA_WERROR=ON`、`STRATA_SANITIZE=address,undefined`、`STRATA_PORTABLE=ON`。
 - **オフラインビルド対応**: `tools/package/obs/` などのネットワークなし環境向けに、あらかじめ展開したローカルソースディレクトリを指定して外部取得なしでビルドできます。
 
 ## パッケージ
@@ -52,7 +52,6 @@ cmake --build build/contrib-llvm
 | Intel GPU | `intel-opencl-icd` / `libze-intel-gpu1` / `libze1` | `intel-compute-runtime` / `oneapi-level-zero` | `intel-compute-runtime` / `level-zero` | `intel-compute-runtime` / `level-zero-loader` |
 | AMD GPU | `rocm-hip-runtime` / `librocblas5` / `libhipblaslt1`（または `/opt/rocm`） | `rocm-hip` / `rocblas` / `hipblaslt` | `rocm-hip` / `rocblas` / `hipblaslt` | `hip-runtime-amd` / `rocblas` / `hipblaslt` |
 | NVIDIA GPU（contrib） | NVIDIA ドライバー + `cuda-toolkit` / `libcublas` / `libcudnn` | 同左 | 同左 | 同左 |
-| Intel oneMKL（任意・contrib） | Intel oneAPI リポジトリの `intel-oneapi-mkl-sycl-blas` | 同左 | 同左 | 同左 |
 | JPEG XL（任意） | `libjxl-tools` | `libjxl-utils` | `libjxl-tools` | `libjxl` |
 
 ## deb と rpm のパッケージ
@@ -81,7 +80,7 @@ tools/package/build.sh windows cuda12.4       # XeStrata-<版>-windows-x64.7z
 | `xestrata-gui`（任意・別パッケージ、ディストリビューションの `dotnet-runtime-10.0` に依存） | `/usr/lib/xestrata/launcher/`、`/usr/share/doc/xestrata-gui/` |
 
 - 本体各版は `xestrata-engine` を版付き提供して相互衝突するため、同時に 1 つだけ入ります。`xestrata-gui` は提案（Suggests）のみで、本体は .NET に依存しません。
-- GPU ベンダーのドライバーや非自由ライブラリ（oneMKL・cuBLAS・NVIDIA ドライバー）は同梱せず、`BUILD.json` の `runtime` 記録をもとに `xestrata --setup` が不足分を案内します。
+- GPU ベンダーのドライバーや非自由ライブラリ（cuBLAS・cuDNN・NVIDIA ドライバー）は同梱せず、`BUILD.json` の `runtime` 記録をもとに `xestrata --setup` が不足分を案内します。
 - モデル重み・拒否除去 `cvec`・Twindex `.twx` は同梱せず、`setup` が Hugging Face からリビジョン固定・SHA-256 検証付きで取得します。
 
 ### OBS のパッケージ（`tools/package/obs/`）
@@ -100,7 +99,7 @@ tools/package/build.sh windows cuda12.4       # XeStrata-<版>-windows-x64.7z
 | --- | --- | --- |
 | `XESTRATA_VERSION` | `latest` | リリースタグ（例: `xe0.2.23-1`） |
 | `XESTRATA_VARIANT` | `contrib-cuda13.5` | 導入する rpm のバリアント |
-| `XESTRATA_NONFREE` | `1` | `0` で oneMKL・cuBLAS・cuDNN を除外 |
+| `XESTRATA_NONFREE` | `1` | `0` で cuBLAS・cuDNN を除外 |
 | `XESTRATA_ROCM` | `10.1` | AMD 用 ROCm 版（`fedora` で Fedora 7.2） |
 
 - **GPU パススルー**: Intel は `/dev/dri`（`userns_mode: keep-id` + `group_add: keep-groups`）、AMD は `compose.amd.yaml` で `/dev/kfd` を追加、NVIDIA は `compose.nvidia.yaml` で CDI（`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`）を使用します。

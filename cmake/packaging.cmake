@@ -7,11 +7,11 @@
 # - the program XeStrata's users run (setup.py as `xestrata`, the server, the web app, the tools setup runs,
 #   the data files), in <datadir>/xestrata, read-only; the user's files go to the XDG folders (setup.py, PACKAGED).
 # - the engine: xestrata-engine, the image encoders and the SYCL runtime it was built with (intel/llvm's, which no
-#   distribution has as new: libsycl 9), with oneMath (its rocBLAS backend for AMD GPUs; oneMKL's and cuBLAS's in the
+#   distribution has as new: libsycl 9), with oneMath (its rocBLAS backend for AMD GPUs; cuBLAS's in the
 #   contrib mode), in <libdir>/xestrata/engine.
 #
 # The packages provide and conflict with xestrata-engine, so one is installed at a time, and installing another
-# replaces it.  Nothing non-free goes in: the contrib engine opens oneMKL, cuBLAS and NVIDIA's driver at run time (the
+# replaces it.  Nothing non-free goes in: the contrib engine opens cuBLAS and NVIDIA's driver at run time (the
 # UR adapters, oneMath's backends).  No GPU maker's driver or library is required (tools/package/container.sh): the
 # free package recommends Intel's and AMD's, the contrib ones only suggest every maker's.
 
@@ -38,7 +38,7 @@ if(STRATA_HIP_ARCHS STREQUAL "auto")
   message(FATAL_ERROR "STRATA_PACKAGE: STRATA_HIP_ARCHS=auto takes this PC's; a package names it")
 endif()
 if(STRATA_LICENSE STREQUAL "contrib")
-  foreach(option_name STRATA_CUDA_ARCHS STRATA_ONEMKL STRATA_CUDA_PATH STRATA_CUDA_PTX)
+  foreach(option_name STRATA_CUDA_ARCHS STRATA_CUDA_PATH STRATA_CUDA_PTX)
     if(${option_name} STREQUAL "auto")
       message(FATAL_ERROR "STRATA_PACKAGE: ${option_name}=auto takes this PC's; a package names it")
     endif()
@@ -119,9 +119,9 @@ if(_strata_aotriton_lib)
   install(DIRECTORY ${_strata_aotriton_lib}/ DESTINATION ${_pkg_engine}/lib FILES_MATCHING PATTERN "libaotriton*.so*")
   install(DIRECTORY ${_strata_aotriton_lib}/aotriton.images DESTINATION ${_pkg_engine}/lib)
 endif()
-# Each library finds the others in its own folder; a backend's RUNPATH into the build machine's CUDA or oneMKL is
-# replaced: the distribution's linker paths find cuBLAS (ld.so.conf.d), and setup puts oneMKL's folder on the engine's
-# library path (Fedora's rpmbuild refuses a RUNPATH outside the system's folders).
+# Each library finds the others in its own folder; a backend's RUNPATH into the build machine's CUDA is replaced: the
+# distribution's linker paths find cuBLAS (ld.so.conf.d), and Fedora's rpmbuild refuses a RUNPATH outside the system's
+# folders.
 install(CODE "
   file(GLOB _libs \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_pkg_engine}/lib/*.so*\")
   foreach(l IN LISTS _libs)
@@ -279,7 +279,7 @@ set(CPACK_DEBIAN_PACKAGE_NAME ${STRATA_PACKAGE_NAME})
 set(CPACK_DEBIAN_PACKAGE_RELEASE ${XESTRATA_REVISION})
 set(CPACK_DEBIAN_PACKAGE_SECTION science)
 # the dependencies: tools/package/build.sh runs dpkg-shlibdeps on what links the distribution's libraries (not on
-# oneMath's backends and the CUDA adapter, which would make oneMKL, cuBLAS and NVIDIA's driver hard dependencies) and
+# oneMath's backends and the CUDA adapter, which would make cuBLAS and NVIDIA's driver hard dependencies) and
 # passes them with the Python modules in STRATA_PACKAGE_DEPENDS
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "${STRATA_PACKAGE_DEPENDS}")
@@ -306,7 +306,6 @@ set(CPACK_RPM_PACKAGE_AUTOREQPROV ON)
 set(_pkg_not_required libxestrata_dev libsycl libur_ libumf libonemath libdnnl libaotriton  # bundled
                       libcudnn                                              # NVIDIA's, the user's
                       libcuda libnvidia-ml libcublas                        # NVIDIA's
-                      libmkl_                                               # Intel's oneMKL
                       libamdhip64 libhsa-runtime64 libamd_comgr             # AMD's ROCm
                       librocblas libhipblaslt)
 list(JOIN _pkg_not_required "|" _pkg_not_required)

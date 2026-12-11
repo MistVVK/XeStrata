@@ -4657,23 +4657,15 @@ def amd_elsewhere() -> str:
 
 # The distribution packages that building and running XeStrata from the source needs (docs/BUILD.md, "Packages"), by
 # distribution and part: "base" for the free and contrib modes (intel/llvm's build tools, the CPU picture reader's and
-# the optional conversation compression's), and each GPU maker's (Intel's oneMKL in the contrib mode only, NVIDIA's in
-# the contrib mode only).  opencl-headers: intel/llvm's
-# SYCL tools (sycl-ls, part of what its build installs) include CL/cl.h, and they get no include for the OpenCL headers
-# the configuration fetches (those are the runtime's own objects'); no distribution's compiler brings the header in (a
-# fresh Fedora lacks it as Arch does).
-# oneMKL's series the contrib mode takes, and only it (Intel's repositories carry several side by side): one whose SYCL
-# library runs on the SYCL runtime XeStrata builds with, which tools/intel_llvm_build.py's TAG fixes (2026.2's needs
-# functions intel/llvm v7.1.1's libsycl.so.9 lacked, sycl::detail::defaultAsyncHandler among them: v7.2.0).  Raised
-# with TAG.  The packages take it too (tools/package/container.sh, windows.sh), and setup takes a oneMKL of it only
-# (mkl_root, windows_intel_libs; on Windows the engine, which reads its series from the oneMKL it was built with).
-ONEMKL_SERIES = "2026.2"
+# the optional conversation compression's), and each GPU maker's (NVIDIA's in the contrib mode only).  opencl-headers:
+# intel/llvm's SYCL tools (sycl-ls, part of what its build installs) include CL/cl.h, and they get no include for the
+# OpenCL headers the configuration fetches (those are the runtime's own objects'); no distribution's compiler brings
+# the header in (a fresh Fedora lacks it as Arch does).
 PACKAGES = {
     "ubuntu": {
         "base": "python3-venv git cmake ninja-build build-essential lld libhwloc-dev libzstd-dev "
                 "opencl-headers libblosc2-dev",
         "intel": "libze1 libze-intel-gpu1 libigc2 libigdfcl2",
-        "intel-contrib": f"intel-oneapi-mkl-sycl-devel-{ONEMKL_SERIES}",
         "amd": "libamdhip64-dev rocm-device-libs-21 clang-21 libclang-rt-21-dev librocblas-dev libhipblaslt-dev "
                "libhipblas-common-dev",
         "nvidia": "nvidia-cuda-toolkit",
@@ -4682,20 +4674,16 @@ PACKAGES = {
         "base": "python3 git cmake ninja-build gcc-c++ lld hwloc-devel libzstd-devel libzstd-static "
                 "opencl-headers blosc2-devel",
         "intel": "oneapi-level-zero oneapi-level-zero-devel intel-level-zero",
-        "intel-contrib": f"intel-oneapi-mkl-sycl-devel-{ONEMKL_SERIES}",
         "amd": "rocm-hip-devel rocm-device-libs rocm-clang rocm-clang-runtime-devel rocblas-devel hipblaslt-devel "
                "hipblas-common-devel",
         # NVIDIA's CUDA toolkit, by the Fedora version (FEDORA_CUDA below): the newest known, a version not listed
         "nvidia": "cuda-toolkit-13-5",
     },
     "arch": {
-        # Arch and its derivatives (ID_LIKE=arch).  Intel's oneAPI repository has no Arch packages: there is no oneMKL
-        # (Intel's offline installer is the way to it), so an Intel GPU's dense products stay in XeStrata's own
-        # kernels.  zstd's package has no libzstd.a, so
+        # Arch and its derivatives (ID_LIKE=arch).  zstd's package has no libzstd.a, so
         # intel/llvm's build links the shared one (tools/intel_llvm_build.py).
         "base": "python base-devel git cmake ninja lld hwloc zstd opencl-headers blosc2",
         "intel": "level-zero-loader intel-compute-runtime",
-        "intel-contrib": "",
         # ROCm's clang (rocm-llvm) carries clang's runtime builtins too, which HIP's CMake package asks for where
         # PACKAGES' other lists name a package of their own for them (Debian's libclang-rt-21-dev)
         "amd": "hip-runtime-amd rocm-device-libs rocm-llvm rocm-llvm rocblas hipblaslt hipblas-common",
@@ -4705,7 +4693,6 @@ PACKAGES = {
         "base": "python3 git cmake ninja gcc-c++ lld hwloc-devel libzstd-devel libzstd-devel-static "
                 "opencl-headers blosc2-devel",
         "intel": "level-zero level-zero-devel libze_intel_gpu1",
-        "intel-contrib": f"intel-oneapi-mkl-sycl-devel-{ONEMKL_SERIES}",
         "amd": "rocm-hip-devel rocm-device-libs rocm-clang rocm-clang-runtime-devel rocblas-devel hipblaslt-devel "
                "hipblas-common-devel",
         "nvidia": "",
@@ -4750,10 +4737,7 @@ def packages_for(distro: str, makers: set, mode: str, ver: str | None = None) ->
     names = p["base"].split()
     notes = []
     if "intel" in makers:
-        names += p["intel"].split() + (p["intel-contrib"].split() if mode == "contrib" else [])
-        if distro == "arch" and mode == "contrib":
-            notes.append("Arch: oneMKL (Intel's oneAPI repository) is not there, and the contrib mode hands "
-                         "the Intel GPU's dense products to it: Intel's offline installer, or --license free")
+        names += p["intel"].split()
     if "amd" in makers:
         names += p["amd"].split()
     if "nvidia" in makers:
@@ -4763,8 +4747,6 @@ def packages_for(distro: str, makers: set, mode: str, ver: str | None = None) ->
                          (f" ({names[-1]} is in NVIDIA's CUDA repository)" if distro == "fedora" else ""))
         else:
             notes.append("NVIDIA GPUs: the contrib mode only (--license contrib)")
-    if any(n.startswith("intel-oneapi-") for n in names):
-        notes.append("intel-oneapi-* are in Intel's oneAPI repository (docs/BUILD.md, Packages)")
     return list(dict.fromkeys(names)), notes
 
 
@@ -4818,20 +4800,7 @@ INTEL_GRAPHICS_REPO = {
 }
 
 
-# Adding Intel's oneAPI repository (oneMKL) and NVIDIA's CUDA one on Fedora (cuBLAS), as tools/package/container.sh
-# does
-INTEL_REPO = {
-    "ubuntu": ("wget -O- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \\\n"
-               "    | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null\n"
-               "  echo \"deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] "
-               "https://apt.repos.intel.com/oneapi all main\" \\\n"
-               "    | sudo tee /etc/apt/sources.list.d/oneAPI.list\n"
-               "  sudo apt update"),
-    "fedora": ("printf '%s\\n' '[oneAPI]' 'name=Intel oneAPI repository' \\\n"
-               "    'baseurl=https://yum.repos.intel.com/oneapi' 'enabled=1' 'gpgcheck=1' 'repo_gpgcheck=1' \\\n"
-               "    'gpgkey=https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB' \\\n"
-               "    | sudo tee /etc/yum.repos.d/oneAPI.repo > /dev/null"),
-}
+# Adding NVIDIA's CUDA repository on Fedora (cuBLAS), as tools/package/container.sh does
 # (Ubuntu's and Arch's own repositories carry the CUDA toolkit: multiverse, extra.  NVIDIA's repository is
 # fedora44's, which Fedora 45 uses as well - it has none of its own yet, 2026-11-18: change the URL when NVIDIA
 # publishes one, developer.download.nvidia.com/compute/cuda/repos/)
@@ -4896,20 +4865,15 @@ def amd_runtime_ok(gfx: set | list) -> bool:
 def runtime_missing(makers: set, gfx: set | None = None) -> tuple:
     """For the package's engine: the GPU makers' packages (BUILD.json's runtime) that the GPUs of `makers` need and
     are not installed (`gfx`: their AMD archs, this PC's without a name), those that would make them faster (OpenCL,
-    which oneDNN's attention runs on; oneMKL, cuBLAS: contrib; pip's are linux_nvidia_libs'), and the commands that
+    which oneDNN's attention runs on; cuBLAS: contrib; pip's are linux_nvidia_libs'), and the commands that
     add the repositories those come from.  Empty for an engine without the record."""
     rt = packaged_engine().get("runtime") or {}
     amd_ok = "amd" in makers and amd_runtime_ok(gfx if gfx is not None else amd_archs())
     need = [n for m in ("intel", "amd") if m in makers and not (m == "amd" and amd_ok)
             for n in rt.get(m, []) if not pkg_installed(n)]
-    fast = [n for m, k in (("intel", "onednn"), ("intel", "onemkl"), ("nvidia", "cublas")) if m in makers
+    fast = [n for m, k in (("intel", "onednn"), ("nvidia", "cublas")) if m in makers
             for n in rt.get(k, []) if not pkg_installed(n)]
-    d = distro_family()
-    repos = []
-    if any(n in rt.get("onemkl", []) for n in fast) and d in INTEL_REPO and \
-            not repo_added("repos.intel.com/oneapi"):
-        repos.append(INTEL_REPO[d])
-    return need, fast, repos
+    return need, fast, []
 
 
 def amd_external_rocm_missing(makers: set, gfx: set | None = None) -> bool:
@@ -4927,13 +4891,10 @@ def runtime_commands(need: list, fast: list, repos: list) -> list:
 
 
 def install_hint(packages: list) -> str:
-    """A message's commands that install these packages (PACKAGES' names), after adding the repositories of Intel's
-    (oneMKL) and NVIDIA's (the CUDA toolkit, on Fedora) that they come from and that are not added yet."""
+    """A message's commands that install these packages (PACKAGES' names), after adding NVIDIA's CUDA repository on
+    Fedora if needed and not added yet."""
     d = distro_family()
     repos = []
-    if any(n.startswith("intel-oneapi-") for n in packages) and d in INTEL_REPO and \
-            not repo_added("repos.intel.com/oneapi"):
-        repos.append(INTEL_REPO[d])
     if any(n.startswith("cuda-") for n in packages) and d in NVIDIA_REPO and \
             not repo_added("developer.download.nvidia.com/compute/cuda/repos"):
         repos.append(NVIDIA_REPO[d])
@@ -5270,25 +5231,6 @@ def windows_nvidia_libs() -> list:
     return missing
 
 
-def windows_intel_libs() -> list:
-    """pip's packages of oneMKL (BUILD.json's runtime "onemkl_pip": the version the 7z was built with, without the
-    SYCL runtime they depend on, which the 7z carries) when the engine would not find oneMKL of that series on Windows
-    where it looks first (add_library_dirs in src/prefill/gemm.cpp): pip's in the Python beside the engine (its
-    dist-info's version), oneAPI's installer's folder of the series (ONEAPI_ROOT, its default); empty when it would.
-    Another series (the PATH's, MKLROOT's, oneAPI's latest) is not counted: its SYCL library may not load."""
-    names = (packaged_engine().get("runtime") or {}).get("onemkl_pip") or []
-    version = next((n.split("==", 1)[1] for n in names if n.startswith("onemkl-sycl-blas==")), "")
-    series = ".".join(version.split(".")[:2])
-    site = Path(sys.executable).parent / "Lib" / "site-packages"
-    if version and any(site.glob(f"onemkl_sycl_blas-{version}.dist-info")):
-        return []
-    for root in (os.environ.get("ONEAPI_ROOT"), r"C:\Program Files (x86)\Intel\oneAPI"):
-        d = Path(root) / "mkl" / series / "bin" if root and series else None
-        if d and d.is_dir() and next(d.glob("mkl_sycl_blas*.dll"), None):
-            return []
-    return names
-
-
 # AMD's Python packages for Windows with rocBLAS and hipBLASLt (rocm-sdk-libraries-<family>, free software), one per
 # GPU family: the release whose DLLs export what the engine's rocBLAS backend imports (tools/package/win_rocm.sh)
 ROCM_WIN_INDEX = "https://repo.amd.com/rocm/whl/"
@@ -5323,7 +5265,7 @@ def windows_amd_libs(gfx: set) -> list:
 
 
 def windows_libs(makers: set, gfx: set, yes: bool, install: bool) -> None:
-    """Windows: Intel's oneMKL, NVIDIA's cuBLAS, CUDA runtime and cuDNN, and AMD's rocBLAS and hipBLASLt for the AMD
+    """Windows: NVIDIA's cuBLAS, CUDA runtime and cuDNN, and AMD's rocBLAS and hipBLASLt for the AMD
     GPUs' families (`gfx`), where the engine would not find them, installed with pip into the Python the 7z carries,
     where the engine looks (add_library_dirs in src/prefill/gemm.cpp), when the user agrees; `install` false (--check)
     only names them.  A new 7z's Python has none of them, so setup there asks again.  A failed install does not stop
@@ -5333,9 +5275,6 @@ def windows_libs(makers: set, gfx: set, yes: bool, install: bool) -> None:
     def amd_missing(args: list) -> Callable[[], list]:
         return lambda: [x for x in windows_amd_libs(gfx) if x == args]
     wanted: list[tuple[str, list, Callable[[], list]]] = []   # (what, pip's arguments, what is still missing after)
-    if "intel" in makers and contrib and (mkl := windows_intel_libs()):
-        wanted.append(("Intel's oneMKL for the matrix products (not free software)", ["--no-deps", *mkl],
-                       windows_intel_libs))
     if "nvidia" in makers and contrib and (nv := windows_nvidia_libs()):
         wanted.append(("NVIDIA's " + ", ".join(nv) + " (not free software: cuBLAS for the matrix products, cuDNN for "
                        "the image engine's attention)", nv, windows_nvidia_libs))
@@ -5441,11 +5380,11 @@ def linux_nvidia_libs(makers: set, data: Path, names: list) -> None:
 
 def check_runtime(makers: set, gfx: set, data: Path, yes: bool = False, explicit: bool = False,
                   install: bool = True) -> None:
-    """Stops when the GPUs of `makers` lack their makers' packages, and says how to install them; names oneMKL and
-    cuBLAS too when they are missing, without stopping (XeStrata's own kernels do their work).  Windows: the GPU
-    makers' drivers bring what the engine runs on (Level Zero, the CUDA driver), the 7z the rest, and the launcher
-    checks the Visual C++ runtime; the makers' math libraries (windows_libs) are installed with pip when the user
-    agrees (`install`: not with --check)."""
+    """Stops when the GPUs of `makers` lack their makers' packages, and says how to install them; names cuBLAS too when
+    it is missing, without stopping (XeStrata's own kernels do its work).  Windows: the GPU makers' drivers bring what
+    the engine runs on (Level Zero, the CUDA driver), the 7z the rest, and the launcher checks the Visual C++ runtime;
+    the makers' math libraries (windows_libs) are installed with pip when the user agrees (`install`: not with
+    --check)."""
     if WIN:
         windows_libs(makers, gfx, yes, install)
         check_ffmpeg()
@@ -5478,12 +5417,12 @@ def check_runtime(makers: set, gfx: set, data: Path, yes: bool = False, explicit
 def check_build_packages(makers: set, mode: str) -> None:
     """Building from the source (Linux): stops at the start when the distribution packages the build needs for the
     GPUs of `makers` and the mode (packages_for) are missing, with one command that installs them all, after the
-    repositories they come from - not one at a time where each is first needed.  A CUDA toolkit, oneMKL or ROCm
-    installed otherwise (NVIDIA's or Intel's installer, AMD's repository) is asked of the files, not of the package
+    repositories they come from - not one at a time where each is first needed.  A CUDA toolkit or ROCm
+    installed otherwise (NVIDIA's installer, AMD's repository) is asked of the files, not of the package
     names."""
     d = distro_family()
     # the build's own view: every NVIDIA GPU's code in the contrib mode (cuda_archs), every AMD GPU's (amd_archs),
-    # oneMKL for any Intel GPU (intel_gpu_present), not only the cards this run chose
+    # and Level Zero for any Intel GPU (intel_gpu_present), not only the cards this run chose
     makers = set(makers) | ({"nvidia"} if mode == "contrib" and cuda_archs() else set()) | \
         ({"amd"} if amd_archs() else set()) | ({"intel"} if intel_gpu_present() else set())
     names, _ = packages_for(d, makers, mode, distro_version())
@@ -5491,8 +5430,6 @@ def check_build_packages(makers: set, mode: str) -> None:
     skip = set()
     if cuda_toolkits():
         skip |= set(p["nvidia"].split()) | (set(FEDORA_CUDA.values()) if d == "fedora" else set())
-    if mkl_root() is not None:
-        skip |= set(p["intel-contrib"].split())
     if "amd" in makers:
         skip |= set(p["amd"].split()) - set(rocm_missing())
     missing = [n for n in names if n not in skip and not pkg_installed(n)]
@@ -7527,47 +7464,21 @@ def pip_install(packages, what):
 
 
 # ------------------------------------------------------------------------------------------------ the engine
-ONEAPI_ROOT = Path(os.environ.get("ONEAPI_ROOT", "/opt/intel/oneapi"))
-_ONEAPI_ENV: dict | None = None
-
-
-def oneapi_env() -> dict | None:
-    """The environment oneAPI's setvars.sh sets up (its compilers, its libraries and the SYCL runtime on the paths), or
-    None when oneAPI is not installed.  The engine is built with it."""
-    global _ONEAPI_ENV
-    if _ONEAPI_ENV is None:
-        sv = ONEAPI_ROOT / "setvars.sh"
-        if not sv.is_file():
-            return None
-        # the path goes in as $1: setvars.sh takes a $0 equal to its own path for "run, not sourced" and exits
-        r = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; env -0', "_", str(sv)], capture_output=True)
-        if r.returncode != 0:
-            return None
-        _ONEAPI_ENV = dict(x.split("=", 1) for x in r.stdout.decode(errors="replace").split("\0") if "=" in x)
-    return _ONEAPI_ENV
-
-
 # ------------------------------------------------------------------------------------------------ the SYCL compiler
 # AGENTS.md, "Free and non-free builds": two build modes (--license).  free uses free software only:
 # intel/llvm's DPC++ 7 or later, the distribution's (dpclang++) or one built from source (tools/intel_llvm_build.py,
-# --intel-llvm-build; setup offers to build it when the distribution's is older), for Intel GPUs.  contrib (the
-# default): intel/llvm built with its CUDA target (.tools/intel-llvm-contrib), for Intel and NVIDIA GPUs, with oneMKL
-# and cuBLAS for the dense products.  Intel oneAPI's icpx is not taken (the contrib-icpx mode was removed on
-# 2026-10-15).  Whether the Intel GPU has its matrix engines (XMX) for a compiler is asked of the GPU itself
-# (tools/xmx_probe.cpp), not read from a version number.  Without XMX the engine still runs, its prompt path about 1.6
-# times slower (the 2026-10-02-dp4a record); setup asks before building it so.
+# --intel-llvm-build; setup offers to build it when the distribution's is older), for Intel and AMD GPUs.  contrib (the
+# default): intel/llvm built with its CUDA target (.tools/intel-llvm-contrib), adding NVIDIA GPUs (cuBLAS/cuDNN) on top
+# of free's Intel (oneDNN + own kernels) and AMD (rocBLAS/hipBLASLt) support.  Intel oneAPI's icpx is not taken (the
+# contrib-icpx mode was removed on 2026-10-15).  Whether the Intel GPU has its matrix engines (XMX) for a compiler is
+# asked of the GPU itself (tools/xmx_probe.cpp), not read from a version number.  Without XMX the engine still runs,
+# its prompt path about 1.6 times slower (the 2026-10-02-dp4a record); setup asks before building it so.
 LICENSES = ("free", "contrib")
 INTEL_LLVM_BUILD = ROOT / "tools" / "intel_llvm_build.py"
 INTEL_LLVM_DEFAULT = ROOT / ".tools" / "intel-llvm" / "install"
 INTEL_LLVM_CONTRIB = ROOT / ".tools" / "intel-llvm-contrib" / "install"
 FREE_HOW = ("intel/llvm's DPC++ 7 or later (free software): build it here: ./setup.sh --intel-llvm-build (13 minutes "
             "on 28 threads, 3.5 GB), or a distribution's package of version 7 or later")
-MKL_HOW = "oneMKL (not free software; Intel's oneAPI repository, docs/BUILD.md#packages): install it:\n"
-# Intel's repositories carry apt and dnf packages, not Arch's: on Arch the oneAPI packages come from Intel's offline
-# installer, if they are wanted at all (the free and contrib modes build intel/llvm from the source)
-ONEAPI_ARCH = ("Intel oneAPI is not in Arch's repositories (only apt's and dnf's): either install it with Intel's "
-               "offline installer, or use --license free, which builds intel/llvm from the source and keeps the Intel "
-               "GPU's dense products in XeStrata's own kernels")
 
 
 def license_mode(a=None) -> str:
@@ -7694,31 +7605,6 @@ def packaged_engine() -> dict:
     return meta
 
 
-def mkl_series(root) -> str | None:
-    """The series of the oneMKL in `root` ("2026.2"): its folder's name (/opt/intel/oneapi/mkl/2026.2), else its
-    mkl_version.h's INTEL_MKL_VERSION (20260200)."""
-    name = Path(root).resolve().name
-    if re.fullmatch(r"\d{4}\.\d+", name):
-        return name
-    try:
-        text = (Path(root) / "include" / "mkl_version.h").read_text(errors="replace")
-        v = int(re.search(r"#define\s+INTEL_MKL_VERSION\s+(\d+)", text).group(1))   # type: ignore[union-attr]
-    except (OSError, AttributeError, ValueError):
-        return None
-    return f"{v // 10000}.{v // 100 % 100}"
-
-
-def mkl_root() -> str | None:
-    """Where oneMKL of ONEMKL_SERIES is (the contrib modes' dense products, the SYCL image encoder): the first of
-    oneAPI's MKLROOT, oneAPI's folder of the series and its latest that is of the series, else None (another series's
-    SYCL library may not load on the engine's runtime: ONEMKL_SERIES)."""
-    for root in ((oneapi_env() or {}).get("MKLROOT"), f"/opt/intel/oneapi/mkl/{ONEMKL_SERIES}",
-                 "/opt/intel/oneapi/mkl/latest"):
-        if root and Path(root, "lib").is_dir() and mkl_series(root) == ONEMKL_SERIES:
-            return root
-    return None
-
-
 def compiler_version(cxx, env) -> str:
     r = subprocess.run([str(cxx), "--version"], capture_output=True, text=True, errors="replace", env=env)
     lines = [x.strip() for x in r.stdout.splitlines()] or ["?"]
@@ -7732,7 +7618,7 @@ def free_compiler(install: Path, license: str = "free") -> dict:
     lib = install / "lib"
     env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join([str(lib), os.environ.get("LD_LIBRARY_PATH", "")]))
     return {"kind": "intel-llvm", "cxx": str(install / "bin" / "clang++"), "cc": str(install / "bin" / "clang"),
-            "env": env, "lib_dirs": [str(lib)], "license": license, "cuda_archs": [], "hip_archs": [], "onemkl": False}
+            "env": env, "lib_dirs": [str(lib)], "license": license, "cuda_archs": [], "hip_archs": []}
 
 
 def new_enough(comp: dict) -> bool:
@@ -7758,7 +7644,7 @@ def os_compiler() -> dict | None:
         return None
     cc = shutil.which(Path(cxx).name.replace("dpclang++", "dpclang")) or cxx
     return {"kind": "os", "cxx": cxx, "cc": cc, "env": dict(os.environ), "lib_dirs": [], "license": "free",
-            "cuda_archs": [], "hip_archs": [], "onemkl": False}
+            "cuda_archs": [], "hip_archs": []}
 
 
 def amd_archs() -> list:
@@ -7767,7 +7653,7 @@ def amd_archs() -> list:
 
 
 def intel_gpu_present() -> bool:
-    """Whether this PC has an Intel GPU Strata can use: the contrib build then gets the oneMKL backend."""
+    """Whether this PC has an Intel GPU Strata can use."""
     return any(g.get("vendor") == "intel" for g in gpus())
 
 
@@ -7848,9 +7734,8 @@ def contrib_compiler(a, st: dict) -> tuple:
     if not any((d / "lib").glob("libur_adapter_cuda.so*")):
         fail(f"{d}: this intel/llvm has no CUDA target", "build one: python3 tools/intel_llvm_build.py --contrib")
     comp = free_compiler(d, "contrib")
-    # every maker's GPUs on this PC: the NVIDIA ones' code and cuBLAS, the Intel ones' oneMKL
+    # NVIDIA GPUs on this PC: their code and cuBLAS
     comp["cuda_archs"] = cuda_archs()
-    comp["onemkl"] = intel_gpu_present()
     if comp["cuda_archs"] and not cuda_toolkits():
         fail("NVIDIA's CUDA toolkit is missing (the contrib build makes the NVIDIA GPUs' code with it, and their "
              "dense products go to its cuBLAS)",
@@ -7896,11 +7781,7 @@ def choose_compiler(a, gpu: dict) -> dict:
             llvm_dir = str(INTEL_LLVM_DEFAULT)
         kept = {"intel_llvm": llvm_dir} if llvm_dir else {}
         if mode == "contrib":
-            comp["license"], comp["onemkl"] = "contrib", intel_gpu_present()
-    if comp["onemkl"] and mkl_root() is None:
-        fail(f"--license {mode} hands the Intel GPU's dense matrix products to oneMKL, which is not installed",
-             ONEAPI_ARCH if distro_family() == "arch" else
-             MKL_HOW + install_hint(PACKAGES[distro_family()]["intel-contrib"].split()))
+            comp["license"] = "contrib"
     comp["hip_archs"] = amd_archs()
     if comp["hip_archs"]:
         if missing := rocm_missing():
@@ -8059,7 +7940,7 @@ def build_engine(comp: dict, data: Path) -> Path:
     xe = engine_is_xe(meta)
     src = source_hash(ENGINE_SOURCES)
     used = {"cxx": comp["cxx"], "version": comp["version"], "kind": comp["kind"], "xmx": comp["xmx"],
-            "license": comp["license"], "cuda_archs": comp["cuda_archs"], "onemkl": comp["onemkl"],
+            "license": comp["license"], "cuda_archs": comp["cuda_archs"],
             "hip_archs": comp.get("hip_archs", [])}
     if extra := engine_cmake_args():                   # (only when given: a build without them stays as it was)
         used["cmake_args"] = extra
@@ -8091,8 +7972,7 @@ def build_engine(comp: dict, data: Path) -> Path:
                  f"-DSTRATA_LICENSE={comp['license']}",
                  f"-DSTRATA_CUDA_ARCHS={'auto' if comp['cuda_archs'] else ''}",
                  f"-DSTRATA_HIP_ARCHS={';'.join(comp.get('hip_archs', []))}",
-                 f"-DSTRATA_ONEMKL={'ON' if comp['onemkl'] else 'OFF'}",
-                 *([f"-DMKL_ROOT={mkl_root()}"] if comp["onemkl"] else []), "-DSTRATA_ENABLE_XE=ON",
+                 "-DSTRATA_ENABLE_XE=ON",
                  "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_PORTABLE=ON",
                  *(f"-D{x}" for x in used.get("cmake_args", [])),
                  *([f"-DSTRATA_CUDNN_ROOT={used['cudnn_root']}"] if "cudnn_root" in used else [])], comp["env"])
@@ -8128,7 +8008,6 @@ def recorded_compiler(meta: dict) -> dict:
         comp = free_compiler(Path(rec["cxx"]).parent.parent, rec.get("license", "free"))
         if comp["license"] == "contrib":
             comp["cuda_archs"] = cuda_archs()
-            comp["onemkl"] = intel_gpu_present()
         comp["hip_archs"] = amd_archs()
     elif rec["kind"] == "os":
         comp = os_compiler()
@@ -11523,11 +11402,8 @@ def prepare_engine(a, gpu: dict) -> tuple[Path, list]:
     if PACKAGED:                                       # the package's: nothing is compiled
         eng = packaged_engine_dir()
         meta = packaged_engine()
-        # the engine's SYCL runtime, and oneMKL's folder when it is installed (oneMath opens its backend at run time;
-        # without it the engine takes its own kernels)
+        # the engine's SYCL runtime, and NVIDIA libraries for contrib packages
         lib_dirs = list(meta.get("lib_dirs", []))
-        if meta.get("license") == "contrib" and (mkl := mkl_root()):
-            lib_dirs.append(str(Path(mkl) / "lib"))
         if meta.get("license") == "contrib" and not WIN:
             lib_dirs += nvidia_lib_dirs(data_folder_path(a.data_dir, load_settings()))
         if not WIN and (gfx := amd_archs()):
@@ -13475,9 +13351,9 @@ def main() -> int:
                          "folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
     ap.add_argument("--license", choices=[*LICENSES, "contrib-icpx"],
                     help="the build mode: free builds with free software only, for Intel and AMD GPUs; contrib (the "
-                         "default) builds with intel/llvm's CUDA target for Intel, AMD and NVIDIA GPUs, and hands the "
-                         "dense matrix products to oneMKL, cuBLAS and rocBLAS. Kept for later runs (contrib-icpx was "
-                         "removed: it stops with a pointer to contrib)")
+                         "default) enables NVIDIA GPUs via intel/llvm's CUDA target (cuBLAS/cuDNN) on top of free's "
+                         "Intel (oneDNN + own kernels) and AMD (rocBLAS/hipBLASLt) support. Kept for later runs "
+                         "(contrib-icpx was removed: it stops with a pointer to contrib)")
     ap.add_argument("--intel-llvm", metavar="DIR",
                     help="build the engine with the intel/llvm installed in DIR (bin/clang++); kept for later runs")
     ap.add_argument("--cmake-arg", action="append", metavar="KEY=VALUE",

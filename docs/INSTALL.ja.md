@@ -169,7 +169,7 @@ Ubuntu 26.04 と Fedora 44・45 でホストに直接 `contrib-llvm` 版を入�
 - **要るもの**: [.NET 10 のランタイム](https://dotnet.microsoft.com/download/dotnet/10.0)と [Visual C++ の再頒布可能パッケージ](https://aka.ms/vs/17/release/vc_redist.x64.exe)、GPU のドライバー。
   Visual C++ の再頒布可能パッケージがなければ、`xestrata.exe` が知らせて止まります。
 - **GPU**: Intel、NVIDIA（Pascal 以降、`cuda12.4` のパッケージと同じコード）、AMD（RDNA2 以降、[対応する GPU](../README.ja.md#amd-の-gpu)の Fedora 44・45 と Windows の列の gfx）です。AMD は Adrenalin 26.5.1 以降のドライバーが要ります（`amdhip64_7.dll`）。
-- **計算ライブラリ**: Intel の oneMKL、NVIDIA の cuBLAS と cuDNN、AMD の rocBLAS と hipBLASLt は 7z に入っていません。
+- **計算ライブラリ**: NVIDIA の cuBLAS と cuDNN、AMD の rocBLAS と hipBLASLt は 7z に入っていません。
   入っていなければ、setup が入れるかを聞き、答えが y なら 7z の Python に `pip install` で入れます。`--check` のときと 7z のフォルダーに書き込めないときは、入れるコマンドを示すだけです。なくても XeStrata 自身のカーネルで動きます。
 - **置き場所**: 7z のフォルダーに書き込むのは、上の計算ライブラリ（7z の `python\`）だけです。設定は `%APPDATA%\xestrata`、ログなどは `%LOCALAPPDATA%\xestrata`、モデルはデータのフォルダー（既定は `%LOCALAPPDATA%\xestrata\data`）に置きます。ウィンドウが思わぬエラーで止まったときは、理由を `%LOCALAPPDATA%\xestrata\state\launcher.log` に残します。そこに何も残らずにウィンドウが落ちるときは、コマンドプロンプトから `xestrata.exe --software-render` で起動すると、GPU を使わずに描きます。
 - **更新**: 新しい 7z を別のフォルダーに展開して、そちらの `xestrata.exe` を起動します。設定とモデルはそのまま使います。計算ライブラリは新しい 7z の Python にはないので、setup がまた入れるかを聞きます。
@@ -187,7 +187,7 @@ Ubuntu 26.04 と Fedora 44・45 でホストに直接 `contrib-llvm` 版を入�
 - **翻訳のモデル**: 既定は `auto`（RAM に合わせて PLaMo 3 Translate の 2B か 0.8B）で、`no` で入れません（[翻訳](TRANSLATE.ja.md)）。
 - **拒否の方向の除去（`--refusal-removal`）**: 適用可能な非検閲未済のモデル（Qwen3.8-Flash-Next・Edge0・Qwen3.8-27B・Inkling-2-Mini・Qwen4-35B-A3B）では既定で有効になり、対応する制御ベクトルを Hugging Face からリビジョン固定・SHA-256 検証付きで自動取得します。すでに非検閲済みのモデルでは 4 層ガードで二重適用を自動防止します（[説明](DETAILS.ja.md#拒否の方向の除去--refusal-removal)）。
 
-ドライバーが古いときや、速くするために入れられるもの（oneMKL、cuBLAS、cuDNN）があるときは、setup がそのことと入れるコマンドを示します。
+ドライバーが古いときや、速くするために入れられるもの（cuBLAS、cuDNN）があるときは、setup がそのことと入れるコマンドを示します。
 そのあとモデルをダウンロードして起動し、ブラウザで `http://127.0.0.1:8095` が開きます。
 
 - **時間**: 初回はダウンロード（60〜110 GB）に時間がかかります。途中で止めても、次は続きから始まります。

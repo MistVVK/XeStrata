@@ -5,7 +5,7 @@
 # one, else the release's, checked against its SHA256SUMS), then every GPU maker's packages its BUILD.json records
 # ("runtime"), so that the image runs Intel's, AMD's and NVIDIA's GPUs; NVIDIA's driver libraries come from the host
 # (CDI), and those of NVIDIA's libraries Fedora's own repositories do not have (cuBLAS, cuDNN, the CUDA runtime) from
-# pip, into the image (on the linker's path).  XESTRATA_NONFREE=0 leaves out oneMKL (and its repository) and those.
+# pip, into the image (on the linker's path).  XESTRATA_NONFREE=0 leaves out those NVIDIA libraries.
 # AMD's ROCm is AMD's own release XESTRATA_ROCM (below), free software, in either case.
 set -eu
 repo=https://github.com/MistVVK/XeStrata
@@ -39,11 +39,10 @@ runtime='' amd='' gfx=''
 eval "$(python3 -c 'import json, shlex, sys
 d = json.load(open(sys.argv[1]))
 r = d.get("runtime") or {}
-skip = ("nvidia_pip", "amd") + (() if sys.argv[2] == "1" else ("onemkl",))
+skip = ("nvidia_pip", "amd")
 print("runtime=" + shlex.quote(" ".join(n for k, v in r.items() if k not in skip for n in v)))
 print("amd=" + shlex.quote(" ".join(r.get("amd") or [])))
-print("gfx=" + shlex.quote(" ".join(d.get("hip_archs") or [])))' /usr/lib64/xestrata/engine/BUILD.json \
-  "$XESTRATA_NONFREE")"
+print("gfx=" + shlex.quote(" ".join(d.get("hip_archs") or [])))' /usr/lib64/xestrata/engine/BUILD.json)"
 # AMD's GPUs: ROCm XESTRATA_ROCM from AMD's Radeon repository for RHEL 10 (MIT, its LLVM Apache-2.0), in place of
 # Fedora's.  Its hipBLASLt has code for gfx1102, gfx1103 and gfx1150 as well, which Fedora's lacks (7.1 as 7.2), and
 # from 10.1 its HIP runtime gives the VRAM it unmaps back to other processes (Fedora's keeps it until the whole
@@ -85,14 +84,6 @@ if [ "$rocm" != fedora ] && [ -n "$gfx" ]; then
   fi
 fi
 [ "$rocm" = fedora ] && runtime="$runtime $amd"
-case " $runtime " in
-  *" intel-oneapi-"*)
-    # Intel's oneAPI repository (oneMKL), as tools/package/container.sh adds it
-    intel_key=https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB
-    printf '%s\n' '[oneAPI]' 'name=Intel oneAPI repository' 'baseurl=https://yum.repos.intel.com/oneapi' 'enabled=1' \
-      'gpgcheck=1' 'repo_gpgcheck=1' "gpgkey=$intel_key" > /etc/yum.repos.d/oneAPI.repo
-    ;;
-esac
 # (libjxl-utils: cjxl, the images' JPEG XL, which the package only recommends)
 # shellcheck disable=SC2086
 dnf install -y -q $runtime $recommends python3-pip libjxl-utils

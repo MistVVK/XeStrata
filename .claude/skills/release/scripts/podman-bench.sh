@@ -76,19 +76,16 @@ case $cmd in
     podman exec "$name" sh -c 'id; ls /dev/dri'
     ;;
   xe)
-    # the installed engine as setup starts it: its record's library folders and oneMKL's (setup.prepare_engine), which
-    # oneMath opens its backend from at run time; K=V a line, and $WORK/XE.env
+    # the installed engine as setup starts it: its record's library folders (setup.prepare_engine); K=V a line, and
+    # $WORK/XE.env
     podman exec -i "$name" python3 - <<'EOF' | tee "$WORK/XE.env"
 import shlex
 import sys
-from pathlib import Path
 sys.argv = ["setup.py"]
 sys.path.insert(0, "/usr/share/xestrata")
 import setup as S
 meta = S.packaged_engine()
 dirs = list(meta.get("lib_dirs", []))
-if meta.get("license") == "contrib" and (mkl := S.mkl_root()):
-    dirs.append(str(Path(mkl) / "lib"))
 libs = ":".join(dirs)
 exe = S.packaged_engine_dir() / S.EXE
 for k, v in (("XE", f"env LD_LIBRARY_PATH={libs} {exe}"), ("XE_LIB_DIRS", libs),

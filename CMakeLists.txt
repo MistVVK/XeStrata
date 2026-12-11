@@ -35,7 +35,7 @@ option(STRATA_PORTABLE "Portable AVX2 CPU build; OFF: -march=native" ON)
 #   -fsycl; tools/intel_llvm_build.py builds it, or a distribution's package as new), for Intel GPUs.
 # - contrib (the default): free software that needs non-free parts to build or run: intel/llvm with its CUDA target,
 #   for NVIDIA GPUs as well (STRATA_CUDA_ARCHS), which needs NVIDIA's CUDA toolkit to build and its driver to run, and
-#   oneMKL and cuBLAS for the dense products (through oneMath).
+#   cuBLAS/cuDNN for NVIDIA GPUs (Intel GPUs use free oneDNN + XeStrata's own kernels; AMD GPUs use free ROCm).
 # Intel oneAPI's icpx is not taken (the contrib-icpx mode was removed on 2026-10-15): intel/llvm reaches every maker's
 # GPUs.
 set(STRATA_LICENSE contrib CACHE STRING "build mode: free or contrib")
@@ -48,16 +48,13 @@ if(STRATA_LICENSE STREQUAL "contrib-icpx")
 elseif(NOT STRATA_LICENSE MATCHES "^(free|contrib)$")
   message(FATAL_ERROR "STRATA_LICENSE=${STRATA_LICENSE}: free or contrib")
 endif()
-# The GPUs a contrib build makes code and links libraries for; "auto" (the default) takes this PC's cards, of every
-# maker it has: an Intel card (on the PCI bus, from sysfs) wants the oneMKL backend, each NVIDIA card's compute
-# capability (from nvidia-smi) its architecture and the cuBLAS backend.
+# The GPUs a contrib build makes code and links libraries for; "auto" (the default) takes this PC's cards: each NVIDIA
+# card's compute capability (from nvidia-smi) gives its architecture and the cuBLAS backend.
 # - STRATA_CUDA_ARCHS: NVIDIA architectures (contrib only), e.g. sm_89 for the RTX 40 series; empty: none
-# - STRATA_ONEMKL: the oneMKL backend for Intel GPUs' dense products (contrib)
 # - STRATA_HIP_ARCHS: AMD architectures, RDNA2 and later, e.g. gfx1200 for the RX 9060 XT (free and contrib: ROCm is
 #   free software; cmake/StrataHip.cmake); auto: this PC's, from the kernel's KFD topology; rocblas: those the
 #   distribution's rocBLAS has code for (a package's); empty: none
 set(STRATA_CUDA_ARCHS auto CACHE STRING "NVIDIA architectures to build for, e.g. sm_89 (contrib); auto: this PC's")
-set(STRATA_ONEMKL auto CACHE STRING "the oneMKL backend for Intel GPUs (contrib): ON, OFF or auto (this PC has one)")
 set(STRATA_HIP_ARCHS auto CACHE STRING
     "AMD architectures to build for, e.g. gfx1200 (free, contrib); auto: this PC's; rocblas: those rocBLAS has")
 set(STRATA_CUDA_PATH auto CACHE STRING
@@ -102,19 +99,8 @@ elseif(STRATA_HIP_ARCHS STREQUAL "rocblas")
                         "(Fedora: rocblas-devel; Ubuntu: librocblas-dev)")
   endif()
 endif()
-set(_strata_onemkl "${STRATA_ONEMKL}")
-if(STRATA_ONEMKL STREQUAL "auto")
-  set(_strata_onemkl OFF)
-  file(GLOB _strata_vendors /sys/class/drm/card*/device/vendor)
-  foreach(vendor_file IN LISTS _strata_vendors)
-    file(READ "${vendor_file}" _v)
-    if(_v MATCHES "0x8086")
-      set(_strata_onemkl ON)
-    endif()
-  endforeach()
-endif()
 if(STRATA_LICENSE STREQUAL "contrib")
-  message(STATUS "contrib: NVIDIA architectures '${_strata_cuda_archs}', oneMKL backend ${_strata_onemkl}")
+  message(STATUS "contrib: NVIDIA architectures '${_strata_cuda_archs}'")
 endif()
 message(STATUS "AMD architectures '${_strata_hip_archs}'")
 
@@ -1004,19 +990,16 @@ if(STRATA_ENABLE_XE)
   endif()
 
   # The dense products (src/prefill/gemm.cpp): oneMath (Apache-2.0, third_party/main/oneMath; XeStrata's fork) with its
-  # oneMKL backend for Intel GPUs (STRATA_ONEMKL) and its cuBLAS backend for NVIDIA GPUs (STRATA_CUDA_ARCHS) in the
-  # contrib modes, and its rocBLAS backend for AMD GPUs (STRATA_HIP_ARCHS; rocBLAS and hipBLASLt are free software) in
-  # the free and contrib modes; a GPU without a backend takes XeStrata's own kernels.  oneMath opens the backends at run
-  # time, so the engine starts without the library of a GPU it does not use.
+  # cuBLAS backend for NVIDIA GPUs (STRATA_CUDA_ARCHS) in the contrib mode, and its rocBLAS backend for AMD GPUs
+  # (STRATA_HIP_ARCHS; rocBLAS and hipBLASLt are free software) in the free and contrib modes; Intel GPUs use oneDNN
+  # and XeStrata's own XMX/ESIMD kernels.  oneMath opens the backends at run time, so the engine starts without the
+  # library of a GPU it does not use.
   set(STRATA_ONEMATH_SOURCE "" CACHE STRING
       "oneMath's source archive (a local file or URL) to build from (empty: fetch the pinned one of XeStrata's fork)")
-  if(NOT STRATA_LICENSE STREQUAL "contrib")
-    set(_strata_onemkl OFF)   # oneMKL is not free software
-  endif()
-  # Windows: oneMKL's backend, which runs where oneMKL is installed, and cuBLAS's where the build has Windows' import
+  # Windows: cuBLAS's backend where the build has Windows' import
   # libraries for cuBLAS and the CUDA runtime (STRATA_CUDA_WINDOWS_LIBS: those of NVIDIA's redistributable archives) and
   # the CUDA headers in its include/ (tools/package/windows.sh; a Linux toolkit's can sit among the build machine's C
-  # library's, as Ubuntu's do), which runs where cuBLAS is installed (the engine adds both's folders to the DLL search,
+  # library's, as Ubuntu's do), which runs where cuBLAS is installed (the engine adds its folders to the DLL search,
   # src/prefill/gemm.cpp); and rocBLAS's where the build has rocBLAS's and hipBLASLt's headers and Windows'
   # import libraries (STRATA_ROCM_WINDOWS_LIBS: tools/package/win_rocm.sh) and the Windows HIP's (beside the SYCL
   # runtime for Windows, tools/intel_llvm_build.py), which runs where AMD's Python packages put rocBLAS and hipBLASLt
@@ -1051,24 +1034,12 @@ if(STRATA_ENABLE_XE)
       set(_strata_math_cuda "")
     endif()
   endif()
-  if(_strata_onemkl OR _strata_math_cuda OR _strata_math_hip)
-    if(_strata_onemkl AND NOT MKL_ROOT)
-      if(DEFINED ENV{MKLROOT})
-        set(MKL_ROOT $ENV{MKLROOT})
-      elseif(EXISTS /opt/intel/oneapi/mkl/latest)
-        set(MKL_ROOT /opt/intel/oneapi/mkl/latest)
-      endif()
-    endif()
-    if(_strata_onemkl AND CMAKE_CROSSCOMPILING AND MKL_ROOT)
-      # a Windows cross build searches only under its roots (cmake/toolchain-windows-msvc.cmake): oneMKL's for Windows
-      list(APPEND CMAKE_FIND_ROOT_PATH "${MKL_ROOT}")
-    endif()
-    # oneMath's options as plain variables (its policy CMP0077 takes them); shared libraries for this folder only, as
-    # ggml is static
+  if(_strata_math_cuda OR _strata_math_hip)
+    # oneMath's options as plain variables (its policy CMP0077 takes them)
     set(BUILD_SHARED_LIBS ON)
     set(TARGET_DOMAINS blas)
     set(ENABLE_MKLCPU_BACKEND OFF)
-    set(ENABLE_MKLGPU_BACKEND ${_strata_onemkl})
+    set(ENABLE_MKLGPU_BACKEND OFF)
     if(_strata_math_hip)
       # the backend's own GPU code takes one architecture (the products themselves run inside rocBLAS and hipBLASLt)
       set(ENABLE_ROCBLAS_BACKEND ON)
@@ -1145,7 +1116,7 @@ if(STRATA_ENABLE_XE)
     add_subdirectory(${strata_onemath_SOURCE_DIR} ${CMAKE_BINARY_DIR}/onemath EXCLUDE_FROM_ALL)
     unset(CMAKE_POLICY_DEFAULT_CMP0126)
     # ROCm's device libraries for the rocBLAS backend's own GPU code, and the CUDA toolkit and PTX version for the
-    # cuBLAS backend's: on those backends only, as the others (oneMKL's, the loader) build no AMD or NVIDIA code and
+    # cuBLAS backend's: on those backends only, as the loader builds no AMD or NVIDIA code and
     # the compiler warns of the unused arguments
     if(_strata_hip_opts AND TARGET onemath_blas_rocblas)
       target_compile_options(onemath_blas_rocblas_obj PRIVATE ${_strata_hip_opts})
@@ -1155,22 +1126,14 @@ if(STRATA_ENABLE_XE)
       target_compile_options(onemath_blas_cublas_obj PRIVATE ${_strata_cuda_base_opts})
       target_link_options(onemath_blas_cublas PRIVATE ${_strata_cuda_base_opts})
     endif()
-    # oneMKL 2026.2 deprecates its SYCL buffer API and gemmt, which oneMath's specification still offers and its
-    # oneMKL backend forwards; XeStrata calls only the USM gemm.  The warnings are in oneMath's sources, so they are
-    # turned off for that backend alone.  Drop this when oneMath moves off the deprecated calls, or when oneMKL removes
-    # them (then the backend no longer builds and needs oneMath's change instead).
-    if(TARGET onemath_blas_mklgpu_obj)
-      target_compile_options(onemath_blas_mklgpu_obj PRIVATE -Wno-deprecated-declarations)
-    endif()
     unset(BUILD_SHARED_LIBS)
     if(_strata_libcuda_stubs)
       list(REMOVE_ITEM CMAKE_LIBRARY_PATH "${_strata_libcuda_stubs}")
     endif()
   endif()
 
-  # plan v0.3 P5: batched prompt processing.  The GEMMs are oneMath's in the contrib modes and on AMD GPUs (above) and
-  # XeStrata's own kernels elsewhere in the free mode (src/kernels/xe/xmx_gemm.cpp; cuBLAS in the CUDA build, oneMKL in
-  # the first Xe port).
+  # plan v0.3 P5: batched prompt processing.  The GEMMs are oneMath's on AMD GPUs and (in the contrib mode) on NVIDIA
+  # GPUs (above), oneDNN and XeStrata's own XMX kernels on Intel GPUs, and XeStrata's own kernels elsewhere.
   # The experts' quantized products (moe_mmq.cpp) run on the int8 matrix engines where the GPU reports the shape
   # src/kernels/xe/iq_mmq.cpp is written for, and the FP16 GEMM path elsewhere.  Upstream 0.1.38's quantized and fused
   # expert products on the decode kernels' DP4a dots ran at 0.34x and 0.25x of it on the B70 and were dropped.
@@ -1208,16 +1171,6 @@ if(STRATA_ENABLE_XE)
           target_link_libraries(strata_kernels_cuda_host PRIVATE ${CMAKE_DL_LIBS})
         endif()
       endif()
-    endif()
-    # the series of the oneMKL the build links ("2026.2", from its mkl_version.h): the Windows engine looks for that
-    # series's DLLs first (src/prefill/gemm.cpp), as another's SYCL library may not load on the engine's runtime
-    if(_strata_onemkl AND MKL_ROOT AND EXISTS "${MKL_ROOT}/include/mkl_version.h")
-      file(STRINGS "${MKL_ROOT}/include/mkl_version.h" _strata_mkl_v REGEX "#define[ \t]+INTEL_MKL_VERSION[ \t]")
-      string(REGEX MATCH "[0-9]+$" _strata_mkl_v "${_strata_mkl_v}")
-      math(EXPR _strata_mkl_year "${_strata_mkl_v} / 10000")
-      math(EXPR _strata_mkl_update "${_strata_mkl_v} / 100 % 100")
-      target_compile_definitions(strata_prefill PRIVATE
-                                 STRATA_ONEMKL_SERIES="${_strata_mkl_year}.${_strata_mkl_update}")
     endif()
   endif()
 
@@ -2459,7 +2412,7 @@ set(_strata_parts "")
 # a part's name and, after it, the target that makes it or the variable set where it is built (part=target or var)
 foreach(part_cond
         onemath=onemath onemath_rocblas=onemath_blas_rocblas onemath_cublas=onemath_blas_cublas
-        onemkl=_strata_onemkl cuda=_strata_cuda_archs hip=_strata_hip_archs onednn=strata_dnnl
+        cuda=_strata_cuda_archs hip=_strata_hip_archs onednn=strata_dnnl
         aotriton=_strata_aotriton_lib cudnn_frontend=_strata_cudnn_frontend kitchen=_strata_kitchen
         cutlass=_strata_cutlass xgrammar=strata_xgrammar)
   string(REPLACE "=" ";" _strata_part_cond "${part_cond}")

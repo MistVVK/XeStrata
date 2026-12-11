@@ -7,8 +7,8 @@ this build carries or is compiled with, as the build wrote them down: a package'
 beside the engine (tools/package/engine_notices.py, windows_bundle.py), the launcher window's notices.json where it is
 installed (tools/package/launcher_notices.py), or for a build from source the build folder's PARTS.json read with the
 same list; and the Python packages, read where Python has them (requirements.txt's).  Each part says whether it is
-free software and whether it is carried, or opened where the user installed it (the contrib mode's oneMKL and NVIDIA's
-libraries); its license texts are shown whole."""
+free software and whether it is carried, or opened where the user installed it (the contrib mode's NVIDIA libraries);
+its license texts are shown whole."""
 from __future__ import annotations
 
 import importlib.metadata

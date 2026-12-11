@@ -11,7 +11,7 @@ writes FILE (NOTICES.json, the packages' <engine>/NOTICES.json) for the engine b
 (CMakeLists.txt writes it) names, each with its license texts read in, so the server shows them without the source
 tree.  NOTICES.json is a list of {"name", "version", "license", "source", "free", "bundled", "texts": [{"name",
 "text"}]}; "free": a free software license (DFSG), "bundled": carried in the package, or else what the engine opens
-where the user installed it (the contrib mode's oneMKL and NVIDIA's libraries)."""
+where the user installed it (the contrib mode's NVIDIA libraries)."""
 from __future__ import annotations
 
 import argparse
@@ -32,8 +32,7 @@ ROWS: list[dict[str, Any]] = [
     {"name": "oneMath (XeStrata's fork)", "version": "onemath", "license": "Apache-2.0",
      "source": "https://github.com/MistVVK/oneMath", "texts": ["onemath:LICENSE"],
      "linux_texts": ["src:third_party/main/oneMath/LICENSE"], "part": "onemath",
-     "win": ["app/engine/onemath.dll", "app/engine/onemath_blas_mklgpu.dll", "app/engine/onemath_blas_cublas.dll",
-             "app/engine/onemath_blas_rocblas.dll"]},
+     "win": ["app/engine/onemath.dll", "app/engine/onemath_blas_cublas.dll", "app/engine/onemath_blas_rocblas.dll"]},
     {"name": "ROCm BLAS headers (rocBLAS, hipBLASLt and hipblas-common; compiled into oneMath's rocBLAS backend)",
      "version": "rocm", "license": "MIT", "source": "https://github.com/ROCm/rocm-libraries",
      "texts": ["rocm:LICENSE-*.txt"], "part": "onemath_rocblas"},
@@ -104,9 +103,6 @@ ROWS: list[dict[str, Any]] = [
      "license": "MIT-CMU AND LicenseRef-PublicDomain", "source": "http://wordlist.aspell.net/",
      "texts": ["src:third_party/main/scowl/Copyright"]},
     # what the contrib mode's engine opens where the user installed it: never carried, not free software
-    {"name": "Intel oneMKL (Intel GPUs' dense products)", "version": "the one installed",
-     "license": "Intel Simplified Software License", "source": "https://www.intel.com/content/www/us/en/developer/"
-     "tools/oneapi/onemkl.html", "texts": [], "part": "onemkl", "free": False, "bundled": False},
     {"name": "NVIDIA cuBLAS and the CUDA runtime (NVIDIA GPUs' dense products)", "version": "the one installed",
      "license": "NVIDIA CUDA Toolkit End User License Agreement",
      "source": "https://docs.nvidia.com/cuda/eula/index.html", "texts": [], "part": "cuda", "free": False,

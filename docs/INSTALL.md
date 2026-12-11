@@ -191,7 +191,7 @@ To install a `contrib-llvm` package directly on Ubuntu 26.04 or Fedora 44 / 45, 
 - **GPUs:** Intel, NVIDIA (Pascal or later, same code as the `cuda12.4` package), and AMD (RDNA2 or later, the gfx
   targets in the Fedora 44 / 45 and Windows column of [AMD GPUs](../README.md#amd-gpus)). AMD requires Adrenalin 26.5.1
   or later (`amdhip64_7.dll`).
-- **Math libraries:** Intel oneMKL, NVIDIA cuBLAS and cuDNN, and AMD rocBLAS and hipBLASLt are not bundled in the 7z.
+- **Math libraries:** NVIDIA cuBLAS and cuDNN, and AMD rocBLAS and hipBLASLt are not bundled in the 7z.
   When they are missing, setup asks whether to install them and runs `pip install` into the 7z's Python if you answer
   `y`. On `--check` or when the 7z folder is read-only, it only prints the command. Without them, XeStrata runs on its
   own kernels.
@@ -224,7 +224,7 @@ To install a `contrib-llvm` package directly on Ubuntu 26.04 or Fedora 44 / 45, 
   control vector from Hugging Face with a pinned revision and SHA-256 verification, and a 4-layer guard prevents double
   application on already-uncensored models ([details](DETAILS.md#refusal-direction-removal---refusal-removal)).
 
-When the driver is old or optional math libraries (oneMKL, cuBLAS, cuDNN) can speed things up, setup says so and shows
+When the driver is old or optional math libraries (cuBLAS, cuDNN) can speed things up, setup says so and shows
 the command. It then downloads the model, starts it, and opens `http://127.0.0.1:8095` in your browser.
 
 - **Time:** the first download (60-110 GB) takes a while. If interrupted, the next run resumes where it stopped.

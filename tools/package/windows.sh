@@ -5,8 +5,9 @@
 # container, with the commit's files in /src, /out for the 7z and /cache for the downloads kept between builds (xwin's
 # and NuGet's).  Everything is built here, on Linux, for Windows (cmake/toolchain-windows-msvc.cmake): intel/llvm's
 # contrib toolchain (whose tools the next step runs), intel/llvm's SYCL runtime for Windows, the engine (the
-# contrib-llvm mode: Intel's GPUs through Level Zero, NVIDIA's through CUDA, AMD's through HIP; oneMath with its oneMKL,
-# cuBLAS and rocBLAS backends, which run where the user installed oneMKL, cuBLAS and rocBLAS), the
+# contrib-llvm mode: Intel's GPUs through Level Zero (oneDNN + XeStrata's own kernels), NVIDIA's through CUDA,
+# AMD's through HIP; oneMath with its cuBLAS and rocBLAS backends, which run where the user installed cuBLAS and
+# rocBLAS), the
 # launchers (launcher, .NET), and Python's embeddable distribution with the packages setup.py uses;
 # tools/package/windows_bundle.py makes the folder, its notices and the 7z.
 set -eu
@@ -22,9 +23,6 @@ python_ver=3.14.8
 # libjxl's Windows tools (the release's static build), for cjxl.exe and djxl.exe: the images' JPEG XL
 jxl_ver=v0.12.0
 jxl_sha256=3025d7e308390796d20492322e606bc92decaee7b6bc99d3f7547870ae5db7de
-# oneMKL's Windows headers, import libraries and CMake package (Intel's PyPI wheels; not free software: linked against,
-# never in the 7z), of the version whose DLLs the engine then loads (mkl_sycl_blas.6.dll): setup.py's ONEMKL_SERIES
-mkl_ver=$(sed -n 's/^ONEMKL_SERIES = "\(.*\)"$/\1/p' "$src/setup.py").0
 
 # shellcheck disable=SC1091   # /src/tools/package/reuse.sh, in the container
 . "$src/tools/package/reuse.sh"
@@ -129,31 +127,12 @@ sycl=$src/.tools/intel-llvm-win/install
 # include) and its .lib is named to the engine's configure below, so the 7z carries zstd inside the engine.
 install -m644 "$src/.tools/intel-llvm-win/zstd/include/"*.h "$sycl/include/"   # zstd.h includes zstd_errors.h
 
-# oneMKL for Windows, unpacked from its wheels' Library/ folders: the headers, the import libraries and the CMake
-# package, and the DLLs, which oneMKL's CMake package checks are there (kept in /cache between builds)
-mkdir -p /cache/mkl-wheels /build/mkl
-mkl_parts="mkl-devel mkl-include mkl-devel-dpcpp onemkl-sycl-include mkl"
-for d in blas lapack dft sparse vm rng stats datafitting; do mkl_parts="$mkl_parts onemkl-sycl-$d"; done
-for p in $mkl_parts; do
-  python3 -m pip download -q --no-deps --only-binary=:all: --platform win_amd64 --python-version 3.14 \
-    --implementation cp -d /cache/mkl-wheels "$p==$mkl_ver"
-done
-for w in /cache/mkl-wheels/*-"$mkl_ver"-*.whl; do
-  python3 -c 'import sys, zipfile
-z = zipfile.ZipFile(sys.argv[1])
-for n in z.namelist():
-    if ".data/data/Library/" in n:
-        z.extract(n, sys.argv[2])' "$w" /build/mkl-unpack
-done
-cp -r /build/mkl-unpack/*.data/data/Library/. /build/mkl/
-rm -rf /build/mkl-unpack
-
 # the engine
 cmake -G Ninja -S "$src" -B /build/engine -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$src/cmake/toolchain-windows-msvc.cmake" \
   -DCMAKE_CXX_COMPILER="$src/.tools/intel-llvm-contrib/install/bin/clang++" -DSTRATA_LICENSE=contrib \
   -DSTRATA_XWIN=/build/xwin -DSTRATA_SYCL_WINDOWS="$sycl" -DSTRATA_CUDA_ARCHS="$archs" -DSTRATA_CUDA_PATH="$cuda_path" \
-  -DSTRATA_CUDA_PTX= -DSTRATA_ONEMKL=ON -DMKL_ROOT=/build/mkl -DSTRATA_HIP_ARCHS="$hip_archs" -DSTRATA_ENABLE_XE=ON \
+  -DSTRATA_CUDA_PTX= -DSTRATA_HIP_ARCHS="$hip_archs" -DSTRATA_ENABLE_XE=ON \
   -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
   -DSTRATA_CUDNN_ROOT=/opt/cudnn -DSTRATA_CUDA_WINDOWS_LIBS=/build/cudalib -DSTRATA_ROCM_WINDOWS_LIBS=/build/rocmwin \
   -DSTRATA_ZSTD_LIB="$src/.tools/intel-llvm-win/zstd/lib/zstd_static.lib"
@@ -206,7 +185,7 @@ python3 "$src/tools/package/windows_bundle.py" --src "$src" --engine /build/engi
   --launcher /build/launcher --nuget /cache/nuget --python-zip "/build/python-$python_ver-embed-amd64.zip" \
   --wheels /build/wheels --jxl "/build/jxl-$jxl_ver/x64-windows-static" --rocm /build/rocmwin \
   --version "$version" --commit "${XESTRATA_COMMIT:-}" --cuda-archs "$archs" \
-  --hip-archs "$hip_archs" --mkl-version "$mkl_ver" --out /build/out
+  --hip-archs "$hip_archs" --out /build/out
 cp /build/out/*.7z /out/
 lap package
 
@@ -222,7 +201,6 @@ lap package
   echo "reuse: $([ "$reuse" = 1 ] && echo "the packages and intel/llvm of earlier builds" ||
     echo "none (XESTRATA_PKG_CLEAN=1)")"
   echo "time:$laps"
-  echo "oneMKL (linked against, not carried): $mkl_ver"
   echo "python: $python_ver"
   echo "libjxl: $jxl_ver"
   echo "dotnet: $(dotnet --version)"

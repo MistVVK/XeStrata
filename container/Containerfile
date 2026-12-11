@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # XeStrata in a container: the Fedora 45 package from the GitHub Releases (or an rpm put in container/rpm/), with the
 # GPU makers' libraries the package records.  Built on the user's PC (podman compose build), never distributed: the
-# contrib packages' cuBLAS and oneMKL are not free software.  docs/BUILD.md#podman
+# contrib packages' NVIDIA libraries (cuBLAS, cuDNN, CUDA runtime) are not free software.  docs/BUILD.md#podman
 # the image tools/package/build.sh builds the Fedora 45 packages in
 ARG FEDORA=docker.io/library/fedora@sha256:53d138f25f6738257c78553d51369b662efc0e0eb1cd1556a2fe0ad5a115be88
 FROM ${FEDORA}

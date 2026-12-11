@@ -286,7 +286,7 @@ parts of NVIDIA's libdevice; those parts are NVIDIA's, distributed under the NVI
 Agreement.
 
 The models are not part of this repository; each model's own license applies to its files.
-Neither are the vendors' libraries the contrib-llvm mode links or opens (Intel oneMKL, NVIDIA cuBLAS, cuDNN and the CUDA
+Neither are the vendors' libraries the contrib-llvm mode links or opens (NVIDIA cuBLAS, cuDNN and the CUDA
 runtime and driver); each one's own license applies to it.
 
 

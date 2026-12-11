@@ -58,14 +58,10 @@ cudnn_headers() {
   cudnn_root=/opt/cudnn
 }
 
-intel_key=https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB
 # NVIDIA's CUDA repository: fedora44's, which Fedora 45's builds use as well (NVIDIA has no repository of Fedora 45's
 # own yet - only its DCGM packages are there, 2026-11-18): change these lines when NVIDIA publishes one
 # (developer.download.nvidia.com/compute/cuda/repos/)
 nvidia_cuda_repo=https://developer.download.nvidia.com/compute/cuda/repos/fedora44/x86_64/cuda-fedora44.repo
-# oneMKL's series (setup.py's ONEMKL_SERIES: the newest whose SYCL library runs on intel/llvm 7.1.1's runtime); the
-# packages suggest the package of the library the engine links, so this series
-mkl_series=$(sed -n 's/^ONEMKL_SERIES = "\(.*\)"$/\1/p' "$src/setup.py")
 # shellcheck disable=SC1091   # /src/tools/package/reuse.sh, in the container
 . "$src/tools/package/reuse.sh"
 pkg_cache "$distro"
@@ -94,11 +90,6 @@ python3-requests, python3-pil, python3-psutil, python3-jsonschema"
            cuda_path=/usr/local/cuda-$cuda_ver cublas=libcublas-$v ;;
       esac
       cudnn_headers
-      curl -fsSL "$intel_key" | gpg --dearmor > /usr/share/keyrings/oneapi-archive-keyring.gpg
-      echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
-        > /etc/apt/sources.list.d/oneAPI.list
-      apt-get update -q
-      apt-get install -y -q --no-install-recommends "intel-oneapi-mkl-sycl-devel-$mkl_series"
     fi
     # ROCm (universe, free software), for AMD GPUs in every package: HIP for intel/llvm's HIP target and adapter, the
     # device libraries the AMD code links, ROCm's clang with its runtime (HIP's CMake package), rocBLAS and hipBLASLt
@@ -125,16 +116,6 @@ python3-requests, python3-pillow, python3-psutil, python3-jsonschema"
       cudnn_headers
       # cuBLAS too from pip at run time: Fedora's own repositories have none (the build takes NVIDIA's toolkit)
       nvidia_pip="$nvidia_pip, nvidia-cublas==${cuda_ver%%.*}.*" cublas=
-      cat > /etc/yum.repos.d/oneAPI.repo <<EOF
-[oneAPI]
-name=Intel oneAPI repository
-baseurl=https://yum.repos.intel.com/oneapi
-enabled=1
-gpgcheck=1
-repo_gpgcheck=1
-gpgkey=$intel_key
-EOF
-      dnf install -y -q "intel-oneapi-mkl-sycl-devel-$mkl_series"
     fi
     # ROCm, for AMD GPUs in every package (as on Ubuntu above)
     dnf install -y -q rocm-hip-devel rocm-device-libs rocm-clang rocm-clang-runtime-devel rocblas-devel hipblaslt-devel \
@@ -180,7 +161,7 @@ if [ "$reuse" = 1 ]; then
 fi
 if [ "$license" = contrib ]; then
   # the PTX version: the toolkit's (empty); the driver must support this CUDA version
-  set -- "$@" -DSTRATA_CUDA_ARCHS="$archs" -DSTRATA_ONEMKL=ON -DMKL_ROOT=/opt/intel/oneapi/mkl/latest \
+  set -- "$@" -DSTRATA_CUDA_ARCHS="$archs" \
     -DSTRATA_CUDA_PATH="$cuda_path" -DSTRATA_CUDA_PTX= ${cudnn_root:+-DSTRATA_CUDNN_ROOT=$cudnn_root}
 fi
 cmake -G Ninja -S "$src" -B /build/engine "$@"
@@ -213,21 +194,14 @@ rocm="$(pkg_of libamdhip64.so), $(pkg_of librocblas.so), $(pkg_of libhipblaslt.s
 if [ "$license" = free ]; then
   recommends="$recommends, $level_zero, $opencl, $rocm"
 else
-  # and oneMKL's
-  mkl=$(readlink -f /opt/intel/oneapi/mkl/latest/lib/libmkl_sycl_blas.so)
-  case "$distro" in
-    ubuntu*) mklpkg=$(dpkg -S "$mkl" | cut -d: -f1) ;;
-    fedora*) mklpkg=$(rpm -qf --qf '%{NAME}' "$mkl") ;;
-  esac
-  suggests="$suggests, $level_zero, $opencl${cublas:+, $cublas}, $mklpkg, $rocm"
+  suggests="$suggests, $level_zero, $opencl${cublas:+, $cublas}, $rocm"
 fi
 # the same, by GPU maker, for setup to tell what a PC lacks (BUILD.json's "runtime"): what each maker's GPUs need,
-# and in the contrib packages oneMKL and cuBLAS, which make them faster, and pip's names of NVIDIA's libraries setup
+# and in the contrib packages cuBLAS and pip's names of NVIDIA's libraries setup
 # names for the data folder (nvidia_pip: cuDNN and the CUDA runtime, the image engine's attention; Fedora's cuBLAS)
 json_list() { printf '["%s"]' "$(echo "$1" | sed 's/, */", "/g')"; }
 runtime="{\"intel\": $(json_list "$level_zero"), \"onednn\": $(json_list "$opencl"), \"amd\": $(json_list "$rocm")"
 if [ "$license" = contrib ]; then
-  runtime="$runtime, \"onemkl\": $(json_list "$mklpkg")"
   [ -n "$cublas" ] && runtime="$runtime, \"cublas\": $(json_list "$cublas")"
   runtime="$runtime, \"nvidia_pip\": $(json_list "$nvidia_pip")"
 fi
@@ -248,7 +222,7 @@ python3 "$src/tools/package/engine_notices.py" --src "$src" --build /build/engin
 case "$distro" in
   ubuntu*)
     # the libraries the engine's own files link, from dpkg-shlibdeps; not oneMath's backends and the CUDA and HIP
-    # adapters, whose oneMKL, cuBLAS, ROCm and NVIDIA driver are recommended or suggested above
+    # adapters, whose cuBLAS, ROCm and NVIDIA driver are recommended or suggested above
     DESTDIR=/stage cmake --install /build/engine
     eng=$(find /stage -type d -path '*/xestrata/engine' | head -n 1)
     mkdir -p /stage/debian

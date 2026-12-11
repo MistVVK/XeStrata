@@ -42,8 +42,8 @@ ENGINE_EXES = (
     "xestrata-image-qi-train.exe", "xestrata-image-mf-train.exe", "xestrata-image-mf-pre.exe",
     "xestrata-image-moss-train.exe", "xestrata-image-anima-train.exe", "xestrata-image-p-h3-image-train.exe",
 )
-# oneMath and its oneMKL backend (the engine's build folder's bin/), which loads oneMKL where the user installed it
-ONEMATH_DLLS = ("onemath.dll", "onemath_blas_mklgpu.dll", "onemath_blas_cublas.dll", "onemath_blas_rocblas.dll")
+# oneMath and its cuBLAS/rocBLAS backends (the engine's build folder's bin/)
+ONEMATH_DLLS = ("onemath.dll", "onemath_blas_cublas.dll", "onemath_blas_rocblas.dll")
 # AMD GPUs' image attention: the engine's module that opens aotriton (on an AMD GPU only), aotriton's library (built
 # in the engine's build, liblzma linked in) and its kernels' images, which it finds beside it
 AOTRITON_DLLS = ("xestrata_sdpa_aotriton.dll", "aotriton_v2.dll")
@@ -60,10 +60,10 @@ WHEELS = ("numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "pillow", "p
           "typing_extensions", "attrs", "jsonschema_specifications", "referencing", "rpds_py", "colorama", "pip")
 
 # The Windows engine's parts (engine_notices.py's PARTS.json names): what the 7z's engine is built with
-WIN_PARTS = {"onemath", "onemath_rocblas", "onemath_cublas", "onemkl", "cuda", "hip", "onednn", "aotriton",
+WIN_PARTS = {"onemath", "onemath_rocblas", "onemath_cublas", "cuda", "hip", "onednn", "aotriton",
              "cudnn_frontend", "cutlass", "xgrammar"}
 # the parts of engine_notices.ROWS the 7z carries, as COMPONENTS' rows; those it does not carry (the contrib engine's
-# oneMKL and NVIDIA's libraries, where the user installed them) go to NOTICES.json only
+# NVIDIA libraries, where the user installed them) go to NOTICES.json only
 ENGINE_ROWS = engine_notices.rows_for(WIN_PARTS, linux=False)
 
 # name, version (a key of `versions`, or the text), license, source, license texts (paths relative to `roots`' keys, or
@@ -142,7 +142,6 @@ def main() -> None:
     ap.add_argument("--commit", default="", help="the git commit the archive is built from (BUILD.json's commit)")
     ap.add_argument("--cuda-archs", required=True, help="the engine's NVIDIA architectures, sm_60;sm_61;...")
     ap.add_argument("--hip-archs", required=True, help="the engine's AMD architectures, gfx1030;gfx1100;...")
-    ap.add_argument("--mkl-version", required=True, help="the oneMKL the engine was built with, 2026.2.0")
     a = ap.parse_args()
 
     top_name = f"XeStrata-{a.version}-windows-x64"
@@ -194,10 +193,7 @@ def main() -> None:
         "source": "package", "backend": "xe", "package": top_name, "version": a.version, "commit": a.commit,
         "license": "contrib",
         "cuda_archs": archs, "hip_archs": [x for x in a.hip_archs.split(";") if x],
-        # oneMKL's pip packages for the Python the 7z carries (setup names them), the version the engine was built with,
-        # without the SYCL runtime they depend on (the 7z's)
-        "runtime": {"onemkl_pip": [f"onemkl-sycl-blas=={a.mkl_version}", f"mkl=={a.mkl_version}", "tbb==2023.*",
-                                   f"onemkl-license=={a.mkl_version}"]}, "lib_dirs": []},
+        "runtime": {}, "lib_dirs": []},
         indent=1) + "\n")
 
     # ---- Python: the embeddable distribution without its Visual C++ runtime (the user's, which xestrata.exe checks)

@@ -29,8 +29,8 @@ refused in both):
 
 | Mode | `STRATA_LICENSE` | Intel Arc | AMD Radeon | NVIDIA |
 | --- | --- | --- | --- | --- |
-| **free** (Debian main compatible; free software only) | `free` | XeStrata own kernels | rocBLAS (oneMath) | — |
-| **contrib-llvm** (default) | `contrib` | oneMKL (when installed) / own kernels | rocBLAS (oneMath) | cuBLAS (oneMath) |
+| **free** (Debian main compatible; free software only) | `free` | oneDNN / own kernels | rocBLAS (oneMath) | — |
+| **contrib-llvm** (default; NVIDIA enabled) | `contrib` | oneDNN / own kernels | rocBLAS (oneMath) | cuBLAS (oneMath) |
 
 ```bash
 # free build
@@ -43,7 +43,7 @@ cmake -B build/contrib-llvm -G Ninja -DSTRATA_LICENSE=contrib -DCMAKE_CXX_COMPIL
 cmake --build build/contrib-llvm
 ```
 
-- **Key CMake options:** `STRATA_CUDA_ARCHS`, `STRATA_HIP_ARCHS`, `STRATA_ONEMKL`, `STRATA_WERROR=ON`,
+- **Key CMake options:** `STRATA_CUDA_ARCHS`, `STRATA_HIP_ARCHS`, `STRATA_WERROR=ON`,
   `STRATA_SANITIZE=address,undefined`, and `STRATA_PORTABLE=ON`.
 - **Offline builds:** supports offline dependency paths for OBS (`tools/package/obs/`) with no network access.
 
@@ -59,7 +59,6 @@ missing):
 | Intel GPU | `intel-opencl-icd` / `libze-intel-gpu1` / `libze1` | `intel-compute-runtime` / `oneapi-level-zero` | `intel-compute-runtime` / `level-zero` | `intel-compute-runtime` / `level-zero-loader` |
 | AMD GPU | `rocm-hip-runtime` / `librocblas5` / `libhipblaslt1` (or `/opt/rocm`) | `rocm-hip` / `rocblas` / `hipblaslt` | `rocm-hip` / `rocblas` / `hipblaslt` | `hip-runtime-amd` / `rocblas` / `hipblaslt` |
 | NVIDIA GPU (contrib) | NVIDIA driver + `cuda-toolkit` / `libcublas` / `libcudnn` | same | same | same |
-| Intel oneMKL (optional, contrib) | `intel-oneapi-mkl-sycl-blas` from Intel oneAPI repo | same | same | same |
 | JPEG XL (optional) | `libjxl-tools` | `libjxl-utils` | `libjxl-tools` | `libjxl` |
 
 ## The deb and rpm packages
@@ -91,7 +90,7 @@ Package versions follow `<upstream>-<revision>` (e.g., `0.2.23-1`, tag `xe0.2.23
 
 - Each main variant provides versioned `xestrata-engine` and conflicts with others so one is installed at a time. Main
   packages only suggest `xestrata-gui` and never depend on .NET.
-- Vendor GPU drivers and non-free libraries (oneMKL, cuBLAS, NVIDIA drivers) are never bundled; `xestrata --setup`
+- Vendor GPU drivers and non-free libraries (cuBLAS, cuDNN, NVIDIA drivers) are never bundled; `xestrata --setup`
   checks `BUILD.json`'s `runtime` entries and shows what to install.
 - Model weights, refusal-removal `cvec`, and Twindex `.twx` files are never bundled; setup fetches them from Hugging
   Face with pinned revisions and SHA-256 verification.
@@ -119,7 +118,7 @@ libraries (ROCm 10.1 from AMD's RHEL 10 repo for AMD GPUs; usage: [INSTALL.md](I
 | --- | --- | --- |
 | `XESTRATA_VERSION` | `latest` | Release tag (e.g., `xe0.2.23-1`) |
 | `XESTRATA_VARIANT` | `contrib-cuda13.5` | RPM variant to install |
-| `XESTRATA_NONFREE` | `1` | `0` omits oneMKL, cuBLAS, and cuDNN |
+| `XESTRATA_NONFREE` | `1` | `0` omits cuBLAS and cuDNN |
 | `XESTRATA_ROCM` | `10.1` | AMD ROCm version (`fedora` uses Fedora 7.2) |
 
 - **GPU passthrough:** Intel uses `/dev/dri` (`userns_mode: keep-id`, `group_add: keep-groups`); AMD adds `/dev/kfd`
