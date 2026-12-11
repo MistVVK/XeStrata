@@ -1124,13 +1124,13 @@ if(STRATA_ENABLE_XE)
       set(CUDA_TOOLKIT_ROOT_DIR "${_strata_cuda_root}" CACHE PATH "the CUDA toolkit (cmake/StrataCuda.cmake)" FORCE)
     endif()
     # oneMath is not in the repository: XeStrata's fork (https://github.com/MistVVK/oneMath, branch xestrata: oneMath's
-    # 6ff3a43 with XeStrata's changes as commits, and oneMath's develop merged up to 1308c5e) at the tag pinned here
+    # 6ff3a43 with XeStrata's changes as commits, and oneMath's develop merged up to 73f3e46) at the tag pinned here
     if(STRATA_ONEMATH_SOURCE)
       set(_strata_onemath_url URL ${STRATA_ONEMATH_SOURCE})
     else()
       set(_strata_onemath_url
-        URL https://github.com/MistVVK/oneMath/archive/refs/tags/xestrata-13.tar.gz
-        URL_HASH SHA256=3d3370affe6135a5fd50100d38fc6412b02b10edf03cee508832364708bedffa)
+        URL https://github.com/MistVVK/oneMath/archive/refs/tags/xestrata-14.tar.gz
+        URL_HASH SHA256=fe00ca285439cc17d2dd44c8bb0469269d546f90877da8de76ae7a4c01b92abb)
     endif()
     # another archive is another tree: start from it again
     if(NOT "${_strata_onemath_url}" STREQUAL "${_STRATA_ONEMATH_KEY}")
