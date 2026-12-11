@@ -3008,6 +3008,11 @@ inline xe::wmma::iv8 mad_u8s8(const xe::wmma::s8f& a, const xe::wmma::s8f& b, co
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a, true, b, c, false);
 #endif
 }
+inline void split2(float x, int& h, int& l) {
+    const int X = (int) sycl::rint(x * 256.0f);
+    h = (X + 128) >> 8;
+    l = X - (h << 8);
+}
 inline void split3(float x, int& h, int& l, int& m) {
     const int X = (int) sycl::rint(x * 65536.0f);
     h = (X + 32768) >> 16;
@@ -3018,6 +3023,9 @@ inline void split3(float x, int& h, int& l, int& m) {
 inline uint32_t pack4(int a, int b, int c, int d) {
     return (uint32_t) (a & 0xff) | ((uint32_t) (b & 0xff) << 8) | ((uint32_t) (c & 0xff) << 16) |
            ((uint32_t) (d & 0xff) << 24);
+}
+inline float join2(int h, int l) {
+    return (float) h + (float) l * (1.0f / 256.0f);
 }
 inline float join3(int h, int l, int m) {
     return (float) h + (float) (l * 256 + m) * (1.0f / 65536.0f);
@@ -3031,9 +3039,10 @@ inline void tr4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t* 
 }
 #endif
 }  // namespace pw
-template<int I4R_BITS = 0, int GH = G, int QG = 1, int EPI = 0>
+template<int I4R_BITS = 0, int GH = G, int QG = 1, int EPI = 0, int PLANES = 3>
 struct PromptAttnWmma {
     static_assert(GH * QG <= 16, "PromptAttnWmma rows must fit one 16-row WMMA tile");
+    static_assert(PLANES >= 1 && PLANES <= 3, "PromptAttnWmma supports 1, 2, or 3 INT8 planes");
     static constexpr int NR = GH * QG;
     const float* qv;
     QsaAttnPools p;
@@ -3109,11 +3118,24 @@ struct PromptAttnWmma {
 #pragma unroll
             for (int w = 0; w < KN / 4; ++w) {
                 int hh[4], ll[4], mm[4];
+                if constexpr (PLANES == 1) {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) pw::split3(qbuf[kk][w * 4 + i] * qup, hh[i], ll[i], mm[i]);
-                qa_h[kk][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
-                qa_l[kk][w] = (int) pw::pack4(ll[0], ll[1], ll[2], ll[3]);
-                qa_m[kk][w] = (int) pw::pack4(mm[0], mm[1], mm[2], mm[3]);
+                    for (int i = 0; i < 4; ++i) {
+                        hh[i] = (int) sycl::clamp(sycl::rint(qbuf[kk][w * 4 + i] * qup), -127.0f, 127.0f);
+                    }
+                    qa_h[kk][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
+                } else if constexpr (PLANES == 2) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) pw::split2(qbuf[kk][w * 4 + i] * qup, hh[i], ll[i]);
+                    qa_h[kk][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
+                    qa_l[kk][w] = (int) pw::pack4(ll[0], ll[1], ll[2], ll[3]);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) pw::split3(qbuf[kk][w * 4 + i] * qup, hh[i], ll[i], mm[i]);
+                    qa_h[kk][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
+                    qa_l[kk][w] = (int) pw::pack4(ll[0], ll[1], ll[2], ll[3]);
+                    qa_m[kk][w] = (int) pw::pack4(mm[0], mm[1], mm[2], mm[3]);
+                }
             }
         }
         if (t < NR) { mrow[t] = NEG_INF; lsum[t] = 0.0f; }
@@ -3189,7 +3211,7 @@ struct PromptAttnWmma {
             }
         };
         const auto compute = [&](const Reads& d) {
-            // 1. Q * K^T via native 3-plane INT8 WMMA (zero FP16 conversion on K)
+            // 1. Q * K^T via native 1/2/3-plane INT8 WMMA (zero FP16 conversion on K)
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 W::iv8 sh{0, 0, 0, 0, 0, 0, 0, 0};
@@ -3201,16 +3223,18 @@ struct PromptAttnWmma {
 #pragma unroll
                     for (int w = 0; w < KN / 4; ++w) bk[w] = (int) d.kx[nt][kk][w];
                     sh = W::mad_s8(qa_h[kk], bk, sh);
-                    sl = W::mad_s8(qa_l[kk], bk, sl);
-                    sm = pw::mad_u8s8(qa_m[kk], bk, sm);
+                    if constexpr (PLANES >= 2) sl = W::mad_s8(qa_l[kk], bk, sl);
+                    if constexpr (PLANES >= 3) sm = pw::mad_u8s8(qa_m[kk], bk, sm);
                 }
                 const float ksc = d.ksc[nt];
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int r = W::row_of(hf, e);
                     if (r < NR) {
-                        part[((size_t) g * NR + r) * PR + nt * 16 + col] =
-                            pw::join3(sh[e], sl[e], sm[e]) * qinv_e[e] * ksc;
+                        const float dot = (PLANES == 1)   ? (float) sh[e]
+                                          : (PLANES == 2) ? pw::join2(sh[e], sl[e])
+                                                          : pw::join3(sh[e], sl[e], sm[e]);
+                        part[((size_t) g * NR + r) * PR + nt * 16 + col] = dot * qinv_e[e] * ksc;
                     }
                 }
             }
@@ -3257,7 +3281,7 @@ struct PromptAttnWmma {
                 }
             }
             sycl::group_barrier(grp);
-            // 4. P * V via native 3-plane INT8 WMMA with 0-bank-conflict 32-bit V loads + in-register 4x4 transpose
+            // 4. P * V via native 1/2/3-plane INT8 WMMA with 0-bank-conflict 32-bit V loads + in-register 4x4 transpose
             float pbuf[2][KN];
             float pmx = 0.0f;
 #pragma unroll
@@ -3271,8 +3295,9 @@ struct PromptAttnWmma {
                 }
             }
             if constexpr (KN == 8) pmx = sycl::fmax(pmx, sycl::permute_group_by_xor(sg, pmx, 16));
-            const float pup = pmx > 0.0f ? 127.0f / pmx : 0.0f;
-            const float pinv_col = pmx * (1.0f / 127.0f);
+            constexpr float kPMax = (PLANES == 1) ? 255.0f : 127.0f;
+            const float pup = pmx > 0.0f ? kPMax / pmx : 0.0f;
+            const float pinv_col = pmx * (1.0f / kPMax);
             float pinv_e[8], a[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -3286,11 +3311,24 @@ struct PromptAttnWmma {
 #pragma unroll
                 for (int w = 0; w < KN / 4; ++w) {
                     int hh[4], ll[4], mm[4];
+                    if constexpr (PLANES == 1) {
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) pw::split3(pbuf[ks][w * 4 + i] * pup, hh[i], ll[i], mm[i]);
-                    pa_h[ks][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
-                    pa_l[ks][w] = (int) pw::pack4(ll[0], ll[1], ll[2], ll[3]);
-                    pa_m[ks][w] = (int) pw::pack4(mm[0], mm[1], mm[2], mm[3]);
+                        for (int i = 0; i < 4; ++i) {
+                            hh[i] = (int) sycl::clamp(sycl::rint(pbuf[ks][w * 4 + i] * pup), 0.0f, 255.0f);
+                        }
+                        pa_h[ks][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
+                    } else if constexpr (PLANES == 2) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) pw::split2(pbuf[ks][w * 4 + i] * pup, hh[i], ll[i]);
+                        pa_h[ks][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa_l[ks][w] = (int) pw::pack4(ll[0], ll[1], ll[2], ll[3]);
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) pw::split3(pbuf[ks][w * 4 + i] * pup, hh[i], ll[i], mm[i]);
+                        pa_h[ks][w] = (int) pw::pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa_l[ks][w] = (int) pw::pack4(ll[0], ll[1], ll[2], ll[3]);
+                        pa_m[ks][w] = (int) pw::pack4(mm[0], mm[1], mm[2], mm[3]);
+                    }
                 }
             }
             const uint32_t* vq_g = &vq[(size_t) g * CH * pw::VR];
@@ -3317,13 +3355,20 @@ struct PromptAttnWmma {
                 W::iv8 tm{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
-                    th = W::mad_s8(pa_h[ks], bv[ks][j], th);
-                    tl = W::mad_s8(pa_l[ks], bv[ks][j], tl);
-                    tm = pw::mad_u8s8(pa_m[ks], bv[ks][j], tm);
+                    if constexpr (PLANES == 1) {
+                        th = pw::mad_u8s8(pa_h[ks], bv[ks][j], th);
+                    } else {
+                        th = W::mad_s8(pa_h[ks], bv[ks][j], th);
+                        tl = W::mad_s8(pa_l[ks], bv[ks][j], tl);
+                        if constexpr (PLANES >= 3) tm = pw::mad_u8s8(pa_m[ks], bv[ks][j], tm);
+                    }
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    acc[j].v[e] = sycl::fma(acc[j].v[e], a[e], pw::join3(th[e], tl[e], tm[e]) * pinv_e[e]);
+                    const float pv = (PLANES == 1)   ? (float) th[e]
+                                     : (PLANES == 2) ? pw::join2(th[e], tl[e])
+                                                     : pw::join3(th[e], tl[e], tm[e]);
+                    acc[j].v[e] = sycl::fma(acc[j].v[e], a[e], pv * pinv_e[e]);
                 }
             }
             // no barrier: vq and vs are this sub-group's own, and part, pr, alpha and valid change only after the next
@@ -3441,10 +3486,23 @@ constexpr size_t wmma_local_bytes() {
            (size_t) NG * pw::CH * pw::VR * 4;
 }
 
-template<int I4R_BITS = 0, int GH = G, int QG = 1, int EPI = 0>
-sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
-                        int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q,
-                        const uint8_t* masks = nullptr, const QsaAttnEpilogue* epi = nullptr) {
+inline int qsa_int8_planes(int i4r_bits) noexcept {
+    static const int env_p = [] {
+        const char* v = strata::env_get("QSA_PLANES");
+        if (v == nullptr || v[0] == '\0') return 0;
+        const int p = (int) std::strtol(v, nullptr, 10);
+        return (p >= 1 && p <= 3) ? p : 0;
+    }();
+    if (env_p != 0) return env_p;
+    // 4/6-bit rotated KV sits below 1-plane INT8 Q / UINT8 P quantization noise (RX 9060 XT 32k KL <= 1.5e-5, -19% attn);
+    // full 8-bit KV defaults to 2-plane (15-bit) matching Intel ESIMD QSA_GQA_QL/PL=2.
+    return i4r_bits > 0 ? 1 : 2;
+}
+
+template<int I4R_BITS = 0, int GH = G, int QG = 1, int EPI = 0, int PLANES = 3>
+sycl::event submit_wmma_planes(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids,
+                               const int32_t* steps, int64_t cap, int64_t n_kv, int64_t page_size, float* attn,
+                               int64_t n_q, const uint8_t* masks, const QsaAttnEpilogue* epi) {
     constexpr int NR = GH * QG;
     const float scale_log2 = 1.4426950408889634f / std::sqrt((float) HD);
     const size_t groups = (QG == 1) ? (size_t) n_q : (size_t) ((n_q + QG - 1) / QG);
@@ -3455,7 +3513,7 @@ sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const i
     const uint32_t epi_flags =
         epi ? ((epi->gate_bf16 ? 1u : 0u) | (epi->rotated ? 2u : 0u)) : 0u;
     return q.submit([&](sycl::handler& h) {
-        PromptAttnWmma<I4R_BITS, GH, QG, EPI> k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
+        PromptAttnWmma<I4R_BITS, GH, QG, EPI, PLANES> k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
                          masks, n_q, q_gate, out_f16, out_xq, out_xs, epi_flags,
                          sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * NR * pw::PR), h),
                          sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NR * pw::PR), h),
@@ -3467,6 +3525,23 @@ sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const i
                          sycl::local_accessor<float, 1>(sycl::range<1>(16), h)};
         h.parallel_for(sycl::nd_range<2>({(size_t) n_kv, groups * pw::WG}, {1, pw::WG}), k);
     });
+}
+
+template<int I4R_BITS = 0, int GH = G, int QG = 1, int EPI = 0>
+sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
+                        int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q,
+                        const uint8_t* masks = nullptr, const QsaAttnEpilogue* epi = nullptr) {
+    const int planes = qsa_int8_planes(I4R_BITS);
+    if (planes == 1) {
+        return submit_wmma_planes<I4R_BITS, GH, QG, EPI, 1>(q, qv, p, ids, steps, cap, n_kv, page_size, attn, n_q,
+                                                            masks, epi);
+    }
+    if (planes == 2) {
+        return submit_wmma_planes<I4R_BITS, GH, QG, EPI, 2>(q, qv, p, ids, steps, cap, n_kv, page_size, attn, n_q,
+                                                            masks, epi);
+    }
+    return submit_wmma_planes<I4R_BITS, GH, QG, EPI, 3>(q, qv, p, ids, steps, cap, n_kv, page_size, attn, n_q, masks,
+                                                        epi);
 }
 
 // The union of each QG neighbouring queries' selections (ids [n_q, cap], ascending, steps' widths): for group gq the
@@ -4100,6 +4175,11 @@ struct PtxEpiArgs {
     float* out_xs = nullptr;
     int flags = 0;  // bit 0: gate_bf16, bit 1: rotated (FWHT128)
 };
+[[maybe_unused]] inline void split2(float x, int& h, int& l) {
+    const int X = (int) sycl::rint(x * 256.0f);
+    h = (X + 128) >> 8;
+    l = X - (h << 8);
+}
 // x (|x| <= 127) as X = rint(x * 65536) = h * 65536 + l * 256 + m exactly: h and l signed bytes, m an unsigned one
 [[maybe_unused]] inline void split3(float x, int& h, int& l, int& m) {
     const int X = (int) sycl::rint(x * 65536.0f);
@@ -4111,6 +4191,9 @@ struct PtxEpiArgs {
 [[maybe_unused]] inline uint32_t pack4(int a, int b, int c, int d) {
     return (uint32_t) (a & 0xff) | ((uint32_t) (b & 0xff) << 8) | ((uint32_t) (c & 0xff) << 16) |
            ((uint32_t) (d & 0xff) << 24);
+}
+[[maybe_unused]] inline float join2(int h, int l) {
+    return (float) h + (float) l * (1.0f / 256.0f);
 }
 [[maybe_unused]] inline float join3(int h, int l, int m) {   // the parts' exact sums: h + (l * 256 + m) / 65536
     return (float) h + (float) ((l << 8) + m) * (1.0f / 65536.0f);
@@ -4494,10 +4577,11 @@ struct PromptAttnPtx3 {
 // Multi-query union form of PromptAttnPtx3: packs QG adjacent queries of GH query heads into one 16-row m16n8k32
 // tile (ROWS = GH * QG <= 16), sharing K/V cp.async loads and tr4x4 transposes across the union of their selected
 // cells (e.g. GH=8, QG=2 fills all 16 rows and cuts K/V + MMA work by ~44% at ~88% adjacent-query overlap).
-template<int I4R_BITS, int GH, int QG, int EPI = 0>
+template<int I4R_BITS, int GH, int QG, int EPI = 0, int PLANES = 3>
 struct PromptAttnPtx3Union {
     [[maybe_unused]] static constexpr int CH = pv3::CH, THREADS = pm::WG, ROWS = GH * QG;
     static_assert(ROWS <= 16 && QG >= 2 && QG <= 4, "PromptAttnPtx3Union requires 2 <= QG <= 4 and GH * QG <= 16");
+    static_assert(PLANES >= 1 && PLANES <= 3, "PromptAttnPtx3Union supports 1, 2, or 3 INT8 planes");
     const float* q;
     QsaAttnPools p;
     const int32_t* uids;
@@ -4516,8 +4600,10 @@ struct PromptAttnPtx3Union {
         (void) it;
 #else
         using pv2::swz;
+        using pv3::join2;
         using pv3::join3;
         using pv3::pack4;
+        using pv3::split2;
         using pv3::split3;
         using LocalSmem = __attribute__((opencl_local)) pv3::SmemU;
         LocalSmem& S = *reinterpret_cast<LocalSmem*>(
@@ -4577,11 +4663,24 @@ struct PromptAttnPtx3Union {
                 for (int r = 0; r < 4; ++r) {
                     const int rh = r & 1, kh = r >> 1;
                     int hh[4], ll[4], mm[4];
-                    #pragma unroll
-                    for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
-                    qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                    qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                    qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    if constexpr (PLANES == 1) {
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            hh[e] = (int) sycl::fmin(sycl::fmax(sycl::rint(x[rh][ks][kh][e] * up[rh]), -127.0f), 127.0f);
+                        }
+                        qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                    } else if constexpr (PLANES == 2) {
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) split2(x[rh][ks][kh][e] * up[rh], hh[e], ll[e]);
+                        qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                    } else {
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
+                        qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                        qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    }
                 }
         }
 
@@ -4659,16 +4758,21 @@ struct PromptAttnPtx3Union {
                     const uint32_t b1 = *reinterpret_cast<const __attribute__((opencl_local)) uint32_t*>(
                         K + swz(cell, ks * 32 + 16 + tig * 4));
                     pv2::nv::mma_s8(ch, qa[0][ks], b0, b1);
-                    pv2::nv::mma_s8(cl, qa[1][ks], b0, b1);
-                    pv2::nv::mma_u8s8(cm, qa[2][ks], b0, b1);
+                    if constexpr (PLANES >= 2) pv2::nv::mma_s8(cl, qa[1][ks], b0, b1);
+                    if constexpr (PLANES >= 3) pv2::nv::mma_u8s8(cm, qa[2][ks], b0, b1);
                 }
                 const int c = nt * 8 + 2 * tig;
                 const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
-                S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
-                S.part[warp][gid][c + 1] = join3(ch[1], cl[1], cm[1]) * qinv[0] * s1;
+                auto combine_dot = [](int h, int l, int m) -> float {
+                    if constexpr (PLANES == 1) return (float) h;
+                    else if constexpr (PLANES == 2) return join2(h, l);
+                    else return join3(h, l, m);
+                };
+                S.part[warp][gid][c] = combine_dot(ch[0], cl[0], cm[0]) * qinv[0] * s0;
+                S.part[warp][gid][c + 1] = combine_dot(ch[1], cl[1], cm[1]) * qinv[0] * s1;
                 if (gid + 8 < ROWS) {
-                    S.part[warp][gid + 8][c] = join3(ch[2], cl[2], cm[2]) * qinv[1] * s0;
-                    S.part[warp][gid + 8][c + 1] = join3(ch[3], cl[3], cm[3]) * qinv[1] * s1;
+                    S.part[warp][gid + 8][c] = combine_dot(ch[2], cl[2], cm[2]) * qinv[1] * s0;
+                    S.part[warp][gid + 8][c + 1] = combine_dot(ch[3], cl[3], cm[3]) * qinv[1] * s1;
                 }
             }
             sycl::group_barrier(sg);
@@ -4726,22 +4830,36 @@ struct PromptAttnPtx3Union {
                         }
                     }
                     float up[2];
+                    constexpr float kPMax = (PLANES == 1) ? 255.0f : 127.0f;
                     #pragma unroll
                     for (int rh = 0; rh < 2; ++rh) {
                         #pragma unroll
                         for (int o = 1; o < 4; o <<= 1)
                             mx[rh] = sycl::fmax(mx[rh], sycl::permute_group_by_xor(sg, mx[rh], o));
-                        up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
-                        pinv[rh] = mx[rh] * (1.0f / 127.0f);
+                        up[rh] = mx[rh] > 0.0f ? kPMax / mx[rh] : 0.0f;
+                        pinv[rh] = mx[rh] * (1.0f / kPMax);
                     }
                     #pragma unroll
                     for (int r = 0; r < 4; ++r) {
                         int hh[4], ll[4], mm[4];
-                        #pragma unroll
-                        for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
-                        pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                        pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                        pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                        if constexpr (PLANES == 1) {
+                            #pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                hh[e] = (int) sycl::fmin(sycl::fmax(sycl::rint(a[r][e] * up[r & 1]), 0.0f), 255.0f);
+                            }
+                            pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        } else if constexpr (PLANES == 2) {
+                            #pragma unroll
+                            for (int e = 0; e < 4; ++e) split2(a[r][e] * up[r & 1], hh[e], ll[e]);
+                            pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                            pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                        } else {
+                            #pragma unroll
+                            for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
+                            pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                            pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                            pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                        }
                     }
                 }
                 uint32_t bv[2][8];
@@ -4762,16 +4880,25 @@ struct PromptAttnPtx3Union {
                 if (more) issue(r_nxt, 1);
                 if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
                 const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+                auto combine_pv = [](int h, int l, int m) -> float {
+                    if constexpr (PLANES == 1) return (float) h;
+                    else if constexpr (PLANES == 2) return join2(h, l);
+                    else return join3(h, l, m);
+                };
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
-                    pv2::nv::mma_s8(ch, pa[0], bv[0][j], bv[1][j]);
-                    pv2::nv::mma_s8(cl, pa[1], bv[0][j], bv[1][j]);
-                    pv2::nv::mma_u8s8(cm, pa[2], bv[0][j], bv[1][j]);
-                    acc[j][0] = sycl::fma(acc[j][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
-                    acc[j][1] = sycl::fma(acc[j][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
-                    acc[j][2] = sycl::fma(acc[j][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
-                    acc[j][3] = sycl::fma(acc[j][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                    if constexpr (PLANES == 1) {
+                        pv2::nv::mma_u8s8(ch, pa[0], bv[0][j], bv[1][j]);
+                    } else {
+                        pv2::nv::mma_s8(ch, pa[0], bv[0][j], bv[1][j]);
+                        pv2::nv::mma_s8(cl, pa[1], bv[0][j], bv[1][j]);
+                        if constexpr (PLANES >= 3) pv2::nv::mma_u8s8(cm, pa[2], bv[0][j], bv[1][j]);
+                    }
+                    acc[j][0] = sycl::fma(acc[j][0], a0, combine_pv(ch[0], cl[0], cm[0]) * pinv[0]);
+                    acc[j][1] = sycl::fma(acc[j][1], a0, combine_pv(ch[1], cl[1], cm[1]) * pinv[0]);
+                    acc[j][2] = sycl::fma(acc[j][2], a1, combine_pv(ch[2], cl[2], cm[2]) * pinv[1]);
+                    acc[j][3] = sycl::fma(acc[j][3], a1, combine_pv(ch[3], cl[3], cm[3]) * pinv[1]);
                 }
             }
             r_nxt = row_of(cell_nn);
@@ -4945,17 +5072,35 @@ sycl::event launch_ptx3(sycl::queue& q, const float* qv, QsaAttnPools p, const i
     });
 }
 
-template<int I4R_BITS, int GH, int QG, int EPI = 0>
-sycl::event launch_ptx3_union(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* uids,
-                              const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
-                              int64_t page_size, float* attn, int64_t n_q, int64_t groups, pv3::PtxEpiArgs epi = {}) {
+template<int I4R_BITS, int GH, int QG, int EPI = 0, int PLANES = 3>
+sycl::event submit_ptx3_union_planes(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* uids,
+                                     const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
+                                     int64_t page_size, float* attn, int64_t n_q, int64_t groups,
+                                     pv3::PtxEpiArgs epi) {
     const float scale_log2 = 1.4426950408889634f / std::sqrt((float) HD);
     return q.submit([&](sycl::handler& h) {
-        PromptAttnPtx3Union<I4R_BITS, GH, QG, EPI> k{
+        PromptAttnPtx3Union<I4R_BITS, GH, QG, EPI, PLANES> k{
             qv, p, uids, umasks, ucount, ucap, n_kv, page_size, n_q, scale_log2, attn, epi,
             sycl::local_accessor<uint8_t, 1>(sycl::range<1>(sizeof(pv3::SmemU)), h)};
         h.parallel_for(sycl::nd_range<2>({(size_t) n_kv, (size_t) groups * pm::WG}, {1, pm::WG}), k);
     });
+}
+
+template<int I4R_BITS, int GH, int QG, int EPI = 0>
+sycl::event launch_ptx3_union(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* uids,
+                              const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
+                              int64_t page_size, float* attn, int64_t n_q, int64_t groups, pv3::PtxEpiArgs epi = {}) {
+    const int planes = qsa_int8_planes(I4R_BITS);
+    if (planes == 1) {
+        return submit_ptx3_union_planes<I4R_BITS, GH, QG, EPI, 1>(q, qv, p, uids, umasks, ucount, ucap, n_kv, page_size,
+                                                                  attn, n_q, groups, epi);
+    }
+    if (planes == 2) {
+        return submit_ptx3_union_planes<I4R_BITS, GH, QG, EPI, 2>(q, qv, p, uids, umasks, ucount, ucap, n_kv, page_size,
+                                                                  attn, n_q, groups, epi);
+    }
+    return submit_ptx3_union_planes<I4R_BITS, GH, QG, EPI, 3>(q, qv, p, uids, umasks, ucount, ucap, n_kv, page_size,
+                                                              attn, n_q, groups, epi);
 }
 
 // 16 cells a chunk: 32 kept twice the local memory and ran at half the speed (B70, also with the large register file)

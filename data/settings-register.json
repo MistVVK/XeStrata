@@ -2519,10 +2519,10 @@
   },
   "PROMPT_ATTN_ESIMD": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5117",
-    "src/kernels/xe/flash_attn.cpp:5422",
-    "src/kernels/xe/flash_attn.cpp:5521",
-    "src/kernels/xe/flash_attn.cpp:5547"
+    "src/kernels/xe/flash_attn.cpp:5262",
+    "src/kernels/xe/flash_attn.cpp:5567",
+    "src/kernels/xe/flash_attn.cpp:5666",
+    "src/kernels/xe/flash_attn.cpp:5692"
    ]
   },
   "PROMPT_ATTN_FLASH": {
@@ -2532,9 +2532,9 @@
   },
   "PROMPT_ATTN_IMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5180",
-    "src/kernels/xe/flash_attn.cpp:5259",
-    "src/kernels/xe/flash_attn.cpp:5459"
+    "src/kernels/xe/flash_attn.cpp:5325",
+    "src/kernels/xe/flash_attn.cpp:5404",
+    "src/kernels/xe/flash_attn.cpp:5604"
    ]
   },
   "PROMPT_ATTN_MMA": {
@@ -2551,25 +2551,25 @@
   },
   "PROMPT_ATTN_PTX": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5176",
-    "src/kernels/xe/flash_attn.cpp:5255",
-    "src/kernels/xe/flash_attn.cpp:5454"
+    "src/kernels/xe/flash_attn.cpp:5321",
+    "src/kernels/xe/flash_attn.cpp:5400",
+    "src/kernels/xe/flash_attn.cpp:5599"
    ]
   },
   "PROMPT_ATTN_Q4": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:4973"
+    "src/kernels/xe/flash_attn.cpp:5118"
    ]
   },
   "PROMPT_ATTN_SELECT": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5668"
+    "src/kernels/xe/flash_attn.cpp:5813"
    ]
   },
   "PROMPT_ATTN_WMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5263",
-    "src/kernels/xe/flash_attn.cpp:5464"
+    "src/kernels/xe/flash_attn.cpp:5408",
+    "src/kernels/xe/flash_attn.cpp:5609"
    ]
   },
   "PROMPT_PROFILE": {
@@ -2650,6 +2650,11 @@
     "src/kernels/xe/qsa_decode_attn_parts.hpp:3035"
    ]
   },
+  "QSA_PLANES": {
+   "reads": [
+    "src/kernels/xe/flash_attn.cpp:3491"
+   ]
+  },
   "QSA_ROWS": {
    "reads": [
     "src/core/verify.cpp:1854"
@@ -2675,10 +2680,10 @@
   },
   "QSA_UNION": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5091",
-    "src/kernels/xe/flash_attn.cpp:5115",
-    "src/kernels/xe/flash_attn.cpp:5174",
-    "src/kernels/xe/flash_attn.cpp:5266"
+    "src/kernels/xe/flash_attn.cpp:5236",
+    "src/kernels/xe/flash_attn.cpp:5260",
+    "src/kernels/xe/flash_attn.cpp:5319",
+    "src/kernels/xe/flash_attn.cpp:5411"
    ]
   },
   "QUANT_GATHER": {
