@@ -719,8 +719,8 @@ if(STRATA_ENABLE_XE)
       math(EXPR _strata_cutlass_minor "(${CMAKE_MATCH_1} % 1000) / 10")
       include(FetchContent)
       FetchContent_Populate(strata_cutlass QUIET
-        URL https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.8.1.tar.gz
-        URL_HASH SHA256=71fc2892e8bcd929398b5aa72e3393af1bad0cae9814cd75661ca88e688c2159
+        URL https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.9.0.tar.gz
+        URL_HASH SHA256=9d64fe4f29d02b040ee43907b20710e2951c75a9e42c0353fff3428d160ed3a5
         DOWNLOAD_EXTRACT_TIMESTAMP FALSE SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cutlass-src
         SUBBUILD_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cutlass-subbuild)
       list(SORT _strata_cutlass_sm COMPARE NATURAL)
@@ -1443,8 +1443,8 @@ if(STRATA_ENABLE_XE)
           include(ExternalProject)
           set(_strata_xz_dir ${CMAKE_BINARY_DIR}/_deps/aotriton/xz)
           ExternalProject_Add(strata_xz
-            URL https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.gz
-            URL_HASH SHA256=0014c7886930454fe8bd4228665b51af55eeae560ea135c9c4cd33f55b2591d9
+            URL https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.gz
+            URL_HASH SHA256=7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789
             DOWNLOAD_EXTRACT_TIMESTAMP FALSE PREFIX ${CMAKE_BINARY_DIR}/_deps/aotriton/xz-build
             CMAKE_ARGS ${_strata_win_ep} -DCMAKE_INSTALL_PREFIX=${_strata_xz_dir} -DBUILD_SHARED_LIBS=OFF
               -DBUILD_TESTING=OFF -DXZ_TOOL_XZ=OFF -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF -DXZ_TOOL_LZMAINFO=OFF
@@ -1531,8 +1531,8 @@ if(STRATA_ENABLE_XE)
       set(_strata_kitchen_url URL ${STRATA_KITCHEN_SOURCE})
     else()
       set(_strata_kitchen_url
-        URL https://github.com/Comfy-Org/comfy-kitchen/archive/refs/tags/v0.2.42.tar.gz
-        URL_HASH SHA256=9e68c366691d62fe4ac6a381d7d5c7f092bb1b8124cf61c0e974f54e3fab21e3)
+        URL https://github.com/Comfy-Org/comfy-kitchen/archive/refs/tags/v0.2.43.tar.gz
+        URL_HASH SHA256=3de7db6065988e0fd90a076ec66afe90cae4a8b910e07aea82f5d3c5ce042ef2)
     endif()
     FetchContent_Populate(strata_kitchen QUIET ${_strata_kitchen_url}
       PATCH_COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}/_deps ${GIT_EXECUTABLE} apply
@@ -1611,8 +1611,8 @@ if(STRATA_ENABLE_XE)
     if(_strata_cudnn_inc)
       include(FetchContent)
       FetchContent_Populate(strata_cudnn_fe QUIET
-        URL https://github.com/NVIDIA/cudnn-frontend/archive/refs/tags/v1.33.0.tar.gz
-        URL_HASH SHA256=135a2c56c91dc6b1eca6a75369a0c8c8a3747da95c099be31b4f2a9788f91ce6
+        URL https://github.com/NVIDIA/cudnn-frontend/archive/refs/tags/v1.35.0.tar.gz
+        URL_HASH SHA256=45074c3c1c12c9c6efaba5de9c1716a35f99bf5ab36a2786f2d9b420fbcc3b44
         DOWNLOAD_EXTRACT_TIMESTAMP FALSE SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cudnn_fe-src
         SUBBUILD_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cudnn_fe-subbuild)
       # built into strata_kernels_cuda_host (linked publicly by strata_kernels): plain models share kernels::cudnn_sdpa
@@ -1638,7 +1638,7 @@ if(STRATA_ENABLE_XE)
       set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_DEFINITIONS
                    CUDNN_FRONTEND_SKIP_JSON_LIB)
       if(WIN32)
-        # cudnn-frontend's own loading takes only CUDA 13's runtime on Windows (v1.33.0's cudnn_frontend_shim.h stops
+        # cudnn-frontend's own loading takes only CUDA 13's runtime on Windows (v1.35.0's cudnn_frontend_shim.h stops
         # the build before it), so on Windows cuDNN and the CUDA runtime are linked by their import libraries
         # (cuDNN's lib/x64, STRATA_CUDA_WINDOWS_LIBS) and loaded when cuDNN is first used (/DELAYLOAD): the engine
         # starts without them, and open_cudnn loads them first, from where the user installed them.
