@@ -1,16 +1,16 @@
 SPDX-FileCopyrightText: Intel Corporation and the oneDNN contributors
 SPDX-License-Identifier: Apache-2.0
 
-sdpa-bwd-pack-strides: oneDNN's pull request #6468 (Barzin, open on 2026-11-09), on v3.14.2, applied by
-CMakeLists.txt; #6472 stands on it.
+sdpa-bwd-pack-strides: oneDNN's pull request #6468 (Barzin, open on 2026-11-09), rebased onto rls-v3.15
+(f8e18a6256), applied by CMakeLists.txt; #6472 stands on it.
 
 The SDPA's fused backward packs its tensors' strides once, when the primitive is made, not at each run.
 ---
 diff --git a/src/common/memory_tracking.hpp b/src/common/memory_tracking.hpp
-index d2e68f7..c0b23de 100644
+index 5a113d0..d9df398 100644
 --- a/src/common/memory_tracking.hpp
 +++ b/src/common/memory_tracking.hpp
-@@ -334,7 +334,6 @@ enum {
+@@ -337,7 +337,6 @@ enum {
      key_sdpa_dQ_reduction,
      key_sdpa_dK_reduction,
      key_sdpa_dV_reduction,
@@ -19,7 +19,7 @@ index d2e68f7..c0b23de 100644
      key_softmax_reduction,
      key_softmax_interim_store,
 diff --git a/src/gpu/intel/sdpa/micro.cpp b/src/gpu/intel/sdpa/micro.cpp
-index 7294f64..a2d2911 100644
+index 4760d87..7c5404c 100644
 --- a/src/gpu/intel/sdpa/micro.cpp
 +++ b/src/gpu/intel/sdpa/micro.cpp
 @@ -15,6 +15,8 @@
@@ -29,9 +29,9 @@ index 7294f64..a2d2911 100644
 +
 +#include <cstring>
  #include "gpu/intel/sdpa/configs.hpp"
+ #include "gpu/intel/sdpa/select.hpp"
  
- #include "common/c_types_map.hpp"
-@@ -1119,11 +1121,6 @@ status_t micro_bwd_t::pd_t::init_scratchpad(const impl::engine_t *engine) {
+@@ -1315,11 +1317,6 @@ status_t micro_bwd_t::pd_t::init_scratchpad(const impl::engine_t *engine) {
      scratchpad.book(memory_tracking::names::key_sdpa_Di, Di_size, sizeof(float),
              gpu_align);
  
@@ -43,7 +43,7 @@ index 7294f64..a2d2911 100644
      return status::success;
  }
  
-@@ -1738,6 +1735,125 @@ status_t micro_fwd_t::execute_forward(const exec_ctx_t &ctx) const {
+@@ -1988,6 +1985,125 @@ status_t micro_fwd_t::execute_forward(const exec_ctx_t &ctx) const {
      return parallel_for(ctx, nd_range, kernel_, arg_list);
  }
  
@@ -169,7 +169,7 @@ index 7294f64..a2d2911 100644
  status_t micro_bwd_t::execute_backward(const exec_ctx_t &ctx) const {
      const auto &qry = CTX_IN_STORAGE(DNNL_ARG_QUERIES);
      const auto &key = CTX_IN_STORAGE(DNNL_ARG_KEYS);
-@@ -1758,8 +1874,6 @@ status_t micro_bwd_t::execute_backward(const exec_ctx_t &ctx) const {
+@@ -2008,8 +2124,6 @@ status_t micro_bwd_t::execute_backward(const exec_ctx_t &ctx) const {
              memory_tracking::names::key_sdpa_dK_reduction);
      auto diff_v_scratch = ctx.get_scratchpad_grantor().get_memory_storage(
              memory_tracking::names::key_sdpa_dV_reduction);
@@ -178,7 +178,7 @@ index 7294f64..a2d2911 100644
  
      const bool with_dS = pd()->with_dS();
  
-@@ -1768,11 +1882,7 @@ status_t micro_bwd_t::execute_backward(const exec_ctx_t &ctx) const {
+@@ -2018,11 +2132,7 @@ status_t micro_bwd_t::execute_backward(const exec_ctx_t &ctx) const {
      const dim_t K = pd()->desc()->keys();
      const dim_t D = pd()->desc()->head_size();
  
@@ -190,7 +190,7 @@ index 7294f64..a2d2911 100644
      const bool needs_zero_dKV = (kv_group_size > 1);
  
      const bool all_q_visited
-@@ -1800,57 +1910,17 @@ status_t micro_bwd_t::execute_backward(const exec_ctx_t &ctx) const {
+@@ -2050,57 +2160,17 @@ status_t micro_bwd_t::execute_backward(const exec_ctx_t &ctx) const {
      auto sg_per_wg
              = std::max(std::max(sg_per_wg_BcBr, sg_per_wg_DBc), sg_per_wg_DBr);
  
@@ -256,7 +256,7 @@ index 7294f64..a2d2911 100644
  
      auto append_qry_offs
              = [](compute::kernel_arg_list_t &arg_list, const offset_t &offs) {
-@@ -1982,58 +2052,8 @@ status_t micro_bwd_t::execute_backward(const exec_ctx_t &ctx) const {
+@@ -2232,58 +2302,8 @@ status_t micro_bwd_t::execute_backward(const exec_ctx_t &ctx) const {
      arg_list.append(mask_type);
      if (pd()->with_attn_mask()) arg_list.append(attn_mask);
  
@@ -318,10 +318,10 @@ index 7294f64..a2d2911 100644
      const int remainder_k = (K % wg_tile_k) != 0;
  
 diff --git a/src/gpu/intel/sdpa/micro.hpp b/src/gpu/intel/sdpa/micro.hpp
-index 16941e2..ca16d15 100644
+index aecefeb..dc75986 100644
 --- a/src/gpu/intel/sdpa/micro.hpp
 +++ b/src/gpu/intel/sdpa/micro.hpp
-@@ -624,11 +624,18 @@ struct micro_bwd_t : public primitive_t {
+@@ -729,11 +729,18 @@ struct micro_bwd_t : public primitive_t {
  
      status_t init(impl::engine_t *engine) override;
  

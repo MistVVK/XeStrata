@@ -1312,8 +1312,8 @@ if(STRATA_ENABLE_XE)
       set(_strata_onednn_url URL ${STRATA_ONEDNN_SOURCE})
     else()
       set(_strata_onednn_url
-        URL https://github.com/uxlfoundation/oneDNN/archive/refs/tags/v3.14.2.tar.gz
-        URL_HASH SHA256=ed509c84b9d73bacabff00e6aaedbde570568e26dedb129030fee9c8c196f168)
+        URL https://github.com/uxlfoundation/oneDNN/archive/f8e18a62567d2999d8b2233b3a5638bd79a8ebd4.tar.gz
+        URL_HASH SHA256=2b87bfe3b8e8226df46122f1c6efa349c77cc0f7e808de25583446de794bdc08)
     endif()
     set(_strata_onednn_dir ${CMAKE_BINARY_DIR}/onednn)
     set(_strata_onednn_args -DCMAKE_INSTALL_PREFIX=${_strata_onednn_dir} -DCMAKE_INSTALL_LIBDIR=lib

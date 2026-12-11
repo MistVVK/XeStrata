@@ -69,7 +69,7 @@ ROWS: list[dict[str, Any]] = [
      "part": "aotriton", "win": ["app/engine/aotriton_v2.dll", "app/engine/aotriton.images/*"]},
     {"name": "liblzma of XZ Utils (linked into AOTriton's library)", "version": "5.8.5", "license": "0BSD",
      "source": "https://tukaani.org/xz/", "texts": ["src:third_party/main/xz/COPYING.0BSD"], "part": "aotriton"},
-    {"name": "oneDNN", "version": "3.14.2",
+    {"name": "oneDNN", "version": "3.15-rls (f8e18a6256)",
      "license": "Apache-2.0 (parts of it under other licenses, listed in THIRD-PARTY-PROGRAMS)",
      "source": "https://github.com/uxlfoundation/oneDNN",
      "texts": ["src:third_party/main/oneDNN/LICENSE", "src:third_party/main/oneDNN/THIRD-PARTY-PROGRAMS"],
