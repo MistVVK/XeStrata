@@ -141,15 +141,15 @@ template <int RT>
 void resolve_launch(sycl::queue& queue, const KvStreamMap mm, const int32_t* ids, const int32_t* steps, int nq,
                     int capi, int page_size) {
     queue.submit([&](sycl::handler& hd) {
-        sycl::local_accessor<int, 1> sh(sycl::range<1>(3), hd);          // s_nmiss, s_lookups, s_cut
+        sycl::local_accessor<int, 1> sh(sycl::range<1>(2), hd);          // s_nmiss, s_cut
         sycl::local_accessor<int, 1> warp_sums(sycl::range<1>(32), hd);
         hd.parallel_for<KvResolveKernel<RT>>(sycl::nd_range<1>(RT, RT),
                                             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const auto grp = it.get_group();
             const int tid = (int) it.get_local_id(0);
-            local_atomic<int> s_nmiss(sh[0]), s_lookups(sh[1]);
+            local_atomic<int> s_nmiss(sh[0]);
             const int epoch = mm.ctl[0] + 1;
-            if (tid == 0) { sh[0] = 0; sh[1] = 0; }
+            if (tid == 0) sh[0] = 0;
             sycl::group_barrier(grp);
             int lookups = 0;
             for (int q = 0; q < nq; ++q) {
@@ -170,7 +170,7 @@ void resolve_launch(sycl::queue& queue, const KvStreamMap mm, const int32_t* ids
                     }
                 }
             }
-            s_lookups.fetch_add(lookups);
+            const int tot_lookups = sycl::reduce_over_group(grp, lookups, sycl::plus<int>());
             sycl::group_barrier(grp);
             const int need = sh[0], n = (int) mm.n_slots;
             int hand = mm.ctl[1], got = 0;
@@ -181,11 +181,11 @@ void resolve_launch(sycl::queue& queue, const KvStreamMap mm, const int32_t* ids
                 int total = 0;
                 const int rank = block_scan<RT / WARP>(it, cand ? 1 : 0, warp_sums, total);
                 const int want = need - got;
-                if (tid == 0) sh[2] = RT;
+                if (tid == 0) sh[1] = RT;
                 sycl::group_barrier(grp);
-                if (cand && rank == want - 1) sh[2] = tid + 1;   // the hand stops just past the last slot taken
+                if (cand && rank == want - 1) sh[1] = tid + 1;   // the hand stops just past the last slot taken
                 sycl::group_barrier(grp);
-                const int cut = sh[2];
+                const int cut = sh[1];
                 if (cand && rank < want) {
                     mm.miss_slot[got + rank] = j;
                     mm.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
@@ -215,7 +215,7 @@ void resolve_launch(sycl::queue& queue, const KvStreamMap mm, const int32_t* ids
                 if (placed < need) mm.ctl[3] = 1;
                 auto* c = reinterpret_cast<unsigned long long*>(mm.ctl + 4);
                 c[0] += (unsigned long long) placed;
-                c[1] += (unsigned long long) sh[1];
+                c[1] += (unsigned long long) tot_lookups;
                 c[2] += 1ull;
             }
         });
@@ -245,9 +245,12 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     const Runs r = runs_of(slots, host, fmt, s);
     const auto e = queue.parallel_for(sycl::nd_range<1>(size_t{96} * 128, 128), [=](sycl::nd_item<1> it) {
         const int need = mm.ctl[2];
+        if (need <= 0) return;
         for (int k = (int) it.get_group(0); k < need; k += 96) {
             const long long b = mm.miss_block[k], sl = mm.miss_slot[k];
-            for (int a = 0; a < r.n; ++a) {
+#pragma unroll
+            for (int a = 0; a < 4; ++a) {
+                if (a >= r.n) break;
                 const auto* src = reinterpret_cast<const sycl::uint4*>(r.src[a] + b * r.len[a]);
                 auto* dst = reinterpret_cast<sycl::uint4*>(r.dst[a] + sl * r.len[a]);
                 for (int i = (int) it.get_local_id(0); i < r.len[a] / 16; i += 128) dst[i] = src[i];
