@@ -7,6 +7,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/kernels/flash_loop_adapter.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -641,6 +642,10 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         const auto& dst = owned(to, j);
         if (!copy(dst.idx_tail, src.idx_tail, a.tail, error) || !copy(dst.idx_dead, src.idx_dead, a.dead, error) ||
             !copy(dst.idx_block_pos, src.idx_block_pos, a.block_pos, error)) return false;
+        if (dst.idx_dead_q8 && src.idx_dead_q8 && dst.idx_dead_q8_s && src.idx_dead_q8_s) {
+            if (!copy(dst.idx_dead_q8, src.idx_dead_q8, (size_t) g.idx_key_dim, error) ||
+                !copy(dst.idx_dead_q8_s, src.idx_dead_q8_s, sizeof(float), error)) return false;
+        }
     }
     to.ple_prev[0] = from.ple_prev[0];
     to.ple_prev[1] = from.ple_prev[1];
@@ -674,6 +679,11 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             for (size_t j = 0; j < owned_qsa(ss, g); ++j) {
                 const auto& st = owned(ss, j);
                 if (!copy(st.idx_pooled + row * g.idx_key_dim, st.idx_dead, z.dead, error)) return false;
+                if (st.idx_pooled_q8 && st.idx_pooled_q8_s && st.idx_dead_q8 && st.idx_dead_q8_s) {
+                    strata::kernels::native_qsa_indexer_sync_q8(st.idx_pooled, st.idx_dead, (int64_t) (row + 1),
+                                                                st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8,
+                                                                st.idx_dead_q8_s, stream);
+                }
             }
         }
         ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
@@ -701,6 +711,11 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            if (st.idx_pooled_q8 && st.idx_pooled_q8_s && st.idx_dead_q8 && st.idx_dead_q8_s) {
+                strata::kernels::native_qsa_indexer_sync_q8(st.idx_pooled, st.idx_dead, (int64_t) (row + 1),
+                                                            st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8,
+                                                            st.idx_dead_q8_s, stream);
+            }
         }
     }
     const size_t tokens = c.ids.size();

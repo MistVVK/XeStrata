@@ -240,6 +240,10 @@ struct QsaIndexerBuffers {
     float* dead = nullptr;
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
+    int8_t* pooled_q8 = nullptr;
+    float* pooled_q8_s = nullptr;
+    int8_t* dead_q8 = nullptr;
+    float* dead_q8_s = nullptr;
 };
 
 /// The largest context the selection's capacity is sized for: `qsa_selection_width(kTopkMaxCells, s)` ids.

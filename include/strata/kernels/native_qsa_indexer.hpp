@@ -68,10 +68,18 @@ struct QsaIndexerLayers {
     float* dead[kMax] = {};
     float* pooled[kMax] = {};
     int32_t* block_pos[kMax] = {};
+    int8_t* pooled_q8[kMax] = {};
+    float* pooled_q8_s[kMax] = {};
+    int8_t* dead_q8[kMax] = {};
+    float* dead_q8_s[kMax] = {};
 };
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream);
+
+/// Re-quantize `n_blocks` rows of `pooled` and `dead` into the symmetric int8 shadow buffers (used after snapshot/checkpoint restore).
+void native_qsa_indexer_sync_q8(const float* pooled, const float* dead, int64_t n_blocks, int8_t* pooled_q8,
+                                float* pooled_q8_s, int8_t* dead_q8, float* dead_q8_s, void* stream);
 
 } // namespace strata::kernels

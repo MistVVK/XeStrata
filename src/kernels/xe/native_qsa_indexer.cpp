@@ -33,6 +33,42 @@ inline float warp_sum(const sycl::sub_group& sg, float x) {
     for (int offset = 16; offset; offset >>= 1) x += sycl::permute_group_by_xor(sg, x, offset);
     return x;
 }
+inline float warp_max(const sycl::sub_group& sg, float x) {
+    for (int offset = 16; offset; offset >>= 1) x = sycl::fmax(x, sycl::permute_group_by_xor(sg, x, offset));
+    return x;
+}
+inline void store_pooled_q8(const sycl::nd_item<1>& it, float* partials, int d, float y, int8_t* pooled_q8,
+                            float* pooled_q8_s, int8_t* dead_q8, float* dead_q8_s, int64_t bl, bool is_zero,
+                            bool copy_dead_next) {
+    if (!pooled_q8 || !pooled_q8_s || !dead_q8 || !dead_q8_s) return;
+    const sycl::sub_group sg = it.get_sub_group();
+    const int lane = d % 32;
+    const float wmax = warp_max(sg, d < D ? sycl::fabs(y) : 0.0f);
+    if (lane == 0) partials[d / 32] = wmax;
+    sycl::group_barrier(it.get_group());
+    const float gmax = sycl::fmax(sycl::fmax(partials[0], partials[1]), sycl::fmax(partials[2], partials[3]));
+    const float sc = gmax * (1.0f / 127.0f);
+    const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+    if (d < D) {
+        int qi = sc > 0.0f ? int(sycl::rint(y * inv)) : 0;
+        qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+        const int8_t qv = static_cast<int8_t>(qi);
+        pooled_q8[std::size_t(bl) * D + std::size_t(d)] = qv;
+        if (is_zero) {
+            dead_q8[d] = qv;
+        } else if (copy_dead_next) {
+            pooled_q8[std::size_t(bl + 1) * D + std::size_t(d)] = dead_q8[d];
+        }
+    }
+    if (d == 0) {
+        pooled_q8_s[bl] = sc;
+        if (is_zero) {
+            dead_q8_s[0] = sc;
+        } else if (copy_dead_next) {
+            pooled_q8_s[bl + 1] = dead_q8_s[0];
+        }
+    }
+}
 // SET_ROWS stores F16; GET_ROWS expands those exact values to F32
 inline float through_f16(float x) { return f32_from_f16(f16_from_f32(x)); }
 
@@ -89,6 +125,7 @@ sycl::queue& queue_for(void* stream) {
 inline void append_cells(const sycl::nd_item<1>& it, float* values, float* partials, const float* raw,
                          const int32_t* relative_pos_device, int pos_stride, int n_steps, int32_t pos_base,
                          const float* gamma, float epsilon, float* tail, float* dead, float* pooled, int32_t* block_pos,
+                         int8_t* pooled_q8, float* pooled_q8_s, int8_t* dead_q8, float* dead_q8_s,
                          int mc, float theta_scale, float theta_base, const int32_t* mtab, bool scaled, const RopeKernelArgs& ka,
                          const RopeTab& tab, const float* block_gamma, bool bf16_table, int32_t first_pos = 0) {
     const int d = int(it.get_local_id(0));
@@ -122,14 +159,17 @@ inline void append_cells(const sycl::nd_item<1>& it, float* values, float* parti
         const float scale = sycl::rsqrt(square_sum / D + epsilon);
         if (d < D) values[d] = scale * mean * (block_gamma ? block_gamma[d] : gamma[d]);
         sycl::group_barrier(it.get_group());
-        if (d >= D) continue;
         const int bl = pos / R;
         const int rope_pos = pos == 0 ? 0 : pos_base + R * bl;
-        const float y = pooled_value(values, d, rope_pos, theta_scale, theta_base, mtab, pos == 0, scaled, ka, tab, bf16_table);
-        pooled[std::size_t(bl) * D + d] = y;
-        if (pos == 0) dead[d] = y;
-        else pooled[std::size_t(bl + 1) * D + d] = dead[d];
-        if (d == 0 && pos != 0) *block_pos = rope_pos;
+        float y = 0.0f;
+        if (d < D) {
+            y = pooled_value(values, d, rope_pos, theta_scale, theta_base, mtab, pos == 0, scaled, ka, tab, bf16_table);
+            pooled[std::size_t(bl) * D + d] = y;
+            if (pos == 0) dead[d] = y;
+            else pooled[std::size_t(bl + 1) * D + d] = dead[d];
+            if (d == 0 && pos != 0) *block_pos = rope_pos;
+        }
+        store_pooled_q8(it, partials, d, y, pooled_q8, pooled_q8_s, dead_q8, dead_q8_s, bl, pos == 0, pos != 0);
     }
 }
 
@@ -168,12 +208,17 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     float* dead = b.dead;
     float* pooled = b.pooled;
     int32_t* block_pos = b.block_pos;
+    int8_t* pooled_q8 = b.pooled_q8;
+    float* pooled_q8_s = b.pooled_q8_s;
+    int8_t* dead_q8 = b.dead_q8;
+    float* dead_q8_s = b.dead_q8_s;
     queue_for(stream).submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> values(sycl::range<1>(D), h);
         sycl::local_accessor<float, 1> partials(sycl::range<1>(32), h);
         h.parallel_for(sycl::nd_range<1>(THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             append_cells(it, &values[0], &partials[0], raw, relative_pos_device, pos_stride, n_steps, pos_base, gamma,
-                         epsilon, tail, dead, pooled, block_pos, mc, theta_scale, theta_base, mtab, scaled, ka, tab, block_gamma, bf16_table);
+                         epsilon, tail, dead, pooled, block_pos, pooled_q8, pooled_q8_s, dead_q8, dead_q8_s, mc,
+                         theta_scale, theta_base, mtab, scaled, ka, tab, block_gamma, bf16_table);
         });
     });
 }
@@ -225,7 +270,8 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
             }
             append_cells(it, &values[0], &partials[0], raw0 + (std::size_t) i * (std::size_t) raw_stride,
                          relative_pos_device, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail, L.dead[i],
-                         L.pooled[i], L.block_pos[i], mc, theta_scale, theta_base, mtab, scaled, ka, tab, L.block_gamma[i], L.bf16_table[i]);
+                         L.pooled[i], L.block_pos[i], L.pooled_q8[i], L.pooled_q8_s[i], L.dead_q8[i], L.dead_q8_s[i],
+                         mc, theta_scale, theta_base, mtab, scaled, ka, tab, L.block_gamma[i], L.bf16_table[i]);
         });
     });
 }
@@ -259,6 +305,10 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     float* dead = b.dead;
     float* pooled = b.pooled;
     int32_t* block_pos = b.block_pos;
+    int8_t* pooled_q8 = b.pooled_q8;
+    float* pooled_q8_s = b.pooled_q8_s;
+    int8_t* dead_q8 = b.dead_q8;
+    float* dead_q8_s = b.dead_q8_s;
     if (block_gamma) {
         const Span spans[] = {{raw, (std::size_t(n - 1) * std::size_t(rld) + D) * 4}, {gamma, std::size_t(D) * 4},
             {block_gamma, std::size_t(D) * 4}, {tail, std::size_t(R - 1) * D * 4}, {dead, std::size_t(D) * 4},
@@ -293,10 +343,13 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                 const float scale = sycl::rsqrt(square_sum / D + epsilon);
                 if (d < D) values[d] = scale * mean * (block_gamma ? block_gamma[d] : gamma[d]);
                 sycl::group_barrier(it.get_group());
-                if (d >= D) return;
-                const float y = pooled_value(&values[0], d, 0, theta_scale, theta_base, mtab, true, scaled, ka, tab, bf16_table);
-                pooled[d] = y;
-                dead[d] = y;
+                float y = 0.0f;
+                if (d < D) {
+                    y = pooled_value(&values[0], d, 0, theta_scale, theta_base, mtab, true, scaled, ka, tab, bf16_table);
+                    pooled[d] = y;
+                    dead[d] = y;
+                }
+                store_pooled_q8(it, &partials[0], d, y, pooled_q8, pooled_q8_s, dead_q8, dead_q8_s, 0, true, false);
             });
         });
     }
@@ -335,13 +388,17 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                 const float scale = sycl::rsqrt(square_sum / D + epsilon);
                 if (d < D) values[d] = scale * mean * (block_gamma ? block_gamma[d] : gamma[d]);
                 sycl::group_barrier(it.get_group());
-                if (d >= D) return;
                 const int rope_pos = pos_base + R * int(bl);
-                pooled[std::size_t(bl) * D + d] = pooled_value(&values[0], d, rope_pos, theta_scale, theta_base, mtab, false, scaled, ka, tab, bf16_table);
-                if (bl == hi) {
-                    pooled[std::size_t(bl + 1) * D + d] = dead[d];
-                    if (d == 0) *block_pos = rope_pos;
+                float y = 0.0f;
+                if (d < D) {
+                    y = pooled_value(&values[0], d, rope_pos, theta_scale, theta_base, mtab, false, scaled, ka, tab, bf16_table);
+                    pooled[std::size_t(bl) * D + d] = y;
+                    if (bl == hi) {
+                        pooled[std::size_t(bl + 1) * D + d] = dead[d];
+                        if (d == 0) *block_pos = rope_pos;
+                    }
                 }
+                store_pooled_q8(it, &partials[0], d, y, pooled_q8, pooled_q8_s, dead_q8, dead_q8_s, bl, false, bl == hi);
             });
         });
     }
@@ -370,6 +427,43 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
             tail[sl * D + d] = through_f16(raw[std::size_t(cell - p0) * std::size_t(rld) + std::size_t(d)]);
         });
     }
+}
+
+void native_qsa_indexer_sync_q8(const float* pooled, const float* dead, int64_t n_blocks, int8_t* pooled_q8,
+                                float* pooled_q8_s, int8_t* dead_q8, float* dead_q8_s, void* stream) {
+    if (!pooled || !dead || !pooled_q8 || !pooled_q8_s || !dead_q8 || !dead_q8_s || n_blocks <= 0) return;
+    auto& q = core::Runtime::get().stream(stream);
+    const size_t total = static_cast<size_t>(n_blocks) + 1u;   // blocks [0, n_blocks) plus dead at group n_blocks
+    auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partials(sycl::range<1>(32), h);
+        h.parallel_for(sycl::nd_range<1>(total * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const int64_t g = int64_t(it.get_group(0));
+            const int d = int(it.get_local_id(0));
+            const bool is_dead = (g == n_blocks);
+            const float y = (d < D) ? (is_dead ? dead[d] : pooled[std::size_t(g) * D + std::size_t(d)]) : 0.0f;
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = d % 32;
+            const float wmax = warp_max(sg, d < D ? sycl::fabs(y) : 0.0f);
+            if (lane == 0) partials[d / 32] = wmax;
+            sycl::group_barrier(it.get_group());
+            const float gmax = sycl::fmax(sycl::fmax(partials[0], partials[1]), sycl::fmax(partials[2], partials[3]));
+            const float sc = gmax * (1.0f / 127.0f);
+            const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+            if (d < D) {
+                int qi = sc > 0.0f ? int(sycl::rint(y * inv)) : 0;
+                qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+                const int8_t qv = static_cast<int8_t>(qi);
+                if (is_dead) dead_q8[d] = qv;
+                else pooled_q8[std::size_t(g) * D + std::size_t(d)] = qv;
+            }
+            if (d == 0) {
+                if (is_dead) dead_q8_s[0] = sc;
+                else pooled_q8_s[g] = sc;
+            }
+        });
+    });
+    if (!stream) core::Runtime::get().wait(ev, "native_qsa_indexer_sync_q8");
 }
 
 }  // namespace strata::kernels

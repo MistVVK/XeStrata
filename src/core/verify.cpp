@@ -1732,7 +1732,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 } else
                 for (int t = tb; t < te; ++t) {
                     const QsaState& sx = slot_ss(t).qsa_states[qi];
-                    const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                    const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos,
+                           sx.idx_pooled_q8, sx.idx_pooled_q8_s, sx.idx_dead_q8, sx.idx_dead_q8_s};
                     native_qsa_indexer_append(idx_raw + t * ID, step_ + (size_t) t * kStepCount + kStepPos, 0,
                                               (const float*) wikn->data, EPS, ib, s, sx.max_cells,
                                               rope_scaling(), cs);
@@ -1834,8 +1835,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                                qidx_ + (size_t) t * IQ * ID, step_t, 1, cap_, s,
                                                                sel_ + (size_t) t * cap_, cs);
                             } else {
-                                qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_t, 1,
-                                                 max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
+                                static const bool idx_q8_on = strata::env_auto("QSA_IDX_Q8") != 0;
+                                if (idx_q8_on && sx.idx_pooled_q8 != nullptr && sx.idx_pooled_q8_s != nullptr &&
+                                    sx.idx_dead_q8 != nullptr && sx.idx_dead_q8_s != nullptr) {
+                                    qsa_block_scores_q8(sx.idx_pooled_q8, sx.idx_pooled_q8_s, sx.idx_dead_q8,
+                                                        sx.idx_dead_q8_s, qidx_ + (size_t) t * IQ * ID, step_t, 1,
+                                                        max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
+                                } else {
+                                    qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_t, 1,
+                                                     max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
+                                }
                                 qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_t, 1, max_blocks_, cap_, s,
                                                sel_ + (size_t) t * cap_, cs);
                             }
@@ -1862,9 +1871,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         st.twindex->select_const_steps(st.twindex_layer, st.idx_dead, q_win, st_win, n, cap_, s,
                                                        sel_ + (size_t) tb * cap_, cs);
                     } else {
+                        static const bool idx_q8_on = strata::env_auto("QSA_IDX_Q8") != 0;
                         if (qsa_rows && n > 1)
                             qsa_block_scores_rows(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win,
                                                   cs);
+                        else if (idx_q8_on && st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_s != nullptr &&
+                                 st.idx_dead_q8 != nullptr && st.idx_dead_q8_s != nullptr)
+                            qsa_block_scores_q8(st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s,
+                                                q_win, st_win, n, max_blocks_, s, sc_win, cs);
                         else
                             qsa_block_scores(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win, cs);
                         qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + (size_t) tb * kStepCount, n,
@@ -2745,7 +2759,7 @@ bool Verifier::batch_qsa_below_bound(const int* rows, int S, const int64_t* pos)
             has_qsa = true;
             for (int t = 0; t < S; ++t) {
                 const QsaState& sx = slots_[(size_t) rows[t]]->qsa_states[qi];
-                if (sx.kv_mode == 1 || (sx.twindex != nullptr && sx.twindex_layer >= 0)) return false;
+                if (sx.twindex != nullptr && sx.twindex_layer >= 0) return false;
             }
         }
         ++qi;
@@ -2893,6 +2907,10 @@ bool Verifier::record_commit(std::string& err) {
                 il.dead[nq] = st.idx_dead;
                 il.pooled[nq] = st.idx_pooled;
                 il.block_pos[nq] = st.idx_block_pos;
+                il.pooled_q8[nq] = st.idx_pooled_q8;
+                il.pooled_q8_s[nq] = st.idx_pooled_q8_s;
+                il.dead_q8[nq] = st.idx_dead_q8;
+                il.dead_q8_s[nq] = st.idx_dead_q8_s;
                 ++nq;
                 ++qi;
             }
@@ -2933,7 +2951,8 @@ bool Verifier::record_commit(std::string& err) {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs_);
-                const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
+                           st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s};
                 native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qi * MT * ID, commit_ + 2, 1, (int) MT, 0,
                                                 (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                 rope_scaling(), cs_);
@@ -3702,7 +3721,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     while (t < S && rows[t] == rows[first]) ++t;
                     const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                     copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS, TS, cs_);
-                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
+                           st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s};
                     for (int u = first; u < t; ++u)
                         native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
                                                   commitb_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
@@ -4120,7 +4140,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         while (t < S && rows[t] == rows[first]) ++t;
                         const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                         copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS, TS, cs_);
-                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
+                           st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s};
                         for (int u = first; u < t; ++u)
                             native_qsa_indexer_append(dc_idx_ + (size_t) (qsa_index * R + hbase + u) * ID,
                                                       commitd_ + (size_t) rows[first] * CB + 2 + (u - first), 0,

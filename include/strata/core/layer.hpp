@@ -254,6 +254,10 @@ struct QsaState {
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
     int32_t* idx_block_pos = nullptr;
+    int8_t* idx_pooled_q8 = nullptr; ///< optional (max_cells/idx_block + 2, idx_dim) symmetric int8 shadow for long-ctx decode
+    float* idx_pooled_q8_s = nullptr;///< optional (max_cells/idx_block + 2,) FP32 absmax/127 scale
+    int8_t* idx_dead_q8 = nullptr;   ///< optional (idx_dim,) int8 shadow of idx_dead
+    float* idx_dead_q8_s = nullptr;  ///< optional (1,) FP32 scale of idx_dead
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
