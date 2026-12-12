@@ -47,6 +47,7 @@ struct FwhtI4rSgKernel {
     static_assert(WG_ITEMS % SG == 0);
     static_assert(HD >= SG && (HD % SG) == 0);
     float* data;
+    float* data1;
     int64_t n_rows;
     float norm;
     bool inverse;
@@ -60,8 +61,9 @@ struct FwhtI4rSgKernel {
             constexpr int EL = HD / SG;
             const sycl::sub_group sg = it.get_sub_group();
             const int64_t r = (int64_t) it.get_group(0) * rows_per_group + (int64_t) sg.get_group_linear_id();
-            if (r >= n_rows) return;   // uniform across the row's sub-group
-            float* row = data + r * HD;
+            const int64_t total_rows = data1 ? n_rows * 2 : n_rows;
+            if (r >= total_rows) return;   // uniform across the row's sub-group
+            float* row = (r < n_rows) ? (data + r * HD) : (data1 + (r - n_rows) * HD);
             const int lane = (int) sg.get_local_linear_id();
             float reg[EL];
             if (!inverse) {
@@ -92,22 +94,24 @@ struct FwhtI4rSgKernel {
 };
 
 template<int HD, int SG>
-sycl::event launch_fwht_sg(sycl::queue& q, float* data, int64_t n_rows, float norm, bool inverse) {
+sycl::event launch_fwht_sg(sycl::queue& q, float* data, float* data1, int64_t n_rows, float norm, bool inverse) {
     using K = FwhtI4rSgKernel<HD, SG>;
-    const size_t groups = (size_t) ((n_rows + K::rows_per_group - 1) / K::rows_per_group);
+    const int64_t total_rows = data1 ? n_rows * 2 : n_rows;
+    const size_t groups = (size_t) ((total_rows + K::rows_per_group - 1) / K::rows_per_group);
     return q.parallel_for(sycl::nd_range<1>(groups * (size_t) K::WG_ITEMS, (size_t) K::WG_ITEMS),
-                          K{data, n_rows, norm, inverse});
+                          K{data, data1, n_rows, norm, inverse});
 }
 
 template<int HD>
-sycl::event launch_fwht_slm(sycl::queue& q, float* data, int64_t n_rows, float norm, bool inverse) {
+sycl::event launch_fwht_slm(sycl::queue& q, float* data, float* data1, int64_t n_rows, float norm, bool inverse) {
     constexpr int WG = HD < 128 ? HD : 128;
+    const int64_t total_rows = data1 ? n_rows * 2 : n_rows;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> buf(sycl::range<1>(HD), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) n_rows * WG, WG), [=](sycl::nd_item<1> it) {
+        h.parallel_for(sycl::nd_range<1>((size_t) total_rows * WG, WG), [=](sycl::nd_item<1> it) {
             const int lid = (int) it.get_local_id(0);
             const int64_t r = (int64_t) it.get_group(0);
-            float* row = data + r * HD;
+            float* row = (r < n_rows) ? (data + r * HD) : (data1 + (r - n_rows) * HD);
             for (int d = lid; d < HD; d += WG) {
                 const float x = row[d];
                 buf[d] = (!inverse && i4r::flip(d)) ? -x : x;
@@ -123,13 +127,13 @@ sycl::event launch_fwht_slm(sycl::queue& q, float* data, int64_t n_rows, float n
 }
 
 template<int HD>
-sycl::event dispatch_fwht(sycl::queue& q, float* data, int64_t n_rows, bool inverse) {
+sycl::event dispatch_fwht(sycl::queue& q, float* data, float* data1, int64_t n_rows, bool inverse) {
     const float norm = 1.0f / std::sqrt((float) HD);
     const int sg = xe::hadamard_sub_group_width(q.get_device(), HD);
-    if (sg == 16) return launch_fwht_sg<HD, 16>(q, data, n_rows, norm, inverse);
-    if (sg == 32) return launch_fwht_sg<HD, 32>(q, data, n_rows, norm, inverse);
-    if (sg == 64) return launch_fwht_sg<HD, 64>(q, data, n_rows, norm, inverse);
-    return launch_fwht_slm<HD>(q, data, n_rows, norm, inverse);
+    if (sg == 16) return launch_fwht_sg<HD, 16>(q, data, data1, n_rows, norm, inverse);
+    if (sg == 32) return launch_fwht_sg<HD, 32>(q, data, data1, n_rows, norm, inverse);
+    if (sg == 64) return launch_fwht_sg<HD, 64>(q, data, data1, n_rows, norm, inverse);
+    return launch_fwht_slm<HD>(q, data, data1, n_rows, norm, inverse);
 }
 
 // ---- Midrise quantization with 16-candidate clipping MSE optimal scale search
@@ -452,10 +456,26 @@ void fwht_i4r(float* data, int64_t n_rows, int head_dim, bool inverse, void* str
         throw core::DeviceError("fwht_i4r: head_dim " + std::to_string(head_dim) + " must be 64, 128 or 256");
     sycl::queue& q = queue_for(stream);
     sycl::event e;
-    if (head_dim == 256) e = dispatch_fwht<256>(q, data, n_rows, inverse);
-    else if (head_dim == 128) e = dispatch_fwht<128>(q, data, n_rows, inverse);
-    else e = dispatch_fwht<64>(q, data, n_rows, inverse);
+    if (head_dim == 256) e = dispatch_fwht<256>(q, data, nullptr, n_rows, inverse);
+    else if (head_dim == 128) e = dispatch_fwht<128>(q, data, nullptr, n_rows, inverse);
+    else e = dispatch_fwht<64>(q, data, nullptr, n_rows, inverse);
     finish(stream, e, "fwht_i4r");
+}
+
+void fwht_i4r_pair(float* data0, float* data1, int64_t n_rows, int head_dim, bool inverse, void* stream) {
+    if (n_rows <= 0) return;
+    if (data1 == nullptr) {
+        fwht_i4r(data0, n_rows, head_dim, inverse, stream);
+        return;
+    }
+    if (!kv_i4r_hd_ok(head_dim))
+        throw core::DeviceError("fwht_i4r_pair: head_dim " + std::to_string(head_dim) + " must be 64, 128 or 256");
+    sycl::queue& q = queue_for(stream);
+    sycl::event e;
+    if (head_dim == 256) e = dispatch_fwht<256>(q, data0, data1, n_rows, inverse);
+    else if (head_dim == 128) e = dispatch_fwht<128>(q, data0, data1, n_rows, inverse);
+    else e = dispatch_fwht<64>(q, data0, data1, n_rows, inverse);
+    finish(stream, e, "fwht_i4r_pair");
 }
 
 void kv_append_i4r(const KvAppend& a, const QsaShapes& s, void* stream) {
@@ -669,6 +689,425 @@ void qk_norm_rope_fwht_kv_i4r(const QkNormRopeFwhtKvI4r& a, const QsaShapes& s, 
     else if (head_dim == 128) e = dispatch_fused<128>(q, a, n_head, kv_heads, page_size, host, stage);
     else e = dispatch_fused<64>(q, a, n_head, kv_heads, page_size, host, stage);
     finish(stream, e, "qk_norm_rope_fwht_kv_i4r");
+}
+
+namespace {
+
+[[maybe_unused]] inline int8_t i4r_act_quant_i8(float x) noexcept {
+    const float r = sycl::rint(x);
+    const float c = sycl::fmin(sycl::fmax(r, -127.0f), 127.0f);
+    return static_cast<int8_t>(static_cast<int>(c));
+}
+
+template <int BITS>
+sycl::event launch_qsa_kv_prep_append_256(sycl::queue& q, const float* kcur, const float* vcur, const float* k_gamma,
+                                          float eps, MRope mtab, RopeTab tab, float theta_scale, bool scaled,
+                                          RopeKernelArgs ka, int n_rot, const int32_t* pos_k, uint8_t* k_i4r,
+                                          uint8_t* v_i4r, const int32_t* page_table, const int32_t* step,
+                                          int step_stride, int n_tok, int kv_heads, int page_size, KvHostPools host,
+                                          float* tail_dst, const float* tail_src, int64_t tail_n) {
+    constexpr int HD = 256;
+    constexpr int BlockSize = 256;
+    constexpr int VPL = HD / WARP;   // 8
+    constexpr float kNorm256 = 0.0625f;
+    const int64_t kv_rows = (int64_t) n_tok * (int64_t) kv_heads;
+    const int64_t v_wgs = (kv_rows + 7) / 8;   // 8 warps per 256-thread WG -> 8 V rows per WG
+    const int64_t tail_wgs = (tail_dst != nullptr && tail_src != nullptr && tail_n > 0) ? 1 : 0;
+    const size_t total_wgs = (size_t) (kv_rows + v_wgs + tail_wgs);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sums(sycl::range<1>(8), h);
+        sycl::local_accessor<float, 1> s_buf(sycl::range<1>(HD), h);
+        h.parallel_for(
+            sycl::nd_range<1>(total_wgs * BlockSize, BlockSize),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(BlockSize), sycl::reqd_sub_group_size(WARP)]] {
+                const auto grp = it.get_group();
+                const sycl::sub_group sg = it.get_sub_group();
+                const int tid = (int) it.get_local_id(0);
+                const int lane = (int) sg.get_local_linear_id();
+                const int warp = (int) sg.get_group_linear_id();
+                const int64_t wg = (int64_t) it.get_group(0);
+
+                if (wg < kv_rows) {
+                    // Exact 256-item RMSNorm + NeoX RoPE (bitwise native_qsa_rms_norm_rope) -> FWHT -> i4r/i6r store.
+                    const int64_t kr = wg;
+                    const int64_t j = kr / kv_heads;
+                    const int kh = (int) (kr - j * kv_heads);
+                    const long long pos = (long long) step[j * step_stride + kStepPos];
+                    if (pos < 0) return;
+                    const float* in = kcur + kr * HD;
+                    const float x_tid = in[tid];
+                    float partial = x_tid * x_tid;
+                    const int half = n_rot / 2;
+                    const float x_hi = tid < half ? in[tid + half] : 0.0f;
+                    for (int offset = 16; offset; offset >>= 1)
+                        partial += sycl::permute_group_by_xor(sg, partial, offset);
+                    if (lane == 0) sums[warp] = partial;
+                    sycl::group_barrier(grp);
+                    partial = lane < 8 ? sums[lane] : 0.0f;
+                    for (int offset = 16; offset; offset >>= 1)
+                        partial += sycl::permute_group_by_xor(sg, partial, offset);
+                    const float scale = sycl::rsqrt(partial * (1.0f / (float) HD) + eps);
+                    if (tid >= n_rot) {
+                        s_buf[tid] = scale * x_tid * k_gamma[tid];
+                    } else if (tid < half) {
+                        const float a = scale * x_tid * k_gamma[tid];
+                        const float b = scale * x_hi * k_gamma[tid + half];
+                        const int p = mrope_pos(mtab, pos_k[kr], tid);
+                        float c, s_ang;
+                        if (!rope_tab_cs(tab, p, tid, c, s_ang)) {
+                            rope_cos_sin((float) p * sycl::pow(theta_scale, (float) tid), scaled, ka, tid, c, s_ang);
+                        }
+                        s_buf[tid] = a * c - b * s_ang;
+                        s_buf[tid + half] = a * s_ang + b * c;
+                    }
+                    sycl::group_barrier(grp);
+                    if (warp == 0) {
+                        float y[VPL];
+#pragma unroll
+                        for (int k = 0; k < VPL; ++k) {
+                            const int d = lane * VPL + k;
+                            const float v = s_buf[d];
+                            y[k] = i4r::flip(d) ? -v : v;
+                        }
+                        xe::hadamard_regs<VPL>(y);
+                        xe::hadamard_lanes<WARP, VPL>(sg, lane, y);
+#pragma unroll
+                        for (int k = 0; k < VPL; ++k) y[k] *= kNorm256;
+                        const long long page = (long long) page_table[pos / page_size];
+                        const long long row = (page * kv_heads + kh) * page_size + (pos % page_size);
+                        const long long row_id = ((pos / page_size) * kv_heads + kh) * page_size + (pos % page_size);
+                        quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, false, k_i4r, v_i4r, host,
+                                                         KvHostPools{});
+                    }
+                    return;
+                }
+
+                if (wg < kv_rows + v_wgs) {
+                    const int64_t vr = (wg - kv_rows) * 8 + warp;
+                    if (vr >= kv_rows) return;
+                    const int64_t j = vr / kv_heads;
+                    const int vh = (int) (vr - j * kv_heads);
+                    const long long pos = (long long) step[j * step_stride + kStepPos];
+                    if (pos < 0) return;
+                    const float* in = vcur + vr * HD + (int64_t) lane * VPL;
+                    float y[VPL];
+#pragma unroll
+                    for (int k = 0; k < VPL; ++k) {
+                        const int d = lane * VPL + k;
+                        const float v = in[k];
+                        y[k] = i4r::flip(d) ? -v : v;
+                    }
+                    xe::hadamard_regs<VPL>(y);
+                    xe::hadamard_lanes<WARP, VPL>(sg, lane, y);
+#pragma unroll
+                    for (int k = 0; k < VPL; ++k) y[k] *= kNorm256;
+                    const long long page = (long long) page_table[pos / page_size];
+                    const long long row = (page * kv_heads + vh) * page_size + (pos % page_size);
+                    const long long row_id = ((pos / page_size) * kv_heads + vh) * page_size + (pos % page_size);
+                    quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, true, k_i4r, v_i4r, host,
+                                                     KvHostPools{});
+                    return;
+                }
+
+                for (int64_t i = tid; i < tail_n; i += BlockSize) {
+                    tail_dst[i] = reinterpret_cast<const volatile float*>(tail_src)[i];
+                }
+            });
+    });
+}
+
+template <int SG, int B>
+struct FwhtI4rInvGateHadQuantV2Kernel {
+    static_assert(SG == 16 || SG == 32);
+    static_assert(B == 0 || B == 128 || B == 256);
+    static constexpr int HD = 256;
+    static constexpr int kWg = 128;
+    static constexpr int kRowsPerWg = kWg / SG;
+    static constexpr int kEl = HD / SG;
+    static constexpr int kBlockK = 128;
+    static constexpr int kNvGrp = kBlockK / SG;
+    const float* attn;
+    const float* qfull;
+    float* out_gated_opt;
+    const float* smooth_inv;
+    const uint8_t* sign_u8;
+    int8_t* xq_out;
+    float* xs_out;
+    int n_head;
+    int64_t total_rows;
+    float inv_sqrt_b;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            constexpr float kNorm256 = 0.0625f;
+            constexpr float kInv127 = 1.0f / 127.0f;
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t gid = (int64_t) it.get_group(0) * kRowsPerWg + (int64_t) sg.get_group_linear_id();
+            if (gid >= total_rows) return;
+            const int tok = (int) (gid / n_head);
+            const int h = (int) (gid - (int64_t) tok * n_head);
+            const int bbase = h * HD;
+            const float* attn_row = attn + gid * HD;
+            const float* gate_row = qfull + gid * (int64_t) (2 * HD) + HD;
+
+            float reg[kEl];
+#pragma unroll
+            for (int i = 0; i < kEl; ++i) reg[i] = attn_row[i * SG + lane];
+            xe::hadamard_sub_group_block<HD, SG>(sg, lane, reg);
+
+#pragma unroll
+            for (int i = 0; i < kEl; ++i) {
+                const int d = i * SG + lane;
+                const int col = bbase + d;
+                float y = reg[i] * kNorm256;
+                if (i4r::flip(d)) y = -y;
+                const float raw = gate_row[d];
+                const float sig = 1.0f / (1.0f + sycl::exp(-raw));
+                float val = y * sig;
+                if (out_gated_opt != nullptr) out_gated_opt[gid * HD + d] = val;
+                if constexpr (B > 0) {
+                    if (smooth_inv != nullptr) val *= smooth_inv[col];
+                    if (sign_u8 != nullptr) {
+                        const bool neg = ((sign_u8[col >> 3] >> (col & 7)) & 1u) != 0u;
+                        if (neg) val = -val;
+                    }
+                }
+                reg[i] = val;
+            }
+
+            if constexpr (B == 256) {
+                xe::hadamard_sub_group_block<256, SG>(sg, lane, reg);
+            } else if constexpr (B == 128) {
+                float v0[kNvGrp], v1[kNvGrp];
+#pragma unroll
+                for (int j = 0; j < kNvGrp; ++j) {
+                    v0[j] = reg[j];
+                    v1[j] = reg[kNvGrp + j];
+                }
+                xe::hadamard_sub_group_block<128, SG>(sg, lane, v0);
+                xe::hadamard_sub_group_block<128, SG>(sg, lane, v1);
+#pragma unroll
+                for (int j = 0; j < kNvGrp; ++j) {
+                    reg[j] = v0[j];
+                    reg[kNvGrp + j] = v1[j];
+                }
+            }
+
+            const int ngrp = n_head * 2;
+            int8_t* qr = xq_out + gid * HD;
+#pragma unroll
+            for (int sg_i = 0; sg_i < 2; ++sg_i) {
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kNvGrp; ++j) {
+                    float val = reg[sg_i * kNvGrp + j];
+                    if constexpr (B > 0) val *= inv_sqrt_b;
+                    reg[sg_i * kNvGrp + j] = val;
+                    amax = sycl::fmax(amax, sycl::fabs(val));
+                }
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                const float sx = amax * kInv127;
+                const float inv = (sx == 0.0f) ? 0.0f : (1.0f / sx);
+                if (lane == 0) {
+                    xs_out[(size_t) tok * (size_t) ngrp + (size_t) (h * 2 + sg_i)] = (sx == 0.0f) ? 0.0f : sx;
+                }
+#pragma unroll
+                for (int j = 0; j < kNvGrp; ++j) {
+                    qr[sg_i * kBlockK + j * SG + lane] =
+                        (sx == 0.0f) ? int8_t{0} : i4r_act_quant_i8(reg[sg_i * kNvGrp + j] * inv);
+                }
+            }
+        }
+    }
+};
+
+template <int SG, int B>
+sycl::event launch_inv_gate_hq(sycl::queue& q, const float* attn, const float* qfull, float* out_gated_opt, int n_tok,
+                               int n_head, const float* smooth_inv, const uint8_t* sign_u8, int8_t* xq_out,
+                               float* xs_out, float inv_sqrt_b) {
+    using K = FwhtI4rInvGateHadQuantV2Kernel<SG, B>;
+    const int64_t total_rows = (int64_t) n_tok * (int64_t) n_head;
+    const size_t n_wg = (size_t) ((total_rows + K::kRowsPerWg - 1) / K::kRowsPerWg);
+    return q.parallel_for(sycl::nd_range<1>(n_wg * K::kWg, K::kWg),
+                          K{attn, qfull, out_gated_opt, smooth_inv, sign_u8, xq_out, xs_out, n_head, total_rows,
+                            inv_sqrt_b});
+}
+
+}  // namespace
+
+bool qsa_kv_prep_append_i4r(const float* kcur, const float* vcur, const float* k_gamma, float eps,
+                            const RopeScaling& rope, const int32_t* pos_k, uint8_t* k_i4r, uint8_t* v_i4r, int bits,
+                            const int32_t* page_table, const int32_t* step, int step_stride, int n_tok,
+                            const QsaShapes& s, const KvHostPools* host, float* tail_dst, const float* tail_src,
+                            int64_t tail_n, void* stream) {
+    if (n_tok < 1 || s.head_dim != 256 || s.n_head_kv <= 0 || s.page_size <= 0 || !kv_i4r_bits_ok(bits) ||
+        (s.n_rot != 64 && s.n_rot != 256) || !kcur || !vcur || !k_gamma || !pos_k || !page_table || !step || !stream)
+        return false;
+    const KvHostPools h = host != nullptr ? *host : KvHostPools{};
+    if ((k_i4r == nullptr || v_i4r == nullptr) && (h.k_i4r == nullptr || h.v_i4r == nullptr)) return false;
+    const int n_rot = (int) s.n_rot;
+    const MRope mtab = mrope_for(n_rot);
+    const RopeTab tab = n_rot == 64 ? rope_table_for(rope) : RopeTab{};
+    const float theta_scale = std::pow((float) rope.freq_base, -2.0f / (float) n_rot);
+    const bool scaled = rope.type != RopeScalingType::None;
+    const RopeKernelArgs ka = rope.kernel_args(n_rot);
+    sycl::queue& q = queue_for(stream);
+    if (bits == 6) {
+        launch_qsa_kv_prep_append_256<6>(q, kcur, vcur, k_gamma, eps, mtab, tab, theta_scale, scaled, ka, n_rot, pos_k,
+                                         k_i4r, v_i4r, page_table, step, step_stride, n_tok, (int) s.n_head_kv,
+                                         (int) s.page_size, h, tail_dst, tail_src, tail_n);
+    } else {
+        launch_qsa_kv_prep_append_256<4>(q, kcur, vcur, k_gamma, eps, mtab, tab, theta_scale, scaled, ka, n_rot, pos_k,
+                                         k_i4r, v_i4r, page_table, step, step_stride, n_tok, (int) s.n_head_kv,
+                                         (int) s.page_size, h, tail_dst, tail_src, tail_n);
+    }
+    return true;
+}
+
+bool qsa_q_prep_i4r(const float* qfull, const float* q_gamma, float* qcur, const int32_t* pos_q, int n_q_rows,
+                    float* qidx, const float* qi_gamma, const int32_t* pos_qi, int n_qi_rows, int head_dim,
+                    int idx_dim, int n_rot, float eps, const RopeScaling& rope, void* stream) {
+    if (n_q_rows < 1 || head_dim != 256 || (n_rot != 64 && n_rot != 128 && n_rot != 256) || !qfull || !q_gamma ||
+        !qcur || !pos_q || !stream)
+        return false;
+    const bool has_qi = qidx != nullptr && qi_gamma != nullptr && pos_qi != nullptr && n_qi_rows > 0;
+    if (!has_qi && n_qi_rows != 0) return false;
+    if (has_qi && (idx_dim != 128 || n_rot > idx_dim)) return false;
+    constexpr int BlockSize = 256;
+    constexpr int HD = 256;
+    constexpr int ID = 128;
+    constexpr int VPL = HD / WARP;
+    constexpr float kNorm256 = 0.0625f;
+    const MRope mtab = mrope_for(n_rot);
+    const RopeTab tab = n_rot == 64 ? rope_table_for(rope) : RopeTab{};
+    const float theta_scale = std::pow((float) rope.freq_base, -2.0f / (float) n_rot);
+    const bool scaled = rope.type != RopeScalingType::None;
+    const RopeKernelArgs ka = rope.kernel_args(n_rot);
+    const int total_wgs = n_q_rows + (has_qi ? n_qi_rows : 0);
+    sycl::queue& q = queue_for(stream);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sums(sycl::range<1>(8), h);
+        sycl::local_accessor<float, 1> s_buf(sycl::range<1>(HD), h);
+        h.parallel_for(
+            sycl::nd_range<1>((size_t) total_wgs * BlockSize, BlockSize),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(BlockSize), sycl::reqd_sub_group_size(WARP)]] {
+                const auto grp = it.get_group();
+                const sycl::sub_group sg = it.get_sub_group();
+                const int tid = (int) it.get_local_id(0);
+                const int lane = (int) sg.get_local_linear_id();
+                const int warp = (int) sg.get_group_linear_id();
+                const int wg = (int) it.get_group(0);
+                const int half = n_rot / 2;
+
+                if (wg < n_q_rows) {
+                    const float* in = qfull + (size_t) wg * (size_t) (2 * HD);
+                    float* o = qcur + (size_t) wg * HD;
+                    const float x_tid = in[tid];
+                    float partial = x_tid * x_tid;
+                    const float x_hi = tid < half ? in[tid + half] : 0.0f;
+                    for (int offset = 16; offset; offset >>= 1)
+                        partial += sycl::permute_group_by_xor(sg, partial, offset);
+                    if (lane == 0) sums[warp] = partial;
+                    sycl::group_barrier(grp);
+                    partial = lane < 8 ? sums[lane] : 0.0f;
+                    for (int offset = 16; offset; offset >>= 1)
+                        partial += sycl::permute_group_by_xor(sg, partial, offset);
+                    const float scale = sycl::rsqrt(partial * (1.0f / (float) HD) + eps);
+                    if (tid >= n_rot) {
+                        s_buf[tid] = scale * x_tid * q_gamma[tid];
+                    } else if (tid < half) {
+                        const float a = scale * x_tid * q_gamma[tid];
+                        const float b = scale * x_hi * q_gamma[tid + half];
+                        const int p = mrope_pos(mtab, pos_q[wg], tid);
+                        float c, s_ang;
+                        if (!rope_tab_cs(tab, p, tid, c, s_ang)) {
+                            rope_cos_sin((float) p * sycl::pow(theta_scale, (float) tid), scaled, ka, tid, c, s_ang);
+                        }
+                        s_buf[tid] = a * c - b * s_ang;
+                        s_buf[tid + half] = a * s_ang + b * c;
+                    }
+                    sycl::group_barrier(grp);
+                    if (warp == 0) {
+                        float reg[VPL];
+#pragma unroll
+                        for (int i = 0; i < VPL; ++i) {
+                            const int d = i * WARP + lane;
+                            const float v = s_buf[d];
+                            reg[i] = i4r::flip(d) ? -v : v;
+                        }
+                        xe::hadamard_sub_group_block<HD, WARP>(sg, lane, reg);
+#pragma unroll
+                        for (int i = 0; i < VPL; ++i) o[i * WARP + lane] = reg[i] * kNorm256;
+                    }
+                    return;
+                }
+
+                const int row = wg - n_q_rows;
+                float* io = qidx + (size_t) row * ID;
+                const float x_tid = tid < ID ? io[tid] : 0.0f;
+                float partial = tid < ID ? (x_tid * x_tid) : 0.0f;
+                const float x_hi = tid < half ? io[tid + half] : 0.0f;
+                for (int offset = 16; offset; offset >>= 1)
+                    partial += sycl::permute_group_by_xor(sg, partial, offset);
+                if (lane == 0) sums[warp] = partial;
+                sycl::group_barrier(grp);
+                partial = lane < 8 ? sums[lane] : 0.0f;
+                for (int offset = 16; offset; offset >>= 1)
+                    partial += sycl::permute_group_by_xor(sg, partial, offset);
+                const float scale = sycl::rsqrt(partial * (1.0f / (float) ID) + eps);
+                if (tid >= n_rot && tid < ID) {
+                    io[tid] = scale * x_tid * qi_gamma[tid];
+                } else if (tid < half) {
+                    const float a = scale * x_tid * qi_gamma[tid];
+                    const float b = scale * x_hi * qi_gamma[tid + half];
+                    const int p = mrope_pos(mtab, pos_qi[row], tid);
+                    float c, s_ang;
+                    if (!rope_tab_cs(tab, p, tid, c, s_ang)) {
+                        rope_cos_sin((float) p * sycl::pow(theta_scale, (float) tid), scaled, ka, tid, c, s_ang);
+                    }
+                    io[tid] = a * c - b * s_ang;
+                    io[tid + half] = a * s_ang + b * c;
+                }
+            });
+    });
+    return true;
+}
+
+bool fwht_i4r_inv_gate_hadquant_v2(const float* attn, const float* qfull, float* out_gated_opt, int n_tok, int n_head,
+                                   int head_dim, int fwht_block, const float* smooth_inv, const uint8_t* sign_u8,
+                                   int8_t* xq_out, float* xs_out, void* stream) {
+    if (n_tok < 1 || n_head < 1 || head_dim != 256 || !attn || !qfull || !xq_out || !xs_out || !stream) return false;
+    if (fwht_block != 0 && fwht_block != 128 && fwht_block != 256) return false;
+    sycl::queue& q = queue_for(stream);
+    const int sg = xe::hadamard_sub_group_width(q.get_device(), 256);
+    if (sg != 16 && sg != 32) return false;
+    const float inv_sqrt_b = fwht_block > 0 ? (1.0f / std::sqrt((float) fwht_block)) : 1.0f;
+    if (sg == 16) {
+        if (fwht_block == 128)
+            launch_inv_gate_hq<16, 128>(q, attn, qfull, out_gated_opt, n_tok, n_head, smooth_inv, sign_u8, xq_out,
+                                        xs_out, inv_sqrt_b);
+        else if (fwht_block == 256)
+            launch_inv_gate_hq<16, 256>(q, attn, qfull, out_gated_opt, n_tok, n_head, smooth_inv, sign_u8, xq_out,
+                                        xs_out, inv_sqrt_b);
+        else
+            launch_inv_gate_hq<16, 0>(q, attn, qfull, out_gated_opt, n_tok, n_head, smooth_inv, sign_u8, xq_out,
+                                      xs_out, inv_sqrt_b);
+    } else {
+        if (fwht_block == 128)
+            launch_inv_gate_hq<32, 128>(q, attn, qfull, out_gated_opt, n_tok, n_head, smooth_inv, sign_u8, xq_out,
+                                        xs_out, inv_sqrt_b);
+        else if (fwht_block == 256)
+            launch_inv_gate_hq<32, 256>(q, attn, qfull, out_gated_opt, n_tok, n_head, smooth_inv, sign_u8, xq_out,
+                                        xs_out, inv_sqrt_b);
+        else
+            launch_inv_gate_hq<32, 0>(q, attn, qfull, out_gated_opt, n_tok, n_head, smooth_inv, sign_u8, xq_out,
+                                      xs_out, inv_sqrt_b);
+    }
+    return true;
 }
 
 }  // namespace strata::kernels

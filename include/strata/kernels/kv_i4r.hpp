@@ -61,6 +61,9 @@ inline uint64_t kv_i4r_bytes_per_cell(const QsaShapes& s, int bits) {
 /// forward: y = H D x / sqrt(HD), inverse: x = D H y / sqrt(HD).
 void fwht_i4r(float* data, int64_t n_rows, int head_dim, bool inverse, void* stream);
 
+/// Same signed Sylvester Hadamard transform over two equal-row buffers (`data0`, `data1`) in one launch.
+void fwht_i4r_pair(float* data0, float* data1, int64_t n_rows, int head_dim, bool inverse, void* stream);
+
 /// kv_append_cells' i4r / i6r backend (quantizes already-rotated K and V rows into VRAM, host and staging pools).
 void kv_append_i4r(const KvAppend& a, const QsaShapes& s, void* stream);
 
@@ -131,5 +134,29 @@ struct QkNormRopeFwhtKvI4r {
 
 /// Run fused Q/K RMSNorm + RoPE + signed FWHT + i4r/i6r KV store in one GPU kernel launch.
 void qk_norm_rope_fwht_kv_i4r(const QkNormRopeFwhtKvI4r& a, const QsaShapes& s, void* stream);
+
+/// Decode / verify-window fused K exact 256-thread RMSNorm+RoPE + K/V signed Sylvester FWHT + i4r/i6r KV cache append
+/// (+ optional indexer tail snapshot copy `tail_dst[0..tail_n) = tail_src[0..tail_n)`) in one kernel launch (HD == 256).
+/// Preserves native_qsa_rms_norm_rope's exact 256-item reduction order and quantize_store_i4r_row's exact 16-candidate
+/// MSE search bit-for-bit. Returns false (launching nothing) if geometry does not match.
+bool qsa_kv_prep_append_i4r(const float* kcur, const float* vcur, const float* k_gamma, float eps,
+                            const RopeScaling& rope, const int32_t* pos_k, uint8_t* k_i4r, uint8_t* v_i4r, int bits,
+                            const int32_t* page_table, const int32_t* step, int step_stride, int n_tok,
+                            const QsaShapes& s, const KvHostPools* host, float* tail_dst, const float* tail_src,
+                            int64_t tail_n, void* stream);
+
+/// Decode / verify-window fused Q split + exact 256-thread RMSNorm+RoPE + signed Sylvester FWHT (`qfull -> qcur`,
+/// HD == 256) and optional indexer Q exact 256-thread RMSNorm+RoPE (`qidx` in-place, ID == 128) in one kernel launch,
+/// preserving native_qsa_rms_norm_rope's exact 256-item reduction order bit-for-bit. Returns false if unsupported.
+bool qsa_q_prep_i4r(const float* qfull, const float* q_gamma, float* qcur, const int32_t* pos_q, int n_q_rows,
+                    float* qidx, const float* qi_gamma, const int32_t* pos_qi, int n_qi_rows, int head_dim,
+                    int idx_dim, int n_rot, float eps, const RopeScaling& rope, void* stream);
+
+/// Decode / verify-window fused inverse signed Sylvester FWHT (`attn`, HD == 256) + QSA sigmoid output gate from
+/// `qfull` (+ optional gated FP32 store into `out_gated_opt`) + MIX2 v2 Group128 Hadamard activation quantization into
+/// `(xq_out, xs_out)` in one zero-SLM, zero-barrier sub-group kernel launch. Returns false if unsupported.
+bool fwht_i4r_inv_gate_hadquant_v2(const float* attn, const float* qfull, float* out_gated_opt, int n_tok, int n_head,
+                                   int head_dim, int fwht_block, const float* smooth_inv, const uint8_t* sign_u8,
+                                   int8_t* xq_out, float* xs_out, void* stream);
 
 }  // namespace strata::kernels
