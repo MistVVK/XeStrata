@@ -81,6 +81,17 @@ DRAFTERS = {
         "qwen3.6-35b-a3b-dflash2.q4_0-selq4.pack",
         (296466432, "a635ae4af9497e35eca46d78c01d3f95c87709f7d1d2829ffd1dec08084acbed"),
         1.1, 0.45, "NOTICE-Qwen3.6-35B-A3B.md"),
+    # Qwen4-35B-A3B's (RadixArk/Qwen4-35B-A3B-Dflash2, Apache-2.0): hidden 2048, 5 layers, NH=16 / NKV=2 / HD=128,
+    # causal block attention, target layers 19/23/27/31/35 (next-layer hc_attn mixed output); keeps BF16 selector
+    # codebooks (0.41 GB Q4_0 pack) because Q4_0 selector quantization drops 248k pairwise acceptance from 4.16 to 2.60
+    "qwen4-35b-a3b": Drafter(
+        "qwen4-35b-a3b", "RadixArk/Qwen4-35B-A3B-Dflash2", "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+        (("config.json", 2072, "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"),
+         ("model.safetensors", 790326352, "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d")),
+        "qwen4-35b-a3b-dflash2.q4_0.pack",
+        (405419008, "82d259739f4a2cc7f48dcbd0f8861701f24074340944beab4d5374e6cb774187"),
+        None, None,
+        0.79, 0.41, "NOTICE-Qwen4-35B-A3B.md"),
 }
 DEFAULT = "qwen3.8-flash-next"
 # the Qwen3.8 drafter's names, for the callers that knew only it (setup's)
@@ -110,7 +121,7 @@ def pack_ok(path, pin):
 def ready(d: Drafter, out: Path):
     """The pack this install would use: (path, name) or None. The converted pack first, then the Q4_0, then a Q8."""
     for name, pin in ((d.converted_name, d.converted_pin), (d.pack_name, d.pack_pin)):
-        if pack_ok(out / name, pin):
+        if name and pack_ok(out / name, pin):
             return out / name, name
     if d.legacy:
         legacy = out / d.legacy
@@ -150,7 +161,8 @@ def plan(d: Drafter, out: Path):
         text = ("The DFlash2 drafter is %.1f GB to download (it is packed to %.2f GB for the engine and the download "
                 "is removed), from %s, %s." % (d.download_gb, d.pack_gb, d.repo, LICENSE))
         gb = d.download_gb
-    print(json.dumps({"ready": got is not None, "gb": gb, "pack": str(got[0]) if got else str(out / d.converted_name),
+    print(json.dumps({"ready": got is not None, "gb": gb,
+                      "pack": str(got[0]) if got else str(out / (d.converted_name or d.pack_name)),
                       "repo": d.repo, "revision": d.revision, "model": d.key, "text": text}, indent=1))
 
 
@@ -274,12 +286,15 @@ def convert(d: Drafter, out: Path):
 
 def fetch(d: Drafter, out: Path):
     out.mkdir(parents=True, exist_ok=True)
-    if pack_ok(out / d.converted_name, d.converted_pin):
+    if d.converted_name and pack_ok(out / d.converted_name, d.converted_pin):
         print("The DFlash2 drafter is already here: %s" % (out / d.converted_name))
         notices(d, out)
         return
     if pack_ok(out / d.pack_name, d.pack_pin):
-        convert(d, out)                  # the Q4_0 pack is here: the selector conversion needs no network
+        if d.converted_name:
+            convert(d, out)              # the Q4_0 pack is here: the selector conversion needs no network
+        else:
+            print("The DFlash2 drafter is already here: %s" % (out / d.pack_name))
         notices(d, out)
         return
     if d.legacy:
@@ -318,7 +333,8 @@ def fetch(d: Drafter, out: Path):
         q4.unlink(missing_ok=True)
         raise SystemExit("the packed drafter does not match the pinned bytes (size or SHA-256): it was deleted; "
                          "run setup again")
-    convert(d, out)
+    if d.converted_name:
+        convert(d, out)
     shutil.rmtree(work, ignore_errors=True)      # the download is removed; the pack stays
     notices(d, out)
     got = ready(d, out)

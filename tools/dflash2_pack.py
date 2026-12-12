@@ -158,6 +158,8 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False,
         "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": source,
     }
+    if cfg.get("is_causal"):
+        meta["causal"] = 1
     off = 0
     for t in tensors:
         off = (off + 255) & ~255
@@ -271,11 +273,18 @@ def main():
         convert_selector_q4(sys.argv[2], sys.argv[3])
         return
     flags = ("--q4_0", "--q4_0-selector")
-    args = [a for a in sys.argv[1:] if a not in flags]
+    source = "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"
+    args = []
+    it = iter(sys.argv[1:])
+    for a in it:
+        if a == "--source":
+            source = next(it, source)
+        elif a not in flags:
+            args.append(a)
     if len(args) < 3:
         sys.exit(__doc__)
     pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:],
-         q4_selector="--q4_0-selector" in sys.argv[1:])
+         q4_selector="--q4_0-selector" in sys.argv[1:], source=source)
 
 
 if __name__ == "__main__":

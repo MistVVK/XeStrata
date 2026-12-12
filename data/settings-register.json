@@ -737,7 +737,7 @@
   },
   "EXIT_WITH_PARENT": {
    "reads": [
-    "tools/dflash2_fetch.py:358",
+    "tools/dflash2_fetch.py:374",
     "tools/mtp_fetch.py:222"
    ]
   },
