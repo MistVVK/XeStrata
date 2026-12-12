@@ -2125,7 +2125,7 @@ class StrataEngine:
             keys += " route_prior=0"
         # "xestrata_draft": this request's drafter under the engine's --draft auto (a new field: no strata_ name)
         dr = sampling.get("xestrata_draft")
-        if isinstance(dr, str) and dr in ("mtp", "dflash2", "df2", "auto", "off"):
+        if isinstance(dr, str) and dr in ("mtp", "dflash2", "dfly2", "df2", "auto", "off"):
             keys += f" draft={dr}"
         lp = sampling.get("xestrata_loop_passes", sampling.get("loop_passes"))
         if isinstance(lp, int) and not isinstance(lp, bool) and lp >= 1:
@@ -5221,9 +5221,9 @@ def engine_args(cfg: dict) -> list[str]:
     # "drafting": which drafter proposes (setup writes it).  auto loads both the MTP and DFlash2 and each request
     # picks (the draft= key, else the engine's --draft-rule learn); dflash2 the DFlash2 pack alone; mtp/off as before.
     drafting = cfg.get("drafting")
-    if drafting in ("auto", "mtp", "dflash2", "off") and "--draft" not in args:
+    if drafting in ("auto", "mtp", "dflash2", "dfly2", "off") and "--draft" not in args:
         args += ["--draft", drafting]
-        if drafting in ("auto", "dflash2") and cfg.get("draft_model") and "--draft-model" not in args:
+        if drafting in ("auto", "dflash2", "dfly2") and cfg.get("draft_model") and "--draft-model" not in args:
             args += ["--draft-model", str(cfg["draft_model"])]
         if cfg.get("draft_rule") and "--draft-rule" not in args:
             args += ["--draft-rule", str(cfg["draft_rule"])]

@@ -173,8 +173,9 @@ HF_REVISIONS = {
     "MistVVK/Inkling-2-Mini-QSA-Twindex": "c1dc2f7445524b598d449518c62dfbe7bc2d0899",               # 2026-11-30
     "MistVVK/Qwen3.8-27B-QSA-Twindex": "9072443a1f261941faff8d25537d945c8ab35dcd",                  # 2026-11-30
     "MistVVK/Qwen4-35B-A3B-Twindex": "26aa7e89ab4a82a965426633b27b74f242f121f4",                    # 2026-12-04
-    # DFly2-KV Zero-KV speculative drafter packs (fetched to <data>/models/dfly2/)
+    # DFly2-KV Zero-KV and DFlash2 speculative drafter packs
     "MistVVK/Qwen4-35B-A3B-DFly2": "4930b31a6959316b01f9e51ef1da87a4e3c918a6",                      # 2026-12-06
+    "RadixArk/Qwen4-35B-A3B-Dflash2": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",                   # 2026-12-11
     # Inkling-2-Mini YASAKANI (.yskn v2) and Usuzumi-Inkling-2-Mini-A2.5B (v2)
     "yasakani-dev/Inkling-2-Mini-YASAKANI-quality": "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8",     # 2026-12-01
     "shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B": "3fa12ca9f75c409d6365290eb8732e6541528920",         # 2026-12-01
@@ -702,6 +703,15 @@ MODEL_TERMS: dict[str, dict] = {
             ("hf:MistVVK/Qwen4-35B-A3B-DFly2",
              "4930b31a6959316b01f9e51ef1da87a4e3c918a6", "LICENSE", 10280,
              "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
+        ],
+    },
+    "RadixArk/Qwen4-35B-A3B-Dflash2": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:RadixArk/Qwen4-35B-A3B-Dflash2",
+             "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8", "LICENSE", 11539,
+             "233865af62bb52d7674c43c1478f1744c9022aee9561085296fdfbc7d1b384ea"),
         ],
     },
 }
@@ -1885,7 +1895,7 @@ FAMILIES["qwen4-35b-a3b"] = {
                  "file": "mtp-Qwen4-35B-A3B-Q8_0.gguf", "size": 2006805984,
                  "sha256": "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"},
     "mtp_dir": "mtp/rt-qwen4-35b-a3b",
-    "dflash2": False,
+    "dflash2": "qwen4-35b-a3b",
     "dfly2": "qwen4-35b-a3b",
     "profile": "expert-profile-qwen4-35b.bin",
     "pack_args": ["--compat-bf16"],
@@ -1990,7 +2000,7 @@ FAMILIES["qwen4-35b-a3b-atomicchat"] = {
     "mmproj_file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
     "mtp_gguf": FAMILIES["qwen4-35b-a3b"]["mtp_gguf"],
     "mtp_dir": "mtp/rt-qwen4-35b-a3b",
-    "dflash2": False,
+    "dflash2": "qwen4-35b-a3b",
     "dfly2": "qwen4-35b-a3b",
     "profile": "expert-profile-qwen4-35b.bin",
     "pack_args": ["--compat-bf16"],
@@ -2039,7 +2049,7 @@ FAMILIES["qwen4-35b-a3b-mix1"] = {
     "title": "Qwen4-35B-A3B (MIX1)",
     "by": "Qwen (Apache-2.0), MIX1 (.mix IQR-V4) by MistVVK",
     "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); mixed-bit IQR-V4 (.mix) with "
-             "automatic PLE pairing, vision, MTP, DFly2-KV and Twindex",
+             "automatic PLE pairing, vision, MTP, DFlash2 and Twindex",
     "hf": hf(_QWEN4_35B_MIX1),
     "file": "Qwen4-35B-A3B-{q}.mix",
     "shards": 1,
@@ -2061,7 +2071,7 @@ FAMILIES["qwen4-35b-a3b-mix1"] = {
     "mmproj_file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
     "mtp_gguf": FAMILIES["qwen4-35b-a3b"]["mtp_gguf"],
     "mtp_dir": "mtp/rt-qwen4-35b-a3b",
-    "dflash2": False,
+    "dflash2": "qwen4-35b-a3b",
     "dfly2": "qwen4-35b-a3b",
     "sha256": QWEN4_35B_MIX1_SHARDS,
     "refusal_cvec": "qwen4-35b-a3b",
@@ -11974,12 +11984,16 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
             df2_pack = cand_df
     elif df2_key and drafting in ("auto", "dflash2") and not on_cpu:
         df2_dir = models_dir / "dflash2"
-        say(f"  The DFlash2 drafter of {fam['title']} (a second way to guess ahead) comes from Inco AI (Apache-2.0);")
+        df2_vendor = "RadixArk" if df2_key == "qwen4-35b-a3b" else "Inco AI"
+        say(f"  The DFlash2 drafter of {fam['title']} (a second way to guess ahead) comes from {df2_vendor}"
+            " (Apache-2.0);")
         say("  it is packed on this PC.")
         run([sys.executable, str(ROOT / "tools" / "dflash2_fetch.py"), "fetch", "--model", df2_key, "--out",
              str(df2_dir)], env=dict(os.environ), check=False)
-        df2_pack = next((p for p in (df2_dir / f"{df2_key}-dflash2.q4_0-selq4.pack",
-                                     df2_dir / f"{df2_key}-dflash2.q4_0.pack") if p.exists()), None)
+        df2_cands = ((df2_dir / f"{df2_key}-dflash2.q4_0.pack", df2_dir / f"{df2_key}-dflash2.q4_0-selq4.pack")
+                     if df2_key == "qwen4-35b-a3b"
+                     else (df2_dir / f"{df2_key}-dflash2.q4_0-selq4.pack", df2_dir / f"{df2_key}-dflash2.q4_0.pack"))
+        df2_pack = next((p for p in df2_cands if p.exists()), None)
         if df2_pack is None:
             warn("the DFlash2 drafter is not on this PC (the download did not complete): the MTP layer continues")
             if drafting == "dflash2":
@@ -12529,7 +12543,7 @@ OPTIONS = [
             "(Qwen4-35B-A3B), off = no drafter",
             choices=[["auto", "Auto: measured at each start, the fastest kept (recommended)"],
                      ["mtp", "The model's MTP layer only"],
-                     ["dflash2", "DFlash2 only (Qwen3.8-Flash-Next, GLM-5.3-Flash, Qwen3.6-35B-A3B)"],
+                     ["dflash2", "DFlash2 only (Qwen3.8-Flash-Next, Qwen4-35B-A3B, GLM-5.3-Flash, Qwen3.6-35B-A3B)"],
                      ["dfly2", "DFly2-KV only (Qwen4-35B-A3B)"],
                      ["off", "Off: no speculative decoding"]],
             default="auto", when=["download"], question="How should the model guess ahead?"),
@@ -14337,46 +14351,57 @@ def main() -> int:
     # the engine measures the MTP, the block drafter and no drafter at its start and keeps the fastest, releasing the
     # others (strata/spec/draft_probe.hpp). A failed download leaves the MTP (auto measures it against no drafter).
     drafting = getattr(a, "drafting", None) or saved_drafting(CONF / f"xestrata-{tag.lower()}.json") or "auto"
-    df2_allowed = fam.get("dflash2", True) is not False
+    df2_spec = fam.get("dflash2", True)
+    df2_allowed = df2_spec is not False
+    df2_model_key = df2_spec if isinstance(df2_spec, str) else "qwen3.8-flash-next"
     dfly2_key = fam.get("dfly2")
     df2_dir = data / "dflash2"
-    df2_pack = df2_dir / "qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
+    df2_pack = df2_dir / f"{df2_model_key}-dflash2.q4_0-selq4.pack"
+    df2_q4_pack = df2_dir / f"{df2_model_key}-dflash2.q4_0.pack"
     dfly2_pack: Path | None = None
-    if dfly2_key:
-        if drafting == "dflash2":
-            warn(f"{fam['title']} uses DFly2-KV instead of DFlash2; using its MTP draft layer instead")
-            drafting = "mtp"
-        if drafting in ("auto", "dfly2"):
+    if drafting == "dfly2":
+        if dfly2_key:
             say("  The DFly2-KV drafter (a second way to guess ahead, ~0.34 GB Q8_0) comes from")
             say(f"  {DFLY2_PACKS[dfly2_key]['repo']} (Apache-2.0, derived from shisuiki/Qwen4-35B-A3B-DFly2).")
             dfly2_pack = fetch_dfly2(data, dfly2_key)
             if dfly2_pack is not None:
                 refresh_draft_vocab(dfly2_pack.parent, draft_vocab or "cjk")
-            elif drafting == "dfly2":
+            else:
                 drafting = "mtp"
-    elif not df2_allowed:
-        if drafting in ("dflash2", "dfly2"):
-            warn(f"{fam['title']} has no {drafting} drafter; using its MTP draft layer instead")
-            drafting = "mtp"
-    else:
-        if drafting == "dfly2":
+        else:
             warn(f"{fam['title']} has no DFly2-KV drafter; using its MTP draft layer instead")
             drafting = "mtp"
+    elif df2_allowed:
         if drafting in ("auto", "dflash2"):
-            say("  The DFlash2 drafter (a second way to guess ahead, ~0.5 GB packed) comes from")
-            say("  incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0); it is packed on this PC.")
-            run([sys.executable, str(ROOT / "tools" / "dflash2_fetch.py"), "fetch", "--out", str(df2_dir)],
-                env=env, check=False)
-            have_pack = df2_pack.exists() or (df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack").exists()
+            df2_repo = ("RadixArk/Qwen4-35B-A3B-Dflash2" if df2_model_key == "qwen4-35b-a3b"
+                        else "incoai/Qwen3.8-Flash-Next-DFlash2")
+            df2_sz = "~0.41 GB packed" if df2_model_key == "qwen4-35b-a3b" else "~0.5 GB packed"
+            say(f"  The DFlash2 drafter (a second way to guess ahead, {df2_sz}) comes from")
+            say(f"  {df2_repo} (Apache-2.0); it is packed on this PC.")
+            run([sys.executable, str(ROOT / "tools" / "dflash2_fetch.py"), "fetch", "--model", df2_model_key,
+                 "--out", str(df2_dir)], env=env, check=False)
+            have_pack = df2_pack.exists() or df2_q4_pack.exists()
             if not have_pack:   # offline or a failed check: the MTP layer continues (the install goes on)
                 warn("the DFlash2 drafter is not on this PC (the download did not complete): the MTP layer continues")
                 if drafting == "dflash2":
                     drafting = "mtp"
-        # the draft vocabulary beside the pack (when one is present). Several configs share this folder: keep a subset
-        # made by hand, and let each start put back the choice in its own config.
-        have_df2_pack = df2_pack.exists() or (df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack").exists()
+        have_df2_pack = df2_pack.exists() or df2_q4_pack.exists()
         if have_df2_pack and drafting in ("auto", "dflash2"):
             refresh_draft_vocab(df2_dir, draft_vocab or "cjk")
+    elif dfly2_key:
+        if drafting == "dflash2":
+            warn(f"{fam['title']} uses DFly2-KV instead of DFlash2; using its MTP draft layer instead")
+            drafting = "mtp"
+        if drafting == "auto":
+            say("  The DFly2-KV drafter (a second way to guess ahead, ~0.34 GB Q8_0) comes from")
+            say(f"  {DFLY2_PACKS[dfly2_key]['repo']} (Apache-2.0, derived from shisuiki/Qwen4-35B-A3B-DFly2).")
+            dfly2_pack = fetch_dfly2(data, dfly2_key)
+            if dfly2_pack is not None:
+                refresh_draft_vocab(dfly2_pack.parent, draft_vocab or "cjk")
+    else:
+        if drafting in ("dflash2", "dfly2"):
+            warn(f"{fam['title']} has no {drafting} drafter; using its MTP draft layer instead")
+            drafting = "mtp"
     ok(f"drafting: {drafting}")
 
     # ---- 7. the start script
@@ -14402,14 +14427,19 @@ def main() -> int:
                 "--expert-cache", "auto",
                 "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5", "--mtp", str(rt),
                 "--max-context", "auto" if ctx == 0 else str(ctx)]
-    df2_use = df2_pack if df2_pack.exists() else df2_dir / "qwen3.8-flash-next-dflash2.q4_0.pack"
-    block_use = dfly2_pack if dfly2_key else (df2_use if df2_allowed and df2_use.exists() else None)
+    df2_use = ((df2_q4_pack if df2_q4_pack.exists() else df2_pack)
+               if df2_model_key == "qwen4-35b-a3b"
+               else (df2_pack if df2_pack.exists() else df2_q4_pack))
+    block_use = (dfly2_pack if (drafting == "dfly2" or not df2_allowed)
+                 else (df2_use if df2_use.exists() else dfly2_pack))
     if drafting == "off":
         args += ["--draft", "off"]
     elif drafting == "dfly2" and dfly2_pack is not None and dfly2_pack.exists():
         args += ["--draft", "dfly2", "--draft-model", str(dfly2_pack)]
     elif drafting == "dflash2" and df2_allowed and df2_use.exists():
-        args += ["--draft", "dflash2", "--draft-model", str(df2_use), "--spec", "6"]   # the anchor + up to 7 drafts
+        args += ["--draft", "dflash2", "--draft-model", str(df2_use)]
+        if df2_model_key == "qwen3.8-flash-next":
+            args += ["--spec", "6"]   # Qwen3.8-Flash-Next's narrower window; Qwen4 keeps --spec auto (up to 8)
     elif drafting == "auto":
         args += ["--draft", "auto"]
         if block_use is not None and block_use.exists():   # the engine measures block drafter vs MTP at its start
