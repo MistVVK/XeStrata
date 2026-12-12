@@ -18,6 +18,7 @@
 #include "amd_wmma.hpp"
 #include "device_caps.hpp"
 #include "device_target.hpp"
+#include "hadamard_device.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_bf16_gemv
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
@@ -26,6 +27,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -146,15 +148,19 @@ sycl::event launch_mmvf(sycl::queue& q, const float* x, int64_t ldx, const W* w,
 // pairs t, t + BLOCK_SIZE, ... with launch_mmvf's two ordered FMAs and its sub-group and work-group sums.
 template<int BLOCK_SIZE, int NT, int RPB, bool EXACT = false>
 sycl::event launch_mmvf_rows(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
-                             int n_in, int64_t n_out, int n_tok_arg) {
+                             int n_in, int64_t n_out, int n_tok_arg, MmvfAux aux = {}) {
     const int n_tok = EXACT ? NT : n_tok_arg;
+    const int64_t n_main_wgs = (n_out + RPB - 1) / RPB;
+    const int64_t n_wgs = n_main_wgs + (aux.w != nullptr ? 1 : 0);
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> partials(sycl::range<1>((size_t) RPB * NT * 32), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) ((n_out + RPB - 1) / RPB) * BLOCK_SIZE, BLOCK_SIZE),
+        h.parallel_for(sycl::nd_range<1>((size_t) n_wgs * BLOCK_SIZE, BLOCK_SIZE),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(BLOCK_SIZE), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0);
-            const int64_t o0 = (int64_t) it.get_group(0) * RPB;
+            const int64_t g_id = (int64_t) it.get_group(0);
+            const bool is_aux = (g_id == n_main_wgs);
+            const int64_t o0 = g_id * RPB;
             if constexpr (BLOCK_SIZE > 32) {
                 if (t < 32)
                     for (int r = 0; r < RPB; ++r)
@@ -175,17 +181,28 @@ sycl::event launch_mmvf_rows(sycl::queue& q, const float* x, int64_t ldx, const 
                         in[k][0] = xin[0];
                         in[k][1] = xin[1];
                     }
-                #pragma unroll
-                for (int r = 0; r < RPB; ++r) {
-                    if (o0 + r >= n_out) break;
-                    const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in)[pair];
+                if (is_aux) {
+                    const uint32_t weight = reinterpret_cast<const uint32_t*>(aux.w)[pair];
                     const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
                     #pragma unroll
                     for (int k = 0; k < NT; ++k)
                         if (k < n_tok) {
-                            acc[r][k] = sycl::fma(w0, in[k][0], acc[r][k]);
-                            acc[r][k] = sycl::fma(w1, in[k][1], acc[r][k]);
+                            acc[0][k] = sycl::fma(w0, in[k][0], acc[0][k]);
+                            acc[0][k] = sycl::fma(w1, in[k][1], acc[0][k]);
                         }
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < RPB; ++r) {
+                        if (o0 + r >= n_out) break;
+                        const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in)[pair];
+                        const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+                        #pragma unroll
+                        for (int k = 0; k < NT; ++k)
+                            if (k < n_tok) {
+                                acc[r][k] = sycl::fma(w0, in[k][0], acc[r][k]);
+                                acc[r][k] = sycl::fma(w1, in[k][1], acc[r][k]);
+                            }
+                    }
                 }
             }
             #pragma unroll
@@ -208,13 +225,19 @@ sycl::event launch_mmvf_rows(sycl::queue& q, const float* x, int64_t ldx, const 
                 }
             }
             if (t == 0) {
-                #pragma unroll
-                for (int r = 0; r < RPB; ++r)
-                    if (o0 + r < n_out) {
-                        #pragma unroll
-                        for (int k = 0; k < NT; ++k)
-                            if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
-                    }
+                if (is_aux) {
+                    #pragma unroll
+                    for (int k = 0; k < NT; ++k)
+                        if (k < n_tok) aux.y[(size_t) k * (size_t) aux.ldy] = acc[0][k];
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < RPB; ++r)
+                        if (o0 + r < n_out) {
+                            #pragma unroll
+                            for (int k = 0; k < NT; ++k)
+                                if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
+                        }
+                }
             }
         });
     });
@@ -304,6 +327,199 @@ struct MmvfT1VecKernel {
             }
     }
 };
+
+template<int SG>
+struct MmvfT1VecAuxKernel {
+    static_assert(SG == 16 || SG == 32, "mmvf sub-group width");
+    static constexpr int kSgPerWg = 256 / SG;
+    const float* x;
+    const uint16_t* w;
+    float* y;
+    const uint16_t* w_aux;
+    float* y_aux;
+    int n_in;
+    int64_t n_out;
+    int64_t n_tot;
+    int64_t n_vec;
+
+    [[sycl::reqd_work_group_size(kSgPerWg * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t row = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
+            if (row >= n_tot) return;
+            const int lane = (int) sg.get_local_linear_id();
+            const auto* xv = reinterpret_cast<const sycl::float4*>(x);
+            const bool is_aux = row >= n_out;
+            const int64_t rr = is_aux ? (row - n_out) : row;
+            const sycl::uint4* wr =
+                reinterpret_cast<const sycl::uint4*>((is_aux ? w_aux : w) + (size_t) rr * (size_t) n_in);
+            float acc0 = 0.0f, acc1 = 0.0f;
+            int64_t v = lane;
+            for (; v + SG < n_vec; v += (int64_t) SG * 2) {
+                const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                const sycl::float4 xb0 = xv[2 * (v + SG)], xb1 = xv[2 * (v + SG) + 1];
+                acc0 = bf16_vec8_fma(wr[v], xa0, xa1, acc0);
+                acc1 = bf16_vec8_fma(wr[v + SG], xb0, xb1, acc1);
+            }
+            if (v < n_vec) {
+                const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                acc0 = bf16_vec8_fma(wr[v], xa0, xa1, acc0);
+            }
+            const float sum = sg_sum<SG>(sg, acc0 + acc1);
+            if (lane == 0) {
+                if (is_aux) y_aux[rr] = sum;
+                else y[rr] = sum;
+            }
+        }
+    }
+};
+
+template<int SG = WARP>
+sycl::event launch_mmvf_t1_vec_aux(sycl::queue& q, const float* x, const uint16_t* w, float* y, const uint16_t* w_aux,
+                                   float* y_aux, int n_in, int64_t n_out, int64_t n_aux) {
+    using K = MmvfT1VecAuxKernel<SG>;
+    const int64_t n_tot = n_out + n_aux;
+    const size_t n_wg = (size_t) ((n_tot + K::kSgPerWg - 1) / K::kSgPerWg);
+    const size_t wg_threads = (size_t) K::kSgPerWg * (size_t) SG;
+    return q.parallel_for(sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
+                          K{x, w, y, w_aux, y_aux, n_in, n_out, n_tot, n_in >> 3});
+}
+
+[[maybe_unused]] inline int8_t mmvf_quant_i8(float x) noexcept {
+    const float r = sycl::rint(x);
+    const float c = sycl::fmin(sycl::fmax(r, -127.0f), 127.0f);
+    return static_cast<int8_t>(static_cast<int>(c));
+}
+
+template<int SG, int B>
+struct MmvfT1VecAuxHadQuantV2Kernel {
+    static_assert(SG == 16 || SG == 32, "mmvf sub-group width");
+    static_assert(B == 0 || B == 128 || B == 256, "fwht block width");
+    static constexpr int kSgPerWg = 256 / SG;
+    static constexpr int kBlockK = 128;
+    static constexpr int kBlk = (B == 0) ? kBlockK : B;
+    static constexpr int kNvTot = kBlk / SG;
+    static constexpr int kNvGrp = kBlockK / SG;
+    static constexpr int kGrps = kBlk / kBlockK;
+    const float* x;
+    const uint16_t* w;
+    float* y;
+    const uint16_t* w_aux;
+    float* y_aux;
+    const float* smooth_inv;
+    const uint8_t* sign_u8;
+    int8_t* xq_out;
+    float* xs_out;
+    int n_in;
+    int64_t n_out;
+    int64_t n_tot;
+    int64_t n_vec;
+    int64_t n_gemv_wg;
+    float inv_sqrt_b;
+
+    [[sycl::reqd_work_group_size(kSgPerWg * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t wg_id = (int64_t) it.get_group(0);
+            if (wg_id < n_gemv_wg) {
+                const int64_t row = wg_id * kSgPerWg + (int64_t) sg.get_group_linear_id();
+                if (row >= n_tot) return;
+                const auto* xv = reinterpret_cast<const sycl::float4*>(x);
+                const bool is_aux = row >= n_out;
+                const int64_t rr = is_aux ? (row - n_out) : row;
+                const sycl::uint4* wr =
+                    reinterpret_cast<const sycl::uint4*>((is_aux ? w_aux : w) + (size_t) rr * (size_t) n_in);
+                float acc0 = 0.0f, acc1 = 0.0f;
+                int64_t v = lane;
+                for (; v + SG < n_vec; v += (int64_t) SG * 2) {
+                    const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                    const sycl::float4 xb0 = xv[2 * (v + SG)], xb1 = xv[2 * (v + SG) + 1];
+                    acc0 = bf16_vec8_fma(wr[v], xa0, xa1, acc0);
+                    acc1 = bf16_vec8_fma(wr[v + SG], xb0, xb1, acc1);
+                }
+                if (v < n_vec) {
+                    const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                    acc0 = bf16_vec8_fma(wr[v], xa0, xa1, acc0);
+                }
+                const float sum = sg_sum<SG>(sg, acc0 + acc1);
+                if (lane == 0) {
+                    if (is_aux) y_aux[rr] = sum;
+                    else y[rr] = sum;
+                }
+                return;
+            }
+            constexpr float kInv127 = 1.0f / 127.0f;
+            const int blk = (int) ((wg_id - n_gemv_wg) * kSgPerWg + (int64_t) sg.get_group_linear_id());
+            const int nblk = n_in / kBlk;
+            if (blk >= nblk) return;
+            const int bbase = blk * kBlk;
+            float v[kNvTot];
+#pragma unroll
+            for (int j = 0; j < kNvTot; ++j) {
+                const int col = bbase + j * SG + lane;
+                float val = x[col];
+                if constexpr (B > 0) {
+                    if (smooth_inv != nullptr) val = val * smooth_inv[col];
+                    if (sign_u8 != nullptr) {
+                        const bool neg = ((sign_u8[col >> 3] >> (col & 7)) & 1u) != 0u;
+                        if (neg) val = -val;
+                    }
+                }
+                v[j] = val;
+            }
+            if constexpr (B > 0) {
+                xe::hadamard_sub_group_block<kBlk, SG>(sg, lane, v);
+            }
+#pragma unroll
+            for (int sg_i = 0; sg_i < kGrps; ++sg_i) {
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kNvGrp; ++j) {
+                    float val = v[sg_i * kNvGrp + j];
+                    if constexpr (B > 0) val *= inv_sqrt_b;
+                    v[sg_i * kNvGrp + j] = val;
+                    amax = sycl::fmax(amax, sycl::fabs(val));
+                }
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                const float sx = amax * kInv127;
+                const float inv = (sx == 0.0f) ? 0.0f : (1.0f / sx);
+                const int g = blk * kGrps + sg_i;
+                if (lane == 0) xs_out[g] = (sx == 0.0f) ? 0.0f : sx;
+                int8_t* qr = xq_out + bbase + sg_i * kBlockK;
+#pragma unroll
+                for (int j = 0; j < kNvGrp; ++j) {
+                    qr[j * SG + lane] = (sx == 0.0f) ? int8_t{0} : mmvf_quant_i8(v[sg_i * kNvGrp + j] * inv);
+                }
+            }
+        }
+    }
+};
+
+template<int SG, int B>
+sycl::event launch_mmvf_t1_vec_aux_hq(sycl::queue& q, const float* x, const uint16_t* w, float* y,
+                                      const uint16_t* w_aux, float* y_aux, int n_in, int64_t n_out, int64_t n_aux,
+                                      const float* smooth_inv, const uint8_t* sign_u8, int8_t* xq_out, float* xs_out,
+                                      float inv_sqrt_b) {
+    using K = MmvfT1VecAuxHadQuantV2Kernel<SG, B>;
+    const int64_t n_tot = n_out + n_aux;
+    const int64_t n_gemv_wg = (n_tot + K::kSgPerWg - 1) / K::kSgPerWg;
+    const int64_t n_blk = n_in / K::kBlk;
+    const int64_t n_hq_wg = (n_blk + K::kSgPerWg - 1) / K::kSgPerWg;
+    const size_t n_wg = (size_t) (n_gemv_wg + n_hq_wg);
+    const size_t wg_threads = (size_t) K::kSgPerWg * (size_t) SG;
+    return q.parallel_for(sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
+                          K{x, w, y, w_aux, y_aux, smooth_inv, sign_u8, xq_out, xs_out, n_in, n_out, n_tot,
+                            n_in >> 3, n_gemv_wg, inv_sqrt_b});
+}
 
 template<int R, int SG = WARP>
 sycl::event launch_mmvf_t1_vec(sycl::queue& q, const float* x, const uint16_t* w, float* y, int n_in, int64_t n_out) {
@@ -536,12 +752,17 @@ struct MmvfMultiVecSlmKernel {
                         }
                     }
                 } else {
-                    const bool has1 = active && (row0 + 1) < n_out;
-                    const auto* wr0 = active ? reinterpret_cast<const sycl::uint4*>(w + (size_t) row0 * (size_t) n_in)
-                                             : nullptr;
-                    const auto* wr1 = active ? reinterpret_cast<const sycl::uint4*>(
-                                                   w + (size_t) (has1 ? row0 + 1 : row0) * (size_t) n_in)
-                                             : nullptr;
+                    const bool is_aux0 = active && aux.w != nullptr && row0 == n_out;
+                    const bool is_aux1 = active && aux.w != nullptr && (row0 + 1) == n_out;
+                    const bool has1 = active && ((row0 + 1) < n_out || is_aux1);
+                    const auto* wr0 = active
+                                          ? reinterpret_cast<const sycl::uint4*>(
+                                                is_aux0 ? aux.w : (w + (size_t) row0 * (size_t) n_in))
+                                          : nullptr;
+                    const auto* wr1 = active
+                                          ? reinterpret_cast<const sycl::uint4*>(
+                                                is_aux1 ? aux.w : (w + (size_t) (has1 ? row0 + 1 : (is_aux0 ? 0 : row0)) * (size_t) n_in))
+                                          : nullptr;
                     float acc0[NT], acc1[NT];
                     #pragma unroll
                     for (int k = 0; k < NT; ++k) { acc0[k] = 0.0f; acc1[k] = 0.0f; }
@@ -602,8 +823,12 @@ struct MmvfMultiVecSlmKernel {
                             #pragma unroll
                             for (int k = 0; k < NT; ++k) {
                                 if (k < n_tok) {
-                                    y[(size_t) k * (size_t) ldy + row0] = acc0[k];
-                                    if (has1) y[(size_t) k * (size_t) ldy + row0 + 1] = acc1[k];
+                                    if (is_aux0) aux.y[(size_t) k * (size_t) aux.ldy] = acc0[k];
+                                    else y[(size_t) k * (size_t) ldy + row0] = acc0[k];
+                                    if (has1) {
+                                        if (is_aux1) aux.y[(size_t) k * (size_t) aux.ldy] = acc1[k];
+                                        else y[(size_t) k * (size_t) ldy + row0 + 1] = acc1[k];
+                                    }
                                 }
                             }
                         }
@@ -617,7 +842,7 @@ template<int NT, int SG, int R, int kSgPerWg>
 sycl::event launch_mmvf_multi_vec_slm(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y,
                                       int64_t ldy, int n_in, int64_t n_out, int n_tok_arg, MmvfAux aux = {}) {
     using K = MmvfMultiVecSlmKernel<NT, SG, R, kSgPerWg>;
-    const int64_t rows_all = n_out + (R == 1 && aux.w != nullptr ? 1 : 0);
+    const int64_t rows_all = n_out + (aux.w != nullptr ? 1 : 0);
     const int64_t n_sg = (rows_all + R - 1) / R;
     const size_t n_wg = (size_t) ((n_sg + kSgPerWg - 1) / kSgPerWg);
     return q.submit([&](sycl::handler& h) {
@@ -1169,14 +1394,14 @@ void dispatch_mmvf(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* 
                    int64_t n_in, int64_t n_out, int n_tok, bool rows = false, MmvfAux aux = {}) {
     if (NT > 1 && rows) {
         switch (mmvf_block_size(n_in)) {
-            case 32: launch_mmvf_rows<32, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok); break;
-            case 64: launch_mmvf_rows<64, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok); break;
-            case 96: launch_mmvf_rows<96, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok); break;
-            case 128: launch_mmvf_rows<128, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok); break;
-            case 160: launch_mmvf_rows<160, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok); break;
-            case 192: launch_mmvf_rows<192, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok); break;
-            case 224: launch_mmvf_rows<224, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok); break;
-            default: launch_mmvf_rows<256, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok); break;
+            case 32: launch_mmvf_rows<32, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); break;
+            case 64: launch_mmvf_rows<64, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); break;
+            case 96: launch_mmvf_rows<96, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); break;
+            case 128: launch_mmvf_rows<128, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); break;
+            case 160: launch_mmvf_rows<160, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); break;
+            case 192: launch_mmvf_rows<192, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); break;
+            case 224: launch_mmvf_rows<224, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); break;
+            default: launch_mmvf_rows<256, NT, 4, EXACT>(q, x, ldx, w, y, ldy, (int) n_in, n_out, n_tok, aux); break;
         }
         return;
     }
@@ -1225,7 +1450,7 @@ void launch_mmvf_multi_vec_sg(sycl::queue& q, const float* x, int64_t ldx, const
         launch_mmvf_multi_vec<NT, SG, 1, 256 / SG>(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, aux);
         return;
     }
-    if (use_r2 && aux.w == nullptr && n_out >= 512) {
+    if (use_r2 && n_out >= 512) {
         launch_mmvf_multi_vec_slm<NT, SG, 2, 128 / SG>(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, aux);
         return;
     }
@@ -1265,7 +1490,7 @@ void multi_dispatch_form(sycl::queue& q, const float* x, int64_t ldx, const uint
             default: go_multi.template operator()<8>(); return;
         }
     }
-    const bool rows = (form == kMultiRows4 && n_out >= 64 && aux.w == nullptr);
+    const bool rows = (form == kMultiRows4 && n_out >= 64);
     switch (n_tok) {
         case 2: dispatch_mmvf<2, true>(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, rows, aux); break;
         case 3: dispatch_mmvf<3, true>(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, rows, aux); break;
@@ -1301,22 +1526,77 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
-                                   int64_t ldy_aux, void* stream) {
+                                   int64_t ldy_aux, void* stream, int64_t n_out_aux) {
     if (n_tok > kVerifyNarrowT && n_tok <= kWindowMaxT) return false;   // a wide window: the two products apart
-    if (n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out < 1 || (ldx & 1) != 0 || x == nullptr ||
-        w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr ||
+    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out < 1 || n_out_aux < 1 || (ldx & 1) != 0 ||
+        x == nullptr || w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr ||
         (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w_aux) & 3u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_aux: 2..8 rows, even n_in/ldx, aligned pointers");
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_aux: 1..8 rows, even n_in/ldx, aligned pointers");
     auto& q = queue_for(stream);
+    if (n_tok == 1) {
+        if ((n_in & 7) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0 ||
+            (reinterpret_cast<uintptr_t>(w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w_aux) & 15u) != 0)
+            return false;
+        const int sg_w = xe::native_sg_16_or_32(q.get_device());
+        if (sg_w == 16) launch_mmvf_t1_vec_aux<16>(q, x, w, y, w_aux, y_aux, (int) n_in, n_out, n_out_aux);
+        else launch_mmvf_t1_vec_aux<32>(q, x, w, y, w_aux, y_aux, (int) n_in, n_out, n_out_aux);
+        if (!stream) core::Runtime::get().finish(q);
+        return true;
+    }
+    if (n_out_aux != 1) return false;
     MmvfAux aux;
     aux.w = w_aux;
     aux.y = y_aux;
     aux.ldy = ldy_aux;
-    if (rows_forced() == 1 ||
-        (!multi_vec_ok(x, ldx, w, n_in, n_out, aux) && n_out >= 64 &&
-         multi_form_of(q, n_in, n_out, n_tok) == kMultiRows4))
-        return false;   // the 4-rows form: two launches
-    multi_dispatch_form(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, kMultiVecSlmR1, aux);
+    const uint8_t form = multi_form_of(q, n_in, n_out, n_tok);
+    if (form == kMultiSmallMma &&
+        mmvf_mma_eligible(q.get_device(), x, ldx, w, n_in, n_out, n_tok, MmvfAux{}))
+        return false;   // small-batch MMA beats scalar GEMV: run MMA + 1-row aux separately
+    multi_dispatch_form(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, form, aux);
+    return true;
+}
+
+bool bf16_gemv_fp32_mmvf_t1_hadquant_v2(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out,
+                                        const uint16_t* w_aux, float* y_aux, int64_t n_out_aux, int fwht_block,
+                                        const float* smooth_inv, const uint8_t* sign_u8, int8_t* xq_out,
+                                        float* xs_out, void* stream) {
+    const bool has_aux = w_aux != nullptr && y_aux != nullptr && n_out_aux > 0;
+    if (!has_aux && (w_aux != nullptr || n_out_aux != 0)) return false;
+    if (n_in <= 0 || n_in > std::numeric_limits<int>::max() || n_out <= 0 || x == nullptr || w == nullptr ||
+        y == nullptr || xq_out == nullptr || xs_out == nullptr)
+        return false;
+    if (fwht_block != 0 && fwht_block != 128 && fwht_block != 256) return false;
+    const int blk = fwht_block == 0 ? 128 : fwht_block;
+    if ((n_in % blk) != 0 || (n_in % 128) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w) & 15u) != 0 ||
+        (has_aux && (reinterpret_cast<uintptr_t>(w_aux) & 15u) != 0))
+        return false;
+    auto& q = queue_for(stream);
+    const int sg_w = xe::native_sg_16_or_32(q.get_device());
+    const float inv_sqrt_b = fwht_block > 0 ? (1.0f / std::sqrt((float) fwht_block)) : 1.0f;
+    const int64_t n_aux = has_aux ? n_out_aux : 0;
+    if (sg_w == 16) {
+        if (fwht_block == 128)
+            launch_mmvf_t1_vec_aux_hq<16, 128>(q, x, w, y, w_aux, y_aux, (int) n_in, n_out, n_aux, smooth_inv, sign_u8,
+                                               xq_out, xs_out, inv_sqrt_b);
+        else if (fwht_block == 256)
+            launch_mmvf_t1_vec_aux_hq<16, 256>(q, x, w, y, w_aux, y_aux, (int) n_in, n_out, n_aux, smooth_inv, sign_u8,
+                                               xq_out, xs_out, inv_sqrt_b);
+        else
+            launch_mmvf_t1_vec_aux_hq<16, 0>(q, x, w, y, w_aux, y_aux, (int) n_in, n_out, n_aux, smooth_inv, sign_u8,
+                                             xq_out, xs_out, inv_sqrt_b);
+    } else {
+        if (fwht_block == 128)
+            launch_mmvf_t1_vec_aux_hq<32, 128>(q, x, w, y, w_aux, y_aux, (int) n_in, n_out, n_aux, smooth_inv, sign_u8,
+                                               xq_out, xs_out, inv_sqrt_b);
+        else if (fwht_block == 256)
+            launch_mmvf_t1_vec_aux_hq<32, 256>(q, x, w, y, w_aux, y_aux, (int) n_in, n_out, n_aux, smooth_inv, sign_u8,
+                                               xq_out, xs_out, inv_sqrt_b);
+        else
+            launch_mmvf_t1_vec_aux_hq<32, 0>(q, x, w, y, w_aux, y_aux, (int) n_in, n_out, n_aux, smooth_inv, sign_u8,
+                                             xq_out, xs_out, inv_sqrt_b);
+    }
+    if (!stream) core::Runtime::get().finish(q);
     return true;
 }
 

@@ -61,12 +61,21 @@ bool bf16_gemv_fp32_triple(const float* x, const uint16_t* w0, float* y0, int64_
 /// without materializing gate/up intermediates. Returns false (launching nothing) if geometry/alignment does not match.
 bool bf16_gemv_fp32_swiglu(const float* x, const uint16_t* w_gate, const uint16_t* w_up, float* y,
                            int64_t n_in, int64_t n_out, void* stream);
-/// bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok) and the 1-row
-/// bf16_gemv_fp32_mmvf_multi(x, ldx, w_aux, y_aux, ldy_aux, n_in, 1, n_tok) in one launch, every output the two calls'
-/// bits (upstream b08cf3e1: the router and the shared expert's scalar gate).  2..8 rows.  Returns false, launching
-/// nothing, when the main product takes the 4-rows form here.
+/// bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok) and an auxiliary
+/// bf16_gemv_fp32_mmvf_multi(x, ldx, w_aux, y_aux, ldy_aux, n_in, n_out_aux, n_tok) in one launch, every output the two
+/// calls' bits (e.g. router + shared_gate or qsa_idx_q + qsa_idx_k). 1..8 rows (`n_out_aux > 1` supported for n_tok==1).
+/// Returns false, launching nothing, when the main product takes an incompatible form.
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
-                                   int64_t ldy_aux, void* stream);
+                                   int64_t ldy_aux, void* stream, int64_t n_out_aux = 1);
+/// Single-token (n_tok == 1) fused BF16 GEMV (`y = w * x`, plus optional `y_aux = w_aux * x` when `w_aux != nullptr &&
+/// n_out_aux > 0`) and MIX2 v2 Group128 Hadamard activation quantization of the same FP32 input `x[0..n_in)` into
+/// `(xq_out, xs_out)`, piggybacking 1-2 quantization work-groups onto the GEMV grid with zero barriers and zero SLM.
+/// `fwht_block` must be 0, 128, or 256 and `n_in` a multiple of `max(128, fwht_block)`. Returns false (launching
+/// nothing) when geometry or 16-byte alignment does not match the vectorized single-token path.
+bool bf16_gemv_fp32_mmvf_t1_hadquant_v2(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out,
+                                        const uint16_t* w_aux, float* y_aux, int64_t n_out_aux, int fwht_block,
+                                        const float* smooth_inv, const uint8_t* sign_u8, int8_t* xq_out,
+                                        float* xs_out, void* stream);
 
 }  // namespace strata::kernels
