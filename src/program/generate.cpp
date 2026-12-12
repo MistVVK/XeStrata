@@ -3620,6 +3620,16 @@ int main(int argc, char** argv) {
     }
     const bool wide_on = strata::core::wide_window() == strata::core::WideWindow::On && o.pipeline_windows < 2;
     const int narrow_rows = strata::kernels::kVerifyNarrowT;
+    if ((o.draft == "auto" || o.draft == "dflash2") && !o.draft_model.empty() &&
+        !strata::core::Dfly2Drafter::is_dfly2_pack(o.draft_model) && o.spec_auto &&
+        o.batch == 0 && o.pipeline_windows < 2) {
+        strata::core::Dflash2Drafter::PackShape shape;
+        std::string why;
+        if (strata::core::Dflash2Drafter::read_shape(o.draft_model, shape, why)) {
+            if (o.mtp_max_t == 0 && o.draft == "auto" && !o.mtp.empty() && o.spec > 0) o.mtp_max_t = o.spec;
+            o.spec = std::max(o.spec, std::min<int>(narrow_rows, spec_row_cap));
+        }
+    }
     const int spec_rows = o.spec > narrow_rows || wide_on ? spec_row_cap : narrow_rows;
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
@@ -9831,10 +9841,11 @@ int main(int argc, char** argv) {
             arm_share_rule(link_gbps, g, (int64_t) xcache.slots(), pool.workers(), "serve");
         }
         mem_mark("before the prompt path init");
-        if (df2_loaded && !dfly2_mode) sp.set_taps(df2.tap_layers(), 0, 2048);   // tap_first set per request (the prompt's length)
+        const bool df2_next_mix = g.hc > 1 && (df2_loaded ? df2.causal() : df2_shape.causal);
+        if (df2_loaded && !dfly2_mode) sp.set_taps(df2.tap_layers(), 0, 2048, df2_next_mix);   // tap_first set per request (the prompt's length)
         // a DFlash2 measured at the start: the measurement's short prompts need a small staging; the window's 2048
         // rows are taken only if it stays
-        else if (df2_deferred && !dfly2_mode) sp.set_taps(df2_shape.taps, 0, kProbeTapRows);
+        else if (df2_deferred && !dfly2_mode) sp.set_taps(df2_shape.taps, 0, kProbeTapRows, df2_next_mix);
         if (is_mix) {
             sp.set_mix_loader(&mix_loader);
             if (borrow == nullptr && o.prefill_chunk > 256) {
@@ -10158,10 +10169,10 @@ int main(int argc, char** argv) {
             ver.set_always_publish(true);
         if (df2_loaded) {
             if (dfly2_mode) ver.set_qsa_sel_taps(dfly2.target_kv_layers());
-            else ver.set_taps(df2.tap_layers());
+            else ver.set_taps(df2.tap_layers(), g.hc > 1 && df2.causal());
         } else if (df2_deferred) {
             if (dfly2_mode) ver.set_qsa_sel_taps(dfly2_shape.target_kv_layers);
-            else ver.set_taps(df2_shape.taps);
+            else ver.set_taps(df2_shape.taps, g.hc > 1 && df2_shape.causal);
         }
         const uint64_t draft_reserve = use_mtp ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
         bool park_head = !small_card_final && !kvg.on && g.n_expert > 0 &&
@@ -12126,7 +12137,18 @@ int main(int argc, char** argv) {
         strata::spec::DrafterPolicy copy_hybrid_policy = strata::spec::DrafterPolicy::make_copy_hybrid_policy();
         strata::spec::HybridDraftController hybrid_ctrl;
         strata::spec::DrafterPolicy gumbel_policy(1.01, 24);    // XESTRATA_SPEC_GUMBEL=auto: off (First) or on (Second)
-        const double df2_conf = o.draft_conf > 0.0 ? o.draft_conf : df2_default_conf(xcache.slots());
+        const auto eff_df2_slots = [&]() -> long long {
+            const int64_t tot_exp =
+                is_mix ? (int64_t) mix_loader.total_expert_count() : (int64_t) g.n_layers * g.n_expert;
+            const int64_t res_exp = is_mix ? (int64_t) mix_loader.gpu_expert_count() : (int64_t) xcache.slots();
+            if (is_mix && mix_loader.all_gpu_resident()) return 12288ll;
+            if (tot_exp > 0) return (long long) ((12288ll * std::min(res_exp, tot_exp)) / tot_exp);
+            return (long long) xcache.slots();
+        }();
+        const bool mix_all_gpu = is_mix && mix_loader.all_gpu_resident();
+        const double df2_conf = o.draft_conf > 0.0
+                                    ? o.draft_conf
+                                    : (mix_all_gpu ? 0.0 : df2_default_conf(eff_df2_slots));
         if (df2_loaded && !dfly2_mode) df2.set_max_drafts(S - 1);
         strata::spec::GuessGate pl_guess(0.2);   // --pipeline-windows 2: which guessed windows start, learned the same way
         // ---- the start's measurement of the drafters (strata/spec/draft_probe.hpp), before READY: a few short
@@ -12219,10 +12241,28 @@ int main(int argc, char** argv) {
                                          post_free, post_keep);
                             keep = use_mtp ? strata::spec::Drafter::Mtp : strata::spec::Drafter::None;
                         }
-                    } else if (free_during < (long long) o.vram_reserve_mib) {
-                        std::fprintf(stderr, "xestrata serve: DFlash2 is not kept: with it %lld MiB of VRAM stay free, less "
-                                             "than the %d MiB reserve: the MTP drafts\n", free_during, o.vram_reserve_mib);
-                        keep = use_mtp ? strata::spec::Drafter::Mtp : strata::spec::Drafter::None;
+                    } else {
+                        const uint64_t mtp_reclaim =
+                            use_mtp ? mtp.releasable_vram_bytes(o.prompt_cache > 0) : 0;
+                        const uint64_t own_head_need =
+                            (use_mtp && df2_loaded && df2.head_shared())
+                                ? df2.bind_bytes(native_head.row_bytes(), n_vocab, df2_vocab)
+                                : 0;
+                        const long long tap_grow_mib =
+                            df2_loaded
+                                ? (((long long) std::max<int64_t>(0, 2048 - kProbeTapRows) *
+                                    (long long) df2.tap_layers().size() * (long long) g.n_embd * 4) >>
+                                   20)
+                                : 0;
+                        const long long post_free =
+                            free_during + (long long) (mtp_reclaim >> 20) - (long long) (own_head_need >> 20) -
+                            tap_grow_mib - (long long) (probe_vram_borrowed_bytes >> 20);
+                        if (post_free < (long long) o.vram_reserve_mib) {
+                            std::fprintf(stderr, "xestrata serve: DFlash2 is not kept: after releasing the MTP ~%lld MiB "
+                                                 "of VRAM would stay free, less than the %d MiB reserve: the MTP drafts\n",
+                                         post_free, o.vram_reserve_mib);
+                            keep = use_mtp ? strata::spec::Drafter::Mtp : strata::spec::Drafter::None;
+                        }
                     }
                 }
                 if (df2_loaded && keep != strata::spec::Drafter::Df2) df2_drop(nullptr);   // one drafter is kept
@@ -12339,7 +12379,8 @@ int main(int argc, char** argv) {
                 // DFlash2 adds tap rings and prompt tap buffers on top of a tight card; DFly2-KV is Zero-KV and
                 // direct-gather (typically smaller than the MTP it replaces), so judge DFly2-KV by its net
                 // post-winner footprint rather than blocking it via DFlash2's auxiliary-head spill guard.
-                if (!dfly2_mode && vram_profile.omit_aux_head_on_spill && (small_card_final || reserve_adapted)) {
+                if (!dfly2_mode && !mix_all_gpu && vram_profile.omit_aux_head_on_spill &&
+                    (small_card_final || reserve_adapted)) {
                     std::fprintf(stderr,
                                  "xestrata serve: tight VRAM profile: omitting optional auxiliary DFlash2 head to "
                                  "preserve expert cache headroom (XESTRATA_TIGHT_VRAM=0 overrides)\n");
@@ -15060,7 +15101,7 @@ int main(int argc, char** argv) {
                 bool cold = false;
                 const std::vector<int32_t> ids32(ids.begin(), ids.end());
                 df2.begin_request(ids32.data(), n, reread_to > 0 ? 0 : resume, &cold);
-                sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048);
+                sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, g.hc > 1 && df2.causal());
             }
             tr("request", n, geni ? 1 : 0);
             if (use_mtp) mtp.set_prompt_len(n);
@@ -16775,7 +16816,8 @@ int main(int argc, char** argv) {
                         }
                     } else if (!dfly2_mode && o.draft_conf <= 0.0 && !static_window) {
                         if (!req_minp_rule) {
-                            T = policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
+                            T = mix_all_gpu ? strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf)
+                                            : policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
                         } else if (req_spec_min_p > 0.0) {
                             T = 1;
                             while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
@@ -18347,7 +18389,9 @@ int main(int argc, char** argv) {
             prefill.set_cpu_pool(&pool);
             arm_share_rule(link_gbps, g, (int64_t) xcache.slots(), pool.workers(), "generate");
         }
-        if (df2_loaded && !dfly2_mode) prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, (int64_t) o.tokens.size() - 2047), 2048);
+        if (df2_loaded && !dfly2_mode)
+            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, (int64_t) o.tokens.size() - 2047), 2048,
+                             g.hc > 1 && df2.causal());
         if (is_mix) {
             prefill.set_mix_loader(&mix_loader);
             if (borrow == nullptr && o.prefill_chunk > 256) {
@@ -18588,12 +18632,14 @@ int main(int argc, char** argv) {
         kvg_start(xcache.slots());
         if (!kvg_ensure(n_prompt + o.max_new + 64, [] { strata::gpu::device_sync(); })) return 1;
     }
-    // All-resident MIX1 without a drafter (--draft off / o.spec == 0): run through Verifier's captured T=1
-    // resident graph (self-commit + late PLE overlap) instead of the uncaptured per-layer eager loop.
-    const bool mix_graph_t1 = is_mix && !o.serve && o.spec == 0 && mix_loader.all_gpu_resident() && !o.no_capture &&
-                              layer_dump == nullptr && half_dump == nullptr && final_r == nullptr &&
-                              o.dump_mixed.empty() && o.dump_residual.empty() && !o.stage_timing &&
-                              o.dump_routing.empty();
+    // MIX1 with speculative decoding (o.spec > 0) or all-resident T=1 (--draft off / o.spec == 0): run the last
+    // prompt token through Verifier's T=1 window so DFlash2/MTP taps at n_prompt - 1 are captured and the uncaptured
+    // per-layer eager loop is skipped.
+    const bool mix_direct_verify = is_mix && !o.serve && (o.spec > 0 || mix_loader.all_gpu_resident()) &&
+                                   !o.no_capture && layer_dump == nullptr && half_dump == nullptr &&
+                                   final_r == nullptr && o.dump_mixed.empty() && o.dump_residual.empty() &&
+                                   !o.stage_timing && o.dump_routing.empty();
+    const bool mix_graph_t1 = mix_direct_verify && o.spec == 0;
     if (mix_graph_t1) {
         o.spec = 2;
         o.suffix_draft = 0;
@@ -18601,8 +18647,8 @@ int main(int argc, char** argv) {
         o.ngram_chain = 0;
     }
     for (int64_t pos = pos_start;; ++pos) {
-        // plan v0.3 P6: a native pack's (or all-resident MIX1 T=1's) last prompt token is the first verify window (T = 1)
-        if (native_pack || (mix_graph_t1 && pos == n_prompt - 1)) { spec_pos = pos; break; }
+        // plan v0.3 P6: a native pack's (or MIX1 verifier run's) last prompt token is the first verify window (T = 1)
+        if (native_pack || (mix_direct_verify && pos == n_prompt - 1)) { spec_pos = pos; break; }
         if (pos >= o.max_context) {
             std::fprintf(stderr, "xestrata generate: ran out of context at position %lld\n", (long long) pos);
             return 2;
@@ -19075,7 +19121,7 @@ int main(int argc, char** argv) {
             ver.set_always_publish(true);
         if (df2_loaded) {
             if (dfly2_mode) ver.set_qsa_sel_taps(dfly2.target_kv_layers());
-            else ver.set_taps(df2.tap_layers());
+            else ver.set_taps(df2.tap_layers(), g.hc > 1 && df2.causal());
         }
         if (is_mix) ver.set_mix_loader(&mix_loader);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
@@ -19333,12 +19379,23 @@ int main(int argc, char** argv) {
         std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
         // plan v0.3 P6: with a native pack (or all-resident MIX1 T=1) the first window is the last prompt token
         // alone (it produces the first generated token and the MTP's first cell); otherwise the token loop already did that.
-        bool first_window = native_pack || mix_graph_t1;
+        bool first_window = native_pack || mix_direct_verify;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         const bool use_df2 = df2_loaded;   // the CLI: DFlash2 is the drafter when loaded (--draft auto acts as dflash2)
         int df2_width = strata::kernels::kVerifyNarrowT;
-        const double df2_conf = o.draft_conf > 0.0 ? o.draft_conf : df2_default_conf(xcache.slots());
+        const auto eff_df2_slots_cli = [&]() -> long long {
+            const int64_t tot_exp =
+                is_mix ? (int64_t) mix_loader.total_expert_count() : (int64_t) g.n_layers * g.n_expert;
+            const int64_t res_exp = is_mix ? (int64_t) mix_loader.gpu_expert_count() : (int64_t) xcache.slots();
+            if (is_mix && mix_loader.all_gpu_resident()) return 12288ll;
+            if (tot_exp > 0) return (long long) ((12288ll * std::min(res_exp, tot_exp)) / tot_exp);
+            return (long long) xcache.slots();
+        }();
+        const bool mix_all_gpu_cli = is_mix && mix_loader.all_gpu_resident();
+        const double df2_conf = o.draft_conf > 0.0
+                                    ? o.draft_conf
+                                    : (mix_all_gpu_cli ? 0.0 : df2_default_conf(eff_df2_slots_cli));
         if (use_df2 && !dfly2_mode) df2.set_max_drafts(o.spec - 1);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         // the window rule, as the chain drafts: another draft after n when the rule would keep it (--spec-window)
@@ -19512,7 +19569,8 @@ int main(int argc, char** argv) {
                     }
                 } else if (!dfly2_mode && o.draft_conf <= 0.0 && !cli_static_window) {
                     if (!minp_rule) {
-                        T = policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
+                        T = mix_all_gpu_cli ? strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf)
+                                            : policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
                     } else if (o.spec_min_p > 0.0) {
                         T = 1;
                         while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
@@ -20229,7 +20287,7 @@ int main(int argc, char** argv) {
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
-        if (use_mtp) {
+        if (use_mtp || use_df2) {
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
             if (minp_rule) std::printf("  (min draft probability %.2f)\n", o.spec_min_p);

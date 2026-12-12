@@ -322,7 +322,10 @@ public:
     /// The DFlash2 drafter's taps: the completed output (the mean of the hyper-connection streams) of these layers,
     /// gathered for every window row into tap_dev() ([T][ntap][n_embd]).  Only the layers this stage runs below the
     /// last are kept.  Set before init; empty (the default) allocates nothing and records nothing.
-    void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    void set_taps(const std::vector<int>& layers, bool next_attn_mix = false) {
+        tap_req_ = layers;
+        tap_next_attn_mix_ = next_attn_mix;
+    }
     /// The taps off after init (the start's measurement released DFlash2): the window graphs, captured with the tap
     /// kernels, are dropped and captured again without them on their next use.
     void taps_off();
@@ -674,6 +677,7 @@ private:
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     std::vector<int> tap_req_, tap_layers_;   ///< set_taps: the DFlash2 drafter's tap layers (this stage's share)
     std::vector<int> tap_slot_;          ///< layer -> its tap index (-1: not tapped)
+    bool tap_next_attn_mix_ = false;     ///< Qwen4 causal DFlash2: tap layer l+1's hc_attn mixed output
     float* tap_dev_ = nullptr;           ///< [max_t][ntap][n_embd], the window's taps (null: none)
     std::vector<int> qsa_sel_req_, qsa_sel_layers_;  ///< set_qsa_sel_taps: DFly2-KV target QSA layers
     std::vector<int> qsa_sel_slot_;      ///< layer -> its qsa_sel_tap slot (-1: not tapped)

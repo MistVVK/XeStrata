@@ -323,6 +323,11 @@ public:
     bool build_from_device(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows, int n_in,
                            const int32_t* subset_ids_dev, void* stream, std::string& err);
 
+    /// Build directly from an unrotated SignedI8 IQR LM head (`Bf16Group128` or `U8Group256RowBf16`, MIX1/MIX2).
+    /// When `subset_ids_host` is non-null, quantizes only those `n_rows` vocabulary entries in subset order.
+    bool build_from_iqr(const strata::kernels::iqr::WeightDev& w, const int32_t* subset_ids_host, int64_t n_rows,
+                        void* stream, std::string& err);
+
     bool built() const { return q_pack_ != nullptr; }
     uint64_t bytes() const { return bytes_; }
     int64_t num_rows() const { return n_rows_; }

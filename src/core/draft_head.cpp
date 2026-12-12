@@ -1853,6 +1853,162 @@ bool DraftHeadInt4::build_from_device(int type, const void* head_rows_dev, size_
     return true;
 }
 
+bool DraftHeadInt4::build_from_iqr(const strata::kernels::iqr::WeightDev& w, const int32_t* subset_ids_host,
+                                   int64_t n_rows, void* stream, std::string& err) {
+    release_device();
+    namespace iqr = strata::kernels::iqr;
+    if (w.form.kind != iqr::Kind::SignedI8 || w.form.rotated || w.codes == nullptr || w.scale == nullptr ||
+        w.rows <= 0 || w.cols <= 0 || n_rows <= 0) {
+        err = "INT4-G16 IQR draft head requires unrotated SignedI8 weights";
+        return false;
+    }
+    const bool g256 = (w.form.scale == iqr::ScaleKind::U8Group256RowBf16);
+    if (!g256 && w.form.scale != iqr::ScaleKind::Bf16Group128) {
+        err = "INT4-G16 IQR draft head supports Bf16Group128 and U8Group256RowBf16 scales";
+        return false;
+    }
+    if (g256 && w.scale2 == nullptr) {
+        err = "INT4-G16 IQR draft head is missing row scales";
+        return false;
+    }
+    const int n_in = w.cols;
+    const int had_blk = k::int4_had_block(n_in);
+    if (had_blk <= 0 || (g256 && (n_in % 256) != 0) || (!g256 && (n_in % 128) != 0)) {
+        err = "INT4-G16 IQR draft head column width is unsupported";
+        return false;
+    }
+    const uint64_t need_bytes = estimate_bytes(n_rows, n_in);
+    if (env_mode() != 1) {
+        size_t free_b = 0, total_b = 0;
+        if (gpu::mem_info(&free_b, &total_b) && free_b > 0) {
+            constexpr size_t kMinLeave = size_t(256) << 20;
+            if (free_b <= kMinLeave || need_bytes > free_b - kMinLeave) {
+                err = "no VRAM headroom for the INT4-G16 IQR draft head";
+                return false;
+            }
+        }
+    }
+
+    std::vector<int32_t> full_to_sub;
+    if (subset_ids_host != nullptr) {
+        full_to_sub.assign((size_t) w.rows, -1);
+        for (int64_t i = 0; i < n_rows; ++i) {
+            const int32_t fid = subset_ids_host[i];
+            if (fid >= 0 && fid < w.rows) full_to_sub[(size_t) fid] = (int32_t) i;
+        }
+    }
+
+    const int grp = g256 ? 256 : 128;
+    const int ngrp = n_in / grp;
+    const size_t scale_row_bytes = g256 ? (size_t) ngrp : (size_t) ngrp * sizeof(uint16_t);
+    const int64_t full_rows = (subset_ids_host != nullptr) ? (int64_t) w.rows : std::min<int64_t>(n_rows, w.rows);
+    constexpr int64_t kChunkRows = 8192;
+    const int64_t chunk_cap = std::min(kChunkRows, full_rows);
+
+    uint8_t* h_codes_chunk = nullptr;
+    uint8_t* h_scale_chunk = nullptr;
+    uint16_t* h_scale2_chunk = nullptr;
+    struct StagingGuard {
+        uint8_t*& c;
+        uint8_t*& s;
+        uint16_t*& s2;
+        ~StagingGuard() {
+            if (c != nullptr) { gpu::free(c); c = nullptr; }
+            if (s != nullptr) { gpu::free(s); s = nullptr; }
+            if (s2 != nullptr) { gpu::free(s2); s2 = nullptr; }
+        }
+    } guard{h_codes_chunk, h_scale_chunk, h_scale2_chunk};
+
+    if (!gpu::alloc_host(&h_codes_chunk, (size_t) chunk_cap * (size_t) n_in) ||
+        !gpu::alloc_host(&h_scale_chunk, (size_t) chunk_cap * scale_row_bytes) ||
+        (g256 && !gpu::alloc_host(&h_scale2_chunk, (size_t) chunk_cap * sizeof(uint16_t)))) {
+        err = "no pinned host memory for INT4-G16 IQR draft head staging";
+        return false;
+    }
+
+    const int64_t stride_n = k::int4_col_stride(n_rows);
+    std::vector<int8_t> h_signs(static_cast<size_t>(n_in));
+    k::int4_make_signs(n_in, h_signs.data());
+    std::vector<uint32_t> h_q(static_cast<size_t>(n_in / 8) * static_cast<size_t>(stride_n), 0u);
+    std::vector<uint16_t> h_u(static_cast<size_t>(n_in / 64) * static_cast<size_t>(stride_n), 0u);
+    std::vector<float> h_d(static_cast<size_t>(n_rows), 0.0f);
+
+    const int threads = static_cast<int>(std::clamp<unsigned>(std::thread::hardware_concurrency() / 2, 1u, 16u));
+    const auto* w_scale_u8 = static_cast<const uint8_t*>(w.scale);
+    const auto* w_scale2_u16 = static_cast<const uint16_t*>(w.scale2);
+
+    for (int64_t r0 = 0; r0 < full_rows; r0 += chunk_cap) {
+        const int64_t cnt = std::min(chunk_cap, full_rows - r0);
+        if (!gpu::copy_async(h_codes_chunk, w.codes + (size_t) r0 * (size_t) n_in, (size_t) cnt * (size_t) n_in, stream) ||
+            !gpu::copy_async(h_scale_chunk, w_scale_u8 + (size_t) r0 * scale_row_bytes, (size_t) cnt * scale_row_bytes, stream) ||
+            (g256 && !gpu::copy_async(h_scale2_chunk, w_scale2_u16 + (size_t) r0, (size_t) cnt * sizeof(uint16_t), stream)) ||
+            !(stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync())) {
+            err = "INT4-G16 IQR draft head chunk copy failed";
+            return false;
+        }
+        std::atomic<int64_t> next{0};
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(threads));
+        for (int t = 0; t < threads; ++t) {
+            pool.emplace_back([&] {
+                std::vector<float> f(static_cast<size_t>(n_in));
+                constexpr int64_t kStep = 128;
+                for (int64_t i0 = next.fetch_add(kStep); i0 < cnt; i0 = next.fetch_add(kStep)) {
+                    const int64_t i1 = std::min(cnt, i0 + kStep);
+                    for (int64_t i = i0; i < i1; ++i) {
+                        const int64_t fr = r0 + i;
+                        const int64_t r = (subset_ids_host != nullptr) ? (int64_t) full_to_sub[(size_t) fr] : fr;
+                        if (r < 0 || r >= n_rows) continue;
+                        const auto* wr = reinterpret_cast<const int8_t*>(h_codes_chunk) + (size_t) i * (size_t) n_in;
+                        if (!g256) {
+                            const auto* sr = reinterpret_cast<const uint16_t*>(h_scale_chunk + (size_t) i * scale_row_bytes);
+                            for (int g = 0; g < ngrp; ++g) {
+                                const float sc = k::f32_from_bf16(sr[g]);
+                                const int k0 = g * 128;
+                                for (int j = 0; j < 128; ++j) f[(size_t) k0 + (size_t) j] = (float) wr[k0 + j] * sc;
+                            }
+                        } else {
+                            const uint8_t* sr = h_scale_chunk + (size_t) i * scale_row_bytes;
+                            const float r_s2 = k::f32_from_bf16(h_scale2_chunk[i]);
+                            for (int g = 0; g < ngrp; ++g) {
+                                const float sc = (float) sr[g] * r_s2;
+                                const int k0 = g * 256;
+                                for (int j = 0; j < 256; ++j) f[(size_t) k0 + (size_t) j] = (float) wr[k0 + j] * sc;
+                            }
+                        }
+                        k::int4_pack_rows(f.data(), r, 1, n_in, stride_n, h_signs.data(), h_q.data(), h_u.data(),
+                                          h_d.data());
+                    }
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+    }
+
+    if (h_codes_chunk != nullptr) { gpu::free(h_codes_chunk); h_codes_chunk = nullptr; }
+    if (h_scale_chunk != nullptr) { gpu::free(h_scale_chunk); h_scale_chunk = nullptr; }
+    if (h_scale2_chunk != nullptr) { gpu::free(h_scale2_chunk); h_scale2_chunk = nullptr; }
+
+    const size_t q_bytes = h_q.size() * sizeof(uint32_t);
+    const size_t u_bytes = h_u.size() * sizeof(uint16_t);
+    const size_t d_bytes = h_d.size() * sizeof(float);
+    const size_t s_bytes = h_signs.size() * sizeof(int8_t);
+    if (!gpu::alloc_device(&q_pack_, q_bytes) || !gpu::alloc_device(&u_pack_, u_bytes) ||
+        !gpu::alloc_device(&d_row_, d_bytes) || !gpu::alloc_device(&signs_, s_bytes) ||
+        !gpu::copy(q_pack_, h_q.data(), q_bytes) || !gpu::copy(u_pack_, h_u.data(), u_bytes) ||
+        !gpu::copy(d_row_, h_d.data(), d_bytes) || !gpu::copy(signs_, h_signs.data(), s_bytes)) {
+        release_device();
+        err = "no VRAM for the INT4-G16 IQR draft head";
+        return false;
+    }
+    bytes_ = static_cast<uint64_t>(q_bytes + u_bytes + d_bytes + s_bytes);
+    n_rows_ = n_rows;
+    stride_n_ = stride_n;
+    n_in_ = n_in;
+    had_block_ = had_blk;
+    return true;
+}
+
 void DraftHeadInt4::logits(const float* x, int n_batch, float* out, void* stream) const {
     if (!built() || n_batch <= 0) return;
     k::int4_gemm(q_pack_, u_pack_, d_row_, signs_, x, out, n_in_, n_rows_, stride_n_, n_batch, stream);

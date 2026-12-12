@@ -50,17 +50,20 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
                  float* kring, float* vring, int slots, int rows, int heads, float eps, void* stream,
                  int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
-/// Attention of the block's `rows` query rows (8 or 16; q [rows][32][128]) over the context ring and the block's
-/// own keys (kblk, vblk [rows][8][128]). Each row sees the whole block and the ring within `window` positions.
-/// Partials are [kDf2PartChunks][8][rows * 4][130]. The output is planar quantized [rows][4096].
+/// Attention of the block's `rows` query rows (8 or 16; q [rows][kv_heads * gqa][128]) over the context ring and the
+/// block's own keys (kblk, vblk [rows][kv_heads][128]). Each row sees the ring within `window` positions and either the
+/// whole block (`causal == false`) or block keys up to its own row (`causal == true`).
+/// Partials are [kDf2PartChunks][kv_heads][rows * gqa][130]. The output is planar quantized [rows][kv_heads * gqa * 128].
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
                    const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd,
-                   void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, int rows = 8);
-/// The same attention, returning eight FP32 rows [8][4096] instead of quantizing them. The output can feed
-/// a weight format with its own activation quantizer. The rings, block keys and partials have the same layout.
+                   void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, int rows = 8,
+                   int kv_heads = kDf2Kv, int gqa = kDf2Gqa, bool causal = false);
+/// The same attention, returning eight FP32 rows [8][kv_heads * gqa * 128] instead of quantizing them. The output can
+/// feed a weight format with its own activation quantizer. The rings, block keys and partials have the same layout.
 void df2_attention_f32(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
                        const int32_t* anchor_pos, int ring_slots, int window, float* part, float* out, void* stream,
-                       const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                       const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
+                       int kv_heads = kDf2Kv, int gqa = kDf2Gqa, bool causal = false);
 /// 0: XESTRATA_DF2_ATTN_256 (auto: timed on the first window), 1: the 8-query-group form, 2: the 256-work-item
 /// form (the tests run both; the engine leaves 0).
 void df2_attention_variant(int v);
@@ -167,5 +170,10 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride
 /// (a tap slot; the prompt path, whose GR write has already landed).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
+
+/// Widens `rows` BF16 (or BF16x2 when `lo != nullptr`) rows `[rows][n_embd]` into `out + r * out_stride` (for tapping
+/// the post-mix `hc0` attention input on prefill paths that omit writing FP32 `mixed`).
+void df2_tap_bf16_rows(const uint16_t* hi, const uint16_t* lo, float* out, int64_t out_stride, int64_t n_embd,
+                       int rows, void* stream);
 
 }  // namespace strata::kernels

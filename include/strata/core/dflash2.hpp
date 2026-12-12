@@ -59,7 +59,7 @@ public:
     /// A pack's tap layers, hidden size and vocabulary, and the bytes its tensors take on the GPU, from its index
     /// alone (nothing is loaded): an engine sets its taps before the drafter is loaded and checks the pack is its
     /// model's (the hidden size, the vocabulary, the taps inside the model's layers).
-    struct PackShape { std::vector<int> taps; int hidden = 0; int64_t vocab = 0; uint64_t bytes = 0; };
+    struct PackShape { std::vector<int> taps; int hidden = 0; int64_t vocab = 0; uint64_t bytes = 0; bool causal = false; };
     static bool read_shape(const std::string& pack_path, PackShape& shape, std::string& err);
     /// Reads the pack (tools/dflash2_pack.py) to the GPU `device` and allocates the ring and the buffers.
     bool load(const std::string& pack_path, int device, std::string& err);
@@ -168,6 +168,7 @@ public:
     int n_embd() const { return N_; }
     int mask_token() const { return mask_token_; }
     const std::vector<int>& tap_layers() const { return taps_; }
+    bool causal() const { return causal_; }
     int device() const { return device_; }
     strata::gpu::Stream stream() const { return cs_; }
     /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [8 heads][kRing slots][128]) and its
@@ -215,6 +216,8 @@ private:
     std::vector<int> taps_;
     int64_t vocab_ = 0;
     bool sel_q4_ = false;           ///< the selector's codebooks are Q4_0 rows (the converted pack)
+    bool causal_ = false;           ///< causal block self-attention (RadixArk/SpecForge DFlash2 checkpoints)
+    bool head_uses_xf_ = false;     ///< head_fn_ consumes FP32 `xf` directly (IQR LM head) rather than `xq_`
 
     // target pieces
     EmbedFn embed_;
@@ -226,6 +229,8 @@ private:
     const int32_t* dvocab_ = nullptr;
     std::shared_ptr<DraftSubset> subset_;   ///< the gathered draft head (owned), or the shared one
     std::unique_ptr<DraftHeadInt4> head_int4_;   ///< optional INT4-G16 draft head (graph-capture safe)
+    uint8_t* iq_sub_codes_ = nullptr;       ///< optional 8-bit SignedI8 gathered subset codes for IQR target heads
+    uint16_t* iq_sub_scale_ = nullptr;      ///< optional BF16-group-128 gathered subset scales for IQR target heads
     SharedHead shared_;
     bool dhead_shared_ = false;
     bool bound_ = false;

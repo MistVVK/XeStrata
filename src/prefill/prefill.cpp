@@ -1526,6 +1526,7 @@ void Prefill::taps_off() {
     tap_dev_ = nullptr;
     tap_layers_.clear();
     tap_local_.clear();
+    tap_next_attn_mix_ = false;
     std::fill(tap_slot_.begin(), tap_slot_.end(), -1);
     tap_cap_ = tap_alloc_ = 0;
     on_taps = nullptr;
@@ -2347,11 +2348,13 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     // the DFlash2 drafter's taps (set_taps): this stage's share of the layers, below the last
     tap_local_.clear();
     tap_slot_.assign((size_t) g.n_layers, -1);
-    for (int l : tap_layers_)
-        if (l >= stage_lb_ && l < stage_le_ && l < g.n_layers - 1) {
-            tap_slot_[(size_t) l] = (int) tap_local_.size();
+    for (int l : tap_layers_) {
+        const int l_exec = tap_next_attn_mix_ ? (l + 1) : l;
+        if (l >= 0 && l < g.n_layers - 1 && l_exec >= stage_lb_ && l_exec < stage_le_ && l_exec < g.n_layers) {
+            tap_slot_[(size_t) l_exec] = (int) tap_local_.size();
             tap_local_.push_back(l);
         }
+    }
     tap_n_ = N;
     if (!tap_local_.empty() && tap_dev_ == nullptr) {
         if (tap_cap_ < 1 || !strata::gpu::alloc_device(&tap_dev_, (size_t) tap_cap_ * tap_local_.size() * N * 4)) {
@@ -4275,6 +4278,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              m.mixed_bf_lo, (int) N);
                     m.gemm.invalidate_iqr_cache();
                 }
+                }
+                if (tap_next_attn_mix_ && half == 0 && tap_rows > 0 && l < (int64_t) tap_slot_.size() &&
+                    tap_slot_[(size_t) l] >= 0 && strata::kernels::flash_loop::tap_pass(stp, la, loop_bypass_)) {
+                    float* dst = tap_dev_ + (size_t) tap_slot_[(size_t) l] * N;
+                    if (m.mixed_bf != nullptr) {
+                        strata::kernels::df2_tap_bf16_rows(
+                            m.mixed_bf + (size_t) tap_t0 * N,
+                            m.mixed_bf_lo ? m.mixed_bf_lo + (size_t) tap_t0 * N : nullptr, dst,
+                            (int64_t) tap_local_.size() * N, N, (int) tap_rows, m.cs);
+                    } else {
+                        strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, dst,
+                                                      (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
+                    }
                 }
 
                 bool bo_is_bf16 = false;
@@ -6707,7 +6723,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 // the DFlash2 tap: this layer's completed output (the GR write has landed), the mean of the streams;
                 // a looped core taps only its final pass
-                if (half == 1 && tap_rows > 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
+                if (!tap_next_attn_mix_ && half == 1 && tap_rows > 0 && l < (int64_t) tap_slot_.size() &&
+                    tap_slot_[(size_t) l] >= 0 &&
                     strata::kernels::flash_loop::tap_pass(stp, la, loop_bypass_)) {
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D,
                                                   tap_dev_ + (size_t) tap_slot_[(size_t) l] * N,
@@ -8175,7 +8192,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     if (strata::kernels::cvec().covers(l - 1))   // --control-vector-scaled
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
                     // the DFlash2 tap of layer l - 1: its completed output, the mean of the streams
-                    if (tap_rows > 0 && l - 1 < (int64_t) tap_slot_.size() && tap_slot_[(size_t) (l - 1)] >= 0) {
+                    if (!tap_next_attn_mix_ && tap_rows > 0 && l - 1 < (int64_t) tap_slot_.size() &&
+                        tap_slot_[(size_t) (l - 1)] >= 0) {
                         strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D,
                                                       tap_dev_ + ((size_t) tap_off * tap_local_.size() +
                                                                   (size_t) tap_slot_[(size_t) (l - 1)]) * N,
@@ -8415,6 +8433,20 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                  m.mixed_bf_lo, (int) N);
                     }
                     m.gemm.invalidate_iqr_cache();
+                    }
+                    if (tap_next_attn_mix_ && half == 0 && tap_rows > 0 && l < (int64_t) tap_slot_.size() &&
+                        tap_slot_[(size_t) l] >= 0) {
+                        float* dst = tap_dev_ +
+                                     ((size_t) tap_off * tap_local_.size() + (size_t) tap_slot_[(size_t) l]) * N;
+                        if (m.mixed_bf != nullptr) {
+                            strata::kernels::df2_tap_bf16_rows(
+                                m.mixed_bf + (size_t) tap_t0 * N,
+                                m.mixed_bf_lo ? m.mixed_bf_lo + (size_t) tap_t0 * N : nullptr, dst,
+                                (int64_t) tap_local_.size() * N, N, (int) tap_rows, cs);
+                        } else {
+                            strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, dst,
+                                                          (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, cs);
+                        }
                     }
                     bool lm_bo_bf16 = false;
                     const bool lm_allow_bo_bf16 = !prefill_fp32_ref_enabled() && !strata::kernels::cvec().covers_block_out(l);

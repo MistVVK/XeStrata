@@ -299,8 +299,8 @@ public:
     /// The DFlash2 drafter's prompt taps: the completed output (the mean of the hyper-connection streams) of these
     /// layers, for the rows at or after `first_pos`, gathered into a staging of `cap_rows` rows and reported through
     /// on_taps after each chunk (the prefill stream synchronized).  Set before init; empty allocates nothing.
-    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) {
-        tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows;
+    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows, bool next_attn_mix = false) {
+        tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_next_attn_mix_ = next_attn_mix;
     }
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
     /// After init: the staging for `cap_rows` rows (the start's measurement reads short prompts with a small one and
@@ -377,6 +377,7 @@ private:
     std::string lm_next_err_;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     std::vector<int> tap_layers_, tap_local_, tap_slot_;   ///< set_taps: the drafter's tap layers (this stage's share)
+    bool tap_next_attn_mix_ = false;
     int64_t tap_first_ = 0, tap_cap_ = 0, tap_n_ = 0;
     int64_t tap_alloc_ = 0;          ///< the rows tap_dev_ holds (set_taps asks for tap_cap_; a chunk writes at most this)
     float* tap_dev_ = nullptr;       ///< [tap_cap_][ntap][n_embd] staging (null: no taps)

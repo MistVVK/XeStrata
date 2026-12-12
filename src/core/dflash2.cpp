@@ -34,7 +34,7 @@ namespace {
 
 float df2_path_cutoff_env() {
     const char* e = strata::env_get("DF2_PATH_MIN_P");
-    if (e == nullptr || e[0] == '\0') return 0.30f;   // T1-7: GPU cumulative path probability cutoff
+    if (e == nullptr || e[0] == '\0') return 0.0f;   // host DraftPolicy::block_window prices all block drafts
     char* end = nullptr;
     errno = 0;
     const float v = std::strtof(e, &end);
@@ -113,6 +113,8 @@ void Dflash2Drafter::release() {
         }
         subset_.reset();
         head_int4_.reset();
+        strata::gpu::free(iq_sub_codes_);
+        strata::gpu::free(iq_sub_scale_);
         strata::gpu::free(h_logq_);
         strata::gpu::free(h_logd_);
         strata::gpu::free(h_meta_);
@@ -137,7 +139,9 @@ void Dflash2Drafter::release() {
     emb_mask_ = nullptr;
     dvocab_ = nullptr;
     head_w_ = nullptr;
-    vocab_borrowed_ = dhead_shared_ = bound_ = sel_q4_ = ctx_pending_ = false;
+    iq_sub_codes_ = nullptr;
+    iq_sub_scale_ = nullptr;
+    vocab_borrowed_ = dhead_shared_ = bound_ = sel_q4_ = causal_ = head_uses_xf_ = ctx_pending_ = false;
     shared_ = SharedHead{};
     embed_ = nullptr;
     host_embed_ = nullptr;
@@ -193,6 +197,7 @@ bool Dflash2Drafter::read_shape(const std::string& path, PackShape& shape, std::
             if (key == "hidden") ok = read_int(c, shape.hidden);
             else if (key == "vocab") ok = read_int(c, shape.vocab);
             else if (key == "taps") ok = read_int_list(c, shape.taps);
+            else if (key == "causal") { int cv = 0; ok = read_int(c, cv); shape.causal = cv != 0; }
         } else if (read_tensor_line(line, a, b, v)) {
             shape.bytes = std::max<uint64_t>(shape.bytes, (uint64_t) v[2] + (uint64_t) v[3]);
         } else if (line.starts_with("t ")) {
@@ -261,6 +266,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             else if (key == "mask_token") ok = read_int(c, mask_token_);
             else if (key == "vocab") ok = read_int(c, vocab_);
             else if (key == "taps") ok = read_int_list(c, taps_);
+            else if (key == "causal") { int cv = 0; ok = read_int(c, cv); causal_ = cv != 0; }
         } else if (read_tensor_line(line, a, b, v)) {
             Tensor t;
             t.name = a; t.dtype = b; t.rows = v[0]; t.cols = v[1]; t.off = (uint64_t) v[2]; t.bytes = (uint64_t) v[3];
@@ -275,12 +281,12 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             return false;
         }
     }
-    // what the kernels take (kernels/dflash2.hpp): 32 query and 8 K/V heads of 128, a rank-256 selector, products of
-    // a multiple of 512 inputs, a hidden of at most 4096 (df2_conv_rms_quant), at most 8 layers (the rings), and the
-    // whole vocabulary in one top-k (4096 x kDf2TopBlocks).  The three drafters (Qwen3.8-Flash-Next 2560, GLM-5.3-Flash
-    // 4096, Qwen3.6-35B-A3B 2048) are all of this shape.
+    // what the kernels take (kernels/dflash2.hpp): (32 query, 8 K/V) or (16 query, 2 K/V) heads of 128, a rank-256
+    // selector, products of a multiple of 512 inputs, a hidden of at most 4096 (df2_conv_rms_quant), at most 8 layers
+    // (the rings), and the whole vocabulary in one top-k (4096 x kDf2TopBlocks).
+    const bool heads_ok = HD_ == 128 && ((NH_ == 32 && NKV_ == 8) || (NH_ == 16 && NKV_ == 2));
     const char* bad = tensors_.empty() ? "no tensors"
-                    : NH_ != 32 || NKV_ != 8 || HD_ != 128 ? "not 32 query and 8 K/V heads of 128"
+                    : !heads_ok ? "not (32, 8) or (16, 2) query and K/V heads of 128"
                     : rank_ != 256 ? "a selector rank other than 256"
                     : N_ < 512 || N_ > 4096 || N_ % 512 != 0 ? "a hidden size the kernels do not take"
                     : I_ <= 0 || I_ % 512 != 0 ? "an FFN width the kernels do not take"
@@ -365,7 +371,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&xn_, B * N_) && dev(&dyn_, B * (size_t) (N_ / 4)) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) &&
               dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) && dev(&kblk_, B * NKV_ * HD_) && dev(&o_, B * N_) &&
               dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
-              dev(&part_, (size_t) strata::kernels::kDf2PartChunks * 8 * capacity_rows_ * 4 * 130) && dev(&fn_, B * N_) &&
+              dev(&part_, (size_t) strata::kernels::kDf2PartChunks * (size_t) NKV_ * (size_t) capacity_rows_ *
+                          (size_t) (NH_ / NKV_) * 130) && dev(&fn_, B * N_) &&
               dev(&topval_, (size_t) (capacity_rows_ - 1) * 16) && dev(&toptok_, (size_t) (capacity_rows_ - 1) * 16) &&
               dev(&hsel_, (size_t) (capacity_rows_ - 1) * rank_) &&
               dev(&topscratch_, (size_t) (capacity_rows_ - 1) * strata::kernels::kDf2TopBlocks * strata::kernels::kDf2TopK * 2) &&
@@ -560,10 +567,153 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
     EmbedFn embed = [wtp, gp](const int32_t* tok, int n, float* out, void* s, std::string& e) {
         return ::strata::core::embed_rows(*wtp, *gp, tok, 0, n, out, s, e);
     };
+    const int probe_m = std::min(ndraft_, kDrafts);
+    if (head->iqr_weight() != nullptr) {
+        const auto* iq_w = head->iqr_weight();
+        const int int4_mode = DraftHeadInt4::env_mode();
+        head_uses_xf_ = true;
+        head_w_ = nullptr;
+
+        // Lossless 8-bit SignedI8 subset gather: cuts 248k-vocab head GEMM + df2_topk work by ~57% without the
+        // candidate-selector unary-logit degradation of 4-bit INT4-G16 requantization. Falls back to zero-copy
+        // full target IQR head whenever VRAM headroom is below 256 MiB or XESTRATA_DF2_HEAD=native is set.
+        if (!head_native() && int4_mode != 1 && !vocab_file.empty() &&
+            iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 && !iq_w->form.rotated &&
+            iq_w->form.scale == strata::kernels::iqr::ScaleKind::Bf16Group128 && iq_w->codes != nullptr &&
+            iq_w->scale != nullptr && iq_w->cols > 0 &&
+            (iq_w->cols % strata::kernels::iqr::kBlockK) == 0) {
+            std::vector<int32_t> sub_ids;
+            std::vector<uint8_t> seen((size_t) std::max(0, iq_w->rows), 0);
+            if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
+                int32_t v = 0;
+                while (std::fread(&v, sizeof v, 1, vf) == 1) {
+                    if (v >= 0 && v < iq_w->rows && !seen[(size_t) v]) {
+                        seen[(size_t) v] = 1;
+                        sub_ids.push_back(v);
+                    }
+                }
+                std::fclose(vf);
+            }
+            if (!sub_ids.empty() && (int64_t) sub_ids.size() < iq_w->rows) {
+                const int64_t n_pad = std::min<int64_t>(iq_w->rows, ((int64_t) sub_ids.size() + 63) & ~int64_t{63});
+                for (int32_t filler = 0; (int64_t) sub_ids.size() < n_pad && filler < iq_w->rows; ++filler) {
+                    if (!seen[(size_t) filler]) {
+                        seen[(size_t) filler] = 1;
+                        sub_ids.push_back(filler);
+                    }
+                }
+                if ((int64_t) sub_ids.size() == n_pad && n_pad < iq_w->rows && (n_pad % 64) == 0 &&
+                    (n_pad + strata::kernels::kDf2TopBlocks - 1) / strata::kernels::kDf2TopBlocks <= 4096) {
+                    const size_t code_rb = (size_t) iq_w->cols;
+                    const size_t scale_rb =
+                        (size_t) (iq_w->cols / strata::kernels::iqr::kBlockK) * sizeof(uint16_t);
+                    const size_t codes_b = (size_t) n_pad * code_rb;
+                    const size_t scale_b = (size_t) n_pad * scale_rb;
+                    const size_t logits_b = (size_t) (capacity_rows_ - 1) * (size_t) n_pad * sizeof(float);
+                    const size_t ids_b = (size_t) n_pad * sizeof(int32_t);
+                    size_t free_b = 0, total_b = 0;
+                    constexpr size_t kMinLeave = size_t(256) << 20;
+                    const bool fits_vram = !strata::gpu::mem_info(&free_b, &total_b) || free_b == 0 ||
+                                           (free_b > kMinLeave &&
+                                            codes_b + scale_b + logits_b + ids_b <= free_b - kMinLeave);
+                    if (fits_vram && strata::gpu::alloc_device(&iq_sub_codes_, codes_b) &&
+                        strata::gpu::alloc_device(&iq_sub_scale_, scale_b)) {
+                        strata::kernels::iqr::WeightDev sub_w = *iq_w;
+                        sub_w.rows = (int) n_pad;
+                        sub_w.codes = iq_sub_codes_;
+                        sub_w.scale = iq_sub_scale_;
+                        HeadFn sub_fn = [this, sub_w](const uint8_t*, const uint8_t*, const float* xf, int n, float* y,
+                                                      void* s) {
+                            if (sub_w.form.is_mix_v2()) {
+                                int8_t* xq_iqr = reinterpret_cast<int8_t*>(xq_);
+                                float* xs_iqr = reinterpret_cast<float*>(
+                                    xq_ + (((size_t) capacity_rows_ * (size_t) N_ + 255u) & ~(size_t) 255u));
+                                strata::kernels::iqr::had_quant_act_v2_i8(xf, N_, n, N_, 0, nullptr, nullptr, xq_iqr,
+                                                                          xs_iqr, s);
+                                strata::kernels::iqr::gemm(sub_w, xq_iqr, xs_iqr, n, y, sub_w.rows, s);
+                            } else {
+                                strata::kernels::iqr::logits_i8(sub_w, xf, N_, n, y, sub_w.rows, s);
+                            }
+                        };
+                        if (!bind_raw(std::move(embed), std::move(sub_fn), -1, n_pad, sub_ids, err)) return false;
+                        strata::kernels::gather_rows(iq_w->codes, (int64_t) code_rb, dvocab_, n_pad, iq_sub_codes_, cs_);
+                        strata::kernels::gather_rows(reinterpret_cast<const uint8_t*>(iq_w->scale), (int64_t) scale_rb,
+                                                     dvocab_, n_pad, reinterpret_cast<uint8_t*>(iq_sub_scale_), cs_);
+                        if (!strata::gpu::stream_sync(cs_)) {
+                            err = "dflash2: IQR subset head gather sync failed";
+                            return false;
+                        }
+                        vram_ += codes_b + scale_b;
+                        std::fprintf(stderr,
+                                     "xestrata dflash2: %lld-token SignedI8 IQR subset draft head (%.1f MiB), "
+                                     "drafter %.0f MiB of VRAM\n",
+                                     (long long) n_dvocab_, (double) (codes_b + scale_b) / 1048576.0,
+                                     (double) vram_ / 1048576.0);
+                        return true;
+                    }
+                    if (iq_sub_codes_) { strata::gpu::free(iq_sub_codes_); iq_sub_codes_ = nullptr; }
+                    if (iq_sub_scale_) { strata::gpu::free(iq_sub_scale_); iq_sub_scale_ = nullptr; }
+                }
+            }
+        }
+
+        HeadFn iqr_fn = [this, iq_w](const uint8_t*, const uint8_t*, const float* xf, int n, float* y, void* s) {
+            if (iq_w->form.is_mix_v2()) {
+                int8_t* xq_iqr = reinterpret_cast<int8_t*>(xq_);
+                float* xs_iqr = reinterpret_cast<float*>(
+                    xq_ + (((size_t) capacity_rows_ * (size_t) N_ + 255u) & ~(size_t) 255u));
+                strata::kernels::iqr::had_quant_act_v2_i8(xf, N_, n, N_, 0, nullptr, nullptr, xq_iqr, xs_iqr, s);
+                strata::kernels::iqr::gemm(*iq_w, xq_iqr, xs_iqr, n, y, iq_w->rows, s);
+            } else {
+                strata::kernels::iqr::logits_i8(*iq_w, xf, N_, n, y, iq_w->rows, s);
+            }
+        };
+        if (!bind_raw(std::move(embed), std::move(iqr_fn), -1, iq_w->rows, {}, err)) return false;
+        if (!head_native() && int4_mode == 1 && iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 &&
+            !iq_w->form.rotated) {
+            auto sub = std::make_shared<DraftSubset>();
+            bool has_sub = false;
+            if (!vocab_file.empty() && DraftSubset::file_tokens(vocab_file) > 0) {
+                std::string sub_err;
+                if (sub->load_ids(vocab_file, iq_w->rows, "xestrata dflash2", sub_err) && sub->size() > 0 &&
+                    sub->size() <= iq_w->rows) {
+                    has_sub = true;
+                }
+            }
+            const int64_t int4_rows = has_sub ? sub->size() : (int64_t) iq_w->rows;
+            auto h4 = std::make_unique<DraftHeadInt4>();
+            std::string int4_err;
+            if (h4->build_from_iqr(*iq_w, has_sub ? sub->ids().data() : nullptr, int4_rows, cs_, int4_err)) {
+                auto full_probe = [this, probe_m](float* out, void* st) {
+                    for (int r = 0; r < probe_m; r += 8) {
+                        head_fn_(nullptr, nullptr, fn_ + (size_t) (r + 1) * N_, std::min(8, probe_m - r),
+                                 out + (size_t) r * (size_t) n_dvocab_, st);
+                    }
+                };
+                if (strata::gpu::memset_async(fn_ + N_, 0, (size_t) probe_m * (size_t) N_ * sizeof(float), cs_) &&
+                    strata::gpu::stream_sync(cs_) &&
+                    h4->choose(fn_ + N_, probe_m, full_probe, logits_, cs_, "xestrata dflash2", false, 0)) {
+                    head_int4_ = std::move(h4);
+                    vram_ += head_int4_->bytes();
+                    if (has_sub) {
+                        subset_ = sub;
+                        dvocab_ = subset_->ids_device();
+                        n_dvocab_ = subset_->size();
+                        vram_ += subset_->bytes();
+                    }
+                }
+            } else {
+                std::fprintf(stderr, "xestrata dflash2: INT4-G16 IQR draft head skipped (%s)\n", int4_err.c_str());
+            }
+        }
+        std::fprintf(stderr, "xestrata dflash2: %lld-token %s draft head, drafter %.0f MiB of VRAM\n",
+                     (long long) n_dvocab_, head_int4_ ? "INT4-G16 IQR" : "shared target IQR",
+                     (double) vram_ / 1048576.0);
+        return true;
+    }
     HeadFn head_fn = [this](const uint8_t* rows, const uint8_t* xq, const float*, int n, float* y, void* s) {
         strata::kernels::native_mmvq(head_type_, rows, xq, y, N_, (int) n_dvocab_, n, s);
     };
-    const int probe_m = std::min(ndraft_, kDrafts);
     if (!head_native() && shared_.rows != nullptr && shared_.n > 0) {   // the MTP drafter's gathered head: the same bytes, no second copy
         head_w_ = shared_.rows;
         dvocab_ = shared_.vocab_dev;
@@ -794,7 +944,7 @@ bool Dflash2Drafter::record_block(std::string& err) {
         df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_,
                          kblk_, B, NH_, NKV_, eps_, cs_);
         df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs_, tag_,
-                      d_meta_ + 18, B);
+                      d_meta_ + 18, B, NKV_, NH_ / NKV_, causal_);
         if (!gemm({op.c_str()}, {o_}, B, xqp_, xdp_, err)) return false;
         df2_conv_rms_quant(o_, dyn_ + dyn_w / 2, dyn_w, base_a + (ptrdiff_t) 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_,
                            B, N_, group_, eps_, xqp_, xdp_, cs_);
@@ -809,7 +959,7 @@ bool Dflash2Drafter::record_block(std::string& err) {
                            group_, eps_, xqp_, xdp_, cs_);
     }
     // rows 1..ndraft, the head's format (fp32: fn_ + N_)
-    if (!head_int4_) quantize_q8_1(fn_ + N_, xq_, N_, drafts, Q81Rule::Decode, cs_);
+    if (!head_int4_ && !head_uses_xf_) quantize_q8_1(fn_ + N_, xq_, N_, drafts, Q81Rule::Decode, cs_);
     df2_quant_rows(fn_ + N_, N_, drafts, xqp_, xdp_, cs_);   // and the selector projection's
     if (!gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, drafts, xqp_, xdp_, err)) return false;
     if (head_int4_) {
