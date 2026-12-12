@@ -1274,5 +1274,11 @@
   "drawer.thinkingTempDefault": "온도와 동일",
   "drawer.compressAuto": "자동 (BETA)",
   "about.cfgSamplingMode": "값을 지정하지 않은 요청의 기본 샘플링 정책: auto(단계 연동 사고/답변/도구 온도 + 동적 답변 온도), card(모델 카드의 고정 설정), 또는 greedy(온도 0)",
-  "about.cfgThinkingTemp": "값을 지정하지 않은 요청의 기본 사고 단계 온도(비워둠: auto 모드에서 기본값의 0.9배)"
+  "about.cfgThinkingTemp": "값을 지정하지 않은 요청의 기본 사고 단계 온도(비워둠: auto 모드에서 기본값의 0.9배)",
+  "composer.answerNow": "지금 답변",
+  "composer.answerNowTitle": "생각을 마치고 지금 답변하기",
+  "drawer.thinkingBudget": "생각 토큰 상한",
+  "drawer.thinkingBudgetNote": "비움 = 무제한",
+  "drawer.noLimit": "무제한",
+  "toast.answerNowFailed": "생각을 조기에 종료하지 못했습니다"
 }

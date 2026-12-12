@@ -1274,5 +1274,11 @@
   "drawer.thinkingTempDefault": "Wie Temperatur",
   "drawer.compressAuto": "Automatisch (BETA)",
   "about.cfgSamplingMode": "Standard-Sampling-Richtlinie für Anfragen ohne Angabe: auto (phasengekoppelte Denk-/Antwort-/Tool-Temperaturen + dynamische Antwort-Temperatur), card (fester Satz der Model Card) oder greedy (Temperatur 0)",
-  "about.cfgThinkingTemp": "Standard-Temperatur der Denkphase für Anfragen ohne Angabe (leer: 0.9 x Basis im Modus auto)"
+  "about.cfgThinkingTemp": "Standard-Temperatur der Denkphase für Anfragen ohne Angabe (leer: 0.9 x Basis im Modus auto)",
+  "composer.answerNow": "Jetzt antworten",
+  "composer.answerNowTitle": "Nachdenken beenden und jetzt antworten",
+  "drawer.thinkingBudget": "Denkbudget",
+  "drawer.thinkingBudgetNote": "leer = unbegrenzt",
+  "drawer.noLimit": "Unbegrenzt",
+  "toast.answerNowFailed": "Nachdenken konnte nicht vorzeitig beendet werden"
 }

@@ -770,14 +770,14 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
   .st-composer { padding: 8px 6px; }
   .st-composer__bar .chat-images,
   .st-composer__bar .chat-detail { padding: 0 4px; }
-  #stop-btn span { display: none; }                      /* Stop by its icon */
-  #stop-btn { width: 36px; padding: 0; justify-content: center; }
+  #stop-btn span, #answer-now-btn span { display: none; }  /* Stop and Answer now by their icons */
+  #stop-btn, #answer-now-btn { width: 36px; padding: 0; justify-content: center; }
   .st-btn--send { width: 40px; }
   #export-btn { display: none; }                         /* Chat settings has it (drawer-export) */
 }
 @media (max-width: 360px) {
   .st-composer__bar { gap: 2px; }
-  .st-composer__bar .st-btn--icon, #stop-btn { width: 32px; }
+  .st-composer__bar .st-btn--icon, #stop-btn, #answer-now-btn { width: 32px; }
   .st-composer__bar > .chat-images-box,
   .st-composer__bar > .chat-detail-box { min-width: 30px; }
   .st-btn--send { width: 38px; }

@@ -1661,7 +1661,7 @@ function markdown(text) {
 // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
-const DEFAULTS = {thinking: "", samplingMode: "", temperature: 1.0, thinking_temperature: "", top_p: 0.95, top_k: 20, min_p: "", max: "", seed: "", show: true, esp: true,
+const DEFAULTS = {thinking: "", thinkingBudget: "", samplingMode: "", temperature: 1.0, thinking_temperature: "", top_p: 0.95, top_k: 20, min_p: "", max: "", seed: "", show: true, esp: true,
                   mcp: true, math: true, chatList: true, chatEdit: true, whileBusy: "queue", segments: true, segmentLimit: "",
                   script: "", scriptContext: true, scriptSoft: "", compress: ""};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
@@ -2264,8 +2264,33 @@ function busyHint() {
 const loadingHint = () => modelLoading === "after_image"
   ? tr("composer.loadingAfterImage", "The model is loading again after the image (a minute or two); the answer goes on then")
   : tr("composer.loading", "The model is loading (a minute or two); the answer goes on then");
+function syncAnswerNow() {
+  const b = $("answer-now-btn");
+  b.hidden = !(busy && busy.thinking && busy.reqId);
+  b.disabled = !!(busy && busy.answerNowSent);
+}
+async function requestAnswerNow(me) {
+  if (!me || !me.reqId || !me.thinking || me.answerNowSent) return;
+  me.answerNowSent = true;
+  if (busy === me) syncAnswerNow();
+  try {
+    const r = await fetch("v1/answer_now", {
+      method: "POST", headers: headers(true), body: JSON.stringify({request_id: me.reqId}),
+    });
+    if (!r.ok && r.status !== 409) {
+      let msg = `HTTP ${r.status}`;
+      try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+      throw new Error(msg);
+    }
+  } catch (e) {
+    me.answerNowSent = false;
+    if (busy === me) syncAnswerNow();
+    toast("warn", tr("toast.answerNowFailed", "Could not finish thinking early"), e.message || String(e), 4000);
+  }
+}
 function setBusy(on) {
   $("stop-btn").hidden = !on;
+  syncAnswerNow();
   $("send-btn").disabled = !!panel;                    // while it answers, Send queues the message (park)
   paintImageSwitch();
   $("input").disabled = !!panel;
@@ -2452,7 +2477,7 @@ async function generateReply(opts = {}) {
   const elOf = () => (shown() ? $("chat").querySelector(`.st-msg[data-i="${msgs.indexOf(m)}"]`) : null);
   if (shown()) renderChat();
   const controller = new AbortController();
-  const me = {controller, msg: m, cut: false, cutAfterTool: false, home};
+  const me = {controller, msg: m, cut: false, cutAfterTool: false, home, thinking: false, reqId: null, answerNowSent: false};
   replies.set(home.id, me);
   if (shown()) busy = me;
   setBusy(!!busy);
@@ -2462,6 +2487,8 @@ async function generateReply(opts = {}) {
   const body = {model: health.model, messages: [], stream: true};
   const effort = thinkingEffort(settings);
   if (effort) body.reasoning_effort = effort;
+  const budget = thinkingBudgetValue(settings);
+  if (budget) body.reasoning_budget_tokens = budget;
   body.script_guard = scriptGuard(settings);
   if (settings.compress) body.context_compress = settings.compress;
   applySamplingFields(body, settings);
@@ -2505,6 +2532,10 @@ async function generateReply(opts = {}) {
     for (let round = 0; ; round++) {
       const own = [];
       let r;
+      me.thinking = false;
+      me.answerNowSent = false;
+      me.reqId = null;
+      if (shown()) syncAnswerNow();
       if (round === 0 && opts.resume) {
         // the round the closed page was reading: what it had before that round stays, the round is read from its start
         const base = m.ridBase || {};
@@ -2537,8 +2568,10 @@ async function generateReply(opts = {}) {
           saveChatOf(home);
         }
         replyRead(prev);                                       // the round before, kept in the message just now
-        r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
-                                                signal: controller.signal});
+        me.reqId = replyId();
+        r = await fetch("v1/chat/completions", {method: "POST",
+                                                headers: {...headers(true), "X-Client-Request-Id": me.reqId},
+                                                body: JSON.stringify(body), signal: controller.signal});
       }
       if (!r.ok) {
         let msg = `HTTP ${r.status}`;
@@ -2568,12 +2601,14 @@ async function generateReply(opts = {}) {
           if (d.reasoning_content) {
             if (!firstAt) firstAt = performance.now();
             if (!thinkStart) thinkStart = performance.now();
+            if (!me.thinking) { me.thinking = true; if (shown()) syncAnswerNow(); }
             if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) { m.reasoning += "\n\n"; lastTool.rsep = true; }
             m.reasoning += d.reasoning_content;
           }
           if (d.content) {
             if (!firstAt) firstAt = performance.now();
             if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+            if (me.thinking) { me.thinking = false; if (shown()) syncAnswerNow(); }
             if (lastTool && m.text && lastTool.at === m.text.length) { m.text += "\n\n"; lastTool.csep = true; }
             m.text += d.content;
           }
@@ -2681,6 +2716,7 @@ $("more-btn").onclick = (e) => { e.stopPropagation(); openMore($("more-menu").hi
 $("more-menu").addEventListener("click", (e) => { e.stopPropagation(); if (e.target.closest(".composer-menu__item")) openMore(false); });
 document.addEventListener("click", () => { if (!$("more-menu").hidden) openMore(false); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("more-menu").hidden) { openMore(false); $("more-btn").focus(); } });
+$("answer-now-btn").onclick = () => { if (busy) requestAnswerNow(busy); };
 $("stop-btn").onclick = () => { if (busy) stopReply(); };
 $("input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); send(); }   // Enter alone: a new line
@@ -3150,9 +3186,15 @@ function syncScriptSoft(lang, desired) {
   }
   $("script-soft-row").hidden = !scriptHasSoft(lang);
 }
+function syncThinkBudget(val) {
+  const v = String(val ?? "").trim();
+  $("s-thinkbudget-n").value = v;
+  for (const b of $("s-thinkbudget").children) b.setAttribute("aria-checked", String(b.dataset.v === v));
+}
 function loadDrawer(s = settings) {
   const level = thinkingChosen(s);
   for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === level));
+  syncThinkBudget(s.thinkingBudget ?? "");
   const sMode = resolveSamplingMode(s);
   for (const b of $("s-sampling").children) b.setAttribute("aria-checked", String(b.dataset.v === sMode));
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
@@ -3198,6 +3240,8 @@ function sharedDefaults(s) {
   const d = {};
   const effort = thinkingEffort(s);
   if (effort) d.reasoning_effort = effort;
+  const budget = thinkingBudgetValue(s);
+  if (budget) d.reasoning_budget_tokens = budget;
   applySamplingFields(d, s);
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
@@ -3235,6 +3279,13 @@ function thinkingEffort(s) {
   const v = thinkingChosen(s);
   return v && v !== thinkingInfo().default && v !== "on" ? v : undefined;
 }
+function thinkingBudgetValue(s) {
+  if (thinkingChosen(s) === "none") return undefined;
+  const raw = String(s.thinkingBudget ?? "").trim();
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+}
 function thinkingButtons() {
   const t = thinkingInfo();
   const names = {none: tr("drawer.off", "Off"), low: tr("drawer.low", "Low"), medium: tr("drawer.medium", "Medium"),
@@ -3248,6 +3299,7 @@ function thinkingButtons() {
     return b;
   }));
   $("s-thinking").closest(".st-field").hidden = !t.levels.length;
+  $("thinkbudget-field").hidden = !t.levels.length;
   loadDrawer();
 }
 const SAMPLING_SLIDERS = [["s-temp", "temperature"], ["s-topp", "top_p"], ["s-topk", "top_k"]];
@@ -3268,6 +3320,9 @@ function outputs() {
                 medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough"),
                 max: tr("drawer.thinkMax", "the most thorough"), on: tr("drawer.thinkOn", "thinks first")};
   $("o-thinking").textContent = sel ? what[sel] + (sel === thinkingInfo().default ? ` ${tr("drawer.thinkDefault", "(default)")}` : "") : "";
+  const thinkOff = sel === "none";
+  $("s-thinkbudget-n").disabled = thinkOff;
+  for (const b of $("s-thinkbudget").children) b.disabled = thinkOff;
   const busyMode = segValue("s-busy");
   $("o-busy").textContent = {queue: tr("drawer.busyQueueNote", "Your message waits and goes as soon as the answer is done."),
     interject: tr("drawer.busyInterjectNote", "The answer stops where it is (what is written stays) and your message goes at once. A tool that is running finishes first.")}[busyMode] || "";
@@ -3277,6 +3332,13 @@ function outputs() {
     if (b) b.disabled = $(id).disabled || +$(id).value === +DEFAULTS[key];
   }
 }
+for (const b of $("s-thinkbudget").children) b.onclick = () => {
+  syncThinkBudget(b.dataset.v);
+};
+$("s-thinkbudget-n").oninput = () => {
+  const v = $("s-thinkbudget-n").value.trim();
+  for (const b of $("s-thinkbudget").children) b.setAttribute("aria-checked", String(b.dataset.v === v));
+};
 for (const b of $("s-sampling").children) b.onclick = () => {
   for (const x of $("s-sampling").children) x.setAttribute("aria-checked", String(x === b));
   if (b.dataset.v === "custom" && !(+($("s-temp").value) > 0)) $("s-temp").value = DEFAULTS.temperature;
@@ -3321,7 +3383,8 @@ $("s-apply").onclick = async () => {
   const sampSel = segValue("s-sampling") || "auto";
   const compSel = segValue("s-compress") || "off";
   const chosenScript = segValue("s-script"), chosenSoft = segValue("s-scriptsoft") || "";
-  settings = {thinking: sel && sel !== thinkingInfo().default ? sel : "", thinking_v: 2, defaults_v: 2,
+  settings = {thinking: sel && sel !== thinkingInfo().default ? sel : "", thinkingBudget: $("s-thinkbudget-n").value.trim(),
+              thinking_v: 2, defaults_v: 2,
               samplingMode: sampSel, temperature: +$("s-temp").value,
               thinking_temperature: $("s-thinktemp").value.trim(), top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, min_p: $("s-minp").value.trim(), max: $("s-max").value.trim(),

@@ -1274,5 +1274,11 @@
   "drawer.thinkingTempDefault": "Identique à la température",
   "drawer.compressAuto": "Auto (BETA)",
   "about.cfgSamplingMode": "Politique d'échantillonnage par défaut pour les requêtes sans paramètre : auto (températures Réflexion/Réponse/Outil liées à la phase + température de réponse dynamique), card (jeu fixe de la fiche modèle) ou greedy (température 0)",
-  "about.cfgThinkingTemp": "Température par défaut de la phase de réflexion pour les requêtes sans paramètre (vide : 0.9 x base en mode auto)"
+  "about.cfgThinkingTemp": "Température par défaut de la phase de réflexion pour les requêtes sans paramètre (vide : 0.9 x base en mode auto)",
+  "composer.answerNow": "Répondre maintenant",
+  "composer.answerNowTitle": "Terminer la réflexion et répondre maintenant",
+  "drawer.thinkingBudget": "Budget de réflexion",
+  "drawer.thinkingBudgetNote": "vide = sans limite",
+  "drawer.noLimit": "Sans limite",
+  "toast.answerNowFailed": "Impossible de terminer la réflexion plus tôt"
 }

@@ -1274,5 +1274,11 @@
   "drawer.thinkingTempDefault": "Igual que la temperatura",
   "drawer.compressAuto": "Automático (BETA)",
   "about.cfgSamplingMode": "Política de muestreo predeterminada para solicitudes sin especificar: auto (temperaturas de razonamiento/respuesta/herramienta vinculadas por fase + temperatura dinámica de respuesta), card (conjunto fijo de la ficha del modelo) o greedy (temperatura 0)",
-  "about.cfgThinkingTemp": "Temperatura predeterminada de la fase de razonamiento para solicitudes sin especificar (vacío: 0.9 x base en modo auto)"
+  "about.cfgThinkingTemp": "Temperatura predeterminada de la fase de razonamiento para solicitudes sin especificar (vacío: 0.9 x base en modo auto)",
+  "composer.answerNow": "Responder ahora",
+  "composer.answerNowTitle": "Terminar de pensar y responder ahora",
+  "drawer.thinkingBudget": "Límite de pensamiento",
+  "drawer.thinkingBudgetNote": "vacío = sin límite",
+  "drawer.noLimit": "Sin límite",
+  "toast.answerNowFailed": "No se pudo finalizar el pensamiento antes de tiempo"
 }

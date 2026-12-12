@@ -130,8 +130,10 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
             </span>
             <span class="spacer"></span>
             <span class="composer-hint" id="composer-hint"></span>
-            <!-- Stop and Send stay together at the row's end -->
+            <!-- Answer now, Stop and Send stay together at the row's end -->
             <span class="composer-send">
+            <button type="button" class="st-btn st-btn--secondary" id="answer-now-btn" title="Finish thinking and answer now" aria-label="Answer now" data-i18n-title="composer.answerNowTitle" data-i18n-label="composer.answerNow" hidden>
+              <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-bolt"/></svg><span data-i18n="composer.answerNow">Answer now</span></button>
             <button type="button" class="st-btn st-btn--secondary" id="stop-btn" aria-label="Stop" data-i18n-label="composer.stop" hidden>
               <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-stop"/></svg><span data-i18n="composer.stop">Stop</span></button>
             <button type="submit" class="st-btn st-btn--primary st-btn--send" id="send-btn" aria-label="Send" data-i18n-label="composer.send">
@@ -916,6 +918,13 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
     <div class="st-field">
       <label class="st-label" for="s-thinking"><span data-i18n="drawer.thinking">Thinking</span> <output id="o-thinking"></output></label>
       <div class="seg" id="s-thinking" role="radiogroup" aria-label="Thinking" data-i18n-label="drawer.thinking"></div>
+    </div>
+    <div class="st-field" id="thinkbudget-field">
+      <label class="st-label" for="s-thinkbudget-n"><span data-i18n="drawer.thinkingBudget">Thinking budget</span> <output id="o-thinkbudget" data-i18n="drawer.thinkingBudgetNote">empty = no limit</output></label>
+      <div class="seg seg--4" id="s-thinkbudget" role="radiogroup" aria-label="Thinking budget" data-i18n-label="drawer.thinkingBudget">
+        <button type="button" role="radio" data-v="" data-i18n="drawer.noLimit">No limit</button><button type="button" role="radio" data-v="2048">2K</button><button type="button" role="radio" data-v="8192">8K</button><button type="button" role="radio" data-v="32768">32K</button>
+      </div>
+      <input class="st-input" id="s-thinkbudget-n" type="number" min="1" step="1" placeholder="No limit" data-i18n-placeholder="drawer.noLimit">
     </div>
     <div class="st-field">
       <label class="st-label" for="s-sampling"><span data-i18n="drawer.sampling">Sampling</span></label>

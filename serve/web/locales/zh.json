@@ -1274,5 +1274,11 @@
   "drawer.thinkingTempDefault": "与温度相同",
   "drawer.compressAuto": "自动（BETA）",
   "about.cfgSamplingMode": "未指定采样参数时的默认采样策略：auto（按阶段联动的思考/回答/工具温度 + 动态回答温度）、card（模型卡固定参数集）或 greedy（温度 0）",
-  "about.cfgThinkingTemp": "未指定请求时的默认思考阶段温度（留空：auto 模式下为基准值的 0.9 倍）"
+  "about.cfgThinkingTemp": "未指定请求时的默认思考阶段温度（留空：auto 模式下为基准值的 0.9 倍）",
+  "composer.answerNow": "立即回答",
+  "composer.answerNowTitle": "结束思考并立即回答",
+  "drawer.thinkingBudget": "思考令牌上限",
+  "drawer.thinkingBudgetNote": "留空 = 无限制",
+  "drawer.noLimit": "无限制",
+  "toast.answerNowFailed": "无法提前结束思考"
 }
