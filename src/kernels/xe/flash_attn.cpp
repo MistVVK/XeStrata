@@ -3486,7 +3486,7 @@ constexpr size_t wmma_local_bytes() {
            (size_t) NG * pw::CH * pw::VR * 4;
 }
 
-inline int qsa_int8_planes(int i4r_bits) noexcept {
+inline int qsa_int8_planes(int i4r_bits, bool kv_1plane = false) noexcept {
     static const int env_p = [] {
         const char* v = strata::env_get("QSA_PLANES");
         if (v == nullptr || v[0] == '\0') return 0;
@@ -3496,7 +3496,7 @@ inline int qsa_int8_planes(int i4r_bits) noexcept {
     if (env_p != 0) return env_p;
     // 4/6-bit rotated KV sits below 1-plane INT8 Q / UINT8 P quantization noise (RX 9060 XT 32k KL <= 1.5e-5, -19% attn);
     // full 8-bit KV defaults to 2-plane (15-bit) matching Intel ESIMD QSA_GQA_QL/PL=2.
-    return i4r_bits > 0 ? 1 : 2;
+    return (i4r_bits > 0 || kv_1plane) ? 1 : 2;
 }
 
 template<int I4R_BITS = 0, int GH = G, int QG = 1, int EPI = 0, int PLANES = 3>
@@ -3531,7 +3531,7 @@ template<int I4R_BITS = 0, int GH = G, int QG = 1, int EPI = 0>
 sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
                         int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q,
                         const uint8_t* masks = nullptr, const QsaAttnEpilogue* epi = nullptr) {
-    const int planes = qsa_int8_planes(I4R_BITS);
+    const int planes = qsa_int8_planes(I4R_BITS, p.kv_1plane);
     if (planes == 1) {
         return submit_wmma_planes<I4R_BITS, GH, QG, EPI, 1>(q, qv, p, ids, steps, cap, n_kv, page_size, attn, n_q,
                                                             masks, epi);
@@ -5090,7 +5090,7 @@ template<int I4R_BITS, int GH, int QG, int EPI = 0>
 sycl::event launch_ptx3_union(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* uids,
                               const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
                               int64_t page_size, float* attn, int64_t n_q, int64_t groups, pv3::PtxEpiArgs epi = {}) {
-    const int planes = qsa_int8_planes(I4R_BITS);
+    const int planes = qsa_int8_planes(I4R_BITS, p.kv_1plane);
     if (planes == 1) {
         return submit_ptx3_union_planes<I4R_BITS, GH, QG, EPI, 1>(q, qv, p, uids, umasks, ucount, ucap, n_kv, page_size,
                                                                   attn, n_q, groups, epi);

@@ -5038,7 +5038,8 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
     }
     const sycl::device dev = q.get_device();
     const bool use_xe1 = !int8_dpas16(dev) && int8_dpas8(dev);
-    const int eff_planes = qsa_planes_env > 0 ? qsa_planes_env : ((gqa_ql == 3 || gqa_pl == 3) ? 3 : (i4r_bits > 0 ? 1 : 2));
+    const int eff_planes =
+        qsa_planes_env > 0 ? qsa_planes_env : ((gqa_ql == 3 || gqa_pl == 3) ? 3 : ((i4r_bits > 0 || pools.kv_1plane) ? 1 : 2));
     const bool fast_1p = (!use_xe1 && eff_planes == 1);
     const bool fast_2p = (!fast_1p && (eff_planes == 2 || (use_xe1 && eff_planes == 1)) && gqa_ql == 2 && gqa_pl == 2);
     const size_t need_slm =

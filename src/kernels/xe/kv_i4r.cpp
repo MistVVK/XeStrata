@@ -602,6 +602,47 @@ void kv_i4r_refresh_sink(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, c
     finish(stream, e, "kv_i4r_refresh_sink");
 }
 
+template<int BITS>
+sycl::event launch_unpack_i4r_int8_256(sycl::queue& q, const uint8_t* k_i4r, const uint8_t* v_i4r, int64_t n_rows,
+                                       int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale) {
+    constexpr int HD = 256;
+    constexpr int RB = HD * BITS / 8 + 4;
+    constexpr int WG = 256;
+    // 32 lanes per row (8 elements/lane), 8 rows/WG across both K (plane 0) and V (plane 1).
+    const int64_t total_rows = n_rows * 2;
+    const size_t n_groups = static_cast<size_t>((total_rows + 7) / 8);
+    return q.parallel_for(sycl::nd_range<1>(n_groups * WG, WG), [=](sycl::nd_item<1> it) {
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int row_in_wg = lid >> 5;
+        const int lane = lid & 31;
+        const int64_t g_row = static_cast<int64_t>(it.get_group(0)) * 8 + row_in_wg;
+        if (g_row >= total_rows) return;
+        const bool is_v = g_row >= n_rows;
+        const int64_t row = is_v ? (g_row - n_rows) : g_row;
+        const uint8_t* src = (is_v ? v_i4r : k_i4r) + static_cast<size_t>(row) * static_cast<size_t>(RB);
+        int8_t* dst_q = (is_v ? v_q : k_q) + static_cast<size_t>(row) * HD;
+        uint32_t w0 = 0u, w1 = 0u;
+        i4r::unpack_s8_8<HD, BITS>(src, lane * 8, w0, w1);
+        *reinterpret_cast<sycl::uint2*>(dst_q + static_cast<size_t>(lane) * 8u) = sycl::uint2(w0, w1);
+        if (lane == 0) {
+            const uint16_t hs = f16_gpu::f16_from_f32(i4r::row_half_scale<HD, BITS>(src));
+            uint16_t* dst_s = (is_v ? v_scale : k_scale) + static_cast<size_t>(row) * 4u;
+            *reinterpret_cast<sycl::ushort4*>(dst_s) = sycl::ushort4(hs, hs, hs, hs);
+        }
+    });
+}
+
+void kv_i4r_unpack_int8(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, int64_t n_rows, int head_dim,
+                        int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream) {
+    if (n_rows <= 0) return;
+    if (head_dim != 256 || !kv_i4r_bits_ok(bits) || !k_i4r || !v_i4r || !k_q || !v_q || !k_scale || !v_scale)
+        throw core::DeviceError("kv_i4r_unpack_int8: invalid arguments");
+    sycl::queue& q = queue_for(stream);
+    const sycl::event e = bits == 6 ? launch_unpack_i4r_int8_256<6>(q, k_i4r, v_i4r, n_rows, k_q, v_q, k_scale, v_scale)
+                                    : launch_unpack_i4r_int8_256<4>(q, k_i4r, v_i4r, n_rows, k_q, v_q, k_scale, v_scale);
+    finish(stream, e, "kv_i4r_unpack_int8");
+}
+
 void qk_norm_rope_fwht_kv_i4r(const QkNormRopeFwhtKvI4r& a, const QsaShapes& s, void* stream) {
     if (a.n_tok < 1) return;
     if (!kv_i4r_hd_ok(s.head_dim) || s.n_head_kv <= 0 || s.page_size <= 0)

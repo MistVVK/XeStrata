@@ -1218,29 +1218,66 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
                    const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& shapes,
                    float* scratch, float* out, int64_t n, int64_t batch, bool rotate, gpu::Stream stream,
                    size_t scratch_bytes_override = 0,
-                   const strata::kernels::QsaAttnEpilogue* epilogue = nullptr) {
+                   const strata::kernels::QsaAttnEpilogue* epilogue = nullptr,
+                   int64_t i4r_phys_pages = 0) {
     // the decode kernel's scratch serves the prompt kernel's union lists too (flash_attn_select)
     const size_t min_scratch_bytes = (size_t) batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, shapes) * 4;
     const size_t scratch_bytes =
         scratch_bytes_override >= min_scratch_bytes ? scratch_bytes_override : min_scratch_bytes;
     const int64_t q_width = shapes.n_head * shapes.head_dim;
-    const strata::kernels::QsaAttnEpilogue* active_epi =
-        (pools.k_i4r == nullptr && !rotate) ? epilogue : nullptr;
+    const bool was_i4r = (pools.k_i4r != nullptr);
+    const strata::kernels::QsaAttnEpilogue* active_epi = (!was_i4r && !rotate) ? epilogue : nullptr;
     if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
-    if (!strata::kernels::flash_attn_select(q, pools, ids, steps, cap, shapes, out, n, stream, scratch, scratch_bytes,
-                                            active_epi)) {
+
+    // Pre-unpack resident i4r/i6r K/V pages ONCE per QSA layer into a reusable temporary INT8 pool so
+    // prompt sparse attention avoids repeating 4/6-bit bit-unpacking hundreds of times per KV cell and
+    // unlocks 2D/cp.async contiguous INT8 loads across Intel, NVIDIA, and AMD GPUs (exact 2*c+1 representation).
+    strata::kernels::QsaAttnPools run_pools = pools;
+    static const bool i4r_unpack_on = strata::env_auto("KV_I4R_PREFILL_UNPACK") != 0;
+    if (i4r_unpack_on && was_i4r && pools.v_i4r != nullptr && !pools.sparse_host && !pools.vram_only &&
+        (pools.i4r_bits == 4 || pools.i4r_bits == 6) && shapes.head_dim == 256 && i4r_phys_pages > 0 && n >= 256) {
+        const int64_t n_rows = i4r_phys_pages * shapes.n_head_kv * shapes.page_size;
+        const auto up256 = [](uint64_t v) noexcept -> uint64_t { return (v + 255ull) & ~255ull; };
+        const uint64_t q_bytes = up256(static_cast<uint64_t>(n_rows) * 256ull);
+        const uint64_t s_bytes = up256(static_cast<uint64_t>(n_rows) * 4ull * sizeof(uint16_t));
+        const uint64_t need = 2ull * q_bytes + 2ull * s_bytes;
+        if (need <= (320ull << 20)) {
+            const auto grant = core::PrefillVramBudget::for_stream(stream).acquire(
+                core::BudgetSlot::AuxPromptAttn, need, need, 256u, stream);
+            if (grant.ok() && grant.bytes >= need) {
+                auto* base = static_cast<uint8_t*>(grant.ptr);
+                auto* k_q = reinterpret_cast<int8_t*>(base);
+                auto* v_q = reinterpret_cast<int8_t*>(base + q_bytes);
+                auto* k_sc = reinterpret_cast<uint16_t*>(base + 2ull * q_bytes);
+                auto* v_sc = reinterpret_cast<uint16_t*>(base + 2ull * q_bytes + s_bytes);
+                strata::kernels::kv_i4r_unpack_int8(pools.k_i4r, pools.v_i4r, pools.i4r_bits, n_rows, 256, k_q, v_q,
+                                                    k_sc, v_sc, stream);
+                run_pools.k_i4r = nullptr;
+                run_pools.v_i4r = nullptr;
+                run_pools.i4r_bits = 0;
+                run_pools.k_q = k_q;
+                run_pools.v_q = v_q;
+                run_pools.k_scale = k_sc;
+                run_pools.v_scale = v_sc;
+                run_pools.kv_1plane = true;
+            }
+        }
+    }
+
+    if (!strata::kernels::flash_attn_select(q, run_pools, ids, steps, cap, shapes, out, n, stream, scratch,
+                                            scratch_bytes, active_epi)) {
         if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
         for (int64_t t = 0; t < n; t += batch) {
             const int64_t nb = std::min(batch, n - t);
-            if (!strata::kernels::flash_attn_select(q + t * q_width, pools, ids + t * cap,
+            if (!strata::kernels::flash_attn_select(q + t * q_width, run_pools, ids + t * cap,
                                                     steps + t * strata::kernels::kStepCount, cap, shapes,
                                                     out + t * q_width, nb, stream, scratch, scratch_bytes))
-                strata::kernels::qsa_decode_attn_batch(q + t * q_width, pools, ids + t * cap,
+                strata::kernels::qsa_decode_attn_batch(q + t * q_width, run_pools, ids + t * cap,
                                                        steps + t * strata::kernels::kStepCount, cap,
                                                        shapes, scratch, out + t * q_width, nb, stream);
         }
     }
-    if (pools.k_i4r != nullptr) strata::kernels::fwht_i4r(out, n * shapes.n_head, (int) shapes.head_dim, true, stream);
+    if (was_i4r) strata::kernels::fwht_i4r(out, n * shapes.n_head, (int) shapes.head_dim, true, stream);
     else if (rotate) strata::kernels::fwht256_inplace_cuda(out, n * shapes.n_head, stream);
 }
 
@@ -4715,9 +4752,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         epi.applied = &epi_applied;
                         epi_ptr = &epi;
                     }
+                    const int64_t i4r_phys_pages =
+                        (pools.k_i4r != nullptr)
+                            ? (staged ? ((p0 + T + s.page_size - 1) / s.page_size)
+                                      : (st.kv_mode == 0
+                                             ? std::min<int64_t>(st.n_slots, (p0 + T + s.page_size - 1) / s.page_size)
+                                             : st.n_slots))
+                            : 0;
                     qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                   m.attn_union_scratch ? m.attn_union_scratch : m.attn_scratch, m.attn, T, m.attn_batch,
-                                  st.kv_rot || st.kv_hybrid, m.cs, m.attn_union_scratch_bytes, epi_ptr);
+                                  st.kv_rot || st.kv_hybrid, m.cs, m.attn_union_scratch_bytes, epi_ptr, i4r_phys_pages);
                     pt.mark(kPfQsa, cs);
                     m.gemm.invalidate_iqr_cache();
                     if (epi_applied && epi.out_xq != nullptr) {
@@ -8610,10 +8654,17 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             lm_epi.applied = &lm_epi_applied;
                             lm_epi_ptr = &lm_epi;
                         }
+                        const int64_t lm_i4r_phys_pages =
+                            (pools.k_i4r != nullptr)
+                                ? (staged ? ((p0 + T + s.page_size - 1) / s.page_size)
+                                          : (st.kv_mode == 0
+                                                 ? std::min<int64_t>(st.n_slots, (p0 + T + s.page_size - 1) / s.page_size)
+                                                 : st.n_slots))
+                                : 0;
                         qsa_attention(m.q, pools, m.sel_ids, steps_d, m.cap, s,
                                       m.attn_union_scratch ? m.attn_union_scratch : m.attn_scratch, m.attn, T,
                                       m.attn_batch, st.kv_rot || st.kv_hybrid, cs, m.attn_union_scratch_bytes,
-                                      lm_epi_ptr);
+                                      lm_epi_ptr, lm_i4r_phys_pages);
                         pt.mark(kPfQsa, cs);
                         m.gemm.invalidate_iqr_cache();
                         if (lm_epi_applied && lm_epi.out_xq != nullptr) {

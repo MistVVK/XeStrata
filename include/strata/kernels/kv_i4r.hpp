@@ -93,6 +93,11 @@ void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, co
 void kv_i4r_refresh_sink(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, const int32_t* page_table,
                          int64_t upto, const QsaShapes& s, uint16_t* k_sink, uint16_t* v_sink, void* stream);
 
+/// Unpack `n_rows` rotated i4r/i6r K and V rows (HD=256) once into temporary INT8 KV pools (exact odd codes 2*c+1
+/// with 0.5 * f16_scale replicated across the 4 groups of 64) so prompt sparse attention avoids repeated bit-unpacking.
+void kv_i4r_unpack_int8(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, int64_t n_rows, int head_dim,
+                        int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream);
+
 /// Single-pass fused Q/K RMSNorm + NeoX RoPE + signed Sylvester FWHT + i4r/i6r KV quantization store (F3, W0-2).
 /// Promotes Q/K/V inputs to FP32 immediately on load and executes RMSNorm, RoPE, FWHT, and 16-candidate MSE KV
 /// quantization in FP32 registers without intermediate narrowing; only `q_out` converts on final store if narrow.
