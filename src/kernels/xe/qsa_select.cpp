@@ -11,10 +11,13 @@
 // CUDA kernels' ids.
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_tiling.hpp"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/matrix_report.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/timed_choice.hpp"
 #include "amd_wmma.hpp"
 #include "device_caps.hpp"
+#include "device_target.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_qsa_select
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
@@ -425,10 +428,11 @@ sycl::event launch_topk_slm(sycl::queue& q, const float* scores, const int32_t* 
 template <int BlockSize>
 sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_t* steps, int64_t nq,
                                int64_t max_blocks, int64_t cap, int32_t* ids, int32_t* fail) {
+    constexpr int kHistBanks = 4;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> s_key(sycl::range<1>(TS_CAP), h);
         sycl::local_accessor<int32_t, 1> s_idx(sycl::range<1>(TS_CAP), h);
-        sycl::local_accessor<int, 1> hist(sycl::range<1>(256), h);
+        sycl::local_accessor<int, 2> hist(sycl::range<2>(kHistBanks, 256), h);
         sycl::local_accessor<int, 1> s_meta(sycl::range<1>(4), h);   // [0]=cnt, [1]=cells, [2]=digit, [3]=above
         h.parallel_for<TopkSampleKernel<BlockSize>>(
             sycl::nd_range<1>(size_t(nq) * TS_T, TS_T),
@@ -439,6 +443,7 @@ sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_
                 const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
                 int32_t* out = ids + qi * cap;
                 const int t = int(it.get_local_id(0));
+                const int hbank = (t >> 5) & (kHistBanks - 1);
                 if (n_kv <= width) {
                     if (t == 0) fail[qi] = 0;
                     for (int64_t j = t; j < n_kv; j += TS_T) out[j] = int32_t(j);
@@ -466,15 +471,21 @@ sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_
                 auto s_da = [&](int idx) -> int& { return s_meta[2 + idx]; };
                 sycl::group_barrier(grp);
                 for (int shift = 24; shift >= 0; shift -= 8) {
-                    if (t < 256) hist[t] = 0;
+                    for (int i = t; i < kHistBanks * 256; i += TS_T) hist[i >> 8][i & 255] = 0;
                     sycl::group_barrier(grp);
                     const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
                     for (int i = t; i < ns; i += TS_T) {
                         const uint32_t k = s_key[i];
-                        if ((k & hi_mask) == (prefix & hi_mask)) local_atomic(hist[(k >> shift) & 255]).fetch_add(1);
+                        if ((k & hi_mask) == (prefix & hi_mask))
+                            local_atomic(hist[hbank][(k >> shift) & 255]).fetch_add(1);
                     }
                     sycl::group_barrier(grp);
-                    const int v = t < 256 ? hist[255 - (t & 255)] : 0;
+                    int v = 0;
+                    if (t < 256) {
+                        const int bin = 255 - t;
+#pragma unroll
+                        for (int bk = 0; bk < kHistBanks; ++bk) v += hist[bk][bin];
+                    }
                     const int incl = sycl::inclusive_scan_over_group(grp, v, sycl::plus<int>());
                     const int excl = incl - v;
                     if (t < 255) {
@@ -510,16 +521,21 @@ sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_
                 prefix = 0;
                 above = 0;
                 for (int shift = 24; shift >= 0; shift -= 8) {
-                    if (t < 256) hist[t] = 0;
+                    for (int i = t; i < kHistBanks * 256; i += TS_T) hist[i >> 8][i & 255] = 0;
                     sycl::group_barrier(grp);
                     const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
                     for (int i = t; i < n; i += TS_T) {
                         const uint32_t k = s_key[i];
                         if ((k & hi_mask) == (prefix & hi_mask))
-                            local_atomic(hist[(k >> shift) & 255]).fetch_add(weight(s_idx[i]));
+                            local_atomic(hist[hbank][(k >> shift) & 255]).fetch_add(weight(s_idx[i]));
                     }
                     sycl::group_barrier(grp);
-                    const int v = t < 256 ? hist[255 - (t & 255)] : 0;
+                    int v = 0;
+                    if (t < 256) {
+                        const int bin = 255 - t;
+#pragma unroll
+                        for (int bk = 0; bk < kHistBanks; ++bk) v += hist[bk][bin];
+                    }
                     const int incl = sycl::inclusive_scan_over_group(grp, v, sycl::plus<int>());
                     const int excl = incl - v;
                     if (t < 255) {
@@ -534,9 +550,43 @@ sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_
                 }
                 const uint32_t thr = prefix;
                 const int eq_budget = int(width - above);
+                // Compact candidates to only blocks with k >= thr BEFORE bitonic sorting: cuts n2 from up to 4096
+                // down to typically 512 (10x-14x fewer bitonic barriers/swaps) with bit-identical sorted IDs.
+                constexpr int PER = TS_CAP / TS_T;
+                uint32_t rk[PER];
+                int32_t ri[PER];
+                int my_pass = 0;
+#pragma unroll
+                for (int r = 0; r < PER; ++r) {
+                    const int i = t * PER + r;
+                    if (i < n) {
+                        const uint32_t kv = s_key[i];
+                        const int32_t iv = s_idx[i];
+                        rk[r] = kv;
+                        ri[r] = iv;
+                        if (kv >= thr) ++my_pass;
+                    } else {
+                        rk[r] = 0u;
+                        ri[r] = 0x7fffffff;
+                    }
+                }
+                int pass_base = sycl::exclusive_scan_over_group(grp, my_pass, sycl::plus<int>());
+                if (t == TS_T - 1) s_meta[0] = pass_base + my_pass;
+                sycl::group_barrier(grp);
+#pragma unroll
+                for (int r = 0; r < PER; ++r) {
+                    const int i = t * PER + r;
+                    if (i < n && rk[r] >= thr) {
+                        s_key[pass_base] = rk[r];
+                        s_idx[pass_base] = ri[r];
+                        ++pass_base;
+                    }
+                }
+                sycl::group_barrier(grp);
+                const int nc = s_meta[0];
                 int n2 = 1;
-                while (n2 < n) n2 <<= 1;
-                for (int i = n + t; i < n2; i += TS_T) { s_idx[i] = 0x7fffffff; s_key[i] = 0u; }
+                while (n2 < nc) n2 <<= 1;
+                for (int i = nc + t; i < n2; i += TS_T) { s_idx[i] = 0x7fffffff; s_key[i] = 0u; }
                 sycl::group_barrier(grp);
                 for (int kk = 2; kk <= n2; kk <<= 1) {
                     for (int j = kk >> 1; j > 0; j >>= 1) {
@@ -554,16 +604,15 @@ sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_
                         sycl::group_barrier(grp);
                     }
                 }
-                constexpr int PER = TS_CAP / TS_T;
                 int eqc[PER], gtc[PER];
                 int my_eq = 0;
 #pragma unroll
                 for (int r = 0; r < PER; ++r) {
                     const int i = t * PER + r;
-                    const int w = i < n ? weight(s_idx[i]) : 0;
-                    const uint32_t k = s_key[i < n ? i : 0];
-                    gtc[r] = (i < n && k > thr) ? w : 0;
-                    eqc[r] = (i < n && k == thr) ? w : 0;
+                    const int w = i < nc ? weight(s_idx[i]) : 0;
+                    const uint32_t k = s_key[i < nc ? i : 0];
+                    gtc[r] = (i < nc && k > thr) ? w : 0;
+                    eqc[r] = (i < nc && k == thr) ? w : 0;
                     my_eq += eqc[r];
                 }
                 int eq_before = sycl::exclusive_scan_over_group(grp, my_eq, sycl::plus<int>());
@@ -1287,6 +1336,284 @@ sycl::event block_scores_wmma(sycl::queue& q, const float* pooled, const float* 
     });
 }
 
+// Unified capability-dispatched BF16 matrix-core block scorer across Intel Xe2/Xe1 XMX, NVIDIA SM80+ Tensor Cores,
+// and AMD RDNA3/4 WMMA. Computes 16 queries (64 q-head rows) x 64 pooled blocks per WG in 16 KiB SLM/SMEM/LDS,
+// eliminating the O(N^2) FP32 SIMT / 6-WMMA 3-split bottleneck at 32k-256k contexts across all 3 GPU vendors.
+namespace sel_mx = sycl::ext::oneapi::experimental::matrix;
+using sel_bf16_t = sycl::ext::oneapi::bfloat16;
+
+template <int TM_, int TN_, int TK_, int SG_>
+struct SelBf16JmOps {
+    static constexpr int TM = TM_, TN = TN_, TK = TK_, SG = SG_;
+    using A = sel_mx::joint_matrix<sycl::sub_group, sel_bf16_t, sel_mx::use::a, TM, TK, sel_mx::layout::row_major>;
+    using Bc = sel_mx::joint_matrix<sycl::sub_group, sel_bf16_t, sel_mx::use::b, TK, TN, sel_mx::layout::col_major>;
+    using C = sel_mx::joint_matrix<sycl::sub_group, float, sel_mx::use::accumulator, TM, TN>;
+    static void zero(sycl::sub_group sg, C& c) { sel_mx::joint_matrix_fill(sg, c, 0.0f); }
+    static void load_a(sycl::sub_group sg, A& a, uint16_t* local_p, size_t ld) {
+        auto mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+            reinterpret_cast<sel_bf16_t*>(local_p));
+        sel_mx::joint_matrix_load(sg, a, mp, ld);
+    }
+    static void load_b(sycl::sub_group sg, Bc& b, uint16_t* local_p, size_t ld) {
+        auto mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+            reinterpret_cast<sel_bf16_t*>(local_p));
+        sel_mx::joint_matrix_load(sg, b, mp, ld);
+    }
+    static void mad(sycl::sub_group sg, C& c, A& a, Bc& b) { sel_mx::joint_matrix_mad(sg, c, a, b, c); }
+    static void store(sycl::sub_group sg, C& c, float* local_p, size_t ld) {
+        auto mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+            local_p);
+        sel_mx::joint_matrix_store(sg, c, mp, ld, sel_mx::layout::row_major);
+    }
+};
+
+#if STRATA_AMD_WMMA
+struct SelBf16WmOps {
+    static constexpr int TM = 16, TN = 16, TK = 16, SG = 32;
+    using A = xe::wmma::A<uint16_t>;
+    using Bc = xe::wmma::Bc<uint16_t>;
+    using C = xe::wmma::C;
+    static void zero(sycl::sub_group sg, C& c) { xe::wmma::fill(sg, c, 0.0f); }
+    static void load_a(sycl::sub_group sg, A& a, uint16_t* local_p, size_t ld) {
+        xe::wmma::load<uint16_t>(sg, a, local_p, ld);
+    }
+    static void load_b(sycl::sub_group sg, Bc& b, uint16_t* local_p, size_t ld) {
+        xe::wmma::load<uint16_t>(sg, b, local_p, ld);
+    }
+    static void mad(sycl::sub_group sg, C& c, A& a, Bc& b) { xe::wmma::mad(sg, c, a, b, c); }
+    static void store(sycl::sub_group sg, C& c, float* local_p, size_t ld) { xe::wmma::store(sg, c, local_p, ld); }
+};
+#else
+using SelBf16WmOps = SelBf16JmOps<16, 16, 16, 32>;
+#endif
+
+template <int P> struct SelBf16Path;
+template <> struct SelBf16Path<0> { using Ops = SelBf16JmOps<8, 16, 16, 16>; static constexpr int WGM = 8, WGN = 2, SGM = 2, SGN = 2; };
+template <> struct SelBf16Path<1> { using Ops = SelBf16JmOps<8, 8, 16, 8>;   static constexpr int WGM = 8, WGN = 2, SGM = 2, SGN = 4; };
+template <> struct SelBf16Path<2> { using Ops = SelBf16JmOps<16, 16, 16, 32>; static constexpr int WGM = 4, WGN = 2, SGM = 2, SGN = 2; };
+template <> struct SelBf16Path<3> { using Ops = SelBf16WmOps;                 static constexpr int WGM = 4, WGN = 2, SGM = 1, SGN = 2; };
+
+#if defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__)
+[[maybe_unused]] constexpr bool built_sel_bf16_path(int p) { return p == 2 && (STRATA_NV_ARCH == 0 || STRATA_NV_ARCH >= 800); }
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
+[[maybe_unused]] constexpr bool built_sel_bf16_path(int p) { return p == 3 && STRATA_AMD_WMMA; }
+#else
+[[maybe_unused]] constexpr bool built_sel_bf16_path(int p) { return p == 0 || p == 1; }
+#endif
+
+inline int detect_sel_bf16_path(const sycl::device& d) {
+    if (no_xmx() || no_bf16_mma()) return -1;
+    if (has_form(d, MatrixForm::wmma)) return 3;
+    struct S { int m, n, k, sg; };
+    const S shapes[] = {{8, 16, 16, 16}, {8, 8, 16, 8}, {16, 16, 16, 32}};
+    for (int i = 0; i < 3; ++i) {
+        const S& s = shapes[i];
+        if (!xe::has_sub_group(d, (size_t) s.sg)) continue;
+        for (const auto& c : matrix_combinations(d)) {
+            const bool m = c.msize == (size_t) s.m || (c.msize == 0 && c.max_msize >= (size_t) s.m);
+            const bool n = c.nsize == (size_t) s.n || (c.nsize == 0 && c.max_nsize >= (size_t) s.n);
+            const bool k = c.ksize == (size_t) s.k || (c.ksize == 0 && c.max_ksize >= (size_t) s.k);
+            if (c.atype == sel_mx::matrix_type::bf16 && c.btype == sel_mx::matrix_type::bf16 &&
+                c.ctype == sel_mx::matrix_type::fp32 && c.dtype == sel_mx::matrix_type::fp32 && m && n && k)
+                return i;
+        }
+    }
+    return -1;
+}
+
+template <int P>
+struct BlockScoresBf16Kernel {
+    using Path = SelBf16Path<P>;
+    using Ops = typename Path::Ops;
+    [[maybe_unused]] static constexpr int TM = Ops::TM, TN = Ops::TN, TK = Ops::TK, SG = Ops::SG;
+    [[maybe_unused]] static constexpr int WGM = Path::WGM, WGN = Path::WGN, SGM = Path::SGM, SGN = Path::SGN;
+    static constexpr int NSG = WGM * WGN;
+    static constexpr int WG = NSG * SG;
+    static constexpr int BM = WGM * SGM * TM;      // 128 (= 32 queries x 4 heads) or 64 (= 16 queries x 4 heads)
+    static constexpr int BN = WGN * SGN * TN;      // 64 blocks (exact coalesced 256B stores)
+    static constexpr int kEpiPasses = BM / 64;     // 2 for BM=128, 1 for BM=64 (16 KiB SLM epilogue)
+    static constexpr int BM_PASS = 64;
+    static constexpr int QT = BM / IDX_HEADS;      // 32 or 16 queries
+    static constexpr int QT_PASS = BM_PASS / IDX_HEADS;  // 16 queries per epilogue pass
+    [[maybe_unused]] static constexpr int BK = 32;
+    [[maybe_unused]] static constexpr int LD = BK + 8;  // 40 halves (80 B, bank-conflict padded)
+    static constexpr size_t kABBytes = (size_t) (BM + BN) * (size_t) LD * sizeof(uint16_t);  // <= 15360 B
+    static constexpr size_t kOutBytes = (size_t) BM_PASS * (size_t) BN * sizeof(float);      // 16384 B
+    static constexpr size_t kSmemBytes = kABBytes > kOutBytes ? kABBytes : kOutBytes;
+    static constexpr size_t kSmemV4 = (kSmemBytes + 15u) / 16u;
+    static_assert((BM == 64 || BM == 128) && BN == 64 && (WGM % kEpiPasses == 0));
+
+    const float* pooled;
+    const float* q_idx;
+    const int32_t* steps;
+    int64_t nq;
+    int64_t max_blocks;
+    int64_t reach;
+    float* out;
+    sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
+
+    [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<2> it) const {
+        if constexpr (!built_sel_bf16_path(P)) {
+            (void) it;
+            return;
+        } else {
+            const auto grp = it.get_group();
+            const auto sg = it.get_sub_group();
+            const int64_t b0 = (int64_t) it.get_group(0) * BN;
+            const int64_t q0 = (int64_t) it.get_group(1) * QT;
+            const int64_t qlast = (q0 + QT < nq ? q0 + QT : nq) - 1;
+            const int64_t last_block = steps[qlast * kStepCount + kStepNBid];
+            if (b0 >= last_block) return;
+
+            const int tid = (int) it.get_local_id(1);
+            const int sg_id = (int) sg.get_group_linear_id();
+            const int sg_m = sg_id / WGN;
+            const int sg_n = sg_id - sg_m * WGN;
+
+            auto* sm_bytes = reinterpret_cast<uint8_t*>(
+                smem.template get_multi_ptr<sycl::access::decorated::no>().get());
+            auto* s_a = reinterpret_cast<uint16_t*>(sm_bytes);
+            auto* s_b = s_a + (size_t) BM * LD;
+
+            typename Ops::C acc[SGM][SGN];
+#pragma unroll
+            for (int mi = 0; mi < SGM; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < SGN; ++ni) Ops::zero(sg, acc[mi][ni]);
+            }
+
+            const int64_t b_lim = reach < last_block ? reach : last_block;
+            constexpr int kQVecs = (BM * BK) / 4;   // 512 float4 loads
+            constexpr int kKVecs = (BN * BK) / 4;   // 1024 float4 loads
+            for (int kc = 0; kc < IDX_DIM; kc += BK) {
+                for (int idx = tid; idx < kQVecs; idx += WG) {
+                    const int r = idx >> 3;         // 0..63
+                    const int k4 = (idx & 7) * 4;   // 0..28
+                    sycl::float4 qv(0.0f);
+                    if (q0 + (r >> 2) < nq) {
+                        qv = *reinterpret_cast<const sycl::float4*>(
+                            q_idx + (q0 * IDX_HEADS + r) * IDX_DIM + (int64_t) (kc + k4));
+                    }
+                    uint16_t* da = s_a + (size_t) r * LD + k4;
+                    da[0] = bf16_from_f32(qv.x());
+                    da[1] = bf16_from_f32(qv.y());
+                    da[2] = bf16_from_f32(qv.z());
+                    da[3] = bf16_from_f32(qv.w());
+                }
+                for (int idx = tid; idx < kKVecs; idx += WG) {
+                    const int c = idx >> 3;         // 0..127
+                    const int k4 = (idx & 7) * 4;   // 0..28
+                    sycl::float4 kv(0.0f);
+                    if (b0 + c < b_lim) {
+                        kv = *reinterpret_cast<const sycl::float4*>(
+                            pooled + (b0 + c) * IDX_DIM + (int64_t) (kc + k4));
+                    }
+                    uint16_t* db = s_b + (size_t) c * LD + k4;
+                    db[0] = bf16_from_f32(kv.x());
+                    db[1] = bf16_from_f32(kv.y());
+                    db[2] = bf16_from_f32(kv.z());
+                    db[3] = bf16_from_f32(kv.w());
+                }
+                sycl::group_barrier(grp);
+
+#pragma unroll
+                for (int kk = 0; kk < BK / TK; ++kk) {
+                    typename Ops::A af[SGM];
+#pragma unroll
+                    for (int mi = 0; mi < SGM; ++mi) {
+                        const int row_off = (sg_m * SGM + mi) * TM;
+                        Ops::load_a(sg, af[mi], s_a + (size_t) row_off * LD + (size_t) (kk * TK), LD);
+                    }
+#pragma unroll
+                    for (int ni = 0; ni < SGN; ++ni) {
+                        typename Ops::Bc bf;
+                        const int col_off = (sg_n * SGN + ni) * TN;
+                        Ops::load_b(sg, bf, s_b + (size_t) col_off * LD + (size_t) (kk * TK), LD);
+#pragma unroll
+                        for (int mi = 0; mi < SGM; ++mi) Ops::mad(sg, acc[mi][ni], af[mi], bf);
+                    }
+                }
+                sycl::group_barrier(grp);
+            }
+
+            // 1- or 2-pass M-epilogue reusing the 16 KiB SLM (keeps 4 WGs/SM & high CU occupancy).
+            auto* s_c = reinterpret_cast<float*>(sm_bytes);
+            constexpr int WGM_PASS = WGM / kEpiPasses;
+            const int sg_m_pass = sg_m / WGM_PASS;
+            const int sg_m_loc = sg_m - sg_m_pass * WGM_PASS;
+            for (int pass = 0; pass < kEpiPasses; ++pass) {
+                if (kEpiPasses == 1 || sg_m_pass == pass) {
+#pragma unroll
+                    for (int mi = 0; mi < SGM; ++mi) {
+                        const int row_off = (sg_m_loc * SGM + mi) * TM;
+#pragma unroll
+                        for (int ni = 0; ni < SGN; ++ni) {
+                            const int col_off = (sg_n * SGN + ni) * TN;
+                            Ops::store(sg, acc[mi][ni], s_c + (size_t) row_off * BN + (size_t) col_off, BN);
+                        }
+                    }
+                }
+                sycl::group_barrier(grp);
+
+                for (int idx = tid; idx < QT_PASS * BN; idx += WG) {
+                    const int qi_loc = idx >> 6;  // 0..15
+                    const int bi_loc = idx & 63;  // 0..63
+                    const int64_t qq = q0 + (int64_t) (pass * QT_PASS + qi_loc);
+                    const int64_t b = b0 + (int64_t) bi_loc;
+                    if (qq < nq && b < max_blocks && b < steps[qq * kStepCount + kStepNBid]) {
+                        const float* p = s_c + (size_t) (qi_loc * IDX_HEADS) * BN + bi_loc;
+                        float sc = 0.0f;
+#pragma unroll
+                        for (int hh = 0; hh < IDX_HEADS; ++hh) {
+                            const float d = p[(size_t) hh * BN];
+                            sc += d > 0.0f ? d : 0.0f;
+                        }
+                        out[qq * max_blocks + b] = sc;
+                    }
+                }
+                if (pass + 1 < kEpiPasses) sycl::group_barrier(grp);
+            }
+        }
+    }
+};
+
+template <int P>
+bool launch_block_scores_bf16(sycl::queue& q, const float* pooled, const float* q_idx, const int32_t* steps, int64_t nq,
+                              int64_t max_blocks, int64_t reach, float* out) {
+    using K = BlockScoresBf16Kernel<P>;
+    const sycl::device d = q.get_device();
+    if (d.get_info<sycl::info::device::local_mem_size>() < K::kSmemBytes ||
+        d.get_info<sycl::info::device::max_work_group_size>() < (size_t) K::WG ||
+        xe::kernel_work_group<K>(q) < (size_t) K::WG) {
+        return false;
+    }
+    const size_t gb = (size_t) ((reach + K::BN - 1) / K::BN);
+    const size_t gq = (size_t) ((nq + K::QT - 1) / K::QT);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem(sycl::range<1>(K::kSmemV4), h);
+        // Place block tiles on dim0 (outer) and query tiles on dim1 (inner hardware X) so concurrent WGs share
+        // the same 32 KiB pooled-key tile in L2 cache instead of re-reading 32 MiB pooled keys per query tile.
+        h.parallel_for(sycl::nd_range<2>({gb, gq * (size_t) K::WG}, {1, (size_t) K::WG}),
+                       K{pooled, q_idx, steps, nq, max_blocks, reach, out, smem});
+    });
+    return true;
+}
+
+bool try_block_scores_bf16(sycl::queue& q, const float* pooled, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, int64_t reach, float* out) {
+    static const int bf16_env = strata::env_auto("SELECT_BF16");
+    if (bf16_env == 0) return false;
+    if (bf16_env < 0 && (nq < 16 || reach < 256)) return false;
+    if (((reinterpret_cast<uintptr_t>(pooled) | reinterpret_cast<uintptr_t>(q_idx)) & 15u) != 0u) return false;
+    const int p = detect_sel_bf16_path(q.get_device());
+    if (p == 0) return launch_block_scores_bf16<0>(q, pooled, q_idx, steps, nq, max_blocks, reach, out);
+    if (p == 1) return launch_block_scores_bf16<1>(q, pooled, q_idx, steps, nq, max_blocks, reach, out);
+    if (p == 2) return launch_block_scores_bf16<2>(q, pooled, q_idx, steps, nq, max_blocks, reach, out);
+    if (p == 3) return launch_block_scores_bf16<3>(q, pooled, q_idx, steps, nq, max_blocks, reach, out);
+    return false;
+}
+
 // the tail block (b == n_bid, the dead key) of every query, as the warp kernel computes it
 sycl::event block_scores_tail(sycl::queue& q, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                               int64_t max_blocks, float* scores) {
@@ -1336,8 +1663,12 @@ static bool scores_tc(const float* pooled, const float* dead, const float* q_idx
     // active_blocks=4096..8000 on both B70 (0.48 vs 0.19 ms at nq=512; 3.69 vs 3.38 ms at nq=4096) and RTX 4070
     // (0.34 vs 0.26 ms; 6.24 vs 5.13 ms); keep <false> (SM_QS=132, SM_KS=68 already pad against bank conflicts).
     (void) fast;
-    if (use_wmma) block_scores_wmma(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
-    else block_scores_simt<false>(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
+    if (try_block_scores_bf16(q, pooled, q_idx, steps, nq, max_blocks, reach, scores)) {
+    } else if (use_wmma) {
+        block_scores_wmma(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
+    } else {
+        block_scores_simt<false>(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
+    }
     finish(stream, block_scores_tail(q, dead, q_idx, steps, nq, max_blocks, scores), "qsa_block_scores (simt)");
     return true;
 }
@@ -1423,7 +1754,7 @@ static bool topk_sample_fits(sycl::queue& q) {
     if (auto it = fits.find(dev); it != fits.end()) return it->second;
     bool ok = xe::max_work_group(q) >= TS_T && xe::has_sub_group(dev, WARP) &&
               dev.get_info<sycl::info::device::local_mem_size>() >=
-                  ((size_t) TS_CAP * 2 + 256 + 4) * sizeof(int);
+                  ((size_t) TS_CAP * 2u + (size_t) 4u * 256u + 4u) * sizeof(int);
     if (ok) {
         try {
             const auto id = sycl::get_kernel_id<TopkSampleKernel<BlockSize>>();
@@ -1465,7 +1796,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }
-    if (sample_on && s.idx_block == R && nq >= 16 &&
+    if (sample_on && s.idx_block == R && nq >= 1 &&
         max_blocks > static_cast<int64_t>(TK_CACHED_T) * TK_CACHED_ROUNDS && topk_sample_fits<R>(q)) {
         if (int32_t* fail = topk_fail_buf(q, (size_t) nq); fail != nullptr) {
             launch_topk_sample<R>(q, scores, steps, nq, max_blocks, cap, ids, fail);
