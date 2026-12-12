@@ -1754,6 +1754,12 @@
     "src/kernels/xe/native_mmvq.cpp:275"
    ]
   },
+  "MOE_2STAGE_I8": {
+   "reads": [
+    "src/kernels/xe/iqr_moe.cpp:10956",
+    "src/kernels/xe/iqr_moe.cpp:11316"
+   ]
+  },
   "MOE_CED_NATIVE_K": {
    "reads": [
     "include/strata/program/shared_options.hpp:263"
@@ -1766,23 +1772,28 @@
   },
   "MOE_DIRECT_MULTI": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10547"
+    "src/kernels/xe/iqr_moe.cpp:10747"
    ]
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10521"
+    "src/kernels/xe/iqr_moe.cpp:10721"
+   ]
+  },
+  "MOE_FUSE_W2": {
+   "reads": [
+    "src/kernels/xe/iqr_moe.cpp:11878"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10541"
+    "src/kernels/xe/iqr_moe.cpp:10741"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:10536",
+    "src/kernels/xe/iqr_moe.cpp:10736",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
@@ -1806,7 +1817,7 @@
   },
   "MOE_WM_GU_BM128": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10864"
+    "src/kernels/xe/iqr_moe.cpp:11118"
    ]
   },
   "MOSS_EDIT": {
