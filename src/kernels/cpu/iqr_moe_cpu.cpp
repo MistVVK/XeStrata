@@ -1034,12 +1034,17 @@ size_t moe_ffn_scratch_bytes(int T, int top_k, int n_expert, int hidden, int int
     size_t total = 0;
     total += align256(static_cast<size_t>(T) * static_cast<size_t>(hidden));             // x_q
     total += align256(static_cast<size_t>(T) * x_ngrp * sizeof(float));                  // x_s
-    total += align256(n_slots * sizeof(int32_t));                                        // sorted_slots
-    total += align256(static_cast<size_t>(n_expert + 1) * sizeof(int32_t));              // expert_off
-    total += align256(static_cast<size_t>(n_expert) * sizeof(int32_t));                  // cursor
-    total += align256(n_slots * sizeof(int32_t));                                        // slot_map
-    total += align256(n_slots * sizeof(int32_t));                                        // row_expert
-    total += moe_gemm_scratch_bytes(static_cast<int>(n_slots), n_expert);                // run_map
+    const size_t csr_and_run_map =
+        align256(n_slots * sizeof(int32_t)) +                                // sorted_slots
+        align256(static_cast<size_t>(n_expert + 1) * sizeof(int32_t)) +      // expert_off
+        align256(static_cast<size_t>(n_expert) * sizeof(int32_t)) +          // cursor
+        align256(n_slots * sizeof(int32_t)) +                                // slot_map
+        align256(n_slots * sizeof(int32_t)) +                                // row_expert
+        moe_gemm_scratch_bytes(static_cast<int>(n_slots), n_expert);         // run_map
+    // Direct multi-slot weight dedup (T <= 16) aliases the CSR/run-map region for up to 12 per-bucket MoeDedupEntry tables.
+    const size_t dedup_pack_bytes =
+        (T <= 16) ? (align256(12u * sizeof(uint32_t)) + align256(12u * n_slots * 16u)) : 0u;
+    total += std::max(csr_and_run_map, dedup_pack_bytes);
     total += align256(n_slots * gu_rows * elem_b);                                       // gu_out
     total += align256(n_slots * static_cast<size_t>(inter));                             // h_q
     total += align256(n_slots * h_ngrp * sizeof(float));                                 // h_s

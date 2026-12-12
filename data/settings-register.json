@@ -1766,8 +1766,8 @@
   },
   "MOE_2STAGE_I8": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10956",
-    "src/kernels/xe/iqr_moe.cpp:11316"
+    "src/kernels/xe/iqr_moe.cpp:12555",
+    "src/kernels/xe/iqr_moe.cpp:12915"
    ]
   },
   "MOE_CED_NATIVE_K": {
@@ -1787,28 +1787,28 @@
   },
   "MOE_DIRECT_MULTI": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10747"
+    "src/kernels/xe/iqr_moe.cpp:12196"
    ]
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10721"
+    "src/kernels/xe/iqr_moe.cpp:12170"
    ]
   },
   "MOE_FUSE_W2": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:11878"
+    "src/kernels/xe/iqr_moe.cpp:13493"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:10741"
+    "src/kernels/xe/iqr_moe.cpp:12190"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:10736",
+    "src/kernels/xe/iqr_moe.cpp:12185",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
@@ -1837,7 +1837,7 @@
   },
   "MOE_WM_GU_BM128": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:11118"
+    "src/kernels/xe/iqr_moe.cpp:12717"
    ]
   },
   "MOSS_EDIT": {
