@@ -447,7 +447,7 @@
    "reads": [
     "src/core/expert_source.cpp:5163",
     "src/core/verify.cpp:1135",
-    "src/kernels/xe/shared_expert.cpp:222"
+    "src/kernels/xe/shared_expert.cpp:227"
    ]
   },
   "DEEP_SLEEP_AUTO_WAKE": {
@@ -936,6 +936,11 @@
     "src/kernels/xe/fused_gr.cpp:877"
    ]
   },
+  "GR_UP_COLS": {
+   "reads": [
+    "src/kernels/xe/fused_gr.cpp:1058"
+   ]
+  },
   "GR_UP_DP4A": {
    "reads": [
     "src/kernels/xe/fused_gr.cpp:521"
@@ -1258,7 +1263,12 @@
   },
   "IQR_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_mma.cpp:6147"
+    "src/kernels/xe/iqr_mma.cpp:6279"
+   ]
+  },
+  "IQR_GEMV_KW": {
+   "reads": [
+    "src/kernels/xe/iqr.cpp:3148"
    ]
   },
   "IQ_GATHER": {
@@ -1561,7 +1571,7 @@
     "src/core/plain_model.cpp:8547",
     "src/core/verify.cpp:418",
     "src/kernels/xe/shared_expert.cpp:137",
-    "src/kernels/xe/shared_expert.cpp:193"
+    "src/kernels/xe/shared_expert.cpp:198"
    ]
   },
   "LLKV_MIN_TOKENS": {
@@ -1770,6 +1780,11 @@
     "include/strata/program/shared_options.hpp:265"
    ]
   },
+  "MOE_DEDUP": {
+   "reads": [
+    "src/kernels/xe/iqr_moe.cpp:12205"
+   ]
+  },
   "MOE_DIRECT_MULTI": {
    "reads": [
     "src/kernels/xe/iqr_moe.cpp:10747"
@@ -1813,6 +1828,11 @@
   "MOE_TOPK_PREFILL": {
    "reads": [
     "include/strata/program/shared_options.hpp:261"
+   ]
+  },
+  "MOE_W2_KW": {
+   "reads": [
+    "src/kernels/xe/iqr_moe.cpp:12463"
    ]
   },
   "MOE_WM_GU_BM128": {
@@ -3501,6 +3521,11 @@
     "src/core/verify.cpp:2659"
    ]
   },
+  "VERIFY_PRECAPTURE": {
+   "reads": [
+    "src/program/generate.cpp:19470"
+   ]
+  },
   "VERIFY_PROFILE": {
    "reads": [
     "src/core/verify.cpp:982"
@@ -3509,7 +3534,7 @@
   "VERIFY_QDEDUP": {
    "reads": [
     "src/core/verify.cpp:2066",
-    "src/kernels/xe/shared_expert.cpp:209"
+    "src/kernels/xe/shared_expert.cpp:214"
    ]
   },
   "VERIFY_RESIDENT_GRAPH": {

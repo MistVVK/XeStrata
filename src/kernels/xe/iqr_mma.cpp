@@ -232,7 +232,57 @@ inline void decode_raw_to_str32(const RawUnit<B, true>& raw, const DevCtx& c, in
     });
 }
 
-/// Decode one 16x128 unit (`B=2..7` TrellisMad or `B=8` SignedI8) into row-major transposed SLM `s_tr[r][0..31]`.
+// Sentinel B codes for Kind::TrellisMadG (plan §3.1 allowlist) inside MMA templates:
+//   10 = (g=4, k=5) 1.25b, 11 = (g=2, k=3) 1.50b, 12 = (g=4, k=7) 1.75b, 13 = (g=2, k=5) 2.50b.
+[[maybe_unused]] constexpr bool is_madg_b(int B) noexcept { return B >= 10 && B <= 13; }
+[[maybe_unused]] constexpr int madg_g_of(int B) noexcept { return (B == 10 || B == 12) ? 4 : 2; }
+[[maybe_unused]] constexpr int madg_k_of(int B) noexcept { return (B == 11) ? 3 : ((B == 12) ? 7 : 5); }
+
+/// Decode one 16x128 `TrellisMadG` unit directly into row-major transposed SLM `s_tr[r][0..31]` without a 16-dword
+/// register staging array (preserving 128-GRF / low-register Small8 occupancy).
+template<int G, int KBITS, int TR_LD>
+inline void decode_madg_to_str32(const DevCtx& c, uint32_t rt, uint32_t kb, int lane, uint32_t* s_tr) noexcept {
+    constexpr int kS = MadgRawUnit<G, KBITS>::kS;
+    constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
+    constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
+    constexpr uint32_t kStMask = 0xFFFu;
+    const MadgRawUnit<G, KBITS> raw =
+        fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane), true);
+    uint32_t st[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int p = 0; p < kPrev; ++p) {
+        const uint32_t pk = raw.prev[p];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t code = (pk >> static_cast<unsigned>(e * KBITS)) & kCodeMask;
+            st[e] = ((st[e] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < kS; ++s) {
+        const uint32_t pk = raw.cur[s];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t code = (pk >> static_cast<unsigned>(e * KBITS)) & kCodeMask;
+            st[e] = ((st[e] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+        }
+#pragma unroll
+        for (int j = 0; j < G; ++j) {
+            const uint32_t aj = c.mad_a_g[j];
+            const uint32_t bj = c.mad_b_g[j];
+            uint32_t v[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t h = mad_hash24(st[e], aj, bj);
+                v[e] = static_cast<uint32_t>(xe::dp4a(static_cast<int>(h), 0x01010101, -126));
+            }
+            s_tr[static_cast<size_t>(s * G + j) * static_cast<size_t>(TR_LD) + static_cast<size_t>(lane)] =
+                pack4_i8(v[0], v[1], v[2], v[3]);
+        }
+    }
+}
+
+/// Decode one 16x128 unit (`B=2..7` TrellisMad, `B=8` SignedI8, or `B=10..13` TrellisMadG) into SLM `s_tr[r][0..31]`.
 template<int B, int TR_LD>
 inline void decode_unit_to_str32(const DevCtx& c, uint32_t rt, uint32_t kb, int lane, uint32_t* s_tr) noexcept {
     if constexpr (B == 8) {
@@ -256,6 +306,8 @@ inline void decode_unit_to_str32(const DevCtx& c, uint32_t rt, uint32_t kb, int 
             dst[2] = v[2];
             dst[3] = v[3];
         }
+    } else if constexpr (is_madg_b(B)) {
+        decode_madg_to_str32<madg_g_of(B), madg_k_of(B), TR_LD>(c, rt, kb, lane, s_tr);
     } else {
         const auto raw = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane), true);
         decode_raw_to_str32<B, TR_LD>(raw, c, lane, s_tr);
@@ -315,6 +367,80 @@ inline void decode_raw_to_vnni(const RawUnit<B, true> (&raws)[32 / JN], const De
     });
 }
 
+template<int JN, int G, int KBITS>
+inline void decode_madg_to_vnni(const DevCtx& c, uint32_t rt, uint32_t kb, int lane, int r_half,
+                                uint32_t* bw_sg) noexcept {
+    constexpr int kVPerLane = 32 / JN;
+    constexpr size_t kLd = static_cast<size_t>(kVnniLd<JN>);
+    constexpr int kS = MadgRawUnit<G, KBITS>::kS;
+    constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
+    constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
+    constexpr uint32_t kStMask = 0xFFFu;
+    const int r0 = (JN == 16) ? 0 : (r_half * 8);
+    MadgRawUnit<G, KBITS> raws[kVPerLane];
+#pragma unroll
+    for (int vi = 0; vi < kVPerLane; ++vi) {
+        const uint32_t vl = static_cast<uint32_t>(lane + vi * JN);
+        raws[vi] = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl, true);
+    }
+#pragma unroll
+    for (int vi = 0; vi < kVPerLane; ++vi) {
+        const uint32_t vl = static_cast<uint32_t>(lane + vi * JN);
+        const MadgRawUnit<G, KBITS>& raw = raws[vi];
+        uint32_t st[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+        for (int p = 0; p < kPrev; ++p) {
+            const uint32_t pk = raw.prev[p];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t code = (pk >> static_cast<unsigned>(e * KBITS)) & kCodeMask;
+                st[e] = ((st[e] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < kS; ++s) {
+            const uint32_t pk = raw.cur[s];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t code = (pk >> static_cast<unsigned>(e * KBITS)) & kCodeMask;
+                st[e] = ((st[e] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+            }
+            if constexpr (JN == 16) {
+#pragma unroll
+                for (int j = 0; j < G; ++j) {
+                    const uint32_t aj = c.mad_a_g[j];
+                    const uint32_t bj = c.mad_b_g[j];
+                    uint32_t v[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const uint32_t h = mad_hash24(st[e], aj, bj);
+                        v[e] = static_cast<uint32_t>(xe::dp4a(static_cast<int>(h), 0x01010101, -126));
+                    }
+                    bw_sg[static_cast<size_t>(vl) * kLd + static_cast<size_t>(s * G + j)] =
+                        pack4_i8(v[0], v[1], v[2], v[3]);
+                }
+            } else {
+                const int s_row = s * G;
+                if (s_row >= r0 && s_row < r0 + 8) {
+#pragma unroll
+                    for (int j = 0; j < G; ++j) {
+                        const uint32_t aj = c.mad_a_g[j];
+                        const uint32_t bj = c.mad_b_g[j];
+                        uint32_t v[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const uint32_t h = mad_hash24(st[e], aj, bj);
+                            v[e] = static_cast<uint32_t>(xe::dp4a(static_cast<int>(h), 0x01010101, -126));
+                        }
+                        bw_sg[static_cast<size_t>(vl) * kLd + static_cast<size_t>(s_row + j - r0)] =
+                            pack4_i8(v[0], v[1], v[2], v[3]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 template<int JN, int B>
 inline void decode_unit_to_vnni(const DevCtx& c, uint32_t rt, uint32_t kb, int lane, int r_half,
                                 uint32_t* bw_sg) noexcept {
@@ -355,6 +481,8 @@ inline void decode_unit_to_vnni(const DevCtx& c, uint32_t rt, uint32_t kb, int l
                 bw_sg[static_cast<size_t>(lane * 4 + 3) * kLd + static_cast<size_t>(rr)] = v[3];
             }
         }
+    } else if constexpr (is_madg_b(B)) {
+        decode_madg_to_vnni<JN, madg_g_of(B), madg_k_of(B)>(c, rt, kb, lane, r_half, bw_sg);
     } else {
         constexpr int kVPerLane = 32 / JN;
         RawUnit<B, true> raws[kVPerLane];
@@ -534,7 +662,7 @@ struct IqrXmx16SmallKernel {
     static constexpr int kBwLd = kVnniLd<JN>;
     static constexpr int kBwBytes = 32 * kBwLd * 4;
     static constexpr int kAlRows = TWO_RT ? 16 : 8;
-    static constexpr int kGrf = GLOBAL_A && !TWO_RT ? 128 : 256;
+    static constexpr int kGrf = !TWO_RT ? 128 : 256;
     // GLOBAL_A: the A operand is read straight from global (2D block loads), so no activation SLM is staged; the smaller
     // work-group footprint lets more work-groups reside per Xe core, reducing the narrow-N wave tail.
     static constexpr int kAlBytes = GLOBAL_A ? 0 : kAlRows * kBlockK * (VHEAD ? 2 : 1);
@@ -6106,6 +6234,10 @@ sycl::event dispatch_b_all(sycl::queue& q, const MmaArgs& a, int b,
         case 5: return run(std::integral_constant<int, 5>{});
         case 6: return run(std::integral_constant<int, 6>{});
         case 7: return run(std::integral_constant<int, 7>{});
+        case 10: return run(std::integral_constant<int, 10>{});
+        case 11: return run(std::integral_constant<int, 11>{});
+        case 12: return run(std::integral_constant<int, 12>{});
+        case 13: return run(std::integral_constant<int, 13>{});
         default: return run(std::integral_constant<int, 8>{});
     }
 }
@@ -6800,7 +6932,7 @@ bool run_mma_pair_small(sycl::queue& q, int backend, const MmaArgs& a, const Pai
 bool run_mma_one(sycl::queue& q, void* stream, int backend, const MmaArgs& a, int b, bool vhead, sycl::event& ev) {
     const bool small = (a.M <= 16);
     if (!vhead) {
-        if ((b == 8 && a.M > 16) || (b < 8 && a.M > 32)) {
+        if ((b == 8 && a.M > 16) || (b >= 10 && a.M >= 32) || (b < 8 && a.M > 32)) {
             if (try_tuned_large_prefill(q, stream, backend, a, b, ev)) return true;
         }
         switch (backend) {
@@ -6884,26 +7016,12 @@ bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const fl
     const int backend = detect_backend(q);
     if (backend == 0) return false;
 
+    int b = 0;
     if (w.form.kind == Kind::TrellisMadG) {
         if (!madg_recipe_valid(w.form.g, w.form.bits, w.form.state_bits, w.form.run_rows)) return false;
-        const int b = madg_b_code_mma(w.form.g, w.form.bits);
-        if (b == 0 || M < 4) return false;
-        MmaArgs a{};
-        a.c = make_dev_ctx(w);
-        a.xq = xq;
-        a.xs = xs;
-        a.y_f32 = y;
-        a.y_bf16 = y_bf16;
-        a.y_f16 = y_f16;
-        a.ldy = ldy;
-        a.M = M;
-        a.add = add;
-        if (try_tuned_large_prefill(q, stream, backend, a, b, ev)) return true;
-        return exec_single_mma_choice(q, stream, backend, a, b, 1, ev);
-    }
-
-    int b = 0;
-    if (w.form.kind == Kind::TrellisMad) {
+        b = madg_b_code_mma(w.form.g, w.form.bits);
+        if (b == 0) return false;
+    } else if (w.form.kind == Kind::TrellisMad) {
         if (w.form.bits < 2 || w.form.bits > 7) return false;
         b = w.form.bits;
     } else if (w.form.kind == Kind::SignedI8) {
@@ -6953,15 +7071,15 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
     const int backend = detect_backend(q);
     if (backend == 0) return false;
 
-    const bool small = (b <= 8) && (M <= 16);
+    const bool small = (M <= 16);
     const int64_t row_align = small ? ((backend == 2 || backend == 5) ? 64 : 16) : 128;
     if ((w0.rows % row_align) != 0) return false;
     if (small) {
-        // On non-RDNA-WMMA backends keep existing M thresholds unless caller asks for SignedI8 >= 2 or TrellisMad >= 4;
-        // RDNA WMMA small-tile pair also wins on M=2..3 TrellisMad and accepts M >= 2 (M=1 stays on DP4a unless tuned).
-        const int min_m = (backend == 3) ? 2 : ((b < 8) ? 4 : 2);
+        // Xe2 XMX (backend 1) and RDNA WMMA (backend 3) small-tile pairs win down to M=2 on trellis/MadG too;
+        // other backends keep M >= 4 for TrellisMad / TrellisMadG and M >= 2 for SignedI8.
+        const int min_m = (backend == 1 || backend == 3) ? 2 : ((b == 8) ? 2 : 4);
         if (M < min_m) return false;
-    } else if ((b < 8 && M <= 32) || (b >= 10 && M < 4)) {
+    } else if ((b < 8 && M <= 32) || (b >= 10 && M < 32)) {
         return false;
     }
 

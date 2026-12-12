@@ -171,7 +171,12 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
             fl::lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, fl::Target::ShGate, n_tok, stream);
             fl::lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, fl::Target::ShUp, n_tok, stream);
         }
-        if (!nw.iqr_down->form.is_mix_v2() && nw.iqr_down->form.rotated && !has_down_lora) {
+        if (nw.iqr_down->form.is_mix_v2() && !has_down_lora) {
+            iqr::gated_had_quant_v2_i8(gate, up, n_tok, (int) n_ff, iqr::ActMode::SiLU, nw.iqr_down->form.fwht_block,
+                                       nw.iqr_down->xform_smooth_inv, nw.iqr_down->xform_sign, nw.iqr_xq, nw.iqr_xs,
+                                       nullptr, stream);
+            iqr::gemm(*nw.iqr_down, nw.iqr_xq, nw.iqr_xs, n_tok, out, n_embd, stream);
+        } else if (!nw.iqr_down->form.is_mix_v2() && nw.iqr_down->form.rotated && !has_down_lora) {
             iqr::gated_had_quant_i8(gate, up, n_tok, (int) n_ff, iqr::ActMode::SiLU, nw.iqr_xq, nw.iqr_xs, nullptr,
                                     act_mode(*nw.iqr_down), stream);
             iqr::gemm(*nw.iqr_down, nw.iqr_xq, nw.iqr_xs, n_tok, out, n_embd, stream);
@@ -377,7 +382,12 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     } else {
         gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
     }
-    if (iqr_down && !native->iqr_down->form.is_mix_v2() && native->iqr_down->form.rotated) {
+    if (iqr_down && native->iqr_down->form.is_mix_v2()) {
+        iqr::gated_had_quant_v2_i8(gate, up, 1, (int) n_ff, iqr::ActMode::SiLU, native->iqr_down->form.fwht_block,
+                                   native->iqr_down->xform_smooth_inv, native->iqr_down->xform_sign, native->iqr_xq,
+                                   native->iqr_xs, nullptr, s);
+        iqr::gemm(*native->iqr_down, native->iqr_xq, native->iqr_xs, 1, out, n_embd, s);
+    } else if (iqr_down && !native->iqr_down->form.is_mix_v2() && native->iqr_down->form.rotated) {
         iqr::gated_had_quant_i8(gate, up, 1, (int) n_ff, iqr::ActMode::SiLU, native->iqr_xq, native->iqr_xs, nullptr,
                                 act_mode(*native->iqr_down), s);
         iqr::gemm(*native->iqr_down, native->iqr_xq, native->iqr_xs, 1, out, n_embd, s);

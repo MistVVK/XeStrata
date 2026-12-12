@@ -334,6 +334,10 @@ void gated_had_quant_i8(const float* gate_up, const float* up_opt, int M, int K,
                         float* out_gated_opt, ActScaleMode mode, void* stream, bool rotated = true);
 void gated_had_quant_i8_bf16(const uint16_t* gate_up, const uint16_t* up_opt, int M, int K, ActMode act, int8_t* q,
                              float* s, uint16_t* out_gated_opt, ActScaleMode mode, void* stream, bool rotated = true);
+/// Fused gated product (silu(gate)*up or sigmoid(gate)*up) + MIX2 v2 transform + Group128 A8 quantization.
+void gated_had_quant_v2_i8(const float* gate_up, const float* up_opt, int M, int K, ActMode act, int fwht_block,
+                           const float* smooth_inv, const uint8_t* sign_u8, int8_t* q, float* s,
+                           float* out_gated_opt, void* stream);
 
 /// Generic IQR GEMM / GEMV: Y[M, N] = X[M, K] @ W[N, K]^T (or += when `add` is true).
 /// Automatically selects Split-K DP4a GEMV vs 3-GPU int8 MMA (XMX / WMMA / NVIDIA mma_s8 / joint_matrix).
