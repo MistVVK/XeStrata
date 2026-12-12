@@ -16739,6 +16739,7 @@ int main(int argc, char** argv) {
             };
             policy.set_scale_all(req_minp_rule);
             const bool all_resident_now = count_gpu_held() == g.n_layers * g.n_expert;
+            double req_capture_ms = 0.0;
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 policy.set_context(p);         // STRATA_SPEC_COST: the round costs of this context length
                 const bool neural_ran_this_round = !next_skip_neural;
@@ -17139,6 +17140,7 @@ int main(int argc, char** argv) {
                             ver.set_draft_dists(nullptr, 0);
                         const bool ok_win = ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err);
                         if (ok_win && !drive.d.failed) {
+                            req_capture_ms += ver.last_capture_ms();
                             if (!req_pcie_set && !probe_running && pcie_auto.active()) {
                                 pcie_auto.observe_window(ver.last_window_pool_ms(), ver.last_window_wait_ms(),
                                                          drive.d.multi_misses - w_misses0,
@@ -17764,7 +17766,8 @@ int main(int argc, char** argv) {
                 const int nt = strata::spec::probe_run_tokens(1000.0 * (double) produced_n / decode_ms);
                 for (std::string& pl : probe_lines) pl = strata::spec::probe_line_tokens(pl, nt);
             } else if (req_probe >= 0) {   // a counted run; a round that settles it, or past the budget, ends it
-                probe_runs.push_back({req_probe, produced_n, decode_ms, draft_offered, draft_accepted});
+                const double probe_dec_ms = std::max(0.1, decode_ms - req_capture_ms);
+                probe_runs.push_back({req_probe, produced_n, probe_dec_ms, draft_offered, draft_accepted});
                 const bool round = probe_runs.size() % probe_arms.size() == 0;
                 if (round && (strata::spec::DraftProbe::settled(probe_arms, probe_runs) ||
                               std::chrono::duration<double>(Clock::now() - probe_t0).count() > strata::spec::probe_budget_s()))
@@ -19463,6 +19466,16 @@ int main(int argc, char** argv) {
                     std::abort();
                 }
             }).detach();
+        }
+        if (!multi_gpu && strata::env_auto("VERIFY_PRECAPTURE") != 0) {
+            const int warm_max_t =
+                (use_df2 && !dfly2_mode)
+                    ? std::min(o.spec, block_selected == 1 && o.spec >= strata::kernels::kWindowMaxT
+                                           ? strata::kernels::kWindowMaxT
+                                           : strata::kernels::kVerifyNarrowT)
+                    : ((use_mtp || use_df2 || !oracle.empty() || sfx_on) ? o.spec : 1);
+            std::string warm_err;
+            (void) ver.prepare_resident_graphs(warm_max_t, p, warm_err);
         }
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();

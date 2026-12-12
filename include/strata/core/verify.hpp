@@ -202,6 +202,9 @@ public:
                      PoolMultiFn pool, void* user, std::string& err);
     /// Whether the last run() captured its window's graph: that round's time is mostly the capture's, not the window's
     bool captured_last() const { return captured_last_; }
+    double last_capture_ms() const noexcept { return last_capture_ms_; }
+    /// Pre-captures resident verify and commit graphs up to `max_t` for position `pos0` when all experts reside in VRAM.
+    bool prepare_resident_graphs(int max_t, int64_t pos0, std::string& err);
     size_t captured_graph_bytes() const { return graph_bytes_max_; }
     size_t device_arena_bytes() const { return arena_bytes_; }
     /// Whether a window of T tokens can run without running the card out of memory: its graph is captured already,
@@ -847,6 +850,7 @@ private:
     DynamicDeviceScratch xq_dyn_;
     double last_win_wait_ms_ = 0.0;
     double last_win_pool_ms_ = 0.0;
+    double last_capture_ms_ = 0.0;
     bool ensure_batch_scratch(int batch_t, std::string& err);
 };
 

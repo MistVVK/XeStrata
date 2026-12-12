@@ -16,6 +16,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/probe_cache.hpp"
 #include "device_caps.hpp"
+#include "hadamard_device.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/timed_choice.hpp"
@@ -32,6 +33,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <cstdio>
@@ -319,6 +321,87 @@ void gdn_ab_multi(const float* x, const float* w_alpha, const float* w_beta, con
     gdn_ab_run(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, stream);
 }
 
+void gdn_conv_l2_and_ab_t1(float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                           int qk_heads, float eps, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta,
+                           const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd, int h_v,
+                           void* stream) {
+    if (!history || !qkv || !conv_w || !h || !x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta ||
+        channels % S != 0 || n_embd % 8 != 0 || h_v <= 0)
+        fail("gdn_conv_l2_and_ab_t1: invalid arguments");
+    constexpr int kWarps = 4;
+    constexpr int kThreads = kWarps * WARP;   // == S == 128
+    static_assert(kThreads == S);
+    const int n_conv_wg = channels / S;
+    const size_t total_wg = (size_t) n_conv_wg + (size_t) (2 * h_v);
+    auto& q = Q(stream);
+    const auto e = q.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> sh(sycl::range<1>(kWarps), hd);
+        hd.parallel_for(sycl::nd_range<1>(total_wg * kThreads, kThreads),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kThreads), sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int gid = (int) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const int wid = lid >> 5;
+            const int lane = (int) sg.get_local_linear_id();
+            if (gid < n_conv_wg) {
+                const int c = gid * S + lid;
+                float* hc = history + (size_t) c * 3;
+                const float v0 = hc[0], v1 = hc[1], v2 = hc[2], xv = qkv[c];
+                const float sum = v0 * conv_w[(size_t) c * 4] + v1 * conv_w[(size_t) c * 4 + 1] +
+                                  v2 * conv_w[(size_t) c * 4 + 2] + xv * conv_w[(size_t) c * 4 + 3];
+                float y = sum / (1.0f + sycl::exp(-sum));
+                if (gid < qk_heads) {
+                    const float sq = warp_sum(sg, y * y);
+                    if (lane == 0) sh[wid] = sq;
+                    sycl::group_barrier(it.get_group());
+                    const float ss = sh[0] + sh[1] + sh[2] + sh[3];
+                    y *= sycl::rsqrt(ss + eps);
+                }
+                h[c] = y;
+                hc[0] = v1;
+                hc[1] = v2;
+                hc[2] = xv;
+                return;
+            }
+            const int row = gid - n_conv_wg;
+            const bool is_beta = row >= h_v;
+            const int r = is_beta ? row - h_v : row;
+            const uint16_t* wr = (is_beta ? w_beta : w_alpha) + (size_t) r * n_embd;
+            auto lo = [](uint32_t u) { return sycl::bit_cast<float>(u << 16); };
+            auto hi = [](uint32_t u) { return sycl::bit_cast<float>(u & 0xffff0000u); };
+            float acc = 0.0f;
+            for (int j = lid; j < n_embd / 8; j += kThreads) {
+                const auto u =
+                    *reinterpret_cast<const sycl::uint4*>(reinterpret_cast<const uint32_t*>(wr) + (size_t) j * 4);
+                const auto* xp = reinterpret_cast<const sycl::float4*>(x + (size_t) j * 8);
+                const sycl::float4 xa0 = xp[0], xa1 = xp[1];
+                acc = sycl::fma(lo(u.x()), xa0.x(), acc);
+                acc = sycl::fma(hi(u.x()), xa0.y(), acc);
+                acc = sycl::fma(lo(u.y()), xa0.z(), acc);
+                acc = sycl::fma(hi(u.y()), xa0.w(), acc);
+                acc = sycl::fma(lo(u.z()), xa1.x(), acc);
+                acc = sycl::fma(hi(u.z()), xa1.y(), acc);
+                acc = sycl::fma(lo(u.w()), xa1.z(), acc);
+                acc = sycl::fma(hi(u.w()), xa1.w(), acc);
+            }
+            const float s = warp_sum(sg, acc);
+            if (lane == 0) sh[wid] = s;
+            sycl::group_barrier(it.get_group());
+            if (lid == 0) {
+                const float a = (sh[0] + sh[1]) + (sh[2] + sh[3]);
+                if (is_beta) {
+                    beta[r] = 1.0f / (1.0f + sycl::exp(-a));
+                } else {
+                    const float v = a + dt[r];
+                    const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
+                    gate[r] = sp * ssm_a[r];
+                }
+            }
+        });
+    });
+    done(stream, e, "gdn_conv_l2_and_ab_t1");
+}
+
 namespace {
 // upstream e3c3d6ba: the recurrence with each head's 128 state columns over 4 work-groups of 32
 // columns (128 work-items: the same (column, row group) work-items, each with the same 32 state rows), 4x the
@@ -326,14 +409,58 @@ namespace {
 // a head's 128 columns, follows in a second kernel: this one leaves the unnormalized output in y, and the norm sums
 // the squares by the same sub-groups (columns 32w .. 32w+31, the same butterfly) in the same order.
 constexpr int GS_COLS = 32;
+
+inline int8_t gdn_quant_i8(float x) noexcept {
+    const float r = sycl::rint(x);
+    const float c = sycl::fmin(sycl::fmax(r, -127.0f), 127.0f);
+    return static_cast<int8_t>(static_cast<int>(c));
+}
+
+inline float gdn_hq_pre(float val, int col_global, const GdnStepHadQuantV2& hq) noexcept {
+    if (hq.fwht_block > 0) {
+        if (hq.smooth_inv != nullptr) val *= hq.smooth_inv[col_global];
+        if (hq.sign_u8 != nullptr) {
+            const bool neg = ((hq.sign_u8[col_global >> 3] >> (col_global & 7)) & 1u) != 0u;
+            if (neg) val = -val;
+        }
+    }
+    return val;
+}
+
+template <class SlmBuf>
+inline void gdn_hq_warp0_store(const sycl::sub_group& sg, int lane, const SlmBuf& s_buf, int out_row, int head, int h_v,
+                               const GdnStepHadQuantV2& hq, float inv_sqrt_b) {
+    constexpr int kNv = S / WARP;   // 4 floats/lane for S == 128, WARP == 32
+    constexpr float kInv127 = 1.0f / 127.0f;
+    float v[kNv];
+#pragma unroll
+    for (int j = 0; j < kNv; ++j) v[j] = s_buf[j * WARP + lane];
+    if (hq.fwht_block == S) xe::hadamard_sub_group_block<S, WARP>(sg, lane, v);
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kNv; ++j) {
+        if (hq.fwht_block > 0) v[j] *= inv_sqrt_b;
+        amax = sycl::fmax(amax, sycl::fabs(v[j]));
+    }
+    amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+    const float sx = amax * kInv127;
+    const float inv = (sx == 0.0f) ? 0.0f : (1.0f / sx);
+    if (lane == 0) hq.xs[(size_t) out_row * (size_t) h_v + (size_t) head] = (sx == 0.0f) ? 0.0f : sx;
+    int8_t* qr = hq.xq + ((size_t) out_row * (size_t) h_v + (size_t) head) * (size_t) S;
+#pragma unroll
+    for (int j = 0; j < kNv; ++j) {
+        qr[j * WARP + lane] = (sx == 0.0f) ? int8_t{0} : gdn_quant_i8(v[j] * inv);
+    }
+}
+
 // SNAP: the state after each of the first sn.n tokens also to sn.p[t] (the plain engine's drafts); its own instance, so
 // the forms the verify window takes keep their registers (a copy in the prefetch form took the RTX 4070's 512
 // work-items past the registers it has).
-template <bool Q8, bool SNAP = false, typename CP = GdnRowCopiesNarrow>
+template <bool Q8, bool SNAP = false, typename CP = GdnRowCopiesNarrow, bool HQ = false>
 sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
-                           const CP sn) {
+                           const CP sn, GdnStepHadQuantV2 hq = {}, float hq_inv_sqrt = 1.0f) {
     q.submit([&](sycl::handler& hd) {
         const bool grouped = gdn_grouped_heads();
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), sq(sycl::range<1>(S), hd),
@@ -396,6 +523,7 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
     return q.submit([&](sycl::handler& hd) {
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
         sycl::local_accessor<float, 1> wsum(sycl::range<1>(S / WARP), hd);
+        sycl::local_accessor<float, 1> s_hq(sycl::range<1>(HQ ? S : 1), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rows * S, S),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(S), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
@@ -404,7 +532,8 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
             const int n = n_keep ? *n_keep : T;
             if (t >= n) return;   // the whole group
             const int value_dim = S * h_v;
-            const size_t at = (size_t) t * value_dim + (size_t) (head * S + col);
+            const int col_global = head * S + col;
+            const size_t at = (size_t) t * value_dim + (size_t) col_global;
             const float oc = y[at];
             const float sq_part = warp_sum(sg, oc * oc);
             if ((col & 31) == 0) wsum[col >> 5] = sq_part;
@@ -414,10 +543,15 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
             const float zz = z[at];
             const float gz = 1.0f / (1.0f + sycl::exp(-zz));
             const float out = oc * scale * gamma[col] * (silu ? zz * gz : gz);
-            y[at] = out;
+            if (!HQ || hq.write_y) y[at] = out;
             if constexpr (Q8)
-                q8_1_store(sg, out, y_q8_1 + ((size_t) (t - t_out_begin) * value_dim + (size_t) (head * S + col)) / 32 * 36,
+                q8_1_store(sg, out, y_q8_1 + ((size_t) (t - t_out_begin) * value_dim + (size_t) col_global) / 32 * 36,
                            col & 31);
+            if constexpr (HQ) {
+                s_hq[col] = gdn_hq_pre(out, col_global, hq);
+                sycl::group_barrier(it.get_group());
+                if (col < WARP) gdn_hq_warp0_store(sg, col, s_hq, t - t_out_begin, head, h_v, hq, hq_inv_sqrt);
+            }
         });
     });
 }
@@ -481,10 +615,11 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
 
 namespace {
 // One work-group a head (512 work-items: (column, row group)).
-template <bool Q8>
+template <bool Q8, bool HQ = false>
 sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
-                           const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1) {
+                           const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
+                           GdnStepHadQuantV2 hq = {}, float hq_inv_sqrt = 1.0f) {
     return q.submit([&](sycl::handler& hd) {
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
         const bool grouped = gdn_grouped_heads();
@@ -539,33 +674,40 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
                 if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
                 sycl::group_barrier(it.get_group());
                 if (rg == 0) {
+                    const int col_global = head * S + col;
                     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
                     const float scale = sycl::rsqrt(ss / (float) S + eps);
-                    const float zz = z[(size_t) t * value_dim + (size_t) head * S + col];
+                    const float zz = z[(size_t) t * value_dim + (size_t) col_global];
                     const float gz = 1.0f / (1.0f + sycl::exp(-zz));
                     const float out = oc * scale * gamma[col] * (silu ? zz * gz : gz);
-                    y[(size_t) t * value_dim + (size_t) (head * S + col)] = out;
+                    if (!HQ || hq.write_y) y[(size_t) t * value_dim + (size_t) col_global] = out;
                     if constexpr (Q8)
-                        q8_1_store(sg, out, y_q8_1 + ((size_t) (t - t_out_begin) * value_dim + (size_t) (head * S + col)) / 32 * 36,
+                        q8_1_store(sg, out, y_q8_1 + ((size_t) (t - t_out_begin) * value_dim + (size_t) col_global) / 32 * 36,
                                    tid & 31);
+                    if constexpr (HQ) red[col] = gdn_hq_pre(out, col_global, hq);
+                }
+                if constexpr (HQ) {
+                    sycl::group_barrier(it.get_group());
+                    if (tid < WARP) gdn_hq_warp0_store(sg, tid, red, t - t_out_begin, head, h_v, hq, hq_inv_sqrt);
                 }
             }
             if (n_keep != nullptr && n > 0)
                 #pragma unroll
                 for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
         };
-        if constexpr (Q8)
-            hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, (size_t) S * RG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] { body(it); });
-        else
-            hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, (size_t) S * RG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] { body(it); });
+        hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, (size_t) S * RG),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] {
+                            body(it);
+                        });
     });
 }
 
 // upstream ae3b249f: the same arithmetic with the next token's q/k staged while the current one runs.
-template <bool Q8>
+template <bool Q8, bool HQ = false>
 sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
-                           const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1) {
+                           const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
+                           GdnStepHadQuantV2 hq = {}, float hq_inv_sqrt = 1.0f) {
     return q.submit([&](sycl::handler& hd) {
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
         const bool grouped = gdn_grouped_heads();
@@ -631,25 +773,31 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
                 }
                 sycl::group_barrier(it.get_group());
                 if (rg == 0) {
-                    const size_t at = (size_t) t * value_dim + (size_t) (head * S + col);
+                    const int col_global = head * S + col;
+                    const size_t at = (size_t) t * value_dim + (size_t) col_global;
                     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
                     const float scale = sycl::rsqrt(ss / (float) S + eps);
                     const float gz = 1.0f / (1.0f + sycl::exp(-z[at]));
                     const float out = oc * scale * gamma[col] * (silu ? z[at] * gz : gz);
-                    y[at] = out;
+                    if (!HQ || hq.write_y) y[at] = out;
                     if constexpr (Q8)
-                        q8_1_store(sg, out, y_q8_1 + ((size_t) (t - t_out_begin) * value_dim + (size_t) (head * S + col)) / 32 * 36,
+                        q8_1_store(sg, out, y_q8_1 + ((size_t) (t - t_out_begin) * value_dim + (size_t) col_global) / 32 * 36,
                                    tid & 31);
+                    if constexpr (HQ) red_o[col] = gdn_hq_pre(out, col_global, hq);
+                }
+                if constexpr (HQ) {
+                    sycl::group_barrier(it.get_group());
+                    if (tid < WARP) gdn_hq_warp0_store(sg, tid, red_o, t - t_out_begin, head, h_v, hq, hq_inv_sqrt);
                 }
             }
             if (n_keep != nullptr && n > 0)
                 #pragma unroll
                 for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
         };
-        if constexpr (Q8)
-            hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rg_s, rg_s), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] { body(it); });
-        else
-            hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rg_s, rg_s), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] { body(it); });
+        hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rg_s, rg_s),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] {
+                            body(it);
+                        });
     });
 }
 
@@ -674,7 +822,21 @@ int gdn_forced() {   // STRATA_GDN_STEP=0|1|2: one form always (one group a head
 sycl::event gdn_step_form(int form, sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
-                           const GdnRowCopiesNarrow sn) {
+                           const GdnRowCopiesNarrow sn, const GdnStepHadQuantV2* hq = nullptr) {
+    const bool use_hq = hq != nullptr && hq->xq != nullptr && hq->xs != nullptr && y_q8_1 == nullptr && sn.n == 0 &&
+                        (hq->fwht_block == 0 || hq->fwht_block == S);
+    if (use_hq) {
+        const float inv_sqrt_b = hq->fwht_block > 0 ? (1.0f / std::sqrt((float) hq->fwht_block)) : 1.0f;
+        if (form == kGdnSplit)
+            return gdn_step_split<false, false, GdnRowCopiesNarrow, true>(q, state, hbuf, C, gate, beta, z, gamma, eps,
+                                                                          y, h_k, h_v, T, n_keep, t_out_begin, nullptr,
+                                                                          sn, *hq, inv_sqrt_b);
+        if (form == kGdnPrefetch)
+            return gdn_step_prefetch<false, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
+                                                  t_out_begin, nullptr, *hq, inv_sqrt_b);
+        return gdn_step_plain<false, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
+                                           t_out_begin, nullptr, *hq, inv_sqrt_b);
+    }
     if (sn.n > 0) {   // the rows' copies: the split form's own instance
         if (y_q8_1 != nullptr)
             return gdn_step_split<true, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
@@ -813,7 +975,7 @@ const int32_t* gdn_dbg_keep(sycl::queue& q, const int32_t* n_keep, int n_max) {
 void gdn_step_norm_multi(float* state, const float* hbuf, int C, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* y_q8_1,
-                         const GdnRowCopies* snaps) {
+                         const GdnRowCopies* snaps, const GdnStepHadQuantV2* hq) {
     if (!state || !hbuf || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT ||
         (snaps != nullptr && ((snaps->n > 0 && t_out_begin >= n_tok) || snaps->n > kVerifyMaxT)))
@@ -846,7 +1008,7 @@ void gdn_step_norm_multi(float* state, const float* hbuf, int C, const float* ga
     }
     const GdnRowCopiesNarrow sn = snaps != nullptr ? narrow_copies(*snaps) : GdnRowCopiesNarrow{};
     done(stream, gdn_step_form(form, q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin,
-                               static_cast<uint8_t*>(y_q8_1), sn),
+                               static_cast<uint8_t*>(y_q8_1), sn, hq),
          "gdn_step_norm_multi");
 }
 

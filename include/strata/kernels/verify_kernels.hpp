@@ -53,6 +53,22 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The same with F32 weights (a model whose alpha/beta are not BF16: the plain engine widens them to F32 as it loads).
 void gdn_ab_multi(const float* x, const float* w_alpha, const float* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+/// Fused single-token gdn_conv_l2_multi (t_begin=0, commit=true) + gdn_ab_multi (BF16 weights) in one launch.
+void gdn_conv_l2_and_ab_t1(float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                           int qk_heads, float eps, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta,
+                           const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd, int h_v,
+                           void* stream);
+/// Optional MIX2 v2 epilogue quantization (fwht_block == 0 or 128, Group128 INT8) for gdn_step_norm_multi outputs
+/// [t_out_begin, n_tok) into (xq, xs), bitwise identical to iqr::had_quant_act_v2_i8 on y + t_out_begin * value_dim.
+struct GdnStepHadQuantV2 {
+    const float* smooth_inv = nullptr;
+    const uint8_t* sign_u8 = nullptr;
+    int8_t* xq = nullptr;
+    float* xs = nullptr;
+    int fwht_block = 128;   ///< 0 (unrotated Group128) or 128 (S == 128)
+    bool write_y = true;    ///< false skips storing FP32 y when only (xq, xs) is consumed downstream
+};
+
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
@@ -60,7 +76,7 @@ void gdn_ab_multi(const float* x, const float* w_alpha, const float* w_beta, con
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* y_q8_1 = nullptr,
-                         const GdnRowCopies* snaps = nullptr);
+                         const GdnRowCopies* snaps = nullptr, const GdnStepHadQuantV2* hq = nullptr);
 /// The groups of a batch window's GDN layer, a slot each: group gi's recurrence reads state[gi] over its ntok[gi]
 /// rows from row first[gi] of the window's buffers, and (commit) runs *keep[gi] tokens.  Each group is a
 /// gdn_step_norm_multi call of its own.

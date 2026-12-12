@@ -1075,10 +1075,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         // (not with set_always_publish: the device table may lag the host's while windows are in flight)
         device_plan_ = !always_publish_ && strata::core::pick_from_env("VERIFY_DEVICE_PLAN") == strata::core::Pick::On;
     }
-    if (mix_loader_ != nullptr && mix_loader_->all_gpu_resident()) {
+    if (mix_loader_ != nullptr) {
         if (!mix_loader_->reserve_moe_scratch(max_t, (int) ss.k, err)) return false;
-        res_graph_ = !always_publish_ && MoeWindow::resident_graph_on();
-        device_plan_ = false;
+        if (mix_loader_->all_gpu_resident()) {
+            res_graph_ = !always_publish_ && MoeWindow::resident_graph_on();
+            device_plan_ = false;
+        }
     } else {
         res_graph_ = !always_publish_ && hits.h_res != nullptr && hits.d_res != nullptr && MoeWindow::resident_graph_on();
         if (!win_.device_plans()) { device_plan_ = false; res_graph_ = false; }
@@ -1390,6 +1392,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     strata::kernels::flash_loop::lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l,
                                                           strata::kernels::flash_loop::Target::GdnQkv, n, cs);
                 stamp(l, 2, grp);
+                bool ab_done = false;
                 if (tree_cur_ != nullptr) {
                     // Tree GDN conv runs in the topological parent loop below once gate/beta/z are ready.
                 } else if (batch_rec_) {   // each slot's rows from its own conv history (--batch-mtp: a slot's rows are contiguous)
@@ -1402,6 +1405,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data, hb + (size_t) first * C,
                                           (int) C, (int) (2 * HK), EPS, t - first, cs, 0);
                     }
+                } else if (!br && !has_ab_l && n == 1 && tb == 0 && self_commit) {
+                    gdn_conv_l2_and_ab_t1(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, xm,
+                                          (const uint16_t*) wa->data, (const uint16_t*) wb->data,
+                                          (const float*) wdt->data, (const float*) wsa->data, gate, beta, (int) N,
+                                          (int) HV, cs);
+                    ab_done = true;
                 } else
                 // a one-token window keeps its token: it advances the conv history and the state itself (commit)
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
@@ -1423,7 +1432,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                            (const float*) wdt->data, (const float*) wsa->data,
                                                            gate + (size_t) tb * HV, beta + (size_t) tb * HV, n,
                                                            (int) HV, cs);
-                    } else
+                    } else if (!ab_done)
                         gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                      (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                      (int) HV, n, cs);
@@ -1451,6 +1460,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
+                bool gdn_hq_fused = false;
                 if (tree_cur_ != nullptr) {
                     const strata::spec::SpecTree& tr = *tree_cur_;
                     const size_t q8_row = (size_t) (ZV / 32) * 36;
@@ -1509,12 +1519,27 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV, (int) HK,
                                             (int) HV, gg.ntok[i], nullptr, cs, 0, gg.y_q8_1[i]);
                     }
-                } else
-                gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, qfuse ? (void*) xq_ : nullptr);
+                } else {
+                    GdnStepHadQuantV2 hq_gdn{};
+                    if (qfuse && wout->iq != nullptr && wout->iq->form.is_mix_v2() && wout->iq_xq != nullptr &&
+                        wout->iq_xs != nullptr &&
+                        (wout->iq->form.fwht_block == 0 || wout->iq->form.fwht_block == 128)) {
+                        hq_gdn.smooth_inv = wout->iq->xform_smooth_inv;
+                        hq_gdn.sign_u8 = wout->iq->xform_sign;
+                        hq_gdn.xq = wout->iq_xq;
+                        hq_gdn.xs = wout->iq_xs;
+                        hq_gdn.fwht_block = wout->iq->form.fwht_block;
+                        hq_gdn.write_y = has_gdn_l;
+                        gdn_hq_fused = true;
+                    }
+                    gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                        (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
+                                        (!wout->iq && qfuse) ? (void*) xq_ : nullptr, nullptr,
+                                        gdn_hq_fused ? &hq_gdn : nullptr);
+                }
                 stamp(l, 6, grp);
                 if (wout->iq) {
-                    verify_iqr_proj(wout, y_ + (size_t) tb * ZV, bo_ + tb * N, ZV, N, n, cs, false);
+                    verify_iqr_proj(wout, y_ + (size_t) tb * ZV, bo_ + tb * N, ZV, N, n, cs, gdn_hq_fused);
                 } else {
                     if (!qfuse) quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, Q81Rule::Decode, cs);
                     native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
@@ -1599,8 +1624,40 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                      df_side_[1]);
                     }
                 }
-                if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, cs);
-                else for (int t = tb; t < te; ++t)
+                bool wiq_done = false;
+                bool wk_xq_ready = false;
+                const bool want_wk_hq = n == 1 && !qbr && wk->iq != nullptr && wk->iq->form.is_mix_v2() &&
+                                        wk->iq_xq != nullptr && wk->iq_xs != nullptr;
+                if (qb) {
+                    bool wik_done = false;
+                    if (n == 1 && !qbr && !qsa_below_bound_ && wiq != nullptr && wiq->data != nullptr &&
+                        wik != nullptr && wik->data != nullptr) {
+                        if (want_wk_hq &&
+                            bf16_gemv_fp32_mmvf_t1_hadquant_v2(
+                                xm, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, N, IQ * ID,
+                                (const uint16_t*) wik->data, idx_raw + tb * ID, ID, wk->iq->form.fwht_block,
+                                wk->iq->xform_smooth_inv, wk->iq->xform_sign, wk->iq_xq, wk->iq_xs, cs)) {
+                            wiq_done = true;
+                            wik_done = true;
+                            wk_xq_ready = true;
+                        } else {
+                            wiq_done = bf16_gemv_fp32_mmvf_multi_aux(
+                                mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID, N,
+                                IQ * ID, n, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, cs, ID);
+                            wik_done = wiq_done;
+                        }
+                    } else if (want_wk_hq && wik != nullptr && wik->data != nullptr &&
+                               bf16_gemv_fp32_mmvf_t1_hadquant_v2(
+                                   xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, nullptr, nullptr, 0,
+                                   wk->iq->form.fwht_block, wk->iq->xform_smooth_inv, wk->iq->xform_sign, wk->iq_xq,
+                                   wk->iq_xs, cs)) {
+                        wik_done = true;
+                        wk_xq_ready = true;
+                    }
+                    if (!wik_done)
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID,
+                                                  ID, N, ID, n, cs);
+                } else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
                 // K and V in one launch where the pair's layout applies (including heterogeneous quant pairs)
@@ -1609,13 +1666,13 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 const float* kv_iqr_xs_ptr = nullptr;
                 if (wk->iq || wv->iq) {
                     if (verify_iqr_pair(wk, wv, xm, kcur_ + tb * NKV * HD, NKV * HD, vcur_ + tb * NKV * HD, NKV * HD,
-                                        N, n, cs, false)) {
+                                        N, n, cs, wk_xq_ready)) {
                         kv_iqr_form = &wk->iq->form;
                         kv_iqr_xq_ptr = wk->iq_xq;
                         kv_iqr_xs_ptr = wk->iq_xs;
                     } else {
                         if (wk->iq) {
-                            verify_iqr_proj(wk, xm, kcur_ + tb * NKV * HD, N, NKV * HD, n, cs, false);
+                            verify_iqr_proj(wk, xm, kcur_ + tb * NKV * HD, N, NKV * HD, n, cs, wk_xq_ready);
                             if (wk->iq->form.is_mix_v2() || wk->iq->form.rotated) {
                                 kv_iqr_form = &wk->iq->form;
                                 kv_iqr_xq_ptr = wk->iq_xq;
@@ -1651,78 +1708,90 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     strata::kernels::flash_loop::lora_add(xm, (int) N, vcur_ + tb * NKV * HD, (int) (NKV * HD), pass, l,
                                                           strata::kernels::flash_loop::Target::QsaV, n, cs);
                 }
-                if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
-                else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
-                if (st.kv_i4r != 0) {
-                    fwht_i4r(kcur_ + tb * NKV * HD, (int64_t) n * NKV, (int) HD, false, cs);
-                    fwht_i4r(vcur_ + tb * NKV * HD, (int64_t) n * NKV, (int) HD, false, cs);
-                } else if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
-                    fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
-                    fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
-                } else if (st.kv_hybrid) {   // K8V4: only V is rotated
-                    fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
-                }
-                stamp(l, 8, grp);
-                if (batch_rec_) {   // every slot's indexer tail before its first row, restored by its commit
-                    for (int t = tb; t < te; ++t)
-                        if (t == tb || brow_[t] != brow_[t - 1])
-                            copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
-                                             slot_ss(t).qsa_states[qi].idx_tail, TS, cs);
-                } else
-                if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
-                // the window's cells in one launch per pool (a batch's rows each have their own K/V: one per row)
                 const bool kv_steps = dec_batch && !batch_rec_;
-                if (kv_steps) {
-                    const int32_t* step_b = step_ + (ptrdiff_t) tb * kStepCount;
-                    const float* kc_b = kcur_ + tb * NKV * HD;
-                    const float* vc_b = vcur_ + tb * NKV * HD;
-                    if (st.kv_i4r != 0)
-                        kv_append_i4r_steps(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, step_b, (int) kStepCount, n,
-                                            kc_b, vc_b, s, cs, &st.host, st.k_sink, st.v_sink);
-                    else if (st.kv_hybrid) {   // K8V4: the used pool for both halves (layer.cpp)
-                        const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
-                        const bool mirror = st.host.present();   // streamed: the host copy too
-                        kv_append_q8_steps(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_b,
-                                           (int) kStepCount, kc_b, kc_b, (int) (NKV * HD), n, s, cs,
-                                           mirror ? &hk : nullptr);
-                        kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, (int) kStepCount, n, vc_b, vc_b,
-                                           s, cs, mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
-                        kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, (int) kStepCount, n, kc_b, vc_b, s,
-                                           cs, &st.host);
-                    else if (st.kv_int8)
-                        kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_b,
-                                           (int) kStepCount, kc_b, vc_b, (int) (NKV * HD), n, s, cs, &st.host);
-                    else
+                bool kv_prep_appended = false;
+                if (qb && kv_steps && st.kv_i4r != 0 && st.k_sink == nullptr && native_norm_rope_usable((int) HD, (int) s.n_rot)) {
+                    kv_prep_appended = qsa_kv_prep_append_i4r(
+                        kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (const float*) wkn->data, EPS, rope_scaling(),
+                        pos_k + tb * NKV, st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table,
+                        step_ + (ptrdiff_t) tb * kStepCount, (int) kStepCount, n, s, &st.host,
+                        grp == 0 ? (tail_snap_ + (size_t) qi * TS) : nullptr, grp == 0 ? st.idx_tail : nullptr,
+                        grp == 0 ? TS : 0, cs);
+                }
+                if (!kv_prep_appended) {
+                    if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
+                    else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
+                    if (st.kv_i4r != 0) {
+                        fwht_i4r_pair(kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (int64_t) n * NKV, (int) HD, false, cs);
+                    } else if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
+                        fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                        fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                    } else if (st.kv_hybrid) {   // K8V4: only V is rotated
+                        fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                    }
+                    stamp(l, 8, grp);
+                    if (batch_rec_) {   // every slot's indexer tail before its first row, restored by its commit
                         for (int t = tb; t < te; ++t)
-                            kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + (ptrdiff_t) t * kStepCount,
-                                           kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
-                } else
-                for (int t = tb; t < te; ++t) {
-                    const QsaState& st = slot_ss(t).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
-                    const int32_t* step_t = step_ + (size_t) t * kStepCount;
-                    if (st.kv_i4r != 0)
-                        kv_append_i4r_step(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                           vcur_ + t * NKV * HD, s, cs, &st.host, st.k_sink, st.v_sink);
-                    else if (st.kv_hybrid) {   // K8V4: the used pool for both halves (layer.cpp)
-                        const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
-                        const bool mirror = st.host.present();   // streamed: the host copy too
-                        kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
-                        kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
-                                          vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
-                        kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                          vcur_ + t * NKV * HD, s, cs, &st.host);
-                    else if (st.kv_int8)
-                        kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
-                                          kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
-                    else
-                        kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                       vcur_ + t * NKV * HD, s, cs, &st.host);
+                            if (t == tb || brow_[t] != brow_[t - 1])
+                                copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
+                                                 slot_ss(t).qsa_states[qi].idx_tail, TS, cs);
+                    } else if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
+                    // the window's cells in one launch per pool (a batch's rows each have their own K/V: one per row)
+                    if (kv_steps) {
+                        const int32_t* step_b = step_ + (ptrdiff_t) tb * kStepCount;
+                        const float* kc_b = kcur_ + tb * NKV * HD;
+                        const float* vc_b = vcur_ + tb * NKV * HD;
+                        if (st.kv_i4r != 0)
+                            kv_append_i4r_steps(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, step_b, (int) kStepCount, n,
+                                                kc_b, vc_b, s, cs, &st.host, st.k_sink, st.v_sink);
+                        else if (st.kv_hybrid) {   // K8V4: the used pool for both halves (layer.cpp)
+                            const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
+                            const bool mirror = st.host.present();   // streamed: the host copy too
+                            kv_append_q8_steps(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_b,
+                                               (int) kStepCount, kc_b, kc_b, (int) (NKV * HD), n, s, cs,
+                                               mirror ? &hk : nullptr);
+                            kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, (int) kStepCount, n, vc_b, vc_b,
+                                               s, cs, mirror ? &hv : nullptr);
+                        } else if (st.kv_q4)
+                            kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, (int) kStepCount, n, kc_b, vc_b, s,
+                                               cs, &st.host);
+                        else if (st.kv_int8)
+                            kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_b,
+                                               (int) kStepCount, kc_b, vc_b, (int) (NKV * HD), n, s, cs, &st.host);
+                        else
+                            for (int t = tb; t < te; ++t)
+                                kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + (ptrdiff_t) t * kStepCount,
+                                               kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                    } else
+                    for (int t = tb; t < te; ++t) {
+                        const QsaState& st = slot_ss(t).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
+                        const int32_t* step_t = step_ + (size_t) t * kStepCount;
+                        if (st.kv_i4r != 0)
+                            kv_append_i4r_step(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                               vcur_ + t * NKV * HD, s, cs, &st.host, st.k_sink, st.v_sink);
+                        else if (st.kv_hybrid) {   // K8V4: the used pool for both halves (layer.cpp)
+                            const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
+                            const bool mirror = st.host.present();   // streamed: the host copy too
+                            kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
+                                              kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
+                            kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
+                                              vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
+                        } else if (st.kv_q4)
+                            kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                              vcur_ + t * NKV * HD, s, cs, &st.host);
+                        else if (st.kv_int8)
+                            kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t,
+                                              kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
+                        else
+                            kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                           vcur_ + t * NKV * HD, s, cs, &st.host);
+                    }
+                } else {
+                    stamp(l, 8, grp);
                 }
                 if (kv_steps) {
-                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
+                           st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s};
                     native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + (ptrdiff_t) tb * kStepCount + kStepPos,
                                                     (int) kStepCount, n, 0, (const float*) wikn->data, EPS, ib, s,
                                                     st.max_cells, rope_scaling(), cs);
@@ -1759,13 +1828,26 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (qbr) {
                     // the query side runs on the branches
                 } else if (qb) {
-                    if (!q_split_norm_rope(cs)) return false;
-                    if (st.kv_i4r != 0) fwht_i4r(qcur_ + tb * NH * HD, (int64_t) n * NH, (int) HD, false, cs);
-                    else if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
-                    if (!qsa_below_bound_) {
+                    if (!qsa_below_bound_ && !wiq_done)
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
                                                   qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs);
-                        norm_rope(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ);
+                    bool q_prep_done = false;
+                    if (st.kv_i4r != 0 && native_norm_rope_usable((int) HD, (int) s.n_rot) &&
+                        (qsa_below_bound_ || native_norm_rope_usable((int) ID, (int) s.n_rot))) {
+                        q_prep_done = qsa_q_prep_i4r(
+                            qfull_ + tb * NH * 2 * HD, (const float*) wqn->data, qcur_ + tb * NH * HD, pos_ + tb * NH,
+                            (int) (n * NH), !qsa_below_bound_ ? (qidx_ + tb * IQ * ID) : nullptr,
+                            !qsa_below_bound_ ? (const float*) wiqn->data : nullptr,
+                            !qsa_below_bound_ ? (pos_i + tb * IQ) : nullptr, !qsa_below_bound_ ? (int) (n * IQ) : 0,
+                            (int) HD, (int) ID, (int) s.n_rot, EPS, rope_scaling(), cs);
+                    }
+                    if (!q_prep_done) {
+                        if (!q_split_norm_rope(cs)) return false;
+                        if (st.kv_i4r != 0) fwht_i4r(qcur_ + tb * NH * HD, (int64_t) n * NH, (int) HD, false, cs);
+                        else if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, cs);
+                        if (!qsa_below_bound_) {
+                            norm_rope(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ);
+                        }
                     }
                 } else {
                 for (int t = tb; t < te; ++t) {
@@ -1919,17 +2001,27 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 }
                 }
                 stamp(l, 13, grp);
-                if (st.kv_i4r != 0) fwht_i4r(attn_ + tb * NH * HD, (int64_t) n * NH, (int) HD, true, cs);
-                else if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-                if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
-                                              (int) (n * NH), (int) HD, cs);
-                else
-                for (int t = tb; t < te; ++t)
-                    native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
-                                          (int) NH, (int) HD, cs);
+                bool wo_xq_ready = false;
+                if (st.kv_i4r != 0 && qb && wo->iq != nullptr && wo->iq->form.is_mix_v2() && wo->iq_xq != nullptr &&
+                    wo->iq_xs != nullptr) {
+                    wo_xq_ready = fwht_i4r_inv_gate_hadquant_v2(
+                        attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, has_qsa_l ? (attn32_ + tb * NH * HD) : nullptr,
+                        n, (int) NH, (int) HD, wo->iq->form.fwht_block, wo->iq->xform_smooth_inv, wo->iq->xform_sign,
+                        wo->iq_xq, wo->iq_xs, cs);
+                }
+                if (!wo_xq_ready) {
+                    if (st.kv_i4r != 0) fwht_i4r(attn_ + tb * NH * HD, (int64_t) n * NH, (int) HD, true, cs);
+                    else if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                                  (int) (n * NH), (int) HD, cs);
+                    else
+                    for (int t = tb; t < te; ++t)
+                        native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+                                              (int) NH, (int) HD, cs);
+                }
                 stamp(l, 14, grp);
                 if (wo->iq) {
-                    verify_iqr_proj(wo, attn32_ + tb * NH * HD, bo_ + tb * N, NH * HD, N, n, cs, false);
+                    verify_iqr_proj(wo, attn32_ + tb * NH * HD, bo_ + tb * N, NH * HD, N, n, cs, wo_xq_ready);
                 } else {
                     quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, Q81Rule::Decode, cs);
                     native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
@@ -1964,8 +2056,24 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             const char* e = strata::env_get("LFUSE_GATE");
             return e == nullptr || std::strtol(e, nullptr, 10) != 0;
         }();
+        static const bool qdedup_on = [] {
+            const char* e = strata::env_get("VERIFY_QDEDUP");
+            return e == nullptr || std::strtol(e, nullptr, 10) != 0;
+        }();
         bool g_ready = false;   // the shared expert's raw gates came with the router's launch
         bool qdedup = false;    // the experts' q8_1 image of the input was made before the shared expert
+        bool mlp_hq_fused = false;
+        const strata::kernels::iqr::WeightDev* mlp_v2_ref = nullptr;
+        if (mix_loader_ != nullptr && qdedup_on && iqr_moe_xq_ != nullptr && iqr_moe_xs_ != nullptr) {
+            const WeightRef *wsg_pre = v.get("ffn_gate_shexp.weight"), *wsu_pre = v.get("ffn_up_shexp.weight"),
+                            *wsd_pre = v.get("ffn_down_shexp.weight");
+            if (wsg_pre && wsu_pre && wsd_pre && wsg_pre->iq && wsu_pre->iq && wsd_pre->iq &&
+                (wsg_pre->iq->form.is_mix_v2() || wsg_pre->iq->form.rotated || wsu_pre->iq->form.rotated)) {
+                const auto* w_cand =
+                    (wsg_pre->iq->form.is_mix_v2() || wsg_pre->iq->form.rotated) ? wsg_pre->iq : wsu_pre->iq;
+                if (w_cand->form.is_mix_v2()) mlp_v2_ref = w_cand;
+            }
+        }
         // STRATA_ROUTE_PRIOR=lambda (upstream 2de9ae06, opt-in, changes the output): the top-10 picked again with a
         // logit bonus for the resident experts; the weights stay the router's (router.cpp)
         const float route_prior = rp_lambda_d_ != nullptr ? route_prior_cfg().lambda : 0.0f;
@@ -1978,11 +2086,29 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             try {
                 // the shared expert's scalar gate as one more work-group of the router's launch (upstream b08cf3e1)
                 const WeightRef* w_sg = v.get("ffn_gate_inp_shexp.weight");
-                if (lfuse_gate && n > 1 && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32)
+                bool router_done = false;
+                if (n == 1 && mlp_v2_ref != nullptr) {
+                    const int64_t ngrp = N / strata::kernels::iqr::kBlockK;
+                    int8_t* xq_dst = iqr_moe_xq_ + (size_t) tb * (size_t) N;
+                    float* xs_dst = iqr_moe_xs_ + (size_t) tb * (size_t) ngrp;
+                    const bool use_sg = lfuse_gate && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32;
+                    if (bf16_gemv_fp32_mmvf_t1_hadquant_v2(
+                            xm, (const uint16_t*) w_router->data, logits_ + tb * NE, N, NE,
+                            use_sg ? (const uint16_t*) w_sg->data : nullptr, use_sg ? (sh_g_ + tb) : nullptr,
+                            use_sg ? 1 : 0, mlp_v2_ref->form.fwht_block, mlp_v2_ref->xform_smooth_inv,
+                            mlp_v2_ref->xform_sign, xq_dst, xs_dst, cs)) {
+                        router_done = true;
+                        g_ready = use_sg;
+                        mlp_hq_fused = true;
+                    }
+                }
+                if (!router_done && lfuse_gate && n >= 1 && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32) {
                     g_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                             logits_ + tb * NE, NE, N, NE, n, (const uint16_t*) w_sg->data,
                                                             sh_g_ + tb, 1, cs);
-                if (!g_ready)
+                    router_done = g_ready;
+                }
+                if (!router_done)
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE,
                                               N, NE, n, cs);
                 if (loop_on && la.has_lora(pass, l, strata::kernels::flash_loop::Target::MoeGate))
@@ -2062,10 +2188,6 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             // the experts' q8_1 image of the input first: the shared expert's gate and up read it instead of quantizing
             // the same rows again (the same bytes), and the BF16 copy only for a gate that reads it (upstream
             // be7889ed).  STRATA_VERIFY_QDEDUP=0: as before.
-            static const bool qdedup_on = [] {
-                const char* e = strata::env_get("VERIFY_QDEDUP");
-                return e == nullptr || std::strtol(e, nullptr, 10) != 0;
-            }();
             qdedup = mix_loader_ == nullptr && qdedup_on && strata::kernels::cpu::expert_layout().native;
             if (qdedup) win_.expert_input(tb, n, xm, cs);
             iqr_pre_ready_[grp] = false;
@@ -2085,8 +2207,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         const int64_t ngrp = N / iqr::kBlockK;
                         int8_t* xq_dst = iqr_moe_xq_ + (size_t) tb * (size_t) N;
                         float* xs_dst = iqr_moe_xs_ + (size_t) tb * (size_t) ngrp;
-                        iqr::had_quant_act_v2_i8(xm, N, n, (int) N, w_ref->form.fwht_block, w_ref->xform_smooth_inv,
-                                                 w_ref->xform_sign, xq_dst, xs_dst, cs);
+                        if (!mlp_hq_fused) {
+                            iqr::had_quant_act_v2_i8(xm, N, n, (int) N, w_ref->form.fwht_block,
+                                                     w_ref->xform_smooth_inv, w_ref->xform_sign, xq_dst, xs_dst, cs);
+                        }
                         nsw.iqr_in_xq = xq_dst;
                         nsw.iqr_in_xs = xs_dst;
                         nsw.iqr_in_g256 = false;
@@ -2730,19 +2854,29 @@ bool Verifier::capture_res(int T, std::string& err) {
     }
 }
 
+bool Verifier::prepare_resident_graphs(int max_t, int64_t pos0, std::string& err) {
+    if (ss_ == nullptr || g_ == nullptr || eager_graph_ || !res_graph_ || !all_resident()) return true;
+    const int hi = std::clamp(max_t, 1, max_t_);
+    for (int T = 1; T <= hi; ++T) {
+        const bool kv_cpu_split = qsa_kv_vram() > 0 && (pos0 + T) > qsa_kv_vram() &&
+                                  ss_->qsa_states[ss_->qsa_primary()].kv_mode == 2 &&
+                                  ss_->qsa_states[ss_->qsa_primary()].host.present();
+        if (kv_cpu_split) continue;
+        if (!ensure_batch_scratch(T, err)) return false;
+        if (!prepare_twindex_graph(T, pos0, true, err)) return false;
+        if (!capture_res(T, err)) return false;
+    }
+    return capture_commit(err);
+}
+
 bool Verifier::stage_qsa_below_bound(int64_t max_n_kv, bool want_tw) const {
     if (want_tw || g_ == nullptr || ss_ == nullptr) return false;
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     if (!strata::kernels::qsa_below_exact_bound(max_n_kv, s)) return false;
     bool has_qsa = false;
-    int64_t qi = 0;
     for (int64_t l = 0; l < le_; ++l) {
         if (!is_qsa_layer(*g_, l)) continue;
-        if (l >= lb_) {
-            has_qsa = true;
-            if (ss_->qsa_states[qi].kv_mode == 1) return false;
-        }
-        ++qi;
+        if (l >= lb_) has_qsa = true;
     }
     return has_qsa;
 }
@@ -3020,19 +3154,25 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         qsa_below_bound_ = stage_qsa_below_bound(pos0 + T, want_tw);
     }
     captured_last_ = !run_eager && (res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty());
-    if (!run_eager && !(res ? capture_res(T, err) : capture(T, err))) {
-        switch_to_eager("window capture", err);
-        err.clear();
-        run_eager = true;
-        res = false;
-        captured_last_ = false;
-    }
-    if (!run_eager && !capture_commit(err)) {
-        switch_to_eager("commit capture", err);
-        err.clear();
-        run_eager = true;
-        res = false;
-        captured_last_ = false;
+    const bool need_commit_cap = !run_eager && commit_exec_ == nullptr;
+    last_capture_ms_ = 0.0;
+    if (captured_last_ || need_commit_cap) {
+        const Clock::time_point tc0 = Clock::now();
+        if (!run_eager && !(res ? capture_res(T, err) : capture(T, err))) {
+            switch_to_eager("window capture", err);
+            err.clear();
+            run_eager = true;
+            res = false;
+            captured_last_ = false;
+        }
+        if (!run_eager && !capture_commit(err)) {
+            switch_to_eager("commit capture", err);
+            err.clear();
+            run_eager = true;
+            res = false;
+            captured_last_ = false;
+        }
+        last_capture_ms_ = ms_since(tc0);
     }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
