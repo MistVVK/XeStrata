@@ -2657,19 +2657,19 @@ void launch_fused_gr_down_silu_xe1(sycl::queue& q, const uint16_t* xn16, const u
     if (!stream) core::Runtime::get().wait(ev, "fused_gr_down_silu_xe1");
 }
 
-// Model-agnostic 3-stage cp.async + mma.sync BF16 fused HC down+silu kernel for NVIDIA SM80+ (BM=128, BN=64, BK=32,
-// 8 warps = 256 threads, 36 KiB SMEM, 0 bank conflicts, zero-SMEM epilogue). Works for any D % 32 == 0, LR % 64 == 0.
+// Model-agnostic 3-stage cp.async + mma.sync BF16 fused HC down+silu kernel for NVIDIA SM80+ (BM=64, BN=64, BK=32,
+// 4 warps = 128 threads, 24 KiB SMEM -> 2 WGs/SM and zero wave tail at bt=2048). Works for any D % 32 == 0, LR % 64 == 0.
 struct FusedGrDownSiluNvKernel {
-    static constexpr int BM = 128;
+    static constexpr int BM = 64;
     static constexpr int BN = 64;
     static constexpr int BK = 32;
-    static constexpr int WG = 256;
+    static constexpr int WG = 128;
     static constexpr int kStages = 3;
     static constexpr int kRowBytes = BK * 2;                                      // 64 B
-    static constexpr int kSaBytes = BM * kRowBytes;                               // 8192 B
+    static constexpr int kSaBytes = BM * kRowBytes;                               // 4096 B
     static constexpr int kSbBytes = BN * kRowBytes;                               // 4096 B
-    static constexpr int kStageBytes = kSaBytes + kSbBytes;                       // 12288 B
-    static constexpr size_t kSmemBytes = (size_t) kStages * (size_t) kStageBytes; // 36864 B <= 48 KiB
+    static constexpr int kStageBytes = kSaBytes + kSbBytes;                       // 8192 B
+    static constexpr size_t kSmemBytes = (size_t) kStages * (size_t) kStageBytes; // 24576 B (2 WGs/SM on sm_80+)
     static constexpr size_t kSmemV4 = kSmemBytes / 16u;
 
     const uint16_t* xn16;
@@ -2689,7 +2689,7 @@ struct FusedGrDownSiluNvKernel {
         const int lid = (int) it.get_local_id(1);
         const int warp = lid >> 5;
         const int lane = lid & 31;
-        const int wm = warp >> 1;  // 0..3 (32 tokens/warp)
+        const int wm = warp >> 1;  // 0..1 (32 tokens/warp)
         const int wn = warp & 1;   // 0..1 (32 cols/warp)
         const int l_row = lane & 15;
         const int l_hi = lane >> 4;
@@ -2699,11 +2699,12 @@ struct FusedGrDownSiluNvKernel {
         auto* base_u8 = reinterpret_cast<uint8_t*>(
             smem.template get_multi_ptr<sycl::access::decorated::no>().get());
 
-        const int ld_r = lid >> 2;  // 0..63
+        // 128 threads load 64x32 sA (2 cp.async/thr) and 64x32 sB (2 cp.async/thr).
+        const int ld_r = lid >> 2;  // 0..31
         const int ld_c16 = lid & 3;
         const int ld_sw = ld_c16 ^ (ld_r & 3);
         const int64_t ld_tok0 = t0 + ld_r;
-        const int64_t ld_tok1 = t0 + ld_r + 64;
+        const int64_t ld_tok1 = t0 + ld_r + 32;
         const bool a0_ok = ld_tok0 < T;
         const bool a1_ok = ld_tok1 < T;
 
@@ -2714,10 +2715,12 @@ struct FusedGrDownSiluNvKernel {
             uint8_t* sB = st + kSaBytes;
             xe::nv::cp_async_cg(sA + (size_t) (ld_r * kRowBytes + ld_sw * 16),
                                 a0_ok ? (xn16 + ld_tok0 * D + k0) : xn16, a0_ok);
-            xe::nv::cp_async_cg(sA + (size_t) ((ld_r + 64) * kRowBytes + ld_sw * 16),
+            xe::nv::cp_async_cg(sA + (size_t) ((ld_r + 32) * kRowBytes + ld_sw * 16),
                                 a1_ok ? (xn16 + ld_tok1 * D + k0) : xn16, a1_ok);
             xe::nv::cp_async_cg(sB + (size_t) (ld_r * kRowBytes + ld_sw * 16),
                                 w_down + (n0 + ld_r) * D + k0, true);
+            xe::nv::cp_async_cg(sB + (size_t) ((ld_r + 32) * kRowBytes + ld_sw * 16),
+                                w_down + (n0 + ld_r + 32) * D + k0, true);
             xe::nv::cp_async_commit();
         };
 

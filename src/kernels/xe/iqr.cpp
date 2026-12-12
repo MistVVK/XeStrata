@@ -870,17 +870,29 @@ struct IqrGemvMadKernel {
                 for (int m = 0; m < MT; ++m) acc[q][m] = 0.0f;
             }
 
+            constexpr bool kSingleBuf = (SG == 16 || B >= 5);
             RawUnit<B, true> cur[kVlanesPerLane];
-            RawUnit<B, true> nxt[kVlanesPerLane];
+            [[maybe_unused]] RawUnit<B, true> nxt[kVlanesPerLane];
+            if constexpr (!kSingleBuf) {
 #pragma unroll
-            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                cur[vl] = fetch_unit<B, true>(c_use.w_u32, c_use.nkb, c_use.run_tiles, rt, static_cast<uint32_t>(wave),
-                                              vlane, static_cast<uint32_t>(wave) < c_use.nkb);
+                for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                    const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                    cur[vl] = fetch_unit<B, true>(c_use.w_u32, c_use.nkb, c_use.run_tiles, rt,
+                                                  static_cast<uint32_t>(wave), vlane,
+                                                  static_cast<uint32_t>(wave) < c_use.nkb);
+                }
             }
 
             for (uint32_t kb = static_cast<uint32_t>(wave); kb < c_use.nkb; kb += static_cast<uint32_t>(KW)) {
-                if (kb + static_cast<uint32_t>(KW) < c_use.nkb) {
+                if constexpr (kSingleBuf) {
+                    // Single-buffered for 128-GRF SG=16 and wider B>=5 units (saves 11-15 regs -> drops B=5 below 64
+                    // regs for 2x SM occupancy on SM80+/89 and eliminates 40-GRF spills on Intel Xe).
+#pragma unroll
+                    for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                        const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                        cur[vl] = fetch_unit<B, true>(c_use.w_u32, c_use.nkb, c_use.run_tiles, rt, kb, vlane, true);
+                    }
+                } else if (kb + static_cast<uint32_t>(KW) < c_use.nkb) {
 #pragma unroll
                     for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                         const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
@@ -961,7 +973,7 @@ struct IqrGemvMadKernel {
                             }
                         }
                     }
-                    cur[vl] = nxt[vl];
+                    if constexpr (!kSingleBuf) cur[vl] = nxt[vl];
                 }
             }
 
@@ -1182,16 +1194,24 @@ struct IqrGemvMadgKernel {
             }
 
             MadgRawUnit<G, KBITS> cur[kVlanesPerLane];
-            MadgRawUnit<G, KBITS> nxt[kVlanesPerLane];
+            [[maybe_unused]] MadgRawUnit<G, KBITS> nxt[kVlanesPerLane];
+            if constexpr (SG != 16) {
 #pragma unroll
-            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                cur[vl] = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave), vlane,
-                                                    static_cast<uint32_t>(wave) < c.nkb);
+                for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                    const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                    cur[vl] = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave),
+                                                        vlane, static_cast<uint32_t>(wave) < c.nkb);
+                }
             }
 
             for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
-                if (kb + static_cast<uint32_t>(KW) < c.nkb) {
+                if constexpr (SG == 16) {
+#pragma unroll
+                    for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                        const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                        cur[vl] = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
+                    }
+                } else if (kb + static_cast<uint32_t>(KW) < c.nkb) {
 #pragma unroll
                     for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                         const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
@@ -1284,7 +1304,7 @@ struct IqrGemvMadgKernel {
                             }
                         }
                     }
-                    cur[vl] = nxt[vl];
+                    if constexpr (SG != 16) cur[vl] = nxt[vl];
                 }
             }
 

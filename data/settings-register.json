@@ -963,12 +963,12 @@
   },
   "HC_DOWN_FUSE": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:3144"
+    "src/kernels/xe/fused_gr.cpp:3147"
    ]
   },
   "HC_ESIMD": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:3080",
+    "src/kernels/xe/fused_gr.cpp:3083",
     "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5226"
    ]
   },
@@ -1258,7 +1258,7 @@
   },
   "IQR_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_mma.cpp:6108"
+    "src/kernels/xe/iqr_mma.cpp:6147"
    ]
   },
   "IQ_GATHER": {

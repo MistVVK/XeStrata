@@ -3916,6 +3916,8 @@ struct IqrNvI8GemmKernel {
                           ((a.c.nkb & 1u) == 0u) && (a.c.scale2 != nullptr);
         const bool bf16_g128_i8 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128)) &&
                                   (a.c.kind == static_cast<uint32_t>(Kind::SignedI8));
+        const bool bf16_g128_tiled = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128)) &&
+                                     (a.c.kind != static_cast<uint32_t>(Kind::SignedI8));
         const uint32_t nkb256 = a.c.nkb >> 1;
         const uint32_t flush_mask = g256 ? 3u : 1u;
         const auto* s1_u8 = static_cast<const uint8_t*>(a.c.scale);
@@ -3999,6 +4001,10 @@ struct IqrNvI8GemmKernel {
                             ws1[nr] = (r1 < a.c.N)
                                           ? dev_f32_from_bf16(s_bf16[static_cast<size_t>(r1) * a.c.nkb + kb])
                                           : 0.0f;
+                        } else if (bf16_g128_tiled) {
+                            const size_t tb0 = (static_cast<size_t>(r0 >> 4) * a.c.nkb + kb) * 16u;
+                            ws0[nr] = (r0 < a.c.N) ? dev_f32_from_bf16(s_bf16[tb0 + (r0 & 15u)]) : 0.0f;
+                            ws1[nr] = (r1 < a.c.N) ? dev_f32_from_bf16(s_bf16[tb0 + (r1 & 15u)]) : 0.0f;
                         } else {
                             ws0[nr] = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
                             ws1[nr] = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
@@ -4056,7 +4062,10 @@ struct IqrNvI8GemmKernel {
         for (int nr = 0; nr < 2; ++nr) {
             const uint32_t r0 = static_cast<uint32_t>(n_base + wn * 32 + nr * 16 + gi);
             const uint32_t r1 = r0 + 8u;
-            if (g256) {
+            if (bf16_g128_i8 || bf16_g128_tiled) {
+                rsc0[nr] = (r0 < a.c.N) ? 1.0f : 0.0f;
+                rsc1[nr] = (r1 < a.c.N) ? 1.0f : 0.0f;
+            } else if (g256) {
                 rsc0[nr] = (r0 < a.c.N) ? dev_f32_from_bf16(static_cast<const uint16_t*>(a.c.scale2)[r0]) : 0.0f;
                 rsc1[nr] = (r1 < a.c.N) ? dev_f32_from_bf16(static_cast<const uint16_t*>(a.c.scale2)[r1]) : 0.0f;
             } else {
@@ -4187,14 +4196,14 @@ struct IqrNvI8Gemm128Kernel {
     static constexpr int BM = 128;
     static constexpr int BN = 128;
     [[maybe_unused]] static constexpr int BK = 64;
-    static constexpr int kStages = 2;
-    static constexpr int kLanes = 512;       // 16 warps: 4 M-warps (32 tok) x 4 N-warps (32 rows)
+    static constexpr int kStages = 3;
+    static constexpr int kLanes = 512;       // 16 warps: 4 M-warps (32 tok) x 4 N-warps (32 rows) -> ~105 regs, 0 spill
     [[maybe_unused]] static constexpr int kSaBytes = BM * BK;  // 8192 B
     [[maybe_unused]] static constexpr int kSbBytes = BN * BK;  // 8192 B
     [[maybe_unused]] static constexpr int kStageBytes = kSaBytes + kSbBytes;  // 16384 B
-    static constexpr int kLocal = kStages * kStageBytes;       // 32768 B (<= 48 KiB default CUDA SMEM)
-    static_assert(kLocal >= BM * BN * 2, "32 KiB SMEM fits 1-pass 128x128 16-bit epilogue");
-    static_assert(kLocal >= (BM / 2) * BN * 4, "32 KiB SMEM fits 2-pass 64x128 FP32 epilogue");
+    static constexpr int kLocal = kStages * kStageBytes;       // 49152 B (exact 48 KiB default CUDA SMEM)
+    static_assert(kLocal >= BM * BN * 2, "48 KiB SMEM fits 1-pass 128x128 16-bit epilogue");
+    static_assert(kLocal >= (BM / 2) * BN * 4, "48 KiB SMEM fits 2-pass 64x128 FP32 epilogue");
     MmaArgs a_in;
     const int8_t* w8_in;
     std::conditional_t<Paired, PairSide, EmptyPair> pr{};
@@ -4223,7 +4232,7 @@ struct IqrNvI8Gemm128Kernel {
         const int n_base = tn * BN;
         auto* base_u8 = a.lm.template get_multi_ptr<sycl::access::decorated::no>().get();
 
-        // 512 threads load 128x64 sA (512 x 16B = 1 cp.async/thr) and 128x64 sB (512 x 16B = 1 cp.async/thr).
+        // 512 threads load 128x64 sA (1 cp.async/thr) and 128x64 sB (1 cp.async/thr) into 3-stage pipeline.
         const int ld_r = lid >> 2;             // 0..127
         const int ld_c16 = lid & 3;            // 0..3
         const int ld_swz = ld_c16 ^ (ld_r & 3);
@@ -4254,17 +4263,22 @@ struct IqrNvI8Gemm128Kernel {
                           ((a.c.nkb & 1u) == 0u) && (a.c.scale2 != nullptr);
         const bool bf16_g128_i8 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128)) &&
                                   (a.c.kind == static_cast<uint32_t>(Kind::SignedI8));
+        const bool bf16_g128_tiled = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128)) &&
+                                     (a.c.kind != static_cast<uint32_t>(Kind::SignedI8));
         const uint32_t nkb256 = a.c.nkb >> 1;
         const uint32_t flush_mask = g256 ? 3u : 1u;
         const auto* s1_u8 = static_cast<const uint8_t*>(a.c.scale);
         const auto* s_bf16 = static_cast<const uint16_t*>(a.c.scale);
 
         issue_stage(0u, 0);
+        if (n_steps > 1u) issue_stage(1u, 1);
+        int stage = 0;
+        int next_stage = 2;
         for (uint32_t step = 0u; step < n_steps; ++step) {
-            const int stage = static_cast<int>(step & 1u);
-            xe::nv::cp_async_wait<0>();
+            if (step + 1u < n_steps) xe::nv::cp_async_wait<1>();
+            else xe::nv::cp_async_wait<0>();
             sycl::group_barrier(grp);
-            if (step + 1u < n_steps) issue_stage(step + 1u, stage ^ 1);
+            if (step + 2u < n_steps) issue_stage(step + 2u, next_stage);
 
             const uint8_t* st = base_u8 + static_cast<size_t>(stage) * kStageBytes;
             const uint8_t* sA = st;
@@ -4334,6 +4348,10 @@ struct IqrNvI8Gemm128Kernel {
                             ws1[nr] = (r1 < a.c.N)
                                           ? dev_f32_from_bf16(s_bf16[static_cast<size_t>(r1) * a.c.nkb + kb])
                                           : 0.0f;
+                        } else if (bf16_g128_tiled) {
+                            const size_t tb0 = (static_cast<size_t>(r0 >> 4) * a.c.nkb + kb) * 16u;
+                            ws0[nr] = (r0 < a.c.N) ? dev_f32_from_bf16(s_bf16[tb0 + (r0 & 15u)]) : 0.0f;
+                            ws1[nr] = (r1 < a.c.N) ? dev_f32_from_bf16(s_bf16[tb0 + (r1 & 15u)]) : 0.0f;
                         } else {
                             ws0[nr] = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
                             ws1[nr] = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
@@ -4358,9 +4376,11 @@ struct IqrNvI8Gemm128Kernel {
                     }
                 }
             }
+            stage = (stage == 2) ? 0 : (stage + 1);
+            next_stage = (next_stage == 2) ? 0 : (next_stage + 1);
         }
 
-        // ---- Coalesced 128-bit SMEM-transposed epilogue (reuses dead 32 KiB sA/sB SMEM) ----
+        // ---- Coalesced 128-bit SMEM-transposed epilogue (reuses dead 48 KiB sA/sB SMEM) ----
         if (a.row_ids != nullptr) {
 #pragma unroll
             for (int nr = 0; nr < 2; ++nr) {
@@ -4389,7 +4409,10 @@ struct IqrNvI8Gemm128Kernel {
         for (int nr = 0; nr < 2; ++nr) {
             const uint32_t r0 = static_cast<uint32_t>(n_base + wn * 32 + nr * 16 + gi);
             const uint32_t r1 = r0 + 8u;
-            if (g256) {
+            if (bf16_g128_i8 || bf16_g128_tiled) {
+                rsc0[nr] = (r0 < a.c.N) ? 1.0f : 0.0f;
+                rsc1[nr] = (r1 < a.c.N) ? 1.0f : 0.0f;
+            } else if (g256) {
                 rsc0[nr] = (r0 < a.c.N) ? dev_f32_from_bf16(static_cast<const uint16_t*>(a.c.scale2)[r0]) : 0.0f;
                 rsc1[nr] = (r1 < a.c.N) ? dev_f32_from_bf16(static_cast<const uint16_t*>(a.c.scale2)[r1]) : 0.0f;
             } else {
@@ -5146,6 +5169,11 @@ struct IqrWmI8GemmKernel {
         const uint32_t n_steps = a.c.nkb * 2u;
         const bool row_only_scale =
             (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32) && a.c.scale2 == nullptr);
+        const bool bf16_g128_i8 = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128)) &&
+                                  (a.c.kind == static_cast<uint32_t>(Kind::SignedI8));
+        const bool bf16_g128_tiled = (a.c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128)) &&
+                                     (a.c.kind != static_cast<uint32_t>(Kind::SignedI8));
+        const auto* s_bf16 = static_cast<const uint16_t*>(a.c.scale);
         u32x4 av, bv0, bv1{};
         load_step_regs(0u, av, bv0, bv1);
         store_step_lds(0, av, bv0, bv1);
@@ -5202,8 +5230,19 @@ struct IqrWmI8GemmKernel {
                         }
                     }
                 } else {
-                    const float ws0 = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
-                    const float ws1 = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
+                    float ws0, ws1;
+                    if (bf16_g128_tiled) {
+                        const size_t tb0 = (static_cast<size_t>(r0 >> 4) * a.c.nkb + kb) * 16u;
+                        const size_t tb1 = (static_cast<size_t>(r1 >> 4) * a.c.nkb + kb) * 16u;
+                        ws0 = (r0 < a.c.N) ? dev_f32_from_bf16(s_bf16[tb0 + (r0 & 15u)]) : 0.0f;
+                        ws1 = (r1 < a.c.N) ? dev_f32_from_bf16(s_bf16[tb1 + (r1 & 15u)]) : 0.0f;
+                    } else if (bf16_g128_i8) {
+                        ws0 = (r0 < a.c.N) ? dev_f32_from_bf16(s_bf16[static_cast<size_t>(r0) * a.c.nkb + kb]) : 0.0f;
+                        ws1 = (r1 < a.c.N) ? dev_f32_from_bf16(s_bf16[static_cast<size_t>(r1) * a.c.nkb + kb]) : 0.0f;
+                    } else {
+                        ws0 = (r0 < a.c.N) ? eval_fold_scale_dyn(a.c, r0, kb) : 0.0f;
+                        ws1 = (r1 < a.c.N) ? eval_fold_scale_dyn(a.c, r1, kb) : 0.0f;
+                    }
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
@@ -6434,8 +6473,8 @@ bool exec_single_mma_choice(sycl::queue& q, void* stream, int backend, const Mma
             else ev = launch_i8_gemm<WmI8Gemm64>(q, a, w8);
         } else {
             const bool aligned16 = ((reinterpret_cast<uintptr_t>(a.xq) | reinterpret_cast<uintptr_t>(w8)) & 15u) == 0u;
-            // Dequanted w8 (b != 8) lives hot in L2 so 2-stage BM=128x128 wins; cold SignedI8 (b == 8) prefers 3-stage BM=64x128.
-            const bool use_m128 = (a.M >= 96) && (b != 8) && aligned16 && nv_i8_128_ok<false>(q);
+            // 3-stage BM=128x128 (256 threads, 48 KiB SMEM) hides DRAM latency for both dequanted w8 and SignedI8.
+            const bool use_m128 = (a.M >= 96) && aligned16 && nv_i8_128_ok<false>(q);
             ev = use_m128 ? launch_i8_gemm<IqrNvI8Gemm128Kernel<false>>(q, a, w8)
                           : launch_i8_gemm<IqrNvI8GemmKernel<false>>(q, a, w8);
         }
@@ -6666,7 +6705,7 @@ bool exec_pair_mma_choice(sycl::queue& q, void* stream, int backend, const MmaAr
             const bool aligned16 = ((reinterpret_cast<uintptr_t>(a0.xq) | reinterpret_cast<uintptr_t>(w8_0) |
                                      reinterpret_cast<uintptr_t>(pr_loc.w8_1)) &
                                     15u) == 0u;
-            const bool use_m128 = (a0.M >= 96) && (b != 8) && aligned16 && nv_i8_128_ok<true>(q);
+            const bool use_m128 = (a0.M >= 96) && aligned16 && nv_i8_128_ok<true>(q);
             ev = use_m128 ? launch_i8_gemm_pair<IqrNvI8Gemm128Kernel<true>>(q, a0, w8_0, pr_loc)
                           : launch_i8_gemm_pair<IqrNvI8GemmKernel<true>>(q, a0, w8_0, pr_loc);
         }
