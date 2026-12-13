@@ -531,7 +531,7 @@
   },
   "DF2_RING_STATS": {
    "reads": [
-    "src/core/dflash2.cpp:1179"
+    "src/core/dflash2.cpp:1215"
    ]
   },
   "DF2_STATIC": {

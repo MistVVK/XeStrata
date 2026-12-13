@@ -631,6 +631,42 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                     }
                 }
             }
+            if (want_subset && int4_mode != 0 && !iq_w->form.rotated) {
+                auto sub = std::make_shared<DraftSubset>();
+                std::string sub_err;
+                if (sub->load_ids(vocab_file, iq_w->rows, "xestrata dflash2", sub_err) && sub->size() > 0 &&
+                    sub->size() < iq_w->rows &&
+                    (sub->size() + strata::kernels::kDf2TopBlocks - 1) / strata::kernels::kDf2TopBlocks <= 4096) {
+                    auto h4 = std::make_unique<DraftHeadInt4>();
+                    std::string int4_err;
+                    if (h4->build_from_iqr(*iq_w, sub->ids().data(), sub->size(), cs_, int4_err)) {
+                        auto full_probe = [this, probe_m](float* out, void* st) {
+                            for (int r = 0; r < probe_m; r += 8) {
+                                head_fn_(nullptr, nullptr, fn_ + (size_t) (r + 1) * N_, std::min(8, probe_m - r),
+                                         out + (size_t) r * (size_t) n_dvocab_, st);
+                            }
+                        };
+                        if (strata::gpu::memset_async(fn_ + N_, 0, (size_t) probe_m * (size_t) N_ * sizeof(float),
+                                                      cs_) &&
+                            strata::gpu::stream_sync(cs_) &&
+                            h4->choose(fn_ + N_, probe_m, full_probe, logits_, cs_, "xestrata dflash2", false, 0)) {
+                            head_int4_ = std::move(h4);
+                            subset_ = std::move(sub);
+                            dvocab_ = subset_->ids_device();
+                            n_dvocab_ = subset_->size();
+                            vram_ += head_int4_->bytes() + subset_->bytes();
+                            std::fprintf(stderr,
+                                         "xestrata dflash2: %lld-token INT4-G16 IQR subset draft head (%.1f MiB, "
+                                         "full %.2f ms), drafter %.0f MiB of VRAM\n",
+                                         (long long) n_dvocab_, (double) head_int4_->bytes() / 1048576.0,
+                                         full_head_ms, (double) vram_ / 1048576.0);
+                            return true;
+                        }
+                    } else {
+                        std::fprintf(stderr, "xestrata dflash2: INT4-G16 IQR subset skipped (%s)\n", int4_err.c_str());
+                    }
+                }
+            }
             if (want_subset) {
                 std::vector<int32_t> sub_ids;
                 std::vector<uint8_t> seen((size_t) std::max(0, iq_w->rows), 0);
