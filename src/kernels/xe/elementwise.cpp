@@ -236,9 +236,9 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
         const MappedCopy c = a.c[it.get_group(0)];
         const int64_t i0 = (int64_t) it.get_global_id(1), st = (int64_t) it.get_global_range(1);
         if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15) == 0 && ((uintptr_t) c.src & 15) == 0) {
-            const volatile sycl::uint4* s = static_cast<const volatile sycl::uint4*>(c.src);
-            sycl::uint4* d = static_cast<sycl::uint4*>(c.dst);
-            for (int64_t i = i0; i < c.words / 4; i += st) d[i] = const_cast<const sycl::uint4*>(s)[i];
+            const volatile i32x4* s = static_cast<const volatile i32x4*>(c.src);
+            auto* d = static_cast<i32x4*>(c.dst);
+            for (int64_t i = i0; i < c.words / 4; i += st) d[i] = s[i];
         } else {
             const volatile int32_t* s = static_cast<const volatile int32_t*>(c.src);
             int32_t* d = static_cast<int32_t*>(c.dst);
