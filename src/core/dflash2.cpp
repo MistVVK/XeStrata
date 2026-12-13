@@ -630,7 +630,8 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                                     xq_ + (((size_t) capacity_rows_ * (size_t) N_ + 255u) & ~(size_t) 255u));
                                 strata::kernels::iqr::had_quant_act_v2_i8(xf, N_, n, N_, 0, nullptr, nullptr, xq_iqr,
                                                                           xs_iqr, s);
-                                strata::kernels::iqr::gemm(sub_w, xq_iqr, xs_iqr, n, y, sub_w.rows, s);
+                                strata::kernels::iqr::gemm(sub_w, xq_iqr, xs_iqr, n, y, sub_w.rows, s, false,
+                                                           capacity_rows_);
                             } else {
                                 strata::kernels::iqr::logits_i8(sub_w, xf, N_, n, y, sub_w.rows, s);
                             }
@@ -663,7 +664,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                 float* xs_iqr = reinterpret_cast<float*>(
                     xq_ + (((size_t) capacity_rows_ * (size_t) N_ + 255u) & ~(size_t) 255u));
                 strata::kernels::iqr::had_quant_act_v2_i8(xf, N_, n, N_, 0, nullptr, nullptr, xq_iqr, xs_iqr, s);
-                strata::kernels::iqr::gemm(*iq_w, xq_iqr, xs_iqr, n, y, iq_w->rows, s);
+                strata::kernels::iqr::gemm(*iq_w, xq_iqr, xs_iqr, n, y, iq_w->rows, s, false, capacity_rows_);
             } else {
                 strata::kernels::iqr::logits_i8(*iq_w, xf, N_, n, y, iq_w->rows, s);
             }

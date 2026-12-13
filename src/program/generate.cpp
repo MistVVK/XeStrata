@@ -20448,6 +20448,10 @@ int main(int argc, char** argv) {
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                         mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,
                         (double) mtp.vram_bytes() / 1048576.0);
+        if (df2_loaded && !dfly2_mode && df2.rounds > 0)
+            std::printf("%-24s %.3f ms/round drafting (%lld rounds), context %.1f ms, %.0f MiB of VRAM\n", "dflash2",
+                        df2.ms_draft / (double) df2.rounds, (long long) df2.rounds, df2.ms_ctx,
+                        (double) df2.vram_bytes() / 1048576.0);
     }
 
     if (dump != nullptr && std::fclose(dump) != 0) {
