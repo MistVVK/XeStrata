@@ -335,7 +335,7 @@ sycl::event df2_attention_v2(sycl::queue& qu, const float* q, const float* kring
             const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
             float* const pbase = part + (((size_t) chunk * KvHeads + kvh) * (size_t) QPerKv + (size_t) qi_base + (size_t) qg * 4) * 130;
             if (k_begin >= nkeys) {
-                for (int i = tid; i < 4 * 130; i += 256) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
+                for (int i = lane; i < 4 * 130; i += WARP) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
                 return;
             }
             const float scale = sycl::rsqrt((float) HD);

@@ -483,7 +483,7 @@
   },
   "DF2_ATTN_256": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:850"
+    "src/kernels/xe/dflash2.cpp:852"
    ]
   },
   "DF2_BLOCK_LOG": {
@@ -494,12 +494,12 @@
   },
   "DF2_GEMM_MMA": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:2085"
+    "src/kernels/xe/dflash2.cpp:2087"
    ]
   },
   "DF2_GEMM_PAIR16": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:2078"
+    "src/kernels/xe/dflash2.cpp:2080"
    ]
   },
   "DF2_HEAD": {
@@ -2097,7 +2097,7 @@
   },
   "NO_XMX": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:535",
+    "src/kernels/xe/dflash2.cpp:537",
     "src/kernels/xe/matrix_report.cpp:32",
     "src/kernels/xe/qsa_decode_attn.cpp:374",
     "src/kernels/xe/shead.cpp:50"
