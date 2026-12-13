@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/kernels/verify_kernels.hpp - plan v0.3 P6: kernels for the speculative VERIFY window, where T
@@ -19,6 +20,7 @@
 
 #include "strata/kernels/window_limits.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -52,6 +54,9 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// The same with F32 weights (a model whose alpha/beta are not BF16: the plain engine widens them to F32 as it loads).
 void gdn_ab_multi(const float* x, const float* w_alpha, const float* w_beta, const float* dt, const float* ssm_a,
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+/// Same as gdn_ab_multi for Q8_0 row-split (`kNativeQ8Rows`) weights (n_embd multiple of 32).
+void gdn_ab_multi(const float* x, const uint8_t* w_alpha, const uint8_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// Fused single-token gdn_conv_l2_multi (t_begin=0, commit=true) + gdn_ab_multi (BF16 weights) in one launch.
 void gdn_conv_l2_and_ab_t1(float* history, const float* qkv, const float* conv_w, float* h, int channels,

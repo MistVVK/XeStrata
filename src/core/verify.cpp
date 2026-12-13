@@ -1259,7 +1259,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             const int64_t HD_PLE = g.hc_dim();
             if (batched) {
                 try {
-                    if (pw.key_bf16 != nullptr) {
+                    if (pw.key_q8 != nullptr && (N % 128) == 0) {
+                        q8_rows_gemv_fp32_multi(ple_ + tb * N, N, pw.key_q8, ple_key_ + (size_t) tb * HD_PLE,
+                                                HD_PLE, N, HD_PLE, n, cs);
+                    } else if (pw.key_bf16 != nullptr) {
                         bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * HD_PLE,
                                                   HD_PLE, N, HD_PLE, n, cs);
                     } else {
@@ -1267,7 +1270,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * HD_PLE,
                                     (int) N, (int) HD_PLE, n, cs);
                     }
-                    bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
+                    if (pw.value_q8 != nullptr && (N % 128) == 0)
+                        q8_rows_gemv_fp32_multi(ple_ + tb * N, N, pw.value_q8, ple_val_ + tb * N, N, N, N, n, cs);
+                    else
+                        bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE batch: ") + e.what();
                     return false;
@@ -1377,9 +1383,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (!mixed_q8 && (!wqkv->iq || !wg->iq)) quantize_q8_1(xm, xq_, (int) N, n, Q81Rule::Decode, cs);
                 if (br) {   // a/b and z beside q/k/v and the conv: they read only this layer's input (xm, xq_)
                     if (!fork(0)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
-                    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                                 (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
-                                 (int) HV, n, df_side_[0]);
+                    if (wa->bf16_q8 != nullptr && wb->bf16_q8 != nullptr)
+                        gdn_ab_multi(xm, (const uint8_t*) wa->bf16_q8, (const uint8_t*) wb->bf16_q8,
+                                     (const float*) wdt->data, (const float*) wsa->data, gate + (size_t) tb * HV,
+                                     beta + (size_t) tb * HV, (int) N, (int) HV, n, df_side_[0]);
+                    else
+                        gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                     (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
+                                     (int) HV, n, df_side_[0]);
                     if (!fork(1)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
@@ -1418,7 +1429,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data, hb + (size_t) first * C,
                                           (int) C, (int) (2 * HK), EPS, t - first, cs, 0);
                     }
-                } else if (!br && !has_ab_l && n == 1 && tb == 0 && self_commit) {
+                } else if (!br && !has_ab_l && n == 1 && tb == 0 && self_commit &&
+                           (wa->bf16_q8 == nullptr || wb->bf16_q8 == nullptr)) {
                     gdn_conv_l2_and_ab_t1(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, xm,
                                           (const uint16_t*) wa->data, (const uint16_t*) wb->data,
                                           (const float*) wdt->data, (const float*) wsa->data, gate, beta, (int) N,
@@ -1445,6 +1457,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                            (const float*) wdt->data, (const float*) wsa->data,
                                                            gate + (size_t) tb * HV, beta + (size_t) tb * HV, n,
                                                            (int) HV, cs);
+                    } else if (!ab_done && wa->bf16_q8 != nullptr && wb->bf16_q8 != nullptr) {
+                        gdn_ab_multi(xm, (const uint8_t*) wa->bf16_q8, (const uint8_t*) wb->bf16_q8,
+                                     (const float*) wdt->data, (const float*) wsa->data, gate + (size_t) tb * HV,
+                                     beta + (size_t) tb * HV, (int) N, (int) HV, n, cs);
                     } else if (!ab_done)
                         gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                      (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
@@ -1631,8 +1647,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     else if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);
                     if (!qsa_below_bound_) {
                         if (!fork(1)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
-                                                  qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1]);
+                        if (wiq->bf16_q8 != nullptr && (N % 128) == 0)
+                            q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) wiq->bf16_q8,
+                                                    qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1]);
+                        else
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
+                                                      qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1]);
                         norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ,
                                      df_side_[1]);
                     }
@@ -1644,7 +1664,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (qb) {
                     bool wik_done = false;
                     if (n == 1 && !qbr && !qsa_below_bound_ && wiq != nullptr && wiq->data != nullptr &&
-                        wik != nullptr && wik->data != nullptr) {
+                        wiq->bf16_q8 == nullptr && wik != nullptr && wik->data != nullptr && wik->bf16_q8 == nullptr) {
                         if (want_wk_hq &&
                             bf16_gemv_fp32_mmvf_t1_hadquant_v2(
                                 xm, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, N, IQ * ID,
@@ -1659,7 +1679,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                 IQ * ID, n, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, cs, ID);
                             wik_done = wiq_done;
                         }
-                    } else if (want_wk_hq && wik != nullptr && wik->data != nullptr &&
+                    } else if (want_wk_hq && wik != nullptr && wik->data != nullptr && wik->bf16_q8 == nullptr &&
                                bf16_gemv_fp32_mmvf_t1_hadquant_v2(
                                    xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, nullptr, nullptr, 0,
                                    wk->iq->form.fwht_block, wk->iq->xform_smooth_inv, wk->iq->xform_sign, wk->iq_xq,
@@ -1667,9 +1687,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         wik_done = true;
                         wk_xq_ready = true;
                     }
-                    if (!wik_done)
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID,
-                                                  ID, N, ID, n, cs);
+                    if (!wik_done) {
+                        if (wik->bf16_q8 != nullptr && (N % 128) == 0)
+                            q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) wik->bf16_q8, idx_raw + tb * ID,
+                                                    ID, N, ID, n, cs);
+                        else
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID,
+                                                      ID, N, ID, n, cs);
+                    }
                 } else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
@@ -1841,9 +1866,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (qbr) {
                     // the query side runs on the branches
                 } else if (qb) {
-                    if (!qsa_below_bound_ && !wiq_done)
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
-                                                  qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs);
+                    if (!qsa_below_bound_ && !wiq_done) {
+                        if (wiq->bf16_q8 != nullptr && (N % 128) == 0)
+                            q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) wiq->bf16_q8,
+                                                    qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs);
+                        else
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
+                                                      qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs);
+                    }
                     bool q_prep_done = false;
                     if (st.kv_i4r != 0 && native_norm_rope_usable((int) HD, (int) s.n_rot) &&
                         (qsa_below_bound_ || native_norm_rope_usable((int) ID, (int) s.n_rot))) {
@@ -2100,7 +2130,19 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 // the shared expert's scalar gate as one more work-group of the router's launch (upstream b08cf3e1)
                 const WeightRef* w_sg = v.get("ffn_gate_inp_shexp.weight");
                 bool router_done = false;
-                if (n == 1 && mlp_v2_ref != nullptr) {
+                if (w_router->bf16_q8 != nullptr && (N % 128) == 0) {
+                    if (lfuse_gate && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32) {
+                        q8_rows_gemv_fp32_multi_aux(mixed_ + tb * N, N, (const uint8_t*) w_router->bf16_q8,
+                                                    logits_ + tb * NE, NE, N, NE, n, (const uint16_t*) w_sg->data,
+                                                    sh_g_ + tb, 1, cs);
+                        g_ready = true;
+                    } else {
+                        q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) w_router->bf16_q8,
+                                                logits_ + tb * NE, NE, N, NE, n, cs);
+                    }
+                    router_done = true;
+                }
+                if (!router_done && n == 1 && mlp_v2_ref != nullptr) {
                     const int64_t ngrp = N / strata::kernels::iqr::kBlockK;
                     int8_t* xq_dst = iqr_moe_xq_ + (size_t) tb * (size_t) N;
                     float* xs_dst = iqr_moe_xs_ + (size_t) tb * (size_t) ngrp;

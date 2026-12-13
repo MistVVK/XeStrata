@@ -496,7 +496,7 @@ struct MmvfT1VecAuxHadQuantV2Kernel {
                 const float inv = (sx == 0.0f) ? 0.0f : (1.0f / sx);
                 const int g = blk * kGrps + sg_i;
                 if (lane == 0) xs_out[g] = (sx == 0.0f) ? 0.0f : sx;
-                int8_t* qr = xq_out + bbase + sg_i * kBlockK;
+                int8_t* qr = xq_out + bbase + static_cast<ptrdiff_t>(sg_i) * kBlockK;
 #pragma unroll
                 for (int j = 0; j < kNvGrp; ++j) {
                     qr[j * SG + lane] = (sx == 0.0f) ? int8_t{0} : mmvf_quant_i8(v[sg_i * kNvGrp + j] * inv);
@@ -1941,6 +1941,176 @@ void f32_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const float* w, float
         case 224: launch_mmvf<224, 8>(q, x, ldx, w, y, ldy, ni, n_out, n_tok); break;
         default: launch_mmvf<256, 8>(q, x, ldx, w, y, ldy, ni, n_out, n_tok); break;
     }
+    if (!stream) core::Runtime::get().finish(q);
+}
+
+namespace {
+
+template <int NT, int RPW, bool HAS_AUX>
+sycl::event launch_q8_rows_gemv(sycl::queue& q, const float* x, int64_t ldx, const uint8_t* w_q8, float* y,
+                                int64_t ldy, int n_in, int64_t n_out, const uint16_t* w_aux, float* y_aux,
+                                int64_t ldy_aux, const int32_t* skip_a, const int32_t* skip_b) {
+    constexpr int WG = 128;
+    constexpr int WARPS = WG / WARP;
+    constexpr int RPG = WARPS * RPW;
+    const size_t row_bytes = (size_t) n_in + (size_t) (n_in / 32) * 2;
+    const size_t n_main_wg = (size_t) ((n_out + RPG - 1) / RPG);
+    const size_t n_wg = n_main_wg + (HAS_AUX ? 1u : 0u);
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(n_wg * WG, WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(WARP)]] {
+            if (skip_a != nullptr && *skip_a <= *skip_b) return;
+            const sycl::sub_group sg = it.get_sub_group();
+            const int wg = (int) it.get_group(0);
+            const int wid = (int) sg.get_group_linear_id();
+            const int lane = (int) sg.get_local_linear_id();
+            if constexpr (HAS_AUX) {
+                if ((size_t) wg == n_main_wg) {
+                    if (wid != 0) return;
+                    float acc[NT];
+#pragma unroll
+                    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+                    for (int k0 = 0; k0 < n_in; k0 += 128) {
+                        const uint32_t* wp = reinterpret_cast<const uint32_t*>(w_aux + k0);
+                        const uint32_t u0 = wp[(size_t) lane * 2], u1 = wp[(size_t) lane * 2 + 1];
+                        const float w0 = sycl::bit_cast<float>(u0 << 16u);
+                        const float w1 = sycl::bit_cast<float>(u0 & 0xffff0000u);
+                        const float w2 = sycl::bit_cast<float>(u1 << 16u);
+                        const float w3 = sycl::bit_cast<float>(u1 & 0xffff0000u);
+#pragma unroll
+                        for (int k = 0; k < NT; ++k) {
+                            const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(
+                                x + (size_t) k * (size_t) ldx + (size_t) k0 + (size_t) lane * 4);
+                            float a = acc[k];
+                            a = sycl::fma(w0, xv.x(), a);
+                            a = sycl::fma(w1, xv.y(), a);
+                            a = sycl::fma(w2, xv.z(), a);
+                            a = sycl::fma(w3, xv.w(), a);
+                            acc[k] = a;
+                        }
+                    }
+#pragma unroll
+                    for (int k = 0; k < NT; ++k) {
+                        const float s = warp_sum(sg, acc[k]);
+                        if (lane == 0) y_aux[(size_t) k * (size_t) ldy_aux] = s;
+                    }
+                    return;
+                }
+            }
+            const int64_t r0 = (int64_t) wg * RPG + (int64_t) wid * RPW;
+            if (r0 >= n_out) return;
+            float acc[RPW][NT];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+            for (int k0 = 0; k0 < n_in; k0 += 128) {
+                sycl::float4 xv[NT];
+#pragma unroll
+                for (int k = 0; k < NT; ++k)
+                    xv[k] = *reinterpret_cast<const sycl::float4*>(
+                        x + (size_t) k * (size_t) ldx + (size_t) k0 + (size_t) lane * 4);
+                const int blk = (k0 / 32) + (lane / 8);
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const int64_t row = r0 + r;
+                    if (row >= n_out) break;
+                    const uint8_t* rp = w_q8 + (size_t) row * row_bytes;
+                    const uint32_t qv = reinterpret_cast<const uint32_t*>(rp + k0)[lane];
+                    const uint16_t db = reinterpret_cast<const uint16_t*>(rp + n_in)[blk];
+                    const float sc = (float) sycl::bit_cast<sycl::half>(db);
+                    const float w0 = (float) (int8_t) (qv & 255u);
+                    const float w1 = (float) (int8_t) ((qv >> 8u) & 255u);
+                    const float w2 = (float) (int8_t) ((qv >> 16u) & 255u);
+                    const float w3 = (float) (int8_t) (qv >> 24u);
+#pragma unroll
+                    for (int k = 0; k < NT; ++k) {
+                        float d4 = w0 * xv[k].x();
+                        d4 = sycl::fma(w1, xv[k].y(), d4);
+                        d4 = sycl::fma(w2, xv[k].z(), d4);
+                        d4 = sycl::fma(w3, xv[k].w(), d4);
+                        acc[r][k] = sycl::fma(sc, d4, acc[r][k]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const int64_t row = r0 + r;
+                if (row >= n_out) break;
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    const float s = warp_sum(sg, acc[r][k]);
+                    if (lane == 0) y[(size_t) k * (size_t) ldy + (size_t) row] = s;
+                }
+            }
+        });
+    });
+}
+
+template <bool HAS_AUX>
+void dispatch_q8_rows_gemv(sycl::queue& q, const float* x, int64_t ldx, const uint8_t* w_q8, float* y, int64_t ldy,
+                           int n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                           const int32_t* skip_a, const int32_t* skip_b) {
+    const bool use_rpw2 = n_out >= 256;
+    auto go = [&]<int NT>() {
+        if (use_rpw2)
+            launch_q8_rows_gemv<NT, 2, HAS_AUX>(q, x, ldx, w_q8, y, ldy, n_in, n_out, w_aux, y_aux, ldy_aux, skip_a,
+                                                skip_b);
+        else
+            launch_q8_rows_gemv<NT, 1, HAS_AUX>(q, x, ldx, w_q8, y, ldy, n_in, n_out, w_aux, y_aux, ldy_aux, skip_a,
+                                                skip_b);
+    };
+    switch (n_tok) {
+        case 1: go.template operator()<1>(); break;
+        case 2: go.template operator()<2>(); break;
+        case 3: go.template operator()<3>(); break;
+        case 4: go.template operator()<4>(); break;
+        case 5: go.template operator()<5>(); break;
+        case 6: go.template operator()<6>(); break;
+        case 7: go.template operator()<7>(); break;
+        default: go.template operator()<8>(); break;
+    }
+}
+
+}  // namespace
+
+void q8_rows_gemv_fp32_multi(const float* x, int64_t ldx, const uint8_t* w_q8, float* y, int64_t ldy, int64_t n_in,
+                             int64_t n_out, int n_tok, void* stream, const int32_t* skip_a, const int32_t* skip_b) {
+    if (n_tok > kVerifyNarrowT && n_tok <= kWindowMaxT) {
+        q8_rows_gemv_fp32_multi(x, ldx, w_q8, y, ldy, n_in, n_out, kVerifyNarrowT, stream, skip_a, skip_b);
+        q8_rows_gemv_fp32_multi(x + (size_t) kVerifyNarrowT * (size_t) ldx, ldx, w_q8,
+                                y + (size_t) kVerifyNarrowT * (size_t) ldy, ldy, n_in, n_out, n_tok - kVerifyNarrowT,
+                                stream, skip_a, skip_b);
+        return;
+    }
+    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in % 128) != 0 || n_in > std::numeric_limits<int>::max() ||
+        n_out <= 0 || n_out > std::numeric_limits<int>::max() || (ldx % 4) != 0 || x == nullptr || w_q8 == nullptr ||
+        y == nullptr || (skip_a == nullptr) != (skip_b == nullptr))
+        throw std::invalid_argument("q8_rows_gemv_fp32_multi: invalid arguments");
+    auto& q = queue_for(stream);
+    dispatch_q8_rows_gemv<false>(q, x, ldx, w_q8, y, ldy, (int) n_in, n_out, n_tok, nullptr, nullptr, 0, skip_a,
+                                 skip_b);
+    if (!stream) core::Runtime::get().finish(q);
+}
+
+void q8_rows_gemv_fp32_multi_aux(const float* x, int64_t ldx, const uint8_t* w_q8, float* y, int64_t ldy, int64_t n_in,
+                                 int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                 void* stream) {
+    if (n_tok > kVerifyNarrowT && n_tok <= kWindowMaxT) {
+        q8_rows_gemv_fp32_multi_aux(x, ldx, w_q8, y, ldy, n_in, n_out, kVerifyNarrowT, w_aux, y_aux, ldy_aux, stream);
+        q8_rows_gemv_fp32_multi_aux(x + (size_t) kVerifyNarrowT * (size_t) ldx, ldx, w_q8,
+                                    y + (size_t) kVerifyNarrowT * (size_t) ldy, ldy, n_in, n_out,
+                                    n_tok - kVerifyNarrowT, w_aux, y_aux + (size_t) kVerifyNarrowT * (size_t) ldy_aux,
+                                    ldy_aux, stream);
+        return;
+    }
+    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in % 128) != 0 || n_in > std::numeric_limits<int>::max() ||
+        n_out <= 0 || n_out > std::numeric_limits<int>::max() || (ldx % 4) != 0 || x == nullptr || w_q8 == nullptr ||
+        y == nullptr || w_aux == nullptr || y_aux == nullptr)
+        throw std::invalid_argument("q8_rows_gemv_fp32_multi_aux: invalid arguments");
+    auto& q = queue_for(stream);
+    dispatch_q8_rows_gemv<true>(q, x, ldx, w_q8, y, ldy, (int) n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, nullptr,
+                                nullptr);
     if (!stream) core::Runtime::get().finish(q);
 }
 

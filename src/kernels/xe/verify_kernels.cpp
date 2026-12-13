@@ -225,7 +225,8 @@ sycl::event gdn_ab_launch(sycl::queue& q, const float* x, const WT* w_alpha, con
             const int lane = (int) sg.get_local_linear_id();
             const bool is_beta = row >= h_v;
             const int r = is_beta ? row - h_v : row;
-            const WT* wr = (is_beta ? w_beta : w_alpha) + (size_t) r * n;
+            const size_t q8_stride = std::is_same_v<WT, uint8_t> ? ((size_t) n + (size_t) (n / 32) * 2) : (size_t) n;
+            const WT* wr = (is_beta ? w_beta : w_alpha) + (size_t) r * q8_stride;
             auto lo = [](uint32_t u) { return sycl::bit_cast<float>(u << 16); };
             auto hi = [](uint32_t u) { return sycl::bit_cast<float>(u & 0xffff0000u); };
             float acc[MAX_T];
@@ -238,6 +239,19 @@ sycl::event gdn_ab_launch(sycl::queue& q, const float* x, const WT* w_alpha, con
                     const sycl::float4 a4 = wp[0], b4 = wp[1];
                     w0 = a4.x(); w1 = a4.y(); w2 = a4.z(); w3 = a4.w();
                     w4 = b4.x(); w5 = b4.y(); w6 = b4.z(); w7 = b4.w();
+                } else if constexpr (std::is_same_v<WT, uint8_t>) {   // Q8_0 row-split weights
+                    const sycl::uint2 q2 = *reinterpret_cast<const sycl::uint2*>(wr + (size_t) j * 8);
+                    const uint16_t db = reinterpret_cast<const uint16_t*>(wr + n)[j / 4];
+                    const float sc = (float) sycl::bit_cast<sycl::half>(db);
+                    const uint32_t qx = q2.x(), qy = q2.y();
+                    w0 = sc * (float) (int8_t) (qx & 255u);
+                    w1 = sc * (float) (int8_t) ((qx >> 8u) & 255u);
+                    w2 = sc * (float) (int8_t) ((qx >> 16u) & 255u);
+                    w3 = sc * (float) (int8_t) (qx >> 24u);
+                    w4 = sc * (float) (int8_t) (qy & 255u);
+                    w5 = sc * (float) (int8_t) ((qy >> 8u) & 255u);
+                    w6 = sc * (float) (int8_t) ((qy >> 16u) & 255u);
+                    w7 = sc * (float) (int8_t) (qy >> 24u);
                 } else {
                     const auto u = *reinterpret_cast<const sycl::uint4*>(reinterpret_cast<const uint32_t*>(wr) + (size_t) j * 4);
                     w0 = lo(u.x()); w1 = hi(u.x()); w2 = lo(u.y()); w3 = hi(u.y());
@@ -320,6 +334,12 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void gdn_ab_multi(const float* x, const float* w_alpha, const float* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+    gdn_ab_run(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, stream);
+}
+
+void gdn_ab_multi(const float* x, const uint8_t* w_alpha, const uint8_t* w_beta, const float* dt, const float* ssm_a,
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+    if (n_embd % 32 != 0) fail("gdn_ab_multi(q8): n_embd must be a multiple of 32");
     gdn_ab_run(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, stream);
 }
 

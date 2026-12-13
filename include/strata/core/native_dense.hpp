@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2026 hiruhiru2005
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -118,12 +119,15 @@ public:
     };
 
 private:
+    void quantize_bf16_q8(WeightTable& table);
     std::vector<Block> blocks_;            ///< the projections'
     std::vector<Block> hc_blocks_;         ///< the Q8_0 hyper-connection copies'
+    std::vector<Block> bf16_q8_blocks_;    ///< Q8_0 decode copies of remaining BF16 dense weights
     std::vector<void*> host_;              ///< the pinned copies of moved blocks
     size_t count_ = 0;
     std::vector<WeightRef*> hc_q8_refs_;   ///< the rows with a Q8_0 copy
     uint64_t hc_q8_bytes_ = 0;
+    uint64_t bf16_q8_bytes_ = 0;
     bool hc_q8_host_ = false;
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;

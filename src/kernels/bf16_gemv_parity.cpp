@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/bf16_gemv_parity.cpp - P2.S5's test for the BF16 GEMV (bf16_gemv_fp32_mmvf: BF16 weights, FP32
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -208,6 +210,82 @@ int main(int argc, char** argv) {
             const double r = rel_l1(o, nw);
             std::printf("  %-34s old vs mmvf+bias: rel %.2e, max %.2e (of %.2e)\n", s.what, r, mx, den);
             if (!(r <= 1e-5)) { std::printf("    *** over 1e-5 ***\n"); ++bad; }
+        }
+    }
+
+    // ---- 4. Q8_0 row-split multi-row GEMV (`q8_rows_gemv_fp32_multi` and `_aux`) against FP32 reference.
+    {
+        constexpr int64_t K = 2560, N1 = 512;
+        std::mt19937 rng(4244);  // NOLINT(bugprone-random-generator-seed): reproducible parity fixture
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        auto make_q8_rows = [&](int64_t rows, std::vector<uint8_t>& q8, std::vector<float>& dq) {
+            const size_t row_bytes = (size_t) K + (size_t) (K / 32) * 2;
+            q8.assign((size_t) rows * row_bytes, 0);
+            dq.resize((size_t) rows * (size_t) K);
+            for (int64_t r = 0; r < rows; ++r) {
+                uint8_t* dst = q8.data() + (size_t) r * row_bytes;
+                for (int64_t b = 0; b < K / 32; ++b) {
+                    float vals[32], amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        vals[j] = nd(rng);
+                        amax = std::max(amax, std::fabs(vals[j]));
+                    }
+                    const float d = amax / 127.0f;
+                    const sycl::half hscale(d);
+                    uint16_t hbits = 0;
+                    std::memcpy(&hbits, &hscale, 2);
+                    const float ds = (float) hscale;
+                    const float inv = ds != 0.0f ? 1.0f / ds : 0.0f;
+                    std::memcpy(dst + (size_t) K + (size_t) b * 2, &hbits, 2);
+                    for (int j = 0; j < 32; ++j) {
+                        int qv = (int) std::round(vals[j] * inv);
+                        qv = std::max(-127, std::min(127, qv));
+                        dst[(size_t) b * 32 + (size_t) j] = (uint8_t) (int8_t) qv;
+                        dq[(size_t) r * (size_t) K + (size_t) b * 32 + (size_t) j] = ds * (float) qv;
+                    }
+                }
+            }
+        };
+        std::vector<uint8_t> w1_q8;
+        std::vector<float> w1_dq, waux_f((size_t) K);
+        std::vector<uint16_t> waux_bf16((size_t) K);
+        make_q8_rows(N1, w1_q8, w1_dq);
+        for (int64_t c = 0; c < K; ++c) {
+            const float v = nd(rng);
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            waux_bf16[(size_t) c] = (uint16_t) (u >> 16u);
+            u &= 0xffff0000u;
+            std::memcpy(&waux_f[(size_t) c], &u, 4);
+        }
+        strata::parity::Device dev;
+        const uint8_t* dw1 = dev.upload(w1_q8);
+        const uint16_t* dwaux = dev.upload(waux_bf16);
+        for (int n_tok : {1, 4, 8}) {
+            std::vector<float> x((size_t) n_tok * (size_t) K);
+            for (float& v : x) v = nd(rng);
+            const float* dx = dev.upload(x);
+            float* dy1 = dev.alloc<float>((size_t) n_tok * (size_t) N1);
+            float* dyaux = dev.alloc<float>((size_t) n_tok);
+            strata::kernels::q8_rows_gemv_fp32_multi_aux(dx, K, dw1, dy1, N1, K, N1, n_tok, dwaux, dyaux, 1, nullptr);
+            std::vector<float> got1((size_t) n_tok * (size_t) N1), got_aux((size_t) n_tok);
+            strata::parity::copy_out(got1.data(), dy1, got1.size());
+            strata::parity::copy_out(got_aux.data(), dyaux, got_aux.size());
+            std::vector<float> ref1(got1.size()), ref_aux((size_t) n_tok);
+            for (int t = 0; t < n_tok; ++t) {
+                for (int64_t r = 0; r < N1; ++r) {
+                    double acc = 0.0;
+                    for (int64_t c = 0; c < K; ++c)
+                        acc += (double) w1_dq[(size_t) r * K + c] * (double) x[(size_t) t * K + c];
+                    ref1[(size_t) t * N1 + r] = (float) acc;
+                }
+                double aacc = 0.0;
+                for (int64_t c = 0; c < K; ++c) aacc += (double) waux_f[(size_t) c] * (double) x[(size_t) t * K + c];
+                ref_aux[(size_t) t] = (float) aacc;
+            }
+            const double r1 = rel_l1(ref1, got1), r2 = rel_l1(ref_aux, got_aux);
+            std::printf("  q8_rows_multi_aux T=%d             rel1 %.2e, rel_aux %.2e\n", n_tok, r1, r2);
+            if (!(r1 <= 1e-5 && r2 <= 1e-5)) { std::printf("    *** q8_rows_multi_aux over 1e-5 ***\n"); ++bad; }
         }
     }
 

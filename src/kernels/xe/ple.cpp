@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/ple.cpp - the Xe port of Strata's src/kernels/cuda/ple.cu: the PLE block's GPU half (see ple.hpp).
@@ -278,6 +279,8 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     // pack's S2 key, which no GGUF form of the weight came with, its Q8_0 product
     if (w.pre_key != nullptr) {
         q.memcpy(d_key, w.pre_key, (size_t) hc_dim * sizeof(float));
+    } else if (w.key_q8 != nullptr && (n_embd % 128) == 0) {
+        q8_rows_gemv_fp32_multi(emb, n_embd, w.key_q8, d_key, hc_dim, n_embd, hc_dim, 1, st);
     } else if (w.key_bf16 != nullptr) {
         bf16_gemv_fp32_mmvf(emb, w.key_bf16, d_key, n_embd, hc_dim, st);
     } else if (native_key) {
@@ -287,8 +290,10 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         quantize_q8_0(emb, d_act, n_embd, st);
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
     }
-    // ---- value = ple_value @ emb (BF16 weights, FP32 activations: pinned CUDA MMVF)
+    // ---- value = ple_value @ emb (Q8_0 or BF16 weights, FP32 activations)
     if (w.pre_value != nullptr) q.memcpy(d_value, w.pre_value, (size_t) n_embd * sizeof(float));
+    else if (w.value_q8 != nullptr && (n_embd % 128) == 0)
+        q8_rows_gemv_fp32_multi(emb, n_embd, w.value_q8, d_value, n_embd, n_embd, n_embd, 1, st);
     else bf16_gemv_fp32_mmvf(emb, w.value_bf16, d_value, n_embd, n_embd, st);
 
     // ---- the norms, the gate, the convolution and the residual: the pinned CUDA postprojection arithmetic.  The key

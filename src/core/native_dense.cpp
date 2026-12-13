@@ -590,9 +590,62 @@ NativeDense::~NativeDense() {
     if (scratch_) strata::gpu::free(scratch_);
     for (const Block& b : blocks_) strata::gpu::free(b.p);
     for (const Block& b : hc_blocks_) strata::gpu::free(b.p);
+    for (const Block& b : bf16_q8_blocks_) strata::gpu::free(b.p);
     for (void* p : host_) strata::gpu::free(p);
     if (hc_side_)
         for (void*& p : g_hc_scratch) { strata::gpu::free(p); p = nullptr; }
+}
+
+void NativeDense::quantize_bf16_q8(WeightTable& table) {
+    sycl::queue& compute = strata::core::Runtime::get().compute();
+    const bool bf16_q8_on = [&]() {
+        const char* v = strata::env_get("BF16_Q8");
+        if (v != nullptr && *v != '\0') return std::strtol(v, nullptr, 10) != 0;
+        const auto d = compute.get_device();
+        return d.get_backend() == sycl::backend::ext_oneapi_hip && strata::core::integrated_gpu(d);
+    }();
+    if (!bf16_q8_on) return;
+    auto bf16_q8_eligible = [&](const std::string& name, const WeightRef& ref) {
+        if (ref.data == nullptr || ref.bf16_q8 != nullptr || ref.kind != WeightKind::Bf16InF32 ||
+            ref.ne0 <= 0 || ref.ne1 <= 0 || (ref.ne0 % 128) != 0 || ref.ne0 > INT_MAX || ref.ne1 > INT_MAX ||
+            ref.elements != ref.ne0 * ref.ne1 || ref.bytes != (uint64_t) ref.elements * 2)
+            return false;
+        if (name == "blk.1.ple_key.weight" || name == "blk.1.ple_value.weight") return true;
+        if (name.rfind("blk.", 0) != 0 || !in_range(name)) return false;
+        static const char* suffixes[] = {".ffn_gate_inp.weight", ".indexer.q_proj.weight",
+                                         ".indexer.k_proj.weight", ".ssm_alpha.weight", ".ssm_beta.weight"};
+        for (const char* sfx : suffixes)
+            if (name.ends_with(sfx)) return true;
+        return false;
+    };
+    uint64_t need = 0;
+    for (const auto& [name, ref] : table.table_)
+        if (bf16_q8_eligible(name, ref))
+            need += ((uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1 + 255u) & ~uint64_t{255};
+    if (need == 0 || need > strata::core::max_alloc_bytes()) return;
+    void* slab = nullptr;
+    if (!strata::gpu::alloc_device(&slab, need)) return;
+    uint64_t off = 0;
+    uint64_t added_bytes = 0;
+    size_t added_count = 0;
+    for (auto& [name, ref] : table.table_) {
+        if (!bf16_q8_eligible(name, ref)) continue;
+        const uint64_t b = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
+        uint8_t* dst = static_cast<uint8_t*>(slab) + off;
+        strata::kernels::fused_gr_quantize_hc_bf16(static_cast<const uint16_t*>(ref.data), dst, ref.ne0, ref.ne1,
+                                                   strata::kernels::HcQuantFmt::Q8_0, &compute);
+        ref.bf16_q8 = dst;
+        off += (b + 255u) & ~uint64_t{255};
+        added_bytes += b;
+        ++added_count;
+    }
+    compute.wait();
+    bf16_q8_blocks_.push_back(Block{slab, need, off, -1, -1});
+    bf16_q8_bytes_ += added_bytes;
+    bytes_ += added_bytes;
+    if (added_count > 0)
+        std::fprintf(stderr, "xestrata: XESTRATA_BF16_Q8: %.1f MiB of Q8_0 decode copies for %zu BF16 projections\n",
+                     (double) added_bytes / 1048576.0, added_count);
 }
 
 bool NativeDense::hc_q8_wanted() { return hc_q8_requested(); }
@@ -747,6 +800,7 @@ const uint16_t* hc_bf16_view(const WeightRef* w, int slot, void* stream) {
 }
 
 bool NativeDense::load_hc_q8_from_host(const std::vector<HcHostRow>& rows, WeightTable& table, std::string& err) {
+    quantize_bf16_q8(table);
     if (!hc_q8_requested() || rows.empty()) return true;
     try {
         const auto hc_fmt = strata::kernels::hc_quant_fmt();
@@ -921,6 +975,7 @@ bool NativeDense::load_hc_q8_from_host(const std::vector<HcHostRow>& rows, Weigh
 }
 
 bool NativeDense::load_hc_q8_only(WeightTable& table, std::string& err) {
+    quantize_bf16_q8(table);
     if (!hc_q8_requested()) return true;
     try {
         const auto hc_fmt = strata::kernels::hc_quant_fmt();
@@ -1501,6 +1556,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         guard.keep = true;
         hc_q8_bytes_ = hc_q8_bytes;
         bytes_ = total + hc_q8_bytes;
+        quantize_bf16_q8(table);
         if (strata::core::manifest::enabled()) {   // upstream 89f4fa18: whether the hyper-connection rows were copied, and why
             const char* v = strata::env_get("HC_Q8");
             const bool on = hc_q8_requested() && !hc_q8_short;
