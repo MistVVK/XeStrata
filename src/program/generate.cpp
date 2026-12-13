@@ -12365,7 +12365,7 @@ int main(int argc, char** argv) {
         const bool mix_all_gpu = is_mix && mix_loader.all_gpu_resident();
         const double df2_conf = o.draft_conf > 0.0
                                     ? o.draft_conf
-                                    : (mix_all_gpu ? 0.05 : df2_default_conf(eff_df2_slots));
+                                    : (mix_all_gpu ? 0.08 : df2_default_conf(eff_df2_slots));
         if (df2_loaded && !dfly2_mode) df2.set_max_drafts(S - 1);
         strata::spec::GuessGate pl_guess(0.2);   // --pipeline-windows 2: which guessed windows start, learned the same way
         // ---- the start's measurement of the drafters (strata/spec/draft_probe.hpp), before READY: a few short
@@ -17042,8 +17042,7 @@ int main(int argc, char** argv) {
                         }
                     } else if (!dfly2_mode && o.draft_conf <= 0.0 && !static_window) {
                         if (!req_minp_rule) {
-                            T = mix_all_gpu ? strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf)
-                                            : policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
+                            T = policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
                         } else if (req_spec_min_p > 0.0) {
                             T = 1;
                             while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
@@ -19667,7 +19666,7 @@ int main(int argc, char** argv) {
         const bool mix_all_gpu_cli = is_mix && mix_loader.all_gpu_resident();
         const double df2_conf = o.draft_conf > 0.0
                                     ? o.draft_conf
-                                    : (mix_all_gpu_cli ? 0.05 : df2_default_conf(eff_df2_slots_cli));
+                                    : (mix_all_gpu_cli ? 0.08 : df2_default_conf(eff_df2_slots_cli));
         if (use_df2 && !dfly2_mode) df2.set_max_drafts(o.spec - 1);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         // the window rule, as the chain drafts: another draft after n when the rule would keep it (--spec-window)
@@ -19852,8 +19851,7 @@ int main(int argc, char** argv) {
                     }
                 } else if (!dfly2_mode && o.draft_conf <= 0.0 && !cli_static_window) {
                     if (!minp_rule) {
-                        T = mix_all_gpu_cli ? strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf)
-                                            : policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
+                        T = policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
                     } else if (o.spec_min_p > 0.0) {
                         T = 1;
                         while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;

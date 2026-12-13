@@ -41,11 +41,13 @@ constexpr double kProbeHeld = 0.5;
 constexpr double kDf2DraftPrior = 0.76;     // block-drafter prior conditional acceptance before real rounds
 constexpr double kDf2PriorMeanP = 0.82;     // block-drafter prior selector probability scale (top-k selector softmax)
 constexpr double kDf2WarmRounds = 8.0;      // block-drafter rounds before online cost-aware rule replaces fallback
-constexpr double kDf2SoloProbeQ = 0.52;     // block-drafter acceptance below which kProbes clean Solo rounds are sampled
+constexpr double kDf2SoloProbeQ = 0.25;     // block-drafter acceptance below which kProbes clean Solo rounds are sampled
 constexpr double kDf2SoloMinRounds = 16.0;  // block-drafter rounds required before Solo probe can engage
-constexpr double kSoloGuardFloor = 0.99;    // retreat to Solo (T=1) when speculative tok/ms < 99% of Solo reference
-constexpr double kSoloGuardMinRounds = 8.0; // speculative rounds required before the Solo guard can engage
+constexpr double kSoloGuardFloor = 0.92;    // retreat to Solo (T=1) when speculative tok/ms < 92% of Solo reference
+constexpr double kSoloGuardMinRounds = 12.0; // speculative rounds required before the Solo guard can engage
 constexpr int kExplorePeriod = 250;         // 0.4% (1/250) periodic +1 probe against censored-bandit narrow lock-in
+constexpr int kSoloProbePeriod = 16;        // while solo_guarded(), re-probe speculation every 16 rounds to recover
+constexpr double kSoloRecoveryAlpha = 0.35; // faster EMA weight during solo-guard recovery probes
 constexpr double kMonoBlendPriorN = 6.0;    // prior sample weight for parametric model vs per-width EWMA
 constexpr double kBlockBlendPriorN = 2.0;   // block-drafter empirical blend prior so measured widths dominate quickly
 constexpr double kDepthPriorN = 3.0;        // empirical-Bayes prior weight toward global calibration per draft depth
@@ -568,7 +570,7 @@ bool DraftPolicy::solo_guarded() const {
 
 bool DraftPolicy::skip_mtp_draft() const {
     if (fixed_) return false;
-    if (solo_guarded()) return !explore_probe();
+    if (solo_guarded()) return !solo_recovery_probe();
     // Low-acceptance regime (e.g. external Loop adapter or low-acceptance weights): once kSoloGuardMinRounds
     // speculative rounds are observed, collect kProbes clean Solo (T=1) rounds so solo_guarded() decides in one pass.
     const bool low_acc = (dq_n_ >= 4.0 && draft_q_mean() < 0.70) || wasted_t1_[(size_t) bk_] >= 4.0;
@@ -577,7 +579,7 @@ bool DraftPolicy::skip_mtp_draft() const {
 
 bool DraftPolicy::skip_df2_draft() const {
     if (fixed_) return false;
-    if (solo_guarded()) return !explore_probe();
+    if (solo_guarded()) return !solo_recovery_probe();
     const bool low_acc =
         (df2_rounds_ >= kDf2SoloMinRounds && df2_draft_q_mean() < kDf2SoloProbeQ) || wasted_t1_[(size_t) bk_] >= 4.0;
     return cost_n_[bk_][1] < kProbes && spec_n_[bk_] >= kSoloGuardMinRounds && low_acc;
@@ -593,10 +595,21 @@ bool DraftPolicy::explore_verify_probe() const {
     return ((uint64_t) rounds_ % (uint64_t) kExplorePeriod) <= 1u;
 }
 
+bool DraftPolicy::solo_recovery_probe() const {
+    if (fixed_ || rounds_ < (double) kSoloProbePeriod) return false;
+    return ((uint64_t) rounds_ % (uint64_t) kSoloProbePeriod) == 0u;
+}
+
+bool DraftPolicy::solo_recovery_verify_probe() const {
+    if (fixed_ || rounds_ < (double) kSoloProbePeriod) return false;
+    return ((uint64_t) rounds_ % (uint64_t) kSoloProbePeriod) <= 1u;
+}
+
 void DraftPolicy::observe_spec_rate(int t, int accepted, double round_ms, bool wasted_t1) {
     if (fixed_ || (t < 2 && !wasted_t1) || !(round_ms > 0.0)) return;
     const double rate = (double) (std::max(0, accepted) + 1) / round_ms;
-    const double alpha = spec_n_[bk_] > 0.0 ? std::max(kCostAlpha, 1.0 / (spec_n_[bk_] + 1.0)) : 1.0;
+    double alpha = spec_n_[bk_] > 0.0 ? std::max(kCostAlpha, 1.0 / (spec_n_[bk_] + 1.0)) : 1.0;
+    if (solo_guarded() && t >= 2) alpha = std::max(alpha, kSoloRecoveryAlpha);
     spec_rate_[bk_] = spec_n_[bk_] > 0.0 ? (1.0 - alpha) * spec_rate_[bk_] + alpha * rate : rate;
     spec_n_[bk_] += 1.0;
 }
@@ -833,7 +846,7 @@ bool DraftPolicy::mtp_step_pays(int t, double held, double q, double expected) c
 int DraftPolicy::mtp_window(const float* probs, int max_t) const {
     max_t = std::clamp(max_t, 1, max_t_);
     if (solo_guarded()) {
-        return (explore_verify_probe() && max_t >= 2 && draft_q_at(probs[0], 0) > 0.0) ? 2 : 1;
+        return (solo_recovery_verify_probe() && max_t >= 2 && draft_q_at(probs[0], 0) > 0.0) ? 2 : 1;
     }
     int t = 1;
     double held = 1.0, expected = 1.0;
@@ -852,7 +865,7 @@ bool DraftPolicy::mtp_extend(const float* probs, int n, int max_t) const {
     max_t = std::clamp(max_t, 1, max_t_);
     if (n < 0 || n + 1 >= max_t) return false;
     if (solo_guarded()) {
-        return explore_probe() && n == 0 && max_t >= 2;
+        return solo_recovery_probe() && n == 0 && max_t >= 2;
     }
     double held = 1.0, expected = 1.0;
     for (int t = 1; t <= n; ++t) {   // the drafts made must pay first, each at its own probability
@@ -902,7 +915,7 @@ int DraftPolicy::block_window(const float* probs, int max_t, double fallback_con
     max_t = std::clamp(max_t, 1, kMaxT);
     if (max_t <= 1 || probs == nullptr) return 1;
     if (solo_guarded()) {
-        if (!explore_verify_probe()) return 1;
+        if (!solo_recovery_verify_probe()) return 1;
         return std::clamp(df2_window(probs, max_t, fallback_conf), 1, max_t);
     }
     const int fb_t = std::clamp(df2_window(probs, max_t, fallback_conf), 1, max_t);
@@ -932,11 +945,15 @@ int DraftPolicy::block_window(const float* probs, int max_t, double fallback_con
         reach_t = t;
     }
     const int anchor_t = std::min(fb_t, reach_t);
+    // For all-GPU-resident block verification (fallback_conf <= 0.15), avoid collapsing below T=4 when the selector
+    // confidence already reaches >= 4 rows: short T=2..3 windows under-utilize parallel block drafting and can trap
+    // tight-VRAM graph snapping into narrow widths before wide-window costs are measured.
+    const int min_t = (fallback_conf <= 0.15 && anchor_t >= 4) ? 4 : 1;
     // Anchor at the slot-aware fallback width with a 1.5% hysteresis margin so noisy round timings do not trigger
     // gratuitous width switches or SYCL graph captures when the fallback width is already near-optimal.
     int best_t = anchor_t;
     double best_rate = (e_arr[anchor_t - 1] / c[anchor_t - 1]) * 1.015;
-    for (int t = 1; t <= reach_t; ++t) {
+    for (int t = min_t; t <= reach_t; ++t) {
         const double rate = e_arr[t - 1] / c[t - 1];
         if (rate > best_rate) {
             best_rate = rate;

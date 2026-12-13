@@ -280,6 +280,8 @@ private:
     bool mtp_step_pays(int t, double held, double q, double expected) const;
     bool explore_probe() const;            // 0.4% exploration probe to avoid censored-bandit narrow-width lock-in
     bool explore_verify_probe() const;     // matches explore_probe() across the 1-round draft->verify pipeline lag
+    bool solo_recovery_probe() const;      // periodic probe while solo_guarded() to recover once acceptance rises
+    bool solo_recovery_verify_probe() const;
     void observe_spec_rate(int t, int accepted, double round_ms, bool wasted_t1 = false);
     void add_cost(int t, double round_ms, int draft_steps);
     void update_mono_model(int b, int verify_rows, int draft_steps, double round_ms);
