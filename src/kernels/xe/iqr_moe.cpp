@@ -12812,16 +12812,13 @@ void launch_moe_direct_multi_impl(const MoeExpertWeights* buckets, int n_b, cons
         if (kw_env == 2 && tbl.nkb >= 2u) return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
         if (kw_env == 4 && use_kw4) return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
         if constexpr (decltype(sg_tag)::value == 16) {
-            if (groups >= 2048u && tbl.nkb >= 4u) {
-                return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
-            }
             return use_kw4 ? dispatch_fm(std::integral_constant<int, 4>{}, sg_tag)
                            : dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
         } else {
-            if ((!is_hip && tbl.nkb <= 4u && groups >= 512u) || groups >= 1024u) {
+            if (!is_hip && ((tbl.nkb <= 4u && groups >= 512u) || groups >= 1024u)) {
                 return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
             }
-            if (!is_hip && groups >= 512u && tbl.nkb >= 4u) {
+            if (groups >= 512u && tbl.nkb >= 4u) {
                 return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
             }
             return use_kw4 ? dispatch_fm(std::integral_constant<int, 4>{}, sg_tag)
@@ -12885,13 +12882,10 @@ void launch_moe_direct_multi_dedup_impl(const MoeExpertWeights* buckets, int n_b
         if (kw_env == 2 && tbl.nkb >= 2u) return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
         if (kw_env == 4 && use_kw4) return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
         if constexpr (decltype(sg_tag)::value == 16) {
-            if (groups >= 2048u && tbl.nkb >= 4u) {
-                return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
-            }
             return use_kw4 ? dispatch_fm(std::integral_constant<int, 4>{}, sg_tag)
                            : dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
         } else {
-            if ((tbl.nkb <= 4u && groups >= 512u) || (!is_hip && groups >= 1024u)) {
+            if (!is_hip && ((tbl.nkb <= 4u && groups >= 512u) || groups >= 1024u)) {
                 return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
             }
             if (groups >= 512u && tbl.nkb >= 4u) {
@@ -14021,7 +14015,9 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
             dedup_allowed &&
             (dedup_mode == 3 || ((dedup_mode < 0 || dedup_mode == 1) && (is_hip || is_intel) && gu_can_multi));
         const bool want_per_bucket_dedup =
-            dedup_allowed && !want_multi_dedup && (dedup_mode == 2) && (any_gu_dedup || any_dn_dedup);
+            dedup_allowed && !want_multi_dedup &&
+            (dedup_mode == 2 || (dedup_mode < 0 && !is_hip && !is_intel && T >= 3)) &&
+            (any_gu_dedup || any_dn_dedup);
 
         // At T >= 3 on MultiDedup (Intel/HIP) or T >= 2 on CUDA 4-way per-bucket Dedup, unfusing W2 so down_proj
         // shares expert weights across duplicate token slots saves 25-50% of W2 DRAM reads (outweighing dn_out write).
