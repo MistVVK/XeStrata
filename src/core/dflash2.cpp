@@ -974,7 +974,8 @@ bool Dflash2Drafter::record_block(std::string& err) {
     df2_select(hsel_, topval_, toptok_,
                reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
                reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_,
-               drafts, d_meta_ + 16, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, sel_q4_, d_draw_, d_dists_);
+               drafts, d_meta_ + 16, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, sel_q4_, d_draw_, d_dists_,
+               d_out_ + 32, reinterpret_cast<float*>(d_out_) + 48);
     return true;
     } catch (const std::exception& e) {
         err = std::string("dflash2: ") + e.what();
@@ -1323,6 +1324,31 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         const bool made = i < ndraft_;
         drafts[i] = made ? h_out_[i] : 0;
         if (probs) probs[i] = made ? reinterpret_cast<const float*>(h_out_)[16 + i] : 0.0f;
+    }
+    alt_branch_ = AltBranch{};
+    if (!draw_on && n_made >= 2 && n_made <= 11) {
+        const auto* h_flt = reinterpret_cast<const float*>(h_out_);
+        for (int i = 0; i < n_made; ++i) {
+            alt_branch_.pos_alt[i] = h_out_[32 + i];
+            alt_branch_.pos_alt_p[i] = h_flt[48 + i];
+        }
+        const int sp = h_out_[32 + 12];
+        if (sp >= 0 && sp < n_made && h_out_[32 + sp] >= 0) {
+            alt_branch_.split_pos = sp;
+            alt_branch_.tok[0] = h_out_[32 + sp];
+            alt_branch_.prob[0] = h_flt[48 + sp];
+            alt_branch_.len = 1;
+            if (sp + 1 < n_made && h_out_[32 + 13] >= 0) {
+                alt_branch_.tok[1] = h_out_[32 + 13];
+                alt_branch_.prob[1] = h_flt[48 + 13];
+                alt_branch_.len = 2;
+                if (sp + 2 < n_made && h_out_[32 + 14] >= 0) {
+                    alt_branch_.tok[2] = h_out_[32 + 14];
+                    alt_branch_.prob[2] = h_flt[48 + 14];
+                    alt_branch_.len = 3;
+                }
+            }
+        }
     }
     n_draft_dists_ = 0;
     if (draw_on) {

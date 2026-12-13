@@ -158,6 +158,16 @@ public:
     const strata::spec::DraftDist* draft_dists() const { return draft_dists_; }
     int n_draft_dists() const { return n_draft_dists_; }
     void clear_draft_dists() { n_draft_dists_ = 0; }
+    /// Highest-EV 2nd-choice branch chain returned alongside greedy drafts in `d_out_[32..63]` (zero extra D2H bytes).
+    struct AltBranch {
+        int split_pos = -1;                  ///< draft index 0..3 where the 2nd-choice diverges (SpecTree parent = split_pos)
+        int len = 0;                         ///< valid tokens in tok[0..len-1] (up to 3)
+        int32_t tok[3] = {-1, -1, -1};       ///< 2nd-choice token and up to 2 selector-chained continuations
+        float prob[3] = {};                  ///< selector softmax probabilities for tok[0..2]
+        int32_t pos_alt[kMaxDrafts] = {};    ///< per-position 2nd-choice token
+        float pos_alt_p[kMaxDrafts] = {};    ///< per-position 2nd-choice probability
+    };
+    const AltBranch& alt_branch() const { return alt_branch_; }
 
     uint64_t vram_bytes() const { return vram_; }
     /// The VRAM bind() will allocate for the draft head over `vocab_file`'s subset (or the whole head): the gathered
@@ -258,6 +268,7 @@ private:
         return s;
     }();
     bool coupled_draft_ = false;
+    AltBranch alt_branch_{};
     float* kring_[8] = {};
     float* vring_[8] = {};
     uint8_t* xq_ = nullptr;         ///< the head's q8_1 activations

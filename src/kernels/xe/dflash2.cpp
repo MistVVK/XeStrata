@@ -2503,22 +2503,28 @@ void df2_select_path_cutoff(float min_p) {
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb,
                 int rank, int rows, const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream,
-                bool cb_q4, const Df2SelectDraw* draw, strata::spec::DraftDeviceOut* out_dists) {
+                bool cb_q4, const Df2SelectDraw* draw, strata::spec::DraftDeviceOut* out_dists, int32_t* out_alt_tok,
+                float* out_alt_prob) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     const float path_min_p = g_select_path_min_p.load(std::memory_order_relaxed);
     Q(stream).submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> vp(256, hd), sc(kDf2TopK, hd), path_p(1, hd);
-        sycl::local_accessor<int, 1> prev(2, hd);   // prev[0] = token, prev[1] = active (1 = walk, 0 = pruned)
+        sycl::local_accessor<int, 1> prev(4, hd);   // [0]=tok, [1]=active, [2]=best_split_pos, [3]=best_split_tok
+        sycl::local_accessor<float, 1> best_ev(1, hd);
         hd.parallel_for(sycl::nd_range<1>(256, 256), [=](nd_item<1> it) DF2_SG32 {
             const sycl::sub_group sg = it.get_sub_group();
             const int tid = (int) it.get_local_id(0), w = tid >> 5, lane = tid & 31;
             if (tid == 0) {
                 prev[0] = *anchor_tok;
                 prev[1] = 1;
+                prev[2] = -1;
+                prev[3] = -1;
                 path_p[0] = 1.0f;
+                best_ev[0] = 0.0f;
             }
             sycl::group_barrier(it.get_group());
             const bool has_draw = draw != nullptr && out_dists != nullptr;
+            const bool has_alt = out_alt_tok != nullptr && out_alt_prob != nullptr;
             for (int i = 0; i < rows; ++i) {
                 if (prev[1] == 0) break;
                 vp[tid] = cb_val(pred_cb, prev[0], tid, rank, cb_q4) * hp[(size_t) i * rank + tid];
@@ -2541,12 +2547,44 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                     float z = 0.0f;
                     for (int j = 0; j < kDf2TopK; ++j) z += sycl::exp(sc[j] - bv);
                     const float p = 1.0f / z;
-                    const float next_path = path_p[0] * p;
+                    const float prev_path = path_p[0];
+                    const float next_path = prev_path * p;
                     path_p[0] = next_path;
+                    if (has_alt) {
+                        const int32_t top_t = tok[i * kDf2TopK + bj];
+                        int bj2 = -1;
+                        float bv2 = -INFINITY;
+                        for (int j = 0; j < kDf2TopK; ++j) {
+                            if (tok[i * kDf2TopK + j] != top_t && sc[j] > bv2) {
+                                bv2 = sc[j];
+                                bj2 = j;
+                            }
+                        }
+                        if (bj2 >= 0) {
+                            const float p2 = sycl::exp(bv2 - bv) / z;
+                            out_alt_tok[i] = tok[i * kDf2TopK + bj2];
+                            out_alt_prob[i] = p2;
+                            if (i < 4 && i + 1 < rows) {
+                                const float ev = prev_path * p2;
+                                if (ev > best_ev[0]) {
+                                    best_ev[0] = ev;
+                                    prev[2] = i;
+                                    prev[3] = out_alt_tok[i];
+                                }
+                            }
+                        } else {
+                            out_alt_tok[i] = -1;
+                            out_alt_prob[i] = 0.0f;
+                        }
+                    }
                     if (path_min_p > 0.0f && i > 0 && next_path < path_min_p) {
                         for (int k = i; k < rows; ++k) {
                             out_tok[k] = -1;
                             out_prob[k] = 0.0f;
+                            if (has_alt) {
+                                out_alt_tok[k] = -1;
+                                out_alt_prob[k] = 0.0f;
+                            }
                             if (has_draw) {
                                 out_dists[k].status = 0;
                                 out_dists[k].count = 0;
@@ -2706,6 +2744,51 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                     }
                 }
                 sycl::group_barrier(it.get_group());
+            }
+            // Greedy 2nd-choice continuation chain: extend the highest-EV alternative branch up to 2 steps
+            // in-kernel (~3 us) and pack into out_alt_tok[12..14] / out_alt_prob[13..14] when rows <= 11.
+            if (has_alt && rows <= 11 && !(has_draw && draw->active != 0 && draw->temperature > 0.0f)) {
+                const int sp = prev[2];
+                if (tid == 0) {
+                    out_alt_tok[12] = sp;
+                    out_alt_tok[13] = -1;
+                    out_alt_tok[14] = -1;
+                    out_alt_prob[13] = 0.0f;
+                    out_alt_prob[14] = 0.0f;
+                    prev[0] = prev[3];
+                }
+                sycl::group_barrier(it.get_group());
+                if (sp >= 0 && prev[0] >= 0) {
+                    for (int step = 1; step <= 2; ++step) {
+                        const int row_i = sp + step;
+                        if (row_i >= rows) break;
+                        vp[tid] = cb_val(pred_cb, prev[0], tid, rank, cb_q4) * hp[(size_t) row_i * rank + tid];
+                        sycl::group_barrier(it.get_group());
+                        for (int j = w * 2; j < w * 2 + 2; ++j) {
+                            const int t = tok[row_i * kDf2TopK + j];
+                            float acc = 0.0f;
+#pragma unroll
+                            for (int e = 0; e < 8; ++e)
+                                acc = sycl::fma(cb_val(succ_cb, t, lane * 8 + e, rank, cb_q4), vp[lane * 8 + e], acc);
+                            for (int o = 16; o > 0; o >>= 1) acc += xorf(sg, acc, o);
+                            if (lane == 0) sc[j] = unary[row_i * kDf2TopK + j] + acc;
+                        }
+                        sycl::group_barrier(it.get_group());
+                        if (tid == 0) {
+                            int bj = 0;
+                            float bv = sc[0];
+                            for (int j = 1; j < kDf2TopK; ++j)
+                                if (sc[j] > bv) { bv = sc[j]; bj = j; }
+                            float z = 0.0f;
+                            for (int j = 0; j < kDf2TopK; ++j) z += sycl::exp(sc[j] - bv);
+                            const int32_t pick_t = tok[row_i * kDf2TopK + bj];
+                            out_alt_tok[12 + step] = pick_t;
+                            out_alt_prob[12 + step] = 1.0f / z;
+                            prev[0] = pick_t;
+                        }
+                        sycl::group_barrier(it.get_group());
+                    }
+                }
             }
         });
     });

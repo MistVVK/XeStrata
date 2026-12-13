@@ -155,7 +155,8 @@ inline Df2SelectDraw make_df2_select_draw(const SamplerParams& sp, uint64_t base
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb,
                 int rank, int rows, const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream,
                 bool cb_q4 = false, const Df2SelectDraw* draw = nullptr,
-                strata::spec::DraftDeviceOut* out_dists = nullptr);
+                strata::spec::DraftDeviceOut* out_dists = nullptr, int32_t* out_alt_tok = nullptr,
+                float* out_alt_prob = nullptr);
 
 /// The block's input rows from two embedding rows (a host-embedded target, the plain engine's): h[0] = anchor,
 /// h[1..rows-1] = mask, each of N floats.
