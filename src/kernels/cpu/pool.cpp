@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
@@ -16,9 +17,10 @@
 #include <chrono>
 #include <immintrin.h>
 #if defined(_MSC_VER)
-#include <intrin.h>   // __cpuidex (STRATA_POOL_UMWAIT)
+#include <intrin.h>      // __cpuidex, _mm_monitorx / _mm_mwaitx (XESTRATA_POOL_UMWAIT)
 #else
-#include <cpuid.h>    // __cpuid_count (STRATA_POOL_UMWAIT)
+#include <cpuid.h>       // __cpuid_count (XESTRATA_POOL_UMWAIT)
+#include <x86intrin.h>   // _mm_monitorx / _mm_mwaitx (clang's immintrin.h leaves the AMD ones out)
 #endif
 
 #include <cstdio>
@@ -63,6 +65,28 @@ bool cpu_waitpkg() {
 #endif
     return ((r[2] >> 5) & 1u) != 0;
 }
+// An AMD CPU may have MONITORX/MWAITX (CPUID.80000001H:ECX bit 29) and no WAITPKG: the same wait on the epoch's line,
+// the timer in TSC cycles (EBX, ECX bit 1), and the C0 hint (EAX 0xF0, no C-state) for UMWAIT's C0.1, the C1 hint
+// (EAX 0) for C0.2.  XESTRATA_POOL_UMWAIT picks it there.
+bool cpu_mwaitx() {
+    unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+    int x[4];
+    __cpuidex(x, (int) 0x80000000u, 0);
+    if ((unsigned) x[0] < 0x80000001u) return false;
+    __cpuidex(x, (int) 0x80000001u, 0);
+    r[2] = (unsigned) x[2];
+#else
+    __cpuid_count(0x80000000u, 0, r[0], r[1], r[2], r[3]);
+    if (r[0] < 0x80000001u) return false;
+    __cpuid_count(0x80000001u, 0, r[0], r[1], r[2], r[3]);
+#endif
+    return ((r[2] >> 29) & 1u) != 0;
+}
+bool wait_is_mwaitx() {
+    static const bool m = !cpu_waitpkg() && cpu_mwaitx();
+    return m;
+}
 unsigned umwait_state() {   // 1 = C0.1 (light), 0 = C0.2
     static const unsigned s = [] { const char* e = strata::env_get("POOL_UMWAIT_C02"); return e && *e == '1' ? 0u : 1u; }();
     return s;
@@ -84,19 +108,33 @@ bool umwait_unless_moved(const std::atomic<uint32_t>& epoch, uint32_t seen, unsi
     _umwait(state, until);
     return true;
 }
+// the MWAITX form: `cycles` from now (EBX is 32 bits), the hint from `state` as above
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("mwaitx")))
+#endif
+bool mwaitx_unless_moved(const std::atomic<uint32_t>& epoch, uint32_t seen, unsigned state, uint64_t cycles) {
+    _mm_monitorx((void*) &epoch, 0, 0);
+    if (epoch.load(std::memory_order_acquire) != seen) return false;
+    _mm_mwaitx(0x2u, state != 0 ? 0xF0u : 0x0u, (unsigned) (std::min)(cycles, (uint64_t) 0xFFFFFFFFu));
+    return true;
+}
 
 // The wake of a worker parked by each way, in turn: the median of 64 publishes, in microseconds.  The clock reads
-// are the caller's; the thread waits as a worker does - a pause loop, or UMWAIT on the epoch's line.
+// are the caller's; the thread waits as a worker does - a pause loop, or UMWAIT / MWAITX on the epoch's line.
 double umwait_wake_us(uint64_t cycles, bool use) {
     std::atomic<uint32_t> epoch{0};
     std::atomic<uint64_t> woken{0};
     std::atomic<bool> stop{false};
+    const bool mw = wait_is_mwaitx();
     std::thread th([&] {
         uint32_t s = 0;
         while (!stop.load(std::memory_order_relaxed)) {
             if (use) {
-                while (epoch.load(std::memory_order_acquire) == s && !stop.load(std::memory_order_relaxed))
-                    if (!umwait_unless_moved(epoch, s, umwait_state(), __rdtsc() + cycles)) break;
+                while (epoch.load(std::memory_order_acquire) == s && !stop.load(std::memory_order_relaxed)) {
+                    const bool waited = mw ? mwaitx_unless_moved(epoch, s, umwait_state(), cycles)
+                                           : umwait_unless_moved(epoch, s, umwait_state(), __rdtsc() + cycles);
+                    if (!waited) break;
+                }
             } else {
                 while (epoch.load(std::memory_order_acquire) == s && !stop.load(std::memory_order_relaxed)) _mm_pause();
             }
@@ -127,22 +165,24 @@ uint64_t umwait_cycles() {
         const bool aut = e == nullptr || e[0] == '\0' || std::strcmp(e, "auto") == 0;
         const long long asked = aut ? 0 : std::strtoll(e, nullptr, 10);
         if (!aut && asked <= 0) return (uint64_t) 0;   // "0": the spin
-        if (!cpu_waitpkg()) {
-            if (!aut) std::fprintf(stderr, "xestrata: XESTRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
+        if (!cpu_waitpkg() && !cpu_mwaitx()) {
+            if (!aut)
+                std::fprintf(stderr, "xestrata: XESTRATA_POOL_UMWAIT: this CPU has no WAITPKG or MWAITX, the workers spin\n");
             return (uint64_t) 0;
         }
+        const char* const kind = wait_is_mwaitx() ? "MWAITX" : "UMWAIT";
         const uint64_t cycles = asked > 1 ? (uint64_t) asked : kUmwaitCycles;
         if (!aut) {
-            std::fprintf(stderr, "xestrata: XESTRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", asked);
+            std::fprintf(stderr, "xestrata: XESTRATA_POOL_UMWAIT: parked workers wait with %s (%lld cycles)\n", kind, asked);
             return cycles;
         }
-        // auto: the two ways in turn; UMWAIT is taken unless it adds more than 2% to a wake (the power it saves is
-        // a laptop's, where a spinning core takes the GPU's budget; a core that wakes slowly keeps the spin)
+        // auto: the two ways in turn; UMWAIT / MWAITX is taken unless it adds more than 2% to a wake (the power it
+        // saves is a laptop's, where a spinning core takes the GPU's budget; a core that wakes slowly keeps the spin)
         const double spin = umwait_wake_us(cycles, false), wait = umwait_wake_us(cycles, true);
         const bool on = wait <= spin * 1.02;
-        std::fprintf(stderr, "xestrata: the CPU pool's park: a publish wakes a spinning worker in %.2f us, a UMWAIT one in "
+        std::fprintf(stderr, "xestrata: the CPU pool's park: a publish wakes a spinning worker in %.2f us, a %s one in "
                              "%.2f us: the %s (XESTRATA_POOL_UMWAIT=0/1 picks one)\n",
-                     spin, wait, on ? "UMWAIT" : "spin");
+                     spin, kind, wait, on ? kind : "spin");
         return on ? cycles : (uint64_t) 0;
     }();
     return c;
@@ -669,10 +709,11 @@ void ExpertPool::worker(int id) {
                     }
                 }
             }
-            if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
+            if (um != 0) {   // XESTRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles (UMWAIT or MWAITX)
                 const uint64_t now = __rdtsc();
                 const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
-                if (!umwait_unless_moved(epoch_, seen, st, now + um)) break;
+                if (!(wait_is_mwaitx() ? mwaitx_unless_moved(epoch_, seen, st, um)
+                                       : umwait_unless_moved(epoch_, seen, st, now + um))) break;
                 if ((++spins & 15u) != 0) continue;   // each wait is ~um cycles: look at the clock more often
             } else {
                 _mm_pause();
