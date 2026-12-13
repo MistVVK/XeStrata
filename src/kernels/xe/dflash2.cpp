@@ -2453,20 +2453,24 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
     sycl::queue& qu = Q(stream);
     qu.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> vals(TK_CHUNK_MAX, hd), wv(8, hd);
-        sycl::local_accessor<int, 1> wi(8, hd);
+        sycl::local_accessor<int, 1> wi(8, hd), picked_s(1, hd);
         hd.parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) kDf2TopBlocks * 256}, {1, 256}),
                         [=](nd_item<2> it) DF2_SG32 {
             const sycl::sub_group sg = it.get_sub_group();
             const int row = (int) it.get_group(0), blk = (int) it.get_group(1), tid = (int) it.get_local_id(1);
             const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
             const int c0 = blk * cs, c1 = sycl::min(c0 + cs, n);
-            for (int i = tid; i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
+            float tbv = -INFINITY;
+            int tbi = 0x7fffffff;
+            for (int i = tid; i < cs; i += 256) {
+                const float x = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
+                vals[i] = x;
+                if (better(x, i, tbv, tbi)) { tbv = x; tbi = i; }
+            }
             sycl::group_barrier(it.get_group());
             for (int k = 0; k < kDf2TopK; ++k) {
-                float bv = -INFINITY;
-                int bi = 0x7fffffff;
-                for (int i = tid; i < cs; i += 256)
-                    if (better(vals[i], i, bv, bi)) { bv = vals[i]; bi = i; }
+                float bv = tbv;
+                int bi = tbi;
                 for (int o = 16; o > 0; o >>= 1) {
                     const float ov = xorf(sg, bv, o);
                     const int oi = xori(sg, bi, o);
@@ -2483,25 +2487,52 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
                     cval[o] = v;
                     cidx[o] = v == -INFINITY ? -1 : c0 + ix;
                     if (v != -INFINITY) vals[ix] = -INFINITY;
+                    picked_s[0] = v != -INFINITY ? ix : -1;
                 }
                 sycl::group_barrier(it.get_group());
+                if (k + 1 < kDf2TopK) {
+                    const int pk = picked_s[0];
+                    if (pk >= 0 && (pk & 255) == tid) {
+                        tbv = -INFINITY;
+                        tbi = 0x7fffffff;
+                        for (int i = tid; i < cs; i += 256) {
+                            const float x = vals[i];
+                            if (better(x, i, tbv, tbi)) { tbv = x; tbi = i; }
+                        }
+                    }
+                }
             }
         });
     });
     qu.submit([&](sycl::handler& hd) {
         constexpr int NC = kDf2TopBlocks * kDf2TopK;
-        sycl::local_accessor<float, 1> sv(NC, hd), wv(8, hd);
-        sycl::local_accessor<int, 1> si(NC, hd), wi(8, hd), wp(8, hd);
+        constexpr int kPerThread = (NC + 255) / 256;
+        sycl::local_accessor<float, 1> wv(8, hd);
+        sycl::local_accessor<int, 1> wi(8, hd), wp(8, hd), picked_p(1, hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) rows * 256, 256), [=](nd_item<1> it) DF2_SG32 {
             const sycl::sub_group sg = it.get_sub_group();
             const int row = (int) it.get_group(0), tid = (int) it.get_local_id(0);
-            for (int i = tid; i < NC; i += 256) { sv[i] = cval[(size_t) row * NC + i]; si[i] = cidx[(size_t) row * NC + i]; }
-            sycl::group_barrier(it.get_group());
+            float rv[kPerThread];
+            int ri[kPerThread];
+            float tbv = -INFINITY;
+            int tbi = 0x7fffffff, tbp = -1;
+#pragma unroll
+            for (int j = 0; j < kPerThread; ++j) {
+                const int i = tid + j * 256;
+                if (i < NC) {
+                    const float x = cval[(size_t) row * NC + i];
+                    const int ix = cidx[(size_t) row * NC + i];
+                    rv[j] = x;
+                    ri[j] = ix;
+                    if (ix >= 0 && better(x, ix, tbv, tbi)) { tbv = x; tbi = ix; tbp = i; }
+                } else {
+                    rv[j] = -INFINITY;
+                    ri[j] = -1;
+                }
+            }
             for (int k = 0; k < kDf2TopK; ++k) {
-                float bv = -INFINITY;
-                int bi = 0x7fffffff, bp = -1;
-                for (int i = tid; i < NC; i += 256)
-                    if (si[i] >= 0 && better(sv[i], si[i], bv, bi)) { bv = sv[i]; bi = si[i]; bp = i; }
+                float bv = tbv;
+                int bi = tbi, bp = tbp;
                 for (int o = 16; o > 0; o >>= 1) {
                     const float ov = xorf(sg, bv, o);
                     const int oi = xori(sg, bi, o);
@@ -2515,11 +2546,29 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
                     int ix = wi[0], p = wp[0];
                     for (int w = 1; w < 8; ++w)
                         if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; p = wp[w]; }
-                    if (p >= 0) si[p] = -1;
+                    picked_p[0] = p;
                     val[row * kDf2TopK + k] = v;
                     tok[row * kDf2TopK + k] = p >= 0 ? (idx_map ? idx_map[ix] : ix) : 0;
                 }
                 sycl::group_barrier(it.get_group());
+                if (k + 1 < kDf2TopK) {
+                    const int pk = picked_p[0];
+                    if (pk >= 0 && (pk & 255) == tid) {
+                        ri[pk >> 8] = -1;
+                        tbv = -INFINITY;
+                        tbi = 0x7fffffff;
+                        tbp = -1;
+#pragma unroll
+                        for (int j = 0; j < kPerThread; ++j) {
+                            const int ix = ri[j];
+                            if (ix >= 0 && better(rv[j], ix, tbv, tbi)) {
+                                tbv = rv[j];
+                                tbi = ix;
+                                tbp = tid + j * 256;
+                            }
+                        }
+                    }
+                }
             }
         });
     });
