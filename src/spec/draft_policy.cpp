@@ -41,6 +41,7 @@ constexpr double kProbeHeld = 0.5;
 constexpr double kDf2DraftPrior = 0.76;     // block-drafter prior conditional acceptance before real rounds
 constexpr double kDf2PriorMeanP = 0.82;     // block-drafter prior selector probability scale (top-k selector softmax)
 constexpr double kDf2WarmRounds = 8.0;      // block-drafter rounds before online cost-aware rule replaces fallback
+constexpr double kDf2SoloProbeQ = 0.65;     // block-drafter acceptance below which kProbes clean Solo rounds are sampled
 constexpr double kSoloGuardFloor = 0.99;    // retreat to Solo (T=1) when speculative tok/ms < 99% of Solo reference
 constexpr double kSoloGuardMinRounds = 8.0; // speculative rounds required before the Solo guard can engage
 constexpr int kExplorePeriod = 250;         // 0.4% (1/250) periodic +1 probe against censored-bandit narrow lock-in
@@ -567,9 +568,18 @@ bool DraftPolicy::solo_guarded() const {
 bool DraftPolicy::skip_mtp_draft() const {
     if (fixed_) return false;
     if (solo_guarded()) return !explore_probe();
-    // Low-acceptance regime (e.g. external Loop adapter shifting token distribution away from MTP): collect kProbes
-    // clean Solo (T=1) rounds so solo_guarded() has an accurate Solo baseline without penalizing high-acceptance runs.
-    return cost_n_[bk_][1] < kProbes && spec_n_[bk_] >= 4.0 && dq_n_ >= 4.0 && draft_q_mean() < 0.70;
+    // Low-acceptance regime (e.g. external Loop adapter or low-acceptance weights): once kSoloGuardMinRounds
+    // speculative rounds are observed, collect kProbes clean Solo (T=1) rounds so solo_guarded() decides in one pass.
+    const bool low_acc = (dq_n_ >= 4.0 && draft_q_mean() < 0.70) || wasted_t1_[(size_t) bk_] >= 4.0;
+    return cost_n_[bk_][1] < kProbes && spec_n_[bk_] >= kSoloGuardMinRounds && low_acc;
+}
+
+bool DraftPolicy::skip_df2_draft() const {
+    if (fixed_) return false;
+    if (solo_guarded()) return !explore_probe();
+    const bool low_acc =
+        (df2_rounds_ >= 6.0 && df2_draft_q_mean() < kDf2SoloProbeQ) || wasted_t1_[(size_t) bk_] >= 4.0;
+    return cost_n_[bk_][1] < kProbes && spec_n_[bk_] >= kSoloGuardMinRounds && low_acc;
 }
 
 bool DraftPolicy::explore_probe() const {
@@ -577,8 +587,13 @@ bool DraftPolicy::explore_probe() const {
     return ((uint64_t) rounds_ % (uint64_t) kExplorePeriod) == 0u;
 }
 
-void DraftPolicy::observe_spec_rate(int t, int accepted, double round_ms) {
-    if (fixed_ || t < 2 || !(round_ms > 0.0)) return;
+bool DraftPolicy::explore_verify_probe() const {
+    if (fixed_ || rounds_ < (double) kExplorePeriod) return false;
+    return ((uint64_t) rounds_ % (uint64_t) kExplorePeriod) <= 1u;
+}
+
+void DraftPolicy::observe_spec_rate(int t, int accepted, double round_ms, bool wasted_t1) {
+    if (fixed_ || (t < 2 && !wasted_t1) || !(round_ms > 0.0)) return;
     const double rate = (double) (std::max(0, accepted) + 1) / round_ms;
     const double alpha = spec_n_[bk_] > 0.0 ? std::max(kCostAlpha, 1.0 / (spec_n_[bk_] + 1.0)) : 1.0;
     spec_rate_[bk_] = spec_n_[bk_] > 0.0 ? (1.0 - alpha) * spec_rate_[bk_] + alpha * rate : rate;
@@ -726,12 +741,16 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms, int draft_steps) {
     t = std::clamp(t, 1, kMaxT);
+    const bool wasted_t1 = !lookup && t == 1 && draft_steps > 0;
     const int d_steps = draft_steps >= 0 ? draft_steps : (t - 1);
     if (round_ms > 0) {
-        add_cost(t, round_ms, d_steps);
-        update_mono_model(bk_, t, d_steps, round_ms);
-        observe_spec_rate(t, accepted, round_ms);
+        if (!wasted_t1) {
+            add_cost(t, round_ms, d_steps);
+            update_mono_model(bk_, t, d_steps, round_ms);
+        }
+        observe_spec_rate(t, accepted, round_ms, wasted_t1);
     }
+    if (wasted_t1 && !fixed_) wasted_t1_[(size_t) bk_] += 1.0;
     rounds_ += 1.0;
     if (lookup) {
         const int b = bucket(match);
@@ -768,6 +787,10 @@ double DraftPolicy::draft_q_at(float p, int depth) const {
 }
 
 double DraftPolicy::draft_q_mean() const { return (dq_ok_ + kPriorN * kDraftPrior) / (dq_n_ + kPriorN); }
+
+double DraftPolicy::df2_draft_q_mean() const {
+    return (df2_dq_ok_ + kPriorN * kDf2DraftPrior) / (df2_dq_n_ + kPriorN);
+}
 
 double DraftPolicy::draft_q_mean_at(int depth) const {
     const double global_mean = draft_q_mean();
@@ -809,7 +832,7 @@ bool DraftPolicy::mtp_step_pays(int t, double held, double q, double expected) c
 int DraftPolicy::mtp_window(const float* probs, int max_t) const {
     max_t = std::clamp(max_t, 1, max_t_);
     if (solo_guarded()) {
-        return (explore_probe() && max_t >= 2 && draft_q_at(probs[0], 0) > 0.0) ? 2 : 1;
+        return (explore_verify_probe() && max_t >= 2 && draft_q_at(probs[0], 0) > 0.0) ? 2 : 1;
     }
     int t = 1;
     double held = 1.0, expected = 1.0;
@@ -877,6 +900,10 @@ double DraftPolicy::df2_draft_q_at(float p, int depth) const {
 int DraftPolicy::block_window(const float* probs, int max_t, double fallback_conf) const {
     max_t = std::clamp(max_t, 1, kMaxT);
     if (max_t <= 1 || probs == nullptr) return 1;
+    if (solo_guarded()) {
+        if (!explore_verify_probe()) return 1;
+        return std::clamp(df2_window(probs, max_t, fallback_conf), 1, max_t);
+    }
     const int fb_t = std::clamp(df2_window(probs, max_t, fallback_conf), 1, max_t);
     const bool has_costs = fixed_ || (mono_policy_ && mono_[static_cast<size_t>(bk_)].n >= 4.0);
     if (df2_rounds_ < kDf2WarmRounds || !has_costs) {

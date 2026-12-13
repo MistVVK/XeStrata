@@ -377,7 +377,7 @@
   },
   "COPY_HYBRID": {
    "reads": [
-    "src/spec/draft_policy.cpp:1292"
+    "src/spec/draft_policy.cpp:1319"
    ]
   },
   "COPY_INDEX": {
@@ -488,7 +488,7 @@
   },
   "DF2_BLOCK_LOG": {
    "reads": [
-    "src/program/generate.cpp:18013",
+    "src/program/generate.cpp:18022",
     "src/program/plain_generate.cpp:4102"
    ]
   },
@@ -1507,7 +1507,7 @@
    "reads": [
     "src/program/generate.cpp:10740",
     "src/program/generate.cpp:10875",
-    "src/program/generate.cpp:18713",
+    "src/program/generate.cpp:18722",
     "src/program/generate.cpp:3719"
    ]
   },
@@ -1693,7 +1693,7 @@
   "LOOKUP_CHAIN_FIXED": {
    "reads": [
     "src/program/generate.cpp:16228",
-    "src/program/generate.cpp:19907"
+    "src/program/generate.cpp:19916"
    ]
   },
   "LOOP_GUARD": {
@@ -2548,7 +2548,7 @@
     "src/prefill/plain_prompt.cpp:135",
     "src/prefill/prefill.cpp:6975",
     "src/program/generate.cpp:10041",
-    "src/program/generate.cpp:18613"
+    "src/program/generate.cpp:18622"
    ]
   },
   "PREFILL_LEND_PCT": {
@@ -3136,8 +3136,8 @@
   },
   "SPEC_COST": {
    "reads": [
-    "src/spec/draft_policy.cpp:285",
-    "src/spec/draft_policy.cpp:311"
+    "src/spec/draft_policy.cpp:286",
+    "src/spec/draft_policy.cpp:312"
    ]
   },
   "SPEC_COUPLED": {
@@ -3147,17 +3147,17 @@
   },
   "SPEC_DEPTH": {
    "reads": [
-    "src/program/generate.cpp:18358"
+    "src/program/generate.cpp:18367"
    ]
   },
   "SPEC_FIXED": {
    "reads": [
-    "src/spec/draft_policy.cpp:123"
+    "src/spec/draft_policy.cpp:124"
    ]
   },
   "SPEC_FIXED_TABLE": {
    "reads": [
-    "src/spec/draft_policy.cpp:125"
+    "src/spec/draft_policy.cpp:126"
    ]
   },
   "SPEC_GUMBEL": {
@@ -3167,7 +3167,7 @@
   },
   "SPEC_WATCH": {
    "reads": [
-    "src/program/generate.cpp:19717"
+    "src/program/generate.cpp:19726"
    ]
   },
   "SPILL_BUDGET": {
@@ -3280,7 +3280,7 @@
   },
   "SPLIT_TIMING": {
    "reads": [
-    "src/program/generate.cpp:18331"
+    "src/program/generate.cpp:18340"
    ]
   },
   "SSD_KEEPALIVE": {
@@ -3347,14 +3347,14 @@
   },
   "STATE_HASH": {
    "reads": [
-    "src/program/generate.cpp:18085",
+    "src/program/generate.cpp:18094",
     "src/program/plain_generate.cpp:3380"
    ]
   },
   "STATE_HASH_GDN": {
    "reads": [
     "src/prefill/prefill.cpp:6933",
-    "src/program/generate.cpp:18116"
+    "src/program/generate.cpp:18125"
    ]
   },
   "STOP_ON_STDIN_EOF": {
@@ -3467,7 +3467,7 @@
   },
   "TRACE_ADAPT": {
    "reads": [
-    "src/program/generate.cpp:19479"
+    "src/program/generate.cpp:19488"
    ]
   },
   "TRAIN_CONTROL_MS": {
@@ -3640,7 +3640,7 @@
   },
   "VERIFY_PRECAPTURE": {
    "reads": [
-    "src/program/generate.cpp:19738"
+    "src/program/generate.cpp:19747"
    ]
   },
   "VERIFY_PROFILE": {

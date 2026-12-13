@@ -154,6 +154,8 @@ public:
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     /// `draft_steps` (< 0 defaults to `t - 1`) records how many neural draft passes ran in `round_ms`
     /// (e.g. 0 when neural drafting was skipped/absent, 1 for parallel block drafters `DFlash2` / `BDraft2`).
+    /// When `t == 1 && draft_steps > 0 && !lookup`, a speculative round wasted its neural draft on a 1-row window:
+    /// it is excluded from the clean Solo (`T=1`) baseline and recorded into `spec_rate_` instead.
     void observe(bool lookup, int t, int accepted, int match, double round_ms, int draft_steps = -1);
 
     /// --lookup-chain: how many of `k_avail` lookup tokens to append after an MTP window of `t_mtp` tokens whose
@@ -229,6 +231,9 @@ public:
     /// True when the next decode round should skip MTP drafting (either Solo-guarded outside periodic explore probes,
     /// or probing Solo T=1 to calibrate the Solo reference cost when observed draft acceptance is low).
     bool skip_mtp_draft() const;
+    /// True when the next decode round should skip DFlash2 / block drafting (Solo-guarded outside periodic explore
+    /// probes, or collecting kProbes clean Solo T=1 rounds when observed block-drafter acceptance is low).
+    bool skip_df2_draft() const;
 
     /// True when the monotone parametric cycle-time model and batch allocator are enabled.
     static bool mono_policy_enabled() noexcept;
@@ -271,9 +276,11 @@ private:
     double draft_q_at(float p, int depth) const;   // per-depth calibrated acceptance (empirical-Bayes to global)
     double draft_q_mean() const;           // the mean acceptance of a tested draft
     double draft_q_mean_at(int depth) const;       // per-depth mean conditional acceptance (for mtp_extend)
+    double df2_draft_q_mean() const;       // the mean acceptance of a tested block-drafter (DFlash2) draft
     bool mtp_step_pays(int t, double held, double q, double expected) const;
     bool explore_probe() const;            // 0.4% exploration probe to avoid censored-bandit narrow-width lock-in
-    void observe_spec_rate(int t, int accepted, double round_ms);
+    bool explore_verify_probe() const;     // matches explore_probe() across the 1-round draft->verify pipeline lag
+    void observe_spec_rate(int t, int accepted, double round_ms, bool wasted_t1 = false);
     void add_cost(int t, double round_ms, int draft_steps);
     void update_mono_model(int b, int verify_rows, int draft_steps, double round_ms);
     void rebuild_mono_table(int b);
@@ -301,6 +308,7 @@ private:
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kMaxT + 1> df2_tok_{}, df2_n_{};    // tokens committed by block-drafter windows of that size
     std::array<double, kCtxBuckets> spec_rate_{}, spec_n_{};   // online speculative tok/ms EMA per context bucket
+    std::array<double, kCtxBuckets> wasted_t1_{};              // T=1 rounds that ran neural draft and discarded it
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     double long_ok_ = 0.0, long_bad_ = 0.0;                // 48+ token match continuation counts, decayed
     double contig_ok_ = 0.0, contig_bad_ = 0.0;            // contiguous copy-cursor continuation counts, decayed

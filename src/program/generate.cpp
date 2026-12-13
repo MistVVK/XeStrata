@@ -17797,10 +17797,14 @@ int main(int argc, char** argv) {
                         else df2.set_draft_sampling(req_sp, o.coupled_draft);
                     }
                 }
-                // Online MTP auto-skip (Solo non-regression guard / Solo calibration probe): when speculative
-                // throughput lags Solo T=1 (e.g. external Loop lowering acceptance), skip MTP drafting completely.
+                // Online MTP / DFlash2 auto-skip (Solo non-regression guard / Solo calibration probe): when speculative
+                // throughput lags Solo T=1, skip neural drafting and keep drafter context synchronized.
                 if (!skip_neural_next && cur_mtp && !req_minp_rule && !eos && produced_n < max_new &&
                     !probe_running && policy.skip_mtp_draft()) {
+                    skip_neural_next = true;
+                }
+                if (!skip_neural_next && cur_df2 && !dfly2_mode && o.draft_conf <= 0.0 && !req_minp_rule && !eos &&
+                    produced_n < max_new && !probe_running && policy.skip_df2_draft()) {
                     skip_neural_next = true;
                 }
                 if (cur_mtp && !skip_neural_next && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
@@ -17952,9 +17956,14 @@ int main(int argc, char** argv) {
                 // Exclude blocking adaptive-swap join time from window cost pricing: periodic token-count triggers fire
                 // disproportionately on wider windows (e.g. T4 vs T3), biasing cost_[4] upward and collapsing to T3.
                 const double policy_ms_now = std::max(0.1, round_ms_now - adapt_join_ms);
-                const bool timed_now = timed_round && !ver.captured_last();
+                const bool ran_neural_draft_next =
+                    !skip_neural_next && (cur_df2 || cur_mtp) && !eos && produced_n < max_new;
+                const bool restarting_neural_t1 = T == 1 && !neural_ran_this_round && ran_neural_draft_next;
+                const bool timed_now = timed_round && !ver.captured_last() && !restarting_neural_t1;
                 if (timed_now && !eos && chain_n == 0) {
-                    const int round_steps = skip_neural_next ? 0 : ((cur_df2 && !dfly2_mode) ? 1 : -1);
+                    const int round_steps = !ran_neural_draft_next ? 0
+                                          : (cur_df2 && !dfly2_mode) ? 1
+                                          : (T == 1 ? 1 : -1);
                     if (req_copy_hybrid) {
                         hdec.use_copy = from_sfx;
                         hdec.window_rows = hybrid_total_rows;
@@ -20365,6 +20374,11 @@ int main(int argc, char** argv) {
                 policy.skip_mtp_draft()) {
                 skip_neural_next = true;
             }
+            if (!skip_neural_next && cur_df2 && !dfly2_mode && o.draft_conf <= 0.0 && !minp_rule &&
+                (int64_t) produced.size() < max_new && follow.empty() && dump == nullptr && hashes == nullptr &&
+                o.spec_corrupt == 0 && policy.skip_df2_draft()) {
+                skip_neural_next = true;
+            }
             bool drafted = (int64_t) produced.size() >= max_new;
             bool mtp_chain_pending = false;
             bool mtp_prefill_pending = false;
@@ -20487,9 +20501,14 @@ int main(int argc, char** argv) {
             // A round that captured its window's graph is not the window's cost: on the RX 9060 XT (Gyro-M, 1K) the
             // first 3-token round priced T3 above T4, and the 5- and 6-token windows, scaled from it, were never tried
             // (upstream took them 12 times)
-            const bool timed = timed_round && !ver.captured_last();
+            const bool ran_neural_draft_next =
+                !skip_neural_next && (cur_df2 || cur_mtp) && (int64_t) produced.size() < max_new;
+            const bool restarting_neural_t1 = T == 1 && !neural_ran_this_round && ran_neural_draft_next;
+            const bool timed = timed_round && !ver.captured_last() && !restarting_neural_t1;
             if (timed && chain_n == 0) {
-                const int round_steps = skip_neural_next ? 0 : ((cur_df2 && !dfly2_mode) ? 1 : -1);
+                const int round_steps = !ran_neural_draft_next ? 0
+                                      : (cur_df2 && !dfly2_mode) ? 1
+                                      : (T == 1 ? 1 : -1);
                 if (copy_hybrid_on) {
                     hdec.use_copy = from_sfx;
                     hdec.window_rows = hybrid_total_rows;
