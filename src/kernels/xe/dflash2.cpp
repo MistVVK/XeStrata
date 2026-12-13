@@ -314,11 +314,13 @@ sycl::event df2_attention_v2(sycl::queue& qu, const float* q, const float* kring
     constexpr int QPerKv = kDf2Rows * Gqa;
     static_assert((QPerKv % 32) == 0, "QPerKv for 8 rows must be a multiple of 32");
     constexpr int GroupsPerKv = QPerKv / 32;
+    constexpr int HD4 = HD / 4;
     (void) xq; (void) xd;   // the combine quantizes the rows
     return qu.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 2> Qs({32, HD}, h), Ks({32, HD + 4}, h);
-        sycl::local_accessor<float, 3> Ps({8, 32, 4}, h);   // per sub-group: its 4 queries' scores
-        sycl::local_accessor<float, 2> ml({8, 8}, h);       // per sub-group: m[0..3], l[4..7]
+        sycl::local_accessor<sycl::float4, 2> Qs({32, HD4}, h);
+        sycl::local_accessor<sycl::float4, 2> Ks({32, HD4 + 1}, h);   // +1 float4 pad avoids 32-bank SLM conflicts
+        sycl::local_accessor<sycl::float4, 2> Ps({8, 32}, h);         // per sub-group: its 4 queries' weights
+        sycl::local_accessor<uint8_t, 1> s_ctx_ok(sycl::range<1>(32), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) kDf2PartChunks, (size_t) (KvHeads * GroupsPerKv) * 256}, {1, 256}),
                        [=](nd_item<2> it) [[sycl::reqd_work_group_size(1, 256), sycl::reqd_sub_group_size(32)]] {
             const sycl::sub_group sg = it.get_sub_group();
@@ -333,105 +335,123 @@ sycl::event df2_attention_v2(sycl::queue& qu, const float* q, const float* kring
             const int nkeys = nctx + kDf2Rows;
             const int k_begin = chunk * CK;
             const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
-            float* const pbase = part + (((size_t) chunk * KvHeads + kvh) * (size_t) QPerKv + (size_t) qi_base + (size_t) qg * 4) * 130;
+            float* const pbase =
+                part + (((size_t) chunk * KvHeads + kvh) * (size_t) QPerKv + (size_t) qi_base + (size_t) qg * 4) * 130;
             if (k_begin >= nkeys) {
                 for (int i = lane; i < 4 * 130; i += WARP) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
                 return;
             }
             const float scale = sycl::rsqrt((float) HD);
-            for (int i = tid; i < 32 * HD; i += 256) {   // the group's 32 queries, scaled once
-                const int ql = i / HD, d = i % HD;
+            for (int i = tid; i < 32 * HD4; i += 256) {   // the group's 32 queries, scaled once via float4
+                const int ql = i / HD4, d4 = i % HD4;
                 const int qi_abs = qi_base + ql;
                 const int row = qi_abs / Gqa, g = qi_abs % Gqa;
-                Qs[ql][d] = q[((size_t) row * NH + static_cast<size_t>(kvh * Gqa) + g) * HD + d] * scale;
+                const sycl::float4 qv = *reinterpret_cast<const sycl::float4*>(
+                    q + ((size_t) row * NH + static_cast<size_t>(kvh * Gqa) + g) * HD + (size_t) d4 * 4);
+                Qs[ql][d4] = qv * scale;
             }
-            if (lane < 4) { ml[qg][lane] = -INFINITY; ml[qg][4 + lane] = 0.0f; }
-            float O[4][4];
+            float m_cur[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            float l_cur[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            sycl::float4 O[4];
 #pragma unroll
-            for (int qi = 0; qi < 4; ++qi)
-#pragma unroll
-                for (int j = 0; j < 4; ++j) O[qi][j] = 0.0f;
+            for (int qi = 0; qi < 4; ++qi) O[qi] = sycl::float4(0.0f);
             const int k_end = sycl::min(k_begin + CK, nkeys);
             auto load_tile = [&](int k0, const float* ring, const float* blk) {
-                for (int i = tid; i < 32 * (HD / 4); i += 256) {
-                    const int t = i / (HD / 4), d = (i % (HD / 4)) * 4, k = k0 + t;
+                for (int i = tid; i < 32 * HD4; i += 256) {
+                    const int t = i / HD4, d4 = i % HD4, k = k0 + t;
                     sycl::float4 v(0.0f);
                     if (k < nctx) {
-                        const int64_t pos = lo + k;
-                        const int slot = (int) (pos % ring_slots);
-                        const bool ok = tag == nullptr || tag[slot] == (ep | pos);
-                        if (ok) v = *reinterpret_cast<const sycl::float4*>(ring + ((size_t) kvh * ring_slots + slot) * HD + d);
+                        if (s_ctx_ok[t] != 0u) {
+                            const int slot = (int) ((lo + k) % ring_slots);
+                            v = *reinterpret_cast<const sycl::float4*>(
+                                ring + ((size_t) kvh * ring_slots + slot) * HD + (size_t) d4 * 4);
+                        }
                     } else if (k < nkeys) {
-                        v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * KvHeads + kvh) * HD + d);
+                        v = *reinterpret_cast<const sycl::float4*>(
+                            blk + ((size_t) (k - nctx) * KvHeads + kvh) * HD + (size_t) d4 * 4);
                     }
-                    Ks[t][d + 0] = v.x();
-                    Ks[t][d + 1] = v.y();
-                    Ks[t][d + 2] = v.z();
-                    Ks[t][d + 3] = v.w();
+                    Ks[t][d4] = v;
                 }
             };
+            const int row_q[4] = {(qi_base + qg * 4 + 0) / Gqa, (qi_base + qg * 4 + 1) / Gqa,
+                                  (qi_base + qg * 4 + 2) / Gqa, (qi_base + qg * 4 + 3) / Gqa};
             for (int k0 = k_begin; k0 < k_end; k0 += 32) {
+                if (tid < 32) {
+                    const int k = k0 + tid;
+                    uint8_t ok = 0u;
+                    if (k < nctx) {
+                        const int64_t pos = lo + k;
+                        ok = (tag == nullptr || tag[(int) (pos % ring_slots)] == (ep | pos)) ? 1u : 0u;
+                    }
+                    s_ctx_ok[tid] = ok;
+                }
                 sycl::group_barrier(it.get_group());
                 load_tile(k0, kring, kblk);
                 sycl::group_barrier(it.get_group());
                 const int t = lane, k = k0 + t;
-                bool ctx_ok = false;
-                if (k < nctx) {
-                    const int64_t pos = lo + k;
-                    ctx_ok = tag == nullptr || tag[(int) (pos % ring_slots)] == (ep | pos);
+                const bool ctx_ok = s_ctx_ok[t] != 0u;
+                // Compute all 4 queries' Q@K^T simultaneously so each Ks[t][d4] float4 is read from SLM once (16x
+                // fewer SLM reads than scalar per-query loop).
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (k < nkeys && (k >= nctx || ctx_ok)) {
+                    const int qbase = qg * 4;
+#pragma unroll 4
+                    for (int d4 = 0; d4 < HD4; ++d4) {
+                        const sycl::float4 kv = Ks[t][d4];
+#pragma unroll
+                        for (int qi = 0; qi < 4; ++qi) {
+                            const sycl::float4 qv = Qs[qbase + qi][d4];
+                            acc[qi] = sycl::fma(qv.x(), kv.x(), acc[qi]);
+                            acc[qi] = sycl::fma(qv.y(), kv.y(), acc[qi]);
+                            acc[qi] = sycl::fma(qv.z(), kv.z(), acc[qi]);
+                            acc[qi] = sycl::fma(qv.w(), kv.w(), acc[qi]);
+                        }
+                    }
                 }
+                float pv[4];
 #pragma unroll
                 for (int qi = 0; qi < 4; ++qi) {
-                    float sc = -INFINITY;
-                    const int row = (qi_base + qg * 4 + qi) / Gqa;
+                    const int row = row_q[qi];
                     const int k_lim = Causal ? (nctx + row + 1) : nkeys;
-                    if (k < k_lim && !(k < nctx && (!ctx_ok || lo + k <= s + row - window))) {
-                        float acc = 0.0f;
-#pragma clang loop unroll(disable)
-                        for (int d = 0; d < HD; ++d) acc = sycl::fma(Qs[qg * 4 + qi][d], Ks[t][d], acc);
-                        sc = acc;
-                    }
+                    const float sc =
+                        (k < k_lim && !(k < nctx && (!ctx_ok || lo + k <= s + row - window))) ? acc[qi] : -INFINITY;
                     float tmax = sc;
                     for (int o = 16; o > 0; o >>= 1) tmax = sycl::fmax(tmax, xorf(sg, tmax, o));
-                    const float m_old = ml[qg][qi];
+                    const float m_old = m_cur[qi];
                     const float mn = sycl::fmax(m_old, tmax);
-                    const float corr = (m_old == -INFINITY) ? 0.0f : sycl::exp(m_old - mn);
-                    const float p = sc == -INFINITY ? 0.0f : sycl::exp(sc - mn);
+                    const float corr = (m_old == -INFINITY || mn == -INFINITY) ? 0.0f : sycl::exp(m_old - mn);
+                    const float p = (sc == -INFINITY) ? 0.0f : sycl::exp(sc - mn);
                     float psum = p;
                     for (int o = 16; o > 0; o >>= 1) psum += xorf(sg, psum, o);
-                    if (lane == 0) {
-                        ml[qg][4 + qi] = ml[qg][4 + qi] * corr + psum;
-                        ml[qg][qi] = mn;
-                    }
-                    Ps[qg][lane][qi] = p;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) O[qi][j] *= corr;
+                    m_cur[qi] = mn;
+                    l_cur[qi] = l_cur[qi] * corr + psum;
+                    pv[qi] = p;
+                    O[qi] *= corr;
                 }
+                Ps[qg][lane] = sycl::float4(pv[0], pv[1], pv[2], pv[3]);
                 sycl::group_barrier(it.get_group());
                 load_tile(k0, vring, vblk);
                 sycl::group_barrier(it.get_group());
-#pragma clang loop unroll(disable)
+#pragma unroll 4
                 for (int tk = 0; tk < 32; ++tk) {
-                    const float v0 = Ks[tk][lane * 4 + 0];
-                    const float v1 = Ks[tk][lane * 4 + 1];
-                    const float v2 = Ks[tk][lane * 4 + 2];
-                    const float v3 = Ks[tk][lane * 4 + 3];
-#pragma unroll
-                    for (int qi = 0; qi < 4; ++qi) {
-                        const float p = Ps[qg][tk][qi];
-                        O[qi][0] = sycl::fma(p, v0, O[qi][0]);
-                        O[qi][1] = sycl::fma(p, v1, O[qi][1]);
-                        O[qi][2] = sycl::fma(p, v2, O[qi][2]);
-                        O[qi][3] = sycl::fma(p, v3, O[qi][3]);
-                    }
+                    const sycl::float4 vv = Ks[tk][lane];
+                    const sycl::float4 pw = Ps[qg][tk];
+                    O[0] = sycl::fma(sycl::float4(pw.x()), vv, O[0]);
+                    O[1] = sycl::fma(sycl::float4(pw.y()), vv, O[1]);
+                    O[2] = sycl::fma(sycl::float4(pw.z()), vv, O[2]);
+                    O[3] = sycl::fma(sycl::float4(pw.w()), vv, O[3]);
                 }
             }
-            sycl::group_barrier(it.get_group());
 #pragma unroll
             for (int qi = 0; qi < 4; ++qi) {
-                if (lane == 0) { pbase[static_cast<size_t>(qi * 130)] = ml[qg][qi]; pbase[static_cast<size_t>(qi * 130) + 1] = ml[qg][4 + qi]; }
-#pragma unroll
-                for (int j = 0; j < 4; ++j) pbase[qi * 130 + 2 + lane * 4 + j] = O[qi][j];
+                if (lane == 0) {
+                    pbase[static_cast<size_t>(qi * 130)] = m_cur[qi];
+                    pbase[static_cast<size_t>(qi * 130) + 1] = l_cur[qi];
+                }
+                pbase[qi * 130 + 2 + lane * 4 + 0] = O[qi].x();
+                pbase[qi * 130 + 2 + lane * 4 + 1] = O[qi].y();
+                pbase[qi * 130 + 2 + lane * 4 + 2] = O[qi].z();
+                pbase[qi * 130 + 2 + lane * 4 + 3] = O[qi].w();
             }
         });
     });
