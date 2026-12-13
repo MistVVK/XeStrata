@@ -97,6 +97,7 @@ struct MmaArgs {
     const int32_t* row_ids = nullptr;
     int64_t ldy = 0;
     int M = 0;
+    int a_rows_cap = 0;
     int vocab_offset = 0;
     uint32_t n_vocab = 0;
     bool add = false;
@@ -652,9 +653,9 @@ struct IqrExtractScalesKernel {
 // 1. Intel XMX (8x16x32 Xe2 and 8x8x32 Xe-HPG)
 // ============================================================================
 
-template<int B, bool TWO_RT, bool VHEAD, bool GLOBAL_A = false, bool Paired = false>
+template<int B, bool TWO_RT, bool VHEAD, bool GLOBAL_A = false, bool Paired = false, int KW_V = 4>
 struct IqrXmx16SmallKernel {
-    static constexpr int KW = 4;
+    static constexpr int KW = KW_V;
     static constexpr int JN = 16;
     static constexpr int IM = 8;
     static constexpr int IK = 32;
@@ -850,17 +851,14 @@ struct IqrXmx16SmallKernel {
         }
         sycl::group_barrier(grp);
 
-        if (sgid == 0) {
+        for (int t = sgid; t < kAlRows; t += KW) {
+            if (t < a.M) {
+                float sum = 0.0f;
 #pragma unroll
-            for (int t = 0; t < kAlRows; ++t) {
-                if (t < a.M) {
-                    float sum = 0.0f;
-#pragma unroll
-                    for (int w = 0; w < KW; ++w) {
-                        sum += s_red[static_cast<size_t>((w * kAlRows + t) * JN + lane)];
-                    }
-                    store_out(a, t, r, sum);
+                for (int w = 0; w < KW; ++w) {
+                    sum += s_red[static_cast<size_t>((w * kAlRows + t) * JN + lane)];
                 }
+                store_out(a, t, r, sum);
             }
         }
 #else
@@ -1506,14 +1504,18 @@ struct IqrXmx16FusedGemmKernel {
 template<int B> using Xmx16Fused64 = IqrXmx16FusedGemmKernel<B, false>;
 template<int B> using Xmx16Fused64Pair = IqrXmx16FusedGemmKernel<B, true>;
 template<int B> using Xmx16Small8 = IqrXmx16SmallKernel<B, false, false>;
+template<int B> using Xmx16Small8Kw8 = IqrXmx16SmallKernel<B, false, false, false, false, 8>;
 template<int B> using Xmx16Small16 = IqrXmx16SmallKernel<B, true, false>;
 template<int B> using Xmx16Small8Pair = IqrXmx16SmallKernel<B, false, false, false, true>;
+template<int B> using Xmx16Small8Kw8Pair = IqrXmx16SmallKernel<B, false, false, false, true, 8>;
 template<int B> using Xmx16Small16Pair = IqrXmx16SmallKernel<B, true, false, false, true>;
 template<int B> using Xmx16Small8Vh = IqrXmx16SmallKernel<B, false, true>;
 template<int B> using Xmx16Small16Vh = IqrXmx16SmallKernel<B, true, true>;
 template<int B> using Xmx16Small8Global = IqrXmx16SmallKernel<B, false, false, true>;
+template<int B> using Xmx16Small8Kw8Global = IqrXmx16SmallKernel<B, false, false, true, false, 8>;
 template<int B> using Xmx16Small16Global = IqrXmx16SmallKernel<B, true, false, true>;
 template<int B> using Xmx16Small8GlobalPair = IqrXmx16SmallKernel<B, false, false, true, true>;
+template<int B> using Xmx16Small8Kw8GlobalPair = IqrXmx16SmallKernel<B, false, false, true, true, 8>;
 template<int B> using Xmx16Small16GlobalPair = IqrXmx16SmallKernel<B, true, false, true, true>;
 template<int B> using Xmx16Small8VhGlobal = IqrXmx16SmallKernel<B, false, true, true>;
 template<int B> using Xmx16Small16VhGlobal = IqrXmx16SmallKernel<B, true, true, true>;
@@ -6888,13 +6890,32 @@ bool small_global_a_ok(sycl::queue& q) {
     return per_device.get(q.get_device(), [&q] { return builds<Kernel<3>>(q); });
 }
 
+int xmx_small_kw_env() noexcept {
+    static const int kw = [] {
+        const char* v = strata::env_get("IQR_XMX_SMALL_KW");
+        return v ? static_cast<int>(std::strtol(v, nullptr, 10)) : 0;
+    }();
+    return kw;
+}
+
+bool xmx16_small_kw8_ok(const sycl::queue& q, uint32_t nkb) {
+    const int kw_env = xmx_small_kw_env();
+    if (kw_env == 4 || nkb < 8u) return false;
+    static core::PerDevice<bool> fits;
+    return fits.get(q.get_device(), [&q] {
+        const auto d = q.get_device();
+        return d.get_info<sycl::info::device::local_mem_size>() >= static_cast<size_t>(Xmx16Small8Kw8<3>::kLocal) &&
+               d.get_info<sycl::info::device::max_work_group_size>() >= static_cast<size_t>(Xmx16Small8Kw8<3>::kLanes);
+    });
+}
+
 template<int M, template<int> class Global, template<int> class Staged, bool VHEAD, bool Paired = false>
 sycl::event dispatch_xmx16_small(sycl::queue& q, const MmaArgs& a, int b,
                                  const std::conditional_t<Paired, PairSide, EmptyPair>& pr = {}) {
-    // Arc Pro B70: at M=8, 128 GRFs and global A cut down-projection time by 36%; the two-row-tile path
+    // Arc Pro B70: at M<=8, 128 GRFs and global A cut down-projection time by 36%; the two-row-tile path
     // needs 256 GRFs to avoid the wide-N slowdown at M=16. B still decodes to SLM before the matrix multiply.
-    // Partial row tiles still use the predicated SLM loads; global A must never read a missing row.
-    const bool direct = a.M == M && small_global_a_ok<Global>(q);
+    // Global A loads M rows directly; allow partial M < M_tile whenever the caller guarantees >= M_tile rows allocated.
+    const bool direct = (a.M == M || a.a_rows_cap >= M) && small_global_a_ok<Global>(q);
     if constexpr (VHEAD) {
         return direct ? dispatch_b_mad<Global, true>(q, a, b) : dispatch_b_mad<Staged, true>(q, a, b);
     } else if constexpr (Paired) {
@@ -6908,9 +6929,14 @@ sycl::event dispatch_xmx16_small(sycl::queue& q, const MmaArgs& a, int b,
 bool run_mma_pair_small(sycl::queue& q, int backend, const MmaArgs& a, const PairSide& pr, int b, sycl::event& ev) {
     switch (backend) {
         case 1:
-            ev = (a.M <= 8) ? dispatch_xmx16_small<8, Xmx16Small8GlobalPair, Xmx16Small8Pair, false, true>(q, a, b, pr)
-                            : dispatch_xmx16_small<16, Xmx16Small16GlobalPair, Xmx16Small16Pair, false, true>(
-                                  q, a, b, pr);
+            if (a.M <= 8) {
+                const bool kw8 = xmx16_small_kw8_ok(q, a.c.nkb);
+                ev = kw8 ? dispatch_xmx16_small<8, Xmx16Small8Kw8GlobalPair, Xmx16Small8Kw8Pair, false, true>(q, a, b,
+                                                                                                              pr)
+                         : dispatch_xmx16_small<8, Xmx16Small8GlobalPair, Xmx16Small8Pair, false, true>(q, a, b, pr);
+            } else {
+                ev = dispatch_xmx16_small<16, Xmx16Small16GlobalPair, Xmx16Small16Pair, false, true>(q, a, b, pr);
+            }
             return true;
         case 2:
             ev = dispatch_b_all<Xmx8Small16Pair, false, true>(q, a, b, pr);
@@ -6938,8 +6964,13 @@ bool run_mma_one(sycl::queue& q, void* stream, int backend, const MmaArgs& a, in
         switch (backend) {
             case 1:
                 if (small) {
-                    ev = (a.M <= 8) ? dispatch_xmx16_small<8, Xmx16Small8Global, Xmx16Small8, false>(q, a, b)
-                                    : dispatch_xmx16_small<16, Xmx16Small16Global, Xmx16Small16, false>(q, a, b);
+                    if (a.M <= 8) {
+                        const bool kw8 = xmx16_small_kw8_ok(q, a.c.nkb);
+                        ev = kw8 ? dispatch_xmx16_small<8, Xmx16Small8Kw8Global, Xmx16Small8Kw8, false>(q, a, b)
+                                 : dispatch_xmx16_small<8, Xmx16Small8Global, Xmx16Small8, false>(q, a, b);
+                    } else {
+                        ev = dispatch_xmx16_small<16, Xmx16Small16Global, Xmx16Small16, false>(q, a, b);
+                    }
                 } else {
                     ev = dispatch_b_all<Xmx16Pref32, false>(q, a, b);
                 }
@@ -7011,7 +7042,8 @@ int mma_backend_kind(void* stream) { return detect_backend(queue_for(stream)); }
 namespace xe_detail {
 
 bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y,
-                  uint16_t* y_bf16, uint16_t* y_f16, int64_t ldy, bool add, void* stream, sycl::event& ev) {
+                  uint16_t* y_bf16, uint16_t* y_f16, int64_t ldy, bool add, void* stream, sycl::event& ev,
+                  int a_rows_cap) {
     if (M < 2) return false;
     const int backend = detect_backend(q);
     if (backend == 0) return false;
@@ -7039,13 +7071,14 @@ bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const fl
     a.y_f16 = y_f16;
     a.ldy = ldy;
     a.M = M;
+    a.a_rows_cap = a_rows_cap;
     a.add = add;
     return run_mma_one(q, stream, backend, a, b, false, ev);
 }
 
 bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs,
                        int M, void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1,
-                       void* stream, sycl::event& ev) {
+                       void* stream, sycl::event& ev, int a_rows_cap) {
     if (M <= 0 || prefill::prefill_fp32_ref_enabled()) return false;
     if (w0.form.kind != w1.form.kind || w0.form.bits != w1.form.bits || w0.cols != w1.cols ||
         w0.form.rotated != w1.form.rotated || w0.form.has_256_group() != w1.form.has_256_group()) {
@@ -7092,6 +7125,7 @@ bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1,
     a0.y_f16 = (out_kind0 == 2) ? static_cast<uint16_t*>(y0) : nullptr;
     a0.ldy = ldy0;
     a0.M = M;
+    a0.a_rows_cap = a_rows_cap;
     a0.add = false;
 
     PairSide pr{};

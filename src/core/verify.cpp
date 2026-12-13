@@ -408,7 +408,7 @@ void verify_iqr_proj(const WeightRef* w, const float* x_f32, float* y, int64_t n
             iqr::had_quant_act_v2_i8(x_f32, n_in, n_tok, (int) n_in, w->iq->form.fwht_block, w->iq->xform_smooth_inv,
                                      w->iq->xform_sign, w->iq_xq, w->iq_xs, stream);
         }
-        iqr::gemm(*w->iq, w->iq_xq, w->iq_xs, n_tok, y, n_out, stream);
+        iqr::gemm(*w->iq, w->iq_xq, w->iq_xs, n_tok, y, n_out, stream, false, strata::kernels::kWindowMaxT);
         return;
     }
     if (w->iq->form.rotated) {
@@ -416,7 +416,7 @@ void verify_iqr_proj(const WeightRef* w, const float* x_f32, float* y, int64_t n
             const auto sm = w->iq->form.has_256_group() ? iqr::ActScaleMode::Group256 : iqr::ActScaleMode::Group128;
             iqr::had_quant_act_i8(x_f32, n_in, n_tok, (int) n_in, w->iq_xq, w->iq_xs, sm, stream);
         }
-        iqr::gemm(*w->iq, w->iq_xq, w->iq_xs, n_tok, y, n_out, stream);
+        iqr::gemm(*w->iq, w->iq_xq, w->iq_xs, n_tok, y, n_out, stream, false, strata::kernels::kWindowMaxT);
     } else {
         iqr::logits_i8(*w->iq, x_f32, n_in, n_tok, y, n_out, stream);
     }
@@ -446,9 +446,11 @@ bool verify_iqr_pair(const WeightRef* w0, const WeightRef* w1, const float* x_f3
         }
     }
     if ((w0->iq->rows % 128) != 0 && (w1->iq->rows % 128) == 0) {
-        iqr::gemm_pair_ex(*w1->iq, *w0->iq, w0->iq_xq, w0->iq_xs, n_tok, y1, n_out1, 0, y0, n_out0, 0, stream);
+        iqr::gemm_pair_ex(*w1->iq, *w0->iq, w0->iq_xq, w0->iq_xs, n_tok, y1, n_out1, 0, y0, n_out0, 0, stream,
+                          strata::kernels::kWindowMaxT);
     } else {
-        iqr::gemm_pair_ex(*w0->iq, *w1->iq, w0->iq_xq, w0->iq_xs, n_tok, y0, n_out0, 0, y1, n_out1, 0, stream);
+        iqr::gemm_pair_ex(*w0->iq, *w1->iq, w0->iq_xq, w0->iq_xs, n_tok, y0, n_out0, 0, y1, n_out1, 0, stream,
+                          strata::kernels::kWindowMaxT);
     }
     return true;
 }

@@ -342,7 +342,7 @@ void gated_had_quant_v2_i8(const float* gate_up, const float* up_opt, int M, int
 /// Generic IQR GEMM / GEMV: Y[M, N] = X[M, K] @ W[N, K]^T (or += when `add` is true).
 /// Automatically selects Split-K DP4a GEMV vs 3-GPU int8 MMA (XMX / WMMA / NVIDIA mma_s8 / joint_matrix).
 void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, void* stream,
-          bool add = false);
+          bool add = false, int a_rows_cap = 0);
 void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y, int64_t ldy, void* stream);
 void gemm_f16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y_f16, int64_t ldy, void* stream);
 
@@ -353,7 +353,8 @@ void gemm_f16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint
 /// w0.form.has_256_group() == w1.form.has_256_group() && (w0.rows % 128 == 0)`, falling back to two sequential
 /// `gemm*` calls sharing `(xq, xs)` otherwise.
 void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs, int M,
-                  void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1, void* stream);
+                  void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1, void* stream,
+                  int a_rows_cap = 0);
 
 /// Typed W0-2 wrapper over ActView: enforces I8 + RadFwht128UnnormI8 input and dispatches FP32 / BF16 / FP16 output.
 inline void gemm_view(const WeightDev& w, const strata::prefill::ActView& xq_view,

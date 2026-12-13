@@ -3375,7 +3375,7 @@ sycl::event dispatch_gemv_madg_sc(sycl::queue& q, const DevCtx& c, const int8_t*
 
 template<bool OUT16>
 void launch_gemm_impl(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y_f32, uint16_t* y_16,
-                      bool out_f16, int64_t ldy, void* stream, bool add) {
+                      bool out_f16, int64_t ldy, void* stream, bool add, int a_rows_cap = 0) {
     if (!w.codes || !w.scale || !xq || !xs || (OUT16 ? !y_16 : !y_f32) || M <= 0 || w.rows <= 0 || w.cols <= 0 ||
         (w.cols % kBlockK) != 0) {
         throw core::DeviceError("iqr::gemm: invalid arguments");
@@ -3395,7 +3395,7 @@ void launch_gemm_impl(const WeightDev& w, const int8_t* xq, const float* xs, int
         sycl::event ev;
         uint16_t* y_bf16 = (OUT16 && !out_f16) ? y_16 : nullptr;
         uint16_t* y_f16 = (OUT16 && out_f16) ? y_16 : nullptr;
-        if (iqr_mma_gemm(q, w, xq, xs, M, y_f32, y_bf16, y_f16, ldy, add, stream, ev)) {
+        if (iqr_mma_gemm(q, w, xq, xs, M, y_f32, y_bf16, y_f16, ldy, add, stream, ev, a_rows_cap)) {
             finish_launch(stream, ev, "iqr_mma_gemm");
             return;
         }
@@ -3641,8 +3641,9 @@ void gated_had_quant_v2_i8(const float* gate_up, const float* up_opt, int M, int
     launch_gated_had_quant_v2(gate_up, up_opt, M, K, act, fwht_block, smooth_inv, sign_u8, q, s, out_gated_opt, stream);
 }
 
-void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, void* stream, bool add) {
-    launch_gemm_impl<false>(w, xq, xs, M, y, nullptr, false, ldy, stream, add);
+void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, void* stream, bool add,
+          int a_rows_cap) {
+    launch_gemm_impl<false>(w, xq, xs, M, y, nullptr, false, ldy, stream, add, a_rows_cap);
 }
 
 void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y, int64_t ldy, void* stream) {
@@ -3654,7 +3655,8 @@ void gemm_f16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint
 }
 
 void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs, int M,
-                  void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1, void* stream) {
+                  void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1, void* stream,
+                  int a_rows_cap) {
     if (!w0.codes || !w0.scale || !w1.codes || !w1.scale || !xq || !xs || !y0 || !y1 || M <= 0 || w0.rows <= 0 ||
         w1.rows <= 0 || w0.cols <= 0 || w1.cols <= 0 || (w0.cols % kBlockK) != 0 || (w1.cols % kBlockK) != 0 ||
         out_kind0 < 0 || out_kind0 > 2 || out_kind1 < 0 || out_kind1 > 2) {
@@ -3666,7 +3668,7 @@ void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, co
     if (compat) {
         auto& q = queue_for(stream);
         sycl::event ev;
-        if (iqr_mma_gemm_pair(q, w0, w1, xq, xs, M, y0, ld0, out_kind0, y1, ld1, out_kind1, stream, ev)) {
+        if (iqr_mma_gemm_pair(q, w0, w1, xq, xs, M, y0, ld0, out_kind0, y1, ld1, out_kind1, stream, ev, a_rows_cap)) {
             finish_launch(stream, ev, "iqr_mma_gemm_pair");
             return;
         }
@@ -3761,7 +3763,7 @@ void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, co
     auto run_one = [&](const WeightDev& w, void* y, int64_t ld, int out_kind) {
         if (out_kind == 2) gemm_f16(w, xq, xs, M, static_cast<uint16_t*>(y), ld, stream);
         else if (out_kind == 1) gemm_bf16(w, xq, xs, M, static_cast<uint16_t*>(y), ld, stream);
-        else gemm(w, xq, xs, M, static_cast<float*>(y), ld, stream, false);
+        else gemm(w, xq, xs, M, static_cast<float*>(y), ld, stream, false, a_rows_cap);
     };
     run_one(w0, y0, ld0, out_kind0);
     run_one(w1, y1, ld1, out_kind1);

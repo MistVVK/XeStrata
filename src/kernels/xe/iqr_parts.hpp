@@ -581,11 +581,12 @@ inline void decode_scalar_unit_i8(const RawUnit<B, false>& r, const DevCtx& c, c
 /// Internal bridge to 3-GPU int8 matrix engine kernels (src/kernels/xe/iqr_mma.cpp).
 /// Returns true and fills `ev` if a matrix-engine kernel handled the call, false to fall back to DP4a.
 bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y,
-                  uint16_t* y_bf16, uint16_t* y_f16, int64_t ldy, bool add, void* stream, sycl::event& ev);
+                  uint16_t* y_bf16, uint16_t* y_f16, int64_t ldy, bool add, void* stream, sycl::event& ev,
+                  int a_rows_cap = 0);
 
 bool iqr_mma_gemm_pair(sycl::queue& q, const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs,
                        int M, void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1,
-                       void* stream, sycl::event& ev);
+                       void* stream, sycl::event& ev, int a_rows_cap = 0);
 
 bool iqr_mma_logits_vocab(sycl::queue& q, const VheadDev& head, const int8_t* xh, const int8_t* xl, const float* xs,
                           int M, float* logits, int64_t ld_logits, sycl::event& ev);
