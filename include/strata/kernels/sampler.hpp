@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/kernels/sampler.hpp - the sampler chain, host-callable (P2.S2).
@@ -79,6 +80,11 @@ bool gumbel_active();            // what the sampler consults: the mode, and in 
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
+// The greedy pick of sample_tokens without a history (p greedy; its bias and mask as there) and, from the same pass
+// over the logits, logits_nonfinite_rows' flags (verify_kernels.hpp): flags[t * n_blocks + b] = 1 when slice b of row
+// t holds a NaN or an infinity, else 0; n_blocks 1..32.  The same picks and the same flags as the two launches.
+void sample_tokens_nonfinite(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, int* out,
+                             uint32_t* flags, int n_blocks, void* stream);
 
 // One parameter record per row, on the device. A negative penalty_last_n leaves that row's output unchanged.
 // Each record's counter and allowed pointer belong to that row (not row zero of a window).

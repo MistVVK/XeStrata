@@ -30,7 +30,8 @@
 
 namespace strata::kernels {
 
-template <int THREADS, typename D> class SampleKernel;   // asked for its work-group (work_group_upto_1024)
+// NF: the greedy pick that also writes the rows' non-finite flags (sample_tokens_nonfinite)
+template <int THREADS, typename D, bool NF = false> class SampleKernel;   // asked for its work-group (work_group_upto_1024)
 template <int THREADS> using SampleKernelDouble = SampleKernel<THREADS, double>;
 template <int THREADS> using SampleKernelFloat = SampleKernel<THREADS, float>;
 
@@ -444,18 +445,20 @@ namespace {
 // The sampler's kernel with THREADS work-items a token (1024 where the device takes it: the argmax and the top-k are
 // the same with any count, ties going to the lowest id); D sums the kept probabilities, double where the device has
 // FP64 and float elsewhere (device_caps.hpp)
-template <int THREADS, typename D>
+template <int THREADS, typename D, bool NF = false>
 sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int n_vocab, const int* history,
                           int history_len, SamplerParams pp, bool greedy, size_t words, int* out,
                           const SamplerParams* rows = nullptr, bool gumbel = false,
-                          SampleCandidates* out_cands = nullptr) {
+                          SampleCandidates* out_cands = nullptr, uint32_t* nf = nullptr, int nf_blocks = 0) {
+    // NF: the row in nf_blocks slices of per_block logits, a flag each (logits_nonfinite_rows' layout)
+    const int per_block = NF ? (n_vocab + nf_blocks - 1) / nf_blocks : n_vocab;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<unsigned, 1> bits(sycl::range<1>(words), h);
         sycl::local_accessor<float, 1> sv(sycl::range<1>(THREADS / WARP), h);
         sycl::local_accessor<int, 1> si(sycl::range<1>(THREADS / WARP), h);
         sycl::local_accessor<int, 1> sel_ids(sycl::range<1>(KMAX), h);
         sycl::local_accessor<float, 1> sel_logit(sycl::range<1>(KMAX), h);
-        h.parallel_for<SampleKernel<THREADS, D>>(sycl::nd_range<1>((size_t) n_tokens * THREADS, THREADS),
+        h.parallel_for<SampleKernel<THREADS, D, NF>>(sycl::nd_range<1>((size_t) n_tokens * THREADS, THREADS),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0);
             const int tid = (int) it.get_local_id(0);
@@ -471,10 +474,25 @@ sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int
             if (rows ? (row.greedy || row.temperature <= 0.0f) : greedy) {
                 float wv;
                 int wi;
+                // NF: the slices in which this item met a non-finite logit, a bit each.  The item's values go up, so
+                // the slice of a value is found by stepping, not dividing; the test is on the bits (exponent all
+                // ones), so a fast-math build cannot fold it away.
+                uint32_t bad = 0;
+                unsigned blk = 0;
+                int blk_end = 0;
+                if constexpr (NF) blk_end = per_block;
                 block_argmax<THREADS>(it, n_vocab, &sv[0], &si[0], [&](int v, float& s) {
+                    if constexpr (NF) {
+                        while (v >= blk_end) { ++blk; blk_end += per_block; }
+                        bad |= (uint32_t) ((sycl::bit_cast<uint32_t>(l[v]) & 0x7f800000u) == 0x7f800000u) << blk;
+                    }
                     s = apply_penalties(biased(row, l, v, draw_row, n_vocab), hit_count(w, b, v), row);
                     return true;
                 }, wv, wi);
+                if constexpr (NF) {
+                    bad = sycl::reduce_over_group(it.get_group(), bad, sycl::bit_or<uint32_t>());
+                    if (tid < nf_blocks) nf[(size_t) t * (size_t) nf_blocks + (size_t) tid] = (bad >> (unsigned) tid) & 1u;
+                }
                 // a tie between two -inf candidates leaves wi == n_vocab, and the serial version answered 0
                 if (tid == 0) {
                     const int id = (wi < n_vocab) ? wi : 0;
@@ -713,6 +731,109 @@ bool gumbel_active() {
     return !exact_sums() && g_gumbel_arm.load(std::memory_order_relaxed);
 }
 
+void sample_tokens_nonfinite(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, int* out,
+                             uint32_t* flags, int n_blocks, void* stream) {
+    if (n_tokens <= 0 || n_vocab <= 0) return;
+    if (!(p.greedy || p.temperature <= 0.0f) || flags == nullptr || n_blocks < 1 || n_blocks > 32)
+        throw core::DeviceError("sample_tokens_nonfinite: a greedy pick and 1..32 slices a row");
+    auto& q = core::Runtime::get().stream(stream);
+    static const bool old_sampler = strata::env_get("OLD_SAMPLER") != nullptr;
+    // Multi-block parallel greedy argmax + non-finite slice bitmask on large vocabularies when no bias/mask is active:
+    // keeps full GPU bandwidth at T=1..8 (64 work-groups per token) while fusing logits_nonfinite_rows into the same
+    // pass over `logits`.
+    constexpr int kGreedyBlocks = 64;
+    constexpr int kGreedyWg = 256;
+    if (!old_sampler && n_vocab >= 4096 && p.logit_bias == nullptr && p.allowed == nullptr) {
+        const size_t need = (size_t) n_tokens * kGreedyBlocks * (sizeof(float) + sizeof(int) + sizeof(uint32_t));
+        if (void* scratch = split_scratch(q, need)) {
+            auto* bv = static_cast<float*>(scratch);
+            auto* bi = reinterpret_cast<int*>(bv + (size_t) n_tokens * kGreedyBlocks);
+            auto* bf = reinterpret_cast<uint32_t*>(bi + (size_t) n_tokens * kGreedyBlocks);
+            const int per_block = (n_vocab + n_blocks - 1) / n_blocks;
+            q.submit([&](sycl::handler& h) {
+                constexpr int kNw = kGreedyWg / WARP;
+                sycl::local_accessor<float, 1> sv(sycl::range<1>(kNw), h);
+                sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
+                h.parallel_for(
+                    sycl::nd_range<2>({(size_t) n_tokens, (size_t) kGreedyBlocks * kGreedyWg}, {1, kGreedyWg}),
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kGreedyWg), sycl::reqd_sub_group_size(WARP)]] {
+                        const int t = (int) it.get_group(0);
+                        const int blk = (int) it.get_group(1);
+                        const int tid = (int) it.get_local_id(1);
+                        const int gid = blk * kGreedyWg + tid;
+                        const int stride = kGreedyBlocks * kGreedyWg;
+                        const float* row = logits + (size_t) t * (size_t) n_vocab;
+                        float best_v = -std::numeric_limits<float>::infinity();
+                        int best_i = n_vocab;
+                        uint32_t bad = 0;
+                        unsigned sl = gid < n_vocab ? (unsigned) (gid / per_block) : 0u;
+                        int sl_end = (int) (sl + 1u) * per_block;
+                        for (int v = gid; v < n_vocab; v += stride) {
+                            while (v >= sl_end) { ++sl; sl_end += per_block; }
+                            const float s = row[v];
+                            bad |= (uint32_t) ((sycl::bit_cast<uint32_t>(s) & 0x7f800000u) == 0x7f800000u) << sl;
+                            if (s > best_v || (s == best_v && v < best_i)) { best_v = s; best_i = v; }
+                        }
+                        const sycl::sub_group sg = it.get_sub_group();
+                        argmax_step(sg, best_v, best_i);
+                        const uint32_t wg_bad = sycl::reduce_over_group(it.get_group(), bad, sycl::bit_or<uint32_t>());
+                        const int warp = tid >> 5, lane = tid & 31;
+                        if (lane == 0) { sv[warp] = best_v; si[warp] = best_i; }
+                        sycl::group_barrier(it.get_group());
+                        if (warp == 0) {
+                            float wv = lane < kNw ? sv[lane] : -std::numeric_limits<float>::infinity();
+                            int wi = lane < kNw ? si[lane] : n_vocab;
+                            argmax_step(sg, wv, wi);
+                            if (lane == 0) {
+                                bv[(size_t) t * kGreedyBlocks + (size_t) blk] = wv;
+                                bi[(size_t) t * kGreedyBlocks + (size_t) blk] = wi;
+                                bf[(size_t) t * kGreedyBlocks + (size_t) blk] = wg_bad;
+                            }
+                        }
+                    });
+            });
+            const auto e = q.submit([&](sycl::handler& h) {
+                constexpr int kNw = kGreedyBlocks / WARP;
+                sycl::local_accessor<float, 1> sv(sycl::range<1>(kNw), h);
+                sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
+                h.parallel_for(
+                    sycl::nd_range<2>({(size_t) n_tokens, kGreedyBlocks}, {1, kGreedyBlocks}),
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kGreedyBlocks), sycl::reqd_sub_group_size(WARP)]] {
+                        const int t = (int) it.get_group(0);
+                        const int tid = (int) it.get_local_id(1);
+                        float wv = bv[(size_t) t * kGreedyBlocks + (size_t) tid];
+                        int wi = bi[(size_t) t * kGreedyBlocks + (size_t) tid];
+                        const uint32_t all_bad = sycl::reduce_over_group(
+                            it.get_group(), bf[(size_t) t * kGreedyBlocks + (size_t) tid], sycl::bit_or<uint32_t>());
+                        if (tid < n_blocks)
+                            flags[(size_t) t * (size_t) n_blocks + (size_t) tid] = (all_bad >> (unsigned) tid) & 1u;
+                        const sycl::sub_group sg = it.get_sub_group();
+                        argmax_step(sg, wv, wi);
+                        const int warp = tid >> 5, lane = tid & 31;
+                        if (lane == 0) { sv[warp] = wv; si[warp] = wi; }
+                        sycl::group_barrier(it.get_group());
+                        if (warp == 0) {
+                            float fv = lane < kNw ? sv[lane] : -std::numeric_limits<float>::infinity();
+                            int fi = lane < kNw ? si[lane] : n_vocab;
+                            argmax_step(sg, fv, fi);
+                            if (lane == 0) out[t] = fi < n_vocab ? fi : 0;
+                        }
+                    });
+            });
+            if (!stream) core::Runtime::get().wait(e, "sample_tokens_nonfinite");
+            return;
+        }
+    }
+    const int wg = xe::has_fp64(q) ? xe::work_group_upto_1024<SampleKernelDouble>(q)
+                                   : xe::work_group_upto_1024<SampleKernelFloat>(q);
+    if (wg < n_blocks) throw core::DeviceError("sample_tokens_nonfinite: the work-group is smaller than the slices");
+    // (the greedy branch sums nothing: one kernel for every device, in sample_tokens' work-group)
+    const auto e = wg == 1024  ? sample_launch<1024, float, true>(q, logits, n_tokens, n_vocab, nullptr, 0, p, true, 1, out, nullptr, false, nullptr, flags, n_blocks)
+                   : wg == 512 ? sample_launch<512, float, true>(q, logits, n_tokens, n_vocab, nullptr, 0, p, true, 1, out, nullptr, false, nullptr, flags, n_blocks)
+                               : sample_launch<256, float, true>(q, logits, n_tokens, n_vocab, nullptr, 0, p, true, 1, out, nullptr, false, nullptr, flags, n_blocks);
+    if (!stream) core::Runtime::get().wait(e, "sample_tokens_nonfinite");
+}
+
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p_in, int* out, void* stream) {
     SamplerParams p = p_in;
@@ -824,7 +945,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }
     }
     const auto e = launch(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out, nullptr, false,
-                          nullptr);
+                          nullptr, nullptr, 0);
     if (!stream) core::Runtime::get().wait(e, "sample_tokens");
 }
 
@@ -842,7 +963,7 @@ void sample_token_rows(const float* logits, int n_tokens, int n_vocab, const int
                       : (wg == 1024 ? sample_launch<1024, float> : wg == 512 ? sample_launch<512, float>
                                                                       : sample_launch<256, float>);
     const auto e = launch(q, logits, n_tokens, n_vocab, history, history_len, SamplerParams{}, false, words, out,
-                          params, gumbel_active(), nullptr);
+                          params, gumbel_active(), nullptr, nullptr, 0);
     if (!stream) core::Runtime::get().wait(e, "sample_token_rows");
 }
 
@@ -886,7 +1007,7 @@ void sample_candidates(const float* logits, int n_tokens, int n_vocab, const int
                       : (wg == 1024 ? sample_launch<1024, float> : wg == 512 ? sample_launch<512, float>
                                                                       : sample_launch<256, float>);
     const auto e = launch(q, logits, n_tokens, n_vocab, history, history_len, p, greedy, words, out, nullptr, false,
-                          out_cands);
+                          out_cands, nullptr, 0);
     if (!stream) core::Runtime::get().wait(e, "sample_candidates");
 }
 

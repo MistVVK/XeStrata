@@ -1159,15 +1159,15 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     // a batch window: row t is slot t, whose state lives in its own session (upstream PR #559)
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
 
+    // XeStrata-890M (XESTRATA_WINDOW_GLUE_FUSE, default on): launches that run once a window on its serial chain are
+    // merged, with the same bytes: the window's inputs come from the mapped staging in one copy launch, and the greedy
+    // pick writes the rows' non-finite flags from its own pass over the logits (the tail, below).
+    // XESTRATA_WINDOW_GLUE_FUSE=0: a launch each, as before.
+    static const bool window_glue = [] {
+        const char* v = strata::env_get("WINDOW_GLUE_FUSE");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
     // ---- the window's inputs, from mapped staging
-    copy_i32_from_mapped(tok_, m_tok_, T, cs);
-    if (loop_on && cd_omega_ != nullptr && m_cd_omega_ != nullptr)
-        copy_from_mapped(cd_omega_, m_cd_omega_, (int64_t) (((size_t) T + 3u) & ~3u), cs);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
-    // Below the QSA exactness bound (pos + 1 <= idx_top_k + idx_block - 1 = 2051), every row selects all cells
-    // 0 .. pos regardless of block scores: fill sel_ once per window and share it across every QSA layer.
-    if (qsa_below_bound_) qsa_fill_exact_sel(step_, T, cap_, sel_, cs);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
@@ -1179,7 +1179,24 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const uint32_t* ple_flag_dev = (mix_loader_ != nullptr) ? m_ple_flag_ : win_.served_flag();
     const bool ple_late = ple_on && !batch_rec_ && !eager_mode && ple_flag_dev != nullptr && tree_cur_ == nullptr &&
                           lb_ == 0 && (!recording_res_ || strata::gpu::graph_branches_may_wait_for_host());
-    if (ple_on && !ple_late) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+    if (window_glue) {
+        const strata::kernels::MappedCopy in[4] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * kStepCount},
+                                                   {pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ)},
+                                                   {ple_, m_ple_, (int64_t) T * N}};
+        try {
+            strata::kernels::copy_from_mapped_multi(in, ple_on && !ple_late ? 4 : 3, cs);
+        } catch (const std::exception& e) { err = std::string("verify inputs: ") + e.what(); return false; }
+    } else {
+        copy_i32_from_mapped(tok_, m_tok_, T, cs);
+        copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
+        copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
+        if (ple_on && !ple_late) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+    }
+    if (loop_on && cd_omega_ != nullptr && m_cd_omega_ != nullptr)
+        copy_from_mapped(cd_omega_, m_cd_omega_, (int64_t) (((size_t) T + 3u) & ~3u), cs);
+    // Below the QSA exactness bound (pos + 1 <= idx_top_k + idx_block - 1 = 2051), every row selects all cells
+    // 0 .. pos regardless of block scores: fill sel_ once per window and share it across every QSA layer.
+    if (qsa_below_bound_) qsa_fill_exact_sel(step_, T, cap_, sel_, cs);
 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
@@ -2573,9 +2590,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;
-        sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
         // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
-        if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+        if (window_glue && nan_guard_on())
+            strata::kernels::sample_tokens_nonfinite(head_logits_, T, (int) n_vocab_, sp, m_out_, m_nf_,
+                                                     strata::kernels::kNonfiniteBlocks, cs);
+        else {
+            sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
+            if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+        }
     }
     stamp(g.n_layers, 1, 0);
     return true;
