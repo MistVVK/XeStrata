@@ -42,9 +42,11 @@ struct NativeSharedWeights {
     const iqr::WeightDev* iqr_down = nullptr;
     int8_t* iqr_xq = nullptr;
     float* iqr_xs = nullptr;
+    int iqr_xq_rows_cap = 0;
     /// Optional caller-quantized rotated activation of `x` (preserved across `iqr_down`, which writes `iqr_xq`/`iqr_xs`).
     const int8_t* iqr_in_xq = nullptr;
     const float* iqr_in_xs = nullptr;
+    int iqr_in_rows_cap = 0;
     bool iqr_in_g256 = false;
     bool iqr_in_is_v2 = false;
     int iqr_in_fwht_block = 0;

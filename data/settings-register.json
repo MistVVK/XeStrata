@@ -170,7 +170,7 @@
   "BATCH_ATTN_ROWS": {
    "reads": [
     "src/core/verify.cpp:2147",
-    "src/core/verify.cpp:4577"
+    "src/core/verify.cpp:4580"
    ]
   },
   "BATCH_DECODE_SHARE": {
@@ -337,12 +337,12 @@
   },
   "COMMIT_BATCH": {
    "reads": [
-    "src/core/verify.cpp:3488"
+    "src/core/verify.cpp:3491"
    ]
   },
   "COMMIT_SYNC": {
    "reads": [
-    "src/core/verify.cpp:5472"
+    "src/core/verify.cpp:5475"
    ]
   },
   "CONTEXT_COMPRESS": {
@@ -428,7 +428,7 @@
   },
   "DBG_NAN": {
    "reads": [
-    "src/core/verify.cpp:3878",
+    "src/core/verify.cpp:3881",
     "src/prefill/prefill.cpp:4832",
     "src/prefill/prefill.cpp:5033",
     "src/prefill/prefill.cpp:5045",
@@ -453,7 +453,7 @@
    "reads": [
     "src/core/expert_source.cpp:5163",
     "src/core/verify.cpp:1281",
-    "src/kernels/xe/shared_expert.cpp:227"
+    "src/kernels/xe/shared_expert.cpp:232"
    ]
   },
   "DEEP_SLEEP_AUTO_WAKE": {
@@ -845,7 +845,7 @@
   },
   "FORCE_FAULT": {
    "reads": [
-    "src/core/verify.cpp:5413"
+    "src/core/verify.cpp:5416"
    ]
   },
   "FORCE_PROBE_KERNEL": {
@@ -1627,7 +1627,7 @@
     "src/core/plain_model.cpp:8591",
     "src/core/verify.cpp:430",
     "src/kernels/xe/shared_expert.cpp:137",
-    "src/kernels/xe/shared_expert.cpp:198"
+    "src/kernels/xe/shared_expert.cpp:203"
    ]
   },
   "LLKV_MIN_TOKENS": {
@@ -1676,7 +1676,7 @@
   },
   "LOGPOS_TOPK": {
    "reads": [
-    "src/core/verify.cpp:5432"
+    "src/core/verify.cpp:5435"
    ]
   },
   "LOOKAHEAD": {
@@ -2008,12 +2008,12 @@
   },
   "NAN_GUARD": {
    "reads": [
-    "src/core/verify.cpp:5338"
+    "src/core/verify.cpp:5341"
    ]
   },
   "NAN_INJECT": {
    "reads": [
-    "src/core/verify.cpp:5349"
+    "src/core/verify.cpp:5352"
    ]
   },
   "NEMOTRON_DUMP_GEN": {
@@ -3635,7 +3635,7 @@
   },
   "VERIFY_NODES": {
    "reads": [
-    "src/core/verify.cpp:3230"
+    "src/core/verify.cpp:3233"
    ]
   },
   "VERIFY_PRECAPTURE": {
@@ -3651,7 +3651,7 @@
   "VERIFY_QDEDUP": {
    "reads": [
     "src/core/verify.cpp:2335",
-    "src/kernels/xe/shared_expert.cpp:214"
+    "src/kernels/xe/shared_expert.cpp:219"
    ]
   },
   "VERIFY_RESIDENT_GRAPH": {

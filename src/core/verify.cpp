@@ -2529,6 +2529,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             nsw.iqr_gate = wsg->iq; nsw.iqr_up = wsu->iq; nsw.iqr_down = wsd->iq;
             nsw.iqr_xq = wsg->iq_xq ? wsg->iq_xq : (wsu->iq_xq ? wsu->iq_xq : wsd->iq_xq);
             nsw.iqr_xs = wsg->iq_xs ? wsg->iq_xs : (wsu->iq_xs ? wsu->iq_xs : wsd->iq_xs);
+            nsw.iqr_xq_rows_cap = strata::kernels::kWindowMaxT;
             // the experts' q8_1 image of the input first: the shared expert's gate and up read it instead of quantizing
             // the same rows again (the same bytes), and the BF16 copy only for a gate that reads it (upstream
             // be7889ed).  STRATA_VERIFY_QDEDUP=0: as before.  (sh_early: already recorded ahead of the fork.)
@@ -2557,6 +2558,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         }
                         nsw.iqr_in_xq = xq_dst;
                         nsw.iqr_in_xs = xs_dst;
+                        nsw.iqr_in_rows_cap = max_t_ - tb;
                         nsw.iqr_in_g256 = false;
                         nsw.iqr_in_is_v2 = true;
                         nsw.iqr_in_fwht_block = w_ref->form.fwht_block;
@@ -2576,6 +2578,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         iqr::had_quant_act_i8(xm, N, n, (int) N, xq_dst, xs_dst, sm, cs);
                         nsw.iqr_in_xq = xq_dst;
                         nsw.iqr_in_xs = xs_dst;
+                        nsw.iqr_in_rows_cap = max_t_ - tb;
                         nsw.iqr_in_g256 = g256;
                         iqr_pre_ready_[grp] = true;
                         iqr_pre_rot_[grp] = true;
@@ -2844,7 +2847,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         strata::kernels::iqr::had_quant_act_v2_i8(head_mixed_, N, T, (int) N, 0, nullptr, nullptr,
                                                                   head_->iqr_xq(), head_->iqr_xs(), cs);
                         strata::kernels::iqr::gemm(*iq_h, head_->iqr_xq(), head_->iqr_xs(), T, head_logits_, n_vocab_,
-                                                   cs);
+                                                   cs, false, strata::kernels::kWindowMaxT);
                     } else {
                         strata::kernels::iqr::logits_i8(*iq_h, head_mixed_, N, T, head_logits_, n_vocab_, cs);
                     }

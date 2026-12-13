@@ -103,7 +103,7 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                                       int64_t nout, bool allow_pre) {
             if (w.form.is_mix_v2()) {
                 if (allow_pre && pre_matches(w)) {
-                    iqr::gemm(w, nw.iqr_in_xq, nw.iqr_in_xs, n_tok, y, nout, stream);
+                    iqr::gemm(w, nw.iqr_in_xq, nw.iqr_in_xs, n_tok, y, nout, stream, false, nw.iqr_in_rows_cap);
                     return;
                 }
                 if (!allow_pre || !scratch_ready || !scratch_v2 || scratch_fwht != w.form.fwht_block ||
@@ -115,11 +115,11 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                     scratch_fwht = w.form.fwht_block;
                     scratch_xform = w.form.xform_id;
                 }
-                iqr::gemm(w, nw.iqr_xq, nw.iqr_xs, n_tok, y, nout, stream);
+                iqr::gemm(w, nw.iqr_xq, nw.iqr_xs, n_tok, y, nout, stream, false, nw.iqr_xq_rows_cap);
             } else if (w.form.rotated) {
                 const bool g256 = w.form.has_256_group();
                 if (allow_pre && pre_matches(w)) {
-                    iqr::gemm(w, nw.iqr_in_xq, nw.iqr_in_xs, n_tok, y, nout, stream);
+                    iqr::gemm(w, nw.iqr_in_xq, nw.iqr_in_xs, n_tok, y, nout, stream, false, nw.iqr_in_rows_cap);
                     return;
                 }
                 if (!allow_pre || !scratch_ready || scratch_v2 || scratch_g256 != g256) {
@@ -128,7 +128,7 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                     scratch_v2 = false;
                     scratch_g256 = g256;
                 }
-                iqr::gemm(w, nw.iqr_xq, nw.iqr_xs, n_tok, y, nout, stream);
+                iqr::gemm(w, nw.iqr_xq, nw.iqr_xs, n_tok, y, nout, stream, false, nw.iqr_xq_rows_cap);
             } else {
                 iqr::logits_i8(w, in_x, nin, n_tok, y, nout, stream);
             }
@@ -143,9 +143,11 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         if (can_pair_gu) {
             const int8_t* xq_use = nullptr;
             const float* xs_use = nullptr;
+            int rows_cap_use = 0;
             if (pre_matches(*nw.iqr_gate)) {
                 xq_use = nw.iqr_in_xq;
                 xs_use = nw.iqr_in_xs;
+                rows_cap_use = nw.iqr_in_rows_cap;
             } else {
                 if (nw.iqr_gate->form.is_mix_v2()) {
                     iqr::had_quant_act_v2_i8(x, n_embd, n_tok, (int) n_embd, nw.iqr_gate->form.fwht_block,
@@ -157,11 +159,14 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                 }
                 xq_use = nw.iqr_xq;
                 xs_use = nw.iqr_xs;
+                rows_cap_use = nw.iqr_xq_rows_cap;
             }
             if ((nw.iqr_gate->rows % 128) != 0 && (nw.iqr_up->rows % 128) == 0) {
-                iqr::gemm_pair_ex(*nw.iqr_up, *nw.iqr_gate, xq_use, xs_use, n_tok, up, n_ff, 0, gate, n_ff, 0, stream);
+                iqr::gemm_pair_ex(*nw.iqr_up, *nw.iqr_gate, xq_use, xs_use, n_tok, up, n_ff, 0, gate, n_ff, 0, stream,
+                                  rows_cap_use);
             } else {
-                iqr::gemm_pair_ex(*nw.iqr_gate, *nw.iqr_up, xq_use, xs_use, n_tok, gate, n_ff, 0, up, n_ff, 0, stream);
+                iqr::gemm_pair_ex(*nw.iqr_gate, *nw.iqr_up, xq_use, xs_use, n_tok, gate, n_ff, 0, up, n_ff, 0, stream,
+                                  rows_cap_use);
             }
         } else {
             run_iqr_proj(*nw.iqr_gate, x, n_embd, gate, n_ff, true);
@@ -175,11 +180,11 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
             iqr::gated_had_quant_v2_i8(gate, up, n_tok, (int) n_ff, iqr::ActMode::SiLU, nw.iqr_down->form.fwht_block,
                                        nw.iqr_down->xform_smooth_inv, nw.iqr_down->xform_sign, nw.iqr_xq, nw.iqr_xs,
                                        nullptr, stream);
-            iqr::gemm(*nw.iqr_down, nw.iqr_xq, nw.iqr_xs, n_tok, out, n_embd, stream);
+            iqr::gemm(*nw.iqr_down, nw.iqr_xq, nw.iqr_xs, n_tok, out, n_embd, stream, false, nw.iqr_xq_rows_cap);
         } else if (!nw.iqr_down->form.is_mix_v2() && nw.iqr_down->form.rotated && !has_down_lora) {
             iqr::gated_had_quant_i8(gate, up, n_tok, (int) n_ff, iqr::ActMode::SiLU, nw.iqr_xq, nw.iqr_xs, nullptr,
                                     act_mode(*nw.iqr_down), stream);
-            iqr::gemm(*nw.iqr_down, nw.iqr_xq, nw.iqr_xs, n_tok, out, n_embd, stream);
+            iqr::gemm(*nw.iqr_down, nw.iqr_xq, nw.iqr_xs, n_tok, out, n_embd, stream, false, nw.iqr_xq_rows_cap);
         } else {
             native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
             run_iqr_proj(*nw.iqr_down, gate, n_ff, out, n_embd, false);
