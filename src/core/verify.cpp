@@ -338,6 +338,15 @@ bool one_token_self_commit() {
     }();
     return on;
 }
+// XeStrata-890M: the GDN commit folded into the next window (Verifier::set_gdn_defer).  XESTRATA_GDN_DEFER=0: the
+// commit graph writes the state after every window as before.
+bool gdn_defer_env() {
+    static const bool on = [] {
+        const char* v = strata::env_get("GDN_DEFER");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
 // the head's hyper-connection read for the window's tokens in one fused_gr_read_multi (upstream edc592b1: its sums
 // are gr_read's); STRATA_HEAD_MIX_MULTI=0: gr_read per token
 bool head_mix_multi_enabled() {
@@ -549,6 +558,7 @@ Verifier::~Verifier() {
     for (auto& v : segs_)
         for (auto* e : v) strata::gpu::graph_destroy(e);
     if (commit_exec_) strata::gpu::graph_destroy(commit_exec_);
+    if (commit_def_exec_) strata::gpu::graph_destroy(commit_def_exec_);
     for (auto& e : bypass_bank_.exec)
         if (e) strata::gpu::graph_destroy(e);
     for (auto& e : bypass_bank_.exec_res)
@@ -980,6 +990,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_key_ = b.take<float>(T * (uint64_t) g.hc_dim()); ple_val_ = b.take<float>(T * N);
         tap_dev_ = tap_layers_.empty() ? nullptr : b.take<float>(T * tap_layers_.size() * N);
         qsa_sel_tap_ = qsa_sel_layers_.empty() ? nullptr : b.take<int32_t>(qsa_sel_layers_.size() * T * (uint64_t) cap_);
+        if (gdn_defer_env() && nG > 0) {
+            pend_h_ = b.take<float>(nG * T * C);
+            pend_g_ = b.take<float>(nG * T * HV);
+            pend_b_ = b.take<float>(nG * T * HV);
+            pend_n_ = b.take<int32_t>(4);
+        }
     };
     Bump count;
     carve(count);
@@ -1584,10 +1600,19 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         hq_gdn.write_y = has_gdn_l;
                         gdn_hq_fused = true;
                     }
-                    gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                        (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
-                                        (!wout->iq && qfuse) ? (void*) xq_ : nullptr, nullptr,
-                                        gdn_hq_fused ? &hq_gdn : nullptr);
+                    if (defer_ok()) {   // the previous window's kept rows first (set_gdn_defer)
+                        const GdnPending pd{pend_h_ + (size_t) gi * MT * C, pend_g_ + (size_t) gi * MT * HV,
+                                            pend_b_ + (size_t) gi * MT * HV, pend_n_, 1};
+                        gdn_step_norm_pending(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
+                                              (int) HK, (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
+                                              (!wout->iq && qfuse) ? (void*) xq_ : nullptr, pd,
+                                              gdn_hq_fused ? &hq_gdn : nullptr);
+                    } else {
+                        gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
+                                            (int) HK, (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
+                                            (!wout->iq && qfuse) ? (void*) xq_ : nullptr, nullptr,
+                                            gdn_hq_fused ? &hq_gdn : nullptr);
+                    }
                 }
                 stamp(l, 6, grp);
                 if (wout->iq) {
@@ -2615,7 +2640,43 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         }
     }
+    if (!batch_rec_ && tree_cur_ == nullptr && defer_ok()) gdn_pending_clear(pend_n_, cs);
     stamp(g.n_layers, 1, 0);
+    return true;
+}
+
+bool Verifier::defer_ok() {
+    if (defer_graphs_ < 0)
+        defer_graphs_ = pend_n_ != nullptr && g_ != nullptr && lb_ == 0 && le_ == g_->n_layers && next_ == nullptr &&
+                        !split_ && !win_.segmented() && !strata::kernels::flash_loop::adapter().loaded() ? 1 : 0;
+    return defer_graphs_ == 1;
+}
+
+bool Verifier::flush_gdn(std::string& err) {
+    if (!gdn_pend_) return true;
+    gdn_pend_ = false;
+    const OnDevice on_device(device_);
+    using namespace strata::kernels;
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, MT = max_t_;
+    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    try {   // every layer's (defer_ok: one stage holds them all)
+        const GdnPending pd{pend_h_, pend_g_, pend_b_, pend_n_, 1};
+        gdn_pending_flush(ss.gdn_state - (size_t) ss.gdn_ord0 * gdn_floats, (int64_t) gdn_floats, (int) C,
+                          (int) g.ssm_k_heads, (int) HV, (int) MT, (int) g.n_gdn_layers(), pd, cs_);
+    } catch (const std::exception& e) {
+        err = std::string("verify: GDN flush: ") + e.what();
+        return false;
+    }
+    if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify: GDN flush: ") + strata::gpu::last_error(); return false; }
+    return true;
+}
+
+bool Verifier::set_gdn_defer(bool on, std::string& err) {
+    if (!on && !flush_gdn(err)) return false;
+    gdn_defer_ = on && pend_n_ != nullptr;
     return true;
 }
 
@@ -2701,6 +2762,7 @@ void Verifier::drop_all_graphs() {
         v.clear();
     }
     if (commit_exec_) { strata::gpu::graph_destroy(commit_exec_); commit_exec_ = nullptr; }
+    if (commit_def_exec_) { strata::gpu::graph_destroy(commit_def_exec_); commit_def_exec_ = nullptr; }
     for (auto& e : bypass_bank_.exec)
         if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
     for (auto& e : bypass_bank_.exec_res)
@@ -3094,9 +3156,13 @@ void Verifier::switch_to_eager(const char* stage, const std::string& reason) {
         strata::gpu::graph_destroy(commit_exec_);
         commit_exec_ = nullptr;
     }
+    if (commit_def_exec_ != nullptr) {
+        strata::gpu::graph_destroy(commit_def_exec_);
+        commit_def_exec_ = nullptr;
+    }
 }
 
-bool Verifier::record_commit(std::string& err) {
+bool Verifier::record_commit(std::string& err, bool defer) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -3122,14 +3188,23 @@ bool Verifier::record_commit(std::string& err) {
         const bool loop_on = strata::kernels::flash_loop::adapter().loaded() && !bypass_loaded_;
         const bool commit_batch_eff = commit_batch && !loop_on;   // the batched commit walks layers, not the schedule
         bool gdn_batched = false, qsa_batched = false;
-        if (commit_batch_eff) {
+        if (commit_batch_eff || (defer && !loop_on)) {
             int64_t n_gdn = 0;
             for (int64_t l = lb_; l < le_ && ok; ++l)   // the per-layer loop's check of each layer's ssm_norm.weight
                 if (!is_qsa_layer(g, l)) {
                     ++n_gdn;
                     ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
                 }
-            if (ok && n_gdn > 0)
+            if (ok && n_gdn > 0 && defer) {   // the state is the next window's (set_gdn_defer)
+                gdn_commit_layers_deferred(
+                    ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
+                    MT * C, h_L_ + (size_t) gdn_index * MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
+                    beta_L_ + (size_t) gdn_index * MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
+                    (int) n_gdn, commit_, pend_h_ + (size_t) gdn_index * MT * C,
+                    pend_g_ + (size_t) gdn_index * MT * HV, pend_b_ + (size_t) gdn_index * MT * HV, pend_n_, cs_);
+                gdn_batched = true;
+            } else if (ok && n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
                     ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
                     (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
@@ -3217,17 +3292,18 @@ bool Verifier::record_commit(std::string& err) {
     return ok;
 }
 
-bool Verifier::capture_commit(std::string& err) {
-    if (commit_exec_ != nullptr) return true;
+bool Verifier::capture_commit(std::string& err, bool defer) {
+    strata::gpu::Graph*& exec = defer ? commit_def_exec_ : commit_exec_;
+    if (exec != nullptr) return true;
     if (!strata::gpu::begin_capture(cs_)) {
         err = "verify: begin commit capture failed";
         return false;
     }
-    if (!record_commit(err)) {
+    if (!record_commit(err, defer)) {
         strata::gpu::abandon_capture(cs_);
         return false;
     }
-    if (!strata::gpu::end_capture(cs_, &commit_exec_)) {
+    if (!strata::gpu::end_capture(cs_, &exec)) {
         err = std::string("verify: commit capture: ") + strata::gpu::last_error();
         return false;
     }
@@ -3268,7 +3344,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         qsa_below_bound_ = stage_qsa_below_bound(pos0 + T, want_tw);
     }
     captured_last_ = !run_eager && (res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty());
-    const bool need_commit_cap = !run_eager && commit_exec_ == nullptr;
+    const bool need_commit_cap = !run_eager && (commit_exec_ == nullptr || (defer_ok() && commit_def_exec_ == nullptr));
     last_capture_ms_ = 0.0;
     if (captured_last_ || need_commit_cap) {
         const Clock::time_point tc0 = Clock::now();
@@ -3279,7 +3355,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             res = false;
             captured_last_ = false;
         }
-        if (!run_eager && !capture_commit(err)) {
+        if (!run_eager && (!capture_commit(err) || (defer_ok() && !capture_commit(err, true)))) {
             switch_to_eager("commit capture", err);
             err.clear();
             run_eager = true;
@@ -3346,6 +3422,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     };
     if (run_eager) {
         if (!exec_eager_window()) return false;
+        gdn_pend_ = false;   // the window runs the stashed GDN rows (set_gdn_defer)
     } else {
     VDBG("staged; launching\n");
     const bool le = strata::gpu::graph_launch(res ? exec_res_[T] : win_.segmented() ? segs_[T][0] : exec_[T], cs_,
@@ -3356,7 +3433,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (ple_late && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
         if (mix_loader_ == nullptr) win_.reset();
         if (!exec_eager_window()) return false;
+        gdn_pend_ = false;
     } else {
+    gdn_pend_ = false;   // the window runs the stashed GDN rows (set_gdn_defer)
     if (!res) win_.mark_launched();   // wait_ring reads DEVICE_LOST from the launch's own event (#78)
     (void) strata::gpu::stream_idle(cs_);
     VDBG("launched\n");
@@ -3627,6 +3706,7 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
     if (!tree.has_branches()) {
         return run(tree.trunk_len, tree.token, pos0, pool, user, out, err);
     }
+    if (!flush_gdn(err)) return false;   // set_gdn_defer: tree verify does not carry stashed rows
     if (!tree_verify_supported() || (!sampling_.greedy && !trav_tree)) {
         err = "verify: run_tree called with branches when tree verification is unsupported";
         return false;
@@ -3826,6 +3906,7 @@ bool Verifier::read_logits(int rows, float* host, std::string& err) const {
 }
 
 bool Verifier::wait_commit(std::string& err) {
+    if (!flush_gdn(err)) return false;   // (a stream sync: the commit before it has run too)
     if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
@@ -4012,6 +4093,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
 
 bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
                          std::string& err) {
+    if (!flush_gdn(err)) return false;   // set_gdn_defer: their graphs carry no stashed rows
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = t;
     return run_slot_rows(rows, S, tokens, pos, pool, user, out, err);
@@ -4136,6 +4218,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
+    if (!flush_gdn(err)) return false;   // set_gdn_defer: their graphs carry no stashed rows
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -4229,6 +4312,7 @@ bool Verifier::ensure_batch_event(std::string& err) {
 }
 
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
+    if (!flush_gdn(err)) return false;   // set_gdn_defer: their graphs carry no stashed rows
     const OnDevice on_device(device_);
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     int rows[strata::kernels::kVerifyMaxT] = {};
@@ -4798,25 +4882,30 @@ bool Verifier::commit(int n_keep, std::string& err) {
         ms_commit += ms_since(t0);
         return next_ == nullptr || next_->commit(n_keep, err);
     }
+    // set_gdn_defer: the GDN state is left to the next window (its graph runs the stashed rows); not after a batch
+    // window, whose graph carries none
+    const bool defer = gdn_defer_ && !last_batch_ && defer_ok();
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!eager_graph_ && commit_exec_ == nullptr) {
-        if (!capture_commit(err)) {
+    strata::gpu::Graph* const& commit_g = defer ? commit_def_exec_ : commit_exec_;
+    if (!eager_graph_ && commit_g == nullptr) {
+        if (!capture_commit(err, defer)) {
             switch_to_eager("commit capture", err);
             err.clear();
         }
     }
     bool commit_marked = false;
-    if (eager_graph_ || commit_exec_ == nullptr) {
-        if (!record_commit(err)) return false;
+    if (eager_graph_ || commit_g == nullptr) {
+        if (!record_commit(err, defer)) return false;
     } else {
-        const bool le = strata::gpu::graph_launch(commit_exec_, cs_, g_commit_async ? commit_done_ : nullptr);
+        const bool le = strata::gpu::graph_launch(commit_g, cs_, g_commit_async ? commit_done_ : nullptr);
         if (!le) {
             switch_to_eager("commit graph launch", strata::gpu::last_error());
-            if (!record_commit(err)) return false;
+            if (!record_commit(err, defer)) return false;
         } else if (g_commit_async) {
             commit_marked = true;
         }
     }
+    gdn_pend_ = defer;
     // set_commit_async: no wait here - the next window runs on the same queue after it, and the drafter (its own
     // queue) reads only this window's final rows and its own K/V.  h_commit_ is next written after the next window's
     // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit, which
@@ -4883,6 +4972,7 @@ void Verifier::diag_pipelined(std::FILE* f, const char* name) const {
 }
 
 bool Verifier::capture_all(std::string& err) {
+    if (!flush_gdn(err)) return false;   // set_gdn_defer: their graphs carry no stashed rows
     const OnDevice on_device(device_);
     if (g_ == nullptr) { err = "verify: capture_all before init"; return false; }
     if (win_.segmented()) { err = "verify: pipelined windows need a GPU whose running kernels see the host's writes"; return false; }
@@ -4940,6 +5030,7 @@ bool Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
 }
 
 bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], std::string& err) {
+    if (!flush_gdn(err)) return false;   // set_gdn_defer: their graphs carry no stashed rows
     if (fl_active_) { err = "verify: a window is in flight on this verifier"; return false; }
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     const Clock::time_point t0 = Clock::now();
@@ -4950,6 +5041,7 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 }
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    if (!flush_gdn(err)) return false;   // set_gdn_defer: their graphs carry no stashed rows
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }

@@ -16784,6 +16784,12 @@ int main(int argc, char** argv) {
             policy.set_scale_all(req_minp_rule);
             const bool all_resident_now = count_gpu_held() == g.n_layers * g.n_expert;
             double req_capture_ms = 0.0;
+            // XeStrata-890M: each commit leaves the GDN state to the next window, which writes it once (the same bits;
+            // Verifier::set_gdn_defer); the wait after the loop runs what is left
+            if (!pl_ran && !ver.set_gdn_defer(true, err)) {
+                std::printf("ERR %s\n", err.c_str());
+                return 1;
+            }
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 policy.set_context(p);         // STRATA_SPEC_COST: the round costs of this context length
                 const bool neural_ran_this_round = !next_skip_neural;
@@ -17836,7 +17842,7 @@ int main(int argc, char** argv) {
                                                                 : strata::spec::DrafterPolicy::First,
                                       produced_n, decode_ms);
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
-            if (!ver.wait_commit(err)) {
+            if (!ver.set_gdn_defer(false, err) || !ver.wait_commit(err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
@@ -19537,6 +19543,10 @@ int main(int argc, char** argv) {
             std::string warm_err;
             (void) ver.prepare_resident_graphs(warm_max_t, p, warm_err);
         }
+        if (!ver.set_gdn_defer(true, err)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+            return 1;
+        }
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
             strata::core::progress_at("spec loop: choosing the window", (int64_t) produced.size());
@@ -20272,7 +20282,7 @@ int main(int argc, char** argv) {
                              (long long) produced.size(), (long long) rounds);
         }
         // the last commit (set_commit_async) before anything reads the session again
-        if (!ver.wait_commit(err)) {
+        if (!ver.set_gdn_defer(false, err) || !ver.wait_commit(err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }

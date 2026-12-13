@@ -483,12 +483,27 @@ template <bool Q8, bool SNAP = false, typename CP = GdnRowCopiesNarrow, bool HQ 
 sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
-                           const CP sn, GdnStepHadQuantV2 hq = {}, float hq_inv_sqrt = 1.0f) {
+                           const CP sn, GdnStepHadQuantV2 hq = {}, float hq_inv_sqrt = 1.0f,
+                           const GdnPending* pend = nullptr) {
+    // XeStrata-890M: every token's k, q, v (the group's columns), exp(gate) and beta staged in local memory before
+    // the recurrence, with float4 k/q reads, one barrier per token (outputs reduced after the loop), and a separate
+    // state_wb kernel argument so load addresses do not stay live across the recurrence; optional pending rows from
+    // the previous deferred commit run on the state already in registers before this window's rows.
+    const float *ph = pend ? pend->h : nullptr, *pg = pend ? pend->gate : nullptr, *pb = pend ? pend->beta : nullptr;
+    const int32_t* pn = pend ? pend->n : nullptr;
+    const int write_at = pend ? std::max(pend->write_at, 1) : 1;
+    float* const state_wb = state;
     q.submit([&](sycl::handler& hd) {
         const bool grouped = gdn_grouped_heads();
-        sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), sq(sycl::range<1>(S), hd),
-            red(sycl::range<1>((size_t) RG * GS_COLS), hd);
-        hd.parallel_for(sycl::nd_range<1>((size_t) h_v * (S / GS_COLS) * GS_COLS * RG, (size_t) GS_COLS * RG),
+        const size_t mt = (size_t) T;   // pending rows go through in chunks of T
+        sycl::local_accessor<sycl::float4, 1> sk(sycl::range<1>(mt * (size_t) (S / 4)), hd),
+            sq(sycl::range<1>(mt * (size_t) (S / 4)), hd);
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(mt * (size_t) GS_COLS), hd),
+            sg(sycl::range<1>(2 * mt), hd),
+            redk(sycl::range<1>(mt * (size_t) RG * (size_t) GS_COLS), hd),
+            redo(sycl::range<1>(mt * (size_t) RG * (size_t) GS_COLS), hd);
+        hd.parallel_for(sycl::nd_range<1>((size_t) h_v * (size_t) (S / GS_COLS) * (size_t) GS_COLS * (size_t) RG,
+                                          (size_t) GS_COLS * (size_t) RG),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(GS_COLS * RG)]] {
             const int grp = (int) it.get_group(0), head = grp / (S / GS_COLS), c0 = (grp % (S / GS_COLS)) * GS_COLS;
             const int tid = (int) it.get_local_id(0), lc = tid % GS_COLS, rg = tid / GS_COLS, col = c0 + lc;
@@ -497,47 +512,126 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
             const int value_dim = S * h_v;
             const int n = n_keep ? *n_keep : T;
             float s[RPG];
-            float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-            const size_t row_stride = (size_t) h_v * S;
+            const size_t st_off = ((size_t) (rg * RPG) * (size_t) h_v + (size_t) head) * (size_t) S + (size_t) col;
+            float* base = state + st_off;
+            const size_t row_stride = (size_t) h_v * (size_t) S;
             #pragma unroll
-            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+            for (int r = 0; r < RPG; ++r) s[r] = base[(size_t) r * row_stride];
+            const int np = pn != nullptr ? *pn : 0;
+            float* const skf = reinterpret_cast<float*>(&sk[0]);
+            float* const sqf = reinterpret_cast<float*>(&sq[0]);
+            for (int p0 = 0; p0 < np; p0 += (int) mt) {
+                const int pc = sycl::min(np - p0, (int) mt);
+                const float* pht = ph + (size_t) p0 * (size_t) C;
+                for (int i = tid; i < pc * S; i += GS_COLS * RG)
+                    skf[i] = pht[(size_t) (i / S) * (size_t) C + (size_t) (qk + qh * S + i % S)];
+                for (int i = tid; i < pc * GS_COLS; i += GS_COLS * RG)
+                    sv[i] = pht[(size_t) (i / GS_COLS) * (size_t) C + (size_t) (2 * qk + head * S + c0 + i % GS_COLS)];
+                if (tid < pc) {
+                    sg[(size_t) 2 * (size_t) tid] = sycl::exp(pg[(size_t) (p0 + tid) * (size_t) h_v + (size_t) head]);
+                    sg[(size_t) 2 * (size_t) tid + 1u] = pb[(size_t) (p0 + tid) * (size_t) h_v + (size_t) head];
+                }
+                sycl::group_barrier(it.get_group());
+                for (int t = 0; t < pc; ++t) {
+                    const sycl::float4* kt = &sk[(size_t) (t * S + rg * RPG) / 4];
+                    float* rk = &redk[(size_t) t * (size_t) RG * (size_t) GS_COLS];
+                    const float g = sg[(size_t) 2 * (size_t) t];
+                    sycl::float4 kk[RPG / 4];
+                    #pragma unroll
+                    for (int j = 0; j < RPG / 4; ++j) kk[j] = kt[j];
+                    float kv = 0.0f;
+                    #pragma unroll
+                    for (int r = 0; r < RPG; r += 4) {
+                        const sycl::float4 kr = kk[r / 4];
+                        kv = sycl::fma(s[r], kr.x(), kv); kv = sycl::fma(s[r + 1], kr.y(), kv);
+                        kv = sycl::fma(s[r + 2], kr.z(), kv); kv = sycl::fma(s[r + 3], kr.w(), kv);
+                    }
+                    rk[rg * GS_COLS + lc] = kv;
+                    sycl::group_barrier(it.get_group());
+                    const float kv_col = rk[lc] + rk[GS_COLS + lc] + rk[2 * GS_COLS + lc] + rk[3 * GS_COLS + lc];
+                    const float delta = (sv[t * GS_COLS + lc] - g * kv_col) * sg[2 * t + 1];
+                    #pragma unroll
+                    for (int r = 0; r < RPG; r += 4) {
+                        const sycl::float4 kr = kk[r / 4];
+                        s[r] = sycl::fma(g, s[r], kr.x() * delta);
+                        s[r + 1] = sycl::fma(g, s[r + 1], kr.y() * delta);
+                        s[r + 2] = sycl::fma(g, s[r + 2], kr.z() * delta);
+                        s[r + 3] = sycl::fma(g, s[r + 3], kr.w() * delta);
+                    }
+                }
+                sycl::group_barrier(it.get_group());   // next chunk or window staging reuses sk, sv, sg
+            }
+            if (np >= write_at && (n_keep == nullptr || n <= 0)) {
+                float* wb = state_wb + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) wb[(size_t) r * row_stride] = s[r];
+            }
+            for (int i = tid; i < n * S; i += GS_COLS * RG) {
+                const float* ht = hbuf + (size_t) (i / S) * (size_t) C;
+                skf[i] = ht[(size_t) (qk + qh * S + i % S)];
+                sqf[i] = ht[(size_t) (qh * S + i % S)];
+            }
+            for (int i = tid; i < n * GS_COLS; i += GS_COLS * RG)
+                sv[i] = hbuf[(size_t) (i / GS_COLS) * (size_t) C + (size_t) (2 * qk + head * S + c0 + i % GS_COLS)];
+            if (tid < n) {
+                sg[(size_t) 2 * (size_t) tid] = sycl::exp(gate[(size_t) tid * (size_t) h_v + (size_t) head]);
+                sg[(size_t) 2 * (size_t) tid + 1u] = beta[(size_t) tid * (size_t) h_v + (size_t) head];
+            }
+            sycl::group_barrier(it.get_group());
             for (int t = 0; t < n; ++t) {
-                const float* ht = hbuf + (size_t) t * C;
-                const float* hk = ht + qk;
-                const float* hv = hk + qk;
-                sycl::group_barrier(it.get_group());
-                if (tid < S) { sk[tid] = hk[qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
-                sycl::group_barrier(it.get_group());
-                const float g = sycl::exp(gate[(size_t) t * h_v + head]);
+                const sycl::float4* kt = &sk[(size_t) (t * S + rg * RPG) / 4];
+                const sycl::float4* qt = &sq[(size_t) (t * S + rg * RPG) / 4];
+                float* rk = &redk[(size_t) t * (size_t) RG * (size_t) GS_COLS];
+                float* ro = &redo[(size_t) t * (size_t) RG * (size_t) GS_COLS];
+                const float g = sg[(size_t) 2 * (size_t) t];
+                sycl::float4 kk[RPG / 4];
+                #pragma unroll
+                for (int j = 0; j < RPG / 4; ++j) kk[j] = kt[j];
                 float kv = 0.0f;
                 #pragma unroll
-                for (int r = 0; r < RPG; ++r) kv = sycl::fma(s[r], sk[rg * RPG + r], kv);
-                red[rg * GS_COLS + lc] = kv;
+                for (int r = 0; r < RPG; r += 4) {
+                    const sycl::float4 kr = kk[r / 4];
+                    kv = sycl::fma(s[r], kr.x(), kv); kv = sycl::fma(s[r + 1], kr.y(), kv);
+                    kv = sycl::fma(s[r + 2], kr.z(), kv); kv = sycl::fma(s[r + 3], kr.w(), kv);
+                }
+                rk[rg * GS_COLS + lc] = kv;
                 sycl::group_barrier(it.get_group());
-                const float kv_col = red[lc] + red[GS_COLS + lc] + red[2 * GS_COLS + lc] + red[3 * GS_COLS + lc];
-                const float delta = (hv[head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+                const float kv_col = rk[lc] + rk[GS_COLS + lc] + rk[2 * GS_COLS + lc] + rk[3 * GS_COLS + lc];
+                const float delta = (sv[t * GS_COLS + lc] - g * kv_col) * sg[2 * t + 1];
                 float o = 0.0f;
                 #pragma unroll
-                for (int r = 0; r < RPG; ++r) {
-                    s[r] = sycl::fma(g, s[r], sk[rg * RPG + r] * delta);
-                    o = sycl::fma(s[r], sq[rg * RPG + r], o);
+                for (int r = 0; r < RPG; r += 4) {
+                    const sycl::float4 kr = kk[r / 4], qv = qt[r / 4];
+                    s[r] = sycl::fma(g, s[r], kr.x() * delta);
+                    o = sycl::fma(s[r], qv.x(), o);
+                    s[r + 1] = sycl::fma(g, s[r + 1], kr.y() * delta);
+                    o = sycl::fma(s[r + 1], qv.y(), o);
+                    s[r + 2] = sycl::fma(g, s[r + 2], kr.z() * delta);
+                    o = sycl::fma(s[r + 2], qv.z(), o);
+                    s[r + 3] = sycl::fma(g, s[r + 3], kr.w() * delta);
+                    o = sycl::fma(s[r + 3], qv.w(), o);
                 }
                 if constexpr (SNAP)
                     if (t < sn.n && sn.p[t] != nullptr) {   // the state after token t, to go back to
-                        float* d = sn.p[t] + (base - state);
+                        float* d = sn.p[t] + st_off;
                         #pragma unroll
-                        for (int r = 0; r < RPG; ++r) d[r * row_stride] = s[r];
+                        for (int r = 0; r < RPG; ++r) d[(size_t) r * row_stride] = s[r];
                     }
-                sycl::group_barrier(it.get_group());
-                red[rg * GS_COLS + lc] = o;
-                sycl::group_barrier(it.get_group());
-                if (rg == 0 && t >= t_out_begin)
-                    y[(size_t) t * value_dim + (size_t) (head * S + col)] =
-                        (red[lc] + red[GS_COLS + lc] + red[2 * GS_COLS + lc] + red[3 * GS_COLS + lc]) * sycl::rsqrt((float) S);
+                ro[rg * GS_COLS + lc] = o;
             }
-            if (n_keep != nullptr && n > 0)
+            // Outputs reduced after the loop behind one barrier: every row has its own slots in redo.
+            sycl::group_barrier(it.get_group());
+            if (rg == 0)
+                for (int t = t_out_begin; t < n; ++t) {
+                    const float* ro = &redo[(size_t) t * (size_t) RG * (size_t) GS_COLS];
+                    y[(size_t) t * (size_t) value_dim + (size_t) (head * S + col)] =
+                        (ro[lc] + ro[GS_COLS + lc] + ro[2 * GS_COLS + lc] + ro[3 * GS_COLS + lc]) * sycl::rsqrt((float) S);
+                }
+            if (n_keep != nullptr && n > 0) {
+                float* wb = state_wb + st_off;
                 #pragma unroll
-                for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+                for (int r = 0; r < RPG; ++r) wb[(size_t) r * row_stride] = s[r];
+            }
         });
     });
     const int rows = T - t_out_begin;
@@ -834,13 +928,15 @@ core::TimedCache<sycl::device, GdnShape, GdnChoice>& gdn_choices() {
     static core::TimedCache<sycl::device, GdnShape, GdnChoice> choices;
     return choices;
 }
-int gdn_forced() {   // STRATA_GDN_STEP=0|1|2: one form always (one group a head, split, prefetch)
+std::atomic<int> g_gdn_form_override{-1};   // gdn_step_force_form
+int gdn_forced() {   // XESTRATA_GDN_STEP=0|1|2: one form always (one group a head, split, prefetch)
     static const int forced = [] {
         const char* v = strata::env_get("GDN_STEP");
         const long f = v == nullptr ? -1 : std::strtol(v, nullptr, 10);
         return f >= 0 && f < kGdnForms ? (int) f : -1;
     }();
-    return forced;
+    const int over = g_gdn_form_override.load(std::memory_order_relaxed);
+    return over >= 0 ? over : forced;
 }
 sycl::event gdn_step_form(int form, sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
@@ -887,6 +983,10 @@ sycl::event gdn_step_form(int form, sycl::queue& q, float* state, const float* h
                                  nullptr);
 }
 }  // namespace
+
+void gdn_step_force_form(int form) {
+    g_gdn_form_override.store(form >= 0 && form < kGdnForms ? form : -1, std::memory_order_relaxed);
+}
 
 void gdn_step_tune(int C, int h_k, int h_v, void* stream) {
     if (C <= 0 || h_k <= 0 || h_v <= 0 || h_v % h_k) fail("gdn_step_tune: invalid arguments");
@@ -1052,6 +1152,93 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
                                   h_stride, gb_stride),
          "gdn_commit_layers");
     return true;
+}
+
+void gdn_step_norm_pending(float* state, const float* hbuf, int C, const float* gate, const float* beta, const float* z,
+                           const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, const int32_t* n_keep,
+                           void* stream, int t_out_begin, void* y_q8_1, const GdnPending& pend,
+                           const GdnStepHadQuantV2* hq) {
+    if (!state || !hbuf || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
+        n_tok > kVerifyMaxT || !pend.h || !pend.gate || !pend.beta || !pend.n)
+        fail("gdn_step_norm_pending: invalid arguments");
+    if (y_q8_1 != nullptr && (S * h_v) % 32 != 0) fail("gdn_step_norm_pending: q8_1 blocks need 32 | value_dim");
+    auto& q = Q(stream);
+    const GdnRowCopiesNarrow no_snap{};
+    const bool use_hq = hq != nullptr && hq->xq != nullptr && hq->xs != nullptr && y_q8_1 == nullptr &&
+                        (hq->fwht_block == 0 || hq->fwht_block == S);
+    if (use_hq) {
+        const float inv_sqrt_b = hq->fwht_block > 0 ? (1.0f / std::sqrt((float) hq->fwht_block)) : 1.0f;
+        done(stream,
+             gdn_step_split<false, false, GdnRowCopiesNarrow, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y,
+                                                                    h_k, h_v, n_tok, n_keep, t_out_begin, nullptr,
+                                                                    no_snap, *hq, inv_sqrt_b, &pend),
+             "gdn_step_norm_pending");
+    } else if (y_q8_1 != nullptr) {
+        done(stream,
+             gdn_step_split<true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin,
+                                  static_cast<uint8_t*>(y_q8_1), no_snap, {}, 1.0f, &pend),
+             "gdn_step_norm_pending");
+    } else {
+        done(stream,
+             gdn_step_split<false>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep,
+                                   t_out_begin, nullptr, no_snap, {}, 1.0f, &pend),
+             "gdn_step_norm_pending");
+    }
+}
+
+void gdn_pending_stash(const float* h, const float* gate, const float* beta, int C, int h_k, int h_v, int max_t,
+                       int n_layers, const int32_t* n_keep, float* ph, float* pg, float* pb, int32_t* pn, void* stream) {
+    if (!h || !gate || !beta || !ph || !pg || !pb || !pn || !n_keep || n_layers <= 0 || max_t < 1 || max_t > kVerifyMaxT)
+        fail("gdn_pending_stash: invalid arguments");
+    auto& q = Q(stream);
+    // the kept rows' k and v (columns [S*h_k, C) of each row; q is not read by the recurrence) in float4s, and their
+    // gate and beta; then the count, which the next window's steps read
+    const int qk = S * h_k, row4 = (C - qk) / 4, per_layer = max_t * (row4 + 2 * h_v);
+    if ((C - qk) % 4 != 0 || qk % 4 != 0) fail("gdn_pending_stash: the k|v columns are not float4-aligned");
+    const size_t total = (size_t) n_layers * (size_t) per_layer;
+    q.parallel_for(sycl::nd_range<1>((total + 255) / 256 * 256, 256), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i >= total) return;
+        const int n = *n_keep;
+        if (i == 0) *pn = n;
+        const int z = (int) (i / (size_t) per_layer), r = (int) (i % (size_t) per_layer);
+        if (r < max_t * row4) {
+            const int t = r / row4, c = r % row4;
+            if (t >= n) return;
+            const size_t at = ((size_t) z * (size_t) max_t + (size_t) t) * (size_t) C + (size_t) qk;
+            reinterpret_cast<sycl::float4*>(ph + at)[c] = reinterpret_cast<const sycl::float4*>(h + at)[c];
+        } else {
+            const int e = r - max_t * row4, which = e / (max_t * h_v), k = e % (max_t * h_v);
+            if (k / h_v >= n) return;
+            const size_t at = (size_t) z * (size_t) max_t * (size_t) h_v + (size_t) k;
+            (which == 0 ? pg : pb)[at] = (which == 0 ? gate : beta)[at];
+        }
+    });
+    done(stream, q.ext_oneapi_submit_barrier(), "gdn_pending_stash");
+}
+
+void gdn_commit_layers_deferred(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                                const float* h, const float* gate, const float* beta, int conv_channels, int h_k, int h_v,
+                                int max_t, int n_layers, const int32_t* n_keep, float* ph, float* pg, float* pb, int32_t* pn,
+                                void* stream) {
+    if (!state || n_layers <= 0) fail("gdn_commit_layers_deferred: invalid arguments");
+    gdn_conv_commit_layers(state + conv_off, state_stride, qkv, qkv_stride, conv_channels, n_layers, n_keep, stream);
+    gdn_pending_stash(h, gate, beta, conv_channels, h_k, h_v, max_t, n_layers, n_keep, ph, pg, pb, pn, stream);
+}
+
+void gdn_pending_flush(float* state, int64_t state_stride, int C, int h_k, int h_v, int max_t, int n_layers,
+                       const GdnPending& pend, void* stream) {
+    if (!state || !pend.h || !pend.gate || !pend.beta || !pend.n || n_layers <= 0 || max_t < 1 || max_t > kVerifyMaxT)
+        fail("gdn_pending_flush: invalid arguments");
+    auto& q = Q(stream);
+    gdn_state_commit(q, state, pend.h, C, pend.gate, pend.beta, h_k, h_v, pend.n, n_layers, state_stride,
+                     (int64_t) max_t * C, (int64_t) max_t * h_v);
+    gdn_pending_clear(const_cast<int32_t*>(pend.n), stream);
+}
+
+void gdn_pending_clear(int32_t* pn, void* stream) {
+    if (!pn) fail("gdn_pending_clear: invalid arguments");
+    done(stream, Q(stream).single_task([=] { *pn = 0; }), "gdn_pending_clear");
 }
 
 bool graph_branch_pays(void* stream, void* side0, void* side1) {
