@@ -12206,7 +12206,7 @@ int main(int argc, char** argv) {
         const bool mix_all_gpu = is_mix && mix_loader.all_gpu_resident();
         const double df2_conf = o.draft_conf > 0.0
                                     ? o.draft_conf
-                                    : (mix_all_gpu ? 0.0 : df2_default_conf(eff_df2_slots));
+                                    : (mix_all_gpu ? 0.05 : df2_default_conf(eff_df2_slots));
         if (df2_loaded && !dfly2_mode) df2.set_max_drafts(S - 1);
         strata::spec::GuessGate pl_guess(0.2);   // --pipeline-windows 2: which guessed windows start, learned the same way
         // ---- the start's measurement of the drafters (strata/spec/draft_probe.hpp), before READY: a few short
@@ -12464,21 +12464,24 @@ int main(int argc, char** argv) {
                                             : (df2_shape.hidden == g.n_embd && df2_shape.vocab == n_vocab &&
                                                *std::max_element(df2_shape.taps.begin(), df2_shape.taps.end()) < g.n_layers);
                 std::string e;
-                // measured only where it could stay: for DFlash2, the reserve must stay free beside it; for DFly2-KV,
-                // releasing the MTP returns its VRAM so check post-winner headroom and temporarily borrow VMM chunks
-                // from the expert cache during the probe if the two drafters only need extra room while coexisting.
+                // measured only where it could stay: releasing the MTP returns its VRAM once the winner is kept, so
+                // check post-winner headroom (matching probe_finish) and keep kProbeFreeMib free while both coexist.
                 const int64_t keep_free = std::max<int64_t>(kProbeFreeMib, o.vram_reserve_mib);
-                const uint64_t mtp_reclaim =
-                    (dfly2_mode && use_mtp) ? mtp.releasable_vram_bytes(o.prompt_cache > 0) : 0;
+                const uint64_t mtp_reclaim = use_mtp ? mtp.releasable_vram_bytes(o.prompt_cache > 0) : 0;
+                const int64_t tap_grow_b =
+                    dfly2_mode ? 0
+                               : std::max<int64_t>(0, 2048 - kProbeTapRows) * (int64_t) df2_shape.taps.size() *
+                                     (int64_t) g.n_embd * 4;
                 const int64_t need_df = (int64_t) (pack_bytes + bind) + (dfly2_mode ? (16ll << 20) : (64ll << 20));
                 const int64_t post_keep =
                     dfly2_mode ? std::max<int64_t>(kProbeFreeMib, std::min<int64_t>((int64_t) (fb >> 20), (int64_t) o.vram_reserve_mib))
                                : keep_free;
-                const int64_t post_left = (int64_t) fb + (int64_t) mtp_reclaim - need_df;
+                const int64_t post_left = (int64_t) fb + (int64_t) mtp_reclaim - need_df - tap_grow_b;
                 // Reserve +48 MiB extra headroom during probe for capturing the wider verify window graph (T=8)
                 // beside both drafters without triggering mid-probe VRAM pressure.
                 const int64_t need_during = need_df + (dfly2_mode ? (48ll << 20) : 0) + (kProbeFreeMib << 20);
-                bool can_measure = fits_model && post_left >= (post_keep << 20);
+                bool can_measure = fits_model && post_left >= (post_keep << 20) &&
+                                   (dfly2_mode || (int64_t) fb >= need_during);
                 if (!fits_model) {
                     df2_drop("its pack is another model's (hidden size, vocabulary or layers)");
                 } else if (!can_measure) {
@@ -12541,8 +12544,8 @@ int main(int argc, char** argv) {
                                          dfly2_mode ? "DFly2-KV" : "DFlash2", e.c_str());
                             df2_drop(nullptr);
                             restore_probe_vram();
-                        } else if (!dfly2_mode && free_mib() < (long long) keep_free) {
-                            df2_drop("less VRAM than the reserve is left free beside it: it could not stay");
+                        } else if (free_mib() < (long long) kProbeFreeMib) {
+                            df2_drop("less VRAM is left free beside it than the measurement needs");
                             restore_probe_vram();
                         } else if (!dfly2_mode) {
                             df2.set_max_drafts(S - 1);
@@ -12554,9 +12557,6 @@ int main(int argc, char** argv) {
                                 df2_drop("less VRAM is left free beside it than the measurement needs");
                                 restore_probe_vram();
                             }
-                        } else if (free_mib() < (long long) kProbeFreeMib) {
-                            df2_drop("less VRAM is left free beside it than the measurement needs");
-                            restore_probe_vram();
                         }
                     }
                     }
@@ -19459,7 +19459,7 @@ int main(int argc, char** argv) {
         const bool mix_all_gpu_cli = is_mix && mix_loader.all_gpu_resident();
         const double df2_conf = o.draft_conf > 0.0
                                     ? o.draft_conf
-                                    : (mix_all_gpu_cli ? 0.0 : df2_default_conf(eff_df2_slots_cli));
+                                    : (mix_all_gpu_cli ? 0.05 : df2_default_conf(eff_df2_slots_cli));
         if (use_df2 && !dfly2_mode) df2.set_max_drafts(o.spec - 1);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         // the window rule, as the chain drafts: another draft after n when the rule would keep it (--spec-window)
