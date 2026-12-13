@@ -2158,9 +2158,9 @@ struct IqrMoeDirectMadgKernel {
 #pragma unroll
             for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
 
-            if constexpr (SG == 16 || G == 2) {
-                // Single-buffered on Intel Xe (SG=16, 128-GRF) and wide G==2 units (kS=8 -> 9 uint32s; avoids pushing
-                // SM89 regs from 64->80 and RDNA4 VGPRs above 128).
+            if constexpr (SG == 16) {
+                // Fuse both virtual lanes (lane and lane+16) per kb on SG=16: issues both MadG fetches concurrently
+                // and accumulates into one integer dot per output row before halving select_from_group + FMA work.
                 for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
                     const float fold_kb =
                         ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
@@ -2171,52 +2171,124 @@ struct IqrMoeDirectMadgKernel {
                         const uint32_t lr = static_cast<uint32_t>(lane & 15);
                         ws_lane = eval_fold_scale_dyn(c, row0 + lr, kb) * as;
                     }
+                    const uint32_t vl0 = static_cast<uint32_t>(lane);
+                    const uint32_t vl1 = static_cast<uint32_t>(lane + 16);
+                    const MadgRawUnit<G, KBITS> raw0 =
+                        fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl0, true);
+                    const MadgRawUnit<G, KBITS> raw1 =
+                        fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl1, true);
+                    const size_t xbase =
+                        static_cast<size_t>(tok) * static_cast<size_t>(c.K) + static_cast<size_t>(kb) * kBlockK;
+                    const uint32_t xv0 = *reinterpret_cast<const uint32_t*>(xq + xbase + static_cast<size_t>(vl0) * 4u);
+                    const uint32_t xv1 = *reinterpret_cast<const uint32_t*>(xq + xbase + static_cast<size_t>(vl1) * 4u);
+                    const int xsum = xe::dp4a(static_cast<int>(xv0), 0x7E7E7E7E, 0) +
+                                     xe::dp4a(static_cast<int>(xv1), 0x7E7E7E7E, 0);
+                    uint32_t xr0[4], xr1[4];
 #pragma unroll
-                    for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                        const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                        const MadgRawUnit<G, KBITS> raw =
-                            fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
-                        const size_t xoff = static_cast<size_t>(tok) * static_cast<size_t>(c.K) +
-                                            static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
-                        const uint32_t xv = *reinterpret_cast<const uint32_t*>(xq + xoff);
-                        const int xsum = xe::dp4a(static_cast<int>(xv), 0x7E7E7E7E, 0);
-                        uint32_t xs_rep[4];
+                    for (int e4 = 0; e4 < 4; ++e4) {
+                        xr0[e4] = splat_byte(xv0, static_cast<uint32_t>(e4));
+                        xr1[e4] = splat_byte(xv1, static_cast<uint32_t>(e4));
+                    }
+                    uint32_t st0[4] = {0u, 0u, 0u, 0u};
+                    uint32_t st1[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
-                        for (int e4 = 0; e4 < 4; ++e4) xs_rep[e4] = splat_byte(xv, static_cast<uint32_t>(e4));
-
-                        uint32_t st[4] = {0u, 0u, 0u, 0u};
+                    for (int p = 0; p < kPrev; ++p) {
+                        const uint32_t pk0 = raw0.prev[p];
+                        const uint32_t pk1 = raw1.prev[p];
 #pragma unroll
-                        for (int p = 0; p < kPrev; ++p) {
-                            const uint32_t pk = raw.prev[p];
+                        for (int e4 = 0; e4 < 4; ++e4) {
+                            st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                                       ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                      kStMask;
+                            st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                                       ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                      kStMask;
+                        }
+                    }
 #pragma unroll
-                            for (int e4 = 0; e4 < 4; ++e4) {
-                                const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
-                                st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
-                            }
+                    for (int s = 0; s < kS; ++s) {
+                        const uint32_t pk0 = raw0.cur[s];
+                        const uint32_t pk1 = raw1.cur[s];
+#pragma unroll
+                        for (int e4 = 0; e4 < 4; ++e4) {
+                            st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                                       ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                      kStMask;
+                            st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                                       ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                      kStMask;
                         }
 #pragma unroll
-                        for (int s = 0; s < kS; ++s) {
-                            const uint32_t pk = raw.cur[s];
+                        for (int j = 0; j < G; ++j) {
+                            const int r_loc = s * G + j;
+                            const uint32_t aj = c.mad_a_g[j];
+                            const uint32_t bj = c.mad_b_g[j];
+                            int d = -xsum;
 #pragma unroll
                             for (int e4 = 0; e4 < 4; ++e4) {
-                                const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
-                                st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                                d = xe::dp4a(static_cast<int>(mad_hash24(st0[e4], aj, bj)), static_cast<int>(xr0[e4]), d);
+                                d = xe::dp4a(static_cast<int>(mad_hash24(st1[e4], aj, bj)), static_cast<int>(xr1[e4]), d);
                             }
+                            const float sc =
+                                ROW_F32 ? cf_as : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
+                            acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
+                        }
+                    }
+                }
+            } else if constexpr (G == 2) {
+                // Single-buffered for wide G==2 units on SG=32 (avoids pushing SM89 regs 64->80 / RDNA4 VGPRs > 128).
+                for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+                    const float fold_kb =
+                        ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
+                    const float as = eval_act_scale(c, xs, static_cast<int>(tok), kb);
+                    const float cf_as = ROW_F32 ? (fold_kb * as) : as;
+                    float ws_lane = cf_as;
+                    if constexpr (!ROW_F32) {
+                        const uint32_t lr = static_cast<uint32_t>(lane & 15);
+                        ws_lane = eval_fold_scale_dyn(c, row0 + lr, kb) * as;
+                    }
+                    const MadgRawUnit<G, KBITS> raw =
+                        fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane), true);
+                    const size_t xoff = static_cast<size_t>(tok) * static_cast<size_t>(c.K) +
+                                        static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(lane) * 4u;
+                    const uint32_t xv = *reinterpret_cast<const uint32_t*>(xq + xoff);
+                    const int xsum = xe::dp4a(static_cast<int>(xv), 0x7E7E7E7E, 0);
+                    uint32_t xs_rep[4];
 #pragma unroll
-                            for (int j = 0; j < G; ++j) {
-                                const int r_loc = s * G + j;
-                                const uint32_t aj = c.mad_a_g[j];
-                                const uint32_t bj = c.mad_b_g[j];
-                                int d = -xsum;
+                    for (int e4 = 0; e4 < 4; ++e4) xs_rep[e4] = splat_byte(xv, static_cast<uint32_t>(e4));
+
+                    uint32_t st[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
-                                for (int e4 = 0; e4 < 4; ++e4) {
-                                    const uint32_t h = mad_hash24(st[e4], aj, bj);
-                                    d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
-                                }
-                                const float sc =
-                                    ROW_F32 ? cf_as : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
-                                acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
+                    for (int p = 0; p < kPrev; ++p) {
+                        const uint32_t pk = raw.prev[p];
+#pragma unroll
+                        for (int e4 = 0; e4 < 4; ++e4) {
+                            const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
+                            st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                        }
+                    }
+#pragma unroll
+                    for (int s = 0; s < kS; ++s) {
+                        const uint32_t pk = raw.cur[s];
+#pragma unroll
+                        for (int e4 = 0; e4 < 4; ++e4) {
+                            const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
+                            st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                        }
+#pragma unroll
+                        for (int j = 0; j < G; ++j) {
+                            const int r_loc = s * G + j;
+                            const uint32_t aj = c.mad_a_g[j];
+                            const uint32_t bj = c.mad_b_g[j];
+                            int d = -xsum;
+#pragma unroll
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                const uint32_t h = mad_hash24(st[e4], aj, bj);
+                                d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
                             }
+                            const float sc =
+                                ROW_F32 ? cf_as : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
+                            acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
                         }
                     }
                 }
@@ -2410,7 +2482,7 @@ struct IqrMoeDirectMadgDedupKernel {
 #pragma unroll
                 for (int q = 0; q < 16; ++q) acc0[q] = 0.0f;
 
-                if constexpr (SG == 16 || G == 2) {
+                if constexpr (SG == 16) {
                     for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
                         const float fold_kb =
                             ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
@@ -2418,52 +2490,124 @@ struct IqrMoeDirectMadgDedupKernel {
                         const float cf_as0 = ROW_F32 ? (fold_kb * as0) : as0;
                         float ws0 = cf_as0;
                         if constexpr (!ROW_F32) ws0 = eval_fold_scale_dyn(c, row0 + lr, kb) * as0;
+                        const uint32_t vl0 = static_cast<uint32_t>(lane);
+                        const uint32_t vl1 = static_cast<uint32_t>(lane + 16);
+                        const MadgRawUnit<G, KBITS> raw0 =
+                            fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl0, true);
+                        const MadgRawUnit<G, KBITS> raw1 =
+                            fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl1, true);
+                        const size_t xbase =
+                            static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + static_cast<size_t>(kb) * kBlockK;
+                        const uint32_t xv0a =
+                            *reinterpret_cast<const uint32_t*>(xq + xbase + static_cast<size_t>(vl0) * 4u);
+                        const uint32_t xv0b =
+                            *reinterpret_cast<const uint32_t*>(xq + xbase + static_cast<size_t>(vl1) * 4u);
+                        const int xsum0 = xe::dp4a(static_cast<int>(xv0a), 0x7E7E7E7E, 0) +
+                                          xe::dp4a(static_cast<int>(xv0b), 0x7E7E7E7E, 0);
+                        uint32_t xr0a[4], xr0b[4];
 #pragma unroll
-                        for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                            const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                            const MadgRawUnit<G, KBITS> raw =
-                                fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
-                            const size_t xoff0 = static_cast<size_t>(tok0) * static_cast<size_t>(c.K) +
-                                                 static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
-                            const uint32_t xv0 = *reinterpret_cast<const uint32_t*>(xq + xoff0);
-                            const int xsum0 = xe::dp4a(static_cast<int>(xv0), 0x7E7E7E7E, 0);
-                            uint32_t xs_rep0[4];
+                        for (int e4 = 0; e4 < 4; ++e4) {
+                            xr0a[e4] = splat_byte(xv0a, static_cast<uint32_t>(e4));
+                            xr0b[e4] = splat_byte(xv0b, static_cast<uint32_t>(e4));
+                        }
+                        uint32_t st0[4] = {0u, 0u, 0u, 0u};
+                        uint32_t st1[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
-                            for (int e4 = 0; e4 < 4; ++e4) xs_rep0[e4] = splat_byte(xv0, static_cast<uint32_t>(e4));
-                            uint32_t st[4] = {0u, 0u, 0u, 0u};
+                        for (int p = 0; p < kPrev; ++p) {
+                            const uint32_t pk0 = raw0.prev[p];
+                            const uint32_t pk1 = raw1.prev[p];
 #pragma unroll
-                            for (int p = 0; p < kPrev; ++p) {
-                                const uint32_t pk = raw.prev[p];
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                                           ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                          kStMask;
+                                st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                                           ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                          kStMask;
+                            }
+                        }
 #pragma unroll
-                                for (int e4 = 0; e4 < 4; ++e4) {
-                                    const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
-                                    st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
-                                }
+                        for (int s = 0; s < kS; ++s) {
+                            const uint32_t pk0 = raw0.cur[s];
+                            const uint32_t pk1 = raw1.cur[s];
+#pragma unroll
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                                           ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                          kStMask;
+                                st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                                           ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                          kStMask;
                             }
 #pragma unroll
-                            for (int s = 0; s < kS; ++s) {
-                                const uint32_t pk = raw.cur[s];
+                            for (int j = 0; j < G; ++j) {
+                                const int r_loc = s * G + j;
+                                const uint32_t aj = c.mad_a_g[j];
+                                const uint32_t bj = c.mad_b_g[j];
+                                int d0 = -xsum0;
 #pragma unroll
                                 for (int e4 = 0; e4 < 4; ++e4) {
-                                    const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
-                                    st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                                    d0 = xe::dp4a(static_cast<int>(mad_hash24(st0[e4], aj, bj)),
+                                                  static_cast<int>(xr0a[e4]), d0);
+                                    d0 = xe::dp4a(static_cast<int>(mad_hash24(st1[e4], aj, bj)),
+                                                  static_cast<int>(xr0b[e4]), d0);
                                 }
+                                const float sc0 =
+                                    ROW_F32 ? cf_as0 : sycl::select_from_group(sg, ws0, static_cast<uint32_t>(r_loc));
+                                acc0[r_loc] = sycl::fma(static_cast<float>(d0), sc0, acc0[r_loc]);
+                            }
+                        }
+                    }
+                } else if constexpr (G == 2) {
+                    for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+                        const float fold_kb =
+                            ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
+                        const float as0 = eval_act_scale(c, xs, static_cast<int>(tok0), kb);
+                        const float cf_as0 = ROW_F32 ? (fold_kb * as0) : as0;
+                        float ws0 = cf_as0;
+                        if constexpr (!ROW_F32) ws0 = eval_fold_scale_dyn(c, row0 + lr, kb) * as0;
+                        const MadgRawUnit<G, KBITS> raw =
+                            fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane),
+                                                      true);
+                        const size_t xoff0 = static_cast<size_t>(tok0) * static_cast<size_t>(c.K) +
+                                             static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(lane) * 4u;
+                        const uint32_t xv0 = *reinterpret_cast<const uint32_t*>(xq + xoff0);
+                        const int xsum0 = xe::dp4a(static_cast<int>(xv0), 0x7E7E7E7E, 0);
+                        uint32_t xs_rep0[4];
 #pragma unroll
-                                for (int j = 0; j < G; ++j) {
-                                    const int r_loc = s * G + j;
-                                    const uint32_t aj = c.mad_a_g[j];
-                                    const uint32_t bj = c.mad_b_g[j];
-                                    int d0 = -xsum0;
+                        for (int e4 = 0; e4 < 4; ++e4) xs_rep0[e4] = splat_byte(xv0, static_cast<uint32_t>(e4));
+                        uint32_t st[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
-                                    for (int e4 = 0; e4 < 4; ++e4) {
-                                        const uint32_t h = mad_hash24(st[e4], aj, bj);
-                                        d0 = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep0[e4]), d0);
-                                    }
-                                    const float sc0 =
-                                        ROW_F32 ? cf_as0
-                                                : sycl::select_from_group(sg, ws0, static_cast<uint32_t>(r_loc));
-                                    acc0[r_loc] = sycl::fma(static_cast<float>(d0), sc0, acc0[r_loc]);
+                        for (int p = 0; p < kPrev; ++p) {
+                            const uint32_t pk = raw.prev[p];
+#pragma unroll
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
+                                st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                            }
+                        }
+#pragma unroll
+                        for (int s = 0; s < kS; ++s) {
+                            const uint32_t pk = raw.cur[s];
+#pragma unroll
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
+                                st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                            }
+#pragma unroll
+                            for (int j = 0; j < G; ++j) {
+                                const int r_loc = s * G + j;
+                                const uint32_t aj = c.mad_a_g[j];
+                                const uint32_t bj = c.mad_b_g[j];
+                                int d0 = -xsum0;
+#pragma unroll
+                                for (int e4 = 0; e4 < 4; ++e4) {
+                                    const uint32_t h = mad_hash24(st[e4], aj, bj);
+                                    d0 = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep0[e4]), d0);
                                 }
+                                const float sc0 =
+                                    ROW_F32 ? cf_as0 : sycl::select_from_group(sg, ws0, static_cast<uint32_t>(r_loc));
+                                acc0[r_loc] = sycl::fma(static_cast<float>(d0), sc0, acc0[r_loc]);
                             }
                         }
                     }
@@ -2562,21 +2706,185 @@ struct IqrMoeDirectMadgDedupKernel {
                     acc0[q] = 0.0f;
                     acc1[q] = 0.0f;
                 }
-                for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
-                    const float fold_kb =
-                        ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
-                    const float as0 = eval_act_scale(c, xs, static_cast<int>(tok0), kb);
-                    const float as1 = eval_act_scale(c, xs, static_cast<int>(tok1), kb);
-                    const float cf_as0 = ROW_F32 ? (fold_kb * as0) : as0;
-                    const float cf_as1 = ROW_F32 ? (fold_kb * as1) : as1;
-                    float fold_lane = 1.0f;
-                    if constexpr (!ROW_F32) fold_lane = eval_fold_scale_dyn(c, row0 + lr, kb);
+                if constexpr (SG == 16) {
+                    for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+                        const float fold_kb =
+                            ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
+                        const float as0 = eval_act_scale(c, xs, static_cast<int>(tok0), kb);
+                        const float as1 = eval_act_scale(c, xs, static_cast<int>(tok1), kb);
+                        const float cf_as0 = ROW_F32 ? (fold_kb * as0) : as0;
+                        const float cf_as1 = ROW_F32 ? (fold_kb * as1) : as1;
+                        float fold_lane = 1.0f;
+                        if constexpr (!ROW_F32) fold_lane = eval_fold_scale_dyn(c, row0 + lr, kb);
+                        const uint32_t vl0 = static_cast<uint32_t>(lane);
+                        const uint32_t vl1 = static_cast<uint32_t>(lane + 16);
+                        const MadgRawUnit<G, KBITS> raw0 =
+                            fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl0, true);
+                        const MadgRawUnit<G, KBITS> raw1 =
+                            fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl1, true);
+                        const size_t kb_off = static_cast<size_t>(kb) * kBlockK;
+                        const size_t x0b = static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + kb_off;
+                        const size_t x1b = static_cast<size_t>(tok1) * static_cast<size_t>(c.K) + kb_off;
+                        const uint32_t xv0a = *reinterpret_cast<const uint32_t*>(xq + x0b + static_cast<size_t>(vl0) * 4u);
+                        const uint32_t xv0b = *reinterpret_cast<const uint32_t*>(xq + x0b + static_cast<size_t>(vl1) * 4u);
+                        const uint32_t xv1a = *reinterpret_cast<const uint32_t*>(xq + x1b + static_cast<size_t>(vl0) * 4u);
+                        const uint32_t xv1b = *reinterpret_cast<const uint32_t*>(xq + x1b + static_cast<size_t>(vl1) * 4u);
+                        const int xsum0 = xe::dp4a(static_cast<int>(xv0a), 0x7E7E7E7E, 0) +
+                                          xe::dp4a(static_cast<int>(xv0b), 0x7E7E7E7E, 0);
+                        const int xsum1 = xe::dp4a(static_cast<int>(xv1a), 0x7E7E7E7E, 0) +
+                                          xe::dp4a(static_cast<int>(xv1b), 0x7E7E7E7E, 0);
+                        uint32_t xr0a[4], xr0b[4], xr1a[4], xr1b[4];
 #pragma unroll
-                    for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                        const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                        for (int e4 = 0; e4 < 4; ++e4) {
+                            xr0a[e4] = splat_byte(xv0a, static_cast<uint32_t>(e4));
+                            xr0b[e4] = splat_byte(xv0b, static_cast<uint32_t>(e4));
+                            xr1a[e4] = splat_byte(xv1a, static_cast<uint32_t>(e4));
+                            xr1b[e4] = splat_byte(xv1b, static_cast<uint32_t>(e4));
+                        }
+                        uint32_t st0[4] = {0u, 0u, 0u, 0u};
+                        uint32_t st1[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+                        for (int p = 0; p < kPrev; ++p) {
+                            const uint32_t pk0 = raw0.prev[p];
+                            const uint32_t pk1 = raw1.prev[p];
+#pragma unroll
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                                           ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                          kStMask;
+                                st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                                           ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                          kStMask;
+                            }
+                        }
+#pragma unroll
+                        for (int s = 0; s < kS; ++s) {
+                            const uint32_t pk0 = raw0.cur[s];
+                            const uint32_t pk1 = raw1.cur[s];
+#pragma unroll
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                                           ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                          kStMask;
+                                st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                                           ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                                          kStMask;
+                            }
+#pragma unroll
+                            for (int j = 0; j < G; ++j) {
+                                const int r_loc = s * G + j;
+                                const uint32_t aj = c.mad_a_g[j];
+                                const uint32_t bj = c.mad_b_g[j];
+                                int d0 = -xsum0;
+                                int d1 = -xsum1;
+#pragma unroll
+                                for (int e4 = 0; e4 < 4; ++e4) {
+                                    const int h0 = static_cast<int>(mad_hash24(st0[e4], aj, bj));
+                                    const int h1 = static_cast<int>(mad_hash24(st1[e4], aj, bj));
+                                    d0 = xe::dp4a(h0, static_cast<int>(xr0a[e4]), d0);
+                                    d1 = xe::dp4a(h0, static_cast<int>(xr1a[e4]), d1);
+                                    d0 = xe::dp4a(h1, static_cast<int>(xr0b[e4]), d0);
+                                    d1 = xe::dp4a(h1, static_cast<int>(xr1b[e4]), d1);
+                                }
+                                const float fold_r =
+                                    ROW_F32 ? 1.0f
+                                            : sycl::select_from_group(sg, fold_lane, static_cast<uint32_t>(r_loc));
+                                acc0[r_loc] =
+                                    sycl::fma(static_cast<float>(d0), ROW_F32 ? cf_as0 : (fold_r * as0), acc0[r_loc]);
+                                acc1[r_loc] =
+                                    sycl::fma(static_cast<float>(d1), ROW_F32 ? cf_as1 : (fold_r * as1), acc1[r_loc]);
+                            }
+                        }
+                    }
+                } else if constexpr (G == 4) {
+                    MadgRawUnit<G, KBITS> cur = fetch_madg_unit<G, KBITS>(
+                        c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave), static_cast<uint32_t>(lane),
+                        static_cast<uint32_t>(wave) < c.nkb);
+                    MadgRawUnit<G, KBITS> nxt{};
+                    for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+                        if (kb + static_cast<uint32_t>(KW) < c.nkb) {
+                            nxt = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt,
+                                                            kb + static_cast<uint32_t>(KW),
+                                                            static_cast<uint32_t>(lane), true);
+                        }
+                        const float fold_kb =
+                            ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
+                        const float as0 = eval_act_scale(c, xs, static_cast<int>(tok0), kb);
+                        const float as1 = eval_act_scale(c, xs, static_cast<int>(tok1), kb);
+                        const float cf_as0 = ROW_F32 ? (fold_kb * as0) : as0;
+                        const float cf_as1 = ROW_F32 ? (fold_kb * as1) : as1;
+                        float fold_lane = 1.0f;
+                        if constexpr (!ROW_F32) fold_lane = eval_fold_scale_dyn(c, row0 + lr, kb);
+                        const size_t base_k = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(lane) * 4u;
+                        const uint32_t xv0 = *reinterpret_cast<const uint32_t*>(
+                            xq + static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + base_k);
+                        const uint32_t xv1 = *reinterpret_cast<const uint32_t*>(
+                            xq + static_cast<size_t>(tok1) * static_cast<size_t>(c.K) + base_k);
+                        const int xsum0 = xe::dp4a(static_cast<int>(xv0), 0x7E7E7E7E, 0);
+                        const int xsum1 = xe::dp4a(static_cast<int>(xv1), 0x7E7E7E7E, 0);
+                        uint32_t xs_rep0[4];
+                        uint32_t xs_rep1[4];
+#pragma unroll
+                        for (int e4 = 0; e4 < 4; ++e4) {
+                            xs_rep0[e4] = splat_byte(xv0, static_cast<uint32_t>(e4));
+                            xs_rep1[e4] = splat_byte(xv1, static_cast<uint32_t>(e4));
+                        }
+                        uint32_t st[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+                        for (int p = 0; p < kPrev; ++p) {
+                            const uint32_t pk = cur.prev[p];
+#pragma unroll
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
+                                st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                            }
+                        }
+#pragma unroll
+                        for (int s = 0; s < kS; ++s) {
+                            const uint32_t pk = cur.cur[s];
+#pragma unroll
+                            for (int e4 = 0; e4 < 4; ++e4) {
+                                const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
+                                st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                            }
+#pragma unroll
+                            for (int j = 0; j < G; ++j) {
+                                const int r_loc = s * G + j;
+                                const uint32_t aj = c.mad_a_g[j];
+                                const uint32_t bj = c.mad_b_g[j];
+                                int d0 = -xsum0;
+                                int d1 = -xsum1;
+#pragma unroll
+                                for (int e4 = 0; e4 < 4; ++e4) {
+                                    const int h = static_cast<int>(mad_hash24(st[e4], aj, bj));
+                                    d0 = xe::dp4a(h, static_cast<int>(xs_rep0[e4]), d0);
+                                    d1 = xe::dp4a(h, static_cast<int>(xs_rep1[e4]), d1);
+                                }
+                                const float fold_r =
+                                    ROW_F32 ? 1.0f
+                                            : sycl::select_from_group(sg, fold_lane, static_cast<uint32_t>(r_loc));
+                                acc0[r_loc] =
+                                    sycl::fma(static_cast<float>(d0), ROW_F32 ? cf_as0 : (fold_r * as0), acc0[r_loc]);
+                                acc1[r_loc] =
+                                    sycl::fma(static_cast<float>(d1), ROW_F32 ? cf_as1 : (fold_r * as1), acc1[r_loc]);
+                            }
+                        }
+                        cur = nxt;
+                    }
+                } else {
+                    for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+                        const float fold_kb =
+                            ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
+                        const float as0 = eval_act_scale(c, xs, static_cast<int>(tok0), kb);
+                        const float as1 = eval_act_scale(c, xs, static_cast<int>(tok1), kb);
+                        const float cf_as0 = ROW_F32 ? (fold_kb * as0) : as0;
+                        const float cf_as1 = ROW_F32 ? (fold_kb * as1) : as1;
+                        float fold_lane = 1.0f;
+                        if constexpr (!ROW_F32) fold_lane = eval_fold_scale_dyn(c, row0 + lr, kb);
                         const MadgRawUnit<G, KBITS> raw =
-                            fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
-                        const size_t base_k = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
+                            fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane),
+                                                      true);
+                        const size_t base_k = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(lane) * 4u;
                         const uint32_t xv0 = *reinterpret_cast<const uint32_t*>(
                             xq + static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + base_k);
                         const uint32_t xv1 = *reinterpret_cast<const uint32_t*>(
@@ -3087,7 +3395,6 @@ template<int G, int KBITS, int KW, int SG, bool ROW_F32 = false>
 inline void accum_direct_expert_madg(const sycl::sub_group& sg, const DevCtx& c, const int8_t* xq, const float* xs,
                                      uint32_t tok, uint32_t rt, uint32_t row0, int wave, int lane, float rw_scale,
                                      bool apply_row_scale, float (&acc)[16]) noexcept {
-    constexpr int kVlanesPerLane = 32 / SG;
     constexpr int kS = MadgRawUnit<G, KBITS>::kS;
     constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
     constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
@@ -3096,8 +3403,30 @@ inline void accum_direct_expert_madg(const sycl::sub_group& sg, const DevCtx& c,
     const bool bf16_g128 = !ROW_F32 && (c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128));
     const auto* s_bf16 = ROW_F32 ? nullptr : static_cast<const uint16_t*>(c.scale);
     const float rs_lane = (!ROW_F32 && apply_row_scale && !bf16_g128) ? eval_row_scale_dyn(c, row0 + lr) : 1.0f;
-    if constexpr (SG == 16 || G == 2) {
+    if constexpr (SG == 16) {
+        const uint32_t vl0 = static_cast<uint32_t>(lane);
+        const uint32_t vl1 = static_cast<uint32_t>(lane + 16);
+        MadgRawUnit<G, KBITS> cur0{};
+        MadgRawUnit<G, KBITS> cur1{};
+        MadgRawUnit<G, KBITS> nxt0{};
+        MadgRawUnit<G, KBITS> nxt1{};
+        if constexpr (G == 4) {
+            const bool has0 = static_cast<uint32_t>(wave) < c.nkb;
+            cur0 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave), vl0, has0);
+            cur1 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave), vl1, has0);
+        }
         for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+            if constexpr (G == 4) {
+                if (kb + static_cast<uint32_t>(KW) < c.nkb) {
+                    nxt0 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb + static_cast<uint32_t>(KW),
+                                                     vl0, true);
+                    nxt1 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb + static_cast<uint32_t>(KW),
+                                                     vl1, true);
+                }
+            } else {
+                cur0 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl0, true);
+                cur1 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl1, true);
+            }
             const float as_rw = eval_act_scale(c, xs, static_cast<int>(tok), kb) * rw_scale;
             float ws_lane = as_rw;
             if constexpr (ROW_F32) {
@@ -3108,53 +3437,66 @@ inline void accum_direct_expert_madg(const sycl::sub_group& sg, const DevCtx& c,
                               : eval_fold_scale_dyn(c, row0 + lr, kb);
                 ws_lane = fold_s * as_rw * rs_lane;
             }
+            const size_t xbase =
+                static_cast<size_t>(tok) * static_cast<size_t>(c.K) + static_cast<size_t>(kb) * kBlockK;
+            const uint32_t xv0 = *reinterpret_cast<const uint32_t*>(xq + xbase + static_cast<size_t>(vl0) * 4u);
+            const uint32_t xv1 = *reinterpret_cast<const uint32_t*>(xq + xbase + static_cast<size_t>(vl1) * 4u);
+            const int xsum = xe::dp4a(static_cast<int>(xv0), 0x7E7E7E7E, 0) +
+                             xe::dp4a(static_cast<int>(xv1), 0x7E7E7E7E, 0);
+            uint32_t xr0[4], xr1[4];
 #pragma unroll
-            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                const MadgRawUnit<G, KBITS> raw =
-                    fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
-                const size_t xoff = static_cast<size_t>(tok) * static_cast<size_t>(c.K) +
-                                    static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
-                const uint32_t xv = *reinterpret_cast<const uint32_t*>(xq + xoff);
-                const int xsum = xe::dp4a(static_cast<int>(xv), 0x7E7E7E7E, 0);
-                uint32_t xs_rep[4];
+            for (int e4 = 0; e4 < 4; ++e4) {
+                xr0[e4] = splat_byte(xv0, static_cast<uint32_t>(e4));
+                xr1[e4] = splat_byte(xv1, static_cast<uint32_t>(e4));
+            }
+            uint32_t st0[4] = {0u, 0u, 0u, 0u};
+            uint32_t st1[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
-                for (int e4 = 0; e4 < 4; ++e4) xs_rep[e4] = splat_byte(xv, static_cast<uint32_t>(e4));
-
-                uint32_t st[4] = {0u, 0u, 0u, 0u};
+            for (int p = 0; p < kPrev; ++p) {
+                const uint32_t pk0 = cur0.prev[p];
+                const uint32_t pk1 = cur1.prev[p];
 #pragma unroll
-                for (int p = 0; p < kPrev; ++p) {
-                    const uint32_t pk = raw.prev[p];
+                for (int e4 = 0; e4 < 4; ++e4) {
+                    st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                               ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                              kStMask;
+                    st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                               ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                              kStMask;
+                }
+            }
 #pragma unroll
-                    for (int e4 = 0; e4 < 4; ++e4) {
-                        const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
-                        st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
-                    }
+            for (int s = 0; s < kS; ++s) {
+                const uint32_t pk0 = cur0.cur[s];
+                const uint32_t pk1 = cur1.cur[s];
+#pragma unroll
+                for (int e4 = 0; e4 < 4; ++e4) {
+                    st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                               ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                              kStMask;
+                    st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                               ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                              kStMask;
                 }
 #pragma unroll
-                for (int s = 0; s < kS; ++s) {
-                    const uint32_t pk = raw.cur[s];
+                for (int j = 0; j < G; ++j) {
+                    const int r_loc = s * G + j;
+                    const uint32_t aj = c.mad_a_g[j];
+                    const uint32_t bj = c.mad_b_g[j];
+                    int d = -xsum;
 #pragma unroll
                     for (int e4 = 0; e4 < 4; ++e4) {
-                        const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
-                        st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                        d = xe::dp4a(static_cast<int>(mad_hash24(st0[e4], aj, bj)), static_cast<int>(xr0[e4]), d);
+                        d = xe::dp4a(static_cast<int>(mad_hash24(st1[e4], aj, bj)), static_cast<int>(xr1[e4]), d);
                     }
-#pragma unroll
-                    for (int j = 0; j < G; ++j) {
-                        const int r_loc = s * G + j;
-                        const uint32_t aj = c.mad_a_g[j];
-                        const uint32_t bj = c.mad_b_g[j];
-                        int d = -xsum;
-#pragma unroll
-                        for (int e4 = 0; e4 < 4; ++e4) {
-                            const uint32_t h = mad_hash24(st[e4], aj, bj);
-                            d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e4]), d);
-                        }
-                        const float sc =
-                            ROW_F32 ? ws_lane : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
-                        acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
-                    }
+                    const float sc =
+                        ROW_F32 ? ws_lane : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
+                    acc[r_loc] = sycl::fma(static_cast<float>(d), sc, acc[r_loc]);
                 }
+            }
+            if constexpr (G == 4) {
+                cur0 = nxt0;
+                cur1 = nxt1;
             }
         }
     } else {
@@ -3573,7 +3915,6 @@ template<int G, int KBITS, int KW, int SG, bool ROW_F32 = false>
 inline void accum_direct_expert_madg_pair(const sycl::sub_group& sg, const DevCtx& c, const int8_t* xq,
                                           const float* xs, uint32_t tok0, uint32_t tok1, uint32_t rt, uint32_t row0,
                                           int wave, int lane, float (&acc0)[16], float (&acc1)[16]) noexcept {
-    constexpr int kVlanesPerLane = 32 / SG;
     constexpr int kS = MadgRawUnit<G, KBITS>::kS;
     constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
     constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
@@ -3581,8 +3922,30 @@ inline void accum_direct_expert_madg_pair(const sycl::sub_group& sg, const DevCt
     const uint32_t lr = static_cast<uint32_t>(lane & 15);
     const bool bf16_g128 = !ROW_F32 && (c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128));
     const auto* s_bf16 = ROW_F32 ? nullptr : static_cast<const uint16_t*>(c.scale);
-    if constexpr (SG == 16 || G == 2) {
+    if constexpr (SG == 16) {
+        const uint32_t vl0 = static_cast<uint32_t>(lane);
+        const uint32_t vl1 = static_cast<uint32_t>(lane + 16);
+        MadgRawUnit<G, KBITS> cur0{};
+        MadgRawUnit<G, KBITS> cur1{};
+        MadgRawUnit<G, KBITS> nxt0{};
+        MadgRawUnit<G, KBITS> nxt1{};
+        if constexpr (G == 4) {
+            const bool has0 = static_cast<uint32_t>(wave) < c.nkb;
+            cur0 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave), vl0, has0);
+            cur1 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave), vl1, has0);
+        }
         for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+            if constexpr (G == 4) {
+                if (kb + static_cast<uint32_t>(KW) < c.nkb) {
+                    nxt0 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb + static_cast<uint32_t>(KW),
+                                                     vl0, true);
+                    nxt1 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb + static_cast<uint32_t>(KW),
+                                                     vl1, true);
+                }
+            } else {
+                cur0 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl0, true);
+                cur1 = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl1, true);
+            }
             const float fold_kb =
                 ROW_F32 ? eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb) : 1.0f;
             const float as0 = eval_act_scale(c, xs, static_cast<int>(tok0), kb);
@@ -3594,62 +3957,79 @@ inline void accum_direct_expert_madg_pair(const sycl::sub_group& sg, const DevCt
                 fold_lane = bf16_g128 ? dev_f32_from_bf16(s_bf16[(static_cast<size_t>(rt) * c.nkb + kb) * 16u + lr])
                                       : eval_fold_scale_dyn(c, row0 + lr, kb);
             }
+            const size_t kb_off = static_cast<size_t>(kb) * kBlockK;
+            const size_t x0b = static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + kb_off;
+            const size_t x1b = static_cast<size_t>(tok1) * static_cast<size_t>(c.K) + kb_off;
+            const uint32_t xv0a = *reinterpret_cast<const uint32_t*>(xq + x0b + static_cast<size_t>(vl0) * 4u);
+            const uint32_t xv0b = *reinterpret_cast<const uint32_t*>(xq + x0b + static_cast<size_t>(vl1) * 4u);
+            const uint32_t xv1a = *reinterpret_cast<const uint32_t*>(xq + x1b + static_cast<size_t>(vl0) * 4u);
+            const uint32_t xv1b = *reinterpret_cast<const uint32_t*>(xq + x1b + static_cast<size_t>(vl1) * 4u);
+            const int xsum0 = xe::dp4a(static_cast<int>(xv0a), 0x7E7E7E7E, 0) +
+                              xe::dp4a(static_cast<int>(xv0b), 0x7E7E7E7E, 0);
+            const int xsum1 = xe::dp4a(static_cast<int>(xv1a), 0x7E7E7E7E, 0) +
+                              xe::dp4a(static_cast<int>(xv1b), 0x7E7E7E7E, 0);
+            uint32_t xr0a[4], xr0b[4], xr1a[4], xr1b[4];
 #pragma unroll
-            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                const MadgRawUnit<G, KBITS> raw =
-                    fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
-                const size_t base_k = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
-                const uint32_t xv0 =
-                    *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + base_k);
-                const uint32_t xv1 =
-                    *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok1) * static_cast<size_t>(c.K) + base_k);
-                const int xsum0 = xe::dp4a(static_cast<int>(xv0), 0x7E7E7E7E, 0);
-                const int xsum1 = xe::dp4a(static_cast<int>(xv1), 0x7E7E7E7E, 0);
-                uint32_t xs_rep0[4];
-                uint32_t xs_rep1[4];
+            for (int e4 = 0; e4 < 4; ++e4) {
+                xr0a[e4] = splat_byte(xv0a, static_cast<uint32_t>(e4));
+                xr0b[e4] = splat_byte(xv0b, static_cast<uint32_t>(e4));
+                xr1a[e4] = splat_byte(xv1a, static_cast<uint32_t>(e4));
+                xr1b[e4] = splat_byte(xv1b, static_cast<uint32_t>(e4));
+            }
+            uint32_t st0[4] = {0u, 0u, 0u, 0u};
+            uint32_t st1[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+            for (int p = 0; p < kPrev; ++p) {
+                const uint32_t pk0 = cur0.prev[p];
+                const uint32_t pk1 = cur1.prev[p];
 #pragma unroll
                 for (int e4 = 0; e4 < 4; ++e4) {
-                    xs_rep0[e4] = splat_byte(xv0, static_cast<uint32_t>(e4));
-                    xs_rep1[e4] = splat_byte(xv1, static_cast<uint32_t>(e4));
+                    st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                               ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                              kStMask;
+                    st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                               ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                              kStMask;
                 }
-                uint32_t st[4] = {0u, 0u, 0u, 0u};
+            }
 #pragma unroll
-                for (int p = 0; p < kPrev; ++p) {
-                    const uint32_t pk = raw.prev[p];
+            for (int s = 0; s < kS; ++s) {
+                const uint32_t pk0 = cur0.cur[s];
+                const uint32_t pk1 = cur1.cur[s];
+#pragma unroll
+                for (int e4 = 0; e4 < 4; ++e4) {
+                    st0[e4] = ((st0[e4] << static_cast<unsigned>(KBITS)) |
+                               ((pk0 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                              kStMask;
+                    st1[e4] = ((st1[e4] << static_cast<unsigned>(KBITS)) |
+                               ((pk1 >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask)) &
+                              kStMask;
+                }
+#pragma unroll
+                for (int j = 0; j < G; ++j) {
+                    const int r_loc = s * G + j;
+                    const uint32_t aj = c.mad_a_g[j];
+                    const uint32_t bj = c.mad_b_g[j];
+                    int d0 = -xsum0;
+                    int d1 = -xsum1;
 #pragma unroll
                     for (int e4 = 0; e4 < 4; ++e4) {
-                        const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
-                        st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+                        const int h0 = static_cast<int>(mad_hash24(st0[e4], aj, bj));
+                        const int h1 = static_cast<int>(mad_hash24(st1[e4], aj, bj));
+                        d0 = xe::dp4a(h0, static_cast<int>(xr0a[e4]), d0);
+                        d1 = xe::dp4a(h0, static_cast<int>(xr1a[e4]), d1);
+                        d0 = xe::dp4a(h1, static_cast<int>(xr0b[e4]), d0);
+                        d1 = xe::dp4a(h1, static_cast<int>(xr1b[e4]), d1);
                     }
+                    const float fold_r =
+                        ROW_F32 ? 1.0f : sycl::select_from_group(sg, fold_lane, static_cast<uint32_t>(r_loc));
+                    acc0[r_loc] = sycl::fma(static_cast<float>(d0), ROW_F32 ? ws0 : (fold_r * as0), acc0[r_loc]);
+                    acc1[r_loc] = sycl::fma(static_cast<float>(d1), ROW_F32 ? ws1 : (fold_r * as1), acc1[r_loc]);
                 }
-#pragma unroll
-                for (int s = 0; s < kS; ++s) {
-                    const uint32_t pk = raw.cur[s];
-#pragma unroll
-                    for (int e4 = 0; e4 < 4; ++e4) {
-                        const uint32_t code = (pk >> static_cast<unsigned>(e4 * KBITS)) & kCodeMask;
-                        st[e4] = ((st[e4] << static_cast<unsigned>(KBITS)) | code) & kStMask;
-                    }
-#pragma unroll
-                    for (int j = 0; j < G; ++j) {
-                        const int r_loc = s * G + j;
-                        const uint32_t aj = c.mad_a_g[j];
-                        const uint32_t bj = c.mad_b_g[j];
-                        int d0 = -xsum0;
-                        int d1 = -xsum1;
-#pragma unroll
-                        for (int e4 = 0; e4 < 4; ++e4) {
-                            const int h = static_cast<int>(mad_hash24(st[e4], aj, bj));
-                            d0 = xe::dp4a(h, static_cast<int>(xs_rep0[e4]), d0);
-                            d1 = xe::dp4a(h, static_cast<int>(xs_rep1[e4]), d1);
-                        }
-                        const float fold_r =
-                            ROW_F32 ? 1.0f : sycl::select_from_group(sg, fold_lane, static_cast<uint32_t>(r_loc));
-                        acc0[r_loc] = sycl::fma(static_cast<float>(d0), ROW_F32 ? ws0 : (fold_r * as0), acc0[r_loc]);
-                        acc1[r_loc] = sycl::fma(static_cast<float>(d1), ROW_F32 ? ws1 : (fold_r * as1), acc1[r_loc]);
-                    }
-                }
+            }
+            if constexpr (G == 4) {
+                cur0 = nxt0;
+                cur1 = nxt1;
             }
         }
     } else {
