@@ -338,14 +338,15 @@ bool one_token_self_commit() {
     }();
     return on;
 }
-// XeStrata-890M: the GDN commit folded into the next window (Verifier::set_gdn_defer).  XESTRATA_GDN_DEFER=0: the
-// commit graph writes the state after every window as before.
-bool gdn_defer_env() {
-    static const bool on = [] {
+// XeStrata-890M: the GDN commit folded into the next window (Verifier::set_gdn_defer).  Unset: measured once at init
+// on a 1-layer GDN step+commit microbenchmark; XESTRATA_GDN_DEFER=0/1 forces off or on.
+int gdn_defer_cfg() {
+    static const int cfg = [] {
         const char* v = strata::env_get("GDN_DEFER");
-        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
     }();
-    return on;
+    return cfg;
 }
 // the head's hyper-connection read for the window's tokens in one fused_gr_read_multi (upstream edc592b1: its sums
 // are gr_read's); STRATA_HEAD_MIX_MULTI=0: gr_read per token
@@ -990,7 +991,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_key_ = b.take<float>(T * (uint64_t) g.hc_dim()); ple_val_ = b.take<float>(T * N);
         tap_dev_ = tap_layers_.empty() ? nullptr : b.take<float>(T * tap_layers_.size() * N);
         qsa_sel_tap_ = qsa_sel_layers_.empty() ? nullptr : b.take<int32_t>(qsa_sel_layers_.size() * T * (uint64_t) cap_);
-        if (gdn_defer_env() && nG > 0) {
+        if (gdn_defer_cfg() != 0 && nG > 0) {
             pend_h_ = b.take<float>(nG * T * C);
             pend_g_ = b.take<float>(nG * T * HV);
             pend_b_ = b.take<float>(nG * T * HV);
@@ -1054,6 +1055,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (eager_graph_) {
         df_branch_ = false;
+        res_branch_ = false;
         fetch_branch_ = false;
         std::fprintf(stderr, "xestrata verify: command graphs disabled (XESTRATA_VERIFY_EAGER=1); running windows eagerly\n");
     } else {   // the mixer's side branches (upstream 2e4ddf6e) where they pay on this device: measured once (the RTX 4070
@@ -1062,17 +1064,23 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* v = strata::env_get("DF_BRANCH");
         for (int i = 0; i < 2; ++i)
             if (!df_side_[i]) df_side_[i] = strata::gpu::stream_create();
-        // the window waits for the CPU inside its graph: no branch where that wait would hold up the launch itself
+        // the window waits for the CPU inside its graph: no branch where that wait would hold up the launch itself.
+        // Host-wait-free all-resident graphs (res_branch_, e.g. all-resident MIX2 with !ple_late) still measure and
+        // adopt side branches whenever graph_branch_pays() wins.
         const bool no_branch = !strata::gpu::graph_branches_may_wait_for_host();
-        if (!df_side_[0] || !df_side_[1] || no_branch) df_branch_ = false;
-        else if (v != nullptr) df_branch_ = std::strtol(v, nullptr, 10) != 0;
-        else {
-            try {
-                df_branch_ = strata::kernels::graph_branch_pays(cs_, df_side_[0], df_side_[1]);
-            } catch (const std::exception&) {
-                df_branch_ = false;   // a device that cannot record such a graph keeps one queue
+        bool branch_pays = false;
+        if (df_side_[0] && df_side_[1]) {
+            if (v != nullptr) branch_pays = std::strtol(v, nullptr, 10) != 0;
+            else {
+                try {
+                    branch_pays = strata::kernels::graph_branch_pays(cs_, df_side_[0], df_side_[1]);
+                } catch (const std::exception&) {
+                    branch_pays = false;   // a device that cannot record such a graph keeps one queue
+                }
             }
         }
+        res_branch_ = branch_pays;
+        df_branch_ = !no_branch && branch_pays;
         // the PCIe share's fetch on a side branch of the window graph, beside the VRAM hits (post()): the fetch waits
         // on the link, the hits on the GPU, so side by side the hits' time hides under the fetch.  Where the graph's
         // branches pay (df_branch_) unless STRATA_FETCH_BRANCH=0|1 fixes it.
@@ -1081,9 +1089,106 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         fetch_branch_ = fetch_side_ != nullptr && !no_branch &&
                         (fv != nullptr ? std::strtol(fv, nullptr, 10) != 0 : df_branch_);
         if (no_branch && (v != nullptr || fv != nullptr))
-            std::fprintf(stderr, "xestrata verify: no graph branches in the windows on this device: its graph launch "
-                                 "would wait behind the window's wait for the CPU (XESTRATA_DF_BRANCH and "
-                                 "XESTRATA_FETCH_BRANCH ignored)\n");
+            std::fprintf(stderr, "xestrata verify: no host-waiting graph branches on this device: its graph launch "
+                                 "would wait behind the window's wait for the CPU (host-wait-free resident branches "
+                                 "remain enabled)\n");
+    }
+    // Decide XESTRATA_GDN_DEFER: explicit 0/1 overrides; unset measures 1-layer GDN step+commit (T=8, keep=4) on this
+    // device so deferred commit turns off where extra pending-kernel register pressure slows it down.
+    gdn_defer_pays_ = false;
+    const int gd_cfg = gdn_defer_cfg();
+    if (gd_cfg == 1) {
+        gdn_defer_pays_ = pend_n_ != nullptr;
+    } else if (gd_cfg < 0 && pend_n_ != nullptr && nG > 0 && max_t_ >= 2) {
+        const uint64_t state_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+        const uint64_t conv_floats = (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+        const uint64_t gdn_floats = state_floats + conv_floats;
+        float* d_state = nullptr;
+        float* d_norm = nullptr;
+        if (strata::gpu::alloc_device(&d_state, (size_t) gdn_floats * sizeof(float)) &&
+            strata::gpu::alloc_device(&d_norm, (size_t) g.ssm_state_size * sizeof(float))) {
+            try {
+                const int bm_t = std::min(max_t_, 8);
+                const int bm_keep = std::max(1, bm_t / 2);
+                std::vector<int32_t> h_c((size_t) (2 + max_t_), 0);
+                h_c[0] = bm_keep;
+                h_c[1] = 0;
+                const int32_t h_pn[4] = {bm_keep, 0, 0, 0};
+                (void) strata::gpu::memset_async(d_state, 0, (size_t) gdn_floats * sizeof(float), cs_);
+                (void) strata::gpu::memset_async(d_norm, 0, (size_t) g.ssm_state_size * sizeof(float), cs_);
+                (void) strata::gpu::memset_async(h_L_, 0, (size_t) max_t_ * (size_t) C * sizeof(float), cs_);
+                (void) strata::gpu::memset_async(qkv_L_, 0, (size_t) max_t_ * (size_t) C * sizeof(float), cs_);
+                (void) strata::gpu::memset_async(gate_L_, 0, (size_t) max_t_ * (size_t) HV * sizeof(float), cs_);
+                (void) strata::gpu::memset_async(beta_L_, 0, (size_t) max_t_ * (size_t) HV * sizeof(float), cs_);
+                (void) strata::gpu::memset_async(z_, 0, (size_t) max_t_ * (size_t) ZV * sizeof(float), cs_);
+                (void) strata::gpu::memset_async(pend_h_, 0, (size_t) max_t_ * (size_t) C * sizeof(float), cs_);
+                (void) strata::gpu::memset_async(pend_g_, 0, (size_t) max_t_ * (size_t) HV * sizeof(float), cs_);
+                (void) strata::gpu::memset_async(pend_b_, 0, (size_t) max_t_ * (size_t) HV * sizeof(float), cs_);
+                (void) strata::gpu::copy_async(commit_, h_c.data(), h_c.size() * sizeof(int32_t), cs_);
+                (void) strata::gpu::copy_async(pend_n_, h_pn, sizeof(h_pn), cs_);
+                (void) strata::gpu::stream_sync(cs_);
+
+                constexpr int kInner = 8;
+                constexpr int kWarm = 2;
+                constexpr int kReps = 5;
+                const int64_t c_stride = (int64_t) max_t_ * (int64_t) C;
+                const int64_t hv_stride = (int64_t) max_t_ * (int64_t) HV;
+                auto run_split = [&] {
+                    for (int i = 0; i < kInner; ++i) {
+                        strata::kernels::gdn_step_norm_multi(d_state, h_L_, (int) C, gate_L_, beta_L_, z_, d_norm,
+                                                             1e-6f, y_, (int) g.ssm_k_heads, (int) HV, bm_t,
+                                                             nullptr, cs_, 0, nullptr, nullptr, nullptr);
+                        (void) strata::kernels::gdn_commit_layers(
+                            d_state, (int64_t) gdn_floats, (int64_t) state_floats, qkv_L_, c_stride,
+                            h_L_, c_stride, gate_L_, beta_L_, hv_stride, (int) C,
+                            (int) g.ssm_k_heads, (int) HV, max_t_, 1, commit_, cs_);
+                    }
+                };
+                auto run_defer = [&] {
+                    const strata::kernels::GdnPending pd{pend_h_, pend_g_, pend_b_, pend_n_, 1};
+                    for (int i = 0; i < kInner; ++i) {
+                        strata::kernels::gdn_step_norm_pending(d_state, h_L_, (int) C, gate_L_, beta_L_, z_, d_norm,
+                                                               1e-6f, y_, (int) g.ssm_k_heads, (int) HV, bm_t,
+                                                               nullptr, cs_, 0, nullptr, pd, nullptr);
+                        strata::kernels::gdn_commit_layers_deferred(
+                            d_state, (int64_t) gdn_floats, (int64_t) state_floats, qkv_L_, c_stride,
+                            h_L_, gate_L_, beta_L_, (int) C, (int) g.ssm_k_heads, (int) HV, max_t_, 1, commit_,
+                            pend_h_, pend_g_, pend_b_, pend_n_, cs_);
+                    }
+                };
+                auto time_arm = [&](auto&& fn) -> double {
+                    for (int w = 0; w < kWarm; ++w) {
+                        fn();
+                        (void) strata::gpu::stream_sync(cs_);
+                    }
+                    double best = 1e30;
+                    for (int r = 0; r < kReps; ++r) {
+                        const auto t0 = Clock::now();
+                        fn();
+                        if (!strata::gpu::stream_sync(cs_)) return -1.0;
+                        const double us = ms_since(t0) * 1000.0 / (double) kInner;
+                        if (us < best) best = us;
+                    }
+                    return best;
+                };
+                const double split_us = time_arm(run_split);
+                const double defer_us = time_arm(run_defer);
+                const int32_t h_zero[4] = {0, 0, 0, 0};
+                (void) strata::gpu::copy_async(pend_n_, h_zero, sizeof(h_zero), cs_);
+                (void) strata::gpu::stream_sync(cs_);
+                if (split_us > 0.0 && defer_us > 0.0) {
+                    gdn_defer_pays_ = defer_us <= split_us * 0.99;
+                    std::fprintf(stderr,
+                                 "xestrata verify: XESTRATA_GDN_DEFER (1-layer T=%d keep=%d): split %.1f us, deferred "
+                                 "%.1f us -> %s (XESTRATA_GDN_DEFER=0/1 picks one)\n",
+                                 bm_t, bm_keep, split_us, defer_us, gdn_defer_pays_ ? "deferred" : "split");
+                }
+            } catch (const std::exception&) {
+                gdn_defer_pays_ = false;
+            }
+        }
+        strata::gpu::free(d_state);
+        strata::gpu::free(d_norm);
     }
     if (!strata::gpu::event_create(&commit_done_)) {
         err = "verify: event create failed";
@@ -1613,7 +1718,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         hq_gdn.write_y = has_gdn_l;
                         gdn_hq_fused = true;
                     }
-                    if (defer_ok()) {   // the previous window's kept rows first (set_gdn_defer)
+                    if (defer_ok() && !self_commit) {   // the previous window's kept rows first (set_gdn_defer)
                         const GdnPending pd{pend_h_ + (size_t) gi * MT * C, pend_g_ + (size_t) gi * MT * HV,
                                             pend_b_ + (size_t) gi * MT * HV, pend_n_, 1};
                         gdn_step_norm_pending(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
@@ -2204,13 +2309,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         const bool sh_br_gguf = G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
                                 mix_loader_ == nullptr && !had_gu_layer && df_side_[0] != nullptr &&
                                 ((df_branch_ && sh_branch_on) ||
+                                 (recording_res_ && !ple_late && res_branch_ && sh_branch_on) ||
                                  (sh_branch_forced &&
                                   (recording_res_ || strata::gpu::graph_branches_may_wait_for_host())));
         const bool sh_br_mix = G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
                                mix_loader_ != nullptr && mix_loader_->all_gpu_resident() && n > 1 &&
                                df_side_[0] != nullptr &&
                                (!ple_late || strata::gpu::graph_branches_may_wait_for_host()) &&
-                               ((df_branch_ && sh_branch_on) || sh_branch_forced);
+                               ((res_branch_ && sh_branch_on) || sh_branch_forced);
         // XeStrata-890M (XESTRATA_PLAN_FUSE / XESTRATA_Q8_PLAN): fuse router top-10 into resident_plan, and when
         // sh_early is active also piggyback the experts' Canon<256> q8_1 input quantization onto extra work-groups of
         // that launch (the shared branch quantizes its own copy on df_side_[0] in parallel).
@@ -2741,15 +2847,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         }
     }
-    if (!batch_rec_ && tree_cur_ == nullptr && defer_ok()) gdn_pending_clear(pend_n_, cs);
+    if (!batch_rec_ && tree_cur_ == nullptr && defer_ok() && !self_commit) gdn_pending_clear(pend_n_, cs);
     stamp(g.n_layers, 1, 0);
     return true;
 }
 
 bool Verifier::defer_ok() {
     if (defer_graphs_ < 0)
-        defer_graphs_ = pend_n_ != nullptr && g_ != nullptr && lb_ == 0 && le_ == g_->n_layers && next_ == nullptr &&
-                        !split_ && !win_.segmented() && !strata::kernels::flash_loop::adapter().loaded() ? 1 : 0;
+        defer_graphs_ = gdn_defer_pays_ && pend_n_ != nullptr && g_ != nullptr && lb_ == 0 && le_ == g_->n_layers &&
+                        next_ == nullptr && !split_ && !win_.segmented() &&
+                        !strata::kernels::flash_loop::adapter().loaded() ? 1 : 0;
     return defer_graphs_ == 1;
 }
 
@@ -3236,6 +3343,7 @@ void Verifier::switch_to_eager(const char* stage, const std::string& reason) {
     }
     eager_graph_ = true;
     df_branch_ = false;
+    res_branch_ = false;
     fetch_branch_ = false;
     graph_free0_ = 0;
     if (cs_ != nullptr) (void) strata::gpu::stream_sync(cs_);
@@ -3521,6 +3629,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         eager_kv_split_ = false;
         return ok_eager;
     };
+    // T=1 self-commit windows use the lighter gdn_step_norm_multi kernel (no pending-row read), so flush any stashed
+    // GDN rows from a preceding multi-token window before launching a self-commit T=1 window.
+    const bool will_self_commit = T == 1 && !always_publish_ && one_token_self_commit();
+    if (will_self_commit && gdn_pend_ && !flush_gdn(err)) return false;
     if (run_eager) {
         if (!exec_eager_window()) return false;
         gdn_pend_ = false;   // the window runs the stashed GDN rows (set_gdn_defer)

@@ -739,6 +739,7 @@ private:
     strata::gpu::Stream cs_ = nullptr;
     strata::gpu::Stream df_side_[2] = {};   ///< STRATA_DF_BRANCH: the mixer's side branches of the window graph
     bool df_branch_ = false;
+    bool res_branch_ = false;               ///< side branches for host-wait-free all-resident graphs (SH_BRANCH)
     strata::gpu::Stream fetch_side_ = nullptr;   ///< STRATA_FETCH_BRANCH: the PCIe share's fetch beside the VRAM hits
     bool fetch_branch_ = false;
     strata::gpu::Graph* exec_[strata::kernels::kWindowMaxT + 1] = {};
@@ -752,6 +753,7 @@ private:
     float *pend_h_ = nullptr, *pend_g_ = nullptr, *pend_b_ = nullptr;
     int32_t* pend_n_ = nullptr;
     int defer_graphs_ = -1;      ///< -1 undecided (the first capture decides), 0 / 1: the window graphs carry the rows
+    bool gdn_defer_pays_ = false; ///< init(): measured whether deferred GDN commit beats split GDN step+commit
     bool gdn_defer_ = false;     ///< set_gdn_defer
     bool gdn_pend_ = false;      ///< rows stashed that no window has run yet
     bool defer_ok();             ///< decides defer_graphs_ once
