@@ -18,6 +18,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/probe_cache.hpp"
 #include "device_caps.hpp"
+#include "cuda_intrinsics.hpp"
 #include "hadamard_device.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/core/per_device.hpp"
@@ -1783,6 +1784,290 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
         steps[i * 4 + 3] = c + 1;
     });
     done(stream, e, "dense_steps");
+}
+
+void head_sketch_pack_bf16(const uint16_t* bf16_rows, uint32_t* bits, float* scale, int64_t row0, int64_t n_chunk,
+                           int n_in, void* stream) {
+    if (!bf16_rows || !bits || !scale || n_chunk <= 0 || n_in <= 0 || n_in % 32 != 0)
+        fail("head_sketch_pack_bf16: invalid arguments");
+    const int W = n_in / 32;
+    constexpr int WARPS_WG = 8;
+    constexpr int WG = WARPS_WG * WARP;
+    const size_t n_wg = (size_t) ((n_chunk + WARPS_WG - 1) / WARPS_WG);
+    const auto e = Q(stream).submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(n_wg * WG, WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int wid = (int) sg.get_group_linear_id();
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t r = (int64_t) it.get_group(0) * WARPS_WG + wid;
+            if (r >= n_chunk) return;
+            const int64_t row = row0 + r;
+            const int64_t g = row / 32;
+            const int rl = (int) (row % 32);
+            const uint16_t* src = bf16_rows + (size_t) r * (size_t) n_in;
+            float abs_sum = 0.0f;
+            for (int w = lane; w < W; w += WARP) {
+                const uint32_t* p = reinterpret_cast<const uint32_t*>(src + (size_t) w * 32);
+                uint32_t m = 0u;
+#pragma unroll
+                for (unsigned j = 0; j < 16u; ++j) {
+                    const uint32_t u = p[j];
+                    const float v0 = sycl::bit_cast<float>(u << 16u);
+                    const float v1 = sycl::bit_cast<float>(u & 0xffff0000u);
+                    abs_sum += sycl::fabs(v0) + sycl::fabs(v1);
+                    if (v0 >= 0.0f) m |= (1u << (2u * j));
+                    if (v1 >= 0.0f) m |= (1u << (2u * j + 1u));
+                }
+                bits[((size_t) g * (size_t) W + (size_t) w) * 32 + (size_t) rl] = m;
+            }
+            abs_sum = warp_sum(sg, abs_sum);
+            if (lane == 0) scale[row] = abs_sum / (float) n_in;
+        });
+    });
+    done(stream, e, "head_sketch_pack_bf16");
+}
+
+namespace {
+template <int NT>
+sycl::event launch_head_sketch_multi(sycl::queue& q, const HeadSketch& sk, const void* x_q8_1, float* approx_logits,
+                                     int32_t* cand, int max_cand, uint32_t* scratch) {
+    constexpr int WG = 256;
+    constexpr int WARPS_WG = WG / WARP;
+    const int W = sk.n_in / 32;
+    const int64_t n_rows = sk.n_rows;
+    const int64_t n_wg = (n_rows + WG - 1) / WG;
+    const uint32_t* bits = sk.bits;
+    const float* scale = sk.scale;
+    const uint8_t* xq = static_cast<const uint8_t*>(x_q8_1);
+    const size_t x_tok_bytes = (size_t) W * 36;
+    float* wg_max = reinterpret_cast<float*>(scratch);
+    float* gmax = wg_max + (size_t) 8 * (size_t) n_wg;
+    uint32_t* hist = reinterpret_cast<uint32_t*>(gmax + 8);
+    uint32_t* meta = hist + 256;
+
+    // 1. Score all rows in a single pass over the 1-bit sketch, write approx_logits, and record per-WG max.
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::int4, 1> lq(sycl::range<1>((size_t) NT * (size_t) W * 2), h);
+        sycl::local_accessor<float, 1> ld(sycl::range<1>((size_t) NT * (size_t) W), h);
+        sycl::local_accessor<float, 1> lall(sycl::range<1>(NT), h);
+        sycl::local_accessor<float, 1> wmax(sycl::range<1>((size_t) NT * WARPS_WG), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_wg * WG, WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int tid = (int) it.get_local_id(0);
+            const int wid = (int) sg.get_group_linear_id();
+            const int lane = (int) sg.get_local_linear_id();
+            const int total_i4 = NT * W * 2;
+            for (int i = tid; i < total_i4; i += WG) {
+                const int t = i / (W * 2);
+                const int rem = i - t * (W * 2);
+                const uint8_t* b = xq + (size_t) t * x_tok_bytes + (size_t) (rem / 2) * 36 + 4 + (size_t) (rem % 2) * 16;
+                const auto* p = reinterpret_cast<const int32_t*>(b);
+                lq[i] = sycl::int4(p[0], p[1], p[2], p[3]);
+            }
+            if (wid < NT) {
+                const int t = wid;
+                float all = 0.0f;
+                for (int w = lane; w < W; w += WARP) {
+                    const sycl::half2 ds =
+                        *reinterpret_cast<const sycl::half2*>(xq + (size_t) t * x_tok_bytes + (size_t) w * 36);
+                    ld[t * W + w] = (float) ds[0];
+                    all += (float) ds[1];
+                }
+                all = warp_sum(sg, all);
+                if (lane == 0) lall[t] = all;
+            }
+            sycl::group_barrier(it.get_group());
+            const int64_t row = (int64_t) it.get_group(0) * WG + tid;
+            const int64_t g = row / 32;
+            const int rl = (int) (row % 32);
+            float acc[NT];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+            if (row < sk.n_pad) {
+                for (int w = 0; w < W; ++w) {
+                    const uint32_t m = bits[((size_t) g * (size_t) W + (size_t) w) * 32 + (size_t) rl];
+                    const int m0 = (int) (((m & 0xFu) * 0x00204081u) & 0x01010101u);
+                    const int m1 = (int) ((((m >> 4u) & 0xFu) * 0x00204081u) & 0x01010101u);
+                    const int m2 = (int) ((((m >> 8u) & 0xFu) * 0x00204081u) & 0x01010101u);
+                    const int m3 = (int) ((((m >> 12u) & 0xFu) * 0x00204081u) & 0x01010101u);
+                    const int m4 = (int) ((((m >> 16u) & 0xFu) * 0x00204081u) & 0x01010101u);
+                    const int m5 = (int) ((((m >> 20u) & 0xFu) * 0x00204081u) & 0x01010101u);
+                    const int m6 = (int) ((((m >> 24u) & 0xFu) * 0x00204081u) & 0x01010101u);
+                    const int m7 = (int) (((m >> 28u) * 0x00204081u) & 0x01010101u);
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const int base_i = (t * W + w) * 2;
+                        const sycl::int4 x0 = lq[base_i];
+                        const sycl::int4 x1 = lq[base_i + 1];
+                        int set = 0;
+                        set = xe::dp4a(m0, x0.x(), set);
+                        set = xe::dp4a(m1, x0.y(), set);
+                        set = xe::dp4a(m2, x0.z(), set);
+                        set = xe::dp4a(m3, x0.w(), set);
+                        set = xe::dp4a(m4, x1.x(), set);
+                        set = xe::dp4a(m5, x1.y(), set);
+                        set = xe::dp4a(m6, x1.z(), set);
+                        set = xe::dp4a(m7, x1.w(), set);
+                        acc[t] = sycl::fma(ld[t * W + w], (float) set, acc[t]);
+                    }
+                }
+            }
+            const float rsc = row < n_rows ? scale[row] : 0.0f;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float s = row < n_rows ? rsc * (2.0f * acc[t] - lall[t]) : -INFINITY;
+                if (row < n_rows) approx_logits[(size_t) t * (size_t) n_rows + (size_t) row] = s;
+                float wm = s;
+                for (unsigned o = 16u; o > 0u; o >>= 1u) wm = sycl::fmax(wm, strata_shfl_xor(sg, wm, (int) o));
+                if (lane == 0) wmax[t * WARPS_WG + wid] = wm;
+            }
+            sycl::group_barrier(it.get_group());
+            if (tid < NT) {
+                float gm = wmax[(size_t) tid * WARPS_WG];
+#pragma unroll
+                for (int w2 = 1; w2 < WARPS_WG; ++w2) gm = sycl::fmax(gm, wmax[(size_t) tid * WARPS_WG + w2]);
+                wg_max[(size_t) tid * (size_t) n_wg + it.get_group(0)] = gm;
+            }
+        });
+    });
+
+    // 2. Reduce global max per token, clear 256-bin histogram, and pre-fill cand with -1.
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(WG, WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int tid = (int) it.get_local_id(0);
+            const int wid = (int) sg.get_group_linear_id();
+            const int lane = (int) sg.get_local_linear_id();
+            hist[tid] = 0u;
+            if (tid < 4) meta[tid] = 0u;
+            for (int i = tid; i < max_cand; i += WG) cand[i] = -1;
+            if (wid < NT) {
+                float gm = -INFINITY;
+                const float* wm = wg_max + (size_t) wid * (size_t) n_wg;
+                for (int64_t g2 = lane; g2 < n_wg; g2 += WARP) gm = sycl::fmax(gm, wm[g2]);
+                for (unsigned o = 16u; o > 0u; o >>= 1u) gm = sycl::fmax(gm, strata_shfl_xor(sg, gm, (int) o));
+                if (lane == 0) gmax[wid] = gm;
+            }
+        });
+    });
+
+    // 3. Build 256-bin global histogram of union score max_t(approx_logits[t, row] - gmax[t]) in [-31.875, 0] (0.125/bin).
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> lhist(sycl::range<1>(256), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_wg * WG, WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(WARP)]] {
+            const int tid = (int) it.get_local_id(0);
+            lhist[tid] = 0u;
+            sycl::group_barrier(it.get_group());
+            const int64_t row = (int64_t) it.get_group(0) * WG + tid;
+            if (row < n_rows) {
+                float us = approx_logits[(size_t) row] - gmax[0];
+#pragma unroll
+                for (int t = 1; t < NT; ++t)
+                    us = sycl::fmax(us, approx_logits[(size_t) t * (size_t) n_rows + (size_t) row] - gmax[t]);
+                const float d = -us;
+                const int b = d <= 0.0f ? 0 : (d >= 31.875f ? 255 : (int) (d * 8.0f));
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>(lhist[b])
+                    .fetch_add(1u);
+            }
+            sycl::group_barrier(it.get_group());
+            const uint32_t c = lhist[tid];
+            if (c != 0u) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(hist[tid])
+                    .fetch_add(c);
+            }
+        });
+    });
+
+    // 4. Find threshold bin: all rows with bin < thr fit unconditionally in [0, acc); bin == thr fills [acc, max_cand).
+    q.submit([&](sycl::handler& h) {
+        h.single_task([=]() {
+            uint32_t acc = 0u;
+            uint32_t thr = 256u;
+            for (uint32_t b = 0u; b < 256u; ++b) {
+                const uint32_t c = hist[b];
+                if (acc + c > (uint32_t) max_cand) { thr = b; break; }
+                acc += c;
+            }
+            meta[0] = thr;
+            meta[1] = 0u;
+            meta[2] = acc;
+        });
+    });
+
+    // 5. Emit globally selected candidate row IDs into cand[0..max_cand).
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>((size_t) n_wg * WG, WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(WARP)]] {
+            const int64_t row = (int64_t) it.get_group(0) * WG + (int64_t) it.get_local_id(0);
+            if (row >= n_rows) return;
+            const uint32_t thr = meta[0];
+            float us = approx_logits[(size_t) row] - gmax[0];
+#pragma unroll
+            for (int t = 1; t < NT; ++t)
+                us = sycl::fmax(us, approx_logits[(size_t) t * (size_t) n_rows + (size_t) row] - gmax[t]);
+            const float d = -us;
+            const uint32_t b = (uint32_t) (d <= 0.0f ? 0 : (d >= 31.875f ? 255 : (int) (d * 8.0f)));
+            if (b < thr) {
+                const uint32_t pos = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                                      sycl::access::address_space::global_space>(meta[1])
+                                         .fetch_add(1u);
+                if (pos < (uint32_t) max_cand) cand[pos] = (int32_t) row;
+            } else if (b == thr) {
+                const uint32_t pos = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                                      sycl::access::address_space::global_space>(meta[2])
+                                         .fetch_add(1u);
+                if (pos < (uint32_t) max_cand) cand[pos] = (int32_t) row;
+            }
+        });
+    });
+}
+}  // namespace
+
+void head_sketch_candidates_multi(const HeadSketch& sk, const void* x_q8_1, int n_tok, float* approx_logits,
+                                  int32_t* cand, int max_cand, uint32_t* scratch, void* stream) {
+    if (!sk.bits || !sk.scale || !x_q8_1 || !approx_logits || !cand || !scratch || sk.n_in % 32 != 0 ||
+        sk.n_rows <= 0 || sk.n_pad % 256 != 0 || n_tok < 1 || n_tok > 8 || max_cand < 1)
+        fail("head_sketch_candidates_multi: invalid arguments");
+    auto& q = Q(stream);
+    sycl::event e;
+    switch (n_tok) {
+        case 1: e = launch_head_sketch_multi<1>(q, sk, x_q8_1, approx_logits, cand, max_cand, scratch); break;
+        case 2: e = launch_head_sketch_multi<2>(q, sk, x_q8_1, approx_logits, cand, max_cand, scratch); break;
+        case 3: e = launch_head_sketch_multi<3>(q, sk, x_q8_1, approx_logits, cand, max_cand, scratch); break;
+        case 4: e = launch_head_sketch_multi<4>(q, sk, x_q8_1, approx_logits, cand, max_cand, scratch); break;
+        case 5: e = launch_head_sketch_multi<5>(q, sk, x_q8_1, approx_logits, cand, max_cand, scratch); break;
+        case 6: e = launch_head_sketch_multi<6>(q, sk, x_q8_1, approx_logits, cand, max_cand, scratch); break;
+        case 7: e = launch_head_sketch_multi<7>(q, sk, x_q8_1, approx_logits, cand, max_cand, scratch); break;
+        default: e = launch_head_sketch_multi<8>(q, sk, x_q8_1, approx_logits, cand, max_cand, scratch); break;
+    }
+    done(stream, e, "head_sketch_candidates_multi");
+}
+
+void scatter_indexed_rows(const float* src, const int32_t* cand, int n_cand, int n_tok, float* dst, int n_vocab,
+                          void* stream) {
+    if (!src || !cand || !dst || n_cand <= 0 || n_tok <= 0 || n_vocab <= 0)
+        fail("scatter_indexed_rows: invalid arguments");
+    const size_t total = (size_t) n_cand * (size_t) n_tok;
+    const size_t wg = 256;
+    const size_t n_wg = (total + wg - 1) / wg;
+    const auto e = Q(stream).submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(n_wg * wg, wg), [=](sycl::nd_item<1> it) {
+            const size_t idx = it.get_global_id(0);
+            if (idx >= total) return;
+            const int t = (int) (idx / (size_t) n_cand);
+            const int i = (int) (idx - (size_t) t * (size_t) n_cand);
+            const int32_t row = cand[i];
+            if (row >= 0 && row < n_vocab)
+                dst[(size_t) t * (size_t) n_vocab + (size_t) row] = src[idx];
+        });
+    });
+    done(stream, e, "scatter_indexed_rows");
 }
 
 // The stage stamps: %globaltimer (nanoseconds) where the kernel is compiled for NVPTX, whose devices report no

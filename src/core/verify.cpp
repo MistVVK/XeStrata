@@ -968,6 +968,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         iqr_moe_xq_ = b.take<int8_t>(T * N);
         iqr_moe_xs_ = b.take<float>(T * ((N + 127) / 128));
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+        if (head_ != nullptr && head_->sketch() != nullptr) {
+            head_cand_cap_ = head_->sketch_max_cand();
+            head_cand_ = b.take<int32_t>((uint64_t) head_cand_cap_);
+            head_cand_logits_ = b.take<float>(T * (uint64_t) head_cand_cap_);
+            head_sketch_scratch_ = b.take<uint32_t>(strata::kernels::head_sketch_multi_scratch_u32(n_vocab_));
+        }
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         redo_hist_ = b.take<float>(HS);
@@ -2543,7 +2549,18 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     }
                 } else {
                     quantize_q8_1(head_mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
-                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                    if (const auto* sk = head_->sketch();
+                        sk != nullptr && head_cand_ != nullptr && head_cand_logits_ != nullptr &&
+                        head_sketch_scratch_ != nullptr && T <= 8 && T <= max_t_) {
+                        const int n_cand = head_cand_cap_;
+                        head_sketch_candidates_multi(*sk, xq_, T, head_logits_, head_cand_, n_cand,
+                                                     head_sketch_scratch_, cs);
+                        native_mmvq_indexed(head_->type(), head_->weights(), xq_, head_cand_logits_, (int) N, n_cand,
+                                            head_cand_, nullptr, cs, T);
+                        scatter_indexed_rows(head_cand_logits_, head_cand_, n_cand, T, head_logits_, (int) n_vocab_, cs);
+                    } else {
+                        native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                    }
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2026 hiruhiru2005
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -9,6 +10,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
@@ -25,6 +27,8 @@
 namespace strata::core {
 
 NativeHead::~NativeHead() {
+    if (sk_scale_) strata::gpu::free(sk_scale_);
+    if (sk_bits_) strata::gpu::free(sk_bits_);
     if (scratch_) strata::gpu::free(scratch_);
     if (weights_) strata::gpu::free(weights_);
 }
@@ -75,6 +79,63 @@ bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std:
             return false;
         }
         strata::core::release_mapped_pages(gguf.tensor_data(*tensor), (size_t) strata::tensor_payload_bytes(*tensor));
+        // Build optional 1-bit sign sketch on GPU before any in-place row repack (dequant_bf16 reads source_type).
+        // Default ON on integrated HIP GPUs where full-head bandwidth (~338 MB/window) is a major decode bottleneck.
+        auto want_head_sketch = []() -> bool {
+            if (const char* e = strata::env_get("HEAD_SKETCH"); e != nullptr && *e != '\0')
+                return std::strtol(e, nullptr, 10) != 0;
+            const sycl::device d = strata::core::Runtime::get().compute().get_device();
+            return d.get_backend() == sycl::backend::ext_oneapi_hip && strata::core::integrated_gpu(d);
+        };
+        auto head_sketch_max_cand = [n_out]() -> int {
+            int c = 12288;
+            if (const char* e = strata::env_get("HEAD_SKETCH_CAND"); e != nullptr && *e != '\0') {
+                const long v = std::strtol(e, nullptr, 10);
+                c = v < 512 ? 512 : (v > 32768 ? 32768 : (int) v);
+            }
+            return c > (int) n_out ? (int) n_out : c;
+        };
+        const sycl::device dev = strata::core::Runtime::get().compute().get_device();
+        const size_t sketch_lds_need = (size_t) 8 * (size_t) (n_in / 32) * 36 + 2048;
+        if (want_head_sketch() && strata::kernels::native_mmvq_indexed_supported(source_type) &&
+            strata::kernels::dequant_bf16_supported(source_type) && n_out >= 65536 && (n_in % 32) == 0 &&
+            sketch_lds_need <= dev.get_info<sycl::info::device::local_mem_size>()) {
+            const int64_t n_pad = ((n_out + 255) / 256) * 256;
+            const int w_words = (int) (n_in / 32);
+            const size_t bits_bytes = (size_t) (n_pad / 32) * (size_t) w_words * 32 * sizeof(uint32_t);
+            const size_t scale_bytes = (size_t) n_pad * sizeof(float);
+            constexpr int64_t kChunk = 8192;
+            const size_t tmp_bytes = (size_t) std::min<int64_t>(kChunk, n_out) * (size_t) n_in * sizeof(uint16_t);
+            uint32_t* bits_d = nullptr;
+            float* scale_d = nullptr;
+            uint16_t* tmp_d = nullptr;
+            if (strata::gpu::alloc_device((void**) &bits_d, bits_bytes) &&
+                strata::gpu::alloc_device((void**) &scale_d, scale_bytes) &&
+                strata::gpu::alloc_device((void**) &tmp_d, tmp_bytes)) {
+                strata::gpu::memset(bits_d, 0, bits_bytes);
+                strata::gpu::memset(scale_d, 0, scale_bytes);
+                sycl::queue& q = strata::core::Runtime::get().compute();
+                for (int64_t r0 = 0; r0 < n_out; r0 += kChunk) {
+                    const int64_t nr = std::min<int64_t>(kChunk, n_out - r0);
+                    strata::kernels::dequant_bf16(source_type, weights, r0, nr, n_in, tmp_d, &q);
+                    strata::kernels::head_sketch_pack_bf16(tmp_d, bits_d, scale_d, r0, nr, (int) n_in, &q);
+                }
+                q.wait();
+                strata::gpu::free(tmp_d);
+                sk_bits_ = bits_d;
+                sk_scale_ = scale_d;
+                sk_.bits = bits_d;
+                sk_.scale = scale_d;
+                sk_.n_rows = n_out;
+                sk_.n_pad = n_pad;
+                sk_.n_in = (int) n_in;
+                sk_max_cand_ = head_sketch_max_cand();
+            } else {
+                if (tmp_d) strata::gpu::free(tmp_d);
+                if (scale_d) strata::gpu::free(scale_d);
+                if (bits_d) strata::gpu::free(bits_d);
+            }
+        }
         int type = source_type;
         if (type == 14 && strata::kernels::native_q6_k_rows_ok((int) n_in)) {   // aligned loads (native_mmvq.hpp)
             sycl::queue& q = strata::core::Runtime::get().compute();

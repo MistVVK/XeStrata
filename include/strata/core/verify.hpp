@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/core/verify.hpp - plan v0.3 P6: the speculative VERIFY window.
@@ -840,6 +841,10 @@ private:
     const float* had_sx_ = nullptr;   // APR: this device's sign vectors of the expert input (n_embd) and of h (n_ff)
     const float* had_sh_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
+    int32_t* head_cand_ = nullptr;
+    float* head_cand_logits_ = nullptr;
+    uint32_t* head_sketch_scratch_ = nullptr;
+    int head_cand_cap_ = 0;
     int32_t* one_ = nullptr;
     float* ple_key_ = nullptr;   ///< the window rows' PLE key and value projections (ple_batch)
     float* ple_val_ = nullptr;   ///< device 1: a one-token window's n_keep (it commits itself)

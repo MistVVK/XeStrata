@@ -191,6 +191,31 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
                  const int32_t* id_map = nullptr);
 /// ids[t] = table[ids[t]] for n entries (a subset index back to a token id).
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
+/// A one-bit sketch of a head - each row's signs and its mean |w| - to pick the rows worth computing exactly.
+/// bits: (n_pad / 32) groups of n_in / 32 words of 32 rows (row 32g + l's word w at [(g * n_in / 32 + w) * 32 + l],
+/// bit j = input column 32w + j positive); n_pad a multiple of 256.
+struct HeadSketch {
+    const uint32_t* bits = nullptr;
+    const float* scale = nullptr;
+    int64_t n_rows = 0, n_pad = 0;
+    int n_in = 0;
+};
+/// Pack `n_chunk` BF16 rows starting at `row0` into a HeadSketch's coalesced 1-bit sign words and mean-|w| scales.
+void head_sketch_pack_bf16(const uint16_t* bf16_rows, uint32_t* bits, float* scale, int64_t row0, int64_t n_chunk,
+                           int n_in, void* stream);
+/// Scratch uint32 count needed by `head_sketch_candidates_multi` for a vocabulary of `n_rows`.
+inline size_t head_sketch_multi_scratch_u32(int64_t n_rows) {
+    const size_t n_wg = (size_t) ((n_rows + 255) / 256);
+    return 8 * n_wg + 8 + 256 + 16;
+}
+/// Multi-token 1-bit head sketch (1..8 tokens) with global histogram top-K selection across the entire vocabulary:
+/// reads the 1-bit sketch once across all `n_tok` rows, writes approximate logits to `approx_logits[t * sk.n_rows + row]`,
+/// and selects up to `max_cand` globally top-scoring union candidate rows into `cand` (unused tail slots set to -1).
+void head_sketch_candidates_multi(const HeadSketch& sk, const void* x_q8_1, int n_tok, float* approx_logits,
+                                  int32_t* cand, int max_cand, uint32_t* scratch, void* stream);
+/// Scatter `n_tok` rows of `n_cand` candidate logits into `dst[t * n_vocab + cand[i]] = src[t * n_cand + i]`.
+void scatter_indexed_rows(const float* src, const int32_t* cand, int n_cand, int n_tok, float* dst, int n_vocab,
+                          void* stream);
 /// probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab (the probability of each row's argmax).
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream);
 /// #879 guard (upstream f332a855): flags[t * kNonfiniteBlocks + b] = 1 when slice b of row t (n floats a row) holds a
