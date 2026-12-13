@@ -2680,22 +2680,26 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 }
 
 HcQuantFmt hc_quant_fmt() {
-    static const HcQuantFmt fmt = [] {
+    static const int env_fmt = []() -> int {
         const char* v = strata::env_get("HC_FMT");
-        if (v != nullptr && *v != '\0') {
-            if (std::strcmp(v, "q4_1") == 0 || std::strcmp(v, "41") == 0 || std::strcmp(v, "4") == 0)
-                return HcQuantFmt::Q4_1;
-            if (std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "40") == 0)
-                return HcQuantFmt::Q4_0;
-            if (std::strcmp(v, "q5_0") == 0 || std::strcmp(v, "5") == 0)
-                return HcQuantFmt::Q5_0;
-            if (std::strcmp(v, "q6_0") == 0 || std::strcmp(v, "6") == 0)
-                return HcQuantFmt::Q6_0;
-            return HcQuantFmt::Q8_0;
-        }
-        return HcQuantFmt::Q8_0;
+        if (v == nullptr || *v == '\0') return -1;
+        if (std::strcmp(v, "q4_1") == 0 || std::strcmp(v, "41") == 0 || std::strcmp(v, "4") == 0)
+            return static_cast<int>(HcQuantFmt::Q4_1);
+        if (std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "40") == 0)
+            return static_cast<int>(HcQuantFmt::Q4_0);
+        if (std::strcmp(v, "q5_0") == 0 || std::strcmp(v, "5") == 0)
+            return static_cast<int>(HcQuantFmt::Q5_0);
+        if (std::strcmp(v, "q6_0") == 0 || std::strcmp(v, "6") == 0)
+            return static_cast<int>(HcQuantFmt::Q6_0);
+        return static_cast<int>(HcQuantFmt::Q8_0);
     }();
-    return fmt;
+    if (env_fmt >= 0) return static_cast<HcQuantFmt>(env_fmt);
+    // On warp-32 GPUs (where gr_read_v2's native Q6_0 kernel runs at full width), Q6_0 preserves Q8_0 Top-1 fidelity
+    // while saving ~80 MiB of VRAM and speeding up HC reads; warp-16 GPUs keep Q8_0 for the dedicated gr_read_q8 path.
+    if (xe::native_sg_16_or_32(core::Runtime::get().compute().get_device()) == 32) {
+        return HcQuantFmt::Q6_0;
+    }
+    return HcQuantFmt::Q8_0;
 }
 
 const char* hc_quant_fmt_name(HcQuantFmt fmt) {
