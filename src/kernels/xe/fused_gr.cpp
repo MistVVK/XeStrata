@@ -1199,12 +1199,9 @@ constexpr size_t kMaxV2WsLo = (size_t) kFusedGrMaxT * kMaxV2D;
 constexpr size_t kMaxV2Ws = kMaxV2WsLo + (size_t) kFusedGrMaxT * kMaxV2PR;
 constexpr size_t V2_SYNC = 16;
 
-bool hc_v2_on() {
-    static const bool on = [] {
-        const char* v = strata::env_get("HC_V2");
-        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
-    }();
-    return on;
+int hc_v2_mode() {
+    static const int mode = strata::env_auto("HC_V2");
+    return mode;
 }
 
 bool hc_fuse_on() {
@@ -1221,11 +1218,26 @@ inline void v2_pause() {
 #endif
 }
 
-float* v2_work(sycl::queue& q) {
+std::mutex& v2_work_mu() {
     static std::mutex mu;
+    return mu;
+}
+
+std::map<const void*, float*>& v2_work_map() {
     static std::map<const void*, float*> bufs;
-    std::lock_guard<std::mutex> lock(mu);
-    float*& b = bufs[&q];
+    return bufs;
+}
+
+bool v2_work_ready(const sycl::queue& q) {
+    std::lock_guard<std::mutex> lock(v2_work_mu());
+    const auto& bufs = v2_work_map();
+    const auto it = bufs.find(&q);
+    return it != bufs.end() && it->second != nullptr;
+}
+
+float* v2_work(sycl::queue& q) {
+    std::lock_guard<std::mutex> lock(v2_work_mu());
+    float*& b = v2_work_map()[&q];
     if (b == nullptr) {
         b = sycl::malloc_device<float>(kMaxV2Ws + V2_SYNC, q);
         if (b == nullptr) throw core::DeviceError("fused_gr_read_multi: the v2 work buffer does not fit");
@@ -1835,6 +1847,89 @@ sycl::event gr_read_v2_fmt(sycl::queue& q, const GrMulti& m, float* scratch, HcQ
     }
 }
 
+template <int N, int LR, int T>
+sycl::event gr_read_q8_or_v2(sycl::queue& q, const GrMulti& m, float* xn_scratch, unsigned long long* stamp_buf,
+                             int stamp_i0) {
+    const auto use_q8 = [&] { return gr_read_q8<N, LR, T>(q, m, xn_scratch, stamp_buf, stamp_i0); };
+    const auto use_v2 = [&] {
+        auto e = gr_read_v2_fmt<N, LR, T>(q, m, xn_scratch, m.a[0].hc_fmt);
+        if (stamp_buf != nullptr) {
+            gpu_stamp(stamp_buf, stamp_i0, &q);
+            gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
+        }
+        return e;
+    };
+    const int mode = hc_v2_mode();
+    if (m.a[0].hc_fmt != HcQuantFmt::Q8_0) return use_v2();
+    if (mode == 0 || stamp_buf != nullptr) return use_q8();
+    if (mode == 1) return (gpu::is_capturing(&q) && !v2_work_ready(q)) ? use_q8() : use_v2();
+
+    // Auto-select between gr_read_v2 and gr_read_q8 per (device, N, LR, T) via device profiling tags.
+    // v2's persistent work-stealing kernel only benefits multi-token windows (T >= 3) on warp-32 GPUs.
+    if constexpr (T < 3) return use_q8();
+    const auto device = q.get_device();
+    if (xe::native_sg_16_or_32(device) != 32) return use_q8();
+
+    struct Sample { sycl::event begin, end; };
+    struct Tuning {
+        int choice = -1, issued = 0;
+        bool loaded = false;
+        std::array<Sample, 8> samples;
+    };
+    struct DeviceTuning { mutable Tuning state; };
+    static core::PerDevice<DeviceTuning> per_device;
+    static std::mutex mu;
+    std::lock_guard guard(mu);
+    auto& state = per_device.get(device, [] { return DeviceTuning{}; }).state;
+    constexpr auto domain = "gr.read_v2_v1";
+    const auto key = [&] { return core::tune_fields({N, LR, T}); };
+    if (!state.loaded) {
+        state.loaded = true;
+        const auto v = core::TuneCache(q).get(domain, key());
+        if (v && (*v == "0" || *v == "1")) state.choice = *v == "1";
+    }
+    const bool capture = gpu::is_capturing(&q);
+    if (state.choice >= 0) {
+        if (state.choice == 1 && (!capture || v2_work_ready(q))) return use_v2();
+        return use_q8();
+    }
+    if (capture) return use_q8();
+
+    const int i = state.issued;
+    if (i < (int) state.samples.size()) {
+        namespace sx = sycl::ext::oneapi::experimental;
+        try { state.samples[i].begin = sx::submit_profiling_tag(q); }
+        catch (const sycl::exception&) { state.choice = 0; state.samples = {}; return use_q8(); }
+        auto event = (i & 1) ? use_v2() : use_q8();
+        try { state.samples[i].end = sx::submit_profiling_tag(q); ++state.issued; }
+        catch (const sycl::exception&) { state.choice = 0; state.samples = {}; }
+        return event;
+    }
+    try {
+        for (const auto& sample : state.samples)
+            if (sample.end.template get_info<sycl::info::event::command_execution_status>() !=
+                sycl::info::event_command_status::complete) return use_q8();
+        uint64_t ns[2][3]{};
+        for (int j = 2; j < i; ++j) {
+            const auto& sample = state.samples[j];
+            using Time = sycl::info::event_profiling::command_end;
+            const auto begin = sample.begin.template get_profiling_info<Time>(),
+                       end = sample.end.template get_profiling_info<Time>();
+            if (end <= begin) { state.choice = 0; state.samples = {}; return use_q8(); }
+            ns[j & 1][j / 2 - 1] = end - begin;
+        }
+        for (auto& arm : ns) std::sort(arm, arm + 3);
+        state.choice = 100.0 * static_cast<double>(ns[1][1]) < 97.0 * static_cast<double>(ns[0][1]);
+        core::TuneCache cache(q);
+        cache.put(domain, key(), state.choice ? "1" : "0");
+        cache.flush();
+    } catch (const sycl::exception&) {
+        state.choice = 0;
+    }
+    state.samples = {};
+    return state.choice == 1 ? use_v2() : use_q8();
+}
+
 template <int N, int LR>
 void fused_gr_read_multi_impl(sycl::queue& q, const GrMulti& m, int n_tok, float* xn_scratch, void* stream,
                               unsigned long long* stamp_buf, int stamp_i0) {
@@ -1846,21 +1941,15 @@ void fused_gr_read_multi_impl(sycl::queue& q, const GrMulti& m, int n_tok, float
         constexpr int PR = LR + HC;
         constexpr int V2_RG_MAX = LR / (WARPS * 2);
         constexpr bool V2_FITS = (size_t) kFusedGrMaxT * V2_NKC * PR + V2_RG_MAX + 1 <= (size_t) kFusedGrMaxT * D;
-        if (V2_FITS && m.a[0].q8_mixed == nullptr &&
-            (m.a[0].hc_fmt != HcQuantFmt::Q8_0 || (stamp_buf == nullptr && hc_v2_on()))) {
-            const HcQuantFmt fmt = m.a[0].hc_fmt;
-            const auto e = n_tok == 1   ? gr_read_v2_fmt<N, LR, 1>(q, m, xn_scratch, fmt)
-                           : n_tok == 2 ? gr_read_v2_fmt<N, LR, 2>(q, m, xn_scratch, fmt)
-                           : n_tok == 3 ? gr_read_v2_fmt<N, LR, 3>(q, m, xn_scratch, fmt)
-                           : n_tok == 4 ? gr_read_v2_fmt<N, LR, 4>(q, m, xn_scratch, fmt)
-                           : n_tok == 5 ? gr_read_v2_fmt<N, LR, 5>(q, m, xn_scratch, fmt)
-                           : n_tok == 6 ? gr_read_v2_fmt<N, LR, 6>(q, m, xn_scratch, fmt)
-                           : n_tok == 7 ? gr_read_v2_fmt<N, LR, 7>(q, m, xn_scratch, fmt)
-                                        : gr_read_v2_fmt<N, LR, 8>(q, m, xn_scratch, fmt);
-            if (stamp_buf != nullptr) {
-                gpu_stamp(stamp_buf, stamp_i0, &q);
-                gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
-            }
+        if (V2_FITS && m.a[0].q8_mixed == nullptr) {
+            const auto e = n_tok == 1   ? gr_read_q8_or_v2<N, LR, 1>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                           : n_tok == 2 ? gr_read_q8_or_v2<N, LR, 2>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                           : n_tok == 3 ? gr_read_q8_or_v2<N, LR, 3>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                           : n_tok == 4 ? gr_read_q8_or_v2<N, LR, 4>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                           : n_tok == 5 ? gr_read_q8_or_v2<N, LR, 5>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                           : n_tok == 6 ? gr_read_q8_or_v2<N, LR, 6>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                           : n_tok == 7 ? gr_read_q8_or_v2<N, LR, 7>(q, m, xn_scratch, stamp_buf, stamp_i0)
+                                        : gr_read_q8_or_v2<N, LR, 8>(q, m, xn_scratch, stamp_buf, stamp_i0);
             if (!stream) core::Runtime::get().wait(e, "fused_gr_read_multi");
             return;
         }

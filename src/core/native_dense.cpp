@@ -964,6 +964,7 @@ bool NativeDense::load_hc_q8_from_host(const std::vector<HcHostRow>& rows, Weigh
         hc_blocks_ = std::move(hc_blocks);
         hc_q8_bytes_ = hc_q8_bytes;
         bytes_ += hc_q8_bytes;
+        quantize_bf16_q8(table);
         std::fprintf(stderr, "xestrata: XESTRATA_HC_Q8: %.2f GiB of %s hyper-connection projections (%zu)\n",
                      (double) hc_q8_bytes / 1073741824.0, strata::kernels::hc_quant_fmt_name(hc_fmt),
                      hc_q8_refs_.size());

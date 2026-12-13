@@ -1491,8 +1491,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (wd[half]->hc_q8 != nullptr && wu[half]->hc_q8 != nullptr) {   // STRATA_HC_Q8
                     a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
                     a.hc_fmt = static_cast<HcQuantFmt>(wd[half]->hc_q8_fmt);
-                    // the first half's mixed as q8_1 too, for the GDN / QSA projections (no quantize launch)
-                    if (half == 0 && wd[half]->hc_q8_fmt == 0 && wu[half]->hc_q8_fmt == 0 && fused_gr_q8_fuse())
+                    // the first half's mixed as q8_1 too, for the GDN / QSA projections (no quantize launch);
+                    // MIX2 quantizes directly from FP32 mixed, so skip writing unused q8_1 blocks there.
+                    if (half == 0 && mix_loader_ == nullptr && wd[half]->hc_q8_fmt == 0 && wu[half]->hc_q8_fmt == 0 &&
+                        fused_gr_q8_fuse())
                         a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                 }
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
@@ -1505,7 +1507,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         };
         gr_read_group(0, pending, inj2_, inj_);
         // the read wrote mixed's q8_1 into xq_ itself (STRATA_HC_Q8's 32-column up)
-        const bool mixed_q8 = wd[0]->hc_q8 != nullptr && wu[0]->hc_q8 != nullptr &&
+        const bool mixed_q8 = mix_loader_ == nullptr && wd[0]->hc_q8 != nullptr && wu[0]->hc_q8 != nullptr &&
                               wd[0]->hc_q8_fmt == 0 && wu[0]->hc_q8_fmt == 0 && fused_gr_q8_fuse();
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
