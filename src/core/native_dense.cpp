@@ -598,13 +598,9 @@ NativeDense::~NativeDense() {
 
 void NativeDense::quantize_bf16_q8(WeightTable& table) {
     sycl::queue& compute = strata::core::Runtime::get().compute();
-    const bool bf16_q8_on = [&]() {
-        const char* v = strata::env_get("BF16_Q8");
-        if (v != nullptr && *v != '\0') return std::strtol(v, nullptr, 10) != 0;
-        const auto d = compute.get_device();
-        return d.get_backend() == sycl::backend::ext_oneapi_hip && strata::core::integrated_gpu(d);
-    }();
-    if (!bf16_q8_on) return;
+    const char* env_v = strata::env_get("BF16_Q8");
+    const bool env_set = env_v != nullptr && *env_v != '\0';
+    if (env_set && std::strtol(env_v, nullptr, 10) == 0) return;
     auto bf16_q8_eligible = [&](const std::string& name, const WeightRef& ref) {
         if (ref.data == nullptr || ref.bf16_q8 != nullptr || ref.kind != WeightKind::Bf16InF32 ||
             ref.ne0 <= 0 || ref.ne1 <= 0 || (ref.ne0 % 128) != 0 || ref.ne0 > INT_MAX || ref.ne1 > INT_MAX ||
@@ -623,6 +619,19 @@ void NativeDense::quantize_bf16_q8(WeightTable& table) {
         if (bf16_q8_eligible(name, ref))
             need += ((uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1 + 255u) & ~uint64_t{255};
     if (need == 0 || need > strata::core::max_alloc_bytes()) return;
+    const auto dev = compute.get_device();
+    const bool is_hip = dev.get_backend() == sycl::backend::ext_oneapi_hip;
+    const bool is_igpu = strata::core::integrated_gpu(dev);
+    bool bf16_q8_on = env_set ? (std::strtol(env_v, nullptr, 10) != 0) : (is_hip && is_igpu);
+    // On HIP discrete GPUs (which lack fused BF16 decode tensor-core GEMV and are bandwidth-bound on small BF16
+    // router/indexer/gdn-ab projections), enable Q8_0 decode copies when >= 1 GiB of free VRAM remains.
+    if (!env_set && !bf16_q8_on && is_hip) {
+        size_t free_b = 0, total_b = 0;
+        const size_t min_leave = size_t{1024} << 20;
+        bf16_q8_on = !strata::gpu::mem_info(&free_b, &total_b) || free_b == 0 ||
+                     (free_b > min_leave && need <= free_b - min_leave);
+    }
+    if (!bf16_q8_on) return;
     void* slab = nullptr;
     if (!strata::gpu::alloc_device(&slab, need)) return;
     uint64_t off = 0;

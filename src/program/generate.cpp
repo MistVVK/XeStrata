@@ -5330,7 +5330,7 @@ int main(int argc, char** argv) {
                                 // tight GPUs step down to qsa_kv_resident_min() (20480) so verify graphs fit cleanly.
                                 const int min_rc = (int) strata::core::qsa_kv_resident_min();
                                 int chosen_rc = min_rc;
-                                for (int cand : {32768, min_rc}) {
+                                for (int cand : {131072, 65536, 32768, min_rc}) {
                                     if (cand >= o.max_context) continue;
                                     strata::core::qsa_set_kv_resident(cand);
                                     const uint64_t sess_c =

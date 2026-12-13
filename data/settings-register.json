@@ -220,7 +220,7 @@
   "BF16_Q8": {
    "reads": [
     "src/core/mtp.cpp:437",
-    "src/core/native_dense.cpp:602"
+    "src/core/native_dense.cpp:601"
    ]
   },
   "BF16_TC": {
@@ -1033,7 +1033,7 @@
   "HC_Q8": {
    "reads": [
     "src/core/mtp.cpp:448",
-    "src/core/native_dense.cpp:1562",
+    "src/core/native_dense.cpp:1571",
     "src/core/native_dense.cpp:377"
    ]
   },
