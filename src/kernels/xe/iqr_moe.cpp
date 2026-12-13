@@ -14107,9 +14107,9 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
         auto* d_n_entries = reinterpret_cast<uint32_t*>(dedup_scr);
         auto* dedup_entries = reinterpret_cast<MoeDedupEntry*>(dedup_scr + dedup_hdr);
         const int dedup_kcap_env = iqr_moe_dedup_kcap();
-        // Multi-dedup (Intel Xe / AMD RDNA4) benefits from 4-slot packing; per-bucket dedup defaults to 2 slots
-        // because 4-slot per-bucket kernels spill registers to local memory on SM89.
-        const int multi_dedup_kcap = (dedup_kcap_env > 0) ? dedup_kcap_env : 4;
+        // 2-slot dedup packing avoids 4-accumulator register spills on both 128-GRF (SG=16) and warp-32 GPUs while
+        // still coalescing the vast majority of duplicate expert hits in T <= 8 verify windows.
+        const int multi_dedup_kcap = (dedup_kcap_env > 0) ? dedup_kcap_env : 2;
         const int bucket_dedup_kcap = (dedup_kcap_env > 0) ? dedup_kcap_env : 2;
         if (use_multi_dedup) {
             const sycl::event pev =
