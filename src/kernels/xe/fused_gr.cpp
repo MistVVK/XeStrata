@@ -98,11 +98,6 @@ inline float dot8(const uint4 w, const float* x) {
     return acc;
 }
 inline float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
-inline float4 q8_four(uint32_t q, uint16_t d) {
-    const float s = (float) sycl::bit_cast<sycl::half>(d);
-    return float4(s * (float) (int8_t) (q & 255u), s * (float) (int8_t) ((q >> 8) & 255u),
-                  s * (float) (int8_t) ((q >> 16) & 255u), s * (float) (int8_t) (q >> 24));
-}
 [[maybe_unused]] inline float dot4_q8(uint32_t q, const float4 x) {
     float a = (float) (int8_t) (q & 255u) * x.x();
     a = sycl::fma((float) (int8_t) ((q >> 8) & 255u), x.y(), a);
@@ -708,11 +703,11 @@ struct GrReadQ8DownKernel {
     static_assert(SG == 16 || SG == 32, "gr_read_q8 sub-group width");
     static constexpr int D = N * HC;
     static constexpr int kSgs = THREADS / SG;
-    // When SYM_FOLD is enabled (SG=32, LR=256 on GPUs where 64 WGs fit cleanly with no tail wave, e.g. 32/64 CUs),
-    // packing 8 rows/warp yields Q8_RG=4 == HC (64 WGs total), cutting redundant R/w_norm/bo_prev loads by 2.25x
-    // and computing 1 BF16 inject row per rg symmetrically across all 256 threads with zero straggler.
-    static constexpr bool kSymFold = (SYM_FOLD && SG == 32 && LR == 256);
-    static constexpr int kRpw = (SG == 16) ? 2 : (kSymFold ? 8 : Q8_RPW);
+    // When SYM_FOLD is enabled (LR=256 on GPUs where 64 WGs fit cleanly without heavy tail waves: SG=16 wide Xe arrays
+    // or SG=32 GPUs with cu <= 32 or cu dividing 64), doubling rows/SG yields Q8_RG=4 == HC (64 WGs total), cutting
+    // redundant R/w_norm/bo_prev loads by 2.25x and folding 1 BF16 inject row per rg with zero straggler WG.
+    static constexpr bool kSymFold = (SYM_FOLD && LR == 256);
+    static constexpr int kRpw = (SG == 16) ? (kSymFold ? 4 : 2) : (kSymFold ? 8 : Q8_RPW);
     static constexpr int Q8_RG = LR / (kSgs * kRpw);
     static constexpr int Q8_KC = N / Q8_CPS;
     static constexpr int NB_KC = Q8_KC / 32;
@@ -1197,20 +1192,27 @@ sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part
     const int sg_w = xe::native_sg_16_or_32(device);
     static core::PerDevice<bool> sym_fold_dev;
     const bool use_sym_fold =
-        (sg_w == 32 && LR == 256) &&
-        sym_fold_dev.get(device, [&] {
-            const uint32_t cu = device.get_info<sycl::info::device::max_compute_units>();
-            // 64 WGs fits with zero tail wave when cu <= 32 or cu divides 64 (e.g. 16/32/64-CU GPUs); avoid 1.39-wave
-            // tail penalties on 46-SM GPUs where 144 WGs (3.13 waves) achieves higher SM utilization.
-            return cu > 0u && (cu <= 32u || (64u % cu) == 0u);
-        });
+        (LR == 256) &&
+        ((sg_w == 16) ||
+         sym_fold_dev.get(device, [&] {
+             const uint32_t cu = device.get_info<sycl::info::device::max_compute_units>();
+             // 64 WGs fits with zero tail wave when cu <= 32 or cu divides 64 (e.g. 16/32/64-CU GPUs); avoid 1.39-wave
+             // tail penalties on 46-SM GPUs where 144 WGs (3.13 waves) achieves higher SM utilization.
+             return cu > 0u && (cu <= 32u || (64u % cu) == 0u);
+         }));
     const auto legacy = [&] {
-        if (sg_w == 16) return gr_read_q8_down<N, LR, T, false, 16, false>(q, m, part);
+        if (sg_w == 16) {
+            return use_sym_fold ? gr_read_q8_down<N, LR, T, false, 16, true>(q, m, part)
+                                : gr_read_q8_down<N, LR, T, false, 16, false>(q, m, part);
+        }
         return use_sym_fold ? gr_read_q8_down<N, LR, T, false, 32, true>(q, m, part)
                             : gr_read_q8_down<N, LR, T, false, 32, false>(q, m, part);
     };
     const auto fast = [&] {
-        if (sg_w == 16) return gr_read_q8_down<N, LR, T, true, 16, false>(q, m, part);
+        if (sg_w == 16) {
+            return use_sym_fold ? gr_read_q8_down<N, LR, T, true, 16, true>(q, m, part)
+                                : gr_read_q8_down<N, LR, T, true, 16, false>(q, m, part);
+        }
         return use_sym_fold ? gr_read_q8_down<N, LR, T, true, 32, true>(q, m, part)
                             : gr_read_q8_down<N, LR, T, true, 32, false>(q, m, part);
     };
@@ -1242,7 +1244,7 @@ sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part
     static std::mutex mu;
     std::lock_guard guard(mu);
     auto& state = per_device.get(device, [] { return DeviceTuning{}; }).states[2 * injects + applies];
-    constexpr auto domain = "gr.read_q8_dp4a_v2";
+    constexpr auto domain = "gr.read_q8_dp4a_v3";
     const auto key = [&] { return core::tune_fields({N, LR, T, injects, applies, sg_w}); };
     if (!state.loaded) {
         state.loaded = true;
@@ -1525,6 +1527,7 @@ inline void v2_norm(const sycl::nd_item<DIM>& it, int grp, const TokArgs& tok, c
 
 template <int N, int LR, int T, HcQuantFmt FMT, int DIM, class Wait, class Done>
 inline void v2_down(const sycl::nd_item<DIM>& it, int blk, int kc, const sycl::local_accessor<float4, 1>& xs,
+                    const sycl::local_accessor<uint32_t, 1>& xs_q, const sycl::local_accessor<float, 1>& xs_d,
                     const sycl::local_accessor<int, 1>& last, const uint8_t* qd, const uint16_t* wi, const float* xw,
                     float* part, uint32_t* tickets, float* low, Wait wait, Done done) {
     constexpr int D = N * HC;
@@ -1589,11 +1592,35 @@ inline void v2_down(const sycl::nd_item<DIM>& it, int blk, int kc, const sycl::l
         load(0, 0);
     }
     wait();
-    for (int i = t; i < T * V2_KC / 4; i += THREADS) {
-        const int k = i / (V2_KC / 4), j = i - k * (V2_KC / 4);
-        xs[k * V2_KC / 4 + (j % 4) * 32 + j / 4] = load4(xw + (size_t) k * D + (size_t) kc * V2_KC + (size_t) 4 * j);
+    if constexpr (FMT == HcQuantFmt::Q8_0) {
+        if (!inj) {
+            constexpr int NB_KC = V2_KC / 32;
+            for (int b = warp; b < T * NB_KC; b += WARPS) {
+                const int k = b / NB_KC, blk32 = b - k * NB_KC;
+                const float x = xw[(size_t) k * D + (size_t) kc * V2_KC + (size_t) blk32 * 32 + lane];
+                float am = sycl::fabs(x);
+                for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
+                const float d = am / 127.0f;
+                const float id = d > 0.0f ? 1.0f / d : 0.0f;
+                int qv = d > 0.0f ? (int) sycl::rint(x * id) : 0;
+                qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) qv;
+                const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 1);
+                const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 2);
+                const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 3);
+                if ((lane & 3) == 0)
+                    xs_q[(size_t) b * 8 + (size_t) (lane >> 2)] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                if (lane == 0) xs_d[b] = d;
+            }
+            sycl::group_barrier(it.get_group());
+        }
+    } else {
+        for (int i = t; i < T * V2_KC / 4; i += THREADS) {
+            const int k = i / (V2_KC / 4), j = i - k * (V2_KC / 4);
+            xs[k * V2_KC / 4 + (j % 4) * 32 + j / 4] = load4(xw + (size_t) k * D + (size_t) kc * V2_KC + (size_t) 4 * j);
+        }
+        sycl::group_barrier(it.get_group());
     }
-    sycl::group_barrier(it.get_group());
 #pragma unroll
     for (int gi = 0; gi < GPS; ++gi) {
         if (gi >= ng) break;
@@ -1601,94 +1628,142 @@ inline void v2_down(const sycl::nd_item<DIM>& it, int blk, int kc, const sycl::l
         if (!inj && gi + 1 < GPS) load(gi + 1, 1 - cur);
         if (nrows > 0) {
             const int row0 = inj ? warp : ((blk * GPS + gi) * WARPS + warp) * RPW;
-            float w[RPW][16];
-#pragma unroll
-            for (int r = 0; r < RPW; ++r) {
+            float acc[RPW][T];
+            if constexpr (FMT == HcQuantFmt::Q8_0) {
                 if (inj) {
+                    float w[16];
 #pragma unroll
                     for (int h2 = 0; h2 < 2; ++h2) {
                         const uint32_t u[4] = {wb[h2].x(), wb[h2].y(), wb[h2].z(), wb[h2].w()};
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            w[r][8 * h2 + 2 * j] = sycl::bit_cast<float>(u[j] << 16);
-                            w[r][8 * h2 + 2 * j + 1] = sycl::bit_cast<float>(u[j] & 0xffff0000u);
+                            w[8 * h2 + 2 * j] = sycl::bit_cast<float>(u[j] << 16);
+                            w[8 * h2 + 2 * j + 1] = sycl::bit_cast<float>(u[j] & 0xffff0000u);
                         }
                     }
-                } else if constexpr (FMT == HcQuantFmt::Q8_0) {
-                    const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
-                    const uint32_t u[4] = {wq8[cur][r].x(), wq8[cur][r].y(), wq8[cur][r].z(), wq8[cur][r].w()};
 #pragma unroll
-                    for (unsigned j = 0; j < 16u; ++j)
-                        w[r][j] = sc * (float) (int8_t) ((u[j / 4u] >> (8u * (j % 4u))) & 255u);
-                } else if constexpr (FMT == HcQuantFmt::Q4_1) {
-                    const sycl::half2 hdm = sycl::bit_cast<sycl::half2>(wdm[cur][r]);
-                    const float sd = (float) hdm.x(), sm = (float) hdm.y();
-                    const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+                    for (int k = 0; k < T; ++k) {
+                        const float* xp = xw + (size_t) k * D + (size_t) col0;
+                        float sum = 0.0f;
 #pragma unroll
-                    for (unsigned j = 0; j < 4u; ++j) {
-                        w[r][2u * j] = sycl::fma(sd, (float) ((u0 >> (8u * j)) & 0xFu), sm);
-                        w[r][2u * j + 1u] = sycl::fma(sd, (float) ((u0 >> (8u * j + 4u)) & 0xFu), sm);
-                        w[r][8u + 2u * j] = sycl::fma(sd, (float) ((u1 >> (8u * j)) & 0xFu), sm);
-                        w[r][8u + 2u * j + 1u] = sycl::fma(sd, (float) ((u1 >> (8u * j + 4u)) & 0xFu), sm);
+                        for (int j = 0; j < 4; ++j) {
+                            const float4 v = load4(xp + (size_t) 4 * j);
+                            sum = sycl::fma(w[4 * j + 0], v.x(), sum);
+                            sum = sycl::fma(w[4 * j + 1], v.y(), sum);
+                            sum = sycl::fma(w[4 * j + 2], v.z(), sum);
+                            sum = sycl::fma(w[4 * j + 3], v.w(), sum);
+                        }
+                        acc[0][k] = sum;
+#pragma unroll
+                        for (int r = 1; r < RPW; ++r) acc[r][k] = 0.0f;
                     }
-                } else if constexpr (FMT == HcQuantFmt::Q4_0) {
-                    const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
-                    const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+                } else {
+                    constexpr int NB_KC = V2_KC / 32;
+                    float wd_f[RPW];
 #pragma unroll
-                    for (unsigned j = 0; j < 4u; ++j) {
-                        w[r][2u * j] = sc * (float) ((int) ((u0 >> (8u * j)) & 0xFu) - 8);
-                        w[r][2u * j + 1u] = sc * (float) ((int) ((u0 >> (8u * j + 4u)) & 0xFu) - 8);
-                        w[r][8u + 2u * j] = sc * (float) ((int) ((u1 >> (8u * j)) & 0xFu) - 8);
-                        w[r][8u + 2u * j + 1u] = sc * (float) ((int) ((u1 >> (8u * j + 4u)) & 0xFu) - 8);
-                    }
-                } else if constexpr (FMT == HcQuantFmt::Q5_0) {
-                    const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
-                    const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
-                    const uint32_t qh = (uint32_t) wqh[cur][r];
+                    for (int r = 0; r < RPW; ++r) wd_f[r] = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
 #pragma unroll
-                    for (unsigned j = 0; j < 4u; ++j) {
-                        const int q0 = (int) (((u0 >> (8u * j)) & 0xFu) | (((qh >> (2u * j)) & 1u) << 4u)) - 16;
-                        const int q1 = (int) (((u0 >> (8u * j + 4u)) & 0xFu) | (((qh >> (2u * j + 1u)) & 1u) << 4u)) - 16;
-                        const int q2 = (int) (((u1 >> (8u * j)) & 0xFu) | (((qh >> (8u + 2u * j)) & 1u) << 4u)) - 16;
-                        const int q3 = (int) (((u1 >> (8u * j + 4u)) & 0xFu) | (((qh >> (8u + 2u * j + 1u)) & 1u) << 4u)) - 16;
-                        w[r][2u * j] = sc * (float) q0;
-                        w[r][2u * j + 1u] = sc * (float) q1;
-                        w[r][8u + 2u * j] = sc * (float) q2;
-                        w[r][8u + 2u * j + 1u] = sc * (float) q3;
-                    }
-                } else {   // Q6_0
-                    const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
-                    const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
-                    const uint32_t qh = wqh6[cur][r];
+                    for (int k = 0; k < T; ++k) {
+                        const int b = k * NB_KC + (lane >> 1);
+                        const int qoff = b * 8 + (lane & 1) * 4;
+                        const uint32_t x0 = xs_q[qoff + 0];
+                        const uint32_t x1 = xs_q[qoff + 1];
+                        const uint32_t x2 = xs_q[qoff + 2];
+                        const uint32_t x3 = xs_q[qoff + 3];
+                        const float xd = xs_d[b];
 #pragma unroll
-                    for (unsigned j = 0; j < 4u; ++j) {
-                        const int q0 = (int) (((u0 >> (8u * j)) & 0xFu) | (((qh >> (4u * j)) & 3u) << 4u)) - 32;
-                        const int q1 = (int) (((u0 >> (8u * j + 4u)) & 0xFu) | (((qh >> (4u * j + 2u)) & 3u) << 4u)) - 32;
-                        const int q2 = (int) (((u1 >> (8u * j)) & 0xFu) | (((qh >> (16u + 4u * j)) & 3u) << 4u)) - 32;
-                        const int q3 = (int) (((u1 >> (8u * j + 4u)) & 0xFu) | (((qh >> (16u + 4u * j + 2u)) & 3u) << 4u)) - 32;
-                        w[r][2u * j] = sc * (float) q0;
-                        w[r][2u * j + 1u] = sc * (float) q1;
-                        w[r][8u + 2u * j] = sc * (float) q2;
-                        w[r][8u + 2u * j + 1u] = sc * (float) q3;
+                        for (int r = 0; r < RPW; ++r) {
+                            int dot = xe::dp4a((int) wq8[cur][r].x(), (int) x0, 0);
+                            dot = xe::dp4a((int) wq8[cur][r].y(), (int) x1, dot);
+                            dot = xe::dp4a((int) wq8[cur][r].z(), (int) x2, dot);
+                            dot = xe::dp4a((int) wq8[cur][r].w(), (int) x3, dot);
+                            acc[r][k] = (float) dot * (wd_f[r] * xd);
+                        }
                     }
                 }
-            }
-            float acc[RPW][T];
-#pragma unroll
-            for (int k = 0; k < T; ++k) {
-                float x[16];
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float4 v = xs[k * V2_KC / 4 + j * 32 + lane];
-                    const size_t x0 = static_cast<size_t>(j) * 4u;
-                    x[x0] = v.x(); x[x0 + 1] = v.y(); x[x0 + 2] = v.z(); x[x0 + 3] = v.w();
-                }
+            } else {
+                float w[RPW][16];
 #pragma unroll
                 for (int r = 0; r < RPW; ++r) {
-                    float sum = 0.0f;
+                    if (inj) {
 #pragma unroll
-                    for (int j = 0; j < 16; ++j) sum = sycl::fma(w[r][j], x[j], sum);
-                    acc[r][k] = sum;
+                        for (int h2 = 0; h2 < 2; ++h2) {
+                            const uint32_t u[4] = {wb[h2].x(), wb[h2].y(), wb[h2].z(), wb[h2].w()};
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                w[r][8 * h2 + 2 * j] = sycl::bit_cast<float>(u[j] << 16);
+                                w[r][8 * h2 + 2 * j + 1] = sycl::bit_cast<float>(u[j] & 0xffff0000u);
+                            }
+                        }
+                    } else if constexpr (FMT == HcQuantFmt::Q4_1) {
+                        const sycl::half2 hdm = sycl::bit_cast<sycl::half2>(wdm[cur][r]);
+                        const float sd = (float) hdm.x(), sm = (float) hdm.y();
+                        const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+#pragma unroll
+                        for (unsigned j = 0; j < 4u; ++j) {
+                            w[r][2u * j] = sycl::fma(sd, (float) ((u0 >> (8u * j)) & 0xFu), sm);
+                            w[r][2u * j + 1u] = sycl::fma(sd, (float) ((u0 >> (8u * j + 4u)) & 0xFu), sm);
+                            w[r][8u + 2u * j] = sycl::fma(sd, (float) ((u1 >> (8u * j)) & 0xFu), sm);
+                            w[r][8u + 2u * j + 1u] = sycl::fma(sd, (float) ((u1 >> (8u * j + 4u)) & 0xFu), sm);
+                        }
+                    } else if constexpr (FMT == HcQuantFmt::Q4_0) {
+                        const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
+                        const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+#pragma unroll
+                        for (unsigned j = 0; j < 4u; ++j) {
+                            w[r][2u * j] = sc * (float) ((int) ((u0 >> (8u * j)) & 0xFu) - 8);
+                            w[r][2u * j + 1u] = sc * (float) ((int) ((u0 >> (8u * j + 4u)) & 0xFu) - 8);
+                            w[r][8u + 2u * j] = sc * (float) ((int) ((u1 >> (8u * j)) & 0xFu) - 8);
+                            w[r][8u + 2u * j + 1u] = sc * (float) ((int) ((u1 >> (8u * j + 4u)) & 0xFu) - 8);
+                        }
+                    } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+                        const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
+                        const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+                        const uint32_t qh = (uint32_t) wqh[cur][r];
+#pragma unroll
+                        for (unsigned j = 0; j < 4u; ++j) {
+                            const int q0 = (int) (((u0 >> (8u * j)) & 0xFu) | (((qh >> (2u * j)) & 1u) << 4u)) - 16;
+                            const int q1 = (int) (((u0 >> (8u * j + 4u)) & 0xFu) | (((qh >> (2u * j + 1u)) & 1u) << 4u)) - 16;
+                            const int q2 = (int) (((u1 >> (8u * j)) & 0xFu) | (((qh >> (8u + 2u * j)) & 1u) << 4u)) - 16;
+                            const int q3 = (int) (((u1 >> (8u * j + 4u)) & 0xFu) | (((qh >> (8u + 2u * j + 1u)) & 1u) << 4u)) - 16;
+                            w[r][2u * j] = sc * (float) q0;
+                            w[r][2u * j + 1u] = sc * (float) q1;
+                            w[r][8u + 2u * j] = sc * (float) q2;
+                            w[r][8u + 2u * j + 1u] = sc * (float) q3;
+                        }
+                    } else {   // Q6_0
+                        const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
+                        const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+                        const uint32_t qh = wqh6[cur][r];
+#pragma unroll
+                        for (unsigned j = 0; j < 4u; ++j) {
+                            const int q0 = (int) (((u0 >> (8u * j)) & 0xFu) | (((qh >> (4u * j)) & 3u) << 4u)) - 32;
+                            const int q1 = (int) (((u0 >> (8u * j + 4u)) & 0xFu) | (((qh >> (4u * j + 2u)) & 3u) << 4u)) - 32;
+                            const int q2 = (int) (((u1 >> (8u * j)) & 0xFu) | (((qh >> (16u + 4u * j)) & 3u) << 4u)) - 32;
+                            const int q3 = (int) (((u1 >> (8u * j + 4u)) & 0xFu) | (((qh >> (16u + 4u * j + 2u)) & 3u) << 4u)) - 32;
+                            w[r][2u * j] = sc * (float) q0;
+                            w[r][2u * j + 1u] = sc * (float) q1;
+                            w[r][8u + 2u * j] = sc * (float) q2;
+                            w[r][8u + 2u * j + 1u] = sc * (float) q3;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    float x[16];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float4 v = xs[k * V2_KC / 4 + j * 32 + lane];
+                        const size_t x0 = static_cast<size_t>(j) * 4u;
+                        x[x0] = v.x(); x[x0 + 1] = v.y(); x[x0 + 2] = v.z(); x[x0 + 3] = v.w();
+                    }
+#pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        float sum = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) sum = sycl::fma(w[r][j], x[j], sum);
+                        acc[r][k] = sum;
+                    }
                 }
             }
             constexpr int P = RPW * T <= 4 ? 4 : RPW * T <= 8 ? 8 : 16;
@@ -1748,7 +1823,8 @@ inline void v2_down(const sycl::nd_item<DIM>& it, int blk, int kc, const sycl::l
 
 template <int N, int LR, int T, HcQuantFmt FMT, class Wait>
 inline void v2_up(const sycl::nd_item<1>& it, int grp, const TokArgs& tok, const GrMulti& m,
-                  const sycl::local_accessor<float4, 1>& lo, const sycl::local_accessor<float, 1>& g,
+                  const sycl::local_accessor<float4, 1>& lo, const sycl::local_accessor<uint32_t, 1>& lo_q,
+                  const sycl::local_accessor<float, 1>& lo_d, const sycl::local_accessor<float, 1>& g,
                   const float* low, const float* xw, Wait wait) {
     constexpr int D = N * HC;
     constexpr int PR = LR + HC;
@@ -1829,9 +1905,31 @@ inline void v2_up(const sycl::nd_item<1>& it, int grp, const TokArgs& tok, const
         }
     }
     wait();
-    for (int i = t; i < T * LR / 4; i += THREADS) {
-        const int k = i / (LR / 4);
-        lo[i] = load4(low + (size_t) k * PR + (size_t) 4 * (size_t) (i - k * (LR / 4)));
+    if constexpr (FMT == HcQuantFmt::Q8_0) {
+        constexpr int NB_LR = LR / 32;
+        const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+        for (int b = warp; b < T * NB_LR; b += WARPS) {
+            const int k = b / NB_LR, blk32 = b - k * NB_LR;
+            const float x = low[(size_t) k * PR + (size_t) blk32 * 32 + lane];
+            float am = sycl::fabs(x);
+            for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
+            const float d = am / 127.0f;
+            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+            int qv = d > 0.0f ? (int) sycl::rint(x * id) : 0;
+            qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+            const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) qv;
+            const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 1);
+            const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 2);
+            const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 3);
+            if ((lane & 3) == 0)
+                lo_q[(size_t) b * 8 + (size_t) (lane >> 2)] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            if (lane == 0) lo_d[b] = d;
+        }
+    } else {
+        for (int i = t; i < T * LR / 4; i += THREADS) {
+            const int k = i / (LR / 4);
+            lo[i] = load4(low + (size_t) k * PR + (size_t) 4 * (size_t) (i - k * (LR / 4)));
+        }
     }
     if (grp == 0 && t < T * HC && m.a[0].w_inject != nullptr)
         tok(m, t / HC).inject_out[t % HC] = low[(size_t) (t / HC) * PR + LR + t % HC];
@@ -1845,7 +1943,45 @@ inline void v2_up(const sycl::nd_item<1>& it, int grp, const TokArgs& tok, const
         mine[p] = 0.0f;
         gi[p] = (j * HC + c) * UPM_COLS + dd;
     }
-    if constexpr (FMT == HcQuantFmt::Q4_1) {
+    if constexpr (FMT == HcQuantFmt::Q8_0) {
+        constexpr int NB_LR = LR / 32;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            uint32_t xq_v[4][UP_ST];
+            float xd_v[4][UP_ST];
+#pragma unroll
+            for (int qq = 0; qq < 4; ++qq)
+#pragma unroll
+                for (int st = 0; st < UP_ST; ++st) {
+                    const int v = 4 * (j + 8 * qq) + 128 * st;
+                    if (v < LR) {
+                        xq_v[qq][st] = lo_q[k * (LR / 4) + v / 4];
+                        xd_v[qq][st] = lo_d[k * NB_LR + v / 32];
+                    }
+                }
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                float aq[4];
+#pragma unroll
+                for (int qq = 0; qq < 4; ++qq) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int st = 0; st < UP_ST; ++st) {
+                        const int v = 4 * (j + 8 * qq) + 128 * st;
+                        if (v < LR) {
+                            const int dot = xe::dp4a((int) wq8[p][qq][st], (int) xq_v[qq][st], 0);
+                            const float sc = (float) sycl::bit_cast<sycl::half>(wd[p][qq][st]) * xd_v[qq][st];
+                            acc = sycl::fma((float) dot, sc, acc);
+                        }
+                    }
+                    aq[qq] = acc;
+                }
+                float sum = (aq[0] + aq[2]) + (aq[1] + aq[3]);
+                for (unsigned o = 4u; o > 0u; o >>= 1u) sum += strata_shfl_xor(sg, sum, (int) o);
+                if (j == k) mine[p] = sum;
+            }
+        }
+    } else if constexpr (FMT == HcQuantFmt::Q4_1) {
 #pragma nounroll
         for (int k = 0; k < T; ++k) {
             float aq[2][4];
@@ -1974,14 +2110,19 @@ sycl::event gr_read_v2(sycl::queue& q, const GrMulti& m, float* scratch) {
     float* low = ws + kMaxV2WsLo;
     const uint8_t* qd = m.a[0].q8_down;
     const uint16_t* wi = m.a[0].w_inject;
+    constexpr bool kV2Q8 = (FMT == HcQuantFmt::Q8_0);
     if (hc_fuse_on()) {
         constexpr int NNORM = T * HC, NDOWN = (v2_nb<LR, T>() + 1) * V2_NKC, NUP = UPM_BLOCKS;
         uint32_t* sync = reinterpret_cast<uint32_t*>(ws + kMaxV2Ws);
         return q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> red(sycl::range<1>(WARPS + 1), h);
-            sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) T * V2_KC / 4), h);
+            sycl::local_accessor<float4, 1> xs(sycl::range<1>(kV2Q8 ? 1 : (size_t) T * V2_KC / 4), h);
+            sycl::local_accessor<uint32_t, 1> xs_q(sycl::range<1>(kV2Q8 ? (size_t) T * V2_KC / 4 : 1), h);
+            sycl::local_accessor<float, 1> xs_d(sycl::range<1>(kV2Q8 ? (size_t) T * (V2_KC / 32) : 1), h);
             sycl::local_accessor<int, 1> last(sycl::range<1>(1), h);
-            sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) T * LR / 4), h);
+            sycl::local_accessor<float4, 1> lo(sycl::range<1>(kV2Q8 ? 1 : (size_t) T * LR / 4), h);
+            sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(kV2Q8 ? (size_t) T * LR / 4 : 1), h);
+            sycl::local_accessor<float, 1> lo_d(sycl::range<1>(kV2Q8 ? (size_t) T * (LR / 32) : 1), h);
             sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) T * HC * UPM_COLS), h);
             const TokArgs tok(h);
             h.parallel_for(sycl::nd_range<1>((size_t) (NNORM + NDOWN + NUP) * THREADS, THREADS),
@@ -2008,10 +2149,11 @@ sycl::event gr_read_v2(sycl::queue& q, const GrMulti& m, float* scratch) {
                     signal(sync);
                 } else if (grp < NNORM + NDOWN) {
                     const int dg = grp - NNORM;
-                    v2_down<N, LR, T, FMT>(it, dg / V2_NKC, dg % V2_NKC, xs, last, qd, wi, xw, part, tickets, low,
-                                           [&] { wait(sync, (uint32_t) NNORM); }, [&] { signal(sync + 1); });
+                    v2_down<N, LR, T, FMT>(it, dg / V2_NKC, dg % V2_NKC, xs, xs_q, xs_d, last, qd, wi, xw, part,
+                                           tickets, low, [&] { wait(sync, (uint32_t) NNORM); },
+                                           [&] { signal(sync + 1); });
                 } else {
-                    v2_up<N, LR, T, FMT>(it, grp - NNORM - NDOWN, tok, m, lo, g, low, xw, [&] {
+                    v2_up<N, LR, T, FMT>(it, grp - NNORM - NDOWN, tok, m, lo, lo_q, lo_d, g, low, xw, [&] {
                         tok.template fill<1, T>(m, it);
                         if (t == 0) {
                             Counter cn(sync[1]);
@@ -2039,23 +2181,27 @@ sycl::event gr_read_v2(sycl::queue& q, const GrMulti& m, float* scratch) {
         });
     });
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) T * V2_KC / 4), h);
+        sycl::local_accessor<float4, 1> xs(sycl::range<1>(kV2Q8 ? 1 : (size_t) T * V2_KC / 4), h);
+        sycl::local_accessor<uint32_t, 1> xs_q(sycl::range<1>(kV2Q8 ? (size_t) T * V2_KC / 4 : 1), h);
+        sycl::local_accessor<float, 1> xs_d(sycl::range<1>(kV2Q8 ? (size_t) T * (V2_KC / 32) : 1), h);
         sycl::local_accessor<int, 1> last(sycl::range<1>(1), h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) (v2_nb<LR, T>() + 1) * THREADS, V2_NKC),
                                          sycl::range<2>(THREADS, 1)),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(THREADS, 1), sycl::reqd_sub_group_size(WARP)]] {
-            v2_down<N, LR, T, FMT>(it, (int) it.get_group(0), (int) it.get_group(1), xs, last, qd, wi, xw, part, tickets,
-                                   low, [] {}, [] {});
+            v2_down<N, LR, T, FMT>(it, (int) it.get_group(0), (int) it.get_group(1), xs, xs_q, xs_d, last, qd, wi, xw,
+                                   part, tickets, low, [] {}, [] {});
         });
     });
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) T * LR / 4), h);
+        sycl::local_accessor<float4, 1> lo(sycl::range<1>(kV2Q8 ? 1 : (size_t) T * LR / 4), h);
+        sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(kV2Q8 ? (size_t) T * LR / 4 : 1), h);
+        sycl::local_accessor<float, 1> lo_d(sycl::range<1>(kV2Q8 ? (size_t) T * (LR / 32) : 1), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) T * HC * UPM_COLS), h);
         const TokArgs tok(h);
         h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             tok.template stage<1, T>(m, it);
-            v2_up<N, LR, T, FMT>(it, (int) it.get_group(0), tok, m, lo, g, low, xw, [] {});
+            v2_up<N, LR, T, FMT>(it, (int) it.get_group(0), tok, m, lo, lo_q, lo_d, g, low, xw, [] {});
         });
     });
 }
@@ -2106,7 +2252,7 @@ sycl::event gr_read_q8_or_v2(sycl::queue& q, const GrMulti& m, float* xn_scratch
     static std::mutex mu;
     std::lock_guard guard(mu);
     auto& state = per_device.get(device, [] { return DeviceTuning{}; }).state;
-    constexpr auto domain = "gr.read_v2_v1";
+    constexpr auto domain = "gr.read_v2_v2";
     const auto key = [&] { return core::tune_fields({N, LR, T}); };
     if (!state.loaded) {
         state.loaded = true;
