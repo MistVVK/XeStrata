@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -8,6 +9,7 @@
 //
 // CUDA's expf and rsqrtf under fast math are the precise exp and SYCL's rsqrt here.
 #include "strata/kernels/row_stats.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/per_device.hpp"
@@ -37,7 +39,7 @@ namespace {
 constexpr int WARP = 32;
 
 inline float warp_sum(const sycl::sub_group& sg, float value) {
-    for (int offset = 16; offset; offset >>= 1) value += sycl::permute_group_by_xor(sg, value, offset);
+    for (int offset = 16; offset; offset >>= 1) value += strata_shfl_xor(sg, value, offset);
     return value;
 }
 

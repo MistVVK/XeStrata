@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/qsa_select.cpp - the Xe port of Strata's src/kernels/cuda/qsa_select.cu (see qsa_select.hpp): the QSA block
@@ -11,6 +12,7 @@
 // CUDA kernels' ids.
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_tiling.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/core/runtime.hpp"
@@ -1338,12 +1340,12 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                 for (int h = 0; h < IDX_HEADS; ++h) {
                     d[h] = kv.x() * qv[h].x() + kv.y() * qv[h].y() + kv.z() * qv[h].z() + kv.w() * qv[h].w();
                 }
-                const float s0 = sycl::permute_group_by_xor(sg, hi16 ? d[0] : d[2], 16);
-                const float s1 = sycl::permute_group_by_xor(sg, hi16 ? d[1] : d[3], 16);
+                const float s0 = strata_shfl_xor(sg, hi16 ? d[0] : d[2], 16);
+                const float s1 = strata_shfl_xor(sg, hi16 ? d[1] : d[3], 16);
                 const float a0 = (hi16 ? d[2] : d[0]) + s0, a1 = (hi16 ? d[3] : d[1]) + s1;
-                const float s2 = sycl::permute_group_by_xor(sg, hi8 ? a0 : a1, 8);
+                const float s2 = strata_shfl_xor(sg, hi8 ? a0 : a1, 8);
                 float c = (hi8 ? a1 : a0) + s2;
-                for (int o = 4; o > 0; o >>= 1) c += sycl::permute_group_by_xor(sg, c, o);
+                for (int o = 4; o > 0; o >>= 1) c += strata_shfl_xor(sg, c, o);
                 const float e1 = sycl::select_from_group(sg, c, 8);
                 const float e2 = sycl::select_from_group(sg, c, 16);
                 const float e3 = sycl::select_from_group(sg, c, 24);
@@ -1405,7 +1407,7 @@ void qsa_block_scores_q8(const int8_t* pooled_q8, const float* pooled_s, const i
                             const sycl::float4 qf = *reinterpret_cast<const sycl::float4*>(qh);
                             float am = sycl::fmax(sycl::fmax(sycl::fabs(qf.x()), sycl::fabs(qf.y())),
                                                   sycl::fmax(sycl::fabs(qf.z()), sycl::fabs(qf.w())));
-                            for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, o));
+                            for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
                             const float sc = am * (1.0f / 127.0f);
                             const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
                             s_qv[warp][lane] =
@@ -1460,15 +1462,15 @@ void qsa_block_scores_q8(const int8_t* pooled_q8, const float* pooled_s, const i
                                 acc = xe::dp4a(static_cast<int>(kv4.z()), static_cast<int>(qv4[hd].z()), acc);
                                 d[hd] = xe::dp4a(static_cast<int>(kv4.w()), static_cast<int>(qv4[hd].w()), acc);
                             }
-                            const int s0 = sycl::permute_group_by_xor(sg, hi4 ? d[0] : d[2], 4);
-                            const int s1 = sycl::permute_group_by_xor(sg, hi4 ? d[1] : d[3], 4);
+                            const int s0 = strata_shfl_xor(sg, hi4 ? d[0] : d[2], 4);
+                            const int s1 = strata_shfl_xor(sg, hi4 ? d[1] : d[3], 4);
                             const int a0 = (hi4 ? d[2] : d[0]) + s0, a1 = (hi4 ? d[3] : d[1]) + s1;
-                            const int s2 = sycl::permute_group_by_xor(sg, hi2 ? a0 : a1, 2);
+                            const int s2 = strata_shfl_xor(sg, hi2 ? a0 : a1, 2);
                             int c = (hi2 ? a1 : a0) + s2;
-                            c += sycl::permute_group_by_xor(sg, c, 1);
-                            const int e1 = sycl::permute_group_by_xor(sg, c, 2);
-                            const int e2 = sycl::permute_group_by_xor(sg, c, 4);
-                            const int e3 = sycl::permute_group_by_xor(sg, c, 6);
+                            c += strata_shfl_xor(sg, c, 1);
+                            const int e1 = strata_shfl_xor(sg, c, 2);
+                            const int e2 = strata_shfl_xor(sg, c, 4);
+                            const int e3 = strata_shfl_xor(sg, c, 6);
                             if (q_lane == 0 && valid) {
                                 const float h0 = static_cast<float>(c) * (ks * qs[0]);
                                 const float h1 = static_cast<float>(e1) * (ks * qs[1]);
@@ -1498,12 +1500,12 @@ inline void score_row_heads(const sycl::sub_group& sg, const int lane, float kp0
         const float* q4 = q + (ptrdiff_t) h * IDX_DIM;
         d[h] = kp0 * q4[0] + kp1 * q4[1] + kp2 * q4[2] + kp3 * q4[3];
     }
-    const float s0 = sycl::permute_group_by_xor(sg, hi16 ? d[0] : d[2], 16);
-    const float s1 = sycl::permute_group_by_xor(sg, hi16 ? d[1] : d[3], 16);
+    const float s0 = strata_shfl_xor(sg, hi16 ? d[0] : d[2], 16);
+    const float s1 = strata_shfl_xor(sg, hi16 ? d[1] : d[3], 16);
     const float a0 = (hi16 ? d[2] : d[0]) + s0, a1 = (hi16 ? d[3] : d[1]) + s1;
-    const float s2 = sycl::permute_group_by_xor(sg, hi8 ? a0 : a1, 8);
+    const float s2 = strata_shfl_xor(sg, hi8 ? a0 : a1, 8);
     c = (hi8 ? a1 : a0) + s2;
-    for (int o = 4; o > 0; o >>= 1) c += sycl::permute_group_by_xor(sg, c, o);
+    for (int o = 4; o > 0; o >>= 1) c += strata_shfl_xor(sg, c, o);
     e1 = sycl::select_from_group(sg, c, 8);
     e2 = sycl::select_from_group(sg, c, 16);
     e3 = sycl::select_from_group(sg, c, 24);
@@ -1648,12 +1650,12 @@ void qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
                 // qsa_block_scores sums each head over the lanes by xor 16, 8, 4, 2, 1.  The same pairs here, with the
                 // heads spread: at 16 the low half keeps heads 0 and 1 and the high half 2 and 3, at 8 one head a
                 // lane, then 4, 2, 1 - every partial sum is the same two operands (a + b == b + a), so the same bits
-                const float s0 = sycl::permute_group_by_xor(sg, hi16 ? d[0] : d[2], 16);
-                const float s1 = sycl::permute_group_by_xor(sg, hi16 ? d[1] : d[3], 16);
+                const float s0 = strata_shfl_xor(sg, hi16 ? d[0] : d[2], 16);
+                const float s1 = strata_shfl_xor(sg, hi16 ? d[1] : d[3], 16);
                 const float a0 = (hi16 ? d[2] : d[0]) + s0, a1 = (hi16 ? d[3] : d[1]) + s1;
-                const float s2 = sycl::permute_group_by_xor(sg, hi8 ? a0 : a1, 8);
+                const float s2 = strata_shfl_xor(sg, hi8 ? a0 : a1, 8);
                 float c = (hi8 ? a1 : a0) + s2;   // head (hi16 ? 2 : 0) + (hi8 ? 1 : 0)
-                for (int o = 4; o > 0; o >>= 1) c += sycl::permute_group_by_xor(sg, c, o);
+                for (int o = 4; o > 0; o >>= 1) c += strata_shfl_xor(sg, c, o);
                 const float e1 = sycl::select_from_group(sg, c, 8), e2 = sycl::select_from_group(sg, c, 16),
                             e3 = sycl::select_from_group(sg, c, 24);
                 if (lane == 0) {
@@ -2178,7 +2180,7 @@ sycl::event block_scores_tail(sycl::queue& q, const float* dead, const float* q_
         for (int hh = 0; hh < IDX_HEADS; ++hh) {
             const float* q4 = qv + (ptrdiff_t) hh * IDX_DIM;
             float d = kp[0] * q4[0] + kp[1] * q4[1] + kp[2] * q4[2] + kp[3] * q4[3];
-            for (int o = 16; o > 0; o >>= 1) d += sycl::permute_group_by_xor(sg, d, o);
+            for (int o = 16; o > 0; o >>= 1) d += strata_shfl_xor(sg, d, o);
             score += d > 0.0f ? d : 0.0f;
         }
         if (lane == 0) {

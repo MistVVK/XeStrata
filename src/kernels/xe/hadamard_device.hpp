@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // src/kernels/xe/hadamard_device.hpp - the in-place butterfly of one block-Hadamard transform, shared by the rotated
@@ -12,6 +13,7 @@
 #pragma once
 
 #include "device_caps.hpp"
+#include "xe_shuffle.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -90,7 +92,7 @@ inline void hadamard_lanes(const sycl::sub_group& sg, int lane, float (&v)[NV]) 
 #pragma unroll
         for (int j = 0; j < NV; ++j) {
             const float self = v[j];
-            const float other = sycl::permute_group_by_xor(sg, self, (size_t) h);
+            const float other = strata_shfl_xor(sg, self, (size_t) h);
             v[j] = hi ? (other - self) : (self + other);
         }
     }

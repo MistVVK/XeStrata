@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/cvec.cpp - the Xe port of Strata's src/kernels/cuda/cvec.cu (see the header): the control vector, applied to the
@@ -8,6 +9,7 @@
 // all made the RTX 4070 read the B70's and time out at its first steered layer).  The gate is fused_gr's, with the
 // precise exp.
 #include "strata/kernels/cvec.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_cvec
@@ -81,12 +83,12 @@ inline float sigmoidf_(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 template <int Dims>
 inline float group_sum_(const sycl::nd_item<Dims>& it, const sycl::sub_group& sg, int tid, float val,
                         const sycl::local_accessor<float, 1>& part) {
-    for (int o = WARP / 2; o > 0; o >>= 1) val += sycl::permute_group_by_xor(sg, val, o);
+    for (int o = WARP / 2; o > 0; o >>= 1) val += strata_shfl_xor(sg, val, o);
     if ((tid & (WARP - 1)) == 0) part[tid >> 5] = val;
     sycl::group_barrier(it.get_group());
     if (tid < WARP) {
         float p = tid < THREADS / WARP ? part[tid] : 0.0f;
-        for (int o = WARP / 2; o > 0; o >>= 1) p += sycl::permute_group_by_xor(sg, p, o);
+        for (int o = WARP / 2; o > 0; o >>= 1) p += strata_shfl_xor(sg, p, o);
         if (tid == 0) part[0] = p;
     }
     sycl::group_barrier(it.get_group());

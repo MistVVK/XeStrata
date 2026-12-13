@@ -1,7 +1,9 @@
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // src/kernels/xe/draft_head.cpp - see include/strata/kernels/draft_head.hpp.
 #include "strata/kernels/draft_head.hpp"
+#include "xe_shuffle.hpp"
 
 #include "strata/core/runtime.hpp"
 #include "cuda_intrinsics.hpp"
@@ -513,10 +515,10 @@ void sketch_gemv_i1(const uint16_t* codes, const uint16_t* scales_f16, const flo
                             const float fs = (float) row_s[(size_t) glane * 2 + 1];
                             acc = sycl::fma(fs, d, fm * gsum[glane]);
                         }
-                        acc += sycl::permute_group_by_xor(sg, acc, 8u);
-                        acc += sycl::permute_group_by_xor(sg, acc, 4u);
-                        acc += sycl::permute_group_by_xor(sg, acc, 2u);
-                        acc += sycl::permute_group_by_xor(sg, acc, 1u);
+                        acc += strata_shfl_xor(sg, acc, 8u);
+                        acc += strata_shfl_xor(sg, acc, 4u);
+                        acc += strata_shfl_xor(sg, acc, 2u);
+                        acc += strata_shfl_xor(sg, acc, 1u);
                         if (glane == 0)
                             stratum_scores[slot] = sycl::isnan(acc) ? -std::numeric_limits<float>::infinity() : acc;
                     }
@@ -1241,28 +1243,28 @@ inline void int4_fwht_in_reg(const sycl::sub_group& sg, float v[HAD_BLK / SG], i
     constexpr int NJ = HAD_BLK / SG;
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
-        const float o = sycl::permute_group_by_xor(sg, v[j], 1u);
+        const float o = strata_shfl_xor(sg, v[j], 1u);
         v[j] = (lane & 1) != 0 ? (o - v[j]) : (v[j] + o);
     }
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
-        const float o = sycl::permute_group_by_xor(sg, v[j], 2u);
+        const float o = strata_shfl_xor(sg, v[j], 2u);
         v[j] = (lane & 2) != 0 ? (o - v[j]) : (v[j] + o);
     }
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
-        const float o = sycl::permute_group_by_xor(sg, v[j], 4u);
+        const float o = strata_shfl_xor(sg, v[j], 4u);
         v[j] = (lane & 4) != 0 ? (o - v[j]) : (v[j] + o);
     }
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
-        const float o = sycl::permute_group_by_xor(sg, v[j], 8u);
+        const float o = strata_shfl_xor(sg, v[j], 8u);
         v[j] = (lane & 8) != 0 ? (o - v[j]) : (v[j] + o);
     }
     if constexpr (SG == 32) {
 #pragma unroll
         for (int j = 0; j < NJ; ++j) {
-            const float o = sycl::permute_group_by_xor(sg, v[j], 16u);
+            const float o = strata_shfl_xor(sg, v[j], 16u);
             v[j] = (lane & 16) != 0 ? (o - v[j]) : (v[j] + o);
         }
     }
@@ -1371,10 +1373,10 @@ struct DraftHeadInt4FusedM1Kernel {
                             if (lane == 0) slm_xsum[static_cast<size_t>(j)] = -8.0f * gs;
                         } else {
                             float gs = v[j];
-                            gs += sycl::permute_group_by_xor(sg, gs, 1u);
-                            gs += sycl::permute_group_by_xor(sg, gs, 2u);
-                            gs += sycl::permute_group_by_xor(sg, gs, 4u);
-                            gs += sycl::permute_group_by_xor(sg, gs, 8u);
+                            gs += strata_shfl_xor(sg, gs, 1u);
+                            gs += strata_shfl_xor(sg, gs, 2u);
+                            gs += strata_shfl_xor(sg, gs, 4u);
+                            gs += strata_shfl_xor(sg, gs, 8u);
                             if ((lane & 15) == 0)
                                 slm_xsum[static_cast<size_t>(j) * 2 + static_cast<size_t>(lane >> 4)] = -8.0f * gs;
                         }
@@ -1493,10 +1495,10 @@ struct DraftHeadInt4Dp4aKernel {
                         if constexpr (SG == 16) {
                             amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
                         } else {
-                            amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 1u));
-                            amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 2u));
-                            amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 4u));
-                            amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 8u));
+                            amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, 1u));
+                            amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, 2u));
+                            amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, 4u));
+                            amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, 8u));
                         }
                         const float sx = amax * (1.0f / 127.0f);
                         const float inv_sx = amax > 0.0f ? (127.0f / amax) : 0.0f;
@@ -1505,15 +1507,15 @@ struct DraftHeadInt4Dp4aKernel {
                         if constexpr (SG == 16) {
                             qsum = sycl::reduce_over_group(sg, qi, sycl::plus<int>());
                         } else {
-                            qsum += sycl::permute_group_by_xor(sg, qsum, 1u);
-                            qsum += sycl::permute_group_by_xor(sg, qsum, 2u);
-                            qsum += sycl::permute_group_by_xor(sg, qsum, 4u);
-                            qsum += sycl::permute_group_by_xor(sg, qsum, 8u);
+                            qsum += strata_shfl_xor(sg, qsum, 1u);
+                            qsum += strata_shfl_xor(sg, qsum, 2u);
+                            qsum += strata_shfl_xor(sg, qsum, 4u);
+                            qsum += strata_shfl_xor(sg, qsum, 8u);
                         }
                         const uint32_t b0 = static_cast<uint32_t>(qi) & 0xFFu;
-                        const uint32_t b1 = sycl::permute_group_by_xor(sg, b0, 1u);
-                        const uint32_t b2 = sycl::permute_group_by_xor(sg, b0, 2u);
-                        const uint32_t b3 = sycl::permute_group_by_xor(sg, b1, 2u);
+                        const uint32_t b1 = strata_shfl_xor(sg, b0, 1u);
+                        const uint32_t b2 = strata_shfl_xor(sg, b0, 2u);
+                        const uint32_t b3 = strata_shfl_xor(sg, b1, 2u);
                         const int g = SG == 16 ? j : (j * 2 + (lane >> 4));
                         if ((lane & 3) == 0) {
                             const uint32_t pack4 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);

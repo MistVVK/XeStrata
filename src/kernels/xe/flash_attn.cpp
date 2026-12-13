@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/flash_attn.cpp - see include/strata/kernels/flash_attn.hpp.
@@ -22,6 +23,7 @@
 // chunk's K and V into its local memory as FP16 from the pools' cells (any page size, INT8 or Q4_0 codes decoded on
 // the way), every sub-group reading them there.
 #include "strata/kernels/flash_attn.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/prefill/act_contract.hpp"
 
 #include "strata/core/graph.hpp"
@@ -319,7 +321,7 @@ struct Kernel {
                     mx_ = sycl::fmax(mx_, s[i + u]);
                 }
             }
-            for (int off = 1; off < L; off <<= 1) mx_ = sycl::fmax(mx_, sycl::permute_group_by_xor(sg, mx_, off));
+            for (int off = 1; off < L; off <<= 1) mx_ = sycl::fmax(mx_, strata_shfl_xor(sg, mx_, off));
             const float m_old = rows[roff + r];
             const bool move = mx_ > m_old + TAU || (m_old == -INFINITY && mx_ > -INFINITY);
             const float m_new = move ? mx_ : m_old;
@@ -359,7 +361,7 @@ struct Kernel {
                 }
                 *reinterpret_cast<sycl::vec<sycl::half, 8>*>(&ps[poff + (size_t) r * PLD + c0 + i]) = pv;
             }
-            for (int off = 1; off < L; off <<= 1) sum += sycl::permute_group_by_xor(sg, sum, off);
+            for (int off = 1; off < L; off <<= 1) sum += strata_shfl_xor(sg, sum, off);
             if (part == 0) {
                 rows[roff + r] = m_new;
                 rows[roff + TM + r] += sum;
@@ -578,7 +580,7 @@ struct WmmaKernel {
                     sc[ct][e] = c < lim[e] && c >= from[e] ? sc[ct][e] * sscale : NEG;
                     mx = sycl::fmax(mx, sc[ct][e]);
                 }
-                for (int x = 1; x < 16; x <<= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, x));
+                for (int x = 1; x < 16; x <<= 1) mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, x));
                 alpha[e] = m[e] == NEG ? 0.0f : sycl::exp(m[e] - mx);
                 float sum = 0.0f;
                 for (int ct = 0; ct < CT; ++ct) {
@@ -586,7 +588,7 @@ struct WmmaKernel {
                     P[w::row_of(hi, e) * PS + ct * 16 + lo] = sycl::bit_cast<uint16_t>(p);
                     sum += (float) p;
                 }
-                for (int x = 1; x < 16; x <<= 1) sum += sycl::permute_group_by_xor(sg, sum, x);
+                for (int x = 1; x < 16; x <<= 1) sum += strata_shfl_xor(sg, sum, x);
                 l[e] = l[e] * alpha[e] + sum;
                 m[e] = mx;
             }
@@ -736,7 +738,7 @@ struct WmmaKernel {
                     sc[ct][e] = c < lim && c >= from ? sc[ct][e] * sscale : NEG;
                     mx = sycl::fmax(mx, sc[ct][e]);
                 }
-                for (int x = 1; x < 16; x <<= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, x));
+                for (int x = 1; x < 16; x <<= 1) mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, x));
                 const float alpha = m[e] == NEG ? 0.0f : sycl::exp(m[e] - mx);
 #pragma unroll
                 for (int k = 0; k < DT; ++k) o[k][e] *= alpha;
@@ -747,7 +749,7 @@ struct WmmaKernel {
                     P[w::row_of(hi, e) * PS + ct * 16 + lo] = sycl::bit_cast<uint16_t>(p);
                     sum += (float) p;
                 }
-                for (int x = 1; x < 16; x <<= 1) sum += sycl::permute_group_by_xor(sg, sum, x);
+                for (int x = 1; x < 16; x <<= 1) sum += strata_shfl_xor(sg, sum, x);
                 l[e] = l[e] * alpha + sum;
                 m[e] = mx;
             }
@@ -1405,7 +1407,7 @@ struct DecodeSplitKernel {
                     mx_ = sycl::fmax(mx_, s[i + u]);
                 }
             }
-            for (int off = 1; off < L; off <<= 1) mx_ = sycl::fmax(mx_, sycl::permute_group_by_xor(sg, mx_, off));
+            for (int off = 1; off < L; off <<= 1) mx_ = sycl::fmax(mx_, strata_shfl_xor(sg, mx_, off));
             const float m_old = rows[roff + r];
             const bool move = mx_ > m_old + TAU || (m_old == -INFINITY && mx_ > -INFINITY);
             const float m_new = move ? mx_ : m_old;
@@ -1434,7 +1436,7 @@ struct DecodeSplitKernel {
                 }
                 *reinterpret_cast<sycl::vec<sycl::half, 8>*>(&ps[poff + (size_t) r * PLD + c0 + i]) = pv;
             }
-            for (int off = 1; off < L; off <<= 1) sum += sycl::permute_group_by_xor(sg, sum, off);
+            for (int off = 1; off < L; off <<= 1) sum += strata_shfl_xor(sg, sum, off);
             if (part == 0) {
                 rows[roff + r] = m_new;
                 rows[roff + TM + r] += sum;
@@ -1704,7 +1706,7 @@ struct DecodeSplitWmmaKernel {
                     sc[ct][e] = c < lim[e] && c >= from[e] ? sc[ct][e] * sscale : NEG;
                     mx = sycl::fmax(mx, sc[ct][e]);
                 }
-                for (int x = 1; x < 16; x <<= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, x));
+                for (int x = 1; x < 16; x <<= 1) mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, x));
                 alpha[e] = m[e] == NEG ? 0.0f : sycl::exp(m[e] - mx);
                 float sum = 0.0f;
                 for (int ct = 0; ct < CT; ++ct) {
@@ -1712,7 +1714,7 @@ struct DecodeSplitWmmaKernel {
                     P[w::row_of(hi, e) * PS + ct * 16 + lo] = sycl::bit_cast<uint16_t>(p);
                     sum += (float) p;
                 }
-                for (int x = 1; x < 16; x <<= 1) sum += sycl::permute_group_by_xor(sg, sum, x);
+                for (int x = 1; x < 16; x <<= 1) sum += strata_shfl_xor(sg, sum, x);
                 l[e] = l[e] * alpha[e] + sum;
                 m[e] = mx;
             }
@@ -2485,7 +2487,7 @@ struct PromptAttn {
                     x[j] = in ? sc * qdown : NEG_INF;
                     mxv = sycl::fmax(mxv, x[j]);
                 }
-                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
+                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, strata_shfl_xor(sg, mxv, o));
                 const float m_old = mrow[r];
                 const float m_new = m_old == NEG_INF || mxv > m_old + TAU ? mxv : m_old;
                 float sum = 0.0f;
@@ -2494,7 +2496,7 @@ struct PromptAttn {
                     part[0][r][sub * PER + j] = e;   // this work-item's own cells: read above, no one else's
                     sum += e;
                 }
-                for (int o = 1; o < 8; o <<= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                for (int o = 1; o < 8; o <<= 1) sum += strata_shfl_xor(sg, sum, o);
                 if (sub == 0) {
                     const float a = m_old == m_new ? 1.0f : m_old == NEG_INF ? 0.0f : sycl::exp2(m_old - m_new);
                     alpha[r] = a;
@@ -2883,7 +2885,7 @@ struct PromptAttnMma {
                     x[j] = in ? sc * qdown : NEG_INF;
                     mxv = sycl::fmax(mxv, x[j]);
                 }
-                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
+                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, strata_shfl_xor(sg, mxv, o));
                 const float m_old = mrow[r];
                 const float m_new = m_old == NEG_INF || mxv > m_old + TAU ? mxv : m_old;
                 float sum = 0.0f;
@@ -2892,7 +2894,7 @@ struct PromptAttnMma {
                     part[(size_t) r * CH + (size_t) (sub * PER + j)] = e;   // this work-item's own cells
                     sum += e;
                 }
-                for (int o = 1; o < 8; o <<= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                for (int o = 1; o < 8; o <<= 1) sum += strata_shfl_xor(sg, sum, o);
                 if (sub == 0) {
                     const float a = m_old == m_new ? 1.0f : m_old == NEG_INF ? 0.0f : sycl::exp2(m_old - m_new);
                     alpha[r] = a;
@@ -3106,7 +3108,7 @@ struct PromptAttnWmma {
                 qmx = sycl::fmax(qmx, sycl::fabs(x));
             }
         }
-        if constexpr (KN == 8) qmx = sycl::fmax(qmx, sycl::permute_group_by_xor(sg, qmx, 16));
+        if constexpr (KN == 8) qmx = sycl::fmax(qmx, strata_shfl_xor(sg, qmx, 16));
         const float qup = qmx > 0.0f ? 127.0f / qmx : 0.0f;
         const float qinv_col = qmx * (1.0f / 127.0f);
         float qinv_e[8];
@@ -3263,7 +3265,7 @@ struct PromptAttnWmma {
                     x[j] = (r < nr && (valid[c] & q_bit) != 0) ? sc * scale_log2 : NEG_INF;
                     mxv = sycl::fmax(mxv, x[j]);
                 }
-                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
+                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, strata_shfl_xor(sg, mxv, o));
                 const float m_old = mrow[r];
                 const float m_new = m_old == NEG_INF || mxv > m_old + TAU ? mxv : m_old;
                 float sum = 0.0f;
@@ -3272,7 +3274,7 @@ struct PromptAttnWmma {
                     pr[(size_t) r * PR + (size_t) (sub * PER + j)] = e;
                     sum += e;
                 }
-                for (int o = 1; o < 8; o <<= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                for (int o = 1; o < 8; o <<= 1) sum += strata_shfl_xor(sg, sum, o);
                 if (sub == 0) {
                     const float a = m_old == m_new ? 1.0f : m_old == NEG_INF ? 0.0f : sycl::exp2(m_old - m_new);
                     alpha[r] = a;
@@ -3294,7 +3296,7 @@ struct PromptAttnWmma {
                     pmx = sycl::fmax(pmx, sycl::fabs(w));
                 }
             }
-            if constexpr (KN == 8) pmx = sycl::fmax(pmx, sycl::permute_group_by_xor(sg, pmx, 16));
+            if constexpr (KN == 8) pmx = sycl::fmax(pmx, strata_shfl_xor(sg, pmx, 16));
             constexpr float kPMax = (PLANES == 1) ? 255.0f : 127.0f;
             const float pup = pmx > 0.0f ? kPMax / pmx : 0.0f;
             const float pinv_col = pmx * (1.0f / kPMax);
@@ -3941,7 +3943,7 @@ struct PromptAttnPtx {
         float qm = 0.0f;
         for (int i = t; i < G * HD; i += THREADS) qm = sycl::fmax(qm, sycl::fabs(qp[i]));
         #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) qm = sycl::fmax(qm, sycl::permute_group_by_xor(sg, qm, o));
+        for (int o = 16; o > 0; o >>= 1) qm = sycl::fmax(qm, strata_shfl_xor(sg, qm, o));
         if (lane == 0) S.qmax[warp] = qm;
         if (t < 16) { S.mrow[t] = NEG_INF; S.lsum[t] = 0.0f; }
         sycl::group_barrier(grp);
@@ -4038,7 +4040,7 @@ struct PromptAttnPtx {
                     mxv = sycl::fmax(mxv, x[j]);
                 }
                 #pragma unroll
-                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
+                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, strata_shfl_xor(sg, mxv, o));
                 const float m_old = S.mrow[r];
                 const float m_new = sycl::fmax(m_old, mxv);
                 float sum = 0.0f;
@@ -4049,7 +4051,7 @@ struct PromptAttnPtx {
                     sum += e;
                 }
                 #pragma unroll
-                for (int o = 1; o < 8; o <<= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                for (int o = 1; o < 8; o <<= 1) sum += strata_shfl_xor(sg, sum, o);
                 sycl::group_barrier(sg);
                 if (sub == 0) {
                     const float a = m_old == NEG_INF ? 0.0f : sycl::exp2(m_old - m_new);
@@ -4063,7 +4065,7 @@ struct PromptAttnPtx {
             {
                 float vmax = S.sc[st][warp][1][lane];
                 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) vmax = sycl::fmax(vmax, sycl::permute_group_by_xor(sg, vmax, o));
+                for (int o = 16; o > 0; o >>= 1) vmax = sycl::fmax(vmax, strata_shfl_xor(sg, vmax, o));
                 const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
                 float tmp[8][4];
                 #pragma unroll
@@ -4270,7 +4272,7 @@ struct PromptAttnPtx3 {
                         }
                     }
                 #pragma unroll
-                for (int o = 1; o < 4; o <<= 1) mx[rh] = sycl::fmax(mx[rh], sycl::permute_group_by_xor(sg, mx[rh], o));
+                for (int o = 1; o < 4; o <<= 1) mx[rh] = sycl::fmax(mx[rh], strata_shfl_xor(sg, mx[rh], o));
             }
             float up[2];
             #pragma unroll
@@ -4393,7 +4395,7 @@ struct PromptAttnPtx3 {
                     mxv = sycl::fmax(mxv, x[j]);
                 }
                 #pragma unroll
-                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
+                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, strata_shfl_xor(sg, mxv, o));
                 const float m_old = S.mrow[r];
                 const float m_new = sycl::fmax(m_old, mxv);
                 float sum = 0.0f;
@@ -4404,7 +4406,7 @@ struct PromptAttnPtx3 {
                     sum += e;
                 }
                 #pragma unroll
-                for (int o = 1; o < 8; o <<= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                for (int o = 1; o < 8; o <<= 1) sum += strata_shfl_xor(sg, sum, o);
                 if (sub == 0) {
                     const float a = m_old == NEG_INF ? 0.0f : sycl::exp2(m_old - m_new);
                     S.alpha[r] = a;
@@ -4435,7 +4437,7 @@ struct PromptAttnPtx3 {
                     #pragma unroll
                     for (int rh = 0; rh < 2; ++rh) {
                         #pragma unroll
-                        for (int o = 1; o < 4; o <<= 1) mx[rh] = sycl::fmax(mx[rh], sycl::permute_group_by_xor(sg, mx[rh], o));
+                        for (int o = 1; o < 4; o <<= 1) mx[rh] = sycl::fmax(mx[rh], strata_shfl_xor(sg, mx[rh], o));
                         up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
                         pinv[rh] = mx[rh] * (1.0f / 127.0f);
                     }
@@ -4557,7 +4559,7 @@ struct PromptAttnPtx3 {
                                             sycl::fmax(sycl::fabs(v[2]), sycl::fabs(v[3])));
                     #pragma unroll
                     for (int o = 1; o < 32; o <<= 1)
-                        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, (size_t) o));
+                        amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, (size_t) o));
                     const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
                     const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
                     int q4[4];
@@ -4649,7 +4651,7 @@ struct PromptAttnPtx3Union {
                         }
                     }
                 #pragma unroll
-                for (int o = 1; o < 4; o <<= 1) mx[rh] = sycl::fmax(mx[rh], sycl::permute_group_by_xor(sg, mx[rh], o));
+                for (int o = 1; o < 4; o <<= 1) mx[rh] = sycl::fmax(mx[rh], strata_shfl_xor(sg, mx[rh], o));
             }
             float up[2];
             #pragma unroll
@@ -4793,7 +4795,7 @@ struct PromptAttnPtx3Union {
                     mxv = sycl::fmax(mxv, x[j]);
                 }
                 #pragma unroll
-                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
+                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, strata_shfl_xor(sg, mxv, o));
                 const float m_old = S.mrow[r];
                 const float m_new = sycl::fmax(m_old, mxv);
                 float sum = 0.0f;
@@ -4804,7 +4806,7 @@ struct PromptAttnPtx3Union {
                     sum += e;
                 }
                 #pragma unroll
-                for (int o = 1; o < 8; o <<= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                for (int o = 1; o < 8; o <<= 1) sum += strata_shfl_xor(sg, sum, o);
                 if (sub == 0) {
                     const float a = m_old == NEG_INF ? 0.0f : sycl::exp2(m_old - m_new);
                     S.alpha[r] = a;
@@ -4835,7 +4837,7 @@ struct PromptAttnPtx3Union {
                     for (int rh = 0; rh < 2; ++rh) {
                         #pragma unroll
                         for (int o = 1; o < 4; o <<= 1)
-                            mx[rh] = sycl::fmax(mx[rh], sycl::permute_group_by_xor(sg, mx[rh], o));
+                            mx[rh] = sycl::fmax(mx[rh], strata_shfl_xor(sg, mx[rh], o));
                         up[rh] = mx[rh] > 0.0f ? kPMax / mx[rh] : 0.0f;
                         pinv[rh] = mx[rh] * (1.0f / kPMax);
                     }
@@ -4994,7 +4996,7 @@ struct PromptAttnPtx3Union {
                                             sycl::fmax(sycl::fabs(v[2]), sycl::fabs(v[3])));
                     #pragma unroll
                     for (int o = 1; o < 32; o <<= 1)
-                        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, (size_t) o));
+                        amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, (size_t) o));
                     const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
                     const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
                     int q4[4];

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/prefill/gdn_chunk.cpp - the prompt path's DeltaNet recurrence as a chunked scan on the matrix engines
@@ -40,6 +41,7 @@
 // recurrence, over GDN_CONTRACT.md's 1e-4 floor (CTest on the B70 and the RX 9060 XT); the pairs leave k's own
 // rounding in X, of order 1e-5.  Not the bits of kernels.cpp's recurrence kernels.
 #include "gdn_chunk.hpp"
+#include "strata/kernels/xe_shuffle.hpp"
 #include "gdn_chunk_esimd.hpp"
 
 #include "strata/core/device.hpp"
@@ -754,7 +756,7 @@ struct GdnChunkScan {
                 if constexpr (NORM) {
                     float p = o * o;
 #pragma unroll
-                    for (int m = 1; m < 16; m <<= 1) p += sycl::permute_group_by_xor(sg, p, (uint32_t) m);
+                    for (int m = 1; m < 16; m <<= 1) p += strata_shfl_xor(sg, p, (uint32_t) m);
                     if (c == 0) lf[O_SN + (size_t) ((8 * hi + e) * NW + g)] = p;
                 } else if (8 * hi + e < n) {
                     y[(size_t) (tb + 8 * hi + e) * RS + (size_t) vh * S + (size_t) col] = o;
@@ -1428,8 +1430,8 @@ struct GdnChunkScanNv {
                         float p1 = o1 * o1 + o3 * o3;
 #pragma unroll
                         for (int m = 4; m < 32; m <<= 1) {
-                            p0 += sycl::permute_group_by_xor(sg, p0, (uint32_t) m);
-                            p1 += sycl::permute_group_by_xor(sg, p1, (uint32_t) m);
+                            p0 += strata_shfl_xor(sg, p0, (uint32_t) m);
+                            p1 += strata_shfl_xor(sg, p1, (uint32_t) m);
                         }
                         if (gid == 0) {
                             lfp[O_SN + (size_t) (tok0 * NW + g)] = p0;

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // src/kernels/xe/flash_attn_i4r.hpp - native paged rotated low-bit (i4r/i6r) INT8 FlashAttention for NVIDIA sm_80+
@@ -8,6 +9,7 @@
 #pragma once
 
 #include "strata/kernels/flash_attn.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/core/per_device.hpp"
@@ -140,8 +142,8 @@ struct NvI4rKernel {
                     }
                 }
             }
-            mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, 1));
-            mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, 2));
+            mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, 1));
+            mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, 2));
             const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
             sql[rh] = (mx * (1.0f / 127.0f)) * a.scale * LOG2E;
             m[rh] = NEG;
@@ -219,11 +221,11 @@ struct NvI4rKernel {
                     const int64_t prow = ((int64_t) pt[c / ps] * n_kv + kvh) * ps + c % ps;
                     i4r::unpack_s8_8<D, BITS>(v_pool + (size_t) prow * (size_t) RB, dd, w0, w1);
                 }
-                const uint32_t t_other = sycl::permute_group_by_xor(sg, sub < 2 ? w1 : w0, 2);
+                const uint32_t t_other = strata_shfl_xor(sg, sub < 2 ? w1 : w0, 2);
                 const uint32_t my_a = sub < 2 ? w0 : t_other;
                 const uint32_t my_b = sub < 2 ? t_other : w1;
-                const uint32_t ot_a = sycl::permute_group_by_xor(sg, my_a, 1);
-                const uint32_t ot_b = sycl::permute_group_by_xor(sg, my_b, 1);
+                const uint32_t ot_a = strata_shfl_xor(sg, my_a, 1);
+                const uint32_t ot_b = strata_shfl_xor(sg, my_b, 1);
                 const uint32_t x0 = (sub & 1) ? ot_a : my_a;
                 const uint32_t x1 = (sub & 1) ? my_a : ot_a;
                 const uint32_t x2 = (sub & 1) ? ot_b : my_b;
@@ -277,8 +279,8 @@ struct NvI4rKernel {
             float chunk_scale[2];
             #pragma unroll
             for (int rh = 0; rh < 2; ++rh) {
-                cmx[rh] = sycl::fmax(cmx[rh], sycl::permute_group_by_xor(sg, cmx[rh], 1));
-                cmx[rh] = sycl::fmax(cmx[rh], sycl::permute_group_by_xor(sg, cmx[rh], 2));
+                cmx[rh] = sycl::fmax(cmx[rh], strata_shfl_xor(sg, cmx[rh], 1));
+                cmx[rh] = sycl::fmax(cmx[rh], strata_shfl_xor(sg, cmx[rh], 2));
                 cmx[rh] = cmx[rh] > NEG ? cmx[rh] * sql[rh] : NEG;
                 if (cmx[rh] > m[rh] + LAZY_TAU) {
                     const float corr = m[rh] == NEG ? 0.0f : nv_ex2(m[rh] - cmx[rh]);
@@ -315,11 +317,11 @@ struct NvI4rKernel {
             float sp[2], inv_v[2];
             #pragma unroll
             for (int rh = 0; rh < 2; ++rh) {
-                psum[rh] += sycl::permute_group_by_xor(sg, psum[rh], 1);
-                psum[rh] += sycl::permute_group_by_xor(sg, psum[rh], 2);
+                psum[rh] += strata_shfl_xor(sg, psum[rh], 1);
+                psum[rh] += strata_shfl_xor(sg, psum[rh], 2);
                 l[rh] = sycl::fma(psum[rh], chunk_scale[rh], l[rh]);
-                vmax[rh] = sycl::fmax(vmax[rh], sycl::permute_group_by_xor(sg, vmax[rh], 1));
-                vmax[rh] = sycl::fmax(vmax[rh], sycl::permute_group_by_xor(sg, vmax[rh], 2));
+                vmax[rh] = sycl::fmax(vmax[rh], strata_shfl_xor(sg, vmax[rh], 1));
+                vmax[rh] = sycl::fmax(vmax[rh], strata_shfl_xor(sg, vmax[rh], 2));
                 inv_v[rh] = vmax[rh] > 0.0f ? 255.0f / vmax[rh] : 0.0f;
                 sp[rh] = vmax[rh] > 0.0f ? chunk_scale[rh] * vmax[rh] * (1.0f / 255.0f) : 0.0f;
             }
@@ -444,7 +446,7 @@ struct WmmaI4rKernel {
                     mx = sycl::fmax(mx, sycl::fabs(v));
                 }
             }
-            if constexpr (KN == 8) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, 16));
+            if constexpr (KN == 8) mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, 16));
             const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
             sql = (mx * (1.0f / 127.0f)) * a.scale * LOG2E;
             #pragma unroll
@@ -541,7 +543,7 @@ struct WmmaI4rKernel {
                     cmx = sycl::fmax(cmx, val);
                 }
             }
-            cmx = sycl::fmax(cmx, sycl::permute_group_by_xor(sg, cmx, 16));
+            cmx = sycl::fmax(cmx, strata_shfl_xor(sg, cmx, 16));
             cmx = cmx > NEG ? cmx * sql : NEG;
             if (cmx > m + LAZY_TAU) {
                 const float corr = m == NEG ? 0.0f : sycl::native::exp2(m - cmx);
@@ -564,9 +566,9 @@ struct WmmaI4rKernel {
                     vmax = sycl::fmax(vmax, w);
                 }
             }
-            sum += sycl::permute_group_by_xor(sg, sum, 16);
+            sum += strata_shfl_xor(sg, sum, 16);
             l = sycl::fma(sum, chunk_scale, l);
-            vmax = sycl::fmax(vmax, sycl::permute_group_by_xor(sg, vmax, 16));
+            vmax = sycl::fmax(vmax, strata_shfl_xor(sg, vmax, 16));
             const float inv_v = vmax > 0.0f ? 255.0f / vmax : 0.0f;
             const float sp = vmax > 0.0f ? chunk_scale * vmax * (1.0f / 255.0f) : 0.0f;
 
@@ -583,8 +585,8 @@ struct WmmaI4rKernel {
 #if defined(__GFX12__)
                 pb[nt] = frag{(int) w0, (int) w1};
 #else
-                const uint32_t o0 = sycl::permute_group_by_xor(sg, w0, 16);
-                const uint32_t o1 = sycl::permute_group_by_xor(sg, w1, 16);
+                const uint32_t o0 = strata_shfl_xor(sg, w0, 16);
+                const uint32_t o1 = strata_shfl_xor(sg, w1, 16);
                 auto byte = [](uint32_t w, int i) { return (w >> (8 * i)) & 0xffu; };
                 const uint32_t a0 = hi ? o0 : w0, b0 = hi ? w0 : o0;
                 const uint32_t a1 = hi ? o1 : w1, b1 = hi ? w1 : o1;
@@ -631,7 +633,7 @@ inline float reduce8_tr(const sycl::sub_group& sg, int lane, const float (&a)[8]
     for (int k = 0; k < 4; ++k) {
         const float send = b3 ? a[k] : a[4 + k];
         const float keep = b3 ? a[4 + k] : a[k];
-        t4[k] = op(keep, sycl::permute_group_by_xor(sg, send, (size_t) S3));
+        t4[k] = op(keep, strata_shfl_xor(sg, send, (size_t) S3));
     }
     const bool b2 = (lane & S2) != 0;
     float t2[2];
@@ -639,14 +641,14 @@ inline float reduce8_tr(const sycl::sub_group& sg, int lane, const float (&a)[8]
     for (int k = 0; k < 2; ++k) {
         const float send = b2 ? t4[k] : t4[2 + k];
         const float keep = b2 ? t4[2 + k] : t4[k];
-        t2[k] = op(keep, sycl::permute_group_by_xor(sg, send, (size_t) S2));
+        t2[k] = op(keep, strata_shfl_xor(sg, send, (size_t) S2));
     }
     const bool b1 = (lane & S1) != 0;
     const float send1 = b1 ? t2[0] : t2[1];
     const float keep1 = b1 ? t2[1] : t2[0];
-    float res = op(keep1, sycl::permute_group_by_xor(sg, send1, (size_t) S1));
+    float res = op(keep1, strata_shfl_xor(sg, send1, (size_t) S1));
     #pragma unroll
-    for (int s = S1 >> 1; s >= 1; s >>= 1) res = op(res, sycl::permute_group_by_xor(sg, res, (size_t) s));
+    for (int s = S1 >> 1; s >= 1; s >>= 1) res = op(res, strata_shfl_xor(sg, res, (size_t) s));
     return res;
 }
 
@@ -715,7 +717,7 @@ struct JmI4rKernel {
                 q_amax = sycl::fmax(q_amax, sycl::fabs(v));
             }
         }
-        if constexpr (L > 1) q_amax = sycl::fmax(q_amax, sycl::permute_group_by_xor(sg, q_amax, 1));
+        if constexpr (L > 1) q_amax = sycl::fmax(q_amax, strata_shfl_xor(sg, q_amax, 1));
         const float q_inv = q_amax > 0.0f ? 127.0f / q_amax : 0.0f;
         const float sql = (q_amax * (1.0f / 127.0f)) * a.scale * LOG2E;
         float sql_r[TM];

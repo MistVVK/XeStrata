@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 ArcHitecture contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -38,6 +39,7 @@
 #pragma once
 
 #include "strata/kernels/verify_kernels.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/xe/streaming_load.hpp"
 #include "cuda_intrinsics.hpp"
 #include "device_caps.hpp"
@@ -662,7 +664,7 @@ struct SmallTraits<Q80Block, 8> {
 
 // ---------------------------------------------------------------- the kernel
 inline float warp_sum(const sycl::sub_group& sg, float x) {
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += sycl::permute_group_by_xor(sg, x, offset);
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += strata_shfl_xor(sg, x, offset);
     return x;
 }
 
@@ -778,11 +780,11 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
 template<int SG>
 inline float mmvq_sg_sum(sycl::sub_group sg, float v) {
     static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
-    if constexpr (SG == 32) v += sycl::permute_group_by_xor(sg, v, 16u);
-    v += sycl::permute_group_by_xor(sg, v, 8u);
-    v += sycl::permute_group_by_xor(sg, v, 4u);
-    v += sycl::permute_group_by_xor(sg, v, 2u);
-    v += sycl::permute_group_by_xor(sg, v, 1u);
+    if constexpr (SG == 32) v += strata_shfl_xor(sg, v, 16u);
+    v += strata_shfl_xor(sg, v, 8u);
+    v += strata_shfl_xor(sg, v, 4u);
+    v += strata_shfl_xor(sg, v, 2u);
+    v += strata_shfl_xor(sg, v, 1u);
     return v;
 }
 

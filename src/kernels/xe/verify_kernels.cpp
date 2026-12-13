@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/verify_kernels.cpp - the Xe port of Strata's src/kernels/cuda/verify_kernels.cu (see verify_kernels.hpp):
@@ -10,6 +11,7 @@
 // the 2026-09-30-xe-doorbell record: a volatile read followed by a system-scope acquire fence.  gpu_stamp writes
 // device-clock ticks, not the nanoseconds of CUDA's %globaltimer.
 #include "strata/kernels/verify_kernels.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/resident_plan_mirror.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/core/runtime.hpp"
@@ -61,7 +63,7 @@ void done(void* stream, const sycl::event& e, const char* what) {
 }
 
 inline float warp_sum(const sycl::sub_group& sg, float v) {
-    for (int o = 16; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += strata_shfl_xor(sg, v, o);
     return v;
 }
 // The q8_1 block of a sub-group's 32 values, lane l's value xi (quantize_q8_1's (Decode) quantizer, the same bytes)

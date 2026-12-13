@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // include/strata/kernels/q8_act.hpp - the activations' int8 blocks of 32 values: one kernel for every layout and
@@ -17,6 +18,7 @@
 #pragma once
 
 #include "strata/kernels/canon_math.hpp"
+#include "strata/kernels/xe_shuffle.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <sycl/sycl.hpp>
@@ -243,8 +245,8 @@ inline Lane block32(const sycl::sub_group& sg, const float x) {
     float a = sycl::fabs(x), s = x;
 #pragma unroll
     for (int o = kBlock / 2; o > 0; o >>= 1) {
-        a = sycl::fmax(a, sycl::permute_group_by_xor(sg, a, o));
-        if constexpr (XSUM) s += sycl::permute_group_by_xor(sg, s, o);
+        a = sycl::fmax(a, strata_shfl_xor(sg, a, o));
+        if constexpr (XSUM) s += strata_shfl_xor(sg, s, o);
     }
     const float d = Rule::scale(a);
     return {a, d, s, Rule::value(x, d, Rule::inv(d), a)};
@@ -265,8 +267,8 @@ inline void q8_1_block16(const sycl::sub_group& sg, const float x0, const float 
     float s = x0 + x1;
 #pragma unroll
     for (int o = 8; o > 0; o >>= 1) {
-        a = sycl::fmax(a, sycl::permute_group_by_xor(sg, a, o));
-        s += sycl::permute_group_by_xor(sg, s, o);
+        a = sycl::fmax(a, strata_shfl_xor(sg, a, o));
+        s += strata_shfl_xor(sg, s, o);
     }
     const float d = Rule::scale(a);
     const float id = Rule::inv(d);
@@ -316,8 +318,8 @@ struct Blocks {
         }
 #pragma unroll
         for (int o = 1; o < L; o <<= 1) {
-            if constexpr (Rule::kGroup == kBlock) a = sycl::fmax(a, sycl::permute_group_by_xor(sg, a, o));
-            if constexpr (Out::kXSum) s += sycl::permute_group_by_xor(sg, s, o);
+            if constexpr (Rule::kGroup == kBlock) a = sycl::fmax(a, strata_shfl_xor(sg, a, o));
+            if constexpr (Out::kXSum) s += strata_shfl_xor(sg, s, o);
         }
         if constexpr (Rule::kGroup != kBlock) a = sycl::reduce_over_group(sg, a, sycl::maximum<float>());
         const float d = Rule::scale(a), id = Rule::inv(d);
@@ -330,7 +332,7 @@ struct Blocks {
         }
         if constexpr (Out::kQSum)
 #pragma unroll
-            for (int o = 1; o < L; o <<= 1) qs += sycl::permute_group_by_xor(sg, qs, o);
+            for (int o = 1; o < L; o <<= 1) qs += strata_shfl_xor(sg, qs, o);
         if (!in) return;
         out.template put<V>(b, r, c, j0, q);
         if (j0 == 0) out.head(b, r, c, d, s, qs);

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/kv_q8.cpp - the Xe port of Strata's src/kernels/cuda/kv_q8.cu: INT8 KV storage with an fp16 scale per 64 values.
@@ -6,6 +7,7 @@
 // One work-group of 64 (two sub-groups of 32) per (head, group, K or V), as in the CUDA kernel.  Each value is
 // quantized against the STORED (fp16-rounded) scale, and __float2int_rn's round-half-to-even is sycl::rint's.
 #include "strata/kernels/kv_q8.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -143,7 +145,7 @@ struct KvAppendQ8Sg32Kernel {
             return (uint32_t) (uint8_t) (int8_t) qi;
         };
         const uint32_t pk2 = q1(xv.x()) | (q1(xv.y()) << 8u);
-        const uint32_t hi2 = sycl::permute_group_by_xor(sg, pk2, 1u);
+        const uint32_t hi2 = strata_shfl_xor(sg, pk2, 1u);
         const long long page = (long long) p.page_table[pos / page_size];
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
         const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
@@ -336,7 +338,7 @@ void kv_append_cells(const KvAppend& a, const QsaShapes& s, void* stream) {
                 return;
             }
             float am = sycl::fabs(x);
-            for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, o));
+            for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
             if ((t & 31) == 0) warp_max[t >> 5] = am;
             sycl::group_barrier(it.get_group());
             const float amax = sycl::fmax(warp_max[0], warp_max[1]);

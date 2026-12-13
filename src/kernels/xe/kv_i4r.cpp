@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
 // src/kernels/xe/kv_i4r.cpp - SYCL kernels for the rotated low-bit K/V cache (--kv i4r, i6r), after radiance's
@@ -12,6 +13,7 @@
 //   zero padding) into VRAM, host copy and staging pools with zero SLM and zero work-group barriers.
 // - kv_gather_i4r_step: dequantizes selected cells into FP16 scratch for the fallback qsa_attend_step path.
 #include "strata/kernels/kv_i4r.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -155,7 +157,7 @@ inline void quantize_store_i4r_row(const sycl::sub_group& sg, int lane, const fl
     float am = 0.0f;
 #pragma unroll
     for (int k = 0; k < VPL; ++k) am = sycl::fmax(am, sycl::fabs(y[k]));
-    for (int m = 1; m < WARP; m <<= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, (size_t) m));
+    for (int m = 1; m < WARP; m <<= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, (size_t) m));
 
     uint16_t best = 0;
     float berr = 0.0f;
@@ -176,7 +178,7 @@ inline void quantize_store_i4r_row(const sycl::sub_group& sg, int lane, const fl
             }
             e = sycl::fma(d, d, e);
         }
-        for (int m = 1; m < WARP; m <<= 1) e += sycl::permute_group_by_xor(sg, e, (size_t) m);
+        for (int m = 1; m < WARP; m <<= 1) e += strata_shfl_xor(sg, e, (size_t) m);
         if (cj == 0 || e < berr) {
             berr = e;
             best = sh;
@@ -215,7 +217,7 @@ inline void quantize_store_i4r_row(const sycl::sub_group& sg, int lane, const fl
         }
 #pragma unroll
         for (int o = 1; o < L_PER_CHUNK; o <<= 1)
-            hi_word |= sycl::permute_group_by_xor(sg, hi_word, (size_t) o);
+            hi_word |= strata_shfl_xor(sg, hi_word, (size_t) o);
     }
 
     const auto store_row = [&](uint8_t* pool, long long dst_row) {
@@ -366,7 +368,7 @@ sycl::event launch_fused_qk_kv(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int
                     float ss = 0.0f;
 #pragma unroll
                     for (int k = 0; k < VPL; ++k) ss = sycl::fma(y[k], y[k], ss);
-                    for (int m = 1; m < WARP; m <<= 1) ss += sycl::permute_group_by_xor(sg, ss, (size_t) m);
+                    for (int m = 1; m < WARP; m <<= 1) ss += strata_shfl_xor(sg, ss, (size_t) m);
                     const float inv_rms = sycl::rsqrt(ss / (float) HD + a.eps);
 #pragma unroll
                     for (int k = 0; k < VPL; ++k) y[k] = y[k] * inv_rms * gamma[lane * VPL + k];
@@ -740,12 +742,12 @@ sycl::event launch_qsa_kv_prep_append_256(sycl::queue& q, const float* kcur, con
                     const int half = n_rot / 2;
                     const float x_hi = tid < half ? in[tid + half] : 0.0f;
                     for (int offset = 16; offset; offset >>= 1)
-                        partial += sycl::permute_group_by_xor(sg, partial, offset);
+                        partial += strata_shfl_xor(sg, partial, offset);
                     if (lane == 0) sums[warp] = partial;
                     sycl::group_barrier(grp);
                     partial = lane < 8 ? sums[lane] : 0.0f;
                     for (int offset = 16; offset; offset >>= 1)
-                        partial += sycl::permute_group_by_xor(sg, partial, offset);
+                        partial += strata_shfl_xor(sg, partial, offset);
                     const float scale = sycl::rsqrt(partial * (1.0f / (float) HD) + eps);
                     if (tid >= n_rot) {
                         s_buf[tid] = scale * x_tid * k_gamma[tid];
@@ -1010,12 +1012,12 @@ bool qsa_q_prep_i4r(const float* qfull, const float* q_gamma, float* qcur, const
                     float partial = x_tid * x_tid;
                     const float x_hi = tid < half ? in[tid + half] : 0.0f;
                     for (int offset = 16; offset; offset >>= 1)
-                        partial += sycl::permute_group_by_xor(sg, partial, offset);
+                        partial += strata_shfl_xor(sg, partial, offset);
                     if (lane == 0) sums[warp] = partial;
                     sycl::group_barrier(grp);
                     partial = lane < 8 ? sums[lane] : 0.0f;
                     for (int offset = 16; offset; offset >>= 1)
-                        partial += sycl::permute_group_by_xor(sg, partial, offset);
+                        partial += strata_shfl_xor(sg, partial, offset);
                     const float scale = sycl::rsqrt(partial * (1.0f / (float) HD) + eps);
                     if (tid >= n_rot) {
                         s_buf[tid] = scale * x_tid * q_gamma[tid];
@@ -1052,12 +1054,12 @@ bool qsa_q_prep_i4r(const float* qfull, const float* q_gamma, float* qcur, const
                 float partial = tid < ID ? (x_tid * x_tid) : 0.0f;
                 const float x_hi = tid < half ? io[tid + half] : 0.0f;
                 for (int offset = 16; offset; offset >>= 1)
-                    partial += sycl::permute_group_by_xor(sg, partial, offset);
+                    partial += strata_shfl_xor(sg, partial, offset);
                 if (lane == 0) sums[warp] = partial;
                 sycl::group_barrier(grp);
                 partial = lane < 8 ? sums[lane] : 0.0f;
                 for (int offset = 16; offset; offset >>= 1)
-                    partial += sycl::permute_group_by_xor(sg, partial, offset);
+                    partial += strata_shfl_xor(sg, partial, offset);
                 const float scale = sycl::rsqrt(partial * (1.0f / (float) ID) + eps);
                 if (tid >= n_rot && tid < ID) {
                     io[tid] = scale * x_tid * qi_gamma[tid];

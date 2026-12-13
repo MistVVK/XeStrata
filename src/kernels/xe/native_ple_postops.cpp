@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/native_ple_postops.cpp - the Xe port of Strata's src/kernels/cuda/native_ple_postops.cu: the PLE block after
@@ -8,6 +9,7 @@
 // CUDA's explicit round-to-nearest operations are plain operations here, since the library does not contract; the
 // fma with a zero addend (ggml SCALE's zero bias) stays an fma.  expf and sqrtf are the precise ones.
 #include "strata/kernels/native_ple_postops.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -33,7 +35,7 @@ constexpr int H = NG_HC, HISTORY = 9;
 constexpr int WARP = 32;
 
 inline float warp_sum(const sycl::sub_group& sg, float x) {
-    for (int offset = 16; offset; offset >>= 1) x += sycl::permute_group_by_xor(sg, x, offset);
+    for (int offset = 16; offset; offset >>= 1) x += strata_shfl_xor(sg, x, offset);
     return x;
 }
 

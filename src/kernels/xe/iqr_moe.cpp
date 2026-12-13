@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
 // src/kernels/xe/iqr_moe.cpp - model-agnostic grouped MoE SYCL kernels over IQR-V4 weights (written after radiance's
@@ -11,6 +12,7 @@
 //   - Deterministic router-weighted combine with residency-aware skip/fallback support
 
 #include "strata/kernels/iqr_moe.hpp"
+#include "xe_shuffle.hpp"
 
 #include "amd_wmma.hpp"
 #include "cuda_intrinsics.hpp"
@@ -337,7 +339,7 @@ inline float reduce16_rows(const sycl::sub_group& sg, int lane, const float (&a)
         for (int q = 0; q < 8; ++q) {
             const float keep = h4 ? a[q + 8] : a[q];
             const float send = h4 ? a[q] : a[q + 8];
-            b[q] = keep + sycl::permute_group_by_xor(sg, send, 16u);
+            b[q] = keep + strata_shfl_xor(sg, send, 16u);
         }
         const bool h3 = (lane & 8) != 0;
         float c[4];
@@ -345,7 +347,7 @@ inline float reduce16_rows(const sycl::sub_group& sg, int lane, const float (&a)
         for (int q = 0; q < 4; ++q) {
             const float keep = h3 ? b[q + 4] : b[q];
             const float send = h3 ? b[q] : b[q + 4];
-            c[q] = keep + sycl::permute_group_by_xor(sg, send, 8u);
+            c[q] = keep + strata_shfl_xor(sg, send, 8u);
         }
         const bool h2 = (lane & 4) != 0;
         float d[2];
@@ -353,13 +355,13 @@ inline float reduce16_rows(const sycl::sub_group& sg, int lane, const float (&a)
         for (int q = 0; q < 2; ++q) {
             const float keep = h2 ? c[q + 2] : c[q];
             const float send = h2 ? c[q] : c[q + 2];
-            d[q] = keep + sycl::permute_group_by_xor(sg, send, 4u);
+            d[q] = keep + strata_shfl_xor(sg, send, 4u);
         }
         const bool h1 = (lane & 2) != 0;
         const float keep = h1 ? d[1] : d[0];
         const float send = h1 ? d[0] : d[1];
-        float e = keep + sycl::permute_group_by_xor(sg, send, 2u);
-        e += sycl::permute_group_by_xor(sg, e, 1u);
+        float e = keep + strata_shfl_xor(sg, send, 2u);
+        e += strata_shfl_xor(sg, e, 1u);
         return e;
     } else {
         const bool h3 = (lane & 8) != 0;
@@ -368,7 +370,7 @@ inline float reduce16_rows(const sycl::sub_group& sg, int lane, const float (&a)
         for (int q = 0; q < 8; ++q) {
             const float keep = h3 ? a[q + 8] : a[q];
             const float send = h3 ? a[q] : a[q + 8];
-            b[q] = keep + sycl::permute_group_by_xor(sg, send, 8u);
+            b[q] = keep + strata_shfl_xor(sg, send, 8u);
         }
         const bool h2 = (lane & 4) != 0;
         float c[4];
@@ -376,7 +378,7 @@ inline float reduce16_rows(const sycl::sub_group& sg, int lane, const float (&a)
         for (int q = 0; q < 4; ++q) {
             const float keep = h2 ? b[q + 4] : b[q];
             const float send = h2 ? b[q] : b[q + 4];
-            c[q] = keep + sycl::permute_group_by_xor(sg, send, 4u);
+            c[q] = keep + strata_shfl_xor(sg, send, 4u);
         }
         const bool h1 = (lane & 2) != 0;
         float d[2];
@@ -384,12 +386,12 @@ inline float reduce16_rows(const sycl::sub_group& sg, int lane, const float (&a)
         for (int q = 0; q < 2; ++q) {
             const float keep = h1 ? c[q + 2] : c[q];
             const float send = h1 ? c[q] : c[q + 2];
-            d[q] = keep + sycl::permute_group_by_xor(sg, send, 2u);
+            d[q] = keep + strata_shfl_xor(sg, send, 2u);
         }
         const bool h0 = (lane & 1) != 0;
         const float keep = h0 ? d[1] : d[0];
         const float send = h0 ? d[0] : d[1];
-        return keep + sycl::permute_group_by_xor(sg, send, 1u);
+        return keep + strata_shfl_xor(sg, send, 1u);
     }
 }
 

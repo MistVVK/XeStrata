@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
 // src/kernels/xe/sampler.cpp - the Xe port of Strata's src/kernels/cuda/sampler.cu: the sampler chain in llama.cpp's order
@@ -9,6 +10,7 @@
 // The (value, index) argmax reductions are xor butterflies.  Their comparison is a total order (larger value, then
 // smaller index), and lane 0 of a butterfly combines the same lanes in the same order as CUDA's shuffle-down tree.
 #include "strata/kernels/sampler.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/coupled_draft.hpp"
@@ -123,8 +125,8 @@ inline float apply_penalties(float logit, int count, const SamplerParams& p) {
 
 inline void argmax_step(const sycl::sub_group& sg, float& bv, int& best) {
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = sycl::permute_group_by_xor(sg, bv, off);
-        const int oi = sycl::permute_group_by_xor(sg, best, off);
+        const float ov = strata_shfl_xor(sg, bv, off);
+        const int oi = strata_shfl_xor(sg, best, off);
         if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
     }
 }
@@ -419,8 +421,8 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
             bi = tid;
         }
         for (int off = WARP / 2; off > 0; off >>= 1) {   // the same total order as argmax_step: larger value, then lower index
-            const D ov = sycl::permute_group_by_xor(sg, best, off);
-            const int oi = sycl::permute_group_by_xor(sg, bi, off);
+            const D ov = strata_shfl_xor(sg, best, off);
+            const int oi = strata_shfl_xor(sg, bi, off);
             if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
         }
         if (tid == 0 && bi < nb) { pick = sel_ids[bi]; selected = bi; }

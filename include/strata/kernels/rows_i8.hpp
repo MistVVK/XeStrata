@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // include/strata/kernels/rows_i8.hpp - the W8A8 products' int8 rows: a row of values rotated by Sylvester's Hadamard
@@ -7,6 +8,7 @@
 #pragma once
 
 #include "strata/core/runtime.hpp"
+#include "strata/kernels/xe_shuffle.hpp"
 #include "strata/kernels/q8_act.hpp"
 
 #include <sycl/sycl.hpp>
@@ -122,7 +124,7 @@ template<class Op, int W, int G = 4> struct RowsI8Of {
 #pragma unroll
                     for (int j = 0; j < V; ++j) {
                         if ((j & done) != 0 || (j & m) != 0) continue;
-                        sq[j] = m != 0 ? sq[j] + sq[j + m] : sq[j] + sycl::permute_group_by_xor(sg, sq[j], lane_mask(b));
+                        sq[j] = m != 0 ? sq[j] + sq[j + m] : sq[j] + strata_shfl_xor(sg, sq[j], lane_mask(b));
                     }
                     done |= m;
                 }
@@ -164,7 +166,7 @@ template<class Op, int W, int G = 4> struct RowsI8Of {
                                 v[c][j + m] = a - e;
                             }
                         } else {
-                            const float o = sycl::permute_group_by_xor(sg, v[c][j], l);
+                            const float o = strata_shfl_xor(sg, v[c][j], l);
                             v[c][j] = (lane & l) != 0 ? o - v[c][j] : v[c][j] + o;
                         }
                     }

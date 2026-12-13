@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -9,6 +10,7 @@
 // Warp sums are xor butterflies.  Lane 0 of a butterfly adds the same partial sums in the same order as CUDA's
 // shuffle-down tree.
 #include "strata/kernels/bf16_gemv.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -54,7 +56,7 @@ sycl::queue& queue_for(void* stream) {
 template<int SG>
 inline float sg_sum(const sycl::sub_group& sg, float v) {
 #pragma unroll
-    for (int off = SG / 2; off > 0; off >>= 1) v += sycl::permute_group_by_xor(sg, v, off);
+    for (int off = SG / 2; off > 0; off >>= 1) v += strata_shfl_xor(sg, v, off);
     return v;
 }
 

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/dflash2.cpp - see include/strata/kernels/dflash2.hpp.  Written for XeStrata's SYCL runtime (the
@@ -8,6 +9,7 @@
 // (block * 2 + half) takes 16 values.  The fp16 block scales follow in the same tile order.
 #define STRATA_DEVICE_ARCH_TAG_TU xe_dflash2
 #include "strata/kernels/dflash2.hpp"
+#include "xe_shuffle.hpp"
 
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
@@ -51,8 +53,8 @@ core::TimedCache<sycl::device, int, bool> g_gemm_warmed;
 sycl::queue& Q(void* stream) { return core::Runtime::get().stream(stream); }
 
 inline float bf16f(uint16_t h) { return sycl::bit_cast<float>((uint32_t) h << 16); }
-inline float xorf(const sycl::sub_group& sg, float v, int o) { return sycl::permute_group_by_xor(sg, v, (unsigned) o); }
-inline int xori(const sycl::sub_group& sg, int v, int o) { return sycl::permute_group_by_xor(sg, v, (unsigned) o); }
+inline float xorf(const sycl::sub_group& sg, float v, int o) { return strata_shfl_xor(sg, v, (unsigned) o); }
+inline int xori(const sycl::sub_group& sg, int v, int o) { return strata_shfl_xor(sg, v, (unsigned) o); }
 
 // one 32-value block of one row to the planar activation layout (a sub-group: lane = element)
 inline void quant_block(const sycl::sub_group& sg, float v, int blk, int col, int K, int8_t* xq, float* xd) {

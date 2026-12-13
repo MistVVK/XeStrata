@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/router.cpp - the Xe ports of Strata's src/kernels/cuda/router_top10.cu (the reference-faithful router) and
@@ -8,6 +9,7 @@
 // native_router follows ggml-cuda's topk-moe at llama.cpp 3cf03257; MIT License, Copyright (c) 2023-2026 The ggml
 // authors, see third_party/main/ggml/LICENSE.  CUDA compiled it with --use_fast_math; here exp is the precise function.
 #include "strata/kernels/router_top10.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/runtime.hpp"
 #include "device_caps.hpp"
@@ -67,13 +69,13 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
         for (int i = 0; i < NPL; ++i) values[i] = full || lane + i * 32 < n_expert ? logits[lane + i * 32] : -INFINITY;
         float maximum = -INFINITY;
         for (int i = 0; i < NPL; ++i) maximum = sycl::max(maximum, values[i]);
-        for (int mask = 16; mask; mask >>= 1) maximum = sycl::fmax(maximum, sycl::permute_group_by_xor(sg, maximum, mask));
+        for (int mask = 16; mask; mask >>= 1) maximum = sycl::fmax(maximum, strata_shfl_xor(sg, maximum, mask));
         float sum = 0.0f;
         for (int i = 0; i < NPL; ++i) {
             values[i] = (full || lane + i * 32 < n_expert) ? sycl::native::exp(values[i] - maximum) : 0.0f;
             sum += values[i];
         }
-        for (int mask = 16; mask; mask >>= 1) sum += sycl::permute_group_by_xor(sg, sum, mask);
+        for (int mask = 16; mask; mask >>= 1) sum += strata_shfl_xor(sg, sum, mask);
         const float reciprocal = 1.0f / sum;
         for (int i = 0; i < NPL; ++i) {
             values[i] *= reciprocal;
@@ -93,7 +95,7 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
                 if (((picked >> i) & 1u) == 0 && values[i] > best) { best = values[i]; expert = lane + i * 32; }
             }
             for (int mask = 16; mask; mask >>= 1)
-                better(best, expert, sycl::permute_group_by_xor(sg, best, mask), sycl::permute_group_by_xor(sg, expert, mask));
+                better(best, expert, strata_shfl_xor(sg, best, mask), strata_shfl_xor(sg, expert, mask));
             if ((expert & 31) == lane) {
                 picked |= 1u << (expert / 32);
                 // Deliberately accumulate by WINNING EXPERT lane, not output rank.
@@ -105,7 +107,7 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
                 my_id = expert;
             }
         }
-        for (int mask = 16; mask; mask >>= 1) selected_sum += sycl::permute_group_by_xor(sg, selected_sum, mask);
+        for (int mask = 16; mask; mask >>= 1) selected_sum += strata_shfl_xor(sg, selected_sum, mask);
         selected_sum = sycl::max(selected_sum, 6.103515625e-5f);
         const float mult = norm ? (scale / selected_sum) : scale;
         if (ced_dyn) {
@@ -312,7 +314,7 @@ void route_prior_launch(sycl::queue& q, const float* logits, const int32_t* res_
             for (int r = 0; r < 10; ++r) picked |= idl[r] == e;
             if (!picked && res_layer[e] >= 0) cand |= 1 << i;
         }
-        for (int m = 16; m; m >>= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, m));
+        for (int m = 16; m; m >>= 1) mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, m));
         float z = 0.0f;
         for (int i = 0; i < NPL; ++i) z += sycl::native::exp(l[i] - mx);
         z = sycl::reduce_over_group(sg, z, sycl::plus<float>());
@@ -327,8 +329,8 @@ void route_prior_launch(sycl::queue& q, const float* logits, const int32_t* res_
             for (int i = 0; i < NPL; ++i)
                 if (((cand >> i) & 1) != 0 && l[i] > best) { best = l[i]; be = lane + 32 * i; }
             for (int m = 16; m; m >>= 1) {
-                const float ob = sycl::permute_group_by_xor(sg, best, m);
-                const int oe = sycl::permute_group_by_xor(sg, be, m);
+                const float ob = strata_shfl_xor(sg, best, m);
+                const int oe = strata_shfl_xor(sg, be, m);
                 if (ob > best || (ob == best && oe < be)) { best = ob; be = oe; }
             }
             // the next non-resident one up has a larger logit and the next resident candidate a smaller one: stop
@@ -417,8 +419,8 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
                         if (!used) { best = f; bl = l[f]; }
                     }
                     for (int o = WARP / 2; o > 0; o >>= 1) {   // the greatest logit, the smallest index on a tie
-                        const float ob = sycl::permute_group_by_xor(sg, bl, o);
-                        const int oi = sycl::permute_group_by_xor(sg, best, o);
+                        const float ob = strata_shfl_xor(sg, bl, o);
+                        const int oi = strata_shfl_xor(sg, best, o);
                         if (oi >= 0 && (best < 0 || ob > bl || (ob == bl && oi < best))) { bl = ob; best = oi; }
                     }
                     if (best >= 0 && l[e] - bl <= margin) { id[r] = best; ++swaps; }

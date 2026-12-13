@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/prefill/kernels.cpp - see include/strata/prefill/kernels.hpp.  The Xe port of Strata's src/prefill/kernels.cu: work
@@ -6,6 +7,7 @@
 // is linearised the way CUDA numbers its threads (x fastest).  __expf, rsqrtf, powf, cosf, sinf and log1pf are the
 // precise SYCL functions.
 #include "strata/prefill/kernels.hpp"
+#include "strata/kernels/xe_shuffle.hpp"
 #include "gdn_chunk.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/bf16_to_f16.hpp"
@@ -58,7 +60,7 @@ constexpr int WARP = 32;
 sycl::queue& Q(void* stream) { return core::Runtime::get().stream(stream); }
 
 inline float warp_sum(const sycl::sub_group& sg, float v) {
-    for (int o = 16; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += strata_shfl_xor(sg, v, o);
     return v;
 }
 inline uint16_t bf(float f) {
@@ -665,12 +667,12 @@ void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t 
                 if (steer && mode == 0) dot = sycl::fma(xv, dir[d], dot);
             }
             if (steer && mode == 0) {   // cvec_apply's two-level sum
-                for (int o = 16; o > 0; o >>= 1) dot += sycl::permute_group_by_xor(sg, dot, o);
+                for (int o = 16; o > 0; o >>= 1) dot += strata_shfl_xor(sg, dot, o);
                 if ((tid & 31) == 0) part[tid >> 5] = dot;
                 sycl::group_barrier(it.get_group());
                 if (tid < 32) {
                     float p = tid < 256 / 32 ? part[tid] : 0.0f;
-                    for (int o = 16; o > 0; o >>= 1) p += sycl::permute_group_by_xor(sg, p, o);
+                    for (int o = 16; o > 0; o >>= 1) p += strata_shfl_xor(sg, p, o);
                     if (tid == 0) part[0] = p;
                 }
                 sycl::group_barrier(it.get_group());

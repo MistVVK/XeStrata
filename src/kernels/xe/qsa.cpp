@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/qsa.cpp - the Xe port of Strata's src/kernels/cuda/qsa.cu: the QSA cache's FP16 append and gather and
@@ -6,6 +7,7 @@
 // output gate are the native kernels' (native_qsa_indexer.hpp, qsa_select.hpp, native_qsa.hpp).  A warp is a sub-group
 // of 32.  The CUDA entry points exited on a bad argument; these throw core::DeviceError.
 #include "strata/kernels/qsa.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_qsa
 #include "strata/kernels/device_arch_tag.hpp"
@@ -207,12 +209,12 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
 
             float mx = -FLT_MAX;
             for (long long j = d; j < n_ids; j += bdim) mx = sycl::fmax(mx, w(j));
-            for (int o = 16; o > 0; o >>= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, o));
+            for (int o = 16; o > 0; o >>= 1) mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, o));
             if (lane == 0) red(wid) = mx;
             sycl::group_barrier(g);
             if (wid == 0) {
                 mx = (lane < nwarp) ? red(lane) : -FLT_MAX;
-                for (int o = 16; o > 0; o >>= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, o));
+                for (int o = 16; o > 0; o >>= 1) mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, o));
                 if (lane == 0) red(0) = mx;
             }
             sycl::group_barrier(g);
@@ -225,12 +227,12 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
                 w(j) = ex;
                 sum += ex;
             }
-            for (int o = 16; o > 0; o >>= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+            for (int o = 16; o > 0; o >>= 1) sum += strata_shfl_xor(sg, sum, o);
             if (lane == 0) red(wid) = sum;
             sycl::group_barrier(g);
             if (wid == 0) {
                 sum = (lane < nwarp) ? red(lane) : 0.0f;
-                for (int o = 16; o > 0; o >>= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                for (int o = 16; o > 0; o >>= 1) sum += strata_shfl_xor(sg, sum, o);
                 if (lane == 0) red(0) = 1.0f / sum;
             }
             sycl::group_barrier(g);

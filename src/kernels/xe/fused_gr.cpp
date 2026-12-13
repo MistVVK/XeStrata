@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/fused_gr.cpp - the Xe port of Strata's src/kernels/cuda/fused_gr.cu (see the header): the gated residual read
@@ -7,6 +8,7 @@
 // Work-group shapes and reduction orders are the CUDA kernels'; a warp is a sub-group of 32.  CUDA's __expf and
 // rsqrtf become the precise exp and SYCL's rsqrt; explicit fmaf calls stay fused.
 #include "strata/kernels/fused_gr.hpp"
+#include "xe_shuffle.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/matrix_report.hpp"
@@ -62,7 +64,7 @@ sycl::queue& queue_for(void* stream) {
 template <int SG>
 inline float sg_sum(const sycl::sub_group& sg, float v) {
 #pragma unroll
-    for (int o = SG / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+    for (int o = SG / 2; o > 0; o >>= 1) v += strata_shfl_xor(sg, v, o);
     return v;
 }
 inline float warp_sum(const sycl::sub_group& sg, float v) {
@@ -103,7 +105,7 @@ inline float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p)
     return (dot4_q8(q.x(), x0) + dot4_q8(q.y(), x1)) + (dot4_q8(q.z(), x2) + dot4_q8(q.w(), x3));
 }
 [[maybe_unused]] inline float half_warp_sum(const sycl::sub_group& sg, float v) {
-    for (int o = 8; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+    for (int o = 8; o > 0; o >>= 1) v += strata_shfl_xor(sg, v, o);
     return v;
 }
 inline uint4 load_u4(const uint16_t* p, size_t chunk) { return reinterpret_cast<const uint4*>(p)[chunk]; }
@@ -368,7 +370,7 @@ struct GrUpQ8Kernel {
                     if constexpr (SG == 32) {
                         const float x = lo_f[b * 32 + lane];
                         float am = sycl::fabs(x);
-                        for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, o));
+                        for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
                         const float d = am / 127.0f;
                         const float id = d > 0.0f ? 1.0f / d : 0.0f;
                         int qv = d > 0.0f ? (int) sycl::rint(x * id) : 0;
@@ -384,7 +386,7 @@ struct GrUpQ8Kernel {
                         const float x0 = lo_f[b * 32 + lane * 2];
                         const float x1 = lo_f[b * 32 + lane * 2 + 1];
                         float am = sycl::fmax(sycl::fabs(x0), sycl::fabs(x1));
-                        for (int o = 8; o > 0; o >>= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, o));
+                        for (int o = 8; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
                         const float d = am / 127.0f;
                         const float id = d > 0.0f ? 1.0f / d : 0.0f;
                         int qv0 = d > 0.0f ? (int) sycl::rint(x0 * id) : 0;
@@ -796,7 +798,7 @@ struct GrReadQ8DownKernel {
                     if constexpr (SG == 32) {
                         const float x = xs_f[b * 32 + lane];
                         float am = sycl::fabs(x);
-                        for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, o));
+                        for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
                         const float d = am / 127.0f;
                         const float id = d > 0.0f ? 1.0f / d : 0.0f;
                         int qv = d > 0.0f ? (int) sycl::rint(x * id) : 0;
@@ -812,7 +814,7 @@ struct GrReadQ8DownKernel {
                         const float x0 = xs_f[b * 32 + lane * 2];
                         const float x1 = xs_f[b * 32 + lane * 2 + 1];
                         float am = sycl::fmax(sycl::fabs(x0), sycl::fabs(x1));
-                        for (int o = 8; o > 0; o >>= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, o));
+                        for (int o = 8; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
                         const float d = am / 127.0f;
                         const float id = d > 0.0f ? 1.0f / d : 0.0f;
                         int qv0 = d > 0.0f ? (int) sycl::rint(x0 * id) : 0;
@@ -1144,7 +1146,7 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
                     const float p2 = dot(w[p][2], k, j + 16);
                     const float p3 = dot(w[p][3], k, j + 24);
                     float s = (p0 + p2) + (p1 + p3);
-                    for (int o = 4; o > 0; o >>= 1) s += sycl::permute_group_by_xor(sg, s, o);
+                    for (int o = 4; o > 0; o >>= 1) s += strata_shfl_xor(sg, s, o);
                     if (j == k) mine = s;
                 }
                 if (j < T) {
@@ -2943,9 +2945,9 @@ struct HcWriteXe1Args {
 };
 
 [[maybe_unused]] inline float sg_sum8(const sycl::sub_group& sg, float v) {
-    v += sycl::permute_group_by_xor(sg, v, 4);
-    v += sycl::permute_group_by_xor(sg, v, 2);
-    v += sycl::permute_group_by_xor(sg, v, 1);
+    v += strata_shfl_xor(sg, v, 4);
+    v += strata_shfl_xor(sg, v, 2);
+    v += strata_shfl_xor(sg, v, 1);
     return v;
 }
 

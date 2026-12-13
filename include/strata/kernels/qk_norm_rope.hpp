@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // include/strata/kernels/qk_norm_rope.hpp - the one kernel that RMS-norms the heads of q and k and rotates them
@@ -18,6 +19,7 @@
 #pragma once
 
 #include "strata/kernels/f16_gpu.hpp"
+#include "strata/kernels/xe_shuffle.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
@@ -665,7 +667,7 @@ inline void rope_sub_group_neox(const sycl::sub_group& sg, int lane, float (&y)[
 #pragma unroll
     for (int k = 0; k < VPL; ++k) {
         const float self = y[k];
-        const float partner = sycl::permute_group_by_xor(sg, self, (size_t) PARTNER_XOR);
+        const float partner = strata_shfl_xor(sg, self, (size_t) PARTNER_XOR);
         const int d = d0 + k;
         if (d < 2 * HALF) {
             const bool first = d < HALF;
