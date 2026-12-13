@@ -5240,41 +5240,54 @@ int main(int argc, char** argv) {
                                              : 4 * hd;
                         const uint64_t kv_host =
                             (uint64_t) layers * (uint64_t) o.max_context * (uint64_t) g.n_head_kv * cell_per_head;
-                        const uint64_t need = all_experts_bytes + (8ull << 30) + kv_host + (1ull << 30);
-                        const auto avail = strata::core::available_host_bytes();
-                        if (avail && *avail >= need) {
-                            // Keep 32768 resident KV cells/layer when VRAM has comfortable headroom for graphs; on
-                            // tight GPUs where all MoE experts barely fit, step down to qsa_kv_resident_min() (20480)
-                            // so verify graphs and drafter scratch fit without OOM or eager fallback.
-                            int chosen_rc = 32768;
-                            size_t live_free = 0, live_total = 0;
-                            const uint64_t avail_vram_now =
-                                strata::gpu::mem_info(&live_free, &live_total) ? (uint64_t) live_free
-                                : (free_b > fixed_used ? (free_b - fixed_used) : 0ull);
-                            const uint64_t graph_headroom = 512ull << 20;
-                            const uint64_t other_need =
-                                all_experts_bytes + base_res + pf_est + draft_est + graph_headroom;
-                            const int min_rc = (int) strata::core::qsa_kv_resident_min();
-                            for (int cand : {32768, min_rc}) {
-                                strata::core::qsa_set_kv_resident(cand);
-                                const uint64_t sess_c =
-                                    strata::core::session_bytes(g, o.max_context, K, 0, hi0);
-                                chosen_rc = cand;
-                                if (avail_vram_now >= other_need + sess_c) break;
-                            }
-                            o.kv_resident = chosen_rc;
-                            std::fprintf(stderr,
-                                         "xestrata generate: --kv-resident auto: %lld resident cells/layer at "
-                                         "--max-context %lld (%.2f GiB host K/V copy, %.1f GiB RAM available; "
-                                         "--kv-resident off keeps all K/V in VRAM)\n",
-                                         (long long) o.kv_resident, (long long) o.max_context,
-                                         (double) kv_host / 1073741824.0, (double) *avail / 1073741824.0);
-                        } else {
+                        size_t live_free = 0, live_total = 0;
+                        const uint64_t avail_vram_now =
+                            strata::gpu::mem_info(&live_free, &live_total) ? (uint64_t) live_free
+                            : (free_b > fixed_used ? (free_b - fixed_used) : 0ull);
+                        const uint64_t graph_headroom = 512ull << 20;
+                        const uint64_t other_need =
+                            all_experts_bytes + base_res + pf_est + draft_est + graph_headroom;
+                        // Keep all KV in VRAM when it fits alongside all experts, prefill/draft scratch, graphs, and
+                        // >= 1 GiB spare headroom (avoids host KV copy and per-round kv-resolve overhead).
+                        strata::core::qsa_set_kv_resident(0);
+                        const uint64_t sess_full = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+                        if (avail_vram_now >= other_need + sess_full + (1ull << 30)) {
                             o.kv_resident = 0;
                             std::fprintf(stderr,
-                                         "xestrata generate: --kv-resident auto: off (experts + K/V host copy need "
-                                         "%.1f GiB of RAM, %.1f GiB available)\n",
-                                         (double) need / 1073741824.0, avail ? (double) *avail / 1073741824.0 : 0.0);
+                                         "xestrata generate: --kv-resident auto: off (all %lld cells fit in VRAM, "
+                                         "%.1f GiB spare)\n",
+                                         (long long) o.max_context,
+                                         (double) (avail_vram_now - other_need - sess_full) / 1073741824.0);
+                        } else {
+                            const uint64_t need = all_experts_bytes + (8ull << 30) + kv_host + (1ull << 30);
+                            const auto avail = strata::core::available_host_bytes();
+                            if (avail && *avail >= need) {
+                                // Pick the largest resident KV cache that leaves comfortable headroom for graphs; on
+                                // tight GPUs step down to qsa_kv_resident_min() (20480) so verify graphs fit cleanly.
+                                const int min_rc = (int) strata::core::qsa_kv_resident_min();
+                                int chosen_rc = min_rc;
+                                for (int cand : {32768, min_rc}) {
+                                    if (cand >= o.max_context) continue;
+                                    strata::core::qsa_set_kv_resident(cand);
+                                    const uint64_t sess_c =
+                                        strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+                                    chosen_rc = cand;
+                                    if (avail_vram_now >= other_need + sess_c) break;
+                                }
+                                o.kv_resident = chosen_rc;
+                                std::fprintf(stderr,
+                                             "xestrata generate: --kv-resident auto: %lld resident cells/layer at "
+                                             "--max-context %lld (%.2f GiB host K/V copy, %.1f GiB RAM available; "
+                                             "--kv-resident off keeps all K/V in VRAM)\n",
+                                             (long long) o.kv_resident, (long long) o.max_context,
+                                             (double) kv_host / 1073741824.0, (double) *avail / 1073741824.0);
+                            } else {
+                                o.kv_resident = 0;
+                                std::fprintf(stderr,
+                                             "xestrata generate: --kv-resident auto: off (experts + K/V host copy need "
+                                             "%.1f GiB of RAM, %.1f GiB available)\n",
+                                             (double) need / 1073741824.0, avail ? (double) *avail / 1073741824.0 : 0.0);
+                            }
                         }
                     }
                 }
