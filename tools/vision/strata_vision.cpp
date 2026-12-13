@@ -197,8 +197,10 @@ struct SynthGgufWriter {
     }
 };
 
-std::vector<uint8_t> build_synth_mmproj_gguf(int64_t proj_dim) {
-    constexpr int64_t kPatch = 16, kMerge = 2, kEmbd = 64, kFfn = 128, kLayers = 2, kHeads = 4, kPosN = 6;
+std::vector<uint8_t> build_synth_mmproj_gguf(int64_t proj_dim, int64_t embd = 64, int64_t ffn = 128,
+                                             int64_t layers = 2, int64_t heads = 4) {
+    constexpr int64_t kPatch = 16, kMerge = 2, kPosN = 6;
+    const int64_t kEmbd = embd, kFfn = ffn, kLayers = layers, kHeads = heads;
     uint32_t rng_state = 1u;
     auto rnd = [&](size_t n, float scale, float offset) {
         std::vector<float> v(n);
@@ -421,12 +423,97 @@ int run_selftest(bool gpu, int threads) {
     return 0;
 }
 
+int run_bench(bool gpu, int threads) {
+    // Representative ViT workload (256x256 -> 256 patches / 64 merged tokens, E=512, F=2048, 6 layers) large enough to
+    // expose real CPU (AVX2/AVX-512) vs iGPU compute throughput while completing in ~1 s.
+    constexpr int64_t kEmbd = 512, kFfn = 2048, kLayers = 6, kHeads = 8, kProj = 512, kSide = 256;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() / ("xestrata-vision-bench-" + std::to_string(stamp) + ".gguf");
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } cleanup{tmp_path};
+
+    const std::vector<uint8_t> bytes = build_synth_mmproj_gguf(kProj, kEmbd, kFfn, kLayers, kHeads);
+    {
+        std::FILE* f = std::fopen(tmp_path.string().c_str(), "wb");
+        if (f == nullptr) {
+            std::fprintf(stderr, "xestrata-vision bench: cannot create %s\n", tmp_path.string().c_str());
+            return 1;
+        }
+        const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        std::fclose(f);
+        if (!ok) {
+            std::fprintf(stderr, "xestrata-vision bench: short write to %s\n", tmp_path.string().c_str());
+            return 1;
+        }
+    }
+
+    struct GemmDone {
+        bool on = false;
+        ~GemmDone() {
+            if (on) strata::prefill::Gemm::finish();
+        }
+    } gemm_done;
+    void* stream = nullptr;
+    if (gpu) {
+        stream = strata::core::Runtime::get().create_stream();
+        strata::prefill::Gemm::prepare();
+        strata::prefill::Gemm::settle();
+        gemm_done.on = true;
+    }
+    strata::core::Vision vision;
+    std::string err;
+    if (!(gpu ? vision.open(tmp_path.string(), stream, err) : vision.open_cpu(tmp_path.string(), threads, err))) {
+        std::fprintf(stderr, "xestrata-vision bench: load failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<float> rgb((size_t) (3 * kSide * kSide));
+    for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = -1.0f + 2.0f * (float) (i % 97u) / 96.0f;
+
+    strata::core::VisionOut out;
+    try {
+        out = vision.encode(rgb.data(), kSide, kSide);  // warm-up
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata-vision bench: warm-up failed: %s\n", e.what());
+        return 1;
+    }
+    if (out.rows <= 0 || out.dim != kProj || out.main.size() != (size_t) (out.rows * out.dim)) {
+        std::fprintf(stderr, "xestrata-vision bench: bad output shape (%lld x %lld)\n",
+                     (long long) out.rows, (long long) out.dim);
+        return 1;
+    }
+    constexpr int kReps = 3;
+    std::vector<double> times;
+    times.reserve(kReps);
+    for (int r = 0; r < kReps; ++r) {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            out = vision.encode(rgb.data(), kSide, kSide);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "xestrata-vision bench: encode failed: %s\n", e.what());
+            return 1;
+        }
+        times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::sort(times.begin(), times.end());
+    const double med_ms = times[times.size() / 2];
+    std::printf("VISION_BENCH device=%s ms=%.3f tokens=%lld dim=%lld\n", gpu ? "gpu" : "cpu", med_ms,
+                (long long) out.rows, (long long) out.dim);
+    std::fflush(stdout);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string mmproj, model, gpu_pci;
     int64_t max_tokens = 0, min_tokens = 0;
-    bool gpu = false, selftest = false;
+    bool gpu = false, selftest = false, bench = false;
     int threads = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -445,14 +532,15 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens") max_tokens = std::strtoll(next().c_str(), nullptr, 10);
         else if (a == "--min-tokens") min_tokens = std::strtoll(next().c_str(), nullptr, 10);
         else if (a == "--selftest") selftest = true;
+        else if (a == "--bench") bench = true;
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
         }
     }
-    if (!selftest && mmproj.empty()) {
+    if (!selftest && !bench && mmproj.empty()) {
         std::fprintf(stderr, "usage: xestrata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] "
-                             "[--gpu-pci ADDR] [--threads N] [--max-tokens N] [--min-tokens N] | --selftest\n");
+                             "[--gpu-pci ADDR] [--threads N] [--max-tokens N] [--min-tokens N] | --selftest | --bench\n");
         return 2;
     }
     // on the CPU without --threads: one per core (hardware threads over two, as mtmd's reader took them)
@@ -476,6 +564,7 @@ int main(int argc, char** argv) {
 #endif
     }
     if (selftest) return run_selftest(gpu, threads);
+    if (bench) return run_bench(gpu, threads);
 
     // the products' library loaded on a thread of its own while the encoder opens (as the image engine starts), and not
     // still loading when the process ends (the GPU's; the CPU opens no device)

@@ -10458,6 +10458,85 @@ def warn_vision_vram(vision: str, max_tokens: int, detail: str | None, gpu: dict
              "the CPU reader if VRAM is short)")
 
 
+def vision_igpu_faster(cpu_ms: float, igpu_ms: float) -> bool:
+    """Adopt an integrated GPU for the picture reader when it beats the CPU encoder by at least 5%."""
+    return cpu_ms > 0.0 and igpu_ms > 0.0 and igpu_ms <= cpu_ms * 0.95
+
+
+def _parse_vision_bench_ms(output: str) -> float | None:
+    m = re.search(r"VISION_BENCH\b.*\bms=([0-9]+(?:\.[0-9]+)?)", output)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    return val if val > 0.0 else None
+
+
+def probe_vision_igpu(eng: Path, lib_dirs: list[str], igpu: dict,
+                      threads: int | None = None) -> tuple[bool, float | None, float | None]:
+    """Benchmark xestrata-vision on CPU vs an unused integrated GPU (`--bench`); falls back to CPU on any error."""
+    exe = eng / VISION_EXE
+    if not exe.is_file() or not igpu.get("pci"):
+        return False, None, None
+    env = os.environ.copy()
+    if lib_dirs:
+        key = "PATH" if WIN else "LD_LIBRARY_PATH"
+        sep = ";" if WIN else ":"
+        existing = env.get(key, "")
+        env[key] = sep.join([*lib_dirs, existing]) if existing else sep.join(lib_dirs)
+    th = threads if threads is not None else vision_threads()
+
+    def run_arm(extra: list[str]) -> float | None:
+        try:
+            r = subprocess.run([str(exe), "--bench", *extra], capture_output=True, text=True,
+                               env=env, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode != 0:
+            return None
+        return _parse_vision_bench_ms(r.stdout)
+
+    cpu_ms = run_arm(["--threads", str(th)])
+    if cpu_ms is None:
+        return False, None, None
+    igpu_ms = run_arm(["--gpu", "--gpu-pci", str(igpu["pci"])])
+    if igpu_ms is None:
+        return False, cpu_ms, None
+    return vision_igpu_faster(cpu_ms, igpu_ms), cpu_ms, igpu_ms
+
+
+def resolve_vision_igpu(eng: Path, lib_dirs: list[str], vision: str, asked_vision: str | None,
+                        gpu: dict, candidates: list[dict] | None = None) -> tuple[str, dict]:
+    """When auto-selection chose CPU for vision on a <24 GB discrete GPU, benchmark any unused integrated GPU
+    against the CPU encoder and offload vision to the iGPU only if it is measurably faster (>= 5%)."""
+    if vision != "cpu" or asked_vision not in (None, "yes"):
+        return vision, gpu
+    raw_mode = (envvars.get("VISION_IGPU") or "auto").strip().lower()
+    if raw_mode in ("0", "off", "false", "no"):
+        return vision, gpu
+    pool = candidates if candidates is not None else gpus()
+    main_pci = (gpu.get("pci") or "").lower()
+    igpu = next((x for x in pool
+                 if x.get("integrated") and x.get("pci") and x["pci"].lower() != main_pci
+                 and gpu_problem(x) is None), None)
+    if igpu is None:
+        return vision, gpu
+    if raw_mode in ("1", "on", "true", "yes", "force"):
+        ok(f"images: using integrated GPU ({igpu['name']}) for picture reader (XESTRATA_VISION_IGPU=1)")
+        return "gpu", igpu
+    faster, cpu_ms, igpu_ms = probe_vision_igpu(eng, lib_dirs, igpu)
+    if faster and cpu_ms is not None and igpu_ms is not None:
+        ok(f"images: integrated GPU ({igpu['name']}) beat CPU in vision benchmark "
+           f"({igpu_ms:.1f} ms vs {cpu_ms:.1f} ms): using iGPU for picture reader")
+        return "gpu", igpu
+    if cpu_ms is not None and igpu_ms is not None:
+        ok(f"images: CPU beat integrated GPU ({igpu['name']}) in vision benchmark "
+           f"({cpu_ms:.1f} ms vs {igpu_ms:.1f} ms): keeping picture reader on CPU")
+    return vision, gpu
+
+
 def build_vision_config(eng: Path, mmproj: Path, model_path: Path, vision: str, gpu: dict,
                         budget: dict[str, Any]) -> dict[str, Any]:
     """Build the config's "vision" section with concrete max_tokens/min_tokens (and detail when a preset applies)."""
@@ -12100,7 +12179,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     replicas_config(a, cfg)
     if vision != "none" and mmproj is not None:   # as Qwen3.8-Flash-Next's (setup's main path)
         assert vis_budget is not None
-        cfg["vision"] = build_vision_config(eng, mmproj, gguf, vision, gpu, vis_budget)
+        vis_mode, vis_gpu = resolve_vision_igpu(eng, lib_dirs, vision, a.vision, gpu, found)
+        cfg["vision"] = build_vision_config(eng, mmproj, gguf, vis_mode, vis_gpu, vis_budget)
     else:
         if a.vision_tokens is not None:
             warn("--vision-tokens: images are off for this model, so it is not used")
@@ -13084,7 +13164,8 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
                 args += ["--vision-max-tokens", str(vis_budget["max_tokens"])]
             if vis_budget.get("min_tokens") is not None:
                 args += ["--vision-min-tokens", str(vis_budget["min_tokens"])]
-        cfg["vision"] = build_vision_config(eng, mmproj, native, vision, gpu, vis_budget)
+        vis_mode, vis_gpu = resolve_vision_igpu(eng, lib_dirs, vision, a.vision, gpu)
+        cfg["vision"] = build_vision_config(eng, mmproj, native, vis_mode, vis_gpu, vis_budget)
     else:
         if getattr(a, "vision_tokens", None) is not None:
             warn("--vision-tokens: images are off for this model, so it is not used")
@@ -13235,7 +13316,8 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         cfg["open_browser"] = a.browser
     if vision != "none" and mmproj.exists():
         assert vis_budget is not None
-        cfg["vision"] = build_vision_config(eng, mmproj, native_path, vision, gpu, vis_budget)
+        vis_mode, vis_gpu = resolve_vision_igpu(eng, lib_dirs, vision, a.vision, gpu, found)
+        cfg["vision"] = build_vision_config(eng, mmproj, native_path, vis_mode, vis_gpu, vis_budget)
     if a.images:
         got = setup_images(a, gpu, Path(a.models_dir), eng, d["ram_gb"])
         cfg["images"], cfg["image_models"] = got if got is not None else (None, None)
@@ -14584,7 +14666,8 @@ def main() -> int:
             say("  " + line)
     if vision != "none":
         assert vis_budget is not None
-        cfg["vision"] = build_vision_config(eng, mmproj, shards[0], vision, gpu, vis_budget)
+        vis_mode, vis_gpu = resolve_vision_igpu(eng, lib_dirs, vision, a.vision, gpu, found)
+        cfg["vision"] = build_vision_config(eng, mmproj, shards[0], vis_mode, vis_gpu, vis_budget)
     else:
         if a.vision_tokens is not None:
             warn("--vision-tokens: images are off for this model, so it is not used")
