@@ -195,6 +195,8 @@ public:
 
     /// Whether this verifier can run parallel ancestor-mask speculative tree verification (omega mode).
     bool tree_verify_supported() const;
+    /// Whether a tree verification graph is already cached or VRAM is not tight (avoids costly eager tree fallback).
+    bool tree_graph_ready() const { return !graph_tight_ || !tree_exec_.empty(); }
     /// Parallel verify of a multi-branch / multi-level speculative tree with ancestor masks; writes argmax per node.
     bool run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                   std::string& err);

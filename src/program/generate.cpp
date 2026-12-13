@@ -1763,12 +1763,12 @@ struct Df2TreeGate {
     double cost_ratio(int linear_T, int cap) const {
         const double base_ratio =
             (n_tree >= 2 && n_lin_wide >= 2 && ema_lin_wide > 1e-3)
-                ? std::clamp(ema_tree / ema_lin_wide, 1.02, 1.35)
+                ? std::clamp(ema_tree / ema_lin_wide, 1.02, 3.0)
                 : 1.06;
         if (linear_T >= cap) return base_ratio;
         if (linear_T >= 1 && linear_T <= strata::kernels::kWindowMaxT && n_lin[linear_T] >= 2 && n_tree >= 2 &&
             ema_lin[linear_T] > 1e-3) {
-            return std::clamp(ema_tree / ema_lin[linear_T], 1.02, 1.60);
+            return std::clamp(ema_tree / ema_lin[linear_T], 1.02, 3.0);
         }
         return base_ratio * (1.0 + 0.04 * (double) (cap - linear_T));
     }
@@ -17309,7 +17309,7 @@ int main(int argc, char** argv) {
                     req_bias.empty() &&
                     req_logprobs < 0 && fol == nullptr && hist_n == 0 && (req_sp.greedy || sampled_tree) &&
                     (df2_tree_cand || strata::spec::OmegaTreeBuilder::enabled()) && ver.tree_verify_supported() &&
-                    p + 2 <= o.max_context && max_new - produced_n > 1) {
+                    ver.tree_graph_ready() && p + 2 <= o.max_context && max_new - produced_n > 1) {
                     const int room_d = (int) std::min<int64_t>(o.max_context - p - 1, max_new - produced_n - 1);
                     int tree_cap = std::min(S_req, (int) (o.max_context - p));
                     if (kvg.on && p + tree_cap + 64 > kvg.cells) {
@@ -20051,7 +20051,8 @@ int main(int argc, char** argv) {
             const bool omega_tree_cli = !use_df2 && sp.greedy && strata::spec::OmegaTreeBuilder::enabled();
             if (!pcut.split_bonus && T == full_T && (df2_tree_cli || omega_tree_cli) && !first_window && T >= 2 &&
                 o.spec_corrupt == 0 && dump == nullptr && follow.empty() && hashes == nullptr &&
-                ver.tree_verify_supported() && p + 2 <= o.max_context && max_new - (int64_t) produced.size() > 1) {
+                ver.tree_verify_supported() && ver.tree_graph_ready() && p + 2 <= o.max_context &&
+                max_new - (int64_t) produced.size() > 1) {
                 int tree_cap = std::min({room, o.spec, (int) (o.max_context - p)});
                 while (tree_cap > T && !ver.window_fits(tree_cap)) --tree_cap;
                 if (df2_tree_cli) {
