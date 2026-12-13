@@ -5244,8 +5244,8 @@ int main(int argc, char** argv) {
                         const auto avail = strata::core::available_host_bytes();
                         if (avail && *avail >= need) {
                             // Keep 32768 resident KV cells/layer when VRAM has comfortable headroom for graphs; on
-                            // tight GPUs where all MoE experts barely fit, step down to 16384/8192 cells/layer so
-                            // verify graphs and drafter scratch fit without OOM or eager fallback.
+                            // tight GPUs where all MoE experts barely fit, step down to qsa_kv_resident_min() (20480)
+                            // so verify graphs and drafter scratch fit without OOM or eager fallback.
                             int chosen_rc = 32768;
                             size_t live_free = 0, live_total = 0;
                             const uint64_t avail_vram_now =
@@ -5254,7 +5254,8 @@ int main(int argc, char** argv) {
                             const uint64_t graph_headroom = 512ull << 20;
                             const uint64_t other_need =
                                 all_experts_bytes + base_res + pf_est + draft_est + graph_headroom;
-                            for (int cand : {32768, 16384, 8192}) {
+                            const int min_rc = (int) strata::core::qsa_kv_resident_min();
+                            for (int cand : {32768, min_rc}) {
                                 strata::core::qsa_set_kv_resident(cand);
                                 const uint64_t sess_c =
                                     strata::core::session_bytes(g, o.max_context, K, 0, hi0);
