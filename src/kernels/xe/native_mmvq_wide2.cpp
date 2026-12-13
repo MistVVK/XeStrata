@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // src/kernels/xe/native_mmvq_wide2.cpp - native_mmvq_wide.cpp's other formats (mmvq_wide2), a source of their own so
@@ -55,6 +56,7 @@ void mmvq_wide2(int fmt, sycl::queue& q, const void* weights, const void* x_q8_1
         case kWideFmt<Q80RowTraits>: wide<Q80RowTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
         case kWideFmt<IQ4NLTraits>: wide<IQ4NLTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
         case kWideFmt<PQ20Traits>: wide<PQ20Traits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
+        case kWideFmt<Q41Traits>: wide<Q41Traits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
         default: throw std::invalid_argument("native MMVQ: a format without wide products");
     }
 }

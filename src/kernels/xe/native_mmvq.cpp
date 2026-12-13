@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 ArcHitecture contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -316,6 +317,144 @@ bool mmvq_slm_enabled() {
     return on;
 }
 
+// IQ4_XS with the work-group's whole activation columns staged once in local memory (3..8 columns whose Q8_1 blocks
+// fit 32 KiB, bitwise launch_row).  XESTRATA_MMVQ_LDS=0 disables.
+bool iq4xs_lds_fits(int ncols, int n_in) {
+    static const bool on = !env_off("MMVQ_LDS");
+    return on && ncols >= 3 && (std::size_t) ncols * (std::size_t) (n_in / Q8K) * 36 <= 32768;
+}
+
+template<int NCOLS, int RPG>
+sycl::event launch_iq4xs_lds(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                             const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
+    using F = IQ4XSTraits;
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
+    const int rows_all = n_out + m2;
+    const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
+    const int nb = n_in / Q8K;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::int4, 1> xq(sycl::range<1>(std::size_t(NCOLS) * (std::size_t) nb * 2), h);
+        sycl::local_accessor<float, 1> xd(sycl::range<1>(std::size_t(NCOLS) * (std::size_t) nb), h);
+        h.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+            const int t = (int) it.get_local_id(0);
+            for (int i = t; i < NCOLS * nb; i += RPG * WARP) {
+                const Q81Block* xb = x + i;
+                const int* qi = reinterpret_cast<const int*>(xb->qs);
+                xq[(std::size_t) i * 2] = sycl::int4(qi[0], qi[1], qi[2], qi[3]);
+                xq[(std::size_t) i * 2 + 1] = sycl::int4(qi[4], qi[5], qi[6], qi[7]);
+                xd[i] = low(xb->ds);
+            }
+            sycl::group_barrier(it.get_group());
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            int row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
+            if (row >= rows_all) return;
+            const void* wsrc = weights;
+            float* ydst = y;
+            int y_stride = n_out;
+            if (row >= n_out) {
+                row -= n_out;
+                wsrc = weights2;
+                ydst = y2;
+                y_stride = m2;
+            }
+            const auto* w = static_cast<const F::Block*>(wsrc);
+            const int blocks_per_row = n_in / F::DIV;
+            const int kqs = F::kqs(lane);
+            float tmp[NCOLS] = {};
+            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+                const F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+                #pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const int b = j * nb + kbx * F::KBY + kqs / 4;
+                    const sycl::int4 a = xq[(std::size_t) b * 2], c = xq[(std::size_t) b * 2 + 1];
+                    const int xv[8] = {a.x(), a.y(), a.z(), a.w(), c.x(), c.y(), c.z(), c.w()};
+                    int sumi = 0;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sumi = dp4a(wv.v[k].x, xv[k], sumi);
+                        sumi = dp4a(wv.v[k].y, xv[k + 4], sumi);
+                    }
+                    sumi *= wv.ls - 32;
+                    tmp[j] += wv.dw * xd[b] * (float) sumi;
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const float s = warp_sum(sg, tmp[j]);
+                if (lane == 0) ydst[std::size_t(j) * y_stride + row] = s;
+            }
+        });
+    });
+}
+
+// Indexed IQ4_XS with activations staged in local memory: multi-column 2-stage head candidate evaluation.
+template<int NCOLS, int RPG>
+sycl::event launch_iq4xs_lds_indexed(sycl::queue& q, const void* weights, const void* x_q8_1, float* y,
+                                     int n_in, int n_cand, const int32_t* cand, const int32_t* vocab_map) {
+    using F = IQ4XSTraits;
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const std::size_t groups = (std::size_t(n_cand) + RPG - 1) / RPG;
+    const int nb = n_in / Q8K;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::int4, 1> xq(sycl::range<1>(std::size_t(NCOLS) * (std::size_t) nb * 2), h);
+        sycl::local_accessor<float, 1> xd(sycl::range<1>(std::size_t(NCOLS) * (std::size_t) nb), h);
+        h.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+            const int t = (int) it.get_local_id(0);
+            for (int i = t; i < NCOLS * nb; i += RPG * WARP) {
+                const Q81Block* xb = x + i;
+                const int* qi = reinterpret_cast<const int*>(xb->qs);
+                xq[(std::size_t) i * 2] = sycl::int4(qi[0], qi[1], qi[2], qi[3]);
+                xq[(std::size_t) i * 2 + 1] = sycl::int4(qi[4], qi[5], qi[6], qi[7]);
+                xd[i] = low(xb->ds);
+            }
+            sycl::group_barrier(it.get_group());
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int out_row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
+            if (out_row >= n_cand) return;
+            const int cid = cand[out_row];
+            const int src_row = cid >= 0 ? (vocab_map != nullptr ? vocab_map[cid] : cid) : -1;
+            if (src_row < 0) {
+                if (lane == 0) {
+                    #pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * n_cand + out_row] = 0.0f;
+                }
+                return;
+            }
+            const auto* w = static_cast<const F::Block*>(weights);
+            const int blocks_per_row = n_in / F::DIV;
+            const int kqs = F::kqs(lane);
+            float tmp[NCOLS] = {};
+            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+                const F::W wv = F::load(w + std::size_t(src_row) * blocks_per_row + kbx, kqs);
+                #pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const int b = j * nb + kbx * F::KBY + kqs / 4;
+                    const sycl::int4 a = xq[(std::size_t) b * 2], c = xq[(std::size_t) b * 2 + 1];
+                    const int xv[8] = {a.x(), a.y(), a.z(), a.w(), c.x(), c.y(), c.z(), c.w()};
+                    int sumi = 0;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sumi = dp4a(wv.v[k].x, xv[k], sumi);
+                        sumi = dp4a(wv.v[k].y, xv[k + 4], sumi);
+                    }
+                    sumi *= wv.ls - 32;
+                    tmp[j] += wv.dw * xd[b] * (float) sumi;
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const float s = warp_sum(sg, tmp[j]);
+                if (lane == 0) y[std::size_t(j) * n_cand + out_row] = s;
+            }
+        });
+    });
+}
+
 // the shape's layout on the queue's GPU (0: work-group, 1..5: rows per sub-group), timed over the call's buffers first
 template<typename F>
 int row_layout(sycl::queue& q, void* stream, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {
@@ -340,8 +479,14 @@ void launch_n(sycl::queue& q, const void* weights, const void* x_q8_1, float* y,
         return;
     }
     const int sg = xe::native_sg_16_or_32(q.get_device());
-    if constexpr (NCOLS >= 4) {
-        // Multi-column bucket (4..8): stage Q8_1 K-tiles once in SLM across RPG=8 rows (bit-exact with launch_row)
+    if constexpr (std::is_same_v<F, IQ4XSTraits> && NCOLS >= 3) {
+        if (sg == 32 && iq4xs_lds_fits(NCOLS, n_in)) {
+            launch_iq4xs_lds<NCOLS, 8>(q, weights, x_q8_1, y, n_in, n_out);
+            return;
+        }
+    }
+    if constexpr (NCOLS >= 3) {
+        // Multi-column bucket (3..8): stage Q8_1 K-tiles once in SLM across RPG=8 rows (bit-exact with launch_row)
         // and avoid launch_row2/launch_row_multi accumulator register spill at large NCOLS.
         const std::size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
         const std::size_t need = (sg == 16) ? mmvq_row_slm_bytes<F, NCOLS, 8, 16>()
@@ -457,10 +602,23 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     if ((ncols > 1 && !g_multi_exact) || lay == 0) return false;
     const bool two = (lay == 2);
     const int sg = xe::native_sg_16_or_32(q.get_device());
+    if constexpr (std::is_same_v<F, IQ4XSTraits>) {
+        if (sg == 32 && iq4xs_lds_fits(ncols, n_in)) {
+            switch (ncols) {
+                case 3: launch_iq4xs_lds<3, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 4: launch_iq4xs_lds<4, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 5: launch_iq4xs_lds<5, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 6: launch_iq4xs_lds<6, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 7: launch_iq4xs_lds<7, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 8: launch_iq4xs_lds<8, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                default: break;
+            }
+        }
+    }
     const std::size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
     auto fire = [&](auto nc_tag) {
         constexpr int NC = decltype(nc_tag)::value;
-        if constexpr (NC >= 4) {
+        if constexpr (NC >= 3) {
             const std::size_t need = (sg == 16) ? mmvq_row_slm_bytes<F, NC, 8, 16>()
                                                 : mmvq_row_slm_bytes<F, NC, 8, 32>();
             if (mmvq_slm_enabled() && lmem >= need) {
@@ -582,6 +740,7 @@ const char* format_name(const std::type_index& t) {
         {typeid(PQ20Traits), "PQ2_0"},
         {typeid(Q3KTraits), "Q3_K"}, {typeid(Q2KTraits), "Q2_K"}, {typeid(Q6KTraits), "Q6_K"},
         {typeid(Q6KRowTraits), "Q6_K"}, {typeid(IQ4XSTraits), "IQ4_XS"}, {typeid(Q40Traits), "Q4_0"},
+        {typeid(Q41Traits), "Q4_1"},
         {typeid(Q50Traits), "Q5_0"}, {typeid(Q80Traits), "Q8_0"}, {typeid(Q80RowTraits), "Q8_0"},
         {typeid(IQ4NLTraits), "IQ4_NL"}};
     for (const auto& [ti, name] : names)
@@ -690,6 +849,48 @@ void native_q8_0_to_rows(void* weights, int n_in, int n_out, void* stream) {
     });
 }
 
+void native_q8_0_to_q4_1(const void* src_q8_0, void* dst_q4_1, int64_t n_blocks, void* stream) {
+    if (n_blocks <= 0) return;
+    validate_pointer(src_q8_0);
+    validate_pointer(dst_q4_1);
+    auto& q = validate_stream(stream);
+    const auto* src = static_cast<const uint8_t*>(src_q8_0);
+    auto* dst = static_cast<Q41Block*>(dst_q4_1);
+    constexpr int WG = 256;
+    const std::size_t n_wg = ((std::size_t) n_blocks + WG - 1) / WG;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(n_wg * WG, WG), [=](sycl::nd_item<1> it) {
+            const int64_t b = (int64_t) it.get_global_id(0);
+            if (b >= n_blocks) return;
+            const uint8_t* sb = src + (std::size_t) b * 34;
+            const uint16_t d8_bits = (uint16_t) ((uint32_t) sb[0] | ((uint32_t) sb[1] << 8u));
+            const float d8 = (float) sycl::bit_cast<sycl::half>(d8_bits);
+            const int8_t* qs8 = reinterpret_cast<const int8_t*>(sb + 2);
+            float vals[32];
+            float fmin = d8 * (float) qs8[0];
+            float fmax = fmin;
+            vals[0] = fmin;
+            for (int j = 1; j < 32; ++j) {
+                const float v = d8 * (float) qs8[j];
+                vals[j] = v;
+                if (v < fmin) fmin = v;
+                if (v > fmax) fmax = v;
+            }
+            const float d4 = (fmax > fmin) ? (fmax - fmin) / 15.0f : 0.0f;
+            const float inv_d = d4 > 0.0f ? 1.0f / d4 : 0.0f;
+            Q41Block* db = dst + (std::size_t) b;
+            db->dm = sycl::half2((sycl::half) d4, (sycl::half) fmin);
+            for (int j = 0; j < 16; ++j) {
+                int q0 = d4 > 0.0f ? (int) sycl::rint((vals[j] - fmin) * inv_d) : 0;
+                int q1 = d4 > 0.0f ? (int) sycl::rint((vals[j + 16] - fmin) * inv_d) : 0;
+                q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+                q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+                db->qs[j] = (uint8_t) ((uint32_t) q0 | ((uint32_t) q1 << 4u));
+            }
+        });
+    });
+}
+
 void native_q6_k_to_rows(void* weights, int n_in, int n_out, void* stream) {
     if (!native_q6_k_rows_ok(n_in)) throw std::invalid_argument("Q6_K rows need an even number of blocks per row");
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -766,9 +967,12 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
                       int n_in, int n_out, int ncols, void* stream, int n_out2) {
     switch (ggml_type) {
     case 2: return mmvq_pair<Q40Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case 3: return mmvq_pair<Q41Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     case 6: return mmvq_pair<Q50Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     case 8: return mmvq_pair<Q80Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     case 20: return mmvq_pair<IQ4NLTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case 12: return mmvq_pair<Q4KTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case 13: return mmvq_pair<Q5KTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     case 14: return mmvq_pair<Q6KTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     case kNativeQ6KRows:
         return native_q6_k_rows_ok(n_in) && mmvq_pair<Q6KRowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
@@ -815,6 +1019,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream) {
     switch (ggml_type) {
     case 2: mmvq<Q40Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 3: mmvq<Q41Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: mmvq<Q50Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8: mmvq<Q80Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 20: mmvq<IQ4NLTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -834,8 +1039,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 23: mmvq<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: mmvq<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 142: mmvq<PQ20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    // Q4_1, Q5_1 and the i-quants: their dot products are iq_kernels.cpp's (iq_gemv.hpp)
-    case 3: iq_body<3>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    // Q5_1 and the i-quants: their dot products are iq_kernels.cpp's (iq_gemv.hpp)
     case 7: iq_body<7>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: iq_body<16>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 17: iq_body<17>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -850,7 +1054,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 
 bool native_mmvq_indexed_supported(int ggml_type) noexcept {
     switch (ggml_type) {
-    case 2: case 6: case 8: case 20: case 10: case 11: case 12: case 13: case 14:
+    case 2: case 3: case 6: case 8: case 20: case 10: case 11: case 12: case 13: case 14:
     case kNativeQ6KRows: case kNativeQ8Rows: case 23: case 42: case 142:
         return true;
     default:
@@ -859,23 +1063,55 @@ bool native_mmvq_indexed_supported(int ggml_type) noexcept {
 }
 
 bool native_mmvq_indexed(int ggml_type, const void* weights, const void* x_q8_1, float* y,
-                         int n_in, int n_cand, const int32_t* cand, const int32_t* vocab_map, void* stream) {
+                         int n_in, int n_cand, const int32_t* cand, const int32_t* vocab_map, void* stream,
+                         int ncols) {
     if (!native_mmvq_indexed_supported(ggml_type)) return false;
     if (n_cand <= 0) return true;
+    if (ncols < 1 || ncols > MAX_NCOLS) return false;
     validate_pointer(weights);
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_pointer(cand);
     auto& q = validate_stream(stream);
     const int sg = xe::native_sg_16_or_32(q.get_device());
-    auto fire = [&](auto tag) {
+    auto fire_n = [&](auto tag, auto nc_tag) {
         using F = typename decltype(tag)::type;
-        validate_shape(n_in, 1, F::DIV);
-        if (sg == 16) launch_row_indexed<F, 8, 16>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
-        else launch_row_indexed<F, 8, 32>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+        constexpr int NC = decltype(nc_tag)::value;
+        validate_shape(n_in, NC, F::DIV);
+        if constexpr (std::is_same_v<F, IQ4XSTraits>) {
+            if (sg == 32 && iq4xs_lds_fits(NC, n_in)) {
+                launch_iq4xs_lds_indexed<NC, 8>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+                return;
+            }
+        }
+        if constexpr (NC >= 3) {
+            const std::size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
+            const std::size_t need = (sg == 16) ? mmvq_row_slm_bytes<F, NC, 8, 16>()
+                                                : mmvq_row_slm_bytes<F, NC, 8, 32>();
+            if (mmvq_slm_enabled() && lmem >= need) {
+                if (sg == 16) launch_row_slm_indexed<F, NC, 8, 16>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+                else launch_row_slm_indexed<F, NC, 8, 32>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+                return;
+            }
+        }
+        if (sg == 16) launch_row_indexed<F, NC, 8, 16>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+        else launch_row_indexed<F, NC, 8, 32>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+    };
+    auto fire = [&](auto tag) {
+        switch (ncols) {
+        case 1: fire_n(tag, std::integral_constant<int, 1>{}); break;
+        case 2: fire_n(tag, std::integral_constant<int, 2>{}); break;
+        case 3: fire_n(tag, std::integral_constant<int, 3>{}); break;
+        case 4: fire_n(tag, std::integral_constant<int, 4>{}); break;
+        case 5: fire_n(tag, std::integral_constant<int, 5>{}); break;
+        case 6: fire_n(tag, std::integral_constant<int, 6>{}); break;
+        case 7: fire_n(tag, std::integral_constant<int, 7>{}); break;
+        default: fire_n(tag, std::integral_constant<int, 8>{}); break;
+        }
     };
     switch (ggml_type) {
     case 2: fire(std::type_identity<Q40Traits>{}); break;
+    case 3: fire(std::type_identity<Q41Traits>{}); break;
     case 6: fire(std::type_identity<Q50Traits>{}); break;
     case 8: fire(std::type_identity<Q80Traits>{}); break;
     case 20: fire(std::type_identity<IQ4NLTraits>{}); break;
@@ -905,6 +1141,7 @@ void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, v
     const Regions r{regions, region_ptrs, region_bytes};
     switch (ggml_type) {
     case 2: mmvq_tune<Q40Traits>(weights, n_in, n_out, stream, r); break;
+    case 3: mmvq_tune<Q41Traits>(weights, n_in, n_out, stream, r); break;
     case 6: mmvq_tune<Q50Traits>(weights, n_in, n_out, stream, r); break;
     case 8: mmvq_tune<Q80Traits>(weights, n_in, n_out, stream, r); break;
     case 20: mmvq_tune<IQ4NLTraits>(weights, n_in, n_out, stream, r); break;
@@ -922,7 +1159,6 @@ void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, v
     case 23: mmvq_tune<IQ4XSTraits>(weights, n_in, n_out, stream, r); break;
     case 42: mmvq_tune<Q20Traits>(weights, n_in, n_out, stream, r); break;
     case 142: mmvq_tune<PQ20Traits>(weights, n_in, n_out, stream, r); break;
-    case 3: iq_tune<3>(weights, n_in, n_out, stream); break;
     case 7: iq_tune<7>(weights, n_in, n_out, stream); break;
     case 16: iq_tune<16>(weights, n_in, n_out, stream); break;
     case 17: iq_tune<17>(weights, n_in, n_out, stream); break;

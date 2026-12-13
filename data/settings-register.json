@@ -1745,23 +1745,28 @@
     "src/kernels/xe/bf16_gemv.cpp:1358"
    ]
   },
+  "MMVQ_LDS": {
+   "reads": [
+    "src/kernels/xe/native_mmvq.cpp:323"
+   ]
+  },
   "MMVQ_SLM": {
    "reads": [
-    "src/kernels/xe/native_mmvq.cpp:315"
+    "src/kernels/xe/native_mmvq.cpp:316"
    ]
   },
   "MMVQ_TUNE": {
    "reads": [
     "src/kernels/xe/iq_kernels.cpp:1447",
-    "src/kernels/xe/native_mmvq.cpp:322",
-    "src/kernels/xe/native_mmvq.cpp:425",
-    "src/kernels/xe/native_mmvq.cpp:556"
+    "src/kernels/xe/native_mmvq.cpp:461",
+    "src/kernels/xe/native_mmvq.cpp:570",
+    "src/kernels/xe/native_mmvq.cpp:714"
    ]
   },
   "MMVQ_TUNE_LOG": {
    "reads": [
     "src/kernels/xe/iq_kernels.cpp:1527",
-    "src/kernels/xe/native_mmvq.cpp:275"
+    "src/kernels/xe/native_mmvq.cpp:276"
    ]
   },
   "MOE_2STAGE_I8": {

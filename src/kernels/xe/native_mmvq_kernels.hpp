@@ -91,6 +91,7 @@ struct IQ4XSBlock { half d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[1
 struct Q4KBlock { half2 dm; uint8_t scales[12]; uint8_t qs[128]; };
 struct Q6KBlock { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; half d; };
 struct Q40Block { half d; uint8_t qs[16]; };
+struct Q41Block { half2 dm; uint8_t qs[16]{}; };
 struct Q50Block { half d; uint8_t qh[4]; uint8_t qs[16]; };
 struct Q80Block { half d; int8_t qs[32]; };
 struct IQ4NLBlock { half d; uint8_t qs[16]; };
@@ -113,6 +114,7 @@ static_assert(sizeof(Q6KBlock) == 210 && alignof(Q6KBlock) == 2 &&
               offsetof(Q6KBlock, qh) == 128 && offsetof(Q6KBlock, scales) == 192 &&
               offsetof(Q6KBlock, d) == 208);
 static_assert(sizeof(Q40Block) == 18 && alignof(Q40Block) == 2 && offsetof(Q40Block, qs) == 2);
+static_assert(sizeof(Q41Block) == 20 && alignof(Q41Block) == 4 && offsetof(Q41Block, qs) == 4);
 static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
               offsetof(Q50Block, qh) == 2 && offsetof(Q50Block, qs) == 6);
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
@@ -1056,9 +1058,9 @@ sycl::event launch_row_pair2(sycl::queue& q, const void* w1, const void* w2, con
         MmvqRowPair2Kernel<F1, F2, NCOLS, RPG, SG>{w1, w2, x, y1, y2, n_in, n_out1, m2, rows_all});
 }
 
-// Single-column indexed row MMVQ: reads candidate rows directly from the full weight table via `cand` (and optional
+// Indexed row MMVQ (1..8 columns): reads candidate rows directly from the full weight table via `cand` (and optional
 // `vocab_map`), eliminating the intermediate `gather_rows` copy for 2-stage exact sketch LM heads.
-template<typename F, int RPG, int SG>
+template<typename F, int NCOLS, int RPG, int SG>
 struct MmvqRowIndexedKernel {
     static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
     static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
@@ -1081,41 +1083,157 @@ struct MmvqRowIndexedKernel {
         const int out_row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
         if (out_row >= n_cand) return;
         const int cid = cand[out_row];
-        if (cid < 0) {
-            if (lane == 0) y[out_row] = 0.0f;
+        const int src_row = cid >= 0 ? (vocab_map != nullptr ? vocab_map[cid] : cid) : -1;
+        if (src_row < 0) {
+            if (lane == 0) {
+                #pragma unroll
+                for (int j = 0; j < NCOLS; ++j) y[std::size_t(j) * n_cand + out_row] = 0.0f;
+            }
             return;
         }
-        const int src_row = vocab_map != nullptr ? vocab_map[cid] : cid;
         const auto* w = static_cast<const typename F::Block*>(weights);
         const int blocks_per_row = n_in / F::DIV;
+        const int x_stride = n_in / Q8K;
         const int kqs = F::kqs(lane);
-        constexpr bool kStreamW = true;
-        float tmp = 0.0f;
+        constexpr bool kStreamW = (NCOLS == 1);
+        float tmp[NCOLS] = {};
         for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += SG / F::T) {
-            typename F::W wv;
+            typename F::W wv{};
             if constexpr (requires { F::template load_row<kStreamW>; })
                 wv = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), src_row, kbx, blocks_per_row, kqs);
             else
                 wv = F::template load<kStreamW>(w + std::size_t(src_row) * blocks_per_row + kbx, kqs);
-            if constexpr (requires { F::template apply<kStreamW>; })
-                tmp += F::template apply<kStreamW>(wv, x + std::size_t(kbx) * F::KBY, kqs);
-            else
-                tmp += F::apply(wv, x + std::size_t(kbx) * F::KBY, kqs);
+            #pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xj = x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY;
+                if constexpr (requires { F::load_x; })
+                    tmp[j] += F::apply_x(wv, F::load_x(xj, kqs));
+                else if constexpr (requires { F::template apply<kStreamW>; })
+                    tmp[j] += F::template apply<kStreamW>(wv, xj, kqs);
+                else
+                    tmp[j] += F::apply(wv, xj, kqs);
+            }
         }
-        const float s = mmvq_sg_sum<SG>(sg, tmp);
-        if (lane == 0) y[out_row] = s;
+        #pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const float s = mmvq_sg_sum<SG>(sg, tmp[j]);
+            if (lane == 0) y[std::size_t(j) * n_cand + out_row] = s;
+        }
         }
     }
 };
 
-template<typename F, int RPG, int SG = WARP>
+template<typename F, int NCOLS, int RPG, int SG = WARP>
 sycl::event launch_row_indexed(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_cand,
                                const int32_t* cand, const int32_t* vocab_map) {
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const std::size_t groups = (std::size_t(n_cand) + RPG - 1) / RPG;
     return q.parallel_for(
         sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
-        MmvqRowIndexedKernel<F, RPG, SG>{weights, x, y, n_in, n_cand, cand, vocab_map});
+        MmvqRowIndexedKernel<F, NCOLS, RPG, SG>{weights, x, y, n_in, n_cand, cand, vocab_map});
+}
+
+// SLM-staged multi-column indexed row MMVQ: stages Q8_1 K-tiles once per work-group across RPG=8 candidate rows,
+// bitwise identical to MmvqRowIndexedKernel while avoiding repeated activation reads on Q8_0/Q6_K/K-quant heads.
+template<typename F, int NCOLS, int RPG, int SG>
+struct MmvqRowSlmIndexedKernel {
+    static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
+    static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
+    static_assert(sizeof(Q81Block) == 36, "Q81Block must be 9 x uint32_t");
+    static constexpr int kBlocksPerStep = SG / F::T;
+    static constexpr int kTileQ8 = kBlocksPerStep * F::KBY;
+    static constexpr int kQ8Words = sizeof(Q81Block) / sizeof(uint32_t);
+    static constexpr int kTileWords = kTileQ8 * kQ8Words;
+    static constexpr int kWgThreads = RPG * SG;
+    const void* weights = nullptr;
+    const uint32_t* x_u32 = nullptr;
+    float* y = nullptr;
+    int n_in = 0;
+    int n_cand = 0;
+    const int32_t* cand = nullptr;
+    const int32_t* vocab_map = nullptr;
+    sycl::local_accessor<uint32_t, 1> x_slm_u32;
+
+    [[sycl::reqd_work_group_size(kWgThreads), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
+        const auto grp = it.get_group();
+        const sycl::sub_group sg = it.get_sub_group();
+        const int tid = (int) it.get_local_id(0);
+        const int lane = (int) sg.get_local_linear_id();
+        const int out_row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
+        const bool active = out_row < n_cand;
+        const int cid = active ? cand[out_row] : -1;
+        const int src_row = cid >= 0 ? (vocab_map != nullptr ? vocab_map[cid] : cid) : -1;
+        const bool valid = src_row >= 0;
+        const auto* w = static_cast<const typename F::Block*>(weights);
+        const int blocks_per_row = n_in / F::DIV;
+        const std::size_t x_stride_words = std::size_t(n_in / Q8K) * std::size_t(kQ8Words);
+        const int kqs = F::kqs(lane);
+        const int lane_blk = lane / F::T;
+        const int lane_q8 = lane_blk * F::KBY;
+        auto* sm_u32 = x_slm_u32.template get_multi_ptr<sycl::access::decorated::no>().get();
+        const auto* x_slm = reinterpret_cast<const Q81Block*>(sm_u32);
+        float tmp[NCOLS] = {};
+        for (int kbx0 = 0; kbx0 < blocks_per_row; kbx0 += kBlocksPerStep) {
+            const int rem_blocks = sycl::min<int>(kBlocksPerStep, blocks_per_row - kbx0);
+            const int rem_words = rem_blocks * F::KBY * kQ8Words;
+            const int total_words = NCOLS * rem_words;
+            const std::size_t base_words = std::size_t(kbx0) * std::size_t(F::KBY) * std::size_t(kQ8Words);
+            for (int idx = tid; idx < total_words; idx += kWgThreads) {
+                const int j = idx / rem_words;
+                const int off = idx - j * rem_words;
+                sm_u32[std::size_t(j) * std::size_t(kTileWords) + std::size_t(off)] =
+                    x_u32[std::size_t(j) * x_stride_words + base_words + std::size_t(off)];
+            }
+            sycl::group_barrier(grp);
+            const int kbx = kbx0 + lane_blk;
+            if (valid && kbx < blocks_per_row) {
+                typename F::W wv{};
+                if constexpr (requires { F::template load_row<false>; })
+                    wv = F::template load_row<false>(static_cast<const uint8_t*>(weights), src_row, kbx, blocks_per_row,
+                                                     kqs);
+                else
+                    wv = F::template load<false>(w + std::size_t(src_row) * std::size_t(blocks_per_row) + kbx, kqs);
+                #pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const Q81Block* xj = x_slm + std::size_t(j) * std::size_t(kTileQ8) + lane_q8;
+                    if constexpr (requires { F::load_x; })
+                        tmp[j] += F::apply_x(wv, F::load_x(xj, kqs));
+                    else if constexpr (requires { F::template apply<false>; })
+                        tmp[j] += F::template apply<false>(wv, xj, kqs);
+                    else
+                        tmp[j] += F::apply(wv, xj, kqs);
+                }
+            }
+            sycl::group_barrier(grp);
+        }
+        if (active) {
+            #pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const float s = valid ? mmvq_sg_sum<SG>(sg, tmp[j]) : 0.0f;
+                if (lane == 0) y[std::size_t(j) * std::size_t(n_cand) + std::size_t(out_row)] = s;
+            }
+        }
+        }
+    }
+};
+
+template<typename F, int NCOLS, int RPG, int SG = WARP>
+sycl::event launch_row_slm_indexed(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in,
+                                   int n_cand, const int32_t* cand, const int32_t* vocab_map) {
+    using K = MmvqRowSlmIndexedKernel<F, NCOLS, RPG, SG>;
+    const auto* x_u32 = static_cast<const uint32_t*>(x_q8_1);
+    const std::size_t groups = (std::size_t(n_cand) + RPG - 1) / RPG;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> x_slm_u32(sycl::range<1>(std::size_t(NCOLS) * std::size_t(K::kTileWords)), h);
+        h.parallel_for(
+            sycl::nd_range<1>(groups * K::kWgThreads, K::kWgThreads),
+            K{weights, x_u32, y, n_in, n_cand, cand, vocab_map, x_slm_u32});
+    });
 }
 
 // Interleaved 2-row per sub-group layout (G1): each sub-group computes two consecutive output rows in a single K
@@ -1293,6 +1411,38 @@ sycl::event launch_group(sycl::queue& q, const void* weights, const void* x_q8_1
 }
 
 using Q40Traits = SmallTraits<Q40Block, 4>;
+// Q4_1 (type 3, 20 B / 32 elems, 4-byte aligned): 2 lanes per block (T = 2), 64-bit aligned loads,
+// preloaded once per block for multi-column calls; exact integer activation sum as Q40Traits.
+struct Q41Traits {
+    using Block = Q41Block;
+    static constexpr int DIV = 32, T = 2, KBY = 1, BPI = WARPS * WARP / 2;
+    static int kqs(int tid) { return 2 * (tid % 2); }
+    struct W { Int2 q; float d, m; };
+    struct X { Int2 u0, u1; float d1; int sumu; };
+    template <bool Stream = false>
+    static W load(const Block* w, int iqs) {
+        const half2 dm = xe::load_weight<Stream>(&w->dm);
+        return W{ld64_a4<Stream>(w->qs + (size_t) 4 * iqs), low(dm), high(dm)};
+    }
+    static X load_x(const Q81Block* x, int iqs) {
+        const Int2 u0 = ld64_a4(x->qs + (size_t) 4 * iqs);
+        const Int2 u1 = ld64_a4(x->qs + 16 + (size_t) 4 * iqs);
+        int su = dp4a(0x01010101, u0.x, 0);
+        su = dp4a(0x01010101, u0.y, su);
+        su = dp4a(0x01010101, u1.x, su);
+        su = dp4a(0x01010101, u1.y, su);
+        return X{u0, u1, low(x->ds), su};
+    }
+    static float apply_x(const W& r, const X& xv) {
+        const uint32_t qx = (uint32_t) r.q.x, qy = (uint32_t) r.q.y;
+        int sumi = dp4a((int) (qx & 0x0f0f0f0fu), xv.u0.x, 0);
+        sumi = dp4a((int) ((qx >> 4u) & 0x0f0f0f0fu), xv.u1.x, sumi);
+        sumi = dp4a((int) (qy & 0x0f0f0f0fu), xv.u0.y, sumi);
+        sumi = dp4a((int) ((qy >> 4u) & 0x0f0f0f0fu), xv.u1.y, sumi);
+        return xv.d1 * sycl::fma(r.d, (float) sumi, r.m * (float) xv.sumu);
+    }
+    static float apply(const W& r, const Q81Block* x, int iqs) { return apply_x(r, load_x(x, iqs)); }
+};
 using Q50Traits = SmallTraits<Q50Block, 4>;
 using Q80Traits = SmallTraits<Q80Block, 8>;
 // kNativeQ8Rows: Q80Traits' dot with the qs from the row's split arrays, every 32-bit load aligned; the same values
@@ -1336,6 +1486,7 @@ template <> inline constexpr int kWideFmt<Q80Traits> = 10;
 template <> inline constexpr int kWideFmt<Q80RowTraits> = 11;
 template <> inline constexpr int kWideFmt<IQ4NLTraits> = 12;
 template <> inline constexpr int kWideFmt<PQ20Traits> = 13;
+template <> inline constexpr int kWideFmt<Q41Traits> = 14;
 
 }  // namespace
 }  // namespace strata::kernels

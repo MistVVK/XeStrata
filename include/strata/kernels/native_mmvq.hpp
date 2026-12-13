@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 ArcHitecture contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #pragma once
@@ -92,11 +93,12 @@ void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, v
 /// `ggml_type` without materializing a contiguous `gather_rows` copy in VRAM.
 bool native_mmvq_indexed_supported(int ggml_type) noexcept;
 
-/// Single-column indexed MMVQ: computes `y[r] = dot(W[src_row], x_q8_1)` for `r in [0, n_cand)`, where
-/// `src_row = vocab_map ? vocab_map[cand[r]] : cand[r]` (negative `cand[r]` writes 0). Returns false if `ggml_type`
-/// is not supported by the direct indexed path (caller falls back to `gather_rows` + `native_mmvq`).
+/// Indexed MMVQ (1..8 columns): computes `y[c * n_cand + r] = dot(W[src_row], x_q8_1[c])` for `r in [0, n_cand)`,
+/// where `src_row = vocab_map ? vocab_map[cand[r]] : cand[r]` (negative `cand[r]` writes 0). Returns false if
+/// `ggml_type` is not supported by the direct indexed path (caller falls back to `gather_rows` + `native_mmvq`).
 bool native_mmvq_indexed(int ggml_type, const void* weights, const void* x_q8_1, float* y,
-                         int n_in, int n_cand, const int32_t* cand, const int32_t* vocab_map, void* stream);
+                         int n_in, int n_cand, const int32_t* cand, const int32_t* vocab_map, void* stream,
+                         int ncols = 1);
 
 // Q6_K with each row's blocks split into four arrays: the row's ql (128 bytes a block), then its qh (64), its
 // scales (16) and its d (2), each in block order.  A Q6_K block is 210 bytes, so in GGUF order every other block
@@ -121,5 +123,7 @@ constexpr int kNativeQ8Rows = kXeTypeBase + 2;
 // kNativeQ8Rows layout.  Throws on an odd block count; the caller then keeps GGUF order.
 bool native_q8_0_rows_ok(int n_in) noexcept;
 void native_q8_0_to_rows(void* weights, int n_in, int n_out, void* stream);
+/// Quantizes `n_blocks` GGUF Q8_0 blocks (34 B each) into GGUF Q4_1 blocks (20 B each, 4-byte aligned).
+void native_q8_0_to_q4_1(const void* src_q8_0, void* dst_q4_1, int64_t n_blocks, void* stream);
 
 } // namespace strata::kernels

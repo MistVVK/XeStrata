@@ -186,9 +186,12 @@ Every copyright holder whose work is in this repository, its license and where t
 - Copyright (C) 2026 ruc1j
   LGPL-3.0-or-later - AMD RDNA DPP / v_permlanex16_b32 sub-group xor shuffles (include/strata/kernels/xe_shuffle.hpp,
   src/kernels/xe/xe_shuffle.hpp, and the SYCL sub-group reductions that call strata_shfl_xor), HIP steady-clock stage
-  stamps (src/kernels/xe/verify_kernels.cpp), and AMD MONITORX/MWAITX worker parking (src/kernels/cpu/pool.cpp), from
-  XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commits 71f7bfbffe, a0f4e7e353, and 08fa2594ad) -
-  COPYING.LESSER, COPYING
+  stamps (src/kernels/xe/verify_kernels.cpp), AMD MONITORX/MWAITX worker parking (src/kernels/cpu/pool.cpp),
+  local-memory IQ4_XS activation staging, multi-column indexed MMVQ, Q4_1 traits / GPU Q8_0->Q4_1 conversion, and
+  K-quant pair support (include/strata/kernels/native_mmvq.hpp, src/kernels/xe/native_mmvq.cpp,
+  src/kernels/xe/native_mmvq_kernels.hpp, src/kernels/xe/native_mmvq_wide2.cpp, src/kernels/xe/dequant_bf16.cpp,
+  src/kernels/native_multi_parity.cpp), from XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commits
+  71f7bfbffe, a0f4e7e353, 08fa2594ad, bc3e0c19a4, and b971d2b611) - COPYING.LESSER, COPYING
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after
