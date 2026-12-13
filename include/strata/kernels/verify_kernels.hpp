@@ -63,6 +63,16 @@ void gdn_conv_l2_and_ab_t1(float* history, const float* qkv, const float* conv_w
                            int qk_heads, float eps, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta,
                            const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd, int h_v,
                            void* stream);
+/// Fused multi-token (1..kVerifyNarrowT) gdn_conv_l2_multi (commit=false) + gdn_ab_multi (BF16 weights) in one launch.
+void gdn_conv_l2_and_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                              int qk_heads, float eps, int n_tok, int t_begin, const float* x,
+                              const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                              float* gate, float* beta, int n_embd, int h_v, void* stream);
+/// Same as gdn_conv_l2_and_ab_multi for Q8_0 row-split (`kNativeQ8Rows`) alpha/beta weights (n_embd multiple of 32).
+void gdn_conv_l2_and_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                              int qk_heads, float eps, int n_tok, int t_begin, const float* x,
+                              const uint8_t* w_alpha, const uint8_t* w_beta, const float* dt, const float* ssm_a,
+                              float* gate, float* beta, int n_embd, int h_v, void* stream);
 /// Optional MIX2 v2 epilogue quantization (fwht_block == 0 or 128, Group128 INT8) for gdn_step_norm_multi outputs
 /// [t_out_begin, n_tok) into (xq, xs), bitwise identical to iqr::had_quant_act_v2_i8 on y + t_out_begin * value_dim.
 struct GdnStepHadQuantV2 {

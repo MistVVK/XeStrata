@@ -1608,6 +1608,21 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                           (const float*) wdt->data, (const float*) wsa->data, gate, beta, (int) N,
                                           (int) HV, cs);
                     ab_done = true;
+                } else if (!br && !has_ab_l && !self_commit && n >= 1 && n <= kVerifyNarrowT) {
+                    if (wa->bf16_q8 != nullptr && wb->bf16_q8 != nullptr && (N % 32) == 0) {
+                        gdn_conv_l2_and_ab_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS,
+                                                 n, tb, xm, (const uint8_t*) wa->bf16_q8, (const uint8_t*) wb->bf16_q8,
+                                                 (const float*) wdt->data, (const float*) wsa->data,
+                                                 gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
+                                                 cs);
+                    } else {
+                        gdn_conv_l2_and_ab_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS,
+                                                 n, tb, xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data,
+                                                 (const float*) wdt->data, (const float*) wsa->data,
+                                                 gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
+                                                 cs);
+                    }
+                    ab_done = true;
                 } else
                 // a one-token window keeps its token: it advances the conv history and the state itself (commit)
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,

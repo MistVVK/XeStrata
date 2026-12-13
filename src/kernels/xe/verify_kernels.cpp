@@ -427,6 +427,163 @@ void gdn_conv_l2_and_ab_t1(float* history, const float* qkv, const float* conv_w
 }
 
 namespace {
+template <int MAX_T, bool EXACT, typename WT>
+sycl::event gdn_conv_l2_and_ab_multi_launch(sycl::queue& q, const float* history, const float* qkv,
+                                            const float* conv_w, float* h, int channels, int qk_heads, float eps,
+                                            int n_tok_arg, int t_begin, const float* x, const WT* w_alpha,
+                                            const WT* w_beta, const float* dt, const float* ssm_a, float* gate,
+                                            float* beta, int n_embd, int h_v) {
+    constexpr int kWarps = 4;
+    constexpr int kThreads = kWarps * WARP;   // == S == 128
+    static_assert(kThreads == S);
+    const int n_ch_wg = channels / S;
+    const int n_conv_wg = n_tok_arg * n_ch_wg;
+    const size_t total_wg = (size_t) n_conv_wg + (size_t) (2 * h_v);
+    return q.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> sh(sycl::range<1>((size_t) kWarps * MAX_T), hd);
+        hd.parallel_for(sycl::nd_range<1>(total_wg * kThreads, kThreads),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kThreads), sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int gid = (int) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const int wid = lid >> 5;
+            const int lane = (int) sg.get_local_linear_id();
+            if (gid < n_conv_wg) {
+                const int dt_i = gid / n_ch_wg;
+                const int ch_g = gid - dt_i * n_ch_wg;
+                const int t = t_begin + dt_i;
+                const int c = ch_g * S + lid;
+                float win[3];
+                for (int j = 0; j < 3; ++j) {
+                    const int src = t + j;
+                    win[j] = src < 3 ? history[(size_t) c * 3 + src] : qkv[(size_t) (src - 3) * channels + c];
+                }
+                const float xv = qkv[(size_t) t * channels + c];
+                const float sum = win[0] * conv_w[(size_t) c * 4] + win[1] * conv_w[(size_t) c * 4 + 1] +
+                                  win[2] * conv_w[(size_t) c * 4 + 2] + xv * conv_w[(size_t) c * 4 + 3];
+                float y = sum / (1.0f + sycl::exp(-sum));
+                if (ch_g < qk_heads) {
+                    const float sq = warp_sum(sg, y * y);
+                    if (lane == 0) sh[wid] = sq;
+                    sycl::group_barrier(it.get_group());
+                    const float ss = sh[0] + sh[1] + sh[2] + sh[3];
+                    y *= sycl::rsqrt(ss + eps);
+                }
+                h[(size_t) t * channels + c] = y;
+                return;
+            }
+            const int T = EXACT ? MAX_T : n_tok_arg;
+            const int row = gid - n_conv_wg;
+            const bool is_beta = row >= h_v;
+            const int r = is_beta ? row - h_v : row;
+            const size_t q8_stride =
+                std::is_same_v<WT, uint8_t> ? ((size_t) n_embd + (size_t) (n_embd / 32) * 2) : (size_t) n_embd;
+            const WT* wr = (is_beta ? w_beta : w_alpha) + (size_t) r * q8_stride;
+            auto lo = [](uint32_t u) { return sycl::bit_cast<float>(u << 16); };
+            auto hi = [](uint32_t u) { return sycl::bit_cast<float>(u & 0xffff0000u); };
+            float acc[MAX_T];
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+            for (int j = lid; j < n_embd / 8; j += kThreads) {
+                float w0, w1, w2, w3, w4, w5, w6, w7;
+                if constexpr (std::is_same_v<WT, uint8_t>) {
+                    const sycl::uint2 q2 = *reinterpret_cast<const sycl::uint2*>(wr + (size_t) j * 8);
+                    const uint16_t db = reinterpret_cast<const uint16_t*>(wr + n_embd)[j / 4];
+                    const float sc = (float) sycl::bit_cast<sycl::half>(db);
+                    const uint32_t qx = q2.x(), qy = q2.y();
+                    w0 = sc * (float) (int8_t) (qx & 255u);
+                    w1 = sc * (float) (int8_t) ((qx >> 8u) & 255u);
+                    w2 = sc * (float) (int8_t) ((qx >> 16u) & 255u);
+                    w3 = sc * (float) (int8_t) (qx >> 24u);
+                    w4 = sc * (float) (int8_t) (qy & 255u);
+                    w5 = sc * (float) (int8_t) ((qy >> 8u) & 255u);
+                    w6 = sc * (float) (int8_t) ((qy >> 16u) & 255u);
+                    w7 = sc * (float) (int8_t) (qy >> 24u);
+                } else {
+                    const auto u = *reinterpret_cast<const sycl::uint4*>(
+                        reinterpret_cast<const uint32_t*>(wr) + (size_t) j * 4);
+                    w0 = lo(u.x()); w1 = hi(u.x()); w2 = lo(u.y()); w3 = hi(u.y());
+                    w4 = lo(u.z()); w5 = hi(u.z()); w6 = lo(u.w()); w7 = hi(u.w());
+                }
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (!EXACT && t >= T) break;
+                    const auto* xp =
+                        reinterpret_cast<const sycl::float4*>(x + (size_t) t * n_embd + (size_t) j * 8);
+                    const sycl::float4 xa0 = xp[0], xa1 = xp[1];
+                    float a = acc[t];
+                    a = sycl::fma(w0, xa0.x(), a); a = sycl::fma(w1, xa0.y(), a);
+                    a = sycl::fma(w2, xa0.z(), a); a = sycl::fma(w3, xa0.w(), a);
+                    a = sycl::fma(w4, xa1.x(), a); a = sycl::fma(w5, xa1.y(), a);
+                    a = sycl::fma(w6, xa1.z(), a); a = sycl::fma(w7, xa1.w(), a);
+                    acc[t] = a;
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (!EXACT && t >= T) break;
+                const float s = warp_sum(sg, acc[t]);
+                if (lane == 0) sh[(size_t) wid * MAX_T + t] = s;
+            }
+            sycl::group_barrier(it.get_group());
+            if (lid == 0) {
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (!EXACT && t >= T) break;
+                    const float a = (sh[t] + sh[MAX_T + t]) + (sh[2 * MAX_T + t] + sh[3 * MAX_T + t]);
+                    if (is_beta) {
+                        beta[(size_t) t * h_v + r] = 1.0f / (1.0f + sycl::exp(-a));
+                    } else {
+                        const float v = a + dt[r];
+                        const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
+                        gate[(size_t) t * h_v + r] = sp * ssm_a[r];
+                    }
+                }
+            }
+        });
+    });
+}
+
+template <typename WT>
+void gdn_conv_l2_and_ab_multi_run(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                                  int qk_heads, float eps, int n_tok, int t_begin, const float* x, const WT* w_alpha,
+                                  const WT* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta,
+                                  int n_embd, int h_v, void* stream) {
+    if (!history || !qkv || !conv_w || !h || !x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta ||
+        channels % S != 0 || n_embd % 8 != 0 || h_v <= 0 || n_tok < 1 || n_tok > kVerifyNarrowT)
+        fail("gdn_conv_l2_and_ab_multi: invalid arguments");
+    auto& q = Q(stream);
+    sycl::event e;
+    if (n_tok <= 4) {
+        e = gdn_conv_l2_and_ab_multi_launch<4, false>(q, history, qkv, conv_w, h, channels, qk_heads, eps, n_tok,
+                                                      t_begin, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
+    } else {
+        e = gdn_conv_l2_and_ab_multi_launch<kVerifyNarrowT, false>(q, history, qkv, conv_w, h, channels, qk_heads, eps,
+                                                                   n_tok, t_begin, x, w_alpha, w_beta, dt, ssm_a, gate,
+                                                                   beta, n_embd, h_v);
+    }
+    done(stream, e, "gdn_conv_l2_and_ab_multi");
+}
+}  // namespace
+
+void gdn_conv_l2_and_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                              int qk_heads, float eps, int n_tok, int t_begin, const float* x,
+                              const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                              float* gate, float* beta, int n_embd, int h_v, void* stream) {
+    gdn_conv_l2_and_ab_multi_run(history, qkv, conv_w, h, channels, qk_heads, eps, n_tok, t_begin, x, w_alpha, w_beta,
+                                 dt, ssm_a, gate, beta, n_embd, h_v, stream);
+}
+
+void gdn_conv_l2_and_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                              int qk_heads, float eps, int n_tok, int t_begin, const float* x,
+                              const uint8_t* w_alpha, const uint8_t* w_beta, const float* dt, const float* ssm_a,
+                              float* gate, float* beta, int n_embd, int h_v, void* stream) {
+    if (n_embd % 32 != 0) fail("gdn_conv_l2_and_ab_multi(q8): n_embd must be a multiple of 32");
+    gdn_conv_l2_and_ab_multi_run(history, qkv, conv_w, h, channels, qk_heads, eps, n_tok, t_begin, x, w_alpha, w_beta,
+                                 dt, ssm_a, gate, beta, n_embd, h_v, stream);
+}
+
+namespace {
 // upstream e3c3d6ba: the recurrence with each head's 128 state columns over 4 work-groups of 32
 // columns (128 work-items: the same (column, row group) work-items, each with the same 32 state rows), 4x the
 // work-groups of the one-group-a-head kernel.  Every column's arithmetic is that kernel's; the output norm, which needs
