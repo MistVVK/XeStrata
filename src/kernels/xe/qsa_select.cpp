@@ -881,6 +881,7 @@ sycl::event launch_topk_split(sycl::queue& q, const float* scores, const int32_t
 
 static constexpr int kTopkFilterWgs = 64;
 static constexpr int kTopkWgCap = 512;
+static constexpr int kTopkMultiMaxQ = 8;
 
 struct TopkT1Scratch {
     int32_t wg_cnt[kTopkFilterWgs];
@@ -895,46 +896,49 @@ TopkT1Scratch* topk_t1_scratch_buf(sycl::queue& q) {
     std::lock_guard<std::mutex> lock(mu);
     auto& ptr = bufs[q.get_device()];
     if (ptr == nullptr) {
-        ptr = sycl::malloc_device<TopkT1Scratch>(1, q.get_device(), q.get_context());
+        ptr = sycl::malloc_device<TopkT1Scratch>(kTopkMultiMaxQ, q.get_device(), q.get_context());
         if (ptr != nullptr) {
             sycl::queue init_q(q.get_context(), q.get_device());
-            init_q.memset(ptr, 0, sizeof(TopkT1Scratch)).wait();
+            init_q.memset(ptr, 0, sizeof(TopkT1Scratch) * kTopkMultiMaxQ).wait();
         }
     }
     return ptr;
 }
 
-// Two-kernel multi-WG single-query (nq==1) sampled exact top-k for long-context decode (both Verifier's
-// qsa_block_topk and plain_model's qsa_block_topk_with_current):
-// - Kernel 1 (64 WGs x 256 threads): deterministically computes lower bound lb from <=2048 strided samples in SLM and
-//   filters its contiguous [b0, b1) slice in ascending order into its dedicated scratch->wg_{key,idx}[wg] slice with
-//   zero global atomics and zero filter-loop barriers.
+// Two-kernel multi-WG sampled exact top-k for long-context decode (nq = 1..kTopkMultiMaxQ):
+// - Kernel 1 (nq x filter_wgs WGs x 256 threads): deterministically computes lower bound lb from <=2048 strided
+//   samples in SLM and filters its contiguous [b0, b1) slice in ascending order into its dedicated scratch->wg_* slice
+//   with zero global atomics and zero filter-loop barriers.
 //   If n_eff <= width, WG 0 writes the ascending identity (plus tail union when WithCurrent) and leaves wg_cnt=0.
-// - Kernel 2 (1 WG x 512 threads): scans and resets wg_cnt[0..63] to 0, coalesced-loads the 64 pre-sorted WG slices
-//   into SLM (already strictly ascending in block index, eliminating compaction and bitonic sort), runs exact 4-pass
-//   SLM radix threshold + direct ascending emit (or inline 512-thread global radix fallback) + optional tail union.
+// - Kernel 2 (nq WGs x 512 threads): scans and resets wg_cnt[0..filter_wgs-1] to 0, coalesced-loads the pre-sorted WG
+//   slices into SLM (already strictly ascending in block index, eliminating compaction and bitonic sort), runs exact
+//   4-pass SLM radix threshold + direct ascending emit (or inline 512-thread global radix fallback) + optional tail.
 template <int BlockSize, bool WithCurrent>
-sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores,
-                                 std::conditional_t<WithCurrent, int32_t*, const int32_t*> steps, int64_t max_blocks,
-                                 int64_t cap, int budget, int32_t* ids, TopkT1Scratch* scratch) {
-    (void) max_blocks;
-    (void) cap;
+sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores_all,
+                                 std::conditional_t<WithCurrent, int32_t*, const int32_t*> steps_all,
+                                 int64_t max_blocks, int64_t cap, int budget, int32_t* ids_all,
+                                 TopkT1Scratch* scratch_all, int64_t nq = 1) {
     constexpr int kHistBanks = 4;
-    constexpr int kFilterWgs = kTopkFilterWgs;
     constexpr int kFilterT = 256;
     constexpr int kSampleCap = 2048;
+    const int filter_wgs = (nq <= 1) ? kTopkFilterWgs : (nq <= 2 ? 32 : 16);
 
-    // Kernel 1: strided sample lower bound + 64-WG atomic-free ascending score filter
+    // Kernel 1: strided sample lower bound + multi-WG atomic-free ascending score filter
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> s_key(sycl::range<1>(kSampleCap), h);
         sycl::local_accessor<int, 2> hist(sycl::range<2>(kHistBanks, 256), h);
         sycl::local_accessor<int, 1> s_meta(sycl::range<1>(2), h);   // [0]=digit, [1]=above
         h.parallel_for(
-            sycl::nd_range<1>((size_t) kFilterWgs * kFilterT, kFilterT),
-            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kFilterT), sycl::reqd_sub_group_size(WARP)]] {
+            sycl::nd_range<2>({(size_t) nq, (size_t) filter_wgs * kFilterT}, {1, kFilterT}),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kFilterT), sycl::reqd_sub_group_size(WARP)]] {
                 const auto grp = it.get_group();
-                const int wg = int(it.get_group(0));
-                const int t = int(it.get_local_id(0));
+                const int64_t qi = int64_t(it.get_group(0));
+                const int wg = int(it.get_group(1));
+                const int t = int(it.get_local_id(1));
+                const float* scores = scores_all + qi * max_blocks;
+                auto* steps = steps_all + qi * kStepCount;
+                int32_t* ids = ids_all + qi * cap;
+                TopkT1Scratch* scratch = scratch_all + qi;
                 const int hbank = (t >> 5) & (kHistBanks - 1);
                 const int n_orig = steps[kStepNKv];
                 const int64_t n_eff = WithCurrent ? (int64_t) (n_orig - (n_orig % BlockSize)) : (int64_t) n_orig;
@@ -1008,7 +1012,7 @@ sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores,
                     sycl::group_barrier(grp);
                 }
                 const uint32_t lb = prefix;
-                const int64_t chunk = (nb + kFilterWgs - 1) / kFilterWgs;
+                const int64_t chunk = (nb + filter_wgs - 1) / filter_wgs;
                 const int64_t b0 = (int64_t) wg * chunk;
                 const int64_t b1 = (b0 + chunk < nb) ? (b0 + chunk) : nb;
                 int local_cnt = 0;
@@ -1047,14 +1051,19 @@ sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores,
         sycl::local_accessor<uint32_t, 1> s_key(sycl::range<1>(TS_CAP), h);
         sycl::local_accessor<int32_t, 1> s_idx(sycl::range<1>(TS_CAP), h);
         sycl::local_accessor<int, 2> hist(sycl::range<2>(TS_T / WARP, 256), h);
-        sycl::local_accessor<int, 1> s_wg_off(sycl::range<1>(kFilterWgs + 1), h);
+        sycl::local_accessor<int, 1> s_wg_off(sycl::range<1>(kTopkFilterWgs + 1), h);
         sycl::local_accessor<int, 1> s_meta(sycl::range<1>(4), h);
         h.parallel_for(
-            sycl::nd_range<1>(TS_T, TS_T),
-            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(TS_T), sycl::reqd_sub_group_size(WARP)]] {
+            sycl::nd_range<2>({(size_t) nq, TS_T}, {1, TS_T}),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, TS_T), sycl::reqd_sub_group_size(WARP)]] {
                 const auto grp = it.get_group();
                 const sycl::sub_group sg = it.get_sub_group();
-                const int t = int(it.get_local_id(0));
+                const int64_t qi = int64_t(it.get_group(0));
+                const int t = int(it.get_local_id(1));
+                const float* scores = scores_all + qi * max_blocks;
+                auto* steps = steps_all + qi * kStepCount;
+                int32_t* ids = ids_all + qi * cap;
+                TopkT1Scratch* scratch = scratch_all + qi;
                 const int lane = int(sg.get_local_linear_id());
                 const int warp = int(sg.get_group_linear_id());
                 const int hbank = warp & (kHistBanks - 1);
@@ -1064,9 +1073,9 @@ sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores,
                     WithCurrent ? (int64_t) (n_eff < budget ? (int) n_eff : budget) : (int64_t) steps[kStepWidth];
                 if (n_eff <= width) return;   // completed by WG 0 in Kernel 1 (scratch wg_cnt untouched at 0)
 
-                const int my_cnt = (t < kFilterWgs) ? scratch->wg_cnt[t] : 0;
-                const int my_cells = (t < kFilterWgs) ? scratch->wg_cells[t] : 0;
-                if (t < kFilterWgs && my_cnt != 0) {
+                const int my_cnt = (t < filter_wgs) ? scratch->wg_cnt[t] : 0;
+                const int my_cells = (t < filter_wgs) ? scratch->wg_cells[t] : 0;
+                if (t < filter_wgs && my_cnt != 0) {
                     scratch->wg_cnt[t] = 0;
                     scratch->wg_cells[t] = 0;
                 }
@@ -1074,8 +1083,8 @@ sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores,
                 const int my_off = sycl::exclusive_scan_over_group(grp, my_cnt, sycl::plus<int>());
                 const int n = sycl::reduce_over_group(grp, my_cnt, sycl::plus<int>());
                 const int cells = sycl::reduce_over_group(grp, my_cells, sycl::plus<int>());
-                if (t < kFilterWgs) s_wg_off[t] = my_off;
-                if (t == kFilterWgs) s_wg_off[kFilterWgs] = n;
+                if (t < filter_wgs) s_wg_off[t] = my_off;
+                if (t == filter_wgs) s_wg_off[filter_wgs] = n;
                 sycl::group_barrier(grp);
 
                 const int64_t n_bid = steps[kStepNBid];
@@ -1084,7 +1093,7 @@ sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores,
                 auto s_da = [&](int idx) -> int& { return s_meta[2 + idx]; };
 
                 if (!any_ovf && n > 0 && n <= TS_CAP && cells >= width) {
-                    for (int w = warp; w < kFilterWgs; w += (TS_T / WARP)) {
+                    for (int w = warp; w < filter_wgs; w += (TS_T / WARP)) {
                         const int dst0 = s_wg_off[w];
                         const int cnt_w = s_wg_off[w + 1] - dst0;
                         for (int j = lane; j < cnt_w; j += WARP) {
@@ -1582,58 +1591,107 @@ void qsa_block_scores_rows_q8(const int8_t* pooled_q8, const float* pooled_s, co
                             if (q_lane == 0) dks = dead_s[0];
                         }
 
-                        for (int64_t it_b = 0; it_b < kItersPerWarp; ++it_b) {
-                            const int64_t b_base = b0 + it_b * kBlocksPerIter;
-                            if (b_base > top || b_base >= max_blocks) break;
-                            const int64_t b = b_base + sub_b;
-                            const bool valid = (b <= top && b < max_blocks);
-                            sycl::uint4 kv4(0u);
-                            float ks = 0.0f;
-                            if (valid && b < top) {
-                                const int8_t* key_q = pooled_q8 + b * IDX_DIM;
+                        for (int64_t it_b = 0; it_b < kItersPerWarp; it_b += 2) {
+                            const int64_t b_base0 = b0 + it_b * kBlocksPerIter;
+                            if (b_base0 > top || b_base0 >= max_blocks) break;
+                            const int64_t b_base1 = b_base0 + kBlocksPerIter;
+                            const bool has_b1 = (b_base1 <= top && b_base1 < max_blocks);
+                            const int64_t ba = b_base0 + sub_b;
+                            const int64_t bb = b_base1 + sub_b;
+                            const bool valid_a = (ba <= top && ba < max_blocks);
+                            const bool valid_b = has_b1 && (bb <= top && bb < max_blocks);
+                            sycl::uint4 kv4_a(0u), kv4_b(0u);
+                            float ks_a = 0.0f, ks_b = 0.0f;
+                            if (valid_a && ba < top) {
+                                const int8_t* key_q = pooled_q8 + ba * IDX_DIM;
                                 if constexpr (kAligned16) {
-                                    kv4 = *reinterpret_cast<const sycl::uint4*>(key_q + byte_off);
+                                    kv4_a = *reinterpret_cast<const sycl::uint4*>(key_q + byte_off);
                                 } else {
                                     const auto* kw = reinterpret_cast<const uint32_t*>(key_q + byte_off);
-                                    kv4 = sycl::uint4(kw[0], kw[1], kw[2], kw[3]);
+                                    kv4_a = sycl::uint4(kw[0], kw[1], kw[2], kw[3]);
                                 }
-                                if (q_lane == 0) ks = pooled_s[b];
+                                if (q_lane == 0) ks_a = pooled_s[ba];
+                            }
+                            if (valid_b && bb < top) {
+                                const int8_t* key_q = pooled_q8 + bb * IDX_DIM;
+                                if constexpr (kAligned16) {
+                                    kv4_b = *reinterpret_cast<const sycl::uint4*>(key_q + byte_off);
+                                } else {
+                                    const auto* kw = reinterpret_cast<const uint32_t*>(key_q + byte_off);
+                                    kv4_b = sycl::uint4(kw[0], kw[1], kw[2], kw[3]);
+                                }
+                                if (q_lane == 0) ks_b = pooled_s[bb];
                             }
                             for (int64_t qi = 0; qi < nq; ++qi) {
                                 const int64_t n_bid = int64_t(s_nbid[size_t(qi)]);
-                                const bool is_dead = (b == n_bid);
-                                const sycl::uint4 k_use = is_dead ? dkv4 : kv4;
-                                const float ks_use = is_dead ? dks : ks;
-                                int d[IDX_HEADS];
+                                const bool is_dead_a = (ba == n_bid);
+                                const sycl::uint4 ka = is_dead_a ? dkv4 : kv4_a;
+                                const float ksa = is_dead_a ? dks : ks_a;
+                                sycl::uint4 qv[IDX_HEADS];
 #pragma unroll
                                 for (int hd = 0; hd < IDX_HEADS; ++hd) {
-                                    const uint32_t qx = s_qv[size_t(qi)][hd][q0];
-                                    const uint32_t qy = s_qv[size_t(qi)][hd][q0 + 1];
-                                    const uint32_t qz = s_qv[size_t(qi)][hd][q0 + 2];
-                                    const uint32_t qw = s_qv[size_t(qi)][hd][q0 + 3];
-                                    int acc = xe::dp4a(static_cast<int>(k_use.x()), static_cast<int>(qx), 0);
-                                    acc = xe::dp4a(static_cast<int>(k_use.y()), static_cast<int>(qy), acc);
-                                    acc = xe::dp4a(static_cast<int>(k_use.z()), static_cast<int>(qz), acc);
-                                    d[hd] = xe::dp4a(static_cast<int>(k_use.w()), static_cast<int>(qw), acc);
+                                    qv[hd] = *reinterpret_cast<const sycl::uint4*>(&s_qv[size_t(qi)][hd][q0]);
                                 }
-                                const int s0 = strata_shfl_xor(sg, hi4 ? d[0] : d[2], 4);
-                                const int s1 = strata_shfl_xor(sg, hi4 ? d[1] : d[3], 4);
-                                const int a0 = (hi4 ? d[2] : d[0]) + s0, a1 = (hi4 ? d[3] : d[1]) + s1;
-                                const int s2 = strata_shfl_xor(sg, hi2 ? a0 : a1, 2);
-                                int c = (hi2 ? a1 : a0) + s2;
-                                c += strata_shfl_xor(sg, c, 1);
-                                const int e1 = strata_shfl_xor(sg, c, 2);
-                                const int e2 = strata_shfl_xor(sg, c, 4);
-                                const int e3 = strata_shfl_xor(sg, c, 6);
-                                if (q_lane == 0 && valid && b <= n_bid) {
-                                    const float h0 = static_cast<float>(c) * (ks_use * s_qs[size_t(qi)][0]);
-                                    const float h1 = static_cast<float>(e1) * (ks_use * s_qs[size_t(qi)][1]);
-                                    const float h2 = static_cast<float>(e2) * (ks_use * s_qs[size_t(qi)][2]);
-                                    const float h3 = static_cast<float>(e3) * (ks_use * s_qs[size_t(qi)][3]);
-                                    float score = (h0 > 0.0f ? h0 : 0.0f) + (h1 > 0.0f ? h1 : 0.0f) +
-                                                  (h2 > 0.0f ? h2 : 0.0f) + (h3 > 0.0f ? h3 : 0.0f);
-                                    if (is_dead && (s_nkv[size_t(qi)] % R) != 0) score += 1e9f;
-                                    scores[qi * max_blocks + b] = score;
+                                {
+                                    int d[IDX_HEADS];
+#pragma unroll
+                                    for (int hd = 0; hd < IDX_HEADS; ++hd) {
+                                        int acc = xe::dp4a(static_cast<int>(ka.x()), static_cast<int>(qv[hd].x()), 0);
+                                        acc = xe::dp4a(static_cast<int>(ka.y()), static_cast<int>(qv[hd].y()), acc);
+                                        acc = xe::dp4a(static_cast<int>(ka.z()), static_cast<int>(qv[hd].z()), acc);
+                                        d[hd] = xe::dp4a(static_cast<int>(ka.w()), static_cast<int>(qv[hd].w()), acc);
+                                    }
+                                    const int s0 = strata_shfl_xor(sg, hi4 ? d[0] : d[2], 4);
+                                    const int s1 = strata_shfl_xor(sg, hi4 ? d[1] : d[3], 4);
+                                    const int a0 = (hi4 ? d[2] : d[0]) + s0, a1 = (hi4 ? d[3] : d[1]) + s1;
+                                    const int s2 = strata_shfl_xor(sg, hi2 ? a0 : a1, 2);
+                                    int c = (hi2 ? a1 : a0) + s2;
+                                    c += strata_shfl_xor(sg, c, 1);
+                                    const int e1 = strata_shfl_xor(sg, c, 2);
+                                    const int e2 = strata_shfl_xor(sg, c, 4);
+                                    const int e3 = strata_shfl_xor(sg, c, 6);
+                                    if (q_lane == 0 && valid_a && ba <= n_bid) {
+                                        const float h0 = static_cast<float>(c) * (ksa * s_qs[size_t(qi)][0]);
+                                        const float h1 = static_cast<float>(e1) * (ksa * s_qs[size_t(qi)][1]);
+                                        const float h2 = static_cast<float>(e2) * (ksa * s_qs[size_t(qi)][2]);
+                                        const float h3 = static_cast<float>(e3) * (ksa * s_qs[size_t(qi)][3]);
+                                        float score = (h0 > 0.0f ? h0 : 0.0f) + (h1 > 0.0f ? h1 : 0.0f) +
+                                                      (h2 > 0.0f ? h2 : 0.0f) + (h3 > 0.0f ? h3 : 0.0f);
+                                        if (is_dead_a && (s_nkv[size_t(qi)] % R) != 0) score += 1e9f;
+                                        scores[qi * max_blocks + ba] = score;
+                                    }
+                                }
+                                if (has_b1) {
+                                    const bool is_dead_b = (bb == n_bid);
+                                    const sycl::uint4 kb = is_dead_b ? dkv4 : kv4_b;
+                                    const float ksb = is_dead_b ? dks : ks_b;
+                                    int d[IDX_HEADS];
+#pragma unroll
+                                    for (int hd = 0; hd < IDX_HEADS; ++hd) {
+                                        int acc = xe::dp4a(static_cast<int>(kb.x()), static_cast<int>(qv[hd].x()), 0);
+                                        acc = xe::dp4a(static_cast<int>(kb.y()), static_cast<int>(qv[hd].y()), acc);
+                                        acc = xe::dp4a(static_cast<int>(kb.z()), static_cast<int>(qv[hd].z()), acc);
+                                        d[hd] = xe::dp4a(static_cast<int>(kb.w()), static_cast<int>(qv[hd].w()), acc);
+                                    }
+                                    const int s0 = strata_shfl_xor(sg, hi4 ? d[0] : d[2], 4);
+                                    const int s1 = strata_shfl_xor(sg, hi4 ? d[1] : d[3], 4);
+                                    const int a0 = (hi4 ? d[2] : d[0]) + s0, a1 = (hi4 ? d[3] : d[1]) + s1;
+                                    const int s2 = strata_shfl_xor(sg, hi2 ? a0 : a1, 2);
+                                    int c = (hi2 ? a1 : a0) + s2;
+                                    c += strata_shfl_xor(sg, c, 1);
+                                    const int e1 = strata_shfl_xor(sg, c, 2);
+                                    const int e2 = strata_shfl_xor(sg, c, 4);
+                                    const int e3 = strata_shfl_xor(sg, c, 6);
+                                    if (q_lane == 0 && valid_b && bb <= n_bid) {
+                                        const float h0 = static_cast<float>(c) * (ksb * s_qs[size_t(qi)][0]);
+                                        const float h1 = static_cast<float>(e1) * (ksb * s_qs[size_t(qi)][1]);
+                                        const float h2 = static_cast<float>(e2) * (ksb * s_qs[size_t(qi)][2]);
+                                        const float h3 = static_cast<float>(e3) * (ksb * s_qs[size_t(qi)][3]);
+                                        float score = (h0 > 0.0f ? h0 : 0.0f) + (h1 > 0.0f ? h1 : 0.0f) +
+                                                      (h2 > 0.0f ? h2 : 0.0f) + (h3 > 0.0f ? h3 : 0.0f);
+                                        if (is_dead_b && (s_nkv[size_t(qi)] % R) != 0) score += 1e9f;
+                                        scores[qi * max_blocks + bb] = score;
+                                    }
                                 }
                             }
                         }
@@ -2506,9 +2564,9 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     }
     if (sample_on && s.idx_block == R &&
         max_blocks > static_cast<int64_t>(TK_CACHED_T) * TK_CACHED_ROUNDS && topk_sample_fits<R>(q)) {
-        if (nq == 1 && multi_on) {
+        if (nq <= kTopkMultiMaxQ && multi_on) {
             if (TopkT1Scratch* scratch = topk_t1_scratch_buf(q); scratch != nullptr) {
-                finish(stream, launch_topk_t1_multi<R, false>(q, scores, steps, max_blocks, cap, 0, ids, scratch),
+                finish(stream, launch_topk_t1_multi<R, false>(q, scores, steps, max_blocks, cap, 0, ids, scratch, nq),
                        "qsa_block_topk t1_multi");
                 return;
             }
