@@ -1278,7 +1278,29 @@ struct Df2IntelLayoutCheck {
     }
 };
 
-template <int P, int WGN_M, int RT, int KS_WG, bool USE_SLM_A = true>
+template <bool Q4>
+inline df2_u32x4 df2_load_w16(const void* q_base, size_t row_in_seg, size_t n_in, int st, int bi0, int h8, int rl,
+                              int c16) {
+    if constexpr (Q4) {
+        const size_t row_bytes = n_in / 2;
+        const uint8_t* p = static_cast<const uint8_t*>(q_base) + row_in_seg * row_bytes +
+                           (size_t) h8 * 8 * row_bytes + (size_t) st * 2048 + (size_t) rl * 256 + (size_t) bi0 * 16 +
+                           (size_t) c16 * 8;
+        const sycl::uint2 raw = *reinterpret_cast<const sycl::uint2*>(p);
+        return df2_u32x4{
+            (((raw.x() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u,
+            ((((raw.x() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u,
+            (((raw.y() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u,
+            ((((raw.y() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u,
+        };
+    } else {
+        const uint8_t* p = static_cast<const uint8_t*>(q_base) + row_in_seg * n_in + (size_t) h8 * 8 * n_in +
+                           (size_t) st * 4096 + (size_t) rl * 512 + (size_t) bi0 * 32 + (size_t) c16 * 16;
+        return *reinterpret_cast<const df2_u32x4*>(p);
+    }
+}
+
+template <int P, int WGN_M, int RT, int KS_WG, bool USE_SLM_A = true, bool Q4 = false>
 struct Df2Q8MmaKernel {
     static constexpr int SG = (P == 0) ? 16 : (P == 1) ? 8 : 32;
     static constexpr int TILE_ROWS = (P == 1) ? 8 : 16;
@@ -1389,16 +1411,13 @@ struct Df2Q8MmaKernel {
 #pragma unroll
                 for (int rt = 0; rt < RT; ++rt) {
                     if (!active[rt]) continue;
-                    const uint8_t* q_seg = static_cast<const uint8_t*>(sgm[rt].q) +
-                                           (size_t) row_in_seg[rt] * (size_t) n_in +
-                                           (size_t) st * 4096 + (size_t) bi0 * 32;
                     for (int idx = lane; idx < TN * 8; idx += SG) {
                         const int rr = idx >> 3;
                         const int c16 = idx & 7;
                         const int h8 = rr >> 3;
                         const int rl = rr & 7;
-                        const df2_u32x4 v = *reinterpret_cast<const df2_u32x4*>(
-                            q_seg + (size_t) h8 * 8 * (size_t) n_in + (size_t) rl * 512 + (size_t) c16 * 16);
+                        const df2_u32x4 v =
+                            df2_load_w16<Q4>(sgm[rt].q, (size_t) row_in_seg[rt], (size_t) n_in, st, bi0, h8, rl, c16);
                         const int vnni_row = c16 * 4;
                         bw_sg[(vnni_row + 0) * TN + rr] = v[0];
                         bw_sg[(vnni_row + 1) * TN + rr] = v[1];
@@ -1504,9 +1523,6 @@ struct Df2Q8MmaKernel {
 #pragma unroll
                 for (int rt = 0; rt < RT; ++rt) {
                     if (!active[rt]) continue;
-                    const uint8_t* q_seg = static_cast<const uint8_t*>(sgm[rt].q) +
-                                           (size_t) row_in_seg[rt] * (size_t) n_in +
-                                           (size_t) st * 4096 + (size_t) bi0 * 32;
 #pragma unroll
                     for (int rp = 0; rp < 4; ++rp) {
                         const int idx = rp * 32 + lane;
@@ -1514,8 +1530,8 @@ struct Df2Q8MmaKernel {
                         const int c16 = idx & 7;
                         const int h8 = rr >> 3;
                         const int rl = rr & 7;
-                        const df2_u32x4 v = *reinterpret_cast<const df2_u32x4*>(
-                            q_seg + (size_t) h8 * 8 * (size_t) n_in + (size_t) rl * 512 + (size_t) c16 * 16);
+                        const df2_u32x4 v =
+                            df2_load_w16<Q4>(sgm[rt].q, (size_t) row_in_seg[rt], (size_t) n_in, st, bi0, h8, rl, c16);
                         *reinterpret_cast<df2_u32x4*>(
                             s_w_sg + (size_t) rr * kNvRowStrideU32 + (size_t) c16 * 4) = v;
                     }
@@ -1704,9 +1720,6 @@ struct Df2Q8MmaKernel {
 #pragma unroll
                 for (int rt = 0; rt < RT; ++rt) {
                     if (!active[rt]) continue;
-                    const uint8_t* q_seg = static_cast<const uint8_t*>(sgm[rt].q) +
-                                           (size_t) row_in_seg[rt] * (size_t) n_in +
-                                           (size_t) st * 4096 + (size_t) bi0 * 32;
 #pragma unroll
                     for (int rp = 0; rp < kSubB; ++rp) {
                         const int idx = rp * 32 + lane;
@@ -1714,8 +1727,8 @@ struct Df2Q8MmaKernel {
                         const int c16 = idx & kC16Mask;
                         const int h8 = rr >> 3;
                         const int rl = rr & 7;
-                        const df2_u32x4 v = *reinterpret_cast<const df2_u32x4*>(
-                            q_seg + (size_t) h8 * 8 * (size_t) n_in + (size_t) rl * 512 + (size_t) c16 * 16);
+                        const df2_u32x4 v =
+                            df2_load_w16<Q4>(sgm[rt].q, (size_t) row_in_seg[rt], (size_t) n_in, st, bi0, h8, rl, c16);
 #if defined(__GFX12__)
                         const df2_u32x4 vw = (rr & 8) ? df2_u32x4{v[2], v[3], v[0], v[1]} : v;
                         const int sw = (kSubB == 4) ? (c16 ^ (rr & 7)) : (c16 ^ ((rr >> 1) & 3));
@@ -1879,10 +1892,10 @@ struct Df2Q8MmaKernel {
     }
 };
 
-template <int P, int WGN_M, int RT, int KS_WG, bool USE_SLM_A = true>
+template <int P, int WGN_M, int RT, int KS_WG, bool USE_SLM_A = true, bool Q4 = false>
 void gemm_mma_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq, const float* xd,
                      int tiles) {
-    using K = Df2Q8MmaKernel<P, WGN_M, RT, KS_WG, USE_SLM_A>;
+    using K = Df2Q8MmaKernel<P, WGN_M, RT, KS_WG, USE_SLM_A, Q4>;
     const int nb = n_in / 32, steps = nb / 16;
     const size_t groups = ((size_t) total_rows + (size_t) K::WG_ROWS - 1) / (size_t) K::WG_ROWS;
     qu.submit([&](sycl::handler& h) {
@@ -1941,32 +1954,37 @@ bool df2_intel_layout_ok(sycl::queue& q) {
     return res == 1;
 }
 
-int detect_df2_q8_mma_path(sycl::queue& qu) {
+template <bool Q4>
+int detect_df2_mma_path_t(sycl::queue& qu) {
     static core::PerDevice<int> cache;
     return cache.get(qu.get_device(), [&qu] {
         if (no_xmx()) return -1;
         const sycl::device d = qu.get_device();
         if (has_form(d, MatrixForm::wmma)) {
-            using K = Df2Q8MmaKernel<3, 2, 1, 2, false>;
+            using K = Df2Q8MmaKernel<3, 2, 1, 2, false, Q4>;
             if (xe::has_sub_group(d, 32) && df2_mma_fits<K>(d) && df2_builds<K>(qu)) return 3;
             return -1;
         }
         if (has_form(d, MatrixForm::mma_s8)) {
-            using K = Df2Q8MmaKernel<2, 4, 1, 1, true>;
+            using K = Df2Q8MmaKernel<2, 4, 1, 1, true, Q4>;
             if (xe::has_sub_group(d, 32) && df2_mma_fits<K>(d) && df2_nv_attn_ok(qu) && df2_builds<K>(qu)) return 2;
             return -1;
         }
         const auto combos = matrix_combinations(d);
         if (xe::has_sub_group(d, 16) && df2_reported_i8(combos, 8, 16, 32)) {
-            using K = Df2Q8MmaKernel<0, 4, 1, 1, true>;
+            using K = Df2Q8MmaKernel<0, 4, 1, 1, true, Q4>;
             if (df2_mma_fits<K>(d) && df2_builds<K>(qu) && df2_intel_layout_ok<16>(qu)) return 0;
         }
         if (xe::has_sub_group(d, 8) && df2_reported_i8(combos, 8, 8, 32)) {
-            using K = Df2Q8MmaKernel<1, 8, 1, 1, true>;
+            using K = Df2Q8MmaKernel<1, 8, 1, 1, true, Q4>;
             if (df2_mma_fits<K>(d) && df2_builds<K>(qu) && df2_intel_layout_ok<8>(qu)) return 1;
         }
         return -1;
     });
+}
+
+int detect_df2_mma_path(sycl::queue& qu, bool q4) {
+    return q4 ? detect_df2_mma_path_t<true>(qu) : detect_df2_mma_path_t<false>(qu);
 }
 
 // Warp row-split & MMA GEMM table:
@@ -2015,6 +2033,21 @@ void gemm_dispatch(int v, bool q4, sycl::queue& qu, const Df2Segs& segs, int tot
             case 4: gemm_pair16_nc<1, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
             case 5: gemm_pair16_nc<2, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
             case 6: gemm_pair16_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 7: gemm_mma_launch<0, 4, 1, 1, true, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 8: gemm_mma_launch<0, 4, 2, 1, true, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 9: gemm_mma_launch<1, 4, 2, 1, true, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 10: gemm_mma_launch<1, 8, 1, 1, true, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 11: gemm_mma_launch<2, 2, 1, 1, true, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 12: gemm_mma_launch<2, 4, 1, 1, true, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 13: gemm_mma_launch<2, 4, 2, 1, true, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 14: gemm_mma_launch<3, 1, 1, 1, false, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 15: gemm_mma_launch<3, 2, 1, 1, false, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 16: gemm_mma_launch<3, 4, 2, 1, false, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 17: gemm_mma_launch<3, 2, 1, 2, false, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 18: gemm_mma_launch<3, 1, 1, 4, false, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 19: gemm_mma_launch<3, 1, 1, 8, false, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 20: gemm_mma_launch<3, 2, 1, 2, true, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+            case 21: gemm_mma_launch<3, 1, 1, 4, true, true>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
             default: gemm_sg32_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
         }
     } else {
@@ -2096,10 +2129,10 @@ void gemm_run_group(sycl::queue& qu, const Df2Segs& segs, int total_rows, bool q
         sg16 = xe::has_sub_group(qu.get_device(), 16);
         if (pair_mode == 1 && !sg16) throw std::runtime_error("XESTRATA_DF2_GEMM_PAIR16 needs subgroup size 16");
     }
-    const bool mma_shape = !q4 && ncols == 8;
+    const bool mma_shape = (ncols == 8);
     int mma_path = -1;
     if (mma_shape && mma_mode >= 0) {
-        mma_path = detect_df2_q8_mma_path(qu);
+        mma_path = detect_df2_mma_path(qu, q4);
         if (mma_mode == 1 && mma_path < 0) throw std::runtime_error("XESTRATA_DF2_GEMM_MMA needs INT8 matrix support");
     }
     if (mma_shape && mma_mode == 1 && pair_mode == 1) {
