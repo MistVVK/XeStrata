@@ -13192,6 +13192,9 @@ void launch_moe_direct_multi_impl(const MoeExpertWeights* buckets, int n_b, cons
         if (kw_env == 2 && tbl.nkb >= 2u) return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
         if (kw_env == 4 && use_kw4) return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
         if constexpr (decltype(sg_tag)::value == 16) {
+            if (groups >= 512u && tbl.nkb >= 4u) {
+                return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
+            }
             return use_kw4 ? dispatch_fm(std::integral_constant<int, 4>{}, sg_tag)
                            : dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
         } else {
@@ -13262,6 +13265,9 @@ void launch_moe_direct_multi_dedup_impl(const MoeExpertWeights* buckets, int n_b
         if (kw_env == 2 && tbl.nkb >= 2u) return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
         if (kw_env == 4 && use_kw4) return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
         if constexpr (decltype(sg_tag)::value == 16) {
+            if (groups >= 512u && tbl.nkb >= 4u) {
+                return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
+            }
             return use_kw4 ? dispatch_fm(std::integral_constant<int, 4>{}, sg_tag)
                            : dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
         } else {

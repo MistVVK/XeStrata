@@ -975,7 +975,7 @@
   },
   "GR_UP_PTX": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:4003"
+    "src/kernels/xe/fused_gr.cpp:4002"
    ]
   },
   "GUIDANCE_DUMP": {
@@ -995,23 +995,23 @@
   },
   "HC_DOWN_FUSE": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:4669"
+    "src/kernels/xe/fused_gr.cpp:4668"
    ]
   },
   "HC_ESIMD": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:4605",
+    "src/kernels/xe/fused_gr.cpp:4604",
     "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5226"
    ]
   },
   "HC_FMT": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:2685"
+    "src/kernels/xe/fused_gr.cpp:2684"
    ]
   },
   "HC_FUSE": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:1436"
+    "src/kernels/xe/fused_gr.cpp:1435"
    ]
   },
   "HC_HOST": {
@@ -1044,7 +1044,7 @@
   },
   "HC_SPLIT": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:2341"
+    "src/kernels/xe/fused_gr.cpp:2340"
    ]
   },
   "HC_STRIP_B": {
@@ -1054,7 +1054,7 @@
   },
   "HC_V2": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:1430"
+    "src/kernels/xe/fused_gr.cpp:1429"
    ]
   },
   "HEAD_MIX_MULTI": {
@@ -1315,7 +1315,7 @@
   },
   "IQR_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_mma.cpp:6346"
+    "src/kernels/xe/iqr_mma.cpp:6459"
    ]
   },
   "IQR_GEMV_KW": {
@@ -1325,7 +1325,7 @@
   },
   "IQR_XMX_SMALL_KW": {
    "reads": [
-    "src/kernels/xe/iqr_mma.cpp:6960"
+    "src/kernels/xe/iqr_mma.cpp:7073"
    ]
   },
   "IQ_GATHER": {
@@ -1828,8 +1828,8 @@
   },
   "MOE_2STAGE_I8": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13430",
-    "src/kernels/xe/iqr_moe.cpp:13790"
+    "src/kernels/xe/iqr_moe.cpp:13436",
+    "src/kernels/xe/iqr_moe.cpp:13796"
    ]
   },
   "MOE_CED_NATIVE_K": {
@@ -1869,7 +1869,7 @@
   },
   "MOE_FUSE_W2": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14379"
+    "src/kernels/xe/iqr_moe.cpp:14385"
    ]
   },
   "MOE_GU_FUSE": {
@@ -1904,12 +1904,12 @@
   },
   "MOE_W2_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13338"
+    "src/kernels/xe/iqr_moe.cpp:13344"
    ]
   },
   "MOE_WM_GU_BM128": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13592"
+    "src/kernels/xe/iqr_moe.cpp:13598"
    ]
   },
   "MOSS_EDIT": {

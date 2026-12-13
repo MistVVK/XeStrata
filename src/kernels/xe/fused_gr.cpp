@@ -1307,14 +1307,13 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
             static core::PerDevice<bool> prefer_cols16;
             const bool use_cols16 =
                 (cols_env == 16) ||
-                (cols_env != 32 && T <= 2 && prefer_cols16.get(q.get_device(), [&] {
+                (cols_env != 32 && prefer_cols16.get(q.get_device(), [&] {
                     const auto dev = q.get_device();
                     const int sg_w = xe::native_sg_16_or_32(dev);
                     const uint32_t cu = dev.get_info<sycl::info::device::max_compute_units>();
                     constexpr uint32_t kWgs32 = static_cast<uint32_t>(N / 32);
-                    // When q8_1 block output is unused (MIX2) and T <= 2, COLS=16 doubles WG count (64 -> 128 at N=2048)
-                    // to fill wide Intel Xe-core arrays (SG=16) and non-power-of-two SM counts without doubling large-T
-                    // partial-sum reductions from global memory.
+                    // When q8_1 block output is unused (MIX2), COLS=16 doubles WG count (64 -> 128 at N=2048)
+                    // to fill wide Intel Xe-core arrays (SG=16) and non-power-of-two SM counts across T=1..8.
                     return (sg_w == 16) || (cu > 32u && (kWgs32 % cu) != 0u);
                 }));
             if (use_cols16) return gr_up_q8_select<N, LR, T, 16>(q, m, part, ssg);

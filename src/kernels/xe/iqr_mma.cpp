@@ -742,6 +742,7 @@ struct IqrXmx16SmallKernel {
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> nxt_r[2];
         [[maybe_unused]] MadgRawUnit<kMgG, kMgK> cur_m[2];
         [[maybe_unused]] MadgRawUnit<kMgG, kMgK> nxt_m[2];
+        [[maybe_unused]] std::conditional_t<B == 8, u32x4, uint8_t> cur_i8[B == 8 ? 8 : 1];
         if constexpr (B < 8) {
             const bool live0 = static_cast<uint32_t>(sgid) < a.c.nkb;
             cur_r[0] = fetch_unit<B, true>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
@@ -754,6 +755,19 @@ struct IqrXmx16SmallKernel {
                                                    static_cast<uint32_t>(lane), live0);
             cur_m[1] = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
                                                    static_cast<uint32_t>(lane + 16), live0);
+        } else if constexpr (B == 8) {
+            const auto* w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
+            const int dr = lane >> 3;
+            const int c16 = lane & 7;
+            const bool live0 = static_cast<uint32_t>(sgid) < a.c.nkb;
+            const size_t k0 = static_cast<size_t>(sgid) * kBlockK + static_cast<size_t>(c16) * 16u;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t rr = row0 + static_cast<uint32_t>(i * 2 + dr);
+                cur_i8[i] = (live0 && rr < a.c.N)
+                                ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(rr) * static_cast<size_t>(a.c.K) + k0)
+                                : u32x4{0u, 0u, 0u, 0u};
+            }
         }
 
         for (uint32_t kb = static_cast<uint32_t>(sgid); kb < a.c.nkb; kb += static_cast<uint32_t>(KW)) {
@@ -780,6 +794,29 @@ struct IqrXmx16SmallKernel {
                 decode_madg_raw_to_vnni<JN, kMgG, kMgK>(cur_m, a.c, lane, 0, bw_sg);
                 cur_m[0] = nxt_m[0];
                 cur_m[1] = nxt_m[1];
+            } else if constexpr (B == 8) {
+                const auto* w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
+                const int dr = lane >> 3;
+                const int c16 = lane & 7;
+                const bool has_nxt = (kb + static_cast<uint32_t>(KW)) < a.c.nkb;
+                const size_t k_nxt =
+                    static_cast<size_t>(kb + static_cast<uint32_t>(KW)) * kBlockK + static_cast<size_t>(c16) * 16u;
+                constexpr size_t kLd = static_cast<size_t>(kVnniLd<JN>);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r_loc = i * 2 + dr;
+                    const uint32_t rr = row0 + static_cast<uint32_t>(r_loc);
+                    const u32x4 nxt_v =
+                        (has_nxt && rr < a.c.N)
+                            ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(rr) * static_cast<size_t>(a.c.K) + k_nxt)
+                            : u32x4{0u, 0u, 0u, 0u};
+                    const u32x4 v = cur_i8[i];
+                    bw_sg[static_cast<size_t>(c16 * 4 + 0) * kLd + static_cast<size_t>(r_loc)] = v[0];
+                    bw_sg[static_cast<size_t>(c16 * 4 + 1) * kLd + static_cast<size_t>(r_loc)] = v[1];
+                    bw_sg[static_cast<size_t>(c16 * 4 + 2) * kLd + static_cast<size_t>(r_loc)] = v[2];
+                    bw_sg[static_cast<size_t>(c16 * 4 + 3) * kLd + static_cast<size_t>(r_loc)] = v[3];
+                    cur_i8[i] = nxt_v;
+                }
             } else {
                 decode_unit_to_vnni<JN, B>(a.c, rt, kb, lane, 0, bw_sg);
             }
@@ -3731,12 +3768,26 @@ struct IqrNvSmallKernel {
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> nxt_r{};
         [[maybe_unused]] MadgRawUnit<kMgG, kMgK> cur_m{};
         [[maybe_unused]] MadgRawUnit<kMgG, kMgK> nxt_m{};
+        [[maybe_unused]] std::conditional_t<B == 8, u32x4, uint8_t> cur_i8[B == 8 ? 4 : 1];
         if constexpr (B < 8) {
             cur_r = fetch_unit<B, true>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
                                         static_cast<uint32_t>(lane), static_cast<uint32_t>(sgid) < a.c.nkb);
         } else if constexpr (is_madg_b(B)) {
             cur_m = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
                                                 static_cast<uint32_t>(lane), static_cast<uint32_t>(sgid) < a.c.nkb);
+        } else if constexpr (B == 8) {
+            const auto* w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
+            const int dr = lane >> 3;
+            const int c16 = lane & 7;
+            const bool live0 = static_cast<uint32_t>(sgid) < a.c.nkb;
+            const size_t k0 = static_cast<size_t>(sgid) * kBlockK + static_cast<size_t>(c16) * 16u;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t rr = row0 + static_cast<uint32_t>(i * 4 + dr);
+                cur_i8[i] = (live0 && rr < a.c.N)
+                                ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(rr) * static_cast<size_t>(a.c.K) + k0)
+                                : u32x4{0u, 0u, 0u, 0u};
+            }
         }
 
         for (uint32_t kb = static_cast<uint32_t>(sgid); kb < a.c.nkb; kb += static_cast<uint32_t>(KW)) {
@@ -3755,6 +3806,30 @@ struct IqrNvSmallKernel {
                 }
                 decode_madg_raw_to_str32<kMgG, kMgK, kTrLd>(cur_m, a.c, lane, s_tr);
                 cur_m = nxt_m;
+            } else if constexpr (B == 8) {
+                const auto* w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
+                const int dr = lane >> 3;
+                const int c16 = lane & 7;
+                const bool has_nxt = (kb + static_cast<uint32_t>(KW)) < a.c.nkb;
+                const size_t k_nxt =
+                    static_cast<size_t>(kb + static_cast<uint32_t>(KW)) * kBlockK + static_cast<size_t>(c16) * 16u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int r_loc = i * 4 + dr;
+                    const uint32_t rr = row0 + static_cast<uint32_t>(r_loc);
+                    const u32x4 nxt_v =
+                        (has_nxt && rr < a.c.N)
+                            ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(rr) * static_cast<size_t>(a.c.K) + k_nxt)
+                            : u32x4{0u, 0u, 0u, 0u};
+                    const u32x4 v = cur_i8[i];
+                    uint32_t* dst =
+                        s_tr + static_cast<size_t>(r_loc) * static_cast<size_t>(kTrLd) + static_cast<size_t>(c16) * 4u;
+                    dst[0] = v[0];
+                    dst[1] = v[1];
+                    dst[2] = v[2];
+                    dst[3] = v[3];
+                    cur_i8[i] = nxt_v;
+                }
             } else {
                 decode_unit_to_str32<B, kTrLd>(a.c, rt, kb, lane, s_tr);
             }
@@ -4991,12 +5066,26 @@ struct IqrWmSmallKernel {
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> nxt_r{};
         [[maybe_unused]] MadgRawUnit<kMgG, kMgK> cur_m{};
         [[maybe_unused]] MadgRawUnit<kMgG, kMgK> nxt_m{};
+        [[maybe_unused]] std::conditional_t<B == 8, u32x4, uint8_t> cur_i8[B == 8 ? 4 : 1];
         if constexpr (B < 8) {
             cur_r = fetch_unit<B, true>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
                                         static_cast<uint32_t>(lane), static_cast<uint32_t>(sgid) < a.c.nkb);
         } else if constexpr (is_madg_b(B)) {
             cur_m = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
                                                 static_cast<uint32_t>(lane), static_cast<uint32_t>(sgid) < a.c.nkb);
+        } else if constexpr (B == 8) {
+            const auto* w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
+            const int dr = lane >> 3;
+            const int c16 = lane & 7;
+            const bool live0 = static_cast<uint32_t>(sgid) < a.c.nkb;
+            const size_t k0 = static_cast<size_t>(sgid) * kBlockK + static_cast<size_t>(c16) * 16u;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t rr = row0 + static_cast<uint32_t>(i * 4 + dr);
+                cur_i8[i] = (live0 && rr < a.c.N)
+                                ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(rr) * static_cast<size_t>(a.c.K) + k0)
+                                : u32x4{0u, 0u, 0u, 0u};
+            }
         }
 
         for (uint32_t kb = static_cast<uint32_t>(sgid); kb < a.c.nkb; kb += static_cast<uint32_t>(KW)) {
@@ -5015,6 +5104,30 @@ struct IqrWmSmallKernel {
                 }
                 decode_madg_raw_to_str32<kMgG, kMgK, kTrLd>(cur_m, a.c, lane, s_tr);
                 cur_m = nxt_m;
+            } else if constexpr (B == 8) {
+                const auto* w8 = reinterpret_cast<const int8_t*>(a.c.w_u32);
+                const int dr = lane >> 3;
+                const int c16 = lane & 7;
+                const bool has_nxt = (kb + static_cast<uint32_t>(KW)) < a.c.nkb;
+                const size_t k_nxt =
+                    static_cast<size_t>(kb + static_cast<uint32_t>(KW)) * kBlockK + static_cast<size_t>(c16) * 16u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int r_loc = i * 4 + dr;
+                    const uint32_t rr = row0 + static_cast<uint32_t>(r_loc);
+                    const u32x4 nxt_v =
+                        (has_nxt && rr < a.c.N)
+                            ? *reinterpret_cast<const u32x4*>(w8 + static_cast<size_t>(rr) * static_cast<size_t>(a.c.K) + k_nxt)
+                            : u32x4{0u, 0u, 0u, 0u};
+                    const u32x4 v = cur_i8[i];
+                    uint32_t* dst =
+                        s_tr + static_cast<size_t>(r_loc) * static_cast<size_t>(kTrLd) + static_cast<size_t>(c16) * 4u;
+                    dst[0] = v[0];
+                    dst[1] = v[1];
+                    dst[2] = v[2];
+                    dst[3] = v[3];
+                    cur_i8[i] = nxt_v;
+                }
             } else {
                 decode_unit_to_str32<B, kTrLd>(a.c, rt, kb, lane, s_tr);
             }
@@ -6963,9 +7076,12 @@ int xmx_small_kw_env() noexcept {
     return kw;
 }
 
-bool xmx16_small_kw8_ok(const sycl::queue& q, uint32_t nkb) {
+bool xmx16_small_kw8_ok(const sycl::queue& q, uint32_t nkb, uint32_t n_rows) {
     const int kw_env = xmx_small_kw_env();
     if (kw_env == 4 || nkb < 8u) return false;
+    // Large-N projections (e.g. lm_head 248k/106k, qkv 8192) already saturate all Xe-cores with >= 512 row-tiles;
+    // KW=4 doubles per-SG K-iterations so software pipelining hides global latency and halves SLM reduction cost.
+    if (kw_env != 8 && n_rows >= 8192u) return false;
     static core::PerDevice<bool> fits;
     return fits.get(q.get_device(), [&q] {
         const auto d = q.get_device();
@@ -6995,7 +7111,7 @@ bool run_mma_pair_small(sycl::queue& q, int backend, const MmaArgs& a, const Pai
     switch (backend) {
         case 1:
             if (a.M <= 8) {
-                const bool kw8 = xmx16_small_kw8_ok(q, a.c.nkb);
+                const bool kw8 = xmx16_small_kw8_ok(q, a.c.nkb, a.c.N + pr.c1.N);
                 ev = kw8 ? dispatch_xmx16_small<8, Xmx16Small8Kw8GlobalPair, Xmx16Small8Kw8Pair, false, true>(q, a, b,
                                                                                                               pr)
                          : dispatch_xmx16_small<8, Xmx16Small8GlobalPair, Xmx16Small8Pair, false, true>(q, a, b, pr);
@@ -7030,7 +7146,7 @@ bool run_mma_one(sycl::queue& q, void* stream, int backend, const MmaArgs& a, in
             case 1:
                 if (small) {
                     if (a.M <= 8) {
-                        const bool kw8 = xmx16_small_kw8_ok(q, a.c.nkb);
+                        const bool kw8 = xmx16_small_kw8_ok(q, a.c.nkb, a.c.N);
                         ev = kw8 ? dispatch_xmx16_small<8, Xmx16Small8Kw8Global, Xmx16Small8Kw8, false>(q, a, b)
                                  : dispatch_xmx16_small<8, Xmx16Small8Global, Xmx16Small8, false>(q, a, b);
                     } else {
