@@ -2959,6 +2959,20 @@ bool Verifier::window_fits(int T) const {
     return free_b >= graph_bytes_max_ / 2 * 3 + ((size_t) 64 << 20);
 }
 
+int Verifier::snap_tight_window(int T, int max_avail) const {
+    if (!graph_tight_ || T <= 1 || eager_graph_ || !res_graph_ || !all_resident()) return T;
+    const int hi = std::clamp(max_avail, 1, max_t_);
+    const int cur = std::min(T, hi);
+    if (exec_res_[cur] != nullptr) return cur;
+    for (int t = cur + 1; t <= hi; ++t) {
+        if (exec_res_[t] != nullptr) return t;
+    }
+    for (int t = cur - 1; t >= 2; --t) {
+        if (exec_res_[t] != nullptr) return t;
+    }
+    return cur;
+}
+
 bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
     dropped = 0;
     if (fl_active_) {
@@ -3269,9 +3283,11 @@ bool Verifier::capture_res(int T, std::string& err) {
             return false;
         }
         if (strata::gpu::end_capture(cs_, &exec_res_[T])) {
-            if (freed_sizes > 0)
+            if (freed_sizes > 0) {
+                graph_tight_ = true;
                 std::fprintf(stderr, "xestrata verify: no VRAM for the %d-token resident window graph: freed the graphs "
                                      "of %d other window sizes\n", T, freed_sizes);
+            }
             exec_res_tw_[T] = use_tw_ ? int8_t{1} : (qsa_below_bound_ ? int8_t{2} : int8_t{0});
             const bool synced = strata::gpu::stream_sync(cs_);
             std::fprintf(stderr, "xestrata verify: captured the %d-token window with every expert resident (sync %s)\n", T,
@@ -3283,6 +3299,7 @@ bool Verifier::capture_res(int T, std::string& err) {
         std::string eerr;
         if (!evict_window_graph(T, evicted, eerr)) { err = eerr; return false; }
         if (!evicted) { err = cap_err; return false; }
+        graph_tight_ = true;
         ++freed_sizes;
     }
 }
@@ -3293,15 +3310,31 @@ bool Verifier::prepare_resident_graphs(int max_t, int64_t pos0, std::string& err
     if (!capture_commit(err)) return false;
     if (defer_ok() && !capture_commit(err, true)) return false;
     const int hi = std::clamp(max_t, 1, max_t_);
-    for (int T = 1; T <= hi; ++T) {
+    // Capture anchor sizes first (T=1, T=hi, T=(hi+1)/2) so tight-VRAM GPUs hold the most valuable speculative
+    // window sizes before hitting the headroom guard and avoid mid-decode eviction thrashing.
+    int order[strata::kernels::kWindowMaxT] = {};
+    int n_ord = 0;
+    auto push_t = [&](int t) {
+        if (t < 1 || t > hi) return;
+        for (int i = 0; i < n_ord; ++i)
+            if (order[i] == t) return;
+        order[n_ord++] = t;
+    };
+    push_t(1);
+    push_t(hi);
+    push_t((hi + 1) / 2);
+    for (int t = hi - 1; t >= 2; --t) push_t(t);
+    for (int idx = 0; idx < n_ord; ++idx) {
+        const int T = order[idx];
         const bool kv_cpu_split = qsa_kv_vram() > 0 && (pos0 + T) > qsa_kv_vram() &&
                                   ss_->qsa_states[ss_->qsa_primary()].kv_mode == 2 &&
                                   ss_->qsa_states[ss_->qsa_primary()].host.present();
         if (kv_cpu_split) continue;
         // Stop precapturing once remaining free VRAM is tight (< 256 MiB) so small-VRAM GPUs retain headroom for
-        // runtime scratch and on-demand eviction without OOM or eager fallback.
+        // runtime scratch and avoid OOM / recapture thrashing.
         size_t free_b = 0, total_b = 0;
         if (T > 1 && (!window_fits(T) || (strata::gpu::mem_info(&free_b, &total_b) && free_b < ((size_t) 256 << 20)))) {
+            graph_tight_ = true;
             break;
         }
         if (!ensure_batch_scratch(T, err)) return false;

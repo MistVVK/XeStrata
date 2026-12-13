@@ -213,6 +213,9 @@ public:
     /// Whether a window of T tokens can run without running the card out of memory: its graph is captured already,
     /// or the VRAM free leaves room to capture it (half as much again as the most a capture has taken, and 64 MiB)
     bool window_fits(int T) const;
+    /// On tight-VRAM GPUs where not all window graphs fit simultaneously, snap an uncached window size `T` to a
+    /// cached resident graph within `[2, max_avail]` so decode avoids repeated graph eviction/recapture thrashing.
+    int snap_tight_window(int T, int max_avail) const;
     /// Free other single-request window graphs (largest first, keeping `keep_t` and any in-flight size) until
     /// `window_fits(keep_t)` holds or nothing remains to free (#3702).
     bool evict_windows_for(int keep_t, int& evicted_count, std::string& err);
@@ -826,6 +829,7 @@ private:
     std::vector<float*> tree_gdn_tmp_;
     std::vector<float*> tree_conv_tmp_;
     bool tree_oom_ = false;
+    bool graph_tight_ = false;
     struct TreeGraphEntry {
         int M = 0;
         bool use_tw = false;

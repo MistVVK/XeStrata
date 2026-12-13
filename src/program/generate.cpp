@@ -17176,6 +17176,18 @@ int main(int argc, char** argv) {
                     // from an earlier checkpoint - by the prompt path, with other bits than the decode's
                     const int lim = (int) std::min<int64_t>(S, max_new - produced_n);
                     T = std::min(T, lim);
+                    if (!first_window && !from_sfx && T > 1 && chain_n == 0) {
+                        int max_avail = T;
+                        if (neural_ran_this_round && cur_df2) {
+                            const int df2_cap = std::min(S_req, df2_width);
+                            int n_avail = 0;
+                            while (n_avail < df2_cap - 1 && drafts[(size_t) n_avail] >= 0) ++n_avail;
+                            max_avail = std::min(lim, 1 + n_avail);
+                        } else if (neural_ran_this_round && cur_mtp) {
+                            max_avail = std::min(lim, S_mtp_r);
+                        }
+                        T = ver.snap_tight_window(T, max_avail);
+                    }
                     chain_n = std::max(0, std::min(chain_n, lim - T));
                 }
                 int T_mtp = T;
@@ -19925,6 +19937,18 @@ int main(int argc, char** argv) {
             if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_cli))
                 room = (int) std::min<int64_t>(room, (p / adapt_period + 1) * adapt_period - p);
             T = std::min(T, room);
+            if (!first_window && !from_sfx && T > 1) {
+                int max_avail = T;
+                if (neural_ran_this_round && cur_df2) {
+                    const int df2_cap = std::min(o.spec, df2_width);
+                    int n_avail = 0;
+                    while (n_avail < df2_cap - 1 && drafts[(size_t) n_avail] >= 0) ++n_avail;
+                    max_avail = std::min(room, 1 + n_avail);
+                } else if (neural_ran_this_round && cur_mtp) {
+                    max_avail = std::min(room, S_mtp);
+                }
+                T = ver.snap_tight_window(T, max_avail);
+            }
             // A window size whose graph is not captured yet takes VRAM to capture.  Where too little is free (the
             // expert cache fills the card, the reserve held the smaller windows' graphs) first evict larger unused
             // window graphs (#3702); if T still does not fit, run the largest size that does.
