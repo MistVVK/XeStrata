@@ -2203,11 +2203,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                        sel_ + (size_t) tb * cap_, cs);
                     } else {
                         static const bool idx_q8_on = strata::env_auto("QSA_IDX_Q8") != 0;
-                        if (qsa_rows && n > 1)
+                        const bool has_idx_q8 = idx_q8_on && st.idx_pooled_q8 != nullptr &&
+                                                st.idx_pooled_q8_s != nullptr && st.idx_dead_q8 != nullptr &&
+                                                st.idx_dead_q8_s != nullptr;
+                        if (qsa_rows && n > 1 && has_idx_q8)
+                            qsa_block_scores_rows_q8(st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8,
+                                                     st.idx_dead_q8_s, q_win, st_win, n, max_blocks_, s, sc_win, cs);
+                        else if (qsa_rows && n > 1)
                             qsa_block_scores_rows(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win,
                                                   cs);
-                        else if (idx_q8_on && st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_s != nullptr &&
-                                 st.idx_dead_q8 != nullptr && st.idx_dead_q8_s != nullptr)
+                        else if (has_idx_q8)
                             qsa_block_scores_q8(st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s,
                                                 q_win, st_win, n, max_blocks_, s, sc_win, cs);
                         else

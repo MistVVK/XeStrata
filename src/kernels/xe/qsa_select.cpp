@@ -1489,6 +1489,161 @@ void qsa_block_scores_q8(const int8_t* pooled_q8, const float* pooled_s, const i
     finish(stream, e, "qsa_block_scores_q8");
 }
 
+void qsa_block_scores_rows_q8(const int8_t* pooled_q8, const float* pooled_s, const int8_t* dead_q8,
+                              const float* dead_s, const float* q_idx, const int32_t* steps, int64_t nq,
+                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    if (nq <= 0) return;
+    if (nq == 1 || nq > kQsaRowsMax) {
+        qsa_block_scores_q8(pooled_q8, pooled_s, dead_q8, dead_s, q_idx, steps, nq, max_blocks, s, scores, stream);
+        return;
+    }
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R)
+        throw core::DeviceError("qsa_block_scores_rows_q8: unsupported indexer geometry");
+    constexpr int kScoreQ8Warps = 4;
+    constexpr int64_t kItersPerWarp = 8;
+    constexpr int64_t kBlocksPerIter = 4;
+    constexpr int64_t kBlocksPerWarp = kItersPerWarp * kBlocksPerIter;   // 32 blocks/warp, 128 blocks/WG
+    const size_t gx =
+        size_t((max_blocks + kScoreQ8Warps * kBlocksPerWarp - 1) / (kScoreQ8Warps * kBlocksPerWarp));
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(pooled_q8) | reinterpret_cast<uintptr_t>(dead_q8)) & 15u) == 0u;
+    auto& queue = queue_for(stream);
+    auto launch_rows_q8 = [&](auto align_tag) {
+        constexpr bool kAligned16 = decltype(align_tag)::value;
+        return queue.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 3> s_qv(sycl::range<3>(size_t(nq), IDX_HEADS, WARP), h);
+            sycl::local_accessor<float, 2> s_qs(sycl::range<2>(size_t(nq), IDX_HEADS), h);
+            sycl::local_accessor<int32_t, 1> s_nkv(sycl::range<1>(size_t(nq)), h);
+            sycl::local_accessor<int32_t, 1> s_nbid(sycl::range<1>(size_t(nq)), h);
+            h.parallel_for(
+                sycl::nd_range<1>(gx * (size_t) (kScoreQ8Warps * WARP), (size_t) (kScoreQ8Warps * WARP)),
+                [=](sycl::nd_item<1> it)
+                    [[sycl::reqd_work_group_size(kScoreQ8Warps * WARP), sycl::reqd_sub_group_size(WARP)]] {
+                        // Uniform early exit across the entire work-group when the window is below the exact bound
+                        // or this work-group lies past the last row's tail block.
+                        const int64_t top = steps[(nq - 1) * kStepCount + kStepNBid];
+                        if (steps[(nq - 1) * kStepCount + kStepNKv] <= steps[(nq - 1) * kStepCount + kStepWidth])
+                            return;
+                        const int64_t wg_b0 = int64_t(it.get_group(0)) * (kScoreQ8Warps * kBlocksPerWarp);
+                        if (wg_b0 > top || wg_b0 >= max_blocks) return;
+
+                        const sycl::sub_group sg = it.get_sub_group();
+                        const int warp = int(sg.get_group_linear_id());
+                        const int lane = int(sg.get_local_linear_id());
+                        auto quant_byte = [](float v, float inv) -> uint32_t {
+                            int qv_i = int(sycl::rint(v * inv));
+                            qv_i = qv_i < -127 ? -127 : (qv_i > 127 ? 127 : qv_i);
+                            return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qv_i)));
+                        };
+                        // Each of the 4 warps quantizes one indexer head for all nq rows into SLM once per WG.
+                        for (int64_t qi = 0; qi < nq; ++qi) {
+                            const float* qh =
+                                q_idx + ((ptrdiff_t) qi * IDX_HEADS + warp) * IDX_DIM + (ptrdiff_t) lane * 4;
+                            const sycl::float4 qf = *reinterpret_cast<const sycl::float4*>(qh);
+                            float am = sycl::fmax(sycl::fmax(sycl::fabs(qf.x()), sycl::fabs(qf.y())),
+                                                  sycl::fmax(sycl::fabs(qf.z()), sycl::fabs(qf.w())));
+                            for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
+                            const float sc = am * (1.0f / 127.0f);
+                            const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+                            s_qv[size_t(qi)][warp][lane] =
+                                sc > 0.0f ? (quant_byte(qf.x(), inv) | (quant_byte(qf.y(), inv) << 8) |
+                                             (quant_byte(qf.z(), inv) << 16) | (quant_byte(qf.w(), inv) << 24))
+                                          : 0u;
+                            if (lane == 0) {
+                                s_qs[size_t(qi)][warp] = sc;
+                                if (warp == 0) {
+                                    s_nkv[size_t(qi)] = steps[qi * kStepCount + kStepNKv];
+                                    s_nbid[size_t(qi)] = steps[qi * kStepCount + kStepNBid];
+                                }
+                            }
+                        }
+                        sycl::group_barrier(it.get_group());
+
+                        const int64_t b0 = wg_b0 + int64_t(warp) * kBlocksPerWarp;
+                        if (b0 > top || b0 >= max_blocks) return;
+                        const int64_t first_nbid = int64_t(s_nbid[0]);
+                        const int q_lane = lane & 7;
+                        const int sub_b = lane >> 3;
+                        const bool hi4 = (q_lane & 4) != 0;
+                        const bool hi2 = (q_lane & 2) != 0;
+                        const int byte_off = q_lane * 16;
+                        const int q0 = q_lane * 4;
+                        // Only the final work-group touching [first_nbid .. top] ever needs the dead key.
+                        sycl::uint4 dkv4(0u);
+                        float dks = 0.0f;
+                        const bool need_dead = (b0 + kBlocksPerWarp > first_nbid);
+                        if (need_dead) {
+                            if constexpr (kAligned16) {
+                                dkv4 = *reinterpret_cast<const sycl::uint4*>(dead_q8 + byte_off);
+                            } else {
+                                const auto* kw = reinterpret_cast<const uint32_t*>(dead_q8 + byte_off);
+                                dkv4 = sycl::uint4(kw[0], kw[1], kw[2], kw[3]);
+                            }
+                            if (q_lane == 0) dks = dead_s[0];
+                        }
+
+                        for (int64_t it_b = 0; it_b < kItersPerWarp; ++it_b) {
+                            const int64_t b_base = b0 + it_b * kBlocksPerIter;
+                            if (b_base > top || b_base >= max_blocks) break;
+                            const int64_t b = b_base + sub_b;
+                            const bool valid = (b <= top && b < max_blocks);
+                            sycl::uint4 kv4(0u);
+                            float ks = 0.0f;
+                            if (valid && b < top) {
+                                const int8_t* key_q = pooled_q8 + b * IDX_DIM;
+                                if constexpr (kAligned16) {
+                                    kv4 = *reinterpret_cast<const sycl::uint4*>(key_q + byte_off);
+                                } else {
+                                    const auto* kw = reinterpret_cast<const uint32_t*>(key_q + byte_off);
+                                    kv4 = sycl::uint4(kw[0], kw[1], kw[2], kw[3]);
+                                }
+                                if (q_lane == 0) ks = pooled_s[b];
+                            }
+                            for (int64_t qi = 0; qi < nq; ++qi) {
+                                const int64_t n_bid = int64_t(s_nbid[size_t(qi)]);
+                                const bool is_dead = (b == n_bid);
+                                const sycl::uint4 k_use = is_dead ? dkv4 : kv4;
+                                const float ks_use = is_dead ? dks : ks;
+                                int d[IDX_HEADS];
+#pragma unroll
+                                for (int hd = 0; hd < IDX_HEADS; ++hd) {
+                                    const uint32_t qx = s_qv[size_t(qi)][hd][q0];
+                                    const uint32_t qy = s_qv[size_t(qi)][hd][q0 + 1];
+                                    const uint32_t qz = s_qv[size_t(qi)][hd][q0 + 2];
+                                    const uint32_t qw = s_qv[size_t(qi)][hd][q0 + 3];
+                                    int acc = xe::dp4a(static_cast<int>(k_use.x()), static_cast<int>(qx), 0);
+                                    acc = xe::dp4a(static_cast<int>(k_use.y()), static_cast<int>(qy), acc);
+                                    acc = xe::dp4a(static_cast<int>(k_use.z()), static_cast<int>(qz), acc);
+                                    d[hd] = xe::dp4a(static_cast<int>(k_use.w()), static_cast<int>(qw), acc);
+                                }
+                                const int s0 = strata_shfl_xor(sg, hi4 ? d[0] : d[2], 4);
+                                const int s1 = strata_shfl_xor(sg, hi4 ? d[1] : d[3], 4);
+                                const int a0 = (hi4 ? d[2] : d[0]) + s0, a1 = (hi4 ? d[3] : d[1]) + s1;
+                                const int s2 = strata_shfl_xor(sg, hi2 ? a0 : a1, 2);
+                                int c = (hi2 ? a1 : a0) + s2;
+                                c += strata_shfl_xor(sg, c, 1);
+                                const int e1 = strata_shfl_xor(sg, c, 2);
+                                const int e2 = strata_shfl_xor(sg, c, 4);
+                                const int e3 = strata_shfl_xor(sg, c, 6);
+                                if (q_lane == 0 && valid && b <= n_bid) {
+                                    const float h0 = static_cast<float>(c) * (ks_use * s_qs[size_t(qi)][0]);
+                                    const float h1 = static_cast<float>(e1) * (ks_use * s_qs[size_t(qi)][1]);
+                                    const float h2 = static_cast<float>(e2) * (ks_use * s_qs[size_t(qi)][2]);
+                                    const float h3 = static_cast<float>(e3) * (ks_use * s_qs[size_t(qi)][3]);
+                                    float score = (h0 > 0.0f ? h0 : 0.0f) + (h1 > 0.0f ? h1 : 0.0f) +
+                                                  (h2 > 0.0f ? h2 : 0.0f) + (h3 > 0.0f ? h3 : 0.0f);
+                                    if (is_dead && (s_nkv[size_t(qi)] % R) != 0) score += 1e9f;
+                                    scores[qi * max_blocks + b] = score;
+                                }
+                            }
+                        }
+                    });
+        });
+    };
+    const auto e = aligned16 ? launch_rows_q8(std::true_type{}) : launch_rows_q8(std::false_type{});
+    finish(stream, e, "qsa_block_scores_rows_q8");
+}
+
 namespace {
 // qsa_block_scores_rows' reduction for one (block, row): the four heads' lane sums with qsa_block_scores' pairings.
 inline void score_row_heads(const sycl::sub_group& sg, const int lane, float kp0, float kp1, float kp2, float kp3,

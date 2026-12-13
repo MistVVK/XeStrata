@@ -77,6 +77,12 @@ void qsa_block_scores_q8(const int8_t* pooled_q8, const float* pooled_s, const i
 /// Nothing is written while the last row's selection is every cell (n_kv <= width): qsa_block_topk then reads no score.
 void qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                            int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+/// Multi-row 1-pass DP4a INT8 scorer for a verify window's consecutive rows: reads each block's int8 pooled key once
+/// (`3.88x` less DRAM than FP32 `qsa_block_scores_rows`) and scores all `nq` queries from SLM/registers.
+/// Bit-exact with `qsa_block_scores_q8` for every row; skips writes when the last row selects every cell.
+void qsa_block_scores_rows_q8(const int8_t* pooled_q8, const float* pooled_s, const int8_t* dead_q8,
+                              const float* dead_s, const float* q_idx, const int32_t* steps, int64_t nq,
+                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 /// The same with each row's own indexer keys (a batch window: a slot's pooled blocks and dead key; upstream
 /// 7a9245b6c).  `rows.n` must be nq; every row's keys are read for its own blocks only.
 struct QsaScoreRows {
