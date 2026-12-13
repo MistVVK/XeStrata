@@ -57,7 +57,11 @@ void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     const bool use_mq_sel = kMqShape && n_q >= 4 && ids != nullptr && rows.n == 0 && pools.tree_mask == nullptr &&
                             window == 0 && (kv_mode == 0 || kv_mode == 1) &&
                             !qsa_xe::nv_mma_attn_ok(queue_for(stream));
-    const int eff_split = (((n_q > 1 && ids == nullptr && rows.n == 0) || use_mq_sel) &&
+    // Selected multi-query windows (n_q >= 2, cap >= 512) already saturate all CUs across (n_q, n_kv, chunks),
+    // so splitting each KV head across multiple WGs only doubles KV DRAM traffic for compressed KV modes.
+    const bool no_split_sel =
+        n_q >= 2 && ids != nullptr && rows.n == 0 && cap >= 512 && (kv_mode >= 2 && kv_mode <= 5);
+    const int eff_split = (((n_q > 1 && ids == nullptr && rows.n == 0) || use_mq_sel || no_split_sel) &&
                            strata::env_get("QSA_SPLIT") == nullptr)
                               ? 1 : f.split;
     // streamed dense attention reads the host copy with the SAME form as a resident layer (the split, the cells a

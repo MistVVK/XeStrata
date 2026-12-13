@@ -2129,7 +2129,7 @@
    "reads": [
     "src/kernels/xe/dflash2.cpp:537",
     "src/kernels/xe/matrix_report.cpp:32",
-    "src/kernels/xe/qsa_decode_attn.cpp:374",
+    "src/kernels/xe/qsa_decode_attn.cpp:378",
     "src/kernels/xe/shead.cpp:50"
    ]
   },
@@ -2825,7 +2825,7 @@
   },
   "QSA_SPLIT": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn.cpp:61",
+    "src/kernels/xe/qsa_decode_attn.cpp:65",
     "src/kernels/xe/qsa_decode_attn_parts.hpp:2842"
    ]
   },
