@@ -28,6 +28,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/gdn.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -513,6 +514,9 @@ void Verifier::taps_off() {
     for (auto& kv : exec_bm_)
         if (kv.second) strata::gpu::graph_destroy(kv.second);
     exec_bm_.clear();
+    for (auto& e : tree_exec_)
+        if (e.g) strata::gpu::graph_destroy(e.g);
+    tree_exec_.clear();
 }
 
 void Verifier::qsa_sel_taps_off() {
@@ -544,6 +548,9 @@ void Verifier::qsa_sel_taps_off() {
     for (auto& kv : exec_bm_)
         if (kv.second) strata::gpu::graph_destroy(kv.second);
     exec_bm_.clear();
+    for (auto& e : tree_exec_)
+        if (e.g) strata::gpu::graph_destroy(e.g);
+    tree_exec_.clear();
 }
 
 Verifier::~Verifier() {
@@ -590,10 +597,14 @@ Verifier::~Verifier() {
     if (rp_lambda_d_) strata::gpu::free(rp_lambda_d_);
     if (tree_mask_dev_) strata::gpu::free(tree_mask_dev_);
     if (tree_save_R_) strata::gpu::free(tree_save_R_);
+    if (tree_save_tap_) strata::gpu::free(tree_save_tap_);
     for (float* p : tree_gdn_tmp_)
         if (p != nullptr) strata::gpu::free(p);
     for (float* p : tree_conv_tmp_)
         if (p != nullptr) strata::gpu::free(p);
+    for (auto& e : tree_exec_)
+        if (e.g) strata::gpu::graph_destroy(e.g);
+    tree_exec_.clear();
     if (cs_ && cs_ != ext_stream_) strata::gpu::stream_destroy(cs_);   // set_stream: the stage's stream, shared
     kv_split_.free_all();
     if (ev_done_) strata::gpu::event_destroy(ev_done_);
@@ -2975,6 +2986,9 @@ void Verifier::drop_all_graphs() {
     }
     if (commit_exec_) { strata::gpu::graph_destroy(commit_exec_); commit_exec_ = nullptr; }
     if (commit_def_exec_) { strata::gpu::graph_destroy(commit_def_exec_); commit_def_exec_ = nullptr; }
+    for (auto& e : tree_exec_)
+        if (e.g) strata::gpu::graph_destroy(e.g);
+    tree_exec_.clear();
     for (auto& e : bypass_bank_.exec)
         if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
     for (auto& e : bypass_bank_.exec_res)
@@ -3373,6 +3387,9 @@ void Verifier::switch_to_eager(const char* stage, const std::string& reason) {
         strata::gpu::graph_destroy(commit_def_exec_);
         commit_def_exec_ = nullptr;
     }
+    for (auto& e : tree_exec_)
+        if (e.g) strata::gpu::graph_destroy(e.g);
+    tree_exec_.clear();
 }
 
 bool Verifier::record_commit(std::string& err, bool defer) {
@@ -3825,7 +3842,8 @@ bool Verifier::tree_verify_supported() const {
 
 bool Verifier::ensure_tree_bufs(std::string& err) {
     if (tree_mask_dev_ == nullptr) {
-        if (!strata::gpu::alloc_device(&tree_mask_dev_, (size_t) strata::kernels::kWindowMaxT * sizeof(uint32_t))) {
+        // Extra slot [kWindowMaxT] holds dynamic pos0 so captured tree graphs reuse across decode positions.
+        if (!strata::gpu::alloc_device(&tree_mask_dev_, (size_t) (strata::kernels::kWindowMaxT + 1) * sizeof(uint32_t))) {
             err = std::string("verify: tree mask allocation failed: ") + strata::gpu::last_error();
             return false;
         }
@@ -3834,6 +3852,13 @@ bool Verifier::ensure_tree_bufs(std::string& err) {
         const size_t rb = (size_t) max_t_ * (size_t) (g_->hc * g_->n_embd) * sizeof(float);
         if (!strata::gpu::alloc_device(&tree_save_R_, rb)) {
             err = std::string("verify: tree R scratch allocation failed: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (tree_save_tap_ == nullptr && g_ != nullptr && tap_dev_ != nullptr && !tap_layers_.empty()) {
+        const size_t tb = (size_t) max_t_ * tap_layers_.size() * (size_t) g_->n_embd * sizeof(float);
+        if (!strata::gpu::alloc_device(&tree_save_tap_, tb)) {
+            err = std::string("verify: tree tap scratch allocation failed: ") + strata::gpu::last_error();
             return false;
         }
     }
@@ -3851,6 +3876,79 @@ bool Verifier::ensure_tree_bufs(std::string& err) {
             }
         }
     }
+    return true;
+}
+
+bool Verifier::prepare_tree_graphs(int cap, int64_t pos0, std::string& err) {
+    if (g_ == nullptr || ss_ == nullptr || cap < 6 || cap > max_t_ || !tree_verify_supported() ||
+        eager_graph_ || prof_on_ || eager_kv_split_ || !res_graph_ || !all_resident()) {
+        return true;
+    }
+    const OnDevice on_device(device_);
+    if (!ensure_batch_scratch(cap, err) || !ensure_tree_bufs(err) || !capture_commit(err)) return false;
+    const strata::kernels::QsaShapes s = shapes_of(*g_);
+    const auto& tw = ss_->twindex;
+    const bool prev_res_rec = recording_res_;
+    const bool prev_tw = use_tw_;
+    const bool prev_below = qsa_below_bound_;
+    use_tw_ = tw != nullptr && tw->ready() && tw->should_select(pos0 + cap, cap, s.idx_top_k);
+    qsa_below_bound_ = stage_qsa_below_bound(pos0 + cap, use_tw_);
+    recording_res_ = true;
+    struct TreeGuard {
+        Verifier& v;
+        bool prev_res, prev_tw, prev_below;
+        ~TreeGuard() {
+            v.tree_cur_ = nullptr;
+            v.recording_res_ = prev_res;
+            v.use_tw_ = prev_tw;
+            v.qsa_below_bound_ = prev_below;
+        }
+    } guard{*this, prev_res_rec, prev_tw, prev_below};
+    const int trunk_d = cap - 3;   // trunk_n = cap - 2, branch_len = 2 -> total M = cap
+    int32_t dummy_trunk[strata::kernels::kWindowMaxT] = {};
+    int32_t dummy_br[2] = {1000, 1001};
+    for (int i = 0; i < trunk_d; ++i) dummy_trunk[i] = i + 1;
+    int captured = 0;
+    for (int sp = 0; sp < 4 && sp < trunk_d && tree_exec_.size() < 16; ++sp) {
+        strata::spec::SpecTree tr;
+        tr.reset(0);
+        tr.add_trunk(dummy_trunk, trunk_d);
+        tr.add_branch_chain(sp, dummy_br, 2, cap, cap);
+        if (tr.n_nodes != cap) continue;
+        bool exists = false;
+        for (const auto& e : tree_exec_) {
+            if (e.M == cap && e.use_tw == use_tw_ && e.below == qsa_below_bound_ &&
+                std::memcmp(e.parent, tr.parent, (size_t) cap * sizeof(int16_t)) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) continue;
+        tree_cur_ = &tr;
+        tree_pos0_ = -1;
+        if (!strata::gpu::begin_capture(cs_)) continue;
+        std::string rerr;
+        bool cap_ok = false;
+        try {
+            cap_ok = record_window(cap, cs_, rerr);
+        } catch (const std::exception& e) {
+            rerr = e.what();
+        }
+        strata::gpu::Graph* g_new = nullptr;
+        if (cap_ok && strata::gpu::end_capture(cs_, &g_new) && g_new != nullptr) {
+            TreeGraphEntry ent;
+            ent.M = cap;
+            ent.use_tw = use_tw_;
+            ent.below = qsa_below_bound_;
+            std::memcpy(ent.parent, tr.parent, (size_t) cap * sizeof(int16_t));
+            ent.g = g_new;
+            tree_exec_.push_back(ent);
+            ++captured;
+        } else if (!cap_ok) {
+            strata::gpu::abandon_capture(cs_);
+        }
+    }
+    if (captured > 0) (void) strata::gpu::stream_sync(cs_);
     return true;
 }
 
@@ -3964,7 +4062,10 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
         }
         if (!ss.ple.table->gather_batch(ple_rows, (size_t) M, h_ple_, err)) return false;
     }
-    if (!strata::gpu::copy_async(tree_mask_dev_, tree.ancestor_mask, (size_t) M * sizeof(uint32_t), cs_)) {
+    uint32_t h_tmask[strata::kernels::kWindowMaxT + 1] = {};
+    for (int t = 0; t < M; ++t) h_tmask[t] = tree.ancestor_mask[t];
+    h_tmask[strata::kernels::kWindowMaxT] = static_cast<uint32_t>(pos0);
+    if (!strata::gpu::copy_async(tree_mask_dev_, h_tmask, sizeof(h_tmask), cs_)) {
         err = std::string("verify: uploading tree ancestor masks: ") + strata::gpu::last_error();
         return false;
     }
@@ -3990,7 +4091,55 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
             v.qsa_below_bound_ = prev_below;
         }
     } guard{*this, prev_res_rec, prev_tw, prev_below};
-    if (!record_window(M, cs_, err)) return false;
+    const bool can_graph = !eager_graph_ && !prof_on_ && !batch_rec_ && !trav_tree && !eager_kv_split_ &&
+                           res_graph_ && all_resident();
+    strata::gpu::Graph* tree_g = nullptr;
+    if (can_graph) {
+        for (const auto& e : tree_exec_) {
+            if (e.M == M && e.use_tw == use_tw_ && e.below == qsa_below_bound_ &&
+                std::memcmp(e.parent, tree.parent, (size_t) M * sizeof(int16_t)) == 0) {
+                tree_g = e.g;
+                break;
+            }
+        }
+        if (tree_g == nullptr && tree_exec_.size() < 16) {
+            // Capture with dynamic pos0 (-1 -> read tree_mask_dev_[kWindowMaxT]) so one graph serves every position.
+            tree_pos0_ = -1;
+            if (strata::gpu::begin_capture(cs_)) {
+                std::string rerr;
+                bool cap_ok = false;
+                try {
+                    cap_ok = record_window(M, cs_, rerr);
+                } catch (const std::exception& e) {
+                    rerr = e.what();
+                }
+                if (cap_ok && strata::gpu::end_capture(cs_, &tree_g) && tree_g != nullptr) {
+                    TreeGraphEntry ent;
+                    ent.M = M;
+                    ent.use_tw = use_tw_;
+                    ent.below = qsa_below_bound_;
+                    std::memcpy(ent.parent, tree.parent, (size_t) M * sizeof(int16_t));
+                    ent.g = tree_g;
+                    tree_exec_.push_back(ent);
+                } else {
+                    if (!cap_ok) strata::gpu::abandon_capture(cs_);
+                    tree_g = nullptr;
+                }
+            }
+            tree_pos0_ = (int32_t) pos0;
+        }
+    }
+    bool ran_ok = false;
+    if (tree_g != nullptr) {
+        ran_ok = strata::gpu::graph_launch(tree_g, cs_);
+        if (!ran_ok) {
+            err = std::string("verify: tree graph launch: ") + strata::gpu::last_error();
+            return false;
+        }
+    } else {
+        ran_ok = record_window(M, cs_, err);
+        if (!ran_ok) return false;
+    }
     if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("verify: tree window sync: ") + strata::gpu::last_error();
         return false;
@@ -4026,8 +4175,6 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
 bool Verifier::commit_tree(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
                            PoolMultiFn pool, void* user, std::string& err) {
     if (!walk.off_trunk) return commit(walk.n_rows, err);
-    // Find first off-trunk position d_split; commit the contiguous trunk prefix, then replay the accepted off-trunk
-    // branch tokens sequentially so QSA indexer blocks/tails, PLE history, KV cells, and GDN state stay bit-exact.
     int d_split = walk.n_rows;
     for (int d = 0; d < walk.n_rows; ++d) {
         if (walk.accepted_rows[d] != d) {
@@ -4036,10 +4183,141 @@ bool Verifier::commit_tree(const strata::spec::SpecTree& tree, const strata::spe
         }
     }
     const int64_t pos0 = last_pos0_;
-    const size_t row_bytes = (size_t) (g_->hc * g_->n_embd) * sizeof(float);
+    const ModelGeometry& g = *g_;
+    const bool direct_kv_ok = next_ == nullptr && !strata::kernels::flash_loop::adapter().loaded();
+    int64_t nQ = 0, nG = 0;
+    for (int64_t l = lb_; l < le_; ++l) {
+        if (is_qsa_layer(g, l)) ++nQ;
+        else ++nG;
+    }
+    if (direct_kv_ok) {
+        // Zero-replay commit for all kv_modes (0 identity, 1 streamed page_table, 2 ring): compact off-trunk rows
+        // across all GDN/QSA state buffers and promote accepted KV cells in two async device launches, then commit().
+        const OnDevice on_device(device_);
+        if (!wait_commit(err)) return false;
+        strata::kernels::TreeRowsCompactArgs ra;
+        ra.qkv_l = qkv_L_;
+        ra.h_l = h_L_;
+        ra.gate_l = gate_L_;
+        ra.beta_l = beta_L_;
+        ra.n_gdn = nG;
+        ra.mt = max_t_;
+        ra.c_dim = g.ssm_conv_channels;
+        ra.hv_dim = g.ssm_v_heads;
+        ra.idx_raw_l = idx_raw_L_;
+        ra.n_qsa = nQ;
+        ra.id_dim = g.idx_key_dim;
+        ra.r_buf = R_;
+        ra.r_dim = g.hc * g.n_embd;
+        ra.tap_buf = (!tap_layers_.empty() && tap_dev_ != nullptr) ? tap_dev_ : nullptr;
+        ra.tap_dim = (int64_t) tap_layers_.size() * g.n_embd;
+        for (int d = d_split; d < walk.n_rows; ++d) {
+            const int r = walk.accepted_rows[d];
+            if (r == d) continue;
+            ra.dst[ra.n_pairs] = d;
+            ra.src[ra.n_pairs] = r;
+            ++ra.n_pairs;
+        }
+        if (ra.n_pairs > 0) {
+            try {
+                strata::kernels::tree_compact_rows(ra, cs_);
+                const strata::kernels::QsaShapes s = shapes_of(g);
+                const int64_t hd = s.head_dim;
+                const uint32_t fp16_u16 = (uint32_t) hd;
+                const uint32_t q8_u16 = (uint32_t) (hd / 2);
+                const uint32_t sc_u16 = (uint32_t) (hd / strata::kernels::KV_Q8_GROUP);
+                const uint32_t q4_u16 = (uint32_t) (strata::kernels::kv_q4_bytes_per_head((int) hd) / 2);
+                auto fill_planes = [&](const QsaState& st, uint16_t* dp[4], uint16_t* hp[4], uint32_t pu[4]) -> int {
+                    int np = 0;
+                    auto add = [&](void* dptr, void* hptr, uint32_t u16) {
+                        if ((dptr == nullptr && hptr == nullptr) || u16 == 0 || np >= 4) return;
+                        dp[np] = static_cast<uint16_t*>(dptr);
+                        hp[np] = static_cast<uint16_t*>(hptr);
+                        pu[np] = u16;
+                        ++np;
+                    };
+                    if (st.kv_i4r != 0) {
+                        const uint32_t i4_u16 =
+                            (uint32_t) (strata::kernels::kv_i4r_bytes_per_head((int) hd, st.kv_i4r) / 2);
+                        add(st.k_i4r, st.host.k_i4r, i4_u16);
+                        add(st.v_i4r, st.host.v_i4r, i4_u16);
+                    } else if (st.kv_hybrid) {
+                        add(st.k_q, st.host.k_q, q8_u16);
+                        add(st.k_scale, st.host.k_scale, sc_u16);
+                        add(st.v_q4, st.host.v_q4, q4_u16);
+                    } else if (st.kv_q4) {
+                        add(st.k_q4, st.host.k_q4, q4_u16);
+                        add(st.v_q4, st.host.v_q4, q4_u16);
+                    } else if (st.kv_int8) {
+                        add(st.k_q, st.host.k_q, q8_u16);
+                        add(st.v_q, st.host.v_q, q8_u16);
+                        add(st.k_scale, st.host.k_scale, sc_u16);
+                        add(st.v_scale, st.host.v_scale, sc_u16);
+                    } else {
+                        add(st.k_pool, st.host.k_pool, fp16_u16);
+                        add(st.v_pool, st.host.v_pool, fp16_u16);
+                    }
+                    return np;
+                };
+                int64_t qi = 0;
+                while (qi < nQ) {
+                    const QsaState& st0 = ss_->qsa_states[qi];
+                    strata::kernels::TreeKvCompactArgs ka;
+                    ka.n_pairs = ra.n_pairs;
+                    ka.kv_mode = st0.kv_mode;
+                    ka.page_size = s.page_size;
+                    ka.n_head_kv = s.n_head_kv;
+                    ka.n_slots = st0.n_slots;
+                    for (int p = 0; p < ra.n_pairs; ++p) {
+                        ka.dst_cell[p] = pos0 + ra.dst[p];
+                        ka.src_cell[p] = pos0 + ra.src[p];
+                    }
+                    uint16_t* dp0[4] = {};
+                    uint16_t* hp0[4] = {};
+                    uint32_t pu0[4] = {};
+                    ka.n_planes = fill_planes(st0, dp0, hp0, pu0);
+                    for (int pl = 0; pl < ka.n_planes; ++pl) ka.plane_u16[pl] = pu0[pl];
+                    while (qi < nQ && ka.n_layers < strata::kernels::TreeKvCompactArgs::kMaxLayers) {
+                        const QsaState& st = ss_->qsa_states[qi];
+                        uint16_t* dp[4] = {};
+                        uint16_t* hp[4] = {};
+                        uint32_t pu[4] = {};
+                        const int np = fill_planes(st, dp, hp, pu);
+                        if (st.kv_mode != ka.kv_mode || st.n_slots != ka.n_slots || np != ka.n_planes ||
+                            std::memcmp(pu, ka.plane_u16, (size_t) np * sizeof(uint32_t)) != 0) {
+                            break;
+                        }
+                        for (int pl = 0; pl < np; ++pl) {
+                            ka.dev_planes[ka.n_layers][pl] = dp[pl];
+                            ka.host_planes[ka.n_layers][pl] = hp[pl];
+                        }
+                        ka.page_table[ka.n_layers] = st.page_table;
+                        ++ka.n_layers;
+                        ++qi;
+                    }
+                    if (ka.n_layers > 0 && ka.n_planes > 0) strata::kernels::tree_compact_kv_layers(ka, cs_);
+                }
+            } catch (const std::exception& e) {
+                err = std::string("verify: compacting tree state: ") + e.what();
+                return false;
+            }
+        }
+        for (int d = 0; d < walk.n_rows; ++d) last_tokens_[d] = tree.token[walk.accepted_rows[d]];
+        return commit(walk.n_rows, err);
+    }
+    // Fallback for streamed KV (kv_mode == 1) or looped adapter: commit trunk prefix, then replay off-trunk rows.
+    const size_t row_bytes = (size_t) (g.hc * g.n_embd) * sizeof(float);
+    const size_t tap_row_f = tap_layers_.size() * (size_t) g.n_embd;
+    const size_t tap_bytes = tap_row_f * sizeof(float);
     if (d_split > 0 && tree_save_R_ != nullptr) {
         if (!strata::gpu::copy_async(tree_save_R_, R_, (size_t) d_split * row_bytes, cs_)) {
             err = std::string("verify: saving trunk R rows: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (d_split > 0 && tap_dev_ != nullptr && tree_save_tap_ != nullptr && tap_bytes > 0) {
+        if (!strata::gpu::copy_async(tree_save_tap_, tap_dev_, (size_t) d_split * tap_bytes, cs_)) {
+            err = std::string("verify: saving trunk tap rows: ") + strata::gpu::last_error();
             return false;
         }
     }
@@ -4052,13 +4330,23 @@ bool Verifier::commit_tree(const strata::spec::SpecTree& tree, const strata::spe
     if (!run(n_br, br_toks, pos0 + d_split, pool, user, br_out, err)) return false;
     if (!commit(n_br, err)) return false;
     if (d_split > 0 && tree_save_R_ != nullptr) {
-        // Restore contiguous accepted final_R_all() rows [0..walk.n_rows-1] for MTP catch-up.
         if (!wait_commit(err)) return false;
-        if (!strata::gpu::copy_async(tree_save_R_ + (size_t) d_split * (size_t) (g_->hc * g_->n_embd), R_,
+        if (!strata::gpu::copy_async(tree_save_R_ + (size_t) d_split * (size_t) (g.hc * g.n_embd), R_,
                                      (size_t) n_br * row_bytes, cs_) ||
-            !strata::gpu::copy_async(R_, tree_save_R_, (size_t) walk.n_rows * row_bytes, cs_) ||
-            !strata::gpu::stream_sync(cs_)) {
+            !strata::gpu::copy_async(R_, tree_save_R_, (size_t) walk.n_rows * row_bytes, cs_)) {
             err = std::string("verify: restoring accepted tree R rows: ") + strata::gpu::last_error();
+            return false;
+        }
+        if (tap_dev_ != nullptr && tree_save_tap_ != nullptr && tap_bytes > 0) {
+            if (!strata::gpu::copy_async(tree_save_tap_ + (size_t) d_split * tap_row_f, tap_dev_,
+                                         (size_t) n_br * tap_bytes, cs_) ||
+                !strata::gpu::copy_async(tap_dev_, tree_save_tap_, (size_t) walk.n_rows * tap_bytes, cs_)) {
+                err = std::string("verify: restoring accepted tree tap rows: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+        if (!strata::gpu::stream_sync(cs_)) {
+            err = std::string("verify: restoring accepted tree rows sync: ") + strata::gpu::last_error();
             return false;
         }
     }

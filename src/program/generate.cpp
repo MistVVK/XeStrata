@@ -1697,6 +1697,132 @@ struct ShortReadCost {
     }
 };
 
+// DFlash2 Top-2 speculative branch tree (B1): pack a fixed-size 2-branch SpecTree when the selector's best 2nd-choice
+// continuation adds expected accepted tokens over the linear window. Keeping M == cap limits distinct topologies to
+// at most 4-8 so Verifier::tree_exec_ command graphs warm up in a few rounds and replay at zero host overhead.
+bool df2_tree_enabled() {
+    static const bool on = [] {
+        const char* v = strata::env_get("DF2_TREE");
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) return true;
+        return std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+double df2_tree_margin() {
+    static const double m = [] {
+        const char* v = strata::env_get("DF2_TREE_MARGIN");
+        if (v == nullptr || v[0] == '\0') return 0.03;
+        char* end = nullptr;
+        const double parsed = std::strtod(v, &end);
+        return (end != v && std::isfinite(parsed) && parsed >= 0.0) ? parsed : 0.03;
+    }();
+    return m;
+}
+
+int df2_tree_blen_override() {
+    static const int bl = [] {
+        const char* v = strata::env_get("DF2_TREE_BLEN");
+        if (v == nullptr || v[0] == '\0') return 2;
+        const long parsed = std::strtol(v, nullptr, 10);
+        return (parsed >= 1 && parsed <= 3) ? (int) parsed : 2;
+    }();
+    return bl;
+}
+
+/// Runtime cost-ratio estimator for DFlash2 branch trees: tracks EMA verify-window latency for linear windows (by T)
+/// and tree windows so every GPU / context length enables branching only when expected tok/s strictly improves.
+struct Df2TreeGate {
+    double ema_lin[strata::kernels::kWindowMaxT + 1] = {};
+    int n_lin[strata::kernels::kWindowMaxT + 1] = {};
+    double ema_lin_wide = 0.0;
+    int n_lin_wide = 0;
+    double ema_tree = 0.0;
+    int n_tree = 0;
+
+    void observe_linear(int T, double ms) {
+        if (T < 1 || T > strata::kernels::kWindowMaxT || ms <= 0.0 || ms > 5000.0) return;
+        const double a = n_lin[T] < 4 ? 0.5 : 0.25;
+        ema_lin[T] = n_lin[T] == 0 ? ms : (1.0 - a) * ema_lin[T] + a * ms;
+        ++n_lin[T];
+        if (T >= 6) {
+            const double aw = n_lin_wide < 4 ? 0.5 : 0.25;
+            ema_lin_wide = n_lin_wide == 0 ? ms : (1.0 - aw) * ema_lin_wide + aw * ms;
+            ++n_lin_wide;
+        }
+    }
+
+    void observe_tree(double ms) {
+        if (ms <= 0.0 || ms > 5000.0) return;
+        const double a = n_tree < 4 ? 0.5 : 0.25;
+        ema_tree = n_tree == 0 ? ms : (1.0 - a) * ema_tree + a * ms;
+        ++n_tree;
+    }
+
+    /// Estimated tree_ms(cap) / linear_ms(linear_T) ratio from live measurements (hardware-agnostic).
+    double cost_ratio(int linear_T, int cap) const {
+        const double base_ratio =
+            (n_tree >= 2 && n_lin_wide >= 2 && ema_lin_wide > 1e-3)
+                ? std::clamp(ema_tree / ema_lin_wide, 1.02, 1.35)
+                : 1.06;
+        if (linear_T >= cap) return base_ratio;
+        if (linear_T >= 1 && linear_T <= strata::kernels::kWindowMaxT && n_lin[linear_T] >= 2 && n_tree >= 2 &&
+            ema_lin[linear_T] > 1e-3) {
+            return std::clamp(ema_tree / ema_lin[linear_T], 1.02, 1.60);
+        }
+        return base_ratio * (1.0 + 0.04 * (double) (cap - linear_T));
+    }
+};
+
+bool build_df2_branch_tree(strata::spec::SpecTree& tree, int32_t frontier, const int32_t* drafts, const float* dprob,
+                           int n_avail, int linear_T, const strata::core::Dflash2Drafter::AltBranch& alt, int cap,
+                           int room_depth, const Df2TreeGate& gate) {
+    tree.reset(frontier);
+    if (!df2_tree_enabled() || alt.len <= 0 || alt.split_pos < 0 || alt.split_pos >= 4) return false;
+    cap = std::min(cap, strata::spec::SpecTree::kMaxNodes);
+    if (cap < 5 || n_avail < alt.split_pos + 1 || room_depth < alt.split_pos + 1) return false;
+    const int sp = alt.split_pos;
+    if (alt.tok[0] < 0 || alt.tok[0] == drafts[sp]) return false;
+
+    auto trunk_ev = [&](int nd) {
+        double ev = 0.0, path = 1.0;
+        for (int i = 0; i < nd; ++i) {
+            path *= std::clamp((double) dprob[i], 0.0, 1.0);
+            ev += path;
+        }
+        return ev;
+    };
+    const int lin_d = std::clamp(linear_T - 1, 0, n_avail);
+    const double e_lin = trunk_ev(lin_d);
+    double prefix_p = 1.0;
+    for (int i = 0; i < sp; ++i) prefix_p *= std::clamp((double) dprob[i], 0.0, 1.0);
+
+    const int bl_want = std::min(df2_tree_blen_override(), alt.len);
+    const double margin = df2_tree_margin();
+    const int bl_room = std::min(bl_want, room_depth - sp);
+    if (bl_room < 1) return false;
+    const int trunk_n = std::min(n_avail + 1, cap - bl_room);
+    const int trunk_d = trunk_n - 1;
+    if (trunk_d <= sp) return false;
+    const double e_tr = trunk_ev(trunk_d);
+    double e_br = 0.0, bp = prefix_p;
+    for (int k = 0; k < bl_room; ++k) {
+        if (alt.tok[k] < 0) break;
+        bp *= std::clamp((double) alt.prob[k], 0.0, 1.0);
+        e_br += bp;
+    }
+    // Weight any truncated tail drafts conservatively (1.35x) so high-acceptance models keep full linear runs unless
+    // the 2nd-choice branch clearly outweighs both truncated tail and measured tree verify overhead.
+    const double trunc_loss = std::max(0.0, e_lin - e_tr);
+    const double exp_lin_tok = 1.0 + e_lin;
+    const double exp_tree_tok = 1.0 + e_lin - 1.35 * trunc_loss + e_br;
+    const double req_ratio = gate.cost_ratio(linear_T, trunk_n + bl_room) + margin;
+    if (exp_tree_tok <= exp_lin_tok * req_ratio) return false;
+    tree.add_trunk(drafts, trunk_d);
+    tree.add_branch_chain(sp, alt.tok, bl_room, cap, room_depth);
+    return tree.has_branches();
+}
+
 // ---- --serve's conversation cache.  A chat or an agent sends the whole conversation again with every request, and
 // reading it again is what made a long session wait minutes for every turn.  What a sequence leaves behind splits in
 // two, and only one half needs copying:
@@ -12141,6 +12267,7 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::CopyEditDrafter copy_edit;
         strata::spec::OmegaTreeBuilder omega;
+        Df2TreeGate df2_tree_gate;
         strata::spec::WideCalibResult wide_calib;
         if (strata::spec::wide_copy_enabled() && S >= 4 && !multi_gpu && stages.empty() && o.batch <= 0 &&
             o.max_context >= strata::spec::kWideCopyMaxTokens + 8) {
@@ -17138,17 +17265,31 @@ int main(int argc, char** argv) {
                 strata::spec::SpecTree omega_tree;
                 strata::spec::SpecTree::WalkResult omega_walk;
                 bool ran_tree = false;
+                const bool df2_tree_cand = cur_df2 && !dfly2_mode && !static_window && neural_ran_this_round &&
+                                           req_sp.greedy && df2_tree_enabled() && df2.alt_branch().len > 0;
                 const bool sampled_tree = !req_sp.greedy && req_sp.temperature > 0.0f && cur_mtp && mtp.coupled() &&
                                           mtp.n_draft_dists() > 0 &&
                                           strata::core::draft_verify_traversal_active();
                 if (!pcut.split_bonus && T == full_T && !first_window && !from_sfx && !masked && !script.active() && !no_repeat.active() &&
                     req_bias.empty() &&
                     req_logprobs < 0 && fol == nullptr && hist_n == 0 && (req_sp.greedy || sampled_tree) &&
-                    strata::spec::OmegaTreeBuilder::enabled() && ver.tree_verify_supported() &&
+                    (df2_tree_cand || strata::spec::OmegaTreeBuilder::enabled()) && ver.tree_verify_supported() &&
                     p + 2 <= o.max_context && max_new - produced_n > 1) {
                     const int room_d = (int) std::min<int64_t>(o.max_context - p - 1, max_new - produced_n - 1);
-                    const int tree_cap = std::min(S_req, (int) (o.max_context - p));
-                    if (req_sp.greedy) {
+                    int tree_cap = std::min(S_req, (int) (o.max_context - p));
+                    if (kvg.on && p + tree_cap + 64 > kvg.cells) {
+                        if (!kvg_ensure(p + tree_cap + 64, adapt_quiesce))
+                            tree_cap = std::min(tree_cap, T);
+                    }
+                    while (tree_cap > T && !ver.window_fits(tree_cap)) --tree_cap;
+                    if (df2_tree_cand) {
+                        const int df2_cap = std::min(S_req, df2_width);
+                        int n_avail = 0;
+                        while (n_avail < df2_cap - 1 && drafts[(size_t) n_avail] >= 0) ++n_avail;
+                        build_df2_branch_tree(omega_tree, x, drafts.data(), dprob.data(), n_avail, T, df2.alt_branch(),
+                                              tree_cap, room_d, df2_tree_gate);
+                        ver.set_draft_dists(nullptr, 0);
+                    } else if (req_sp.greedy) {
                         const int32_t* alt = (!ce.tokens.empty()) ? ce.tokens.data() : nullptr;
                         const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), S_req - 1) : 0;
                         omega.build(omega_tree, x, window.data() + 1, T - 1, dprob.data(), alt, n_alt,
@@ -17393,6 +17534,11 @@ int main(int argc, char** argv) {
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 const Clock::time_point tw1 = Clock::now();
+                if (!first_window && cur_df2 && !dfly2_mode) {
+                    const double win_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+                    if (ran_tree) df2_tree_gate.observe_tree(win_ms);
+                    else df2_tree_gate.observe_linear(T, win_ms);
+                }
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // the start's measurement moves no expert and decides nothing once (see probe_lines)
@@ -19487,6 +19633,7 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::CopyEditDrafter copy_edit;
         strata::spec::OmegaTreeBuilder omega;
+        Df2TreeGate df2_tree_gate;
         const bool copy_edit_on = !mix_graph_t1 && (strata::spec::CopyEditDrafter::copy_index_enabled() ||
                                                     strata::spec::CopyEditDrafter::edit_copy_enabled());
         strata::spec::WideCalibResult wide_calib;
@@ -19597,6 +19744,9 @@ int main(int argc, char** argv) {
                     : ((use_mtp || use_df2 || !oracle.empty() || sfx_on) ? o.spec : 1);
             std::string warm_err;
             (void) ver.prepare_resident_graphs(warm_max_t, p, warm_err);
+            if (use_df2 && !dfly2_mode && df2_tree_enabled() && sp.greedy) {
+                (void) ver.prepare_tree_graphs(std::min(o.spec, strata::kernels::kVerifyNarrowT), p, warm_err);
+            }
         }
         if (!ver.set_gdn_defer(true, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
@@ -19828,18 +19978,34 @@ int main(int argc, char** argv) {
                     drive.d.res_dirty = false;
                 }
             }
+            const Clock::time_point cli_tw0 = Clock::now();
             bool ran_tree = false;
             strata::spec::SpecTree omega_tree;
             strata::spec::SpecTree::WalkResult omega_walk;
-            if (!pcut.split_bonus && T == full_T && strata::spec::OmegaTreeBuilder::enabled() && !first_window && T >= 2 &&
+            const bool df2_tree_cli = cur_df2 && !dfly2_mode && !cli_static_window && neural_ran_this_round &&
+                                      !from_sfx && sp.greedy && df2_tree_enabled() && df2.alt_branch().len > 0;
+            const bool omega_tree_cli = !use_df2 && sp.greedy && strata::spec::OmegaTreeBuilder::enabled();
+            if (!pcut.split_bonus && T == full_T && (df2_tree_cli || omega_tree_cli) && !first_window && T >= 2 &&
                 o.spec_corrupt == 0 && dump == nullptr && follow.empty() && hashes == nullptr &&
-                !use_df2 && ver.tree_verify_supported()) {
-                const int32_t* alt = (from_sfx && use_mtp) ? drafts.data()
-                                   : (!from_sfx && !ce.tokens.empty()) ? ce.tokens.data() : nullptr;
-                const int n_alt = (from_sfx && use_mtp) ? (S_mtp - 1)
-                                : (!from_sfx && !ce.tokens.empty()) ? (int) ce.tokens.size() : 0;
-                omega.build(omega_tree, x, window.data() + 1, T - 1, dprob.data(), alt, n_alt,
-                            std::min(room, o.spec), room);
+                ver.tree_verify_supported() && p + 2 <= o.max_context && max_new - (int64_t) produced.size() > 1) {
+                int tree_cap = std::min({room, o.spec, (int) (o.max_context - p)});
+                while (tree_cap > T && !ver.window_fits(tree_cap)) --tree_cap;
+                if (df2_tree_cli) {
+                    const int df2_cap = std::min(o.spec, df2_width);
+                    int n_avail = 0;
+                    while (n_avail < df2_cap - 1 && drafts[(size_t) n_avail] >= 0) ++n_avail;
+                    const int room_d = (int) std::min<int64_t>(o.max_context - p - 1,
+                                                               max_new - (int64_t) produced.size() - 1);
+                    build_df2_branch_tree(omega_tree, x, drafts.data(), dprob.data(), n_avail, T, df2.alt_branch(),
+                                          tree_cap, room_d, df2_tree_gate);
+                } else {
+                    const int32_t* alt = (from_sfx && use_mtp) ? drafts.data()
+                                       : (!from_sfx && !ce.tokens.empty()) ? ce.tokens.data() : nullptr;
+                    const int n_alt = (from_sfx && use_mtp) ? (S_mtp - 1)
+                                    : (!from_sfx && !ce.tokens.empty()) ? (int) ce.tokens.size() : 0;
+                    omega.build(omega_tree, x, window.data() + 1, T - 1, dprob.data(), alt, n_alt,
+                                tree_cap, room);
+                }
                 if (omega_tree.has_branches()) {
                     if (!ver.run_tree(omega_tree, p, &drive_pool_multi, &drive, outv.data(), err)) {
                         std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
@@ -19909,6 +20075,11 @@ int main(int argc, char** argv) {
                     }
                     err.clear();
                 }
+            }
+            if (!first_window && cur_df2 && !dfly2_mode) {
+                const double cli_win_ms = std::chrono::duration<double, std::milli>(Clock::now() - cli_tw0).count();
+                if (ran_tree) df2_tree_gate.observe_tree(cli_win_ms);
+                else df2_tree_gate.observe_linear(T, cli_win_ms);
             }
             if (fs_swap) fs_swap->completed.fetch_add(1, std::memory_order_release);
             if (drive.d.lookahead != nullptr) drive.d.lookahead->next_window();
@@ -20452,6 +20623,10 @@ int main(int argc, char** argv) {
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), context %.1f ms, %.0f MiB of VRAM\n", "dflash2",
                         df2.ms_draft / (double) df2.rounds, (long long) df2.rounds, df2.ms_ctx,
                         (double) df2.vram_bytes() / 1048576.0);
+        if (omega.stats().tree_rounds > 0)
+            std::printf("%-24s %lld rounds, %lld branch hits (+%lld bonus tokens, %lld branch nodes)\n", "tree verify",
+                        (long long) omega.stats().tree_rounds, (long long) omega.stats().branch_hits,
+                        (long long) omega.stats().branch_bonus_tokens, (long long) omega.stats().branch_nodes);
     }
 
     if (dump != nullptr && std::fclose(dump) != 0) {

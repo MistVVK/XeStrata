@@ -206,6 +206,8 @@ public:
     double last_capture_ms() const noexcept { return last_capture_ms_; }
     /// Pre-captures resident verify and commit graphs up to `max_t` for position `pos0` when all experts reside in VRAM.
     bool prepare_resident_graphs(int max_t, int64_t pos0, std::string& err);
+    /// Pre-captures fixed-size 2-branch DFlash2 tree verify graphs (split_pos 0..3, branch len 2) for `cap` nodes.
+    bool prepare_tree_graphs(int cap, int64_t pos0, std::string& err);
     size_t captured_graph_bytes() const { return graph_bytes_max_; }
     size_t device_arena_bytes() const { return arena_bytes_; }
     /// Whether a window of T tokens can run without running the card out of memory: its graph is captured already,
@@ -820,8 +822,17 @@ private:
     int32_t tree_pos0_ = 0;
     uint32_t* tree_mask_dev_ = nullptr;
     float* tree_save_R_ = nullptr;
+    float* tree_save_tap_ = nullptr;
     std::vector<float*> tree_gdn_tmp_;
     std::vector<float*> tree_conv_tmp_;
+    struct TreeGraphEntry {
+        int M = 0;
+        bool use_tw = false;
+        bool below = false;
+        int16_t parent[strata::kernels::kWindowMaxT] = {};
+        strata::gpu::Graph* g = nullptr;
+    };
+    std::vector<TreeGraphEntry> tree_exec_;
     bool ensure_tree_bufs(std::string& err);
     strata::gpu::Event* commit_done_ = nullptr;   // recorded after an async commit (set_commit_async)
     bool commit_pending_ = false;

@@ -33,6 +33,8 @@
 // applied BEFORE the rank-1 update - `ref/gdn.py` PROPERTY 5 pins that, and the test re-pins it here.)
 #pragma once
 
+#include "strata/kernels/window_limits.hpp"
+
 #include <cstdint>
 
 namespace strata::kernels {
@@ -54,5 +56,50 @@ bool gdn_silu_gate();
 /// qwen35moe); true grouped `h / (h_v / h_k)` (repeat_interleave, gigachat4).  Set before graphs are captured.
 void gdn_set_grouped_heads(bool grouped);
 bool gdn_grouped_heads();
+
+/// Compact off-trunk accepted tree rows in-place across all GDN layers (qkv/h/gate/beta), QSA raw indexer keys,
+/// final residual R, and DFlash2 tap rows in a single launch. Pairs must satisfy dst[p] < src[p] with ascending dst.
+struct TreeRowsCompactArgs {
+    int n_pairs = 0;
+    int dst[kWindowMaxT] = {};
+    int src[kWindowMaxT] = {};
+    float* qkv_l = nullptr;
+    float* h_l = nullptr;
+    float* gate_l = nullptr;
+    float* beta_l = nullptr;
+    int64_t n_gdn = 0;
+    int64_t mt = 0;
+    int64_t c_dim = 0;
+    int64_t hv_dim = 0;
+    float* idx_raw_l = nullptr;
+    int64_t n_qsa = 0;
+    int64_t id_dim = 0;
+    float* r_buf = nullptr;
+    int64_t r_dim = 0;
+    float* tap_buf = nullptr;
+    int64_t tap_dim = 0;
+};
+
+/// Promote off-trunk accepted KV cells in-place across up to kMaxLayers QSA layers in one launch (supports kv_mode
+/// 0 identity, 1 streamed page_table, and 2 ring). Pairs must satisfy dst_cell[p] < src_cell[p] in ascending order.
+struct TreeKvCompactArgs {
+    static constexpr int kMaxLayers = 12;
+    int n_layers = 0;
+    int n_pairs = 0;
+    int kv_mode = 0;
+    int64_t page_size = 0;
+    int64_t n_head_kv = 0;
+    int64_t n_slots = 0;
+    int64_t dst_cell[kWindowMaxT] = {};
+    int64_t src_cell[kWindowMaxT] = {};
+    int n_planes = 0;
+    uint32_t plane_u16[4] = {};
+    uint16_t* dev_planes[kMaxLayers][4] = {};
+    uint16_t* host_planes[kMaxLayers][4] = {};
+    const int32_t* page_table[kMaxLayers] = {};
+};
+
+void tree_compact_rows(const TreeRowsCompactArgs& args, void* stream);
+void tree_compact_kv_layers(const TreeKvCompactArgs& args, void* stream);
 
 }  // namespace strata::kernels

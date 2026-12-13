@@ -10,6 +10,7 @@
 #pragma once
 
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "xe_shuffle.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -531,9 +532,14 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                     uint8_t host = 0;
                     if (t < n_here) {
                         const int cell = dense ? lo + c0 + t : ids[c0 + t];
-                        const bool tree_ok =
-                            cp.tree_mask == nullptr || cell < cp.tree_pos0 ||
-                            (cell - cp.tree_pos0 < 32 && ((cp.tree_mask[z] >> (unsigned) (cell - cp.tree_pos0)) & 1u) != 0u);
+                        bool tree_ok = true;
+                        if (cp.tree_mask != nullptr) {
+                            const int32_t tpos0 = cp.tree_pos0 >= 0
+                                                      ? cp.tree_pos0
+                                                      : static_cast<int32_t>(cp.tree_mask[kWindowMaxT]);
+                            tree_ok = cell < tpos0 ||
+                                      (cell - tpos0 < 32 && ((cp.tree_mask[z] >> (unsigned) (cell - tpos0)) & 1u) != 0u);
+                        }
                         if (!tree_ok) {
                             // non-ancestor tree sibling: keep r = -1 so its score is -FLT_MAX and weight is 0
                         } else if (has_host && cell < step[kStepNKv] - cp.resident) {
