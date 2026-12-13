@@ -239,16 +239,15 @@ inline void decode_raw_to_str32(const RawUnit<B, true>& raw, const DevCtx& c, in
 [[maybe_unused]] constexpr int madg_g_of(int B) noexcept { return (B == 10 || B == 12) ? 4 : 2; }
 [[maybe_unused]] constexpr int madg_k_of(int B) noexcept { return (B == 11) ? 3 : ((B == 12) ? 7 : 5); }
 
-/// Decode one 16x128 `TrellisMadG` unit directly into row-major transposed SLM `s_tr[r][0..31]` without a 16-dword
-/// register staging array (preserving 128-GRF / low-register Small8 occupancy).
+/// Decode an already-fetched 16x128 `TrellisMadG` unit directly into row-major transposed SLM `s_tr[r][0..31]`
+/// without a 16-dword register staging array (preserving 128-GRF / low-register Small8 occupancy).
 template<int G, int KBITS, int TR_LD>
-inline void decode_madg_to_str32(const DevCtx& c, uint32_t rt, uint32_t kb, int lane, uint32_t* s_tr) noexcept {
+inline void decode_madg_raw_to_str32(const MadgRawUnit<G, KBITS>& raw, const DevCtx& c, int lane,
+                                     uint32_t* s_tr) noexcept {
     constexpr int kS = MadgRawUnit<G, KBITS>::kS;
     constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
     constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
     constexpr uint32_t kStMask = 0xFFFu;
-    const MadgRawUnit<G, KBITS> raw =
-        fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane), true);
     uint32_t st[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
     for (int p = 0; p < kPrev; ++p) {
@@ -281,6 +280,13 @@ inline void decode_madg_to_str32(const DevCtx& c, uint32_t rt, uint32_t kb, int 
                 pack4_i8(v[0], v[1], v[2], v[3]);
         }
     }
+}
+
+template<int G, int KBITS, int TR_LD>
+inline void decode_madg_to_str32(const DevCtx& c, uint32_t rt, uint32_t kb, int lane, uint32_t* s_tr) noexcept {
+    const MadgRawUnit<G, KBITS> raw =
+        fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane), true);
+    decode_madg_raw_to_str32<G, KBITS, TR_LD>(raw, c, lane, s_tr);
 }
 
 /// Decode one 16x128 unit (`B=2..7` TrellisMad, `B=8` SignedI8, or `B=10..13` TrellisMadG) into SLM `s_tr[r][0..31]`.
@@ -369,8 +375,8 @@ inline void decode_raw_to_vnni(const RawUnit<B, true> (&raws)[32 / JN], const De
 }
 
 template<int JN, int G, int KBITS>
-inline void decode_madg_to_vnni(const DevCtx& c, uint32_t rt, uint32_t kb, int lane, int r_half,
-                                uint32_t* bw_sg) noexcept {
+inline void decode_madg_raw_to_vnni(const MadgRawUnit<G, KBITS> (&raws)[32 / JN], const DevCtx& c, int lane, int r_half,
+                                    uint32_t* bw_sg) noexcept {
     constexpr int kVPerLane = 32 / JN;
     constexpr size_t kLd = static_cast<size_t>(kVnniLd<JN>);
     constexpr int kS = MadgRawUnit<G, KBITS>::kS;
@@ -378,12 +384,6 @@ inline void decode_madg_to_vnni(const DevCtx& c, uint32_t rt, uint32_t kb, int l
     constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
     constexpr uint32_t kStMask = 0xFFFu;
     const int r0 = (JN == 16) ? 0 : (r_half * 8);
-    MadgRawUnit<G, KBITS> raws[kVPerLane];
-#pragma unroll
-    for (int vi = 0; vi < kVPerLane; ++vi) {
-        const uint32_t vl = static_cast<uint32_t>(lane + vi * JN);
-        raws[vi] = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl, true);
-    }
 #pragma unroll
     for (int vi = 0; vi < kVPerLane; ++vi) {
         const uint32_t vl = static_cast<uint32_t>(lane + vi * JN);
@@ -440,6 +440,19 @@ inline void decode_madg_to_vnni(const DevCtx& c, uint32_t rt, uint32_t kb, int l
             }
         }
     }
+}
+
+template<int JN, int G, int KBITS>
+inline void decode_madg_to_vnni(const DevCtx& c, uint32_t rt, uint32_t kb, int lane, int r_half,
+                                uint32_t* bw_sg) noexcept {
+    constexpr int kVPerLane = 32 / JN;
+    MadgRawUnit<G, KBITS> raws[kVPerLane];
+#pragma unroll
+    for (int vi = 0; vi < kVPerLane; ++vi) {
+        const uint32_t vl = static_cast<uint32_t>(lane + vi * JN);
+        raws[vi] = fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vl, true);
+    }
+    decode_madg_raw_to_vnni<JN, G, KBITS>(raws, c, lane, r_half, bw_sg);
 }
 
 template<int JN, int B>
@@ -723,14 +736,24 @@ struct IqrXmx16SmallKernel {
             }
         };
 
+        constexpr int kMgG = is_madg_b(B) ? madg_g_of(B) : 4;
+        constexpr int kMgK = is_madg_b(B) ? madg_k_of(B) : 5;
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> cur_r[2];
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> nxt_r[2];
+        [[maybe_unused]] MadgRawUnit<kMgG, kMgK> cur_m[2];
+        [[maybe_unused]] MadgRawUnit<kMgG, kMgK> nxt_m[2];
         if constexpr (B < 8) {
             const bool live0 = static_cast<uint32_t>(sgid) < a.c.nkb;
             cur_r[0] = fetch_unit<B, true>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
                                            static_cast<uint32_t>(lane), live0);
             cur_r[1] = fetch_unit<B, true>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
                                            static_cast<uint32_t>(lane + 16), live0);
+        } else if constexpr (is_madg_b(B)) {
+            const bool live0 = static_cast<uint32_t>(sgid) < a.c.nkb;
+            cur_m[0] = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
+                                                   static_cast<uint32_t>(lane), live0);
+            cur_m[1] = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
+                                                   static_cast<uint32_t>(lane + 16), live0);
         }
 
         for (uint32_t kb = static_cast<uint32_t>(sgid); kb < a.c.nkb; kb += static_cast<uint32_t>(KW)) {
@@ -745,6 +768,18 @@ struct IqrXmx16SmallKernel {
                 decode_raw_to_vnni<JN, B>(cur_r, a.c, lane, 0, bw_sg);
                 cur_r[0] = nxt_r[0];
                 cur_r[1] = nxt_r[1];
+            } else if constexpr (is_madg_b(B)) {
+                if (kb + static_cast<uint32_t>(KW) < a.c.nkb) {
+                    nxt_m[0] =
+                        fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt,
+                                                    kb + static_cast<uint32_t>(KW), static_cast<uint32_t>(lane), true);
+                    nxt_m[1] = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt,
+                                                           kb + static_cast<uint32_t>(KW),
+                                                           static_cast<uint32_t>(lane + 16), true);
+                }
+                decode_madg_raw_to_vnni<JN, kMgG, kMgK>(cur_m, a.c, lane, 0, bw_sg);
+                cur_m[0] = nxt_m[0];
+                cur_m[1] = nxt_m[1];
             } else {
                 decode_unit_to_vnni<JN, B>(a.c, rt, kb, lane, 0, bw_sg);
             }
@@ -3689,12 +3724,19 @@ struct IqrNvSmallKernel {
         auto* base_u32 = reinterpret_cast<uint32_t*>(a.lm.template get_multi_ptr<sycl::access::decorated::no>().get());
         uint32_t* s_tr = base_u32 + static_cast<size_t>(sgid) * kTrDwords;
 
+        constexpr int kMgG = is_madg_b(B) ? madg_g_of(B) : 4;
+        constexpr int kMgK = is_madg_b(B) ? madg_k_of(B) : 5;
         float acc[NB][4] = {};
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> cur_r{};
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> nxt_r{};
+        [[maybe_unused]] MadgRawUnit<kMgG, kMgK> cur_m{};
+        [[maybe_unused]] MadgRawUnit<kMgG, kMgK> nxt_m{};
         if constexpr (B < 8) {
             cur_r = fetch_unit<B, true>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
                                         static_cast<uint32_t>(lane), static_cast<uint32_t>(sgid) < a.c.nkb);
+        } else if constexpr (is_madg_b(B)) {
+            cur_m = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
+                                                static_cast<uint32_t>(lane), static_cast<uint32_t>(sgid) < a.c.nkb);
         }
 
         for (uint32_t kb = static_cast<uint32_t>(sgid); kb < a.c.nkb; kb += static_cast<uint32_t>(KW)) {
@@ -3705,6 +3747,14 @@ struct IqrNvSmallKernel {
                 }
                 decode_raw_to_str32<B, kTrLd>(cur_r, a.c, lane, s_tr);
                 cur_r = nxt_r;
+            } else if constexpr (is_madg_b(B)) {
+                if (kb + static_cast<uint32_t>(KW) < a.c.nkb) {
+                    nxt_m = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt,
+                                                        kb + static_cast<uint32_t>(KW), static_cast<uint32_t>(lane),
+                                                        true);
+                }
+                decode_madg_raw_to_str32<kMgG, kMgK, kTrLd>(cur_m, a.c, lane, s_tr);
+                cur_m = nxt_m;
             } else {
                 decode_unit_to_str32<B, kTrLd>(a.c, rt, kb, lane, s_tr);
             }
@@ -4935,11 +4985,18 @@ struct IqrWmSmallKernel {
         float acc[8] = {};
         using s8f = xe::wmma::s8f;
 
+        constexpr int kMgG = is_madg_b(B) ? madg_g_of(B) : 4;
+        constexpr int kMgK = is_madg_b(B) ? madg_k_of(B) : 5;
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> cur_r{};
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> nxt_r{};
+        [[maybe_unused]] MadgRawUnit<kMgG, kMgK> cur_m{};
+        [[maybe_unused]] MadgRawUnit<kMgG, kMgK> nxt_m{};
         if constexpr (B < 8) {
             cur_r = fetch_unit<B, true>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
                                         static_cast<uint32_t>(lane), static_cast<uint32_t>(sgid) < a.c.nkb);
+        } else if constexpr (is_madg_b(B)) {
+            cur_m = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt, static_cast<uint32_t>(sgid),
+                                                static_cast<uint32_t>(lane), static_cast<uint32_t>(sgid) < a.c.nkb);
         }
 
         for (uint32_t kb = static_cast<uint32_t>(sgid); kb < a.c.nkb; kb += static_cast<uint32_t>(KW)) {
@@ -4950,6 +5007,14 @@ struct IqrWmSmallKernel {
                 }
                 decode_raw_to_str32<B, kTrLd>(cur_r, a.c, lane, s_tr);
                 cur_r = nxt_r;
+            } else if constexpr (is_madg_b(B)) {
+                if (kb + static_cast<uint32_t>(KW) < a.c.nkb) {
+                    nxt_m = fetch_madg_unit<kMgG, kMgK>(a.c.w_u32, a.c.nkb, a.c.run_tiles, rt,
+                                                        kb + static_cast<uint32_t>(KW), static_cast<uint32_t>(lane),
+                                                        true);
+                }
+                decode_madg_raw_to_str32<kMgG, kMgK, kTrLd>(cur_m, a.c, lane, s_tr);
+                cur_m = nxt_m;
             } else {
                 decode_unit_to_str32<B, kTrLd>(a.c, rt, kb, lane, s_tr);
             }

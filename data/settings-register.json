@@ -1314,7 +1314,7 @@
   },
   "IQR_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_mma.cpp:6281"
+    "src/kernels/xe/iqr_mma.cpp:6346"
    ]
   },
   "IQR_GEMV_KW": {
@@ -1324,7 +1324,7 @@
   },
   "IQR_XMX_SMALL_KW": {
    "reads": [
-    "src/kernels/xe/iqr_mma.cpp:6895"
+    "src/kernels/xe/iqr_mma.cpp:6960"
    ]
   },
   "IQ_GATHER": {
