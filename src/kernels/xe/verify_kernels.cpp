@@ -958,6 +958,13 @@ sycl::event gdn_step_form(int form, sycl::queue& q, float* state, const float* h
                                            t_out_begin, nullptr, *hq, inv_sqrt_b);
     }
     if (sn.n > 0) {   // the rows' copies: the split form's own instance
+        if (hq != nullptr && hq->xq != nullptr && hq->xs != nullptr && y_q8_1 == nullptr &&
+            (hq->fwht_block == 0 || hq->fwht_block == S)) {
+            const float inv_sqrt_b = hq->fwht_block > 0 ? (1.0f / std::sqrt((float) hq->fwht_block)) : 1.0f;
+            return gdn_step_split<false, true, GdnRowCopiesNarrow, true>(q, state, hbuf, C, gate, beta, z, gamma, eps,
+                                                                         y, h_k, h_v, T, n_keep, t_out_begin, nullptr,
+                                                                         sn, *hq, inv_sqrt_b);
+        }
         if (y_q8_1 != nullptr)
             return gdn_step_split<true, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
                                               t_out_begin, y_q8_1, sn);

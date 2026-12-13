@@ -825,6 +825,7 @@ private:
     float* tree_save_tap_ = nullptr;
     std::vector<float*> tree_gdn_tmp_;
     std::vector<float*> tree_conv_tmp_;
+    bool tree_oom_ = false;
     struct TreeGraphEntry {
         int M = 0;
         bool use_tw = false;
