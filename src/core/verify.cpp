@@ -1639,6 +1639,17 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
                 const bool qb = dec_batch && (!st.kv_q4 || qb_q4);
+                // XeStrata-890M: the gate and the q8_1 image of the gated rows as the tail of the attention's merge
+                // launch (qsa_decode_attn_gate_q8_batch: two launches a QSA layer less; the same bytes in xq_), where
+                // nothing sits between the three: no rotated/i4r K/V (its transform back runs on attn_), no IQR wo,
+                // no QSA LoRA, no split GPU+CPU KV decode, and no stage stamps.  XESTRATA_QSA_MERGE_FUSE=0: separate.
+                static const bool merge_fuse = [] {
+                    const char* e = strata::env_get("QSA_MERGE_FUSE");
+                    return e == nullptr || std::strtol(e, nullptr, 10) != 0;
+                }();
+                const bool split_kv_now = eager_kv_split_ && st.kv_mode == 2 && st.host.present() && qsa_kv_vram() > 0;
+                const bool merge_gq = merge_fuse && qb && !st.kv_rot && !st.kv_hybrid && st.kv_i4r == 0 &&
+                                      wo->iq == nullptr && !has_qsa_l && !prof_on_ && !batch_rec_ && !split_kv_now;
                 if (!mixed_q8 && (!wk->iq || !wv->iq || !wq->iq)) quantize_q8_1(xm, xq_, (int) N, n, Q81Rule::Decode, cs);
                 // the query side on branches (upstream 2e4ddf6e): q with its split, norm, RoPE and rotation on side 0, the
                 // indexer query on side 1, beside the K/V side; side 1 joins before the block scores, side 0 before
@@ -2053,12 +2064,17 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     pools.tree_pos0 = tree_pos0_;
                 }
                 if (qbr && !join(0)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
-                if (eager_kv_split_ && st.kv_mode == 2 && st.host.present() && qsa_kv_vram() > 0) {
+                if (split_kv_now) {
                     if (!kv_split_.attend_sparse(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                  step_ + (size_t) tb * kStepCount, h_step_ + (size_t) tb * kStepCount,
                                                  cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                  attn_ + tb * NH * HD, n, cs, err))
                         return false;
+                } else if (merge_gq) {
+                    qsa_decode_attn_gate_q8_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                  step_ + (size_t) tb * kStepCount, cap_, s,
+                                                  attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                  qfull_ + tb * NH * 2 * HD, xq_, n, cs);
                 } else {
                     qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                           step_ + (size_t) tb * kStepCount, cap_, s,
@@ -2068,14 +2084,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 }
                 stamp(l, 13, grp);
                 bool wo_xq_ready = false;
-                if (st.kv_i4r != 0 && qb && wo->iq != nullptr && wo->iq->form.is_mix_v2() && wo->iq_xq != nullptr &&
-                    wo->iq_xs != nullptr) {
+                if (!merge_gq && st.kv_i4r != 0 && qb && wo->iq != nullptr && wo->iq->form.is_mix_v2() &&
+                    wo->iq_xq != nullptr && wo->iq_xs != nullptr) {
                     wo_xq_ready = fwht_i4r_inv_gate_hadquant_v2(
                         attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, has_qsa_l ? (attn32_ + tb * NH * HD) : nullptr,
                         n, (int) NH, (int) HD, wo->iq->form.fwht_block, wo->iq->xform_smooth_inv, wo->iq->xform_sign,
                         wo->iq_xq, wo->iq_xs, cs);
                 }
-                if (!wo_xq_ready) {
+                if (!merge_gq && !wo_xq_ready) {
                     if (st.kv_i4r != 0) fwht_i4r(attn_ + tb * NH * HD, (int64_t) n * NH, (int) HD, true, cs);
                     else if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
                     if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
@@ -2089,7 +2105,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (wo->iq) {
                     verify_iqr_proj(wo, attn32_ + tb * NH * HD, bo_ + tb * N, NH * HD, N, n, cs, wo_xq_ready);
                 } else {
-                    quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, Q81Rule::Decode, cs);
+                    if (!merge_gq) quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, Q81Rule::Decode, cs);
                     native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
                 }
                 if (has_qsa_l)

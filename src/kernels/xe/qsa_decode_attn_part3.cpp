@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/qsa_decode_attn_part3.cpp - qsa_decode_attn.cpp's run_shape for part 3's (HD, GS) pairs
@@ -13,7 +14,7 @@ namespace strata::kernels::qsa_xe {
     template <>                                                                                                    \
     void shape<HD, GS>(STRATA_QSA_SHAPE_PARAMS) {                                                                  \
         run_shape<HD, GS>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, nc, split,       \
-                          min_chunk, row_pools, out_m, out_l);                                                       \
+                          min_chunk, row_pools, out_m, out_l, q_full, xq);                                           \
     }
 STRATA_QSA_SHAPES_3(STRATA_QSA_DEFINE)
 #undef STRATA_QSA_DEFINE

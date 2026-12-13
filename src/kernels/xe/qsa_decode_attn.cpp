@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/qsa_decode_attn.cpp - the Xe port of Strata's src/kernels/cuda/qsa_decode_attn.cu (see the header): split-K
@@ -43,7 +44,8 @@ bool with_split(int heads_per_group, auto&& f) {
 template <int HD, int G>
 void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
               const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window,
-              const QsaAttnPoolsRows& rows = {}, float* out_m = nullptr, float* out_l = nullptr) {
+              const QsaAttnPoolsRows& rows = {}, float* out_m = nullptr, float* out_l = nullptr,
+              const float* q_full = nullptr, uint8_t* xq = nullptr) {
     const Form f = form_of<HD, G>(queue_for(stream));
     // Multi-query dense windows (n_q > 1, no selection, single pool) and non-MMA FP16/INT8 QSA selection batches
     // (n_q >= 4, no tree mask, single pool) share KV reads across queries in launch_chunk_mq* without splitting a KV
@@ -64,10 +66,10 @@ void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     // long contexts streaming engages usually time split 1.
     const bool ok = with_split<HD>(G / eff_split, [&]<int GS>() {
         qsa_xe::shape<HD, GS>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, eff_split,
-                              f.min_chunk, rows, out_m, out_l);
+                              f.min_chunk, rows, out_m, out_l, q_full, xq);
     });
     if (!ok) qsa_xe::shape<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, 1,
-                                  CHUNK, rows, out_m, out_l);
+                                  CHUNK, rows, out_m, out_l, q_full, xq);
 }
 
 // The shapes this file is built for: (head_dim, query heads per KV head).  A model with another shape needs its line
@@ -98,9 +100,11 @@ bool with_shape(const QsaShapes& s, auto&& f) {
 
 void run(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
          const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window = 0,
-         const QsaAttnPoolsRows& rows = {}, float* out_m = nullptr, float* out_l = nullptr) {
+         const QsaAttnPoolsRows& rows = {}, float* out_m = nullptr, float* out_l = nullptr,
+         const float* q_full = nullptr, uint8_t* xq = nullptr) {
     with_shape(s, [&]<int HD, int G>() {
-        run_form<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, rows, out_m, out_l);
+        run_form<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, rows, out_m, out_l,
+                        q_full, xq);
     });
 }
 
@@ -147,7 +151,7 @@ double time_form(void* stream, const QsaShapes& s, int64_t cells, int nc, int sp
     graph.begin_recording(q);
     for (int i = 0; i < 16; ++i)
         qsa_xe::shape<HD, GS>(qv, pools, nullptr, step, cells, s, scratch, attn, 1, 0, stream, 0, nc, split, CHUNK, {},
-                              nullptr, nullptr);
+                              nullptr, nullptr, nullptr, nullptr);
     graph.end_recording(q);
     auto exec = graph.finalize();
     double best = 0.0;
@@ -223,6 +227,17 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         throw core::DeviceError("qsa_decode_attn_batch: unsupported geometry (" + shape_name(s) + ") or missing buffers");
     // per query: [acc: n_chunks*n_head*HD][m: n_chunks*n_head][l: n_chunks*n_head], all offsets from one stride
     run(q, pools, ids, steps, cap, s, scratch, attn, (size_t) n_q, (long long) qsa_decode_attn_scratch_floats(cap, s), stream);
+}
+
+void qsa_decode_attn_gate_q8_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                   int64_t cap, const QsaShapes& s, float* scratch, const float* q_full, void* xq,
+                                   int64_t n_q, void* stream) {
+    if (n_q <= 0) return;
+    if (!shape_ok(s) || cap <= 0 || !scratch || !ids || !steps || !pools.page_table || n_q > 65535 || !q_full || !xq)
+        throw core::DeviceError("qsa_decode_attn_gate_q8_batch: unsupported geometry (" + shape_name(s) +
+                                ") or missing buffers");
+    run(q, pools, ids, steps, cap, s, scratch, nullptr, (size_t) n_q, (long long) qsa_decode_attn_scratch_floats(cap, s),
+        stream, 0, {}, nullptr, nullptr, q_full, static_cast<uint8_t*>(xq));
 }
 
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,

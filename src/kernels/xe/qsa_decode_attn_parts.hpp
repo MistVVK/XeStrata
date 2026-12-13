@@ -10,6 +10,7 @@
 #pragma once
 
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/q8_act.hpp"
 #include "xe_shuffle.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -43,7 +44,8 @@ namespace strata::kernels::qsa_xe {
 #define STRATA_QSA_SHAPE_PARAMS                                                                                   \
     const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,                 \
     const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window, int nc,   \
-    int split, int min_chunk, const QsaAttnPoolsRows& row_pools, float* out_m, float* out_l
+    int split, int min_chunk, const QsaAttnPoolsRows& row_pools, float* out_m, float* out_l,                          \
+    const float* q_full, uint8_t* xq
 // run_shape<HD, GS> of the part the pair is in
 template <int HD, int GS>
 void shape(STRATA_QSA_SHAPE_PARAMS);
@@ -2668,6 +2670,97 @@ sycl::event launch_merge(sycl::queue& queue, const float* part_acc_all, const fl
     });
 }
 
+// XeStrata-890M: launch_merge with the two launches that follow it in a decode window as its tail: the gate
+// (native_qsa_gate_apply's expression on the merged value) and the q8_1 image of the gated rows
+// (quantize_q8_1 Decode: a work-group is one head of HD values, whole 32-value blocks, a sub-group each).
+// The same arithmetic on the same values, so xq has the three launches' bytes; attn itself is not stored.
+template <int HD, int G, bool PREFETCH>
+sycl::event launch_merge_gate_q8(sycl::queue& queue, const float* part_acc_all, const float* part_m_all,
+                                 const float* part_l_all, int n_slots, size_t n_head, size_t n_q,
+                                 long long scratch_stride, const float* q_full, uint8_t* xq,
+                                 const int32_t* steps_all = nullptr, bool dense = true, int window = 0,
+                                 int min_chunk = CHUNK) {
+    return queue.parallel_for(
+        sycl::nd_range<2>({n_q, n_head * HD}, {1, HD}),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, HD), sycl::reqd_sub_group_size(WARP)]] {
+        const size_t y = it.get_group(0);
+        int n_chunks = n_slots;
+        if (steps_all != nullptr) {
+            const int32_t* step = steps_all + y * kStepCount;
+            const int n_all = dense ? step[kStepNKv] : step[kStepWidth];
+            const int n_ids = n_all - (dense && window > 0 ? sycl::max(0, n_all - window) : 0);
+            const int csz = chunk_of(dense, n_ids, n_slots, min_chunk);
+            n_chunks = sycl::min(n_slots, (n_ids + csz - 1) / csz);
+        }
+        const float* part_acc = part_acc_all + y * (size_t) scratch_stride;
+        const float* part_m = part_m_all + y * (size_t) scratch_stride;
+        const float* part_l = part_l_all + y * (size_t) scratch_stride;
+        const int h = (int) it.get_group(1);                 // global query head
+        const int kvh = h / G, hl = h % G;
+        const int d = (int) it.get_local_id(1);
+        float M = -FLT_MAX;
+        int c = 0;
+        if constexpr (PREFETCH) {
+            for (; c + 8 <= n_chunks; c += 8) {
+                float maxima[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) maxima[j] = part_m[(kvh * n_slots + c + j) * G + hl];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) M = sycl::fmax(M, maxima[j]);
+            }
+        }
+        for (; c < n_chunks; ++c) M = sycl::fmax(M, part_m[(kvh * n_slots + c) * G + hl]);
+        float L = 0.0f, acc = 0.0f;
+        c = 0;
+        if constexpr (PREFETCH) {
+            for (; c + 8 <= n_chunks; c += 8) {
+                float maxima[8], sums[8], values[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int slot = kvh * n_slots + c + j;
+                    maxima[j] = part_m[slot * G + hl];
+                    if (maxima[j] != -FLT_MAX) {
+                        sums[j] = part_l[slot * G + hl];
+                        values[j] = part_acc[((size_t) slot * G + hl) * HD + d];
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (maxima[j] == -FLT_MAX) continue;
+                    const float w = sycl::native::exp(maxima[j] - M);
+                    L = sycl::fma(sums[j], w, L);
+                    acc = sycl::fma(values[j], w, acc);
+                }
+            }
+        }
+        for (; c < n_chunks; ++c) {
+            const int slot = kvh * n_slots + c;
+            const float m = part_m[slot * G + hl];
+            if (m == -FLT_MAX) continue;
+            const float w = sycl::native::exp(m - M);
+            L = sycl::fma(part_l[slot * G + hl], w, L);
+            acc = sycl::fma(part_acc[((size_t) slot * G + hl) * HD + d], w, acc);
+        }
+        const float a = L > 0.0f ? acc / L : 0.0f;
+        // the gate: the head's second half of q_full
+        const size_t head = y * n_head + (size_t) h;
+        const float raw = q_full[head * 2 * HD + HD + (size_t) d];
+        const float sigmoid = 1.0f / (1.0f + sycl::exp(-raw));
+        const float o = a * sigmoid;
+        // the q8_1 block of the 32 values of this sub-group (q8act::Ggml / Q81Rule::Decode)
+        const sycl::sub_group sg = it.get_sub_group();
+        const float amax = warp_max(sg, sycl::fabs(o));
+        const float sum = warp_sum(sg, o);
+        const float ds = q8act::Ggml::scale(amax);
+        const int8_t qv = q8act::Ggml::value(o, ds, 0.0f, amax);
+        const size_t i = head * HD + (size_t) d;
+        uint8_t* const block = xq + (i / 32) * 36;
+        reinterpret_cast<int8_t*>(block + 4)[i % 32] = qv;
+        if (i % 32 == 0)
+            *reinterpret_cast<sycl::half2*>(block) = sycl::half2(sycl::half(ds), sycl::half(q8act::finite(sum)));
+    });
+}
+
 // The work-groups a KV head's cells are spread over (a slot each; chunk c to slot c % slots, in turn): every chunk its
 // own unless the chunks are at least twice what the GPU's compute units hold (8 groups a unit, all queries' and KV
 // heads' together), then that many slots, each reading its chunks in turn, and the merge reads fewer partials.  The
@@ -2921,7 +3014,8 @@ template <int HD, int G>
 void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream,
                int window, int nc, int split, int min_chunk = CHUNK, const QsaAttnPoolsRows& row_pools = {},
-               float* out_m = nullptr, float* out_l = nullptr) {
+               float* out_m = nullptr, float* out_l = nullptr,
+               const float* q_full = nullptr, uint8_t* xq = nullptr) {
     const int kv_mode = kv_mode_of(pools);
     auto& queue = queue_for(stream);
     const int nkv = (int) s.n_head_kv * split, ps = (int) s.page_size;
@@ -3018,11 +3112,17 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
             const bool prefetch = merge_mode >= 0 ? merge_mode == 1 : merge_prefetch<HD, G>(queue, n_slots, (size_t) s.n_head);
             const int32_t* merge_steps = (!allow_sel_mq && window > 0) ? nullptr : steps;
             const bool merge_dense = !allow_sel_mq;
-            const auto e = prefetch
-                ? launch_merge<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
-                                            stride, merge_steps, merge_dense, 0, CHUNK, out_m, out_l)
-                : launch_merge<HD, G, false>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
-                                             stride, merge_steps, merge_dense, 0, CHUNK, out_m, out_l);
+            const auto e = xq != nullptr
+                ? (prefetch
+                    ? launch_merge_gate_q8<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, (size_t) s.n_head,
+                                                        n_q, stride, q_full, xq, merge_steps, merge_dense, 0, CHUNK)
+                    : launch_merge_gate_q8<HD, G, false>(queue, part_acc, part_m, part_l, n_slots, (size_t) s.n_head,
+                                                         n_q, stride, q_full, xq, merge_steps, merge_dense, 0, CHUNK))
+                : (prefetch
+                    ? launch_merge<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
+                                                stride, merge_steps, merge_dense, 0, CHUNK, out_m, out_l)
+                    : launch_merge<HD, G, false>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
+                                                 stride, merge_steps, merge_dense, 0, CHUNK, out_m, out_l));
             if (!stream) core::Runtime::get().wait(e, "qsa_decode_attn");
             return;
         }
@@ -3045,6 +3145,13 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     // The merge's form: with XESTRATA_ATTN_MERGE_PREFETCH unset or auto, the one merge_prefetch timed for this device
     // and slot count.
     auto merge = [&](bool prefetch, size_t rows) {
+        if (xq != nullptr) {
+            return prefetch
+                ? launch_merge_gate_q8<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, (size_t) s.n_head, rows,
+                                                    stride, q_full, xq, steps, ids == nullptr, window, min_chunk)
+                : launch_merge_gate_q8<HD, G, false>(queue, part_acc, part_m, part_l, n_slots, (size_t) s.n_head, rows,
+                                                     stride, q_full, xq, steps, ids == nullptr, window, min_chunk);
+        }
         return prefetch
             ? launch_merge<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, rows,
                                         stride, steps, ids == nullptr, window, min_chunk, out_m, out_l)

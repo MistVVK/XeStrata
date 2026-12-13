@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/kernels/qsa_decode_attn.hpp - plan v0.3 P3/P7: split-K decode attention over the selected cells.
@@ -75,6 +76,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+/// XeStrata-890M: qsa_decode_attn_batch with the decode window's next two launches in its merge launch: every
+/// attention value times the sigmoid of its gate (native_qsa_gate_apply over q_full [n_q, n_head, 2 * head_dim]) and
+/// the gated rows' q8_1 image (quantize_q8_1 Decode of n_q rows of n_head * head_dim values) into xq.  The three
+/// launches' bytes; attn itself is not stored.
+void qsa_decode_attn_gate_q8_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                   int64_t cap, const QsaShapes& s, float* scratch, const float* q_full, void* xq,
+                                   int64_t n_q, void* stream);
 /// The same with a batch window's own pools per query (upstream 7a9245b6c): row z of the window attends over the
 /// cells of its slot's K/V, in one launch.  Every row's pools must be of the same format.
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
