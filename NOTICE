@@ -206,9 +206,10 @@ Every copyright holder whose work is in this repository, its license and where t
   src/kernels/kv_stream_parity.cpp, src/core/verify.cpp), and staged
   1-barrier float4 GDN split step + deferred GDN commit (include/strata/kernels/verify_kernels.hpp,
   src/kernels/xe/verify_kernels.cpp, src/kernels/gdn_step_parity.cpp, include/strata/core/verify.hpp,
-  src/core/verify.cpp, src/program/generate.cpp), from XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commits
+  src/core/verify.cpp, src/program/generate.cpp), and shared-expert graph side-branching / early fork
+  (src/core/verify.cpp), from XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commits
   71f7bfbffe, a0f4e7e353, 08fa2594ad, bc3e0c19a4, b971d2b611, e24f9bd61e, d28a996a2d, 6403cf921c, 237c040dec,
-  f050c20bd1, and 59bb016067) - COPYING.LESSER, COPYING
+  f050c20bd1, 59bb016067, 5532959fa5, and 844daabc57) - COPYING.LESSER, COPYING
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after

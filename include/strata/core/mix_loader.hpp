@@ -56,7 +56,7 @@ public:
                  const int8_t* pre_xq = nullptr, const float* pre_xs = nullptr, bool pre_xq_rotated = false,
                  bool pre_xq_g256 = false, strata::kernels::iqr::MoeDeferredCombine* deferred_out = nullptr,
                  bool add_to_out = false, bool pre_xq_is_v2 = false, int pre_xq_fwht_block = 0,
-                 uint64_t pre_xq_xform_id = 0);
+                 uint64_t pre_xq_xform_id = 0, void* shared_join_stream = nullptr);
     /// Asynchronously prefetch `layer`'s CPU overflow experts into the dedicated PCIe stream slab on the copy stream
     /// so DMA overlaps with Attention / Shared Expert / GPU MoE computation during prefill.
     void prefetch_layer(int64_t layer, void* compute_stream) noexcept;

@@ -13351,8 +13351,19 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                                        const float* router_w, int T, int top_k, const MoeActParams& act, void* out,
                                        int64_t ld_out, void* scratch, void* stream, const void* shared,
                                        const float* shared_gate, bool add_out, const int32_t* live_res_slot,
-                                       const uint64_t* live_fallback, MoeDeferredCombine* deferred_out = nullptr) {
+                                       const uint64_t* live_fallback, MoeDeferredCombine* deferred_out = nullptr,
+                                       void* shared_join_stream = nullptr) {
     if (deferred_out != nullptr) *deferred_out = {};
+    auto join_shared = [&] {
+        if (shared_join_stream != nullptr) {
+            void* s = shared_join_stream;
+            shared_join_stream = nullptr;
+            if (!strata::gpu::stream_join(stream, s)) {
+                throw core::DeviceError(std::string("iqr::moe_ffn shared branch join: ") +
+                                        strata::gpu::last_error());
+            }
+        }
+    };
     if (!gu_buckets || !dn_buckets || n_gu <= 0 || n_dn <= 0) {
         throw core::DeviceError("iqr::moe_ffn_from_i8: missing weight buckets");
     }
@@ -13708,9 +13719,11 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                                                     h_q, h_s, stream, expert_ids, n_expert, gu_live, gu_fb);
             }
             if (fuse_w2_single) {
+                join_shared();
                 launch_moe_direct_fused_combine_impl<true>(dn, h_q, h_s, expert_ids, router_w, T, top_k, shared,
                                                            shared_gate, out, ld_out, add_out, stream);
             } else if (fuse_w2_multi) {
+                join_shared();
                 launch_fuse_w2_groups(std::true_type{});
             } else {
                 if (use_multi_dedup_dn) {
@@ -13729,6 +13742,7 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                                           hidden);
                     }
                 }
+                join_shared();
                 launch_moe_combine_impl<true, true>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out,
                                                     stream, nullptr, shared, shared_gate, add_out, n_expert, dn_live,
                                                     dn_fb);
@@ -13757,9 +13771,11 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                                                      h_q, h_s, stream, expert_ids, n_expert, gu_live, gu_fb);
             }
             if (fuse_w2_single) {
+                join_shared();
                 launch_moe_direct_fused_combine_impl<false>(dn, h_q, h_s, expert_ids, router_w, T, top_k, shared,
                                                             shared_gate, out, ld_out, add_out, stream);
             } else if (fuse_w2_multi) {
+                join_shared();
                 launch_fuse_w2_groups(std::false_type{});
             } else {
                 if (use_multi_dedup_dn) {
@@ -13777,6 +13793,7 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                                           hidden);
                     }
                 }
+                join_shared();
                 launch_moe_combine_impl<false, false>(dn_out, hidden, expert_ids, router_w, T, top_k, hidden, out,
                                                       ld_out, stream, nullptr, shared, shared_gate, add_out, n_expert,
                                                       dn_live, dn_fb);
@@ -13901,6 +13918,7 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
         launch_moe_sorted_impl(dn_buckets[b], h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden,
                                run_map_scr, stream);
     }
+    join_shared();
     if (deferred_out != nullptr && !add_out && dn_live == nullptr) {
         deferred_out->dm_bf16 = static_cast<const uint16_t*>(dn_out);
         deferred_out->slot_map = slot_map;
@@ -13925,7 +13943,7 @@ void launch_moe_ffn_multi_impl(const MoeExpertWeights* gu_buckets, int n_gu, con
                                int T, int top_k, const MoeActParams& act, void* out, int64_t ld_out, void* scratch,
                                void* stream, const void* shared, const float* shared_gate, bool add_out,
                                const int32_t* live_res_slot, const uint64_t* live_fallback,
-                               MoeDeferredCombine* deferred_out = nullptr) {
+                               MoeDeferredCombine* deferred_out = nullptr, void* shared_join_stream = nullptr) {
     if (!gu_buckets || n_gu <= 0) throw core::DeviceError("iqr::moe_ffn: missing GU buckets");
     const MoeExpertWeights& gu = gu_buckets[0];
     validate_weights(gu, "iqr::moe_ffn(gu)");
@@ -13972,7 +13990,7 @@ void launch_moe_ffn_multi_impl(const MoeExpertWeights* gu_buckets, int n_gu, con
     }
     launch_moe_ffn_from_i8_multi_impl<BF16_IO>(gu_buckets, n_gu, dn_buckets, n_dn, x_q, x_s, expert_ids, router_w, T,
                                                top_k, act, out, ld_out, scratch, stream, shared, shared_gate, add_out,
-                                               live_res_slot, live_fallback, deferred_out);
+                                               live_res_slot, live_fallback, deferred_out, shared_join_stream);
 }
 
 template<bool BF16_IO>
@@ -14092,20 +14110,21 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
                            const int8_t* xq, const float* xs, const int32_t* expert_ids, const float* router_w, int T,
                            int top_k, const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                            const float* shared, const float* shared_gate, bool add_out, const int32_t* live_res_slot,
-                           const uint64_t* live_fallback, MoeDeferredCombine* deferred_out) {
+                           const uint64_t* live_fallback, MoeDeferredCombine* deferred_out,
+                           void* shared_join_stream) {
     launch_moe_ffn_from_i8_multi_impl<false>(gu_buckets, n_gu, dn_buckets, n_dn, xq, xs, expert_ids, router_w, T, top_k,
                                              act, out, ld_out, scratch, stream, shared, shared_gate, add_out,
-                                             live_res_slot, live_fallback, deferred_out);
+                                             live_res_slot, live_fallback, deferred_out, shared_join_stream);
 }
 
 void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
                    const float* x, int64_t ldx, const int32_t* expert_ids, const float* router_w, int T, int top_k,
                    const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                    const float* shared, const float* shared_gate, bool add_out, const int32_t* live_res_slot,
-                   const uint64_t* live_fallback, MoeDeferredCombine* deferred_out) {
+                   const uint64_t* live_fallback, MoeDeferredCombine* deferred_out, void* shared_join_stream) {
     launch_moe_ffn_multi_impl<false>(gu_buckets, n_gu, dn_buckets, n_dn, x, ldx, expert_ids, router_w, T, top_k, act,
                                      out, ld_out, scratch, stream, shared, shared_gate, add_out, live_res_slot,
-                                     live_fallback, deferred_out);
+                                     live_fallback, deferred_out, shared_join_stream);
 }
 
 }  // namespace strata::kernels::iqr

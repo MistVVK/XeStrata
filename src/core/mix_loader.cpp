@@ -2249,8 +2249,19 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                         void* stream, std::string& err, void* ext_scratch, size_t ext_scratch_bytes,
                         const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256,
                         strata::kernels::iqr::MoeDeferredCombine* deferred_out, bool add_to_out, bool pre_xq_is_v2,
-                        int pre_xq_fwht_block, uint64_t pre_xq_xform_id) {
+                        int pre_xq_fwht_block, uint64_t pre_xq_xform_id, void* shared_join_stream) {
     if (deferred_out != nullptr) *deferred_out = {};
+    auto join_shared = [&]() -> bool {
+        if (shared_join_stream != nullptr) {
+            void* s = shared_join_stream;
+            shared_join_stream = nullptr;
+            if (!strata::gpu::stream_join(stream, s)) {
+                err = std::string("mix loader: shared branch join failed: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+        return true;
+    };
     if (!loaded_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size()) {
         err = "mix loader: invalid layer for run_moe";
         return false;
@@ -2279,6 +2290,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
         // region) and the pre-allocated per-layer PCIe stream slab (`d_stream_slab_`, bound once at load time with
         // copy-stream async prefetch overlapping layer L DMA behind Attention + GPU MoE).
         if (T >= 16) {
+            if (!join_shared()) return false;
             const bool want_stream = lay.has_cpu && lay.cpu_blob_bytes > 0 && !lay.stream_gu.empty() &&
                                      !lay.stream_dn.empty() && lay.stream_live_res_slot != nullptr &&
                                      moe_cpu_base != nullptr;
@@ -2509,6 +2521,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
         const float* cpu_shared_gate = nullptr;
 
         if (lay.has_cpu) {
+            if (!join_shared()) return false;
             if (ensure_decode_host_pin(n_slots, x_elems, static_cast<size_t>(T)) && decode_host_pin_ != nullptr) {
                 const size_t slot_bytes = align_up(n_slots * sizeof(int32_t)) + align_up(n_slots * sizeof(float)) +
                                           align_up(x_elems * sizeof(float)) + align_up(x_elems * sizeof(float)) +
@@ -2585,14 +2598,17 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                                            static_cast<int>(lay.gpu_dn.size()), pre_xq, pre_xs, ids_dev, weights_dev,
                                            static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_,
                                            stream, shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live,
-                                           nullptr);
+                                           nullptr, nullptr, shared_join_stream);
             } else {
                 iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
                                    static_cast<int>(lay.gpu_dn.size()), x_f32, N, ids_dev, weights_dev,
                                    static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_, stream,
-                                   shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live, nullptr);
+                                   shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live, nullptr, nullptr,
+                                   shared_join_stream);
             }
+            shared_join_stream = nullptr;
         }
+        if (!join_shared()) return false;
 
         if (lay.has_cpu) {
             if (ev_d2h_done_ != nullptr) {

@@ -225,13 +225,13 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
                            int top_k, const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                            const float* shared = nullptr, const float* shared_gate = nullptr, bool add_out = false,
                            const int32_t* live_res_slot = nullptr, const uint64_t* live_fallback = nullptr,
-                           MoeDeferredCombine* deferred_out = nullptr);
+                           MoeDeferredCombine* deferred_out = nullptr, void* shared_join_stream = nullptr);
 void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
                    const float* x, int64_t ldx, const int32_t* expert_ids, const float* router_w, int T, int top_k,
                    const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                    const float* shared = nullptr, const float* shared_gate = nullptr, bool add_out = false,
                    const int32_t* live_res_slot = nullptr, const uint64_t* live_fallback = nullptr,
-                   MoeDeferredCombine* deferred_out = nullptr);
+                   MoeDeferredCombine* deferred_out = nullptr, void* shared_join_stream = nullptr);
 
 // ---- CPU reference and small-VRAM offload (src/kernels/cpu/iqr_moe_cpu.cpp) ----
 

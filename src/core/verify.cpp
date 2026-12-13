@@ -1164,6 +1164,19 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     bool gate_later_[2] = {false, false};   // the group's shared rows still to be scaled by the combine (pre -> post)
+    // XeStrata-890M (XESTRATA_SH_BRANCH, default on with side branches): the shared expert's GEMVs on side branch 0
+    // beside the routed experts (upstream's SH_STREAM), joined before the combine reads its rows; identical kernels and
+    // bits.  XESTRATA_SH_BRANCH=0 disables; =1 forces it where a side stream is safe.
+    static const int sh_branch_cfg = [] {
+        const char* v = strata::env_get("SH_BRANCH");
+        if (v == nullptr) return -1;
+        return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
+    }();
+    static const bool sh_early_on = [] {
+        const char* e = strata::env_get("SH_EARLY");
+        return e == nullptr || std::strtol(e, nullptr, 10) != 0;
+    }();
+    bool sh_side_[2] = {false, false};      // the group's shared expert runs on side branch 0 (pre -> post)
     bool iqr_pre_ready_[2] = {false, false};
     bool iqr_pre_rot_[2] = {false, false};
     bool iqr_pre_g256_[2] = {false, false};
@@ -2169,6 +2182,38 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }();
         bool g_ready = false;   // the shared expert's raw gates came with the router's launch
         bool qdedup = false;    // the experts' q8_1 image of the input was made before the shared expert
+        const bool native_rows = mix_loader_ == nullptr && strata::kernels::cpu::expert_layout().native;
+        const bool had_gu_layer = native_rows && strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
+        const bool bf16_layer = native_rows && strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == 30;
+        const bool sh_branch_on = sh_branch_cfg != 0;
+        const bool sh_branch_forced = sh_branch_cfg == 1;
+        const bool sh_br_gguf = G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
+                                mix_loader_ == nullptr && !had_gu_layer && df_side_[0] != nullptr &&
+                                ((df_branch_ && sh_branch_on) ||
+                                 (sh_branch_forced &&
+                                  (recording_res_ || strata::gpu::graph_branches_may_wait_for_host())));
+        const bool sh_br_mix = G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
+                               mix_loader_ != nullptr && mix_loader_->all_gpu_resident() && n > 1 &&
+                               df_side_[0] != nullptr &&
+                               (!ple_late || strata::gpu::graph_branches_may_wait_for_host()) &&
+                               ((df_branch_ && sh_branch_on) || sh_branch_forced);
+        // XeStrata-890M (XESTRATA_SH_EARLY, default on with the shared expert's side branch): fork ahead of the router
+        // so the shared expert's weights stream beside the router GEMV, top-10, and plan rather than competing solely
+        // with the routed experts' DRAM reads.  Requires the combine to apply the shared gate (gate_later).
+        const bool sh_early = sh_early_on && sh_br_gguf && dec_batch && n > 1 && qdedup_on && native_rows &&
+                              !win_.latent() && !bf16_layer && lfuse_gate;
+        if (sh_early) {
+            try {
+                win_.expert_input(tb, n, xm, cs);
+            } catch (const std::exception& e) {
+                err = std::string("verify shared expert: ") + e.what();
+                return false;
+            }
+            if (!fork(0)) {
+                err = std::string("verify shared branch: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
         bool mlp_hq_fused = false;
         const strata::kernels::iqr::WeightDev* mlp_v2_ref = nullptr;
         if (mix_loader_ != nullptr && qdedup_on && iqr_moe_xq_ != nullptr && iqr_moe_xs_ != nullptr) {
@@ -2306,9 +2351,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             nsw.iqr_xs = wsg->iq_xs ? wsg->iq_xs : (wsu->iq_xs ? wsu->iq_xs : wsd->iq_xs);
             // the experts' q8_1 image of the input first: the shared expert's gate and up read it instead of quantizing
             // the same rows again (the same bytes), and the BF16 copy only for a gate that reads it (upstream
-            // be7889ed).  STRATA_VERIFY_QDEDUP=0: as before.
-            qdedup = mix_loader_ == nullptr && qdedup_on && strata::kernels::cpu::expert_layout().native;
-            if (qdedup) win_.expert_input(tb, n, xm, cs);
+            // be7889ed).  STRATA_VERIFY_QDEDUP=0: as before.  (sh_early: already recorded ahead of the fork.)
+            qdedup = mix_loader_ == nullptr && qdedup_on && native_rows && !bf16_layer;
+            if (qdedup && !sh_early) win_.expert_input(tb, n, xm, cs);
             iqr_pre_ready_[grp] = false;
             iqr_pre_rot_[grp] = false;
             iqr_pre_g256_[grp] = false;
@@ -2357,10 +2402,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         iqr_pre_g256_[grp] = g256;
                     }
                 }
+                sh_side_[grp] = sh_br_gguf || sh_br_mix;
+                if (sh_side_[grp] && !sh_early && !fork(0)) {
+                    err = std::string("verify shared branch: ") + strata::gpu::last_error();
+                    return false;
+                }
                 // the window's combine scales the shared rows itself (upstream b08cf3e1; the same bits, a launch fewer)
                 gate_later_[grp] = shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data,
                                                        sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
-                                                       sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs,
+                                                       sh_g_ + tb, shared_ + tb * N, N, g.n_ff,
+                                                       sh_side_[grp] ? df_side_[0] : cs,
                                                        lfuse_gate && dec_batch,
                                                        g_ready, qdedup ? (const void*) win_.nat_xq(tb) : nullptr,
                                                        loop_on ? pass : -1, loop_on ? l : -1);
@@ -2419,10 +2470,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 pre_fwht = iqr_pre_fwht_[grp];
                 pre_xform = iqr_pre_xform_[grp];
             }
+            void* const sh_join = sh_side_[grp] ? df_side_[0] : nullptr;
+            sh_side_[grp] = false;
             if (!mix_loader_->run_moe(l, mixed_ + (size_t) tb * N, ids_ + tb * K, w_ + tb * K, n, K, bo_ + tb * N,
                                       shared_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr, cs, err,
                                       /*ext_scratch=*/nullptr, /*ext_scratch_bytes=*/0, pre_xq, pre_xs, pre_rot,
-                                      pre_g256, nullptr, false, pre_v2, pre_fwht, pre_xform))
+                                      pre_g256, nullptr, false, pre_v2, pre_fwht, pre_xform, sh_join))
                 return false;
         } else {
             if (eager_host && !recording_res_) {
@@ -2437,6 +2490,13 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 }
             }
             if (!win_.experts(l, ring, grp, G, tb, n, cs, err, mode)) return false;
+            if (sh_side_[grp]) {   // join the shared expert's side branch before the combine reads its rows
+                sh_side_[grp] = false;
+                if (!join(0)) {
+                    err = std::string("verify shared branch: ") + strata::gpu::last_error();
+                    return false;
+                }
+            }
             if (dec_batch) {   // one launch for the window's rows
                 try {
                     win_.combine(grp, tb, n, w_ + tb * K, shared_ + tb * N, bo_ + tb * N,
