@@ -37,7 +37,10 @@
 #include <mutex>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <map>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace strata::kernels {
@@ -95,6 +98,11 @@ inline float dot8(const uint4 w, const float* x) {
     return acc;
 }
 inline float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+inline float4 q8_four(uint32_t q, uint16_t d) {
+    const float s = (float) sycl::bit_cast<sycl::half>(d);
+    return float4(s * (float) (int8_t) (q & 255u), s * (float) (int8_t) ((q >> 8) & 255u),
+                  s * (float) (int8_t) ((q >> 16) & 255u), s * (float) (int8_t) (q >> 24));
+}
 [[maybe_unused]] inline float dot4_q8(uint32_t q, const float4 x) {
     float a = (float) (int8_t) (q & 255u) * x.x();
     a = sycl::fma((float) (int8_t) ((q >> 8) & 255u), x.y(), a);
@@ -165,11 +173,20 @@ class TokArgs {
 public:
     explicit TokArgs(sycl::handler& h) : tab_(sycl::range<1>(kFusedGrMaxT), h) {}
     // every work-item of the group, before the first read
-    template <int D>
+    template <int D, int NT = kFusedGrMaxT>
     void stage(const GrMulti& m, const sycl::nd_item<D>& it) const {
 #if STRATA_DEVICE_NOT_INTEL
-        if (it.get_local_linear_id() == 0) copy(m, std::make_integer_sequence<int, kFusedGrMaxT>{});
+        if (it.get_local_linear_id() == 0) copy(m, std::make_integer_sequence<int, NT>{});
         sycl::group_barrier(it.get_group());
+#else
+        (void) m; (void) it;
+#endif
+    }
+    // stage() without its barrier, for a kernel that takes a barrier of its own before its first read of the table
+    template <int D, int NT = kFusedGrMaxT>
+    void fill(const GrMulti& m, const sycl::nd_item<D>& it) const {
+#if STRATA_DEVICE_NOT_INTEL
+        if (it.get_local_linear_id() == 0) copy(m, std::make_integer_sequence<int, NT>{});
 #else
         (void) m; (void) it;
 #endif
@@ -191,7 +208,7 @@ private:
         d.R = s.R; d.R_out = s.R_out; d.apply = s.apply; d.bo_prev = s.bo_prev; d.inj_prev = s.inj_prev;
         d.w_norm = s.w_norm; d.w_down = s.w_down; d.w_up = s.w_up; d.w_inject = s.w_inject; d.eps = s.eps;
         d.lo = s.lo; d.rs = s.rs; d.inject_out = s.inject_out; d.mixed = s.mixed;
-        d.q8_down = s.q8_down; d.q8_up = s.q8_up; d.q8_mixed = s.q8_mixed;
+        d.q8_down = s.q8_down; d.q8_up = s.q8_up; d.q8_mixed = s.q8_mixed; d.hc_fmt = s.hc_fmt;
     }
     sycl::local_accessor<FusedGrArgs, 1> tab_;
 };
@@ -1170,6 +1187,654 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
     });
 }
 
+constexpr int V2_KC = 512;
+template <int T> constexpr int v2_rpw() { return T <= 4 ? 4 : 2; }
+template <int LR, int T> constexpr int v2_rg() { return LR / (WARPS * v2_rpw<T>()); }
+template <int T> constexpr int v2_gps() { return 2; }
+template <int LR, int T> constexpr int v2_nb() { return v2_rg<LR, T>() / v2_gps<T>(); }
+
+constexpr size_t kMaxV2D = size_t{2560} * HC;
+constexpr size_t kMaxV2PR = 320 + HC;
+constexpr size_t kMaxV2WsLo = (size_t) kFusedGrMaxT * kMaxV2D;
+constexpr size_t kMaxV2Ws = kMaxV2WsLo + (size_t) kFusedGrMaxT * kMaxV2PR;
+constexpr size_t V2_SYNC = 16;
+
+bool hc_v2_on() {
+    static const bool on = [] {
+        const char* v = strata::env_get("HC_V2");
+        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+bool hc_fuse_on() {
+    static const bool on = [] {
+        const char* v = strata::env_get("HC_FUSE");
+        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+inline void v2_pause() {
+#if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
+    __builtin_amdgcn_s_sleep(1);
+#endif
+}
+
+float* v2_work(sycl::queue& q) {
+    static std::mutex mu;
+    static std::map<const void*, float*> bufs;
+    std::lock_guard<std::mutex> lock(mu);
+    float*& b = bufs[&q];
+    if (b == nullptr) {
+        b = sycl::malloc_device<float>(kMaxV2Ws + V2_SYNC, q);
+        if (b == nullptr) throw core::DeviceError("fused_gr_read_multi: the v2 work buffer does not fit");
+        sycl::queue z(q.get_context(), q.get_device());
+        z.memset(b + kMaxV2Ws, 0, V2_SYNC * sizeof(float)).wait();
+    }
+    return b;
+}
+
+template <int N, int LR, int T, int DIM>
+inline void v2_norm(const sycl::nd_item<DIM>& it, int grp, const TokArgs& tok, const GrMulti& m,
+                    const sycl::local_accessor<float, 1>& red, uint32_t* tickets, float* xw) {
+    constexpr int D = N * HC;
+    constexpr int RG = v2_rg<LR, T>();
+    const sycl::sub_group sg = it.get_sub_group();
+    const int k = grp / HC, c = grp % HC;
+    const int t = (int) it.get_local_linear_id(), lane = (int) sg.get_local_linear_id();
+    const int warp = (int) sg.get_group_linear_id();
+    if (grp == 0 && t <= RG) tickets[t] = 0u;
+    const auto& a = tok(m, k);
+    const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    constexpr int NQ = N / (4 * THREADS);
+    float4 rr[NQ + 1];
+    float ss = 0.0f;
+#pragma unroll
+    for (int u = 0; u <= NQ; ++u) {
+        const int d = 4 * (t + u * THREADS);
+        if (d >= N) break;
+        const int i = c * N + d;
+        float4 r = load4(a.R + i);
+        if (a.apply) {
+            const float4 b = load4(a.bo_prev + d);
+            r.x() = sycl::fma(b.x(), gw, r.x()); r.y() = sycl::fma(b.y(), gw, r.y());
+            r.z() = sycl::fma(b.z(), gw, r.z()); r.w() = sycl::fma(b.w(), gw, r.w());
+            *reinterpret_cast<float4*>(a.R_out + i) = r;
+        }
+        rr[u] = r;
+        ss += r.x() * r.x() + r.y() * r.y() + r.z() * r.z() + r.w() * r.w();
+    }
+    const float v = warp_sum(sg, ss);
+    if (lane == 0) red[warp] = v;
+    sycl::group_barrier(it.get_group());
+    if (t == 0) {
+        float sum = 0.0f;
+        for (int w = 0; w < WARPS; ++w) sum += red[w];
+        const float rsv = sycl::rsqrt(sum / (float) N + a.eps);
+        red[WARPS] = rsv;
+        a.rs[c] = rsv;
+    }
+    sycl::group_barrier(it.get_group());
+    const float rsv = red[WARPS];
+#pragma unroll
+    for (int u = 0; u <= NQ; ++u) {
+        const int d = 4 * (t + u * THREADS);
+        if (d >= N) break;
+        const int i = c * N + d;
+        *reinterpret_cast<float4*>(xw + (size_t) k * D + i) = rr[u] * load4(a.w_norm + i) * rsv;
+    }
+}
+
+template <int N, int LR, int T, HcQuantFmt FMT, int DIM, class Wait, class Done>
+inline void v2_down(const sycl::nd_item<DIM>& it, int blk, int kc, const sycl::local_accessor<float4, 1>& xs,
+                    const sycl::local_accessor<int, 1>& last, const uint8_t* qd, const uint16_t* wi, const float* xw,
+                    float* part, uint32_t* tickets, float* low, Wait wait, Done done) {
+    constexpr int D = N * HC;
+    constexpr int PR = LR + HC;
+    constexpr int V2_NKC = D / V2_KC;
+    static_assert(V2_KC == 32 * 16 && N % V2_KC == 0, "the v2 down's geometry");
+    constexpr int RPW = v2_rpw<T>(), GPS = v2_gps<T>(), NB = v2_nb<LR, T>();
+    static_assert(v2_rg<LR, T>() % GPS == 0, "whole blocks");
+    constexpr size_t Q8_ROW_D = (size_t) D / 32 * 34;
+    constexpr size_t ROW_D = FMT == HcQuantFmt::Q4_1   ? (size_t) D / 32 * 20
+                             : FMT == HcQuantFmt::Q4_0 ? (size_t) D / 32 * 18
+                             : FMT == HcQuantFmt::Q5_0 ? (size_t) D / 32 * 22
+                             : FMT == HcQuantFmt::Q6_0 ? (size_t) D / 32 * 26
+                                                       : Q8_ROW_D;
+    const sycl::sub_group sg = it.get_sub_group();
+    const int t = (int) it.get_local_linear_id(), lane = (int) sg.get_local_linear_id();
+    const int warp = (int) sg.get_group_linear_id();
+    const bool inj = blk == NB;
+    const int ng = inj ? 1 : GPS;
+    const int nrows = inj ? ((wi != nullptr && warp < HC) ? 1 : 0) : RPW;
+    const int col0 = kc * V2_KC + 16 * lane;
+    struct Empty {};
+    std::conditional_t<FMT == HcQuantFmt::Q8_0, sycl::uint4, Empty> wq8[2][RPW];
+    std::conditional_t<FMT != HcQuantFmt::Q8_0, sycl::uint2, Empty> wq4[2][RPW];
+    std::conditional_t<FMT == HcQuantFmt::Q5_0, uint16_t, Empty> wqh[2][RPW];
+    std::conditional_t<FMT == HcQuantFmt::Q6_0, uint32_t, Empty> wqh6[2][RPW];
+    std::conditional_t<FMT != HcQuantFmt::Q4_1, uint16_t, Empty> wd[2][RPW];
+    std::conditional_t<FMT == HcQuantFmt::Q4_1, uint32_t, Empty> wdm[2][RPW];
+    sycl::uint4 wb[2];
+    const auto load = [&](int gi, int slot) {
+        const int row0 = ((blk * GPS + gi) * WARPS + warp) * RPW;
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const uint8_t* qrow = qd + (size_t) (row0 + r) * ROW_D;
+            if constexpr (FMT == HcQuantFmt::Q8_0) {
+                wq8[slot][r] = *reinterpret_cast<const sycl::uint4*>(qrow + col0);
+                wd[slot][r] = reinterpret_cast<const uint16_t*>(qrow + D)[col0 / 32];
+            } else if constexpr (FMT == HcQuantFmt::Q4_1) {
+                wq4[slot][r] = *reinterpret_cast<const sycl::uint2*>(qrow + col0 / 2);
+                wdm[slot][r] = reinterpret_cast<const uint32_t*>(qrow + D / 2)[col0 / 32];
+            } else if constexpr (FMT == HcQuantFmt::Q4_0) {
+                wq4[slot][r] = *reinterpret_cast<const sycl::uint2*>(qrow + col0 / 2);
+                wd[slot][r] = reinterpret_cast<const uint16_t*>(qrow + D / 2)[col0 / 32];
+            } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+                wq4[slot][r] = *reinterpret_cast<const sycl::uint2*>(qrow + col0 / 2);
+                wqh[slot][r] = reinterpret_cast<const uint16_t*>(qrow + D / 2)[col0 / 16];
+                wd[slot][r] = reinterpret_cast<const uint16_t*>(qrow + D / 2 + D / 8)[col0 / 32];
+            } else {   // Q6_0
+                wq4[slot][r] = *reinterpret_cast<const sycl::uint2*>(qrow + col0 / 2);
+                wqh6[slot][r] = reinterpret_cast<const uint32_t*>(qrow + D / 2)[col0 / 16];
+                wd[slot][r] = reinterpret_cast<const uint16_t*>(qrow + D / 2 + D / 4)[col0 / 32];
+            }
+        }
+    };
+    if (inj) {
+        if (nrows > 0) {
+            const sycl::uint4* p = reinterpret_cast<const sycl::uint4*>(wi + (size_t) warp * D + col0);
+            wb[0] = p[0];
+            wb[1] = p[1];
+        }
+    } else {
+        load(0, 0);
+    }
+    wait();
+    for (int i = t; i < T * V2_KC / 4; i += THREADS) {
+        const int k = i / (V2_KC / 4), j = i - k * (V2_KC / 4);
+        xs[k * V2_KC / 4 + (j % 4) * 32 + j / 4] = load4(xw + (size_t) k * D + (size_t) kc * V2_KC + (size_t) 4 * j);
+    }
+    sycl::group_barrier(it.get_group());
+#pragma unroll
+    for (int gi = 0; gi < GPS; ++gi) {
+        if (gi >= ng) break;
+        const int cur = gi % 2;
+        if (!inj && gi + 1 < GPS) load(gi + 1, 1 - cur);
+        if (nrows > 0) {
+            const int row0 = inj ? warp : ((blk * GPS + gi) * WARPS + warp) * RPW;
+            float w[RPW][16];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                if (inj) {
+#pragma unroll
+                    for (int h2 = 0; h2 < 2; ++h2) {
+                        const uint32_t u[4] = {wb[h2].x(), wb[h2].y(), wb[h2].z(), wb[h2].w()};
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            w[r][8 * h2 + 2 * j] = sycl::bit_cast<float>(u[j] << 16);
+                            w[r][8 * h2 + 2 * j + 1] = sycl::bit_cast<float>(u[j] & 0xffff0000u);
+                        }
+                    }
+                } else if constexpr (FMT == HcQuantFmt::Q8_0) {
+                    const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
+                    const uint32_t u[4] = {wq8[cur][r].x(), wq8[cur][r].y(), wq8[cur][r].z(), wq8[cur][r].w()};
+#pragma unroll
+                    for (unsigned j = 0; j < 16u; ++j)
+                        w[r][j] = sc * (float) (int8_t) ((u[j / 4u] >> (8u * (j % 4u))) & 255u);
+                } else if constexpr (FMT == HcQuantFmt::Q4_1) {
+                    const sycl::half2 hdm = sycl::bit_cast<sycl::half2>(wdm[cur][r]);
+                    const float sd = (float) hdm.x(), sm = (float) hdm.y();
+                    const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+#pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j) {
+                        w[r][2u * j] = sycl::fma(sd, (float) ((u0 >> (8u * j)) & 0xFu), sm);
+                        w[r][2u * j + 1u] = sycl::fma(sd, (float) ((u0 >> (8u * j + 4u)) & 0xFu), sm);
+                        w[r][8u + 2u * j] = sycl::fma(sd, (float) ((u1 >> (8u * j)) & 0xFu), sm);
+                        w[r][8u + 2u * j + 1u] = sycl::fma(sd, (float) ((u1 >> (8u * j + 4u)) & 0xFu), sm);
+                    }
+                } else if constexpr (FMT == HcQuantFmt::Q4_0) {
+                    const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
+                    const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+#pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j) {
+                        w[r][2u * j] = sc * (float) ((int) ((u0 >> (8u * j)) & 0xFu) - 8);
+                        w[r][2u * j + 1u] = sc * (float) ((int) ((u0 >> (8u * j + 4u)) & 0xFu) - 8);
+                        w[r][8u + 2u * j] = sc * (float) ((int) ((u1 >> (8u * j)) & 0xFu) - 8);
+                        w[r][8u + 2u * j + 1u] = sc * (float) ((int) ((u1 >> (8u * j + 4u)) & 0xFu) - 8);
+                    }
+                } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+                    const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
+                    const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+                    const uint32_t qh = (uint32_t) wqh[cur][r];
+#pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j) {
+                        const int q0 = (int) (((u0 >> (8u * j)) & 0xFu) | (((qh >> (2u * j)) & 1u) << 4u)) - 16;
+                        const int q1 = (int) (((u0 >> (8u * j + 4u)) & 0xFu) | (((qh >> (2u * j + 1u)) & 1u) << 4u)) - 16;
+                        const int q2 = (int) (((u1 >> (8u * j)) & 0xFu) | (((qh >> (8u + 2u * j)) & 1u) << 4u)) - 16;
+                        const int q3 = (int) (((u1 >> (8u * j + 4u)) & 0xFu) | (((qh >> (8u + 2u * j + 1u)) & 1u) << 4u)) - 16;
+                        w[r][2u * j] = sc * (float) q0;
+                        w[r][2u * j + 1u] = sc * (float) q1;
+                        w[r][8u + 2u * j] = sc * (float) q2;
+                        w[r][8u + 2u * j + 1u] = sc * (float) q3;
+                    }
+                } else {   // Q6_0
+                    const float sc = (float) sycl::bit_cast<sycl::half>(wd[cur][r]);
+                    const uint32_t u0 = wq4[cur][r].x(), u1 = wq4[cur][r].y();
+                    const uint32_t qh = wqh6[cur][r];
+#pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j) {
+                        const int q0 = (int) (((u0 >> (8u * j)) & 0xFu) | (((qh >> (4u * j)) & 3u) << 4u)) - 32;
+                        const int q1 = (int) (((u0 >> (8u * j + 4u)) & 0xFu) | (((qh >> (4u * j + 2u)) & 3u) << 4u)) - 32;
+                        const int q2 = (int) (((u1 >> (8u * j)) & 0xFu) | (((qh >> (16u + 4u * j)) & 3u) << 4u)) - 32;
+                        const int q3 = (int) (((u1 >> (8u * j + 4u)) & 0xFu) | (((qh >> (16u + 4u * j + 2u)) & 3u) << 4u)) - 32;
+                        w[r][2u * j] = sc * (float) q0;
+                        w[r][2u * j + 1u] = sc * (float) q1;
+                        w[r][8u + 2u * j] = sc * (float) q2;
+                        w[r][8u + 2u * j + 1u] = sc * (float) q3;
+                    }
+                }
+            }
+            float acc[RPW][T];
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                float x[16];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float4 v = xs[k * V2_KC / 4 + j * 32 + lane];
+                    const size_t x0 = static_cast<size_t>(j) * 4u;
+                    x[x0] = v.x(); x[x0 + 1] = v.y(); x[x0 + 2] = v.z(); x[x0 + 3] = v.w();
+                }
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) sum = sycl::fma(w[r][j], x[j], sum);
+                    acc[r][k] = sum;
+                }
+            }
+            constexpr int P = RPW * T <= 4 ? 4 : RPW * T <= 8 ? 8 : 16;
+            constexpr int LP = P == 4 ? 2 : P == 8 ? 3 : 4;
+            static_assert(RPW * T <= 16, "16 values a sub-group at most");
+            float v[P];
+#pragma unroll
+            for (int i = 0; i < P; ++i) v[i] = i < RPW * T ? acc[i / T][i % T] : 0.0f;
+#pragma unroll
+            for (int o = 16, cnt = P; o > 0; o >>= 1) {
+                if (cnt > 1) {
+                    const bool upper = (lane & o) != 0;
+#pragma unroll
+                    for (int i = 0; i < cnt / 2; ++i) {
+                        const float a = v[i], b = v[cnt / 2 + i];
+                        const float keep = upper ? b : a;
+                        const float send = upper ? a : b;
+                        v[i] = keep + strata_shfl_xor(sg, send, o);
+                    }
+                    cnt /= 2;
+                } else {
+                    v[0] += strata_shfl_xor(sg, v[0], o);
+                }
+            }
+            const int idx = lane >> (5 - LP), r = idx / T, k = idx - r * T;
+            if ((lane & ((1 << (5 - LP)) - 1)) == 0 && idx < RPW * T && r < nrows) {
+                const int prow = inj ? LR + warp : row0 + r;
+                part[((size_t) k * V2_NKC + kc) * PR + prow] = v[0];
+            }
+        }
+    }
+    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+    sycl::group_barrier(it.get_group());
+    if (t == 0) {
+        sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device,
+                         sycl::access::address_space::global_space> tk(tickets[blk]);
+        last[0] = tk.fetch_add(1u) == (uint32_t) (V2_NKC - 1) ? 1 : 0;
+    }
+    sycl::group_barrier(it.get_group());
+    if (!last[0]) return;
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+    const int rows = inj ? (wi != nullptr ? HC : 0) : GPS * WARPS * RPW;
+    const int r0 = inj ? LR : blk * GPS * WARPS * RPW;
+    for (int i = t; i < T * rows; i += THREADS) {
+        const int k = i / rows, r = r0 + (i - k * rows);
+        float sum = 0.0f;
+        for (int j = 0; j < V2_NKC; ++j) sum += part[((size_t) k * V2_NKC + j) * PR + r];
+        if (r < LR) {
+            const float x = sum / (float) HC;
+            sum = x / (1.0f + sycl::exp(-x));
+        }
+        low[(size_t) k * PR + r] = sum;
+    }
+    if (t == 0) tickets[blk] = 0u;
+    done();
+}
+
+template <int N, int LR, int T, HcQuantFmt FMT, class Wait>
+inline void v2_up(const sycl::nd_item<1>& it, int grp, const TokArgs& tok, const GrMulti& m,
+                  const sycl::local_accessor<float4, 1>& lo, const sycl::local_accessor<float, 1>& g,
+                  const float* low, const float* xw, Wait wait) {
+    constexpr int D = N * HC;
+    constexpr int PR = LR + HC;
+    constexpr int UP_ST = (LR + 127) / 128;
+    constexpr size_t Q8_ROW_U = (size_t) LR / 32 * 34;
+    constexpr size_t ROW_U = FMT == HcQuantFmt::Q4_1   ? (size_t) LR / 32 * 20
+                             : FMT == HcQuantFmt::Q4_0 ? (size_t) LR / 32 * 18
+                             : FMT == HcQuantFmt::Q5_0 ? (size_t) LR / 32 * 22
+                             : FMT == HcQuantFmt::Q6_0 ? (size_t) LR / 32 * 26
+                                                       : Q8_ROW_U;
+    const sycl::sub_group sg = it.get_sub_group();
+    const int t = (int) it.get_local_id(0);
+    const int d0 = grp * UPM_COLS;
+    const int j = t & 7, g8 = t >> 3;
+    struct Empty {};
+    std::conditional_t<FMT == HcQuantFmt::Q8_0, uint32_t, Empty> wq8[2][4][UP_ST];
+    std::conditional_t<FMT != HcQuantFmt::Q8_0, uint32_t, Empty> wq4[2][2][UP_ST];
+    std::conditional_t<FMT == HcQuantFmt::Q5_0, uint16_t, Empty> wqh[2][UP_ST];
+    std::conditional_t<FMT == HcQuantFmt::Q6_0, uint32_t, Empty> wqh6[2][UP_ST];
+    std::conditional_t<FMT != HcQuantFmt::Q4_1, uint16_t, Empty> wd[2][4][UP_ST];
+    std::conditional_t<FMT == HcQuantFmt::Q4_1, uint32_t, Empty> wdm[2][4][UP_ST];
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int r = g8 + 32 * p, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const uint8_t* qrow = m.a[0].q8_up + (size_t) i * ROW_U;
+#pragma unroll
+        for (int st = 0; st < UP_ST; ++st) {
+            if constexpr (FMT == HcQuantFmt::Q5_0) wqh[p][st] = 0u;
+            if constexpr (FMT == HcQuantFmt::Q6_0) wqh6[p][st] = 0u;
+#pragma unroll
+            for (int qq2 = 0; qq2 < 2; ++qq2) {
+                const int v0 = 4 * (j + 8 * (2 * qq2)) + 128 * st;
+                const int v1 = 4 * (j + 8 * (2 * qq2 + 1)) + 128 * st;
+                if constexpr (FMT == HcQuantFmt::Q8_0) {
+                    const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR);
+                    wq8[p][2 * qq2][st] = v0 < LR ? *reinterpret_cast<const uint32_t*>(qrow + v0) : 0u;
+                    wq8[p][2 * qq2 + 1][st] = v1 < LR ? *reinterpret_cast<const uint32_t*>(qrow + v1) : 0u;
+                    wd[p][2 * qq2][st] = v0 < LR ? drow[v0 / 32] : (uint16_t) 0;
+                    wd[p][2 * qq2 + 1][st] = v1 < LR ? drow[v1 / 32] : (uint16_t) 0;
+                } else if constexpr (FMT == HcQuantFmt::Q4_1) {
+                    const uint32_t* dmrow = reinterpret_cast<const uint32_t*>(qrow + LR / 2);
+                    const uint32_t q0v = v0 < LR ? (uint32_t) *reinterpret_cast<const uint16_t*>(qrow + v0 / 2) : 0u;
+                    const uint32_t q1v = v1 < LR ? (uint32_t) *reinterpret_cast<const uint16_t*>(qrow + v1 / 2) : 0u;
+                    wq4[p][qq2][st] = q0v | (q1v << 16u);
+                    wdm[p][2 * qq2][st] = v0 < LR ? dmrow[v0 / 32] : 0u;
+                    wdm[p][2 * qq2 + 1][st] = v1 < LR ? dmrow[v1 / 32] : 0u;
+                } else if constexpr (FMT == HcQuantFmt::Q4_0) {
+                    const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR / 2);
+                    const uint32_t q0v = v0 < LR ? (uint32_t) *reinterpret_cast<const uint16_t*>(qrow + v0 / 2) : 0u;
+                    const uint32_t q1v = v1 < LR ? (uint32_t) *reinterpret_cast<const uint16_t*>(qrow + v1 / 2) : 0u;
+                    wq4[p][qq2][st] = q0v | (q1v << 16u);
+                    wd[p][2 * qq2][st] = v0 < LR ? drow[v0 / 32] : (uint16_t) 0;
+                    wd[p][2 * qq2 + 1][st] = v1 < LR ? drow[v1 / 32] : (uint16_t) 0;
+                } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+                    const uint8_t* qhrow = qrow + LR / 2;
+                    const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR / 2 + LR / 8);
+                    const uint32_t q0v = v0 < LR ? (uint32_t) *reinterpret_cast<const uint16_t*>(qrow + v0 / 2) : 0u;
+                    const uint32_t q1v = v1 < LR ? (uint32_t) *reinterpret_cast<const uint16_t*>(qrow + v1 / 2) : 0u;
+                    wq4[p][qq2][st] = q0v | (q1v << 16u);
+                    const uint32_t h0v = v0 < LR ? (((uint32_t) qhrow[v0 / 8] >> ((uint32_t) v0 & 4u)) & 0xFu) : 0u;
+                    const uint32_t h1v = v1 < LR ? (((uint32_t) qhrow[v1 / 8] >> ((uint32_t) v1 & 4u)) & 0xFu) : 0u;
+                    wqh[p][st] |= (uint16_t) ((h0v << (8u * (uint32_t) qq2)) | (h1v << (8u * (uint32_t) qq2 + 4u)));
+                    wd[p][2 * qq2][st] = v0 < LR ? drow[v0 / 32] : (uint16_t) 0;
+                    wd[p][2 * qq2 + 1][st] = v1 < LR ? drow[v1 / 32] : (uint16_t) 0;
+                } else {   // Q6_0
+                    const uint8_t* qhrow = qrow + LR / 2;
+                    const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR / 2 + LR / 4);
+                    const uint32_t q0v = v0 < LR ? (uint32_t) *reinterpret_cast<const uint16_t*>(qrow + v0 / 2) : 0u;
+                    const uint32_t q1v = v1 < LR ? (uint32_t) *reinterpret_cast<const uint16_t*>(qrow + v1 / 2) : 0u;
+                    wq4[p][qq2][st] = q0v | (q1v << 16u);
+                    const uint32_t h0v = v0 < LR ? (uint32_t) qhrow[v0 / 4] : 0u;
+                    const uint32_t h1v = v1 < LR ? (uint32_t) qhrow[v1 / 4] : 0u;
+                    wqh6[p][st] |= (h0v << (16u * (uint32_t) qq2)) | (h1v << (16u * (uint32_t) qq2 + 8u));
+                    wd[p][2 * qq2][st] = v0 < LR ? drow[v0 / 32] : (uint16_t) 0;
+                    wd[p][2 * qq2 + 1][st] = v1 < LR ? drow[v1 / 32] : (uint16_t) 0;
+                }
+            }
+        }
+    }
+    wait();
+    for (int i = t; i < T * LR / 4; i += THREADS) {
+        const int k = i / (LR / 4);
+        lo[i] = load4(low + (size_t) k * PR + (size_t) 4 * (size_t) (i - k * (LR / 4)));
+    }
+    if (grp == 0 && t < T * HC && m.a[0].w_inject != nullptr)
+        tok(m, t / HC).inject_out[t % HC] = low[(size_t) (t / HC) * PR + LR + t % HC];
+    sycl::group_barrier(it.get_group());
+    float xv[2], mine[2];
+    int gi[2];
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int r = g8 + 32 * p, c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        xv[p] = j < T ? xw[(size_t) j * D + i] : 0.0f;
+        mine[p] = 0.0f;
+        gi[p] = (j * HC + c) * UPM_COLS + dd;
+    }
+    if constexpr (FMT == HcQuantFmt::Q4_1) {
+#pragma nounroll
+        for (int k = 0; k < T; ++k) {
+            float aq[2][4];
+#pragma unroll
+            for (int qq = 0; qq < 4; ++qq) {
+                float4 xl[UP_ST];
+#pragma unroll
+                for (int st = 0; st < UP_ST; ++st) {
+                    const int v = 4 * (j + 8 * qq) + 128 * st;
+                    if (v < LR) xl[st] = lo[k * LR / 4 + v / 4];
+                }
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int st = 0; st < UP_ST; ++st) {
+                        const int v = 4 * (j + 8 * qq) + 128 * st;
+                        if (v < LR) {
+                            const float4 x = xl[st];
+                            const sycl::half2 hdm = sycl::bit_cast<sycl::half2>(wdm[p][qq][st]);
+                            const uint32_t q = (wq4[p][qq / 2][st] >> (16u * (uint32_t) (qq % 2))) & 0xFFFFu;
+                            float d4 = (float) (q & 0xFu) * x.x();
+                            d4 = sycl::fma((float) ((q >> 4u) & 0xFu), x.y(), d4);
+                            d4 = sycl::fma((float) ((q >> 8u) & 0xFu), x.z(), d4);
+                            d4 = sycl::fma((float) ((q >> 12u) & 0xFu), x.w(), d4);
+                            const float sx = (x.x() + x.y()) + (x.z() + x.w());
+                            acc = sycl::fma((float) hdm.x(), d4, sycl::fma((float) hdm.y(), sx, acc));
+                        }
+                    }
+                    aq[p][qq] = acc;
+                }
+            }
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                float sum = (aq[p][0] + aq[p][2]) + (aq[p][1] + aq[p][3]);
+                for (unsigned o = 4u; o > 0u; o >>= 1u) sum += strata_shfl_xor(sg, sum, (int) o);
+                if (j == k) mine[p] = sum;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            float4 xl[4][UP_ST];
+#pragma unroll
+            for (int qq = 0; qq < 4; ++qq)
+#pragma unroll
+                for (int st = 0; st < UP_ST; ++st) {
+                    const int v = 4 * (j + 8 * qq) + 128 * st;
+                    if (v < LR) xl[qq][st] = lo[k * LR / 4 + v / 4];
+                }
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                float aq[4];
+#pragma unroll
+                for (int qq = 0; qq < 4; ++qq) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int st = 0; st < UP_ST; ++st) {
+                        const int v = 4 * (j + 8 * qq) + 128 * st;
+                        if (v < LR) {
+                            const float4 x = xl[qq][st];
+                            if constexpr (FMT == HcQuantFmt::Q8_0) {
+                                const float4 w = q8_four(wq8[p][qq][st], wd[p][qq][st]);
+                                acc = sycl::fma(w.x(), x.x(), acc); acc = sycl::fma(w.y(), x.y(), acc);
+                                acc = sycl::fma(w.z(), x.z(), acc); acc = sycl::fma(w.w(), x.w(), acc);
+                            } else if constexpr (FMT == HcQuantFmt::Q4_0) {
+                                const float s = (float) sycl::bit_cast<sycl::half>(wd[p][qq][st]);
+                                const uint32_t q = (wq4[p][qq / 2][st] >> (16u * (uint32_t) (qq % 2))) & 0xFFFFu;
+                                float d4 = (float) ((int) (q & 0xFu) - 8) * x.x();
+                                d4 = sycl::fma((float) ((int) ((q >> 4u) & 0xFu) - 8), x.y(), d4);
+                                d4 = sycl::fma((float) ((int) ((q >> 8u) & 0xFu) - 8), x.z(), d4);
+                                d4 = sycl::fma((float) ((int) ((q >> 12u) & 0xFu) - 8), x.w(), d4);
+                                acc = sycl::fma(s, d4, acc);
+                            } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+                                const float s = (float) sycl::bit_cast<sycl::half>(wd[p][qq][st]);
+                                const uint32_t q = (wq4[p][qq / 2][st] >> (16u * (uint32_t) (qq % 2))) & 0xFFFFu;
+                                const uint32_t h4 = ((uint32_t) wqh[p][st] >> (4u * (uint32_t) qq)) & 0xFu;
+                                float d4 = (float) ((int) ((q & 0xFu) | ((h4 & 1u) << 4u)) - 16) * x.x();
+                                d4 = sycl::fma((float) ((int) (((q >> 4u) & 0xFu) | (((h4 >> 1u) & 1u) << 4u)) - 16), x.y(), d4);
+                                d4 = sycl::fma((float) ((int) (((q >> 8u) & 0xFu) | (((h4 >> 2u) & 1u) << 4u)) - 16), x.z(), d4);
+                                d4 = sycl::fma((float) ((int) (((q >> 12u) & 0xFu) | (((h4 >> 3u) & 1u) << 4u)) - 16), x.w(), d4);
+                                acc = sycl::fma(s, d4, acc);
+                            } else {   // Q6_0
+                                const float s = (float) sycl::bit_cast<sycl::half>(wd[p][qq][st]);
+                                const uint32_t q = (wq4[p][qq / 2][st] >> (16u * (uint32_t) (qq % 2))) & 0xFFFFu;
+                                const uint32_t h8 = (wqh6[p][st] >> (8u * (uint32_t) qq)) & 0xFFu;
+                                float d4 = (float) ((int) ((q & 0xFu) | ((h8 & 3u) << 4u)) - 32) * x.x();
+                                d4 = sycl::fma((float) ((int) (((q >> 4u) & 0xFu) | (((h8 >> 2u) & 3u) << 4u)) - 32), x.y(), d4);
+                                d4 = sycl::fma((float) ((int) (((q >> 8u) & 0xFu) | (((h8 >> 4u) & 3u) << 4u)) - 32), x.z(), d4);
+                                d4 = sycl::fma((float) ((int) (((q >> 12u) & 0xFu) | (((h8 >> 6u) & 3u) << 4u)) - 32), x.w(), d4);
+                                acc = sycl::fma(s, d4, acc);
+                            }
+                        }
+                    }
+                    aq[qq] = acc;
+                }
+                float sum = (aq[0] + aq[2]) + (aq[1] + aq[3]);
+                for (unsigned o = 4u; o > 0u; o >>= 1u) sum += strata_shfl_xor(sg, sum, (int) o);
+                if (j == k) mine[p] = sum;
+            }
+        }
+    }
+    if (j < T) {
+        g[gi[0]] = xv[0] * sigmoidf_(mine[0]);
+        g[gi[1]] = xv[1] * sigmoidf_(mine[1]);
+    }
+    sycl::group_barrier(it.get_group());
+    for (int i = t; i < T * UPM_COLS; i += THREADS) {
+        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        float sum = 0.0f;
+        for (int c = 0; c < HC; ++c) sum += g[(k * HC + c) * UPM_COLS + col];
+        tok(m, k).mixed[d0 + col] = sum / (float) HC;
+    }
+}
+
+template <int N, int LR, int T, HcQuantFmt FMT>
+sycl::event gr_read_v2(sycl::queue& q, const GrMulti& m, float* scratch) {
+    constexpr int D = N * HC;
+    constexpr int PR = LR + HC;
+    constexpr int V2_NKC = D / V2_KC;
+    constexpr int UPM_BLOCKS = N / UPM_COLS;
+    float* part = scratch;
+    uint32_t* tickets = reinterpret_cast<uint32_t*>(scratch + (size_t) T * V2_NKC * PR);
+    float* ws = v2_work(q);
+    float* xw = ws;
+    float* low = ws + kMaxV2WsLo;
+    const uint8_t* qd = m.a[0].q8_down;
+    const uint16_t* wi = m.a[0].w_inject;
+    if (hc_fuse_on()) {
+        constexpr int NNORM = T * HC, NDOWN = (v2_nb<LR, T>() + 1) * V2_NKC, NUP = UPM_BLOCKS;
+        uint32_t* sync = reinterpret_cast<uint32_t*>(ws + kMaxV2Ws);
+        return q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> red(sycl::range<1>(WARPS + 1), h);
+            sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) T * V2_KC / 4), h);
+            sycl::local_accessor<int, 1> last(sycl::range<1>(1), h);
+            sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) T * LR / 4), h);
+            sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) T * HC * UPM_COLS), h);
+            const TokArgs tok(h);
+            h.parallel_for(sycl::nd_range<1>((size_t) (NNORM + NDOWN + NUP) * THREADS, THREADS),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
+                using Counter = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                                 sycl::access::address_space::global_space>;
+                const int grp = (int) it.get_group(0), t = (int) it.get_local_id(0);
+                const auto wait = [&](uint32_t* c, uint32_t n) {
+                    if (t == 0) {
+                        Counter cn(*c);
+                        while (cn.load() < n) v2_pause();
+                    }
+                    sycl::group_barrier(it.get_group());
+                    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+                };
+                const auto signal = [&](uint32_t* c) {
+                    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+                    sycl::group_barrier(it.get_group());
+                    if (t == 0) Counter(*c).fetch_add(1u);
+                };
+                if (grp < NNORM) {
+                    tok.template stage<1, T>(m, it);
+                    v2_norm<N, LR, T>(it, grp, tok, m, red, tickets, xw);
+                    signal(sync);
+                } else if (grp < NNORM + NDOWN) {
+                    const int dg = grp - NNORM;
+                    v2_down<N, LR, T, FMT>(it, dg / V2_NKC, dg % V2_NKC, xs, last, qd, wi, xw, part, tickets, low,
+                                           [&] { wait(sync, (uint32_t) NNORM); }, [&] { signal(sync + 1); });
+                } else {
+                    v2_up<N, LR, T, FMT>(it, grp - NNORM - NDOWN, tok, m, lo, g, low, xw, [&] {
+                        tok.template fill<1, T>(m, it);
+                        if (t == 0) {
+                            Counter cn(sync[1]);
+                            while (cn.load() < (uint32_t) (v2_nb<LR, T>() + 1)) v2_pause();
+                            if (Counter(sync[2]).fetch_add(1u) == (uint32_t) (NUP - 1)) {
+                                Counter(sync[0]).store(0u);
+                                Counter(sync[1]).store(0u);
+                                Counter(sync[2]).store(0u);
+                            }
+                        }
+                        sycl::group_barrier(it.get_group());
+                        sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+                    });
+                }
+            });
+        });
+    }
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> red(sycl::range<1>(WARPS + 1), h);
+        const TokArgs tok(h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * HC * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
+            tok.template stage<1, T>(m, it);
+            v2_norm<N, LR, T>(it, (int) it.get_group(0), tok, m, red, tickets, xw);
+        });
+    });
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) T * V2_KC / 4), h);
+        sycl::local_accessor<int, 1> last(sycl::range<1>(1), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) (v2_nb<LR, T>() + 1) * THREADS, V2_NKC),
+                                         sycl::range<2>(THREADS, 1)),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(THREADS, 1), sycl::reqd_sub_group_size(WARP)]] {
+            v2_down<N, LR, T, FMT>(it, (int) it.get_group(0), (int) it.get_group(1), xs, last, qd, wi, xw, part, tickets,
+                                   low, [] {}, [] {});
+        });
+    });
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) T * LR / 4), h);
+        sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) T * HC * UPM_COLS), h);
+        const TokArgs tok(h);
+        h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
+            tok.template stage<1, T>(m, it);
+            v2_up<N, LR, T, FMT>(it, (int) it.get_group(0), tok, m, lo, g, low, xw, [] {});
+        });
+    });
+}
+
+template <int N, int LR, int T>
+sycl::event gr_read_v2_fmt(sycl::queue& q, const GrMulti& m, float* scratch, HcQuantFmt fmt) {
+    switch (fmt) {
+        case HcQuantFmt::Q4_1: return gr_read_v2<N, LR, T, HcQuantFmt::Q4_1>(q, m, scratch);
+        case HcQuantFmt::Q4_0: return gr_read_v2<N, LR, T, HcQuantFmt::Q4_0>(q, m, scratch);
+        case HcQuantFmt::Q5_0: return gr_read_v2<N, LR, T, HcQuantFmt::Q5_0>(q, m, scratch);
+        case HcQuantFmt::Q6_0: return gr_read_v2<N, LR, T, HcQuantFmt::Q6_0>(q, m, scratch);
+        case HcQuantFmt::Q8_0:
+        default:               return gr_read_v2<N, LR, T, HcQuantFmt::Q8_0>(q, m, scratch);
+    }
+}
+
 template <int N, int LR>
 void fused_gr_read_multi_impl(sycl::queue& q, const GrMulti& m, int n_tok, float* xn_scratch, void* stream,
                               unsigned long long* stamp_buf, int stamp_i0) {
@@ -1177,6 +1842,28 @@ void fused_gr_read_multi_impl(sycl::queue& q, const GrMulti& m, int n_tok, float
     constexpr int DOWN_BLOCKS = LR / WARPS;
     constexpr int UPM_BLOCKS = N / UPM_COLS;
     if (m.a[0].q8_down != nullptr) {   // STRATA_HC_Q8: its partials in the scratch
+        constexpr int V2_NKC = D / V2_KC;
+        constexpr int PR = LR + HC;
+        constexpr int V2_RG_MAX = LR / (WARPS * 2);
+        constexpr bool V2_FITS = (size_t) kFusedGrMaxT * V2_NKC * PR + V2_RG_MAX + 1 <= (size_t) kFusedGrMaxT * D;
+        if (V2_FITS && m.a[0].q8_mixed == nullptr &&
+            (m.a[0].hc_fmt != HcQuantFmt::Q8_0 || (stamp_buf == nullptr && hc_v2_on()))) {
+            const HcQuantFmt fmt = m.a[0].hc_fmt;
+            const auto e = n_tok == 1   ? gr_read_v2_fmt<N, LR, 1>(q, m, xn_scratch, fmt)
+                           : n_tok == 2 ? gr_read_v2_fmt<N, LR, 2>(q, m, xn_scratch, fmt)
+                           : n_tok == 3 ? gr_read_v2_fmt<N, LR, 3>(q, m, xn_scratch, fmt)
+                           : n_tok == 4 ? gr_read_v2_fmt<N, LR, 4>(q, m, xn_scratch, fmt)
+                           : n_tok == 5 ? gr_read_v2_fmt<N, LR, 5>(q, m, xn_scratch, fmt)
+                           : n_tok == 6 ? gr_read_v2_fmt<N, LR, 6>(q, m, xn_scratch, fmt)
+                           : n_tok == 7 ? gr_read_v2_fmt<N, LR, 7>(q, m, xn_scratch, fmt)
+                                        : gr_read_v2_fmt<N, LR, 8>(q, m, xn_scratch, fmt);
+            if (stamp_buf != nullptr) {
+                gpu_stamp(stamp_buf, stamp_i0, &q);
+                gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
+            }
+            if (!stream) core::Runtime::get().wait(e, "fused_gr_read_multi");
+            return;
+        }
         const auto e = n_tok == 1   ? gr_read_q8<N, LR, 1>(q, m, xn_scratch, stamp_buf, stamp_i0)
                        : n_tok == 2 ? gr_read_q8<N, LR, 2>(q, m, xn_scratch, stamp_buf, stamp_i0)
                        : n_tok == 3 ? gr_read_q8<N, LR, 3>(q, m, xn_scratch, stamp_buf, stamp_i0)
@@ -1533,10 +2220,199 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
                                 std::to_string(hc_lr) + ")");
 }
 
+HcQuantFmt hc_quant_fmt() {
+    static const HcQuantFmt fmt = [] {
+        const char* v = strata::env_get("HC_FMT");
+        if (v != nullptr && *v != '\0') {
+            if (std::strcmp(v, "q4_1") == 0 || std::strcmp(v, "41") == 0 || std::strcmp(v, "4") == 0)
+                return HcQuantFmt::Q4_1;
+            if (std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "40") == 0)
+                return HcQuantFmt::Q4_0;
+            if (std::strcmp(v, "q5_0") == 0 || std::strcmp(v, "5") == 0)
+                return HcQuantFmt::Q5_0;
+            if (std::strcmp(v, "q6_0") == 0 || std::strcmp(v, "6") == 0)
+                return HcQuantFmt::Q6_0;
+            return HcQuantFmt::Q8_0;
+        }
+        return HcQuantFmt::Q8_0;
+    }();
+    return fmt;
+}
+
+const char* hc_quant_fmt_name(HcQuantFmt fmt) {
+    switch (fmt) {
+        case HcQuantFmt::Q4_1: return "Q4_1";
+        case HcQuantFmt::Q4_0: return "Q4_0";
+        case HcQuantFmt::Q5_0: return "Q5_0";
+        case HcQuantFmt::Q6_0: return "Q6_0";
+        case HcQuantFmt::Q8_0:
+        default:               return "Q8_0";
+    }
+}
+
 void fused_gr_quantize_q8_0(const uint16_t* src, uint8_t* dst, int64_t nb, void* stream) {
     if (nb <= 0) return;
     // ggml's quantize_row_q8_0 of the BF16 values: one sub-group a block
     q8act::quantize<1, q8act::Mul>(queue_for(stream), nb, 0, q8act::FlatBf16{src}, q8act::Q8_0<>{dst});
+}
+
+namespace {
+template <bool FromQ8, HcQuantFmt FMT>
+void launch_quantize_hc(sycl::queue& q, const void* src_v, uint8_t* dst, int64_t ne0, int64_t ne1) {
+    const int64_t nb_row = ne0 / 32;
+    const int64_t total_blks = nb_row * ne1;
+    const size_t row_bytes = (size_t) hc_quant_row_bytes(ne0, FMT);
+    const size_t wg = 256;
+    const size_t n_wg = ((size_t) total_blks + wg - 1) / wg;
+    const auto* src_bf16 = static_cast<const uint16_t*>(src_v);
+    const auto* src_q8 = static_cast<const uint8_t*>(src_v);
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(n_wg * wg, wg), [=](sycl::nd_item<1> it) {
+            const int64_t bid = (int64_t) it.get_global_id(0);
+            if (bid >= total_blks) return;
+            const int64_t r = bid / nb_row;
+            const int64_t b = bid - r * nb_row;
+            float v[32];
+            if constexpr (FromQ8) {
+                const uint8_t* sb = src_q8 + (size_t) bid * 34;
+                const uint16_t d8_bits = (uint16_t) ((uint32_t) sb[0] | ((uint32_t) sb[1] << 8u));
+                const float d8 = (float) sycl::bit_cast<sycl::half>(d8_bits);
+                const int8_t* qs8 = reinterpret_cast<const int8_t*>(sb + 2);
+                for (int j = 0; j < 32; ++j) v[j] = d8 * (float) qs8[j];
+            } else {
+                const uint16_t* sb = src_bf16 + (size_t) bid * 32;
+                for (int j = 0; j < 32; ++j) v[j] = sycl::bit_cast<float>((uint32_t) sb[j] << 16u);
+            }
+            uint8_t* drow = dst + (size_t) r * row_bytes;
+            if constexpr (FMT == HcQuantFmt::Q8_0) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
+                const float d = amax / 127.0f;
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                int8_t* qdst = reinterpret_cast<int8_t*>(drow + (size_t) b * 32);
+                for (int j = 0; j < 32; ++j) {
+                    int qv = (int) sycl::round(v[j] * id);
+                    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                    qdst[j] = (int8_t) qv;
+                }
+                const uint16_t dh = sycl::bit_cast<uint16_t>((sycl::half) d);
+                reinterpret_cast<uint16_t*>(drow + (size_t) ne0)[b] = dh;
+            } else if constexpr (FMT == HcQuantFmt::Q4_1) {
+                float fmin = v[0], fmax = v[0];
+                for (int j = 1; j < 32; ++j) {
+                    if (v[j] < fmin) fmin = v[j];
+                    if (v[j] > fmax) fmax = v[j];
+                }
+                const float d = (fmax > fmin) ? (fmax - fmin) / 15.0f : 0.0f;
+                const float id = d > 0.0f ? 1.0f / d : 0.0f;
+                uint8_t* qdst = drow + (size_t) b * 16;
+                for (size_t j = 0; j < 16; ++j) {
+                    int q0 = d > 0.0f ? (int) sycl::rint((v[2 * j] - fmin) * id) : 0;
+                    int q1 = d > 0.0f ? (int) sycl::rint((v[2 * j + 1] - fmin) * id) : 0;
+                    q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+                    q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+                    qdst[j] = (uint8_t) ((uint32_t) q0 | ((uint32_t) q1 << 4u));
+                }
+                const uint32_t dm = sycl::bit_cast<uint32_t>(sycl::half2((sycl::half) d, (sycl::half) fmin));
+                reinterpret_cast<uint32_t*>(drow + (size_t) ne0 / 2)[b] = dm;
+            } else if constexpr (FMT == HcQuantFmt::Q4_0) {
+                float amax = 0.0f, maxv = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const float av = sycl::fabs(v[j]);
+                    if (av > amax) { amax = av; maxv = v[j]; }
+                }
+                const float d = maxv / -8.0f;
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                uint8_t* qdst = drow + (size_t) b * 16;
+                for (size_t j = 0; j < 16; ++j) {
+                    int q0 = (int) (v[2 * j] * id + 8.5f);
+                    int q1 = (int) (v[2 * j + 1] * id + 8.5f);
+                    q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+                    q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+                    qdst[j] = (uint8_t) ((uint32_t) q0 | ((uint32_t) q1 << 4u));
+                }
+                const uint16_t dh = sycl::bit_cast<uint16_t>((sycl::half) d);
+                reinterpret_cast<uint16_t*>(drow + (size_t) ne0 / 2)[b] = dh;
+            } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+                float amax = 0.0f, maxv = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const float av = sycl::fabs(v[j]);
+                    if (av > amax) { amax = av; maxv = v[j]; }
+                }
+                const float d = maxv / -16.0f;
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                uint8_t* qldst = drow + (size_t) b * 16;
+                uint32_t qh = 0u;
+                for (unsigned j = 0; j < 16u; ++j) {
+                    int q0 = (int) (v[(size_t) j * 2] * id + 16.5f);
+                    int q1 = (int) (v[(size_t) j * 2 + 1] * id + 16.5f);
+                    q0 = q0 < 0 ? 0 : (q0 > 31 ? 31 : q0);
+                    q1 = q1 < 0 ? 0 : (q1 > 31 ? 31 : q1);
+                    const uint32_t u0 = (uint32_t) q0, u1 = (uint32_t) q1;
+                    qldst[j] = (uint8_t) ((u0 & 0xFu) | ((u1 & 0xFu) << 4u));
+                    qh |= ((u0 >> 4u) & 1u) << (2u * j);
+                    qh |= ((u1 >> 4u) & 1u) << (2u * j + 1u);
+                }
+                reinterpret_cast<uint32_t*>(drow + (size_t) ne0 / 2)[b] = qh;
+                const uint16_t dh = sycl::bit_cast<uint16_t>((sycl::half) d);
+                reinterpret_cast<uint16_t*>(drow + (size_t) ne0 / 2 + (size_t) ne0 / 8)[b] = dh;
+            } else {   // Q6_0
+                float amax = 0.0f, maxv = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const float av = sycl::fabs(v[j]);
+                    if (av > amax) { amax = av; maxv = v[j]; }
+                }
+                const float d = maxv / -32.0f;
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                uint8_t* qldst = drow + (size_t) b * 16;
+                uint8_t* qhdst = drow + (size_t) ne0 / 2 + (size_t) b * 8;
+                for (size_t k = 0; k < 8; ++k) {
+                    uint32_t qv[4];
+                    for (size_t m = 0; m < 4; ++m) {
+                        int qi = (int) (v[k * 4 + m] * id + 32.5f);
+                        qv[m] = (uint32_t) (qi < 0 ? 0 : (qi > 63 ? 63 : qi));
+                    }
+                    qldst[k * 2] = (uint8_t) ((qv[0] & 0xFu) | ((qv[1] & 0xFu) << 4u));
+                    qldst[k * 2 + 1] = (uint8_t) ((qv[2] & 0xFu) | ((qv[3] & 0xFu) << 4u));
+                    qhdst[k] = (uint8_t) (((qv[0] >> 4u) & 3u) | (((qv[1] >> 4u) & 3u) << 2u) |
+                                          (((qv[2] >> 4u) & 3u) << 4u) | (((qv[3] >> 4u) & 3u) << 6u));
+                }
+                const uint16_t dh = sycl::bit_cast<uint16_t>((sycl::half) d);
+                reinterpret_cast<uint16_t*>(drow + (size_t) ne0 / 2 + (size_t) ne0 / 4)[b] = dh;
+            }
+        });
+    });
+}
+}  // namespace
+
+void fused_gr_quantize_hc_bf16(const uint16_t* src, uint8_t* dst, int64_t ne0, int64_t ne1, HcQuantFmt fmt,
+                               void* stream) {
+    if (ne0 <= 0 || ne1 <= 0) return;
+    if (ne0 % 32 != 0) throw core::DeviceError("fused_gr_quantize_hc_bf16: ne0 not multiple of 32");
+    auto& q = queue_for(stream);
+    switch (fmt) {
+        case HcQuantFmt::Q4_1: launch_quantize_hc<false, HcQuantFmt::Q4_1>(q, src, dst, ne0, ne1); break;
+        case HcQuantFmt::Q4_0: launch_quantize_hc<false, HcQuantFmt::Q4_0>(q, src, dst, ne0, ne1); break;
+        case HcQuantFmt::Q5_0: launch_quantize_hc<false, HcQuantFmt::Q5_0>(q, src, dst, ne0, ne1); break;
+        case HcQuantFmt::Q6_0: launch_quantize_hc<false, HcQuantFmt::Q6_0>(q, src, dst, ne0, ne1); break;
+        case HcQuantFmt::Q8_0:
+        default:               launch_quantize_hc<false, HcQuantFmt::Q8_0>(q, src, dst, ne0, ne1); break;
+    }
+}
+
+void fused_gr_quantize_hc_q8_0(const uint8_t* src, uint8_t* dst, int64_t ne0, int64_t ne1, HcQuantFmt fmt,
+                               void* stream) {
+    if (ne0 <= 0 || ne1 <= 0) return;
+    if (ne0 % 32 != 0) throw core::DeviceError("fused_gr_quantize_hc_q8_0: ne0 not multiple of 32");
+    auto& q = queue_for(stream);
+    switch (fmt) {
+        case HcQuantFmt::Q4_1: launch_quantize_hc<true, HcQuantFmt::Q4_1>(q, src, dst, ne0, ne1); break;
+        case HcQuantFmt::Q4_0: launch_quantize_hc<true, HcQuantFmt::Q4_0>(q, src, dst, ne0, ne1); break;
+        case HcQuantFmt::Q5_0: launch_quantize_hc<true, HcQuantFmt::Q5_0>(q, src, dst, ne0, ne1); break;
+        case HcQuantFmt::Q6_0: launch_quantize_hc<true, HcQuantFmt::Q6_0>(q, src, dst, ne0, ne1); break;
+        case HcQuantFmt::Q8_0:
+        default:               launch_quantize_hc<true, HcQuantFmt::Q8_0>(q, src, dst, ne0, ne1); break;
+    }
 }
 
 namespace {
@@ -1574,11 +2450,11 @@ void fused_gr_time_q8(const FusedGrArgs& w, int n_tok, int reps, void* stream, d
         for (int t = 0; t < n_tok; ++t) {
             a[t].q8_down = form > 0 ? w.q8_down : nullptr;
             a[t].q8_up = form > 0 ? w.q8_up : nullptr;
-            a[t].q8_mixed = form == 2 ? (void*) (xq + q81 * (size_t) t) : nullptr;
+            a[t].q8_mixed = (form == 2 && w.hc_fmt == HcQuantFmt::Q8_0) ? (void*) (xq + q81 * (size_t) t) : nullptr;
         }
         auto once = [&] {
             fused_gr_read_multi(a, n_tok, xn, stream);
-            if (form < 2) quantize_q8_1(mixed, xq, N, n_tok, Q81Rule::Decode, stream);
+            if (form < 2 || w.hc_fmt != HcQuantFmt::Q8_0) quantize_q8_1(mixed, xq, N, n_tok, Q81Rule::Decode, stream);
         };
         for (int i = 0; i < 3; ++i) once();
         q.wait();
@@ -1606,6 +2482,69 @@ void fused_gr_q8_rows_to_bf16(const uint8_t* q8, uint16_t* dst, int64_t ne0, int
         const uint16_t d = (uint16_t) (q[ne0 + i / 32 * 2] | (q[ne0 + i / 32 * 2 + 1] << 8));
         dst[id[0]] = bf16_from_f32((float) sycl::bit_cast<sycl::half>(d) * (float) (int8_t) q[i]);
     });
+}
+
+void fused_gr_hc_rows_to_bf16(const uint8_t* src, uint16_t* dst, int64_t ne0, int64_t ne1, HcQuantFmt fmt,
+                              void* stream) {
+    if (fmt == HcQuantFmt::Q8_0) {
+        fused_gr_q8_rows_to_bf16(src, dst, ne0, ne1, stream);
+        return;
+    }
+    if (ne0 <= 0 || ne1 <= 0) return;
+    if (ne0 % 32 != 0) throw core::DeviceError("fused_gr_hc_rows_to_bf16: a row is not whole blocks");
+    const size_t row = (size_t) hc_quant_row_bytes(ne0, fmt);
+    const size_t total = (size_t) ne0 * (size_t) ne1;
+    auto& q = queue_for(stream);
+    if (fmt == HcQuantFmt::Q4_1) {
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+                const size_t r = id[0] / (size_t) ne0, i = id[0] % (size_t) ne0;
+                const uint8_t* qr = src + r * row;
+                const uint8_t b = qr[i / 2];
+                const uint32_t nib = (i % 2 != 0) ? ((uint32_t) b >> 4u) : ((uint32_t) b & 0xFu);
+                const uint32_t dm = reinterpret_cast<const uint32_t*>(qr + (size_t) ne0 / 2)[i / 32];
+                const sycl::half2 hdm = sycl::bit_cast<sycl::half2>(dm);
+                dst[id[0]] = bf16_from_f32((float) hdm.x() * (float) nib + (float) hdm.y());
+            });
+        });
+    } else if (fmt == HcQuantFmt::Q4_0) {
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+                const size_t r = id[0] / (size_t) ne0, i = id[0] % (size_t) ne0;
+                const uint8_t* qr = src + r * row;
+                const uint8_t b = qr[i / 2];
+                const int nib = (int) ((i % 2 != 0) ? ((uint32_t) b >> 4u) : ((uint32_t) b & 0xFu)) - 8;
+                const uint16_t d = reinterpret_cast<const uint16_t*>(qr + (size_t) ne0 / 2)[i / 32];
+                dst[id[0]] = bf16_from_f32((float) sycl::bit_cast<sycl::half>(d) * (float) nib);
+            });
+        });
+    } else if (fmt == HcQuantFmt::Q5_0) {
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+                const size_t r = id[0] / (size_t) ne0, i = id[0] % (size_t) ne0;
+                const uint8_t* qr = src + r * row;
+                const uint8_t b = qr[i / 2];
+                const uint32_t lo = (i % 2 != 0) ? ((uint32_t) b >> 4u) : ((uint32_t) b & 0xFu);
+                const uint32_t hi = ((uint32_t) qr[(size_t) ne0 / 2 + i / 8] >> (uint32_t) (i % 8)) & 1u;
+                const int q5 = (int) (lo | (hi << 4u)) - 16;
+                const uint16_t d = reinterpret_cast<const uint16_t*>(qr + (size_t) ne0 / 2 + (size_t) ne0 / 8)[i / 32];
+                dst[id[0]] = bf16_from_f32((float) sycl::bit_cast<sycl::half>(d) * (float) q5);
+            });
+        });
+    } else {   // Q6_0
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+                const size_t r = id[0] / (size_t) ne0, i = id[0] % (size_t) ne0;
+                const uint8_t* qr = src + r * row;
+                const uint8_t b = qr[i / 2];
+                const uint32_t lo = (i % 2 != 0) ? ((uint32_t) b >> 4u) : ((uint32_t) b & 0xFu);
+                const uint32_t hi = ((uint32_t) qr[(size_t) ne0 / 2 + i / 4] >> (2u * (uint32_t) (i % 4))) & 3u;
+                const int q6 = (int) (lo | (hi << 4u)) - 32;
+                const uint16_t d = reinterpret_cast<const uint16_t*>(qr + (size_t) ne0 / 2 + (size_t) ne0 / 4)[i / 32];
+                dst[id[0]] = bf16_from_f32((float) sycl::bit_cast<sycl::half>(d) * (float) q6);
+            });
+        });
+    }
 }
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {

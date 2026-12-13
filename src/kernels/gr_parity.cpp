@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/gr_parity.cpp - P2.S2's test for the gated residual / hyper-connection.
@@ -23,6 +24,8 @@
 //      Asserted as a property, not as a value, because that is what the source comment claims.
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include "parity_device.hpp"
 #include "strata/core/gpu.hpp"
@@ -687,6 +690,165 @@ int main(int argc, char** argv) try {
             if (!ok) ++bad;
         }
         bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps);
+        {
+            using namespace strata::kernels;
+            const size_t n_t = 5;
+            std::vector<float> mr(n_t * (size_t) rdim), mbo(n_t * (size_t) rn), minj(n_t * (size_t) rhc);
+            for (auto& x : mr) x = rg(rrng) * 0.3f;
+            for (auto& x : mbo) x = rg(rrng) * 0.3f;
+            for (auto& x : minj) x = rg(rrng) * 0.3f;
+            float *d_mr = nullptr, *d_mbo = nullptr, *d_minj = nullptr, *d_mlo = nullptr, *d_mrs = nullptr,
+                  *d_mi = nullptr, *d_mm = nullptr, *d_mxn = nullptr;
+            uint16_t *d_dqd = nullptr, *d_dqu = nullptr;
+            check(strata::gpu::alloc_device(&d_mr, mr.size() * 4), "hc fmt R");
+            check(strata::gpu::alloc_device(&d_mbo, mbo.size() * 4), "hc fmt bo");
+            check(strata::gpu::alloc_device(&d_minj, minj.size() * 4), "hc fmt inj");
+            check(strata::gpu::alloc_device(&d_mlo, n_t * (size_t) rlr * 4), "hc fmt lo");
+            check(strata::gpu::alloc_device(&d_mrs, n_t * (size_t) rhc * 4), "hc fmt rs");
+            check(strata::gpu::alloc_device(&d_mi, n_t * (size_t) rhc * 4), "hc fmt io");
+            check(strata::gpu::alloc_device(&d_mm, n_t * (size_t) rn * 4), "hc fmt mix");
+            check(strata::gpu::alloc_device(&d_mxn, n_t * (size_t) rdim * 4), "hc fmt xn");
+            check(strata::gpu::alloc_device(&d_dqd, (size_t) (rlr * rdim) * 2), "hc fmt dqd");
+            check(strata::gpu::alloc_device(&d_dqu, (size_t) (rdim * rlr) * 2), "hc fmt dqu");
+            check(strata::gpu::copy(d_mbo, mbo.data(), mbo.size() * 4), "hc fmt cp bo");
+            check(strata::gpu::copy(d_minj, minj.data(), minj.size() * 4), "hc fmt cp inj");
+            for (HcQuantFmt fmt : {HcQuantFmt::Q8_0, HcQuantFmt::Q6_0, HcQuantFmt::Q5_0, HcQuantFmt::Q4_1, HcQuantFmt::Q4_0}) {
+                uint8_t *d_qd = nullptr, *d_qu = nullptr;
+                check(strata::gpu::alloc_device(&d_qd, hc_quant_row_bytes(rdim, fmt) * (size_t) rlr), "hc fmt qd");
+                check(strata::gpu::alloc_device(&d_qu, hc_quant_row_bytes(rlr, fmt) * (size_t) rdim), "hc fmt qu");
+                fused_gr_quantize_hc_bf16(dD, d_qd, rdim, rlr, fmt, nullptr);
+                fused_gr_quantize_hc_bf16(dU, d_qu, rlr, rdim, fmt, nullptr);
+                fused_gr_hc_rows_to_bf16(d_qd, d_dqd, rdim, rlr, fmt, nullptr);
+                fused_gr_hc_rows_to_bf16(d_qu, d_dqu, rlr, rdim, fmt, nullptr);
+                for (int nt : {1, 4, 5}) {
+                    std::vector<FusedGrArgs> fa((size_t) nt);
+                    for (int t = 0; t < nt; ++t) {
+                        fa[(size_t) t].R = d_mr + (size_t) t * (size_t) rdim;
+                        fa[(size_t) t].R_out = d_mr + (size_t) t * (size_t) rdim;
+                        fa[(size_t) t].apply = true;
+                        fa[(size_t) t].bo_prev = d_mbo + (size_t) t * (size_t) rn;
+                        fa[(size_t) t].inj_prev = d_minj + (size_t) t * (size_t) rhc;
+                        fa[(size_t) t].w_norm = dN;
+                        fa[(size_t) t].w_down = d_dqd;
+                        fa[(size_t) t].w_up = d_dqu;
+                        fa[(size_t) t].w_inject = dJ;
+                        fa[(size_t) t].eps = eps;
+                        fa[(size_t) t].lo = d_mlo + (size_t) t * (size_t) rlr;
+                        fa[(size_t) t].rs = d_mrs + (size_t) t * (size_t) rhc;
+                        fa[(size_t) t].inject_out = d_mi + (size_t) t * (size_t) rhc;
+                        fa[(size_t) t].mixed = d_mm + (size_t) t * (size_t) rn;
+                        fa[(size_t) t].n_embd = (int) rn;
+                        fa[(size_t) t].hc_lr = (int) rlr;
+                    }
+                    check(strata::gpu::copy(d_mr, mr.data(), mr.size() * 4), "hc fmt ref R");
+                    fused_gr_read_multi(fa.data(), nt, d_mxn, nullptr);
+                    std::vector<float> ref_m((size_t) nt * (size_t) rn), ref_i((size_t) nt * (size_t) rhc);
+                    strata::parity::copy_bytes_out(ref_m.data(), d_mm, ref_m.size() * 4);
+                    strata::parity::copy_bytes_out(ref_i.data(), d_mi, ref_i.size() * 4);
+
+                    for (int t = 0; t < nt; ++t) {
+                        fa[(size_t) t].q8_down = d_qd;
+                        fa[(size_t) t].q8_up = d_qu;
+                        fa[(size_t) t].hc_fmt = fmt;
+                    }
+                    check(strata::gpu::copy(d_mr, mr.data(), mr.size() * 4), "hc fmt got R");
+                    fused_gr_read_multi(fa.data(), nt, d_mxn, nullptr);
+                    std::vector<float> got_m((size_t) nt * (size_t) rn), got_i((size_t) nt * (size_t) rhc);
+                    strata::parity::copy_bytes_out(got_m.data(), d_mm, got_m.size() * 4);
+                    strata::parity::copy_bytes_out(got_i.data(), d_mi, got_i.size() * 4);
+
+                    const double rm = rel_diff(ref_m, got_m), ri = rel_diff(ref_i, got_i);
+                    const bool ok = rm < 5e-3 && ri < 1e-4;
+                    std::printf("  hc_fmt %-4s T=%d %s (mixed %.3e, inject %.3e)\n", hc_quant_fmt_name(fmt), nt,
+                                ok ? "pass" : "*** FAIL ***", rm, ri);
+                    if (!ok) ++bad;
+                }
+                strata::gpu::free(d_qd);
+                strata::gpu::free(d_qu);
+            }
+            strata::gpu::free(d_mr); strata::gpu::free(d_mbo); strata::gpu::free(d_minj);
+            strata::gpu::free(d_mlo); strata::gpu::free(d_mrs); strata::gpu::free(d_mi);
+            strata::gpu::free(d_mm); strata::gpu::free(d_mxn);
+            strata::gpu::free(d_dqd); strata::gpu::free(d_dqu);
+        }
+        {
+            // Verify head_sketch_pack_bf16 + global top-K head_sketch_candidates_multi + scatter_indexed_rows (T=1,4,8).
+            using namespace strata::kernels;
+            constexpr int kRows = 2048, kIn = 256, kMaxCand = 128;
+            std::normal_distribution<float> nd(0.0f, 0.25f);
+            std::vector<float> wf((size_t) kRows * kIn);
+            for (float& v : wf) v = nd(rrng);
+            const int planted[8] = {3, 17, 42, 99, 513, 1024, 1500, 2001};
+            std::vector<float> xf((size_t) 8 * (size_t) kIn);
+            for (int t = 0; t < 8; ++t) {
+                for (int c = 0; c < kIn; ++c) {
+                    const float v = ((rrng() & 1u) ? 1.0f : -1.0f) * 1.5f;
+                    xf[(size_t) t * kIn + c] = v;
+                    wf[(size_t) planted[t] * kIn + c] = v;
+                }
+            }
+            std::vector<uint16_t> wbf((size_t) kRows * kIn);
+            for (size_t i = 0; i < wbf.size(); ++i) wbf[i] = bf16_bits(wf[i]);
+            uint16_t* dwbf = nullptr;
+            uint32_t* dbits = nullptr;
+            float* dscale = nullptr;
+            float* dx = nullptr;
+            uint8_t* dxq = nullptr;
+            float* dapprox = nullptr;
+            int32_t* dcand = nullptr;
+            uint32_t* dscr = nullptr;
+            float* dsrc = nullptr;
+            const size_t bits_words = (size_t) (kRows / 32) * (size_t) (kIn / 32) * 32;
+            check(strata::gpu::alloc_device(&dwbf, wbf.size() * 2), "sketch wbf");
+            check(strata::gpu::alloc_device(&dbits, bits_words * 4), "sketch bits");
+            check(strata::gpu::alloc_device(&dscale, (size_t) kRows * 4), "sketch scale");
+            check(strata::gpu::alloc_device(&dx, xf.size() * 4), "sketch x");
+            check(strata::gpu::alloc_device(&dxq, (size_t) 8 * (size_t) (kIn / 32) * 36), "sketch xq");
+            check(strata::gpu::alloc_device(&dapprox, (size_t) 8 * (size_t) kRows * 4), "sketch approx");
+            check(strata::gpu::alloc_device(&dcand, (size_t) kMaxCand * 4), "sketch cand");
+            check(strata::gpu::alloc_device(&dscr, head_sketch_multi_scratch_u32(kRows) * 4), "sketch scratch");
+            check(strata::gpu::alloc_device(&dsrc, (size_t) 8 * (size_t) kMaxCand * 4), "sketch src");
+            check(strata::gpu::copy(dwbf, wbf.data(), wbf.size() * 2), "sketch cp wbf");
+            check(strata::gpu::copy(dx, xf.data(), xf.size() * 4), "sketch cp x");
+            void* sk_s = strata::parity::stream();
+            head_sketch_pack_bf16(dwbf, dbits, dscale, 0, kRows, kIn, sk_s);
+            quantize_q8_1(dx, dxq, kIn, 8, Q81Rule::Decode, sk_s);
+            HeadSketch sk{dbits, dscale, kRows, kRows, kIn};
+            for (int nt : {1, 4, 8}) {
+                head_sketch_candidates_multi(sk, dxq, nt, dapprox, dcand, kMaxCand, dscr, sk_s);
+                strata::parity::sync();
+                std::vector<int32_t> cand((size_t) kMaxCand);
+                strata::parity::copy_bytes_out(cand.data(), dcand, cand.size() * 4);
+                bool all_found = true;
+                for (int t = 0; t < nt; ++t) {
+                    bool found = false;
+                    for (int32_t id : cand)
+                        if (id == planted[t]) { found = true; break; }
+                    if (!found) all_found = false;
+                }
+                std::vector<float> src((size_t) nt * (size_t) kMaxCand);
+                for (int t = 0; t < nt; ++t)
+                    for (int i = 0; i < kMaxCand; ++i) src[(size_t) t * kMaxCand + i] = 1000.0f + (float) (t * 256 + i);
+                check(strata::gpu::copy(dsrc, src.data(), src.size() * 4), "sketch cp src");
+                scatter_indexed_rows(dsrc, dcand, kMaxCand, nt, dapprox, kRows, sk_s);
+                strata::parity::sync();
+                std::vector<float> out((size_t) nt * (size_t) kRows);
+                strata::parity::copy_bytes_out(out.data(), dapprox, out.size() * 4);
+                bool scat_ok = true;
+                for (int t = 0; t < nt && scat_ok; ++t)
+                    for (int i = 0; i < kMaxCand; ++i)
+                        if (cand[(size_t) i] >= 0 &&
+                            out[(size_t) t * kRows + (size_t) cand[(size_t) i]] != src[(size_t) t * kMaxCand + i])
+                            scat_ok = false;
+                const bool ok = all_found && scat_ok;
+                std::printf("  head_sketch_multi T=%d %s (topK=%d, scatter=%d)\n", nt, ok ? "pass" : "*** FAIL ***",
+                            (int) all_found, (int) scat_ok);
+                if (!ok) ++bad;
+            }
+            for (void* p : {(void*) dwbf, (void*) dbits, (void*) dscale, (void*) dx, (void*) dxq, (void*) dapprox,
+                            (void*) dcand, (void*) dscr, (void*) dsrc})
+                strata::gpu::free(p);
+        }
         }
 
     bad += scalar_activation_contract();

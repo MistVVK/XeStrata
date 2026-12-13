@@ -190,8 +190,11 @@ Every copyright holder whose work is in this repository, its license and where t
   local-memory IQ4_XS activation staging, multi-column indexed MMVQ, Q4_1 traits / GPU Q8_0->Q4_1 conversion, and
   K-quant pair support (include/strata/kernels/native_mmvq.hpp, src/kernels/xe/native_mmvq.cpp,
   src/kernels/xe/native_mmvq_kernels.hpp, src/kernels/xe/native_mmvq_wide2.cpp, src/kernels/xe/dequant_bf16.cpp,
-  src/kernels/native_multi_parity.cpp), from XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commits
-  71f7bfbffe, a0f4e7e353, 08fa2594ad, bc3e0c19a4, and b971d2b611) - COPYING.LESSER, COPYING
+  src/kernels/native_multi_parity.cpp), and GPU hyper-connection quantization / multi-format v2 reader
+  (include/strata/kernels/fused_gr.hpp, src/kernels/xe/fused_gr.cpp, include/strata/core/weights.hpp,
+  src/core/native_dense.cpp, src/core/verify.cpp, src/kernels/gr_parity.cpp), from
+  XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commits 71f7bfbffe, a0f4e7e353, 08fa2594ad,
+  bc3e0c19a4, b971d2b611, and e24f9bd61e) - COPYING.LESSER, COPYING
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after

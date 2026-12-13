@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/kernels/fused_gr.hpp - plan v0.3 P3: the hyper-connection read in TWO kernels, with the
@@ -24,6 +25,25 @@
 
 namespace strata::kernels {
 
+/// Quantized storage format for hyper-connection down/up projections (row-split layout: payload, then per-32 scales).
+enum class HcQuantFmt : uint8_t { Q8_0 = 0, Q4_1 = 1, Q4_0 = 2, Q5_0 = 3, Q6_0 = 4 };
+
+inline uint64_t hc_quant_row_bytes(int64_t ne0, HcQuantFmt fmt) {
+    const uint64_t nb = (uint64_t) ne0 / 32;
+    switch (fmt) {
+        case HcQuantFmt::Q4_1: return nb * 20;
+        case HcQuantFmt::Q4_0: return nb * 18;
+        case HcQuantFmt::Q5_0: return nb * 22;
+        case HcQuantFmt::Q6_0: return nb * 26;
+        case HcQuantFmt::Q8_0:
+        default:               return nb * 34;
+    }
+}
+
+/// Active hyper-connection quantization format (from XESTRATA_HC_FMT, or device-capability default).
+HcQuantFmt hc_quant_fmt();
+const char* hc_quant_fmt_name(HcQuantFmt fmt);
+
 struct FusedGrArgs {
     const float* R = nullptr;          ///< (hc, n_embd), read by `down`; `up` updates it in place when apply
     float* R_out = nullptr;            ///< == R for the in-place update
@@ -46,6 +66,8 @@ struct FusedGrArgs {
     /// with the Q8_0 read: this token's mixed is also written as q8_1 blocks here (n_embd / 32 of 36 bytes, bitwise
     /// quantize_q8_1's (Decode)) by a 32-column up (upstream 0a379a1f); every token's or none
     void* q8_mixed = nullptr;
+    /// Format of q8_down / q8_up (default Q8_0).
+    HcQuantFmt hc_fmt = HcQuantFmt::Q8_0;
     /// Run-time geometry (0 defaults to Flash-Next 2560 / 320 for existing callers)
     int n_embd = 0;
     int hc_lr = 0;
@@ -56,10 +78,19 @@ bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 /// an fp16 scale, then 32 int8 values) of the BF16 values `src`, as ggml's quantize_row_q8_0 (scale = max |x| / 127,
 /// each value rounded to the nearest).  Ordered on `stream`.
 void fused_gr_quantize_q8_0(const uint16_t* src, uint8_t* dst, int64_t nb, void* stream);
+/// Quantize BF16 [ne1][ne0] directly into the row-split layout for `fmt` (Q8_0, Q4_1, Q4_0, Q5_0, or Q6_0).
+void fused_gr_quantize_hc_bf16(const uint16_t* src, uint8_t* dst, int64_t ne0, int64_t ne1, HcQuantFmt fmt,
+                               void* stream);
+/// Quantize GGUF-order Q8_0 [ne1][ne0] directly into the row-split layout for `fmt`.
+void fused_gr_quantize_hc_q8_0(const uint8_t* src, uint8_t* dst, int64_t ne0, int64_t ne1, HcQuantFmt fmt,
+                               void* stream);
 void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// STRATA_HC_Q8 with the BF16 copies dropped: a projection's Q8_0 values in kNativeQ8Rows' layout (`ne1` rows of
 /// `ne0`) as BF16 [ne1][ne0], for the readers that take BF16 (the prompt path, the single-token read).  On `stream`.
 void fused_gr_q8_rows_to_bf16(const uint8_t* q8, uint16_t* dst, int64_t ne0, int64_t ne1, void* stream);
+/// Dequantize any `HcQuantFmt` row-split projection [ne1][ne0] to BF16 [ne1][ne0].
+void fused_gr_hc_rows_to_bf16(const uint8_t* src, uint16_t* dst, int64_t ne0, int64_t ne1, HcQuantFmt fmt,
+                              void* stream);
 /// STRATA_HC_Q8 unset: one layer's read (`w`'s weights; its BF16 and its Q8_0 pointers) timed on a window of `n_tok`
 /// tokens, `reps` times after a warm-up, on zero inputs (the time does not depend on the values) -> the mean
 /// microseconds of the BF16 read and of the Q8_0 read, each with the launch that quantizes mixed to q8_1 after it,
