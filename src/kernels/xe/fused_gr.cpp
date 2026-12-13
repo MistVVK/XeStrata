@@ -334,58 +334,24 @@ struct GrUpQ8Kernel {
             }
             sycl::group_barrier(it.get_group());
             const bool injects = args.has_inject;
-            if constexpr (T == 1 && LR == THREADS) {
-                float sum = 0.0f;
-#pragma unroll
-                for (int c = 0; c < HC; ++c) {
-                    float pp = 0.0f;
-#pragma unroll
-                    for (int j = 0; j < Q8_CPS; ++j) pp += part[(size_t) (c * Q8_CPS + j) * PR + t];
-                    sum = sycl::fma(rs_s[c], pp, sum);
-                }
-                const float x = sum / (float) HC;
-                reinterpret_cast<float*>(&lo[0])[t] = x / (1.0f + sycl::exp(-x));
-                if (grp == 0 && injects && t < HC) {
-                    const int r_inj = LR + t;
-                    float isum = 0.0f;
-#pragma unroll
-                    for (int c = 0; c < HC; ++c) {
-                        float pp = 0.0f;
-#pragma unroll
-                        for (int j = 0; j < Q8_CPS; ++j) pp += part[(size_t) (c * Q8_CPS + j) * PR + r_inj];
-                        isum = sycl::fma(rs_s[c], pp, isum);
-                    }
-                    args.inject_out[0][t] = isum;
-                }
-            } else {
-                for (int r = t; r < PR; r += THREADS) {
-                    if (r >= LR && (grp != 0 || !injects)) continue;
-#pragma unroll
-                    for (int k = 0; k < T; ++k) {
+            if constexpr (DP4A) {
+                constexpr int NB = LR / 32;
+                for (int b = warp; b < T * NB; b += kSgs) {
+                    const int k = b / NB;
+                    const int blk = b - k * NB;
+                    if constexpr (SG == 32) {
+                        const int r = blk * 32 + lane;
                         float sum = 0.0f;
 #pragma unroll
                         for (int c = 0; c < HC; ++c) {
                             float pp = 0.0f;
 #pragma unroll
-                            for (int j = 0; j < Q8_CPS; ++j) pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+                            for (int j = 0; j < Q8_CPS; ++j)
+                                pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR + r];
                             sum = sycl::fma(rs_s[k * HC + c], pp, sum);
                         }
-                        if (r < LR) {
-                            const float x = sum / (float) HC;
-                            reinterpret_cast<float*>(&lo[0])[k * LR + r] = x / (1.0f + sycl::exp(-x));
-                        } else {
-                            args.inject_out[k][r - LR] = sum;
-                        }
-                    }
-                }
-            }
-            sycl::group_barrier(it.get_group());
-            if constexpr (DP4A) {
-                const float* lo_f = reinterpret_cast<const float*>(&lo[0]);
-                constexpr int NB = LR / 32;
-                for (int b = warp; b < T * NB; b += kSgs) {
-                    if constexpr (SG == 32) {
-                        const float x = lo_f[b * 32 + lane];
+                        const float x_raw = sum / (float) HC;
+                        const float x = x_raw / (1.0f + sycl::exp(-x_raw));
                         float am = sycl::fabs(x);
                         for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
                         const float d = am / 127.0f;
@@ -400,8 +366,26 @@ struct GrUpQ8Kernel {
                             lo_q[(size_t) b * 8 + (size_t) (lane >> 2)] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
                         if (lane == 0) lo_d[b] = d;
                     } else {
-                        const float x0 = lo_f[b * 32 + lane * 2];
-                        const float x1 = lo_f[b * 32 + lane * 2 + 1];
+                        const int r0 = blk * 32 + lane * 2;
+                        const int r1 = r0 + 1;
+                        float sum0 = 0.0f, sum1 = 0.0f;
+#pragma unroll
+                        for (int c = 0; c < HC; ++c) {
+                            float pp0 = 0.0f, pp1 = 0.0f;
+#pragma unroll
+                            for (int j = 0; j < Q8_CPS; ++j) {
+                                const size_t row_off = (size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR;
+                                pp0 += part[row_off + r0];
+                                pp1 += part[row_off + r1];
+                            }
+                            const float rsc = rs_s[k * HC + c];
+                            sum0 = sycl::fma(rsc, pp0, sum0);
+                            sum1 = sycl::fma(rsc, pp1, sum1);
+                        }
+                        const float xr0 = sum0 / (float) HC;
+                        const float xr1 = sum1 / (float) HC;
+                        const float x0 = xr0 / (1.0f + sycl::exp(-xr0));
+                        const float x1 = xr1 / (1.0f + sycl::exp(-xr1));
                         float am = sycl::fmax(sycl::fabs(x0), sycl::fabs(x1));
                         for (int o = 8; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
                         const float d = am / 127.0f;
@@ -415,6 +399,70 @@ struct GrUpQ8Kernel {
                         const uint32_t hi_pair = sycl::shift_group_left(sg, pair, 1);
                         if ((lane & 1) == 0) lo_q[(size_t) b * 8 + (size_t) (lane >> 1)] = pair | (hi_pair << 16);
                         if (lane == 0) lo_d[b] = d;
+                    }
+                }
+                if (grp == 0 && injects && t < HC) {
+                    const int r_inj = LR + t;
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        float isum = 0.0f;
+#pragma unroll
+                        for (int c = 0; c < HC; ++c) {
+                            float pp = 0.0f;
+#pragma unroll
+                            for (int j = 0; j < Q8_CPS; ++j)
+                                pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR + r_inj];
+                            isum = sycl::fma(rs_s[k * HC + c], pp, isum);
+                        }
+                        args.inject_out[k][t] = isum;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+            } else {
+                if constexpr (T == 1 && LR == THREADS) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int c = 0; c < HC; ++c) {
+                        float pp = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < Q8_CPS; ++j) pp += part[(size_t) (c * Q8_CPS + j) * PR + t];
+                        sum = sycl::fma(rs_s[c], pp, sum);
+                    }
+                    const float x = sum / (float) HC;
+                    reinterpret_cast<float*>(&lo[0])[t] = x / (1.0f + sycl::exp(-x));
+                    if (grp == 0 && injects && t < HC) {
+                        const int r_inj = LR + t;
+                        float isum = 0.0f;
+#pragma unroll
+                        for (int c = 0; c < HC; ++c) {
+                            float pp = 0.0f;
+#pragma unroll
+                            for (int j = 0; j < Q8_CPS; ++j) pp += part[(size_t) (c * Q8_CPS + j) * PR + r_inj];
+                            isum = sycl::fma(rs_s[c], pp, isum);
+                        }
+                        args.inject_out[0][t] = isum;
+                    }
+                } else {
+                    for (int r = t; r < PR; r += THREADS) {
+                        if (r >= LR && (grp != 0 || !injects)) continue;
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+                            float sum = 0.0f;
+#pragma unroll
+                            for (int c = 0; c < HC; ++c) {
+                                float pp = 0.0f;
+#pragma unroll
+                                for (int j = 0; j < Q8_CPS; ++j)
+                                    pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+                                sum = sycl::fma(rs_s[k * HC + c], pp, sum);
+                            }
+                            if (r < LR) {
+                                const float x = sum / (float) HC;
+                                reinterpret_cast<float*>(&lo[0])[k * LR + r] = x / (1.0f + sycl::exp(-x));
+                            } else {
+                                args.inject_out[k][r - LR] = sum;
+                            }
+                        }
                     }
                 }
                 sycl::group_barrier(it.get_group());
@@ -555,7 +603,7 @@ template <int N, int LR, int T, int COLS, bool DP4A = false, int SG = WARP>
 sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
     const GrUpArgs<T> args = pack_gr_up_args<T>(m);
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) T * LR / 4), h);
+        sycl::local_accessor<float4, 1> lo(sycl::range<1>(DP4A ? 1 : (size_t) T * LR / 4), h);
         sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(DP4A ? (size_t) T * LR / 4 : 1), h);
         sycl::local_accessor<float, 1> lo_d(sycl::range<1>(DP4A ? (size_t) T * (LR / 32) : 1), h);
         sycl::local_accessor<float, 1> rs_s(sycl::range<1>((size_t) T * HC), h);
@@ -585,8 +633,8 @@ sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part,
     if (mode == 0) return legacy();
     static core::PerDevice<bool> supported;
     if (!supported.get(device, [&] {
-            constexpr size_t slm = kFusedGrMaxT * (sizeof(FusedGrArgs) + size_t{5} * LR +
-                                  sizeof(float) * (LR / 32 + HC + (HC + 1) * COLS));
+            constexpr size_t slm = kFusedGrMaxT * (sizeof(GrUpTokPtrs) + size_t{LR} +
+                                  sizeof(float) * (LR / 32 + HC + (HC + 1) * COLS)) + sizeof(float4);
             return xe::has_sub_group(device, (size_t) sg_w) &&
                    device.get_info<sycl::info::device::max_work_group_size>() >= THREADS &&
                    device.get_info<sycl::info::device::local_mem_size>() >= slm;
@@ -607,7 +655,7 @@ sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part,
     static std::mutex mu;
     std::lock_guard guard(mu);
     auto& state = per_device.get(device, [] { return DeviceTuning{}; }).states[2 * injects + applies];
-    constexpr auto domain = "gr.up_q8_16l_dp4a_v2";
+    constexpr auto domain = "gr.up_q8_16l_dp4a_v3";
     const auto key = [&] { return core::tune_fields({N, LR, T, COLS, injects, applies, sg_w}); };
     if (!state.loaded) {
         state.loaded = true;
@@ -730,122 +778,298 @@ struct GrReadQ8DownKernel {
                     }
                 }
             }
-            float ssp[T];
-#pragma unroll
-            for (int k = 0; k < T; ++k) ssp[k] = 0.0f;
             float gw[T];
 #pragma unroll
             for (int k = 0; k < T; ++k)
                 gw[k] = m.a[k].apply ? 2.0f * sigmoidf_(m.a[k].inj_prev[c] / (float) HC) : 0.0f;
-            for (int i = t; i < Q8_KC / 4; i += THREADS) {
-                const int col = kc * Q8_KC + 4 * i;
-                const float4 g = load4(m.a[0].w_norm + col);
+            if constexpr (DP4A) {
+                if constexpr (!kSymFold) {
+                    if (inj) {
+                        if (nrows == 0) return;
+                        float acc[T];
 #pragma unroll
-                for (int k = 0; k < T; ++k) {
-                    const FusedGrArgs& a = m.a[k];
-                    float4 r = load4(a.R + col);
-                    if (a.apply) {
-                        const float4 b = load4(a.bo_prev + (col - c * N));
-                        r.x() = sycl::fma(b.x(), gw[k], r.x()); r.y() = sycl::fma(b.y(), gw[k], r.y());
-                        r.z() = sycl::fma(b.z(), gw[k], r.z()); r.w() = sycl::fma(b.w(), gw[k], r.w());
-                    }
-                    ssp[k] += r.x() * r.x() + r.y() * r.y() + r.z() * r.z() + r.w() * r.w();
-                    xs[k * Q8_KC / 4 + i] = r * g;
-                }
-            }
+                        for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+                        if constexpr (SG == 32) {
+                            const int sub = lane & 7, bl = lane >> 3;
 #pragma unroll
-            for (int k = 0; k < T; ++k) {
-                const float v = sg_sum<SG>(sg, ssp[k]);
-                if (lane == 0) red[warp * T + k] = v;
-            }
-            sycl::group_barrier(it.get_group());
-            if (rg == 0 && t < T) {
-                float sum = 0.0f;
-                for (int w = 0; w < kSgs; ++w) sum += red[w * T + t];
-                ssg[t * Q8_NKC + kc] = sum;
-            }
-            if constexpr (!kSymFold) {
-                if (inj) {
-                    if (nrows == 0) return;
-                    float acc[T];
+                            for (int st = 0; st < Q8_SPB; ++st) {
+                                const int v = 32 * (4 * st + bl) + 4 * sub;
+                                const int col = kc * Q8_KC + v;
+                                const float4 g = load4(m.a[0].w_norm + col);
+                                const sycl::uint2 b = *reinterpret_cast<const sycl::uint2*>(
+                                    m.a[0].w_inject + (size_t) row0 * D + (size_t) col);
+                                const float4 w(sycl::bit_cast<float>(b.x() << 16),
+                                               sycl::bit_cast<float>(b.x() & 0xffff0000u),
+                                               sycl::bit_cast<float>(b.y() << 16),
+                                               sycl::bit_cast<float>(b.y() & 0xffff0000u));
 #pragma unroll
-                    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
-                    if constexpr (SG == 32) {
-                        const int sub = lane & 7, bl = lane >> 3;
-#pragma unroll
-                        for (int st = 0; st < Q8_SPB; ++st) {
-                            const int v = 32 * (4 * st + bl) + 4 * sub;
-                            const sycl::uint2 b = *reinterpret_cast<const sycl::uint2*>(
-                                m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
-                            const float4 w(sycl::bit_cast<float>(b.x() << 16), sycl::bit_cast<float>(b.x() & 0xffff0000u),
-                                           sycl::bit_cast<float>(b.y() << 16), sycl::bit_cast<float>(b.y() & 0xffff0000u));
-#pragma unroll
-                            for (int k = 0; k < T; ++k) {
-                                const float4 x = xs[k * Q8_KC / 4 + v / 4];
-                                acc[k] = sycl::fma(w.x(), x.x(), acc[k]); acc[k] = sycl::fma(w.y(), x.y(), acc[k]);
-                                acc[k] = sycl::fma(w.z(), x.z(), acc[k]); acc[k] = sycl::fma(w.w(), x.w(), acc[k]);
+                                for (int k = 0; k < T; ++k) {
+                                    const FusedGrArgs& a = m.a[k];
+                                    float4 r = load4(a.R + col);
+                                    if (a.apply) {
+                                        const float4 bv = load4(a.bo_prev + (col - c * N));
+                                        r.x() = sycl::fma(bv.x(), gw[k], r.x());
+                                        r.y() = sycl::fma(bv.y(), gw[k], r.y());
+                                        r.z() = sycl::fma(bv.z(), gw[k], r.z());
+                                        r.w() = sycl::fma(bv.w(), gw[k], r.w());
+                                    }
+                                    const float4 x = r * g;
+                                    acc[k] = sycl::fma(w.x(), x.x(), acc[k]);
+                                    acc[k] = sycl::fma(w.y(), x.y(), acc[k]);
+                                    acc[k] = sycl::fma(w.z(), x.z(), acc[k]);
+                                    acc[k] = sycl::fma(w.w(), x.w(), acc[k]);
+                                }
                             }
+                        } else {
+                            for (int v = lane * 4; v < Q8_KC; v += SG * 4) {
+                                const int col = kc * Q8_KC + v;
+                                const float4 g = load4(m.a[0].w_norm + col);
+                                const sycl::uint2 b = *reinterpret_cast<const sycl::uint2*>(
+                                    m.a[0].w_inject + (size_t) row0 * D + (size_t) col);
+                                const float4 w(sycl::bit_cast<float>(b.x() << 16),
+                                               sycl::bit_cast<float>(b.x() & 0xffff0000u),
+                                               sycl::bit_cast<float>(b.y() << 16),
+                                               sycl::bit_cast<float>(b.y() & 0xffff0000u));
+#pragma unroll
+                                for (int k = 0; k < T; ++k) {
+                                    const FusedGrArgs& a = m.a[k];
+                                    float4 r = load4(a.R + col);
+                                    if (a.apply) {
+                                        const float4 bv = load4(a.bo_prev + (col - c * N));
+                                        r.x() = sycl::fma(bv.x(), gw[k], r.x());
+                                        r.y() = sycl::fma(bv.y(), gw[k], r.y());
+                                        r.z() = sycl::fma(bv.z(), gw[k], r.z());
+                                        r.w() = sycl::fma(bv.w(), gw[k], r.w());
+                                    }
+                                    const float4 x = r * g;
+                                    acc[k] = sycl::fma(w.x(), x.x(), acc[k]);
+                                    acc[k] = sycl::fma(w.y(), x.y(), acc[k]);
+                                    acc[k] = sycl::fma(w.z(), x.z(), acc[k]);
+                                    acc[k] = sycl::fma(w.w(), x.w(), acc[k]);
+                                }
+                            }
+                        }
+                        const int prow = LR + warp;
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+                            const float v = sg_sum<SG>(sg, acc[k]);
+                            if (lane == 0) part[((size_t) k * Q8_NKC + kc) * PR + prow] = v;
+                        }
+                        return;
+                    }
+                }
+                float ssp[T];
+#pragma unroll
+                for (int k = 0; k < T; ++k) ssp[k] = 0.0f;
+                float inj_acc[kSymFold ? T : 1];
+#pragma unroll
+                for (int k = 0; k < (kSymFold ? T : 1); ++k) inj_acc[k] = 0.0f;
+                const bool do_inj = kSymFold && (m.a[0].w_inject != nullptr);
+                for (int blk = warp; blk < NB_KC; blk += kSgs) {
+                    if constexpr (SG == 32) {
+                        const int col = kc * Q8_KC + blk * 32 + lane;
+                        const float g = m.a[0].w_norm[col];
+                        float wi = 0.0f;
+                        if constexpr (kSymFold) {
+                            if (do_inj) {
+                                const uint16_t b = m.a[0].w_inject[(size_t) rg * D + (size_t) col];
+                                wi = sycl::bit_cast<float>(static_cast<uint32_t>(b) << 16);
+                            }
+                        }
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+                            const FusedGrArgs& a = m.a[k];
+                            float r = a.R[col];
+                            if (a.apply) r = sycl::fma(a.bo_prev[col - c * N], gw[k], r);
+                            if (rg == 0) ssp[k] = sycl::fma(r, r, ssp[k]);
+                            const float x = r * g;
+                            if constexpr (kSymFold) {
+                                if (do_inj) inj_acc[k] = sycl::fma(wi, x, inj_acc[k]);
+                            }
+                            float am = sycl::fabs(x);
+                            for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
+                            const float d = am / 127.0f;
+                            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+                            int qv = d > 0.0f ? (int) sycl::rint(x * id) : 0;
+                            qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                            const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) qv;
+                            const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 1);
+                            const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 2);
+                            const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 3);
+                            const int b_idx = k * NB_KC + blk;
+                            if ((lane & 3) == 0)
+                                xs_q[(size_t) b_idx * 8 + (size_t) (lane >> 2)] =
+                                    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                            if (lane == 0) xs_d[b_idx] = d;
                         }
                     } else {
-                        for (int v = lane * 4; v < Q8_KC; v += SG * 4) {
-                            const sycl::uint2 b = *reinterpret_cast<const sycl::uint2*>(
-                                m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
-                            const float4 w(sycl::bit_cast<float>(b.x() << 16), sycl::bit_cast<float>(b.x() & 0xffff0000u),
-                                           sycl::bit_cast<float>(b.y() << 16), sycl::bit_cast<float>(b.y() & 0xffff0000u));
-#pragma unroll
-                            for (int k = 0; k < T; ++k) {
-                                const float4 x = xs[k * Q8_KC / 4 + v / 4];
-                                acc[k] = sycl::fma(w.x(), x.x(), acc[k]); acc[k] = sycl::fma(w.y(), x.y(), acc[k]);
-                                acc[k] = sycl::fma(w.z(), x.z(), acc[k]); acc[k] = sycl::fma(w.w(), x.w(), acc[k]);
+                        const int col = kc * Q8_KC + blk * 32 + lane * 2;
+                        const sycl::float2 g = *reinterpret_cast<const sycl::float2*>(m.a[0].w_norm + col);
+                        float wi0 = 0.0f, wi1 = 0.0f;
+                        if constexpr (kSymFold) {
+                            if (do_inj) {
+                                const uint32_t b =
+                                    *reinterpret_cast<const uint32_t*>(m.a[0].w_inject + (size_t) rg * D + (size_t) col);
+                                wi0 = sycl::bit_cast<float>(b << 16);
+                                wi1 = sycl::bit_cast<float>(b & 0xffff0000u);
                             }
                         }
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+                            const FusedGrArgs& a = m.a[k];
+                            sycl::float2 r = *reinterpret_cast<const sycl::float2*>(a.R + col);
+                            if (a.apply) {
+                                const sycl::float2 bv = *reinterpret_cast<const sycl::float2*>(a.bo_prev + (col - c * N));
+                                r.x() = sycl::fma(bv.x(), gw[k], r.x());
+                                r.y() = sycl::fma(bv.y(), gw[k], r.y());
+                            }
+                            if (rg == 0) {
+                                ssp[k] = sycl::fma(r.x(), r.x(), ssp[k]);
+                                ssp[k] = sycl::fma(r.y(), r.y(), ssp[k]);
+                            }
+                            const float x0 = r.x() * g.x();
+                            const float x1 = r.y() * g.y();
+                            if constexpr (kSymFold) {
+                                if (do_inj) {
+                                    inj_acc[k] = sycl::fma(wi0, x0, inj_acc[k]);
+                                    inj_acc[k] = sycl::fma(wi1, x1, inj_acc[k]);
+                                }
+                            }
+                            float am = sycl::fmax(sycl::fabs(x0), sycl::fabs(x1));
+                            for (int o = 8; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
+                            const float d = am / 127.0f;
+                            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+                            int qv0 = d > 0.0f ? (int) sycl::rint(x0 * id) : 0;
+                            int qv1 = d > 0.0f ? (int) sycl::rint(x1 * id) : 0;
+                            qv0 = qv0 < -127 ? -127 : (qv0 > 127 ? 127 : qv0);
+                            qv1 = qv1 < -127 ? -127 : (qv1 > 127 ? 127 : qv1);
+                            const uint32_t pair =
+                                (uint32_t) (uint8_t) (int8_t) qv0 | ((uint32_t) (uint8_t) (int8_t) qv1 << 8);
+                            const uint32_t hi_pair = sycl::shift_group_left(sg, pair, 1);
+                            const int b_idx = k * NB_KC + blk;
+                            if ((lane & 1) == 0)
+                                xs_q[(size_t) b_idx * 8 + (size_t) (lane >> 1)] = pair | (hi_pair << 16);
+                            if (lane == 0) xs_d[b_idx] = d;
+                        }
                     }
-                    const int prow = LR + warp;
+                }
+                if (rg == 0) {
 #pragma unroll
                     for (int k = 0; k < T; ++k) {
-                        const float v = sg_sum<SG>(sg, acc[k]);
-                        if (lane == 0) part[((size_t) k * Q8_NKC + kc) * PR + prow] = v;
+                        const float v = sg_sum<SG>(sg, ssp[k]);
+                        if (lane == 0) red[warp * T + k] = v;
                     }
-                    return;
                 }
-            }
-            if constexpr (DP4A) {
-                const float* xs_f = reinterpret_cast<const float*>(&xs[0]);
-                for (int b = warp; b < T * NB_KC; b += kSgs) {
-                    if constexpr (SG == 32) {
-                        const float x = xs_f[b * 32 + lane];
-                        float am = sycl::fabs(x);
-                        for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
-                        const float d = am / 127.0f;
-                        const float id = d > 0.0f ? 1.0f / d : 0.0f;
-                        int qv = d > 0.0f ? (int) sycl::rint(x * id) : 0;
-                        qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
-                        const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) qv;
-                        const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 1);
-                        const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 2);
-                        const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 3);
-                        if ((lane & 3) == 0)
-                            xs_q[(size_t) b * 8 + (size_t) (lane >> 2)] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-                        if (lane == 0) xs_d[b] = d;
-                    } else {
-                        const float x0 = xs_f[b * 32 + lane * 2];
-                        const float x1 = xs_f[b * 32 + lane * 2 + 1];
-                        float am = sycl::fmax(sycl::fabs(x0), sycl::fabs(x1));
-                        for (int o = 8; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
-                        const float d = am / 127.0f;
-                        const float id = d > 0.0f ? 1.0f / d : 0.0f;
-                        int qv0 = d > 0.0f ? (int) sycl::rint(x0 * id) : 0;
-                        int qv1 = d > 0.0f ? (int) sycl::rint(x1 * id) : 0;
-                        qv0 = qv0 < -127 ? -127 : (qv0 > 127 ? 127 : qv0);
-                        qv1 = qv1 < -127 ? -127 : (qv1 > 127 ? 127 : qv1);
-                        const uint32_t pair =
-                            (uint32_t) (uint8_t) (int8_t) qv0 | ((uint32_t) (uint8_t) (int8_t) qv1 << 8);
-                        const uint32_t hi_pair = sycl::shift_group_left(sg, pair, 1);
-                        if ((lane & 1) == 0) xs_q[(size_t) b * 8 + (size_t) (lane >> 1)] = pair | (hi_pair << 16);
-                        if (lane == 0) xs_d[b] = d;
+                if constexpr (kSymFold) {
+                    if (do_inj) {
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+                            const float v = sg_sum<SG>(sg, inj_acc[k]);
+                            if (lane == 0) red[(kSgs + warp) * T + k] = v;
+                        }
                     }
                 }
                 sycl::group_barrier(it.get_group());
+                if (rg == 0 && t < T) {
+                    float sum = 0.0f;
+                    for (int w = 0; w < kSgs; ++w) sum += red[w * T + t];
+                    ssg[t * Q8_NKC + kc] = sum;
+                }
+                if constexpr (kSymFold) {
+                    if (do_inj && t < T) {
+                        float sum = 0.0f;
+                        for (int w = 0; w < kSgs; ++w) sum += red[(kSgs + w) * T + t];
+                        part[((size_t) t * Q8_NKC + kc) * PR + (LR + rg)] = sum;
+                    }
+                }
+            } else {
+                float ssp[T];
+#pragma unroll
+                for (int k = 0; k < T; ++k) ssp[k] = 0.0f;
+                for (int i = t; i < Q8_KC / 4; i += THREADS) {
+                    const int col = kc * Q8_KC + 4 * i;
+                    const float4 g = load4(m.a[0].w_norm + col);
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        const FusedGrArgs& a = m.a[k];
+                        float4 r = load4(a.R + col);
+                        if (a.apply) {
+                            const float4 b = load4(a.bo_prev + (col - c * N));
+                            r.x() = sycl::fma(b.x(), gw[k], r.x());
+                            r.y() = sycl::fma(b.y(), gw[k], r.y());
+                            r.z() = sycl::fma(b.z(), gw[k], r.z());
+                            r.w() = sycl::fma(b.w(), gw[k], r.w());
+                        }
+                        if (rg == 0) ssp[k] += r.x() * r.x() + r.y() * r.y() + r.z() * r.z() + r.w() * r.w();
+                        xs[k * Q8_KC / 4 + i] = r * g;
+                    }
+                }
+                if (rg == 0) {
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        const float v = sg_sum<SG>(sg, ssp[k]);
+                        if (lane == 0) red[warp * T + k] = v;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (rg == 0 && t < T) {
+                    float sum = 0.0f;
+                    for (int w = 0; w < kSgs; ++w) sum += red[w * T + t];
+                    ssg[t * Q8_NKC + kc] = sum;
+                }
+                if constexpr (!kSymFold) {
+                    if (inj) {
+                        if (nrows == 0) return;
+                        float acc[T];
+#pragma unroll
+                        for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+                        if constexpr (SG == 32) {
+                            const int sub = lane & 7, bl = lane >> 3;
+#pragma unroll
+                            for (int st = 0; st < Q8_SPB; ++st) {
+                                const int v = 32 * (4 * st + bl) + 4 * sub;
+                                const sycl::uint2 b = *reinterpret_cast<const sycl::uint2*>(
+                                    m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
+                                const float4 w(sycl::bit_cast<float>(b.x() << 16),
+                                               sycl::bit_cast<float>(b.x() & 0xffff0000u),
+                                               sycl::bit_cast<float>(b.y() << 16),
+                                               sycl::bit_cast<float>(b.y() & 0xffff0000u));
+#pragma unroll
+                                for (int k = 0; k < T; ++k) {
+                                    const float4 x = xs[k * Q8_KC / 4 + v / 4];
+                                    acc[k] = sycl::fma(w.x(), x.x(), acc[k]);
+                                    acc[k] = sycl::fma(w.y(), x.y(), acc[k]);
+                                    acc[k] = sycl::fma(w.z(), x.z(), acc[k]);
+                                    acc[k] = sycl::fma(w.w(), x.w(), acc[k]);
+                                }
+                            }
+                        } else {
+                            for (int v = lane * 4; v < Q8_KC; v += SG * 4) {
+                                const sycl::uint2 b = *reinterpret_cast<const sycl::uint2*>(
+                                    m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
+                                const float4 w(sycl::bit_cast<float>(b.x() << 16),
+                                               sycl::bit_cast<float>(b.x() & 0xffff0000u),
+                                               sycl::bit_cast<float>(b.y() << 16),
+                                               sycl::bit_cast<float>(b.y() & 0xffff0000u));
+#pragma unroll
+                                for (int k = 0; k < T; ++k) {
+                                    const float4 x = xs[k * Q8_KC / 4 + v / 4];
+                                    acc[k] = sycl::fma(w.x(), x.x(), acc[k]);
+                                    acc[k] = sycl::fma(w.y(), x.y(), acc[k]);
+                                    acc[k] = sycl::fma(w.z(), x.z(), acc[k]);
+                                    acc[k] = sycl::fma(w.w(), x.w(), acc[k]);
+                                }
+                            }
+                        }
+                        const int prow = LR + warp;
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+                            const float v = sg_sum<SG>(sg, acc[k]);
+                            if (lane == 0) part[((size_t) k * Q8_NKC + kc) * PR + prow] = v;
+                        }
+                        return;
+                    }
+                }
             }
 #pragma unroll
             for (int r = 0; r < kRpw; ++r) {
@@ -913,7 +1137,7 @@ struct GrReadQ8DownKernel {
                     if (lane == 0) part[((size_t) k * Q8_NKC + kc) * PR + prow] = v;
                 }
             }
-            if constexpr (kSymFold) {
+            if constexpr (kSymFold && !DP4A) {
                 // Every rg in 0..3 computes one BF16 inject row cooperatively across all 256 threads (zero straggler).
                 if (m.a[0].w_inject != nullptr) {
                     float acc[T];
@@ -956,8 +1180,8 @@ sycl::event gr_read_q8_down(sycl::queue& q, const GrMulti& m, float* part) {
     float* ssg = part + (size_t) T * Q8_NKC * K::PR;
     constexpr int kLaunchRg = K::kSymFold ? K::Q8_RG : (K::Q8_RG + 1);
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float4, 1> xs(sycl::range<1>((size_t) T * K::Q8_KC / 4), h);
-        sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) K::kSgs * T), h);
+        sycl::local_accessor<float4, 1> xs(sycl::range<1>(DP4A ? 1 : (size_t) T * K::Q8_KC / 4), h);
+        sycl::local_accessor<float, 1> red(sycl::range<1>((DP4A && K::kSymFold ? 2 : 1) * (size_t) K::kSgs * T), h);
         sycl::local_accessor<uint32_t, 1> xs_q(sycl::range<1>(DP4A ? (size_t) T * K::Q8_KC / 4 : 1), h);
         sycl::local_accessor<float, 1> xs_d(sycl::range<1>(DP4A ? (size_t) T * K::NB_KC : 1), h);
         h.parallel_for(
@@ -996,7 +1220,8 @@ sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part
     if (!supported.get(device, [&] {
             constexpr int Q8_KC = N / Q8_CPS;
             constexpr size_t slm =
-                (size_t) T * ((size_t) Q8_KC * 5u + (size_t) (Q8_KC / 32) * sizeof(float) + 16u * sizeof(float));
+                (size_t) T * ((size_t) Q8_KC + (size_t) (Q8_KC / 32) * sizeof(float) + 32u * sizeof(float)) +
+                sizeof(float4);
             return xe::has_sub_group(device, (size_t) sg_w) &&
                    device.get_info<sycl::info::device::max_work_group_size>() >= THREADS &&
                    device.get_info<sycl::info::device::local_mem_size>() >= slm;
@@ -1017,7 +1242,7 @@ sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part
     static std::mutex mu;
     std::lock_guard guard(mu);
     auto& state = per_device.get(device, [] { return DeviceTuning{}; }).states[2 * injects + applies];
-    constexpr auto domain = "gr.read_q8_dp4a_v1";
+    constexpr auto domain = "gr.read_q8_dp4a_v2";
     const auto key = [&] { return core::tune_fields({N, LR, T, injects, applies, sg_w}); };
     if (!state.loaded) {
         state.loaded = true;
