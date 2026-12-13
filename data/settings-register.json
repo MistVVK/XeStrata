@@ -504,7 +504,8 @@
   },
   "DF2_HEAD": {
    "reads": [
-    "src/core/dflash2.cpp:445"
+    "src/core/dflash2.cpp:445",
+    "src/core/dflash2.cpp:451"
    ]
   },
   "DF2_LOG_MIB": {
@@ -530,7 +531,7 @@
   },
   "DF2_RING_STATS": {
    "reads": [
-    "src/core/dflash2.cpp:1131"
+    "src/core/dflash2.cpp:1179"
    ]
   },
   "DF2_STATIC": {

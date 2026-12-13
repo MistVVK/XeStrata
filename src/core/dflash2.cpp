@@ -446,6 +446,13 @@ bool Dflash2Drafter::head_native() {
     return e != nullptr && std::strcmp(e, "native") == 0;
 }
 
+namespace {
+bool head_subset_requested() {
+    const char* e = strata::env_get("DF2_HEAD");
+    return e != nullptr && std::strcmp(e, "subset") == 0;
+}
+}  // namespace
+
 uint64_t Dflash2Drafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, const std::string& vocab_file) const {
     if (head_native()) return (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) std::max<int64_t>(0, n_vocab) * 4;
     if (shared_.rows != nullptr && shared_.n > 0)
@@ -574,90 +581,6 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
         head_uses_xf_ = true;
         head_w_ = nullptr;
 
-        // Lossless 8-bit SignedI8 subset gather: cuts 248k-vocab head GEMM + df2_topk work by ~57% without the
-        // candidate-selector unary-logit degradation of 4-bit INT4-G16 requantization. Falls back to zero-copy
-        // full target IQR head whenever VRAM headroom is below 256 MiB or XESTRATA_DF2_HEAD=native is set.
-        if (!head_native() && int4_mode != 1 && !vocab_file.empty() &&
-            iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 && !iq_w->form.rotated &&
-            iq_w->form.scale == strata::kernels::iqr::ScaleKind::Bf16Group128 && iq_w->codes != nullptr &&
-            iq_w->scale != nullptr && iq_w->cols > 0 &&
-            (iq_w->cols % strata::kernels::iqr::kBlockK) == 0) {
-            std::vector<int32_t> sub_ids;
-            std::vector<uint8_t> seen((size_t) std::max(0, iq_w->rows), 0);
-            if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
-                int32_t v = 0;
-                while (std::fread(&v, sizeof v, 1, vf) == 1) {
-                    if (v >= 0 && v < iq_w->rows && !seen[(size_t) v]) {
-                        seen[(size_t) v] = 1;
-                        sub_ids.push_back(v);
-                    }
-                }
-                std::fclose(vf);
-            }
-            if (!sub_ids.empty() && (int64_t) sub_ids.size() < iq_w->rows) {
-                const int64_t n_pad = std::min<int64_t>(iq_w->rows, ((int64_t) sub_ids.size() + 63) & ~int64_t{63});
-                for (int32_t filler = 0; (int64_t) sub_ids.size() < n_pad && filler < iq_w->rows; ++filler) {
-                    if (!seen[(size_t) filler]) {
-                        seen[(size_t) filler] = 1;
-                        sub_ids.push_back(filler);
-                    }
-                }
-                if ((int64_t) sub_ids.size() == n_pad && n_pad < iq_w->rows && (n_pad % 64) == 0 &&
-                    (n_pad + strata::kernels::kDf2TopBlocks - 1) / strata::kernels::kDf2TopBlocks <= 4096) {
-                    const size_t code_rb = (size_t) iq_w->cols;
-                    const size_t scale_rb =
-                        (size_t) (iq_w->cols / strata::kernels::iqr::kBlockK) * sizeof(uint16_t);
-                    const size_t codes_b = (size_t) n_pad * code_rb;
-                    const size_t scale_b = (size_t) n_pad * scale_rb;
-                    const size_t logits_b = (size_t) (capacity_rows_ - 1) * (size_t) n_pad * sizeof(float);
-                    const size_t ids_b = (size_t) n_pad * sizeof(int32_t);
-                    size_t free_b = 0, total_b = 0;
-                    constexpr size_t kMinLeave = size_t(256) << 20;
-                    const bool fits_vram = !strata::gpu::mem_info(&free_b, &total_b) || free_b == 0 ||
-                                           (free_b > kMinLeave &&
-                                            codes_b + scale_b + logits_b + ids_b <= free_b - kMinLeave);
-                    if (fits_vram && strata::gpu::alloc_device(&iq_sub_codes_, codes_b) &&
-                        strata::gpu::alloc_device(&iq_sub_scale_, scale_b)) {
-                        strata::kernels::iqr::WeightDev sub_w = *iq_w;
-                        sub_w.rows = (int) n_pad;
-                        sub_w.codes = iq_sub_codes_;
-                        sub_w.scale = iq_sub_scale_;
-                        HeadFn sub_fn = [this, sub_w](const uint8_t*, const uint8_t*, const float* xf, int n, float* y,
-                                                      void* s) {
-                            if (sub_w.form.is_mix_v2()) {
-                                int8_t* xq_iqr = reinterpret_cast<int8_t*>(xq_);
-                                float* xs_iqr = reinterpret_cast<float*>(
-                                    xq_ + (((size_t) capacity_rows_ * (size_t) N_ + 255u) & ~(size_t) 255u));
-                                strata::kernels::iqr::had_quant_act_v2_i8(xf, N_, n, N_, 0, nullptr, nullptr, xq_iqr,
-                                                                          xs_iqr, s);
-                                strata::kernels::iqr::gemm(sub_w, xq_iqr, xs_iqr, n, y, sub_w.rows, s, false,
-                                                           capacity_rows_);
-                            } else {
-                                strata::kernels::iqr::logits_i8(sub_w, xf, N_, n, y, sub_w.rows, s);
-                            }
-                        };
-                        if (!bind_raw(std::move(embed), std::move(sub_fn), -1, n_pad, sub_ids, err)) return false;
-                        strata::kernels::gather_rows(iq_w->codes, (int64_t) code_rb, dvocab_, n_pad, iq_sub_codes_, cs_);
-                        strata::kernels::gather_rows(reinterpret_cast<const uint8_t*>(iq_w->scale), (int64_t) scale_rb,
-                                                     dvocab_, n_pad, reinterpret_cast<uint8_t*>(iq_sub_scale_), cs_);
-                        if (!strata::gpu::stream_sync(cs_)) {
-                            err = "dflash2: IQR subset head gather sync failed";
-                            return false;
-                        }
-                        vram_ += codes_b + scale_b;
-                        std::fprintf(stderr,
-                                     "xestrata dflash2: %lld-token SignedI8 IQR subset draft head (%.1f MiB), "
-                                     "drafter %.0f MiB of VRAM\n",
-                                     (long long) n_dvocab_, (double) (codes_b + scale_b) / 1048576.0,
-                                     (double) vram_ / 1048576.0);
-                        return true;
-                    }
-                    if (iq_sub_codes_) { strata::gpu::free(iq_sub_codes_); iq_sub_codes_ = nullptr; }
-                    if (iq_sub_scale_) { strata::gpu::free(iq_sub_scale_); iq_sub_scale_ = nullptr; }
-                }
-            }
-        }
-
         HeadFn iqr_fn = [this, iq_w](const uint8_t*, const uint8_t*, const float* xf, int n, float* y, void* s) {
             if (iq_w->form.is_mix_v2()) {
                 int8_t* xq_iqr = reinterpret_cast<int8_t*>(xq_);
@@ -670,6 +593,126 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
             }
         };
         if (!bind_raw(std::move(embed), std::move(iqr_fn), -1, iq_w->rows, {}, err)) return false;
+
+        // Runtime-measured choice between full 248k shared target IQR head (zero missing tokens, -211 MiB VRAM) and
+        // lossless 8-bit SignedI8 subset gather (faster on lower-bandwidth GPUs with ample VRAM headroom).
+        const bool force_subset = head_subset_requested();
+        double full_head_ms = 0.0;
+        if (!head_native() && int4_mode != 1 && !vocab_file.empty() &&
+            iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 && !iq_w->form.rotated &&
+            iq_w->form.scale == strata::kernels::iqr::ScaleKind::Bf16Group128 && iq_w->codes != nullptr &&
+            iq_w->scale != nullptr && iq_w->cols > 0 &&
+            (iq_w->cols % strata::kernels::iqr::kBlockK) == 0) {
+            bool want_subset = force_subset;
+            if (!force_subset && strata::gpu::memset_async(fn_ + N_, 0, (size_t) probe_m * (size_t) N_ * sizeof(float), cs_) &&
+                strata::gpu::stream_sync(cs_)) {
+                auto run_full = [&]() {
+                    for (int r = 0; r < probe_m; r += 8) {
+                        head_fn_(nullptr, nullptr, fn_ + (size_t) (r + 1) * N_, std::min(8, probe_m - r),
+                                 logits_ + (size_t) r * (size_t) n_dvocab_, cs_);
+                    }
+                    strata::kernels::df2_topk(logits_, (int) n_dvocab_, nullptr, probe_m, topscratch_, topval_, toptok_,
+                                              cs_);
+                };
+                for (int w = 0; w < 4; ++w) run_full();
+                if (strata::gpu::stream_sync(cs_)) {
+                    double best_ms = 1e9;
+                    constexpr int kReps = 4;
+                    bool ok_rep = true;
+                    for (int r = 0; r < kReps; ++r) {
+                        const auto t0 = Clock::now();
+                        run_full();
+                        if (!strata::gpu::stream_sync(cs_)) { ok_rep = false; break; }
+                        best_ms = std::min(best_ms, ms_since(t0));
+                    }
+                    if (ok_rep && best_ms < 1e8) {
+                        full_head_ms = best_ms;
+                        want_subset = full_head_ms > 1.55;
+                    }
+                }
+            }
+            if (want_subset) {
+                std::vector<int32_t> sub_ids;
+                std::vector<uint8_t> seen((size_t) std::max(0, iq_w->rows), 0);
+                if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
+                    int32_t v = 0;
+                    while (std::fread(&v, sizeof v, 1, vf) == 1) {
+                        if (v >= 0 && v < iq_w->rows && !seen[(size_t) v]) {
+                            seen[(size_t) v] = 1;
+                            sub_ids.push_back(v);
+                        }
+                    }
+                    std::fclose(vf);
+                }
+                if (!sub_ids.empty() && (int64_t) sub_ids.size() < iq_w->rows) {
+                    const int64_t n_pad = std::min<int64_t>(iq_w->rows, ((int64_t) sub_ids.size() + 63) & ~int64_t{63});
+                    for (int32_t filler = 0; (int64_t) sub_ids.size() < n_pad && filler < iq_w->rows; ++filler) {
+                        if (!seen[(size_t) filler]) {
+                            seen[(size_t) filler] = 1;
+                            sub_ids.push_back(filler);
+                        }
+                    }
+                    if ((int64_t) sub_ids.size() == n_pad && n_pad < iq_w->rows && (n_pad % 64) == 0 &&
+                        (n_pad + strata::kernels::kDf2TopBlocks - 1) / strata::kernels::kDf2TopBlocks <= 4096) {
+                        const size_t code_rb = (size_t) iq_w->cols;
+                        const size_t scale_rb =
+                            (size_t) (iq_w->cols / strata::kernels::iqr::kBlockK) * sizeof(uint16_t);
+                        const size_t codes_b = (size_t) n_pad * code_rb;
+                        const size_t scale_b = (size_t) n_pad * scale_rb;
+                        const size_t ids_b = (size_t) n_pad * sizeof(int32_t);
+                        size_t free_b = 0, total_b = 0;
+                        const size_t min_leave = size_t(256) << 20;
+                        const bool fits_vram = !strata::gpu::mem_info(&free_b, &total_b) || free_b == 0 ||
+                                               (free_b > min_leave && codes_b + scale_b + ids_b <= free_b - min_leave);
+                        int32_t* dv = nullptr;
+                        if (fits_vram && strata::gpu::alloc_device(&iq_sub_codes_, codes_b) &&
+                            strata::gpu::alloc_device(&iq_sub_scale_, scale_b) &&
+                            strata::gpu::alloc_device(&dv, ids_b) &&
+                            strata::gpu::copy(dv, sub_ids.data(), ids_b)) {
+                            strata::kernels::iqr::WeightDev sub_w = *iq_w;
+                            sub_w.rows = (int) n_pad;
+                            sub_w.codes = iq_sub_codes_;
+                            sub_w.scale = iq_sub_scale_;
+                            head_fn_ = [this, sub_w](const uint8_t*, const uint8_t*, const float* xf, int n, float* y,
+                                                     void* s) {
+                                if (sub_w.form.is_mix_v2()) {
+                                    int8_t* xq_iqr = reinterpret_cast<int8_t*>(xq_);
+                                    float* xs_iqr = reinterpret_cast<float*>(
+                                        xq_ + (((size_t) capacity_rows_ * (size_t) N_ + 255u) & ~(size_t) 255u));
+                                    strata::kernels::iqr::had_quant_act_v2_i8(xf, N_, n, N_, 0, nullptr, nullptr,
+                                                                              xq_iqr, xs_iqr, s);
+                                    strata::kernels::iqr::gemm(sub_w, xq_iqr, xs_iqr, n, y, sub_w.rows, s, false,
+                                                               capacity_rows_);
+                                } else {
+                                    strata::kernels::iqr::logits_i8(sub_w, xf, N_, n, y, sub_w.rows, s);
+                                }
+                            };
+                            dvocab_ = dv;
+                            n_dvocab_ = n_pad;
+                            strata::kernels::gather_rows(iq_w->codes, (int64_t) code_rb, dvocab_, n_pad, iq_sub_codes_,
+                                                         cs_);
+                            strata::kernels::gather_rows(reinterpret_cast<const uint8_t*>(iq_w->scale),
+                                                         (int64_t) scale_rb, dvocab_, n_pad,
+                                                         reinterpret_cast<uint8_t*>(iq_sub_scale_), cs_);
+                            if (!strata::gpu::stream_sync(cs_)) {
+                                err = "dflash2: IQR subset head gather sync failed";
+                                return false;
+                            }
+                            vram_ += codes_b + scale_b + ids_b;
+                            std::fprintf(stderr,
+                                         "xestrata dflash2: %lld-token SignedI8 IQR subset draft head (%.1f MiB, "
+                                         "full %.2f ms), drafter %.0f MiB of VRAM\n",
+                                         (long long) n_dvocab_, (double) (codes_b + scale_b) / 1048576.0,
+                                         full_head_ms, (double) vram_ / 1048576.0);
+                            return true;
+                        }
+                        if (dv) strata::gpu::free(dv);
+                        if (iq_sub_codes_) { strata::gpu::free(iq_sub_codes_); iq_sub_codes_ = nullptr; }
+                        if (iq_sub_scale_) { strata::gpu::free(iq_sub_scale_); iq_sub_scale_ = nullptr; }
+                    }
+                }
+            }
+        }
         if (!head_native() && int4_mode == 1 && iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 &&
             !iq_w->form.rotated) {
             auto sub = std::make_shared<DraftSubset>();
@@ -707,9 +750,14 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                 std::fprintf(stderr, "xestrata dflash2: INT4-G16 IQR draft head skipped (%s)\n", int4_err.c_str());
             }
         }
-        std::fprintf(stderr, "xestrata dflash2: %lld-token %s draft head, drafter %.0f MiB of VRAM\n",
-                     (long long) n_dvocab_, head_int4_ ? "INT4-G16 IQR" : "shared target IQR",
-                     (double) vram_ / 1048576.0);
+        if (full_head_ms > 0.0 && !head_int4_) {
+            std::fprintf(stderr, "xestrata dflash2: %lld-token shared target IQR draft head (full %.2f ms), drafter %.0f MiB of VRAM\n",
+                         (long long) n_dvocab_, full_head_ms, (double) vram_ / 1048576.0);
+        } else {
+            std::fprintf(stderr, "xestrata dflash2: %lld-token %s draft head, drafter %.0f MiB of VRAM\n",
+                         (long long) n_dvocab_, head_int4_ ? "INT4-G16 IQR" : "shared target IQR",
+                         (double) vram_ / 1048576.0);
+        }
         return true;
     }
     HeadFn head_fn = [this](const uint8_t* rows, const uint8_t* xq, const float*, int n, float* y, void* s) {
