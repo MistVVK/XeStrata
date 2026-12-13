@@ -1894,8 +1894,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 }
                 bool wiq_done = false;
                 bool wk_xq_ready = false;
-                const bool want_wk_hq = n == 1 && !qbr && wk->iq != nullptr && wk->iq->form.is_mix_v2() &&
-                                        wk->iq_xq != nullptr && wk->iq_xs != nullptr;
+                const bool want_wk_hq = n >= 1 && n <= kVerifyNarrowT && !qbr && wk->iq != nullptr &&
+                                        wk->iq->form.is_mix_v2() && wk->iq_xq != nullptr && wk->iq_xs != nullptr;
                 if (qb) {
                     bool wik_done = false;
                     if (n == 1 && !qbr && !qsa_below_bound_ && wiq != nullptr && wiq->data != nullptr &&
@@ -1914,11 +1914,17 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                 IQ * ID, n, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, cs, ID);
                             wik_done = wiq_done;
                         }
-                    } else if (want_wk_hq && wik != nullptr && wik->data != nullptr && wik->bf16_q8 == nullptr &&
-                               bf16_gemv_fp32_mmvf_t1_hadquant_v2(
-                                   xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, nullptr, nullptr, 0,
-                                   wk->iq->form.fwht_block, wk->iq->xform_smooth_inv, wk->iq->xform_sign, wk->iq_xq,
-                                   wk->iq_xs, cs)) {
+                    } else if (want_wk_hq && wik != nullptr &&
+                               ((wik->bf16_q8 != nullptr && (N % 128) == 0 &&
+                                 q8_rows_gemv_fp32_multi_hadquant_v2(
+                                     xm, N, (const uint8_t*) wik->bf16_q8, idx_raw + tb * ID, ID, N, ID, n, nullptr,
+                                     nullptr, 0, wk->iq->form.fwht_block, wk->iq->xform_smooth_inv, wk->iq->xform_sign,
+                                     wk->iq_xq, wk->iq_xs, cs)) ||
+                                (wik->data != nullptr && wik->bf16_q8 == nullptr &&
+                                 bf16_gemv_fp32_mmvf_multi_hadquant_v2(
+                                     xm, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, nullptr,
+                                     nullptr, 0, 0, wk->iq->form.fwht_block, wk->iq->xform_smooth_inv,
+                                     wk->iq->xform_sign, wk->iq_xq, wk->iq_xs, cs)))) {
                         wik_done = true;
                         wk_xq_ready = true;
                     }
@@ -2432,26 +2438,43 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 const WeightRef* w_sg = v.get("ffn_gate_inp_shexp.weight");
                 bool router_done = false;
                 if (w_router->bf16_q8 != nullptr && (N % 128) == 0) {
-                    if (lfuse_gate && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32) {
-                        q8_rows_gemv_fp32_multi_aux(mixed_ + tb * N, N, (const uint8_t*) w_router->bf16_q8,
-                                                    logits_ + tb * NE, NE, N, NE, n, (const uint16_t*) w_sg->data,
-                                                    sh_g_ + tb, 1, cs);
-                        g_ready = true;
-                    } else {
-                        q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) w_router->bf16_q8,
-                                                logits_ + tb * NE, NE, N, NE, n, cs);
+                    const bool use_sg = lfuse_gate && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32;
+                    if (n >= 1 && n <= kVerifyNarrowT && mlp_v2_ref != nullptr) {
+                        const int64_t ngrp = N / strata::kernels::iqr::kBlockK;
+                        int8_t* xq_dst = iqr_moe_xq_ + (size_t) tb * (size_t) N;
+                        float* xs_dst = iqr_moe_xs_ + (size_t) tb * (size_t) ngrp;
+                        if (q8_rows_gemv_fp32_multi_hadquant_v2(
+                                xm, N, (const uint8_t*) w_router->bf16_q8, logits_ + tb * NE, NE, N, NE, n,
+                                use_sg ? (const uint16_t*) w_sg->data : nullptr, use_sg ? (sh_g_ + tb) : nullptr,
+                                use_sg ? 1 : 0, mlp_v2_ref->form.fwht_block, mlp_v2_ref->xform_smooth_inv,
+                                mlp_v2_ref->xform_sign, xq_dst, xs_dst, cs)) {
+                            router_done = true;
+                            g_ready = use_sg;
+                            mlp_hq_fused = true;
+                        }
                     }
-                    router_done = true;
+                    if (!router_done) {
+                        if (use_sg) {
+                            q8_rows_gemv_fp32_multi_aux(mixed_ + tb * N, N, (const uint8_t*) w_router->bf16_q8,
+                                                        logits_ + tb * NE, NE, N, NE, n, (const uint16_t*) w_sg->data,
+                                                        sh_g_ + tb, 1, cs);
+                            g_ready = true;
+                        } else {
+                            q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) w_router->bf16_q8,
+                                                    logits_ + tb * NE, NE, N, NE, n, cs);
+                        }
+                        router_done = true;
+                    }
                 }
-                if (!router_done && n == 1 && mlp_v2_ref != nullptr) {
+                if (!router_done && n >= 1 && n <= kVerifyNarrowT && mlp_v2_ref != nullptr) {
                     const int64_t ngrp = N / strata::kernels::iqr::kBlockK;
                     int8_t* xq_dst = iqr_moe_xq_ + (size_t) tb * (size_t) N;
                     float* xs_dst = iqr_moe_xs_ + (size_t) tb * (size_t) ngrp;
                     const bool use_sg = lfuse_gate && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32;
-                    if (bf16_gemv_fp32_mmvf_t1_hadquant_v2(
-                            xm, (const uint16_t*) w_router->data, logits_ + tb * NE, N, NE,
+                    if (bf16_gemv_fp32_mmvf_multi_hadquant_v2(
+                            xm, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N, NE, n,
                             use_sg ? (const uint16_t*) w_sg->data : nullptr, use_sg ? (sh_g_ + tb) : nullptr,
-                            use_sg ? 1 : 0, mlp_v2_ref->form.fwht_block, mlp_v2_ref->xform_smooth_inv,
+                            use_sg ? 1 : 0, use_sg ? 1 : 0, mlp_v2_ref->form.fwht_block, mlp_v2_ref->xform_smooth_inv,
                             mlp_v2_ref->xform_sign, xq_dst, xs_dst, cs)) {
                         router_done = true;
                         g_ready = use_sg;

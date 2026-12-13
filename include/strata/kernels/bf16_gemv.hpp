@@ -82,6 +82,13 @@ bool bf16_gemv_fp32_mmvf_t1_hadquant_v2(const float* x, const uint16_t* w, float
                                         const uint16_t* w_aux, float* y_aux, int64_t n_out_aux, int fwht_block,
                                         const float* smooth_inv, const uint8_t* sign_u8, int8_t* xq_out,
                                         float* xs_out, void* stream);
+/// Multi-token (1..8) fused BF16 GEMV (+ optional auxiliary BF16 GEMV) and MIX2 v2 Group128 Hadamard activation
+/// quantization of `x` into `(xq_out, xs_out)` in one launch. Returns false when geometry/alignment or MMA dispatch
+/// does not match the fused vectorized path.
+bool bf16_gemv_fp32_mmvf_multi_hadquant_v2(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                           int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
+                                           int64_t ldy_aux, int64_t n_out_aux, int fwht_block, const float* smooth_inv,
+                                           const uint8_t* sign_u8, int8_t* xq_out, float* xs_out, void* stream);
 /// Multi-token FP32-activation GEMV against Q8_0 row-split weights (`kNativeQ8Rows`: n_in int8 values, then n_in/32
 /// fp16 scales per row; n_in must be a multiple of 128). Supports 1..kWindowMaxT tokens and optional skip_a/skip_b.
 void q8_rows_gemv_fp32_multi(const float* x, int64_t ldx, const uint8_t* w_q8, float* y, int64_t ldy, int64_t n_in,
@@ -91,5 +98,11 @@ void q8_rows_gemv_fp32_multi(const float* x, int64_t ldx, const uint8_t* w_q8, f
 void q8_rows_gemv_fp32_multi_aux(const float* x, int64_t ldx, const uint8_t* w_q8, float* y, int64_t ldy, int64_t n_in,
                                  int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
                                  void* stream);
+/// Multi-token (1..8) fused Q8_0 row-split GEMV (+ optional 1-row BF16 aux) and MIX2 v2 Group128 Hadamard activation
+/// quantization of `x` into `(xq_out, xs_out)` in one launch. Returns false if unsupported.
+bool q8_rows_gemv_fp32_multi_hadquant_v2(const float* x, int64_t ldx, const uint8_t* w_q8, float* y, int64_t ldy,
+                                         int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
+                                         int64_t ldy_aux, int fwht_block, const float* smooth_inv,
+                                         const uint8_t* sign_u8, int8_t* xq_out, float* xs_out, void* stream);
 
 }  // namespace strata::kernels
