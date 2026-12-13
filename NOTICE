@@ -185,8 +185,9 @@ Every copyright holder whose work is in this repository, its license and where t
   a whole are under the LGPL (LGPL-3.0-or-later AND MIT) - LICENSES/MIT.txt.
 - Copyright (C) 2026 ruc1j
   LGPL-3.0-or-later - AMD RDNA DPP / v_permlanex16_b32 sub-group xor shuffles (include/strata/kernels/xe_shuffle.hpp,
-  src/kernels/xe/xe_shuffle.hpp, and the SYCL sub-group reductions that call strata_shfl_xor), from
-  XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commit 71f7bfbffe) -
+  src/kernels/xe/xe_shuffle.hpp, and the SYCL sub-group reductions that call strata_shfl_xor) and HIP steady-clock stage
+  stamps (src/kernels/xe/verify_kernels.cpp), from
+  XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commits 71f7bfbffe and 08fa2594ad) -
   COPYING.LESSER, COPYING
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the

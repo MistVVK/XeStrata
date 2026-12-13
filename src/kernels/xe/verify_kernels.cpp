@@ -1777,6 +1777,10 @@ struct StampKernel {
         unsigned long long t;
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
         buf[i] = t;
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
+        // the HIP adapter reports no device-scope clock aspect; the GPU's constant-rate REALTIME counter (100 MHz on
+        // RDNA, HIP's wall_clock64) is read by the kernel, so the stage profile works on AMD too
+        buf[i] = (unsigned long long) __builtin_readsteadycounter();
 #elif defined(__SYCL_DEVICE_ONLY__) && !defined(__AMDGCN__)
         // the clock's SPIR-V itself, not sycl_ext_oneapi_clock's clock<>(): that one marks the kernel as needing the
         // clock aspect, which the runtime checks before the build, and Level Zero does not list it on a GPU whose
@@ -1802,7 +1806,7 @@ bool gpu_stamp_available() {
     static core::PerDevice<bool> per_device;
     const sycl::device d = core::Runtime::get().compute().get_device();
     if (d.get_backend() == sycl::backend::ext_oneapi_cuda) return true;   // %globaltimer
-    if (d.get_backend() == sycl::backend::ext_oneapi_hip) return false;
+    if (d.get_backend() == sycl::backend::ext_oneapi_hip) return true;    // __builtin_readsteadycounter
 #ifdef SYCL_EXT_ONEAPI_CLOCK
     return per_device.get(d, [&d] {
         if (d.has(sycl::aspect::ext_oneapi_clock_device)) return true;
