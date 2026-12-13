@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 ArcHitecture contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
@@ -212,6 +213,7 @@ void MtpDrafter::release_weights(bool keep_head) {
     }
     dense_ = nullptr;
     hc_q8_ = nullptr;
+    router_q8_ = nullptr;
     experts_ = nullptr;
     drop(h_tok_);
     drop(h_step_);
@@ -251,7 +253,8 @@ const uint8_t* MtpDrafter::hc_q8(const char* name) const {
 }
 int MtpDrafter::q8_type(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == "q8_0") return t.q8_rows ? (int) strata::kernels::kNativeQ8Rows : GGML_Q8_0;
+        if (t.name == name && t.kind == "q8_0")
+            return t.q4_1 ? 3 : (t.q8_rows ? (int) strata::kernels::kNativeQ8Rows : GGML_Q8_0);
     return GGML_Q8_0;
 }
 
@@ -284,6 +287,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         dense_ = shared->dense_;
         hc_q8_ = shared->hc_q8_;
+        hc_q8_fmt_ = shared->hc_q8_fmt_;
+        router_q8_ = shared->router_q8_;
         experts_ = shared->experts_;
         experts_host_ = shared->experts_host_;
         tensors_ = shared->tensors_;
@@ -330,7 +335,30 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                                                      "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
                                                      "mlp.shared_expert.up_proj.weight",
                                                      "mlp.shared_expert.down_proj.weight"};
+            static const bool mtp_q4 = [] {
+                const char* v = strata::env_get("MTP_Q4");
+                if (v != nullptr && v[0] != '\0') return std::strtol(v, nullptr, 10) != 0;
+                const sycl::device& d = Runtime::get().device();
+                return d.get_backend() == sycl::backend::ext_oneapi_hip && integrated_gpu(d);
+            }();
             void* const cs0 = &Runtime::get().compute();
+            uint64_t max_q4_bytes = 0;
+            if (mtp_q4) {
+                for (const Tensor& t : tensors_) {
+                    if (t.kind != "q8_0" || t.cols <= 0 || t.rows <= 0 || t.cols % 32 != 0 || t.cols > INT_MAX ||
+                        t.rows > INT_MAX)
+                        continue;
+                    bool wanted = false;
+                    for (const char* n : rows_names) wanted = wanted || t.name == n;
+                    if (!wanted) continue;
+                    const uint64_t q4b = (uint64_t) (t.cols / 32) * 20u * (uint64_t) t.rows;
+                    if (q4b > max_q4_bytes) max_q4_bytes = q4b;
+                }
+            }
+            uint8_t* q4_tmp = nullptr;
+            if (max_q4_bytes > 0 && !strata::gpu::alloc_device((void**) &q4_tmp, max_q4_bytes)) q4_tmp = nullptr;
+            uint64_t q4_saved = 0;
+            int q4_cnt = 0;
             for (Tensor& t : tensors_) {
                 if (t.kind != "q8_0" || t.cols > INT_MAX || t.rows > INT_MAX ||
                     !strata::kernels::native_q8_0_rows_ok((int) t.cols))
@@ -338,10 +366,26 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 bool wanted = false;
                 for (const char* n : rows_names) wanted = wanted || t.name == n;
                 if (!wanted) continue;
+                if (q4_tmp != nullptr) {
+                    const int64_t nb = (t.cols / 32) * t.rows;
+                    const uint64_t q4b = (uint64_t) nb * 20u;
+                    strata::kernels::native_q8_0_to_q4_1(dense_ + t.off, q4_tmp, nb, cs0);
+                    if (strata::gpu::copy_async(dense_ + t.off, q4_tmp, q4b, cs0)) {
+                        t.q4_1 = true;
+                        q4_saved += t.bytes > q4b ? (t.bytes - q4b) : 0;
+                        ++q4_cnt;
+                        continue;
+                    }
+                }
                 strata::kernels::native_q8_0_to_rows(dense_ + t.off, (int) t.cols, (int) t.rows, cs0);
                 t.q8_rows = true;
             }
             Runtime::get().finish(Runtime::get().compute());
+            if (q4_tmp != nullptr) strata::gpu::free(q4_tmp);
+            if (q4_cnt > 0) {
+                std::fprintf(stderr, "xestrata mtp: %d dense projections quantized to Q4_1 (%.1f MiB less per step; "
+                                     "XESTRATA_MTP_Q4=0 keeps Q8_0)\n", q4_cnt, (double) q4_saved / 1048576.0);
+            }
         }
         // Quantize the draft layer's six hyper-connection down/up projections from BF16 into a compact Q8_0
         // (kNativeQ8Rows) copy when XESTRATA_HC_Q8 is enabled and VRAM allows (~13 MiB for 35B), halving HC traffic
@@ -357,35 +401,70 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 "hyper_connection_mixer.input_mix_weight_down.weight",
                 "hyper_connection_mixer.input_mix_weight_up.weight",
             };
+            const auto mtp_hc_fmt = [&]() {
+                const char* v = strata::env_get("MTP_HC_FMT");
+                if (v != nullptr && *v != '\0') {
+                    if (std::strcmp(v, "q4_1") == 0 || std::strcmp(v, "41") == 0) return strata::kernels::HcQuantFmt::Q4_1;
+                    if (std::strcmp(v, "q4_0") == 0 || std::strcmp(v, "40") == 0 || std::strcmp(v, "4") == 0)
+                        return strata::kernels::HcQuantFmt::Q4_0;
+                    if (std::strcmp(v, "q5_0") == 0 || std::strcmp(v, "5") == 0) return strata::kernels::HcQuantFmt::Q5_0;
+                    if (std::strcmp(v, "q6_0") == 0 || std::strcmp(v, "6") == 0) return strata::kernels::HcQuantFmt::Q6_0;
+                    return strata::kernels::HcQuantFmt::Q8_0;
+                }
+                return strata::kernels::hc_quant_fmt();
+            }();
             std::vector<Tensor*> hc_list;
+            Tensor* router_t = nullptr;
             uint64_t total_q8 = 0;
             for (Tensor& t : tensors_) {
                 if (t.kind != "bf16" || t.cols <= 0 || t.rows <= 0 || t.cols % 32 != 0 || t.cols > INT_MAX ||
                     t.rows > INT_MAX || !strata::kernels::native_q8_0_rows_ok((int) t.cols))
                     continue;
+                if (t.name == "mlp.gate.weight" && (t.cols % 128) == 0) {
+                    router_t = &t;
+                    continue;
+                }
                 bool wanted = false;
                 for (const char* n : hc_names) wanted = wanted || t.name == n;
                 if (!wanted) continue;
-                const uint64_t q8_bytes = (uint64_t) t.cols / 32 * 34 * (uint64_t) t.rows;
+                const uint64_t q8_bytes = strata::kernels::hc_quant_row_bytes(t.cols, mtp_hc_fmt) * (uint64_t) t.rows;
                 total_q8 = (total_q8 + 255u) & ~uint64_t{255};
                 t.hc_q8_off = total_q8;
                 total_q8 += q8_bytes;
                 hc_list.push_back(&t);
             }
-            const bool forced = strata::env_auto("HC_Q8") == 1;
+            const bool want_router_q8 = [&]() {
+                const char* v = strata::env_get("BF16_Q8");
+                if (v != nullptr && *v != '\0') return std::strtol(v, nullptr, 10) != 0;
+                const sycl::device& d = Runtime::get().device();
+                return d.get_backend() == sycl::backend::ext_oneapi_hip && integrated_gpu(d);
+            }();
+            uint64_t router_off = ~uint64_t{0};
+            if (router_t != nullptr && want_router_q8) {
+                total_q8 = (total_q8 + 255u) & ~uint64_t{255};
+                router_off = total_q8;
+                total_q8 += (uint64_t) router_t->cols / 32 * 34 * (uint64_t) router_t->rows;
+            }
+            const bool forced = strata::env_auto("HC_Q8") == 1 || integrated_gpu(Runtime::get().device());
             size_t free_b = 0, total_b = 0;
             const bool vram_ok = forced || (strata::gpu::mem_info(&free_b, &total_b) &&
                                             free_b > total_q8 && (double) total_q8 / (double) free_b <= 0.05);
             if (hc_list.size() == 6 && total_q8 > 0 && vram_ok && strata::gpu::alloc_device((void**) &hc_q8_, total_q8)) {
                 void* const cs0 = &Runtime::get().compute();
                 for (Tensor* t : hc_list) {
-                    const uint64_t nb = (uint64_t) t->cols / 32 * (uint64_t) t->rows;
                     uint8_t* dst = hc_q8_ + t->hc_q8_off;
-                    strata::kernels::fused_gr_quantize_q8_0(reinterpret_cast<const uint16_t*>(dense_ + t->off), dst,
-                                                            (int64_t) nb, cs0);
-                    strata::kernels::native_q8_0_to_rows(dst, (int) t->cols, (int) t->rows, cs0);
+                    strata::kernels::fused_gr_quantize_hc_bf16(reinterpret_cast<const uint16_t*>(dense_ + t->off), dst,
+                                                               t->cols, t->rows, mtp_hc_fmt, cs0);
+                }
+                if (router_t != nullptr && router_off != ~uint64_t{0}) {
+                    uint8_t* dst = hc_q8_ + router_off;
+                    strata::kernels::fused_gr_quantize_hc_bf16(reinterpret_cast<const uint16_t*>(dense_ + router_t->off),
+                                                               dst, router_t->cols, router_t->rows,
+                                                               strata::kernels::HcQuantFmt::Q8_0, cs0);
+                    router_q8_ = dst;
                 }
                 Runtime::get().finish(Runtime::get().compute());
+                hc_q8_fmt_ = static_cast<uint8_t>(mtp_hc_fmt);
                 vram_ += total_q8;
             } else {
                 for (Tensor* t : hc_list) t->hc_q8_off = ~uint64_t{0};
@@ -1053,7 +1132,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         // ---- the attention hyper-connection
         const uint8_t* attn_q8_d = hc_q8("attn_hyper_connection.input_mix_weight_down.weight");
         const uint8_t* attn_q8_u = hc_q8("attn_hyper_connection.input_mix_weight_up.weight");
-        const bool attn_q8_fused = attn_q8_d != nullptr && attn_q8_u != nullptr && fused_gr_q8_fuse();
+        const bool attn_q8_fused = attn_q8_d != nullptr && attn_q8_u != nullptr && hc_q8_fmt_ == 0 && fused_gr_q8_fuse();
         {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1064,6 +1143,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 if (attn_q8_d != nullptr && attn_q8_u != nullptr) {
                     fa[t].q8_down = attn_q8_d; fa[t].q8_up = attn_q8_u;
+                    fa[t].hc_fmt = static_cast<HcQuantFmt>(hc_q8_fmt_);
                     if (attn_q8_fused) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
                 }
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
@@ -1162,6 +1242,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 if (mlp_q8_d != nullptr && mlp_q8_u != nullptr) {
                     fa[t].q8_down = mlp_q8_d; fa[t].q8_up = mlp_q8_u;
+                    fa[t].hc_fmt = static_cast<HcQuantFmt>(hc_q8_fmt_);
                 }
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
@@ -1199,15 +1280,22 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                           N, g.n_ff, 32, sh_cs, mixed_ + t * N, &nsw);
         }
         if (multi) {
-            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N,
-                                      (int) g.n_expert, T, cs);
+            if (router_q8_ != nullptr && (N % 128) == 0)
+                q8_rows_gemv_fp32_multi(mixed_, N, router_q8_, logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
+            else
+                bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N,
+                                          (int) g.n_expert, T, cs);
             if (native_router_takes((int) g.n_expert, (int) K))
                 native_router_top10_multi(logits_, ids_, w_, T, cs, (int) g.n_expert);
             else
                 router_top10(logits_, T, (int) g.n_expert, (int) K, ids_, w_, cs);
         } else
         for (int t = 0; t < T; ++t) {
-            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
+            if (router_q8_ != nullptr && (N % 128) == 0)
+                q8_rows_gemv_fp32_multi(mixed_ + t * N, N, router_q8_, logits_ + t * g.n_expert, g.n_expert, (int) N,
+                                        (int) g.n_expert, 1, cs);
+            else
+                bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
             if (native_router_takes((int) g.n_expert, (int) K))
                 native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs, (int) g.n_expert);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
@@ -1235,7 +1323,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         if (head_mix_multi_on && fused_gr_supported(N, HC, g.hc_lr)) {
             const uint8_t* mix_q8_d = hc_q8("hyper_connection_mixer.input_mix_weight_down.weight");
             const uint8_t* mix_q8_u = hc_q8("hyper_connection_mixer.input_mix_weight_up.weight");
-            head_q8_fused = mix_q8_d != nullptr && mix_q8_u != nullptr && fused_gr_q8_fuse();
+            head_q8_fused = mix_q8_d != nullptr && mix_q8_u != nullptr && hc_q8_fmt_ == 0 && fused_gr_q8_fuse();
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
@@ -1244,6 +1332,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 if (mix_q8_d != nullptr && mix_q8_u != nullptr) {
                     fa[t].q8_down = mix_q8_d; fa[t].q8_up = mix_q8_u;
+                    fa[t].hc_fmt = static_cast<HcQuantFmt>(hc_q8_fmt_);
                     if (head_q8_fused) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
                 }
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;

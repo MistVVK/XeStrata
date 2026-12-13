@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/core/mtp.hpp - plan v0.3 P6: the MTP draft layer on the GPU.
@@ -287,10 +288,13 @@ private:
         uint64_t off = 0, bytes = 0;
         uint64_t hc_q8_off = ~uint64_t{0};
         bool q8_rows = false;   // a Q8_0 matrix rewritten into kNativeQ8Rows' layout at load (the aligned read)
+        bool q4_1 = false;      // a Q8_0 matrix quantized in place to Q4_1 at load (XESTRATA_MTP_Q4)
     };
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
-    uint8_t* hc_q8_ = nullptr;   ///< Q8_0 (kNativeQ8Rows) copies of the 6 hyper-connection down/up matrices
+    uint8_t* hc_q8_ = nullptr;   ///< quantized row-split copies of the 6 hyper-connection down/up matrices (+ optional router Q8)
+    uint8_t hc_q8_fmt_ = 0;      ///< strata::kernels::HcQuantFmt for hc_q8_
+    const uint8_t* router_q8_ = nullptr;   ///< Q8_0 row-split copy of mlp.gate.weight inside hc_q8_ (when quantized)
     // a slot drafter borrows the immutable weights and the draft head; each still owns its state and scratch
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;

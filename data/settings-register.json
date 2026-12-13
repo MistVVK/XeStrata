@@ -219,6 +219,7 @@
   },
   "BF16_Q8": {
    "reads": [
+    "src/core/mtp.cpp:437",
     "src/core/native_dense.cpp:602"
    ]
   },
@@ -602,9 +603,9 @@
   "DRAFT_INT2": {
    "reads": [
     "src/core/draft_head.cpp:282",
-    "src/core/mtp.cpp:576",
-    "src/core/mtp.cpp:630",
-    "src/core/mtp.cpp:886",
+    "src/core/mtp.cpp:655",
+    "src/core/mtp.cpp:709",
+    "src/core/mtp.cpp:965",
     "src/core/plain_model.cpp:9543"
    ]
   },
@@ -1010,7 +1011,7 @@
   },
   "HC_Q8": {
    "reads": [
-    "src/core/mtp.cpp:375",
+    "src/core/mtp.cpp:448",
     "src/core/native_dense.cpp:1561",
     "src/core/native_dense.cpp:377"
    ]
@@ -1037,7 +1038,7 @@
   },
   "HEAD_MIX_MULTI": {
    "reads": [
-    "src/core/mtp.cpp:1231",
+    "src/core/mtp.cpp:1319",
     "src/core/verify.cpp:345"
    ]
   },
@@ -1892,12 +1893,12 @@
   },
   "MTP_CATCHUP_ALL": {
    "reads": [
-    "src/core/mtp.cpp:65"
+    "src/core/mtp.cpp:66"
    ]
   },
   "MTP_DEVICE_CHAIN": {
    "reads": [
-    "src/core/mtp.cpp:74"
+    "src/core/mtp.cpp:75"
    ]
   },
   "MTP_EXPERTS_HOST": {
@@ -1907,7 +1908,12 @@
   },
   "MTP_FULL_HEAD": {
    "reads": [
-    "src/core/mtp.cpp:543"
+    "src/core/mtp.cpp:622"
+   ]
+  },
+  "MTP_HC_FMT": {
+   "reads": [
+    "src/core/mtp.cpp:405"
    ]
   },
   "MTP_KV_CATCHUP": {
@@ -1917,12 +1923,17 @@
   },
   "MTP_KV_SNAP": {
    "reads": [
-    "src/core/mtp.cpp:265"
+    "src/core/mtp.cpp:268"
    ]
   },
   "MTP_PREFILL_SYNC": {
    "reads": [
-    "src/core/mtp.cpp:1492"
+    "src/core/mtp.cpp:1581"
+   ]
+  },
+  "MTP_Q4": {
+   "reads": [
+    "src/core/mtp.cpp:339"
    ]
   },
   "MTP_REVISION": {
@@ -1932,7 +1943,7 @@
   },
   "MTP_SHARED_BRANCH": {
    "reads": [
-    "src/core/mtp.cpp:1181"
+    "src/core/mtp.cpp:1262"
    ]
   },
   "MTP_SHORTLIST": {
@@ -1947,7 +1958,7 @@
   },
   "MTP_TOP2": {
    "reads": [
-    "src/core/mtp.cpp:549"
+    "src/core/mtp.cpp:628"
    ]
   },
   "MTP_VOCAB_EN": {
