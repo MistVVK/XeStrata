@@ -2211,17 +2211,41 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                df_side_[0] != nullptr &&
                                (!ple_late || strata::gpu::graph_branches_may_wait_for_host()) &&
                                ((df_branch_ && sh_branch_on) || sh_branch_forced);
+        // XeStrata-890M (XESTRATA_PLAN_FUSE / XESTRATA_Q8_PLAN): fuse router top-10 into resident_plan, and when
+        // sh_early is active also piggyback the experts' Canon<256> q8_1 input quantization onto extra work-groups of
+        // that launch (the shared branch quantizes its own copy on df_side_[0] in parallel).
+        static const bool plan_fuse = [] {
+            const char* e = strata::env_get("PLAN_FUSE");
+            return e == nullptr || std::strtol(e, nullptr, 10) != 0;
+        }();
+        static const bool q8_plan_on = [] {
+            const char* e = strata::env_get("Q8_PLAN");
+            return e == nullptr || std::strtol(e, nullptr, 10) != 0;
+        }();
+        // STRATA_ROUTE_PRIOR=lambda (upstream 2de9ae06, opt-in, changes the output): the top-10 picked again with a
+        // logit bonus for the resident experts; the weights stay the router's (router.cpp)
+        const float route_prior = rp_lambda_d_ != nullptr ? route_prior_cfg().lambda : 0.0f;
         // XeStrata-890M (XESTRATA_SH_EARLY, default on with the shared expert's side branch): fork ahead of the router
         // so the shared expert's weights stream beside the router GEMV, top-10, and plan rather than competing solely
         // with the routed experts' DRAM reads.  Requires the combine to apply the shared gate (gate_later).
         const bool sh_early = sh_early_on && sh_br_gguf && dec_batch && n > 1 && qdedup_on && native_rows &&
                               !win_.latent() && !bf16_layer && lfuse_gate;
+        const bool want_route_publish = mix_loader_ == nullptr && !recording_res_ && route_prior <= 0.0f &&
+                                        route_resident_cfg().margin <= 0.0f && !rt_replay_;
+        const bool top10_in_plan = plan_fuse && mix_loader_ == nullptr && !win_.latent() && dec_batch && n > 1 &&
+                                   w_router != nullptr && native_router_takes((int) NE, (int) K) &&
+                                   (recording_res_ || (device_plan_ && !want_route_publish)) && hits_.d_res != nullptr &&
+                                   route_prior <= 0.0f && route_resident_cfg().margin <= 0.0f && !rt_replay_ &&
+                                   resident_plan_top10_takes(n, (int) NE, (int) K);
+        const bool q8_in_plan = q8_plan_on && sh_early && top10_in_plan && G == 1 && (N % 256) == 0;
         if (sh_early) {
-            try {
-                win_.expert_input(tb, n, xm, cs);
-            } catch (const std::exception& e) {
-                err = std::string("verify shared expert: ") + e.what();
-                return false;
+            if (!q8_in_plan) {
+                try {
+                    win_.expert_input(tb, n, xm, cs);
+                } catch (const std::exception& e) {
+                    err = std::string("verify shared expert: ") + e.what();
+                    return false;
+                }
             }
             if (!fork(0)) {
                 err = std::string("verify shared branch: ") + strata::gpu::last_error();
@@ -2240,9 +2264,6 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (w_cand->form.is_mix_v2()) mlp_v2_ref = w_cand;
             }
         }
-        // STRATA_ROUTE_PRIOR=lambda (upstream 2de9ae06, opt-in, changes the output): the top-10 picked again with a
-        // logit bonus for the resident experts; the weights stay the router's (router.cpp)
-        const float route_prior = rp_lambda_d_ != nullptr ? route_prior_cfg().lambda : 0.0f;
         // the top-10 and the doorbell in one launch where nothing changes the routing between them (48 nodes fewer a
         // window; the plan's kernel runs after the doorbell, which the host does not read; MoeWindow::route_publish)
         bool published = false;
@@ -2292,10 +2313,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (loop_on && la.has_lora(pass, l, strata::kernels::flash_loop::Target::MoeGate))
                     strata::kernels::flash_loop::lora_add(mixed_ + tb * N, (int) N, logits_ + tb * NE, (int) NE, pass, l,
                                                           strata::kernels::flash_loop::Target::MoeGate, n, cs);
-                if (mix_loader_ == nullptr && !recording_res_ && route_prior <= 0.0f &&
-                    route_resident_cfg().margin <= 0.0f && !rt_replay_)
+                if (want_route_publish)
                     published = win_.route_publish(tb, n, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, xm, cs);
-                if (!published) {
+                if (!published && !top10_in_plan) {
                     if (native_router_takes((int) NE, (int) K))
                         native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, (int) NE);
                     else
@@ -2336,7 +2356,11 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                  (const int32_t*) (m_rpl_w_ + ((size_t) l * (size_t) MT + (size_t) tb) * (size_t) K),
                                  (int64_t) n * K, cs);
         }
-        if (mix_loader_ == nullptr && (device_plan_ || recording_res_) && hits_.d_res != nullptr)   // E-6: every routed expert resident: this group's plan without the host
+        if (top10_in_plan)
+            win_.resident_plan_top10(hits_.d_res + l * g.n_expert, grp, tb, n, logits_ + tb * NE, ids_ + tb * K,
+                                     w_ + tb * K, (uint32_t) ((l - lb_) * G + grp + 1), cs,
+                                     q8_in_plan ? xm : nullptr);
+        else if (mix_loader_ == nullptr && (device_plan_ || recording_res_) && hits_.d_res != nullptr)   // E-6: every routed expert resident: this group's plan without the host
             win_.resident_plan(hits_.d_res + l * g.n_expert, grp, n, ids_ + tb * K, (uint32_t) ((l - lb_) * G + grp + 1),
                                cs);
         if (mix_loader_ == nullptr && !recording_res_ && !published)   // the resident graph asks the host nothing
@@ -2422,12 +2446,15 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     return false;
                 }
                 // the window's combine scales the shared rows itself (upstream b08cf3e1; the same bits, a launch fewer)
+                // q8_in_plan: passing nullptr lets shared_expert_multi quantize into its own xq_ on df_side_[0] while
+                // resident_plan_top10 writes nat_xq(tb) on cs.
                 gate_later_[grp] = shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data,
                                                        sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
                                                        sh_g_ + tb, shared_ + tb * N, N, g.n_ff,
                                                        sh_side_[grp] ? df_side_[0] : cs,
                                                        lfuse_gate && dec_batch,
-                                                       g_ready, qdedup ? (const void*) win_.nat_xq(tb) : nullptr,
+                                                       g_ready,
+                                                       (qdedup && !q8_in_plan) ? (const void*) win_.nat_xq(tb) : nullptr,
                                                        loop_on ? pass : -1, loop_on ? l : -1);
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();

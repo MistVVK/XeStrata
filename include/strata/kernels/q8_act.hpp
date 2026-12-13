@@ -277,6 +277,31 @@ inline void q8_1_block16(const sycl::sub_group& sg, const float x0, const float 
     if (lane == 0) *reinterpret_cast<sycl::half2*>(blk) = sycl::half2(sycl::half(d), sycl::half(finite(s)));
 }
 
+/// One work-item of `Blocks<8, Canon<256>, Flat, Q8_1>` (quantize_q8_1(..., Q81Rule::Canon) for rows of whole 256s):
+/// work-item `j` covers values 8j .. 8j + 7; its 32-lane sub-group is one 256-value scale group.  Shared by
+/// `resident_plan_top10` when piggybacking the experts' q8_1 image onto the plan launch (XeStrata-890M, XESTRATA_Q8_PLAN).
+inline void q8_1_canon256_item(const sycl::sub_group& sg, int64_t j, int64_t n8, const float* x, uint8_t* y) {
+    const bool in = j < n8;
+    float v[8], a = 0.0f, sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        v[k] = in ? x[j * 8 + k] : 0.0f;
+        a = sycl::fmax(a, sycl::fabs(v[k]));
+        sum += v[k];
+    }
+    sum += strata_shfl_xor(sg, sum, 1u);
+    sum += strata_shfl_xor(sg, sum, 2u);
+    a = sycl::reduce_over_group(sg, a, sycl::maximum<float>());
+    if (!in) return;
+    const float d = canon::q8_scale(a), id = canon::q8_inv(d);
+    const int64_t ib = j / 4, o = (j % 4) * 8;
+    uint8_t* const blk = y + ib * 36;
+    int8_t* const qs = reinterpret_cast<int8_t*>(blk + 4) + o;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) qs[k] = canon::q8_value(v[k], id);
+    if (o == 0) *reinterpret_cast<sycl::half2*>(blk) = sycl::half2(sycl::half(d), sycl::half(finite(sum)));
+}
+
 template<int V, class Rule, class Src, class Out>
 struct Blocks {
     static_assert(V == 1 || V == 8);

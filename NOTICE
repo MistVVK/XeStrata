@@ -210,9 +210,15 @@ Every copyright holder whose work is in this repository, its license and where t
   (src/core/verify.cpp), and QSA short-context identity skip for indexer queries/scores
   (include/strata/kernels/bf16_gemv.hpp, src/kernels/xe/bf16_gemv.cpp, include/strata/kernels/qsa_select.hpp,
   src/kernels/xe/qsa_select.cpp, src/kernels/bf16_gemv_parity.cpp, src/kernels/qsa_parity.cpp, src/core/verify.cpp),
-  from XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commits
+  and single-pass resident_plan / fused resident_plan_top10 + q8_1 input quantization / zero-parts
+  native_moe_combine_multi_hits (src/kernels/xe/router_top10_token.hpp, src/kernels/xe/router.cpp,
+  include/strata/kernels/q8_act.hpp, include/strata/kernels/verify_kernels.hpp, src/kernels/xe/verify_kernels.cpp,
+  include/strata/kernels/native_moe.hpp, src/kernels/xe/native_moe.cpp, include/strata/core/moe_window.hpp,
+  src/core/moe_window.cpp, src/core/verify.cpp, src/kernels/resident_plan_parity.cpp,
+  src/kernels/native_multi_parity.cpp), from XeStrata-890M (https://github.com/ruc1j/XeStrata-890M, commits
   71f7bfbffe, a0f4e7e353, 08fa2594ad, bc3e0c19a4, b971d2b611, e24f9bd61e, d28a996a2d, 6403cf921c, 237c040dec,
-  f050c20bd1, 59bb016067, 5532959fa5, 844daabc57, and a70be55124) - COPYING.LESSER, COPYING
+  f050c20bd1, 59bb016067, 5532959fa5, 844daabc57, a70be55124, c39f94b88d, 0929c87f7c, 106c7e8532, and b0aeaa1822)
+  - COPYING.LESSER, COPYING
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after

@@ -175,6 +175,15 @@ bool refresh_verify_residency(int32_t* dst, const std::vector<int32_t>& res, std
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream);
+/// XeStrata-890M: native_router_top10_multi(logits, ids, w, n_tok) and resident_plan(ids, n_tok * 10, 10, ...) in one
+/// launch: identical ids, weights, plan and *skip (one launch per layer fewer in the resident window graph).
+/// With q_x != nullptr (q_cols a multiple of 256): also writes quantize_q8_1(q_x, q_y, q_cols, q_rows, Q81Rule::Canon)
+/// via additional work-groups of the same launch (XESTRATA_Q8_PLAN).
+bool resident_plan_top10_takes(int n_tok, int n_expert, int k);
+void resident_plan_top10(const float* logits, int32_t* ids, float* w, int n_tok, const int32_t* res_layer,
+                         int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                         int32_t* plan, long long capx, uint32_t* skip, uint32_t ring, void* stream,
+                         const float* q_x = nullptr, int64_t q_rows = 0, int64_t q_cols = 0, void* q_y = nullptr);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.

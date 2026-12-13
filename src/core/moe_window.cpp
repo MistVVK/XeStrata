@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // src/core/moe_window.cpp - the routed experts of a decode window, for every MoE model (moe_window.hpp).
@@ -692,6 +693,14 @@ void MoeWindow::resident_plan(const int32_t* res_layer, int grp, int n, const in
     strata::kernels::resident_plan(ids, n * (int) sh_.k, (int) sh_.k, res_layer, (int) sh_.n_expert, tier_.cache_base,
                                    slot_off_d_, (long long) tier_.blob, plan_dev(grp), (long long) sh_.max_t * sh_.k,
                                    skip_ + grp, ring, cs);
+}
+
+void MoeWindow::resident_plan_top10(const int32_t* res_layer, int grp, int tb, int n, const float* logits, int32_t* ids,
+                                    float* w, uint32_t ring, strata::gpu::Stream cs, const float* q_x) {
+    strata::kernels::resident_plan_top10(logits, ids, w, n, res_layer, (int) sh_.n_expert, tier_.cache_base,
+                                         slot_off_d_, (long long) tier_.blob, plan_dev(grp),
+                                         (long long) sh_.max_t * sh_.k, skip_ + grp, ring, cs, q_x, n, sh_.n_embd,
+                                         q_x != nullptr ? nat_xq(tb) : nullptr);
 }
 
 bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int tb, int n, strata::gpu::Stream cs,

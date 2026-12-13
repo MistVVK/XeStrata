@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // include/strata/core/moe_window.hpp - the routed experts of a decode window of 1..8 tokens, for every MoE model.
@@ -147,6 +148,10 @@ public:
     /// expert, device) when every routed expert of `ids` (n tokens) is resident (the skip flag then holds the ring).
     void resident_plan(const int32_t* res_layer, int grp, int n, const int32_t* ids, uint32_t ring,
                        strata::gpu::Stream cs);
+    /// Fused router top-10 + resident_plan (and optional Canon<256> q8_1 input quantization into nat_xq(tb) when
+    /// `q_x != nullptr`).
+    void resident_plan_top10(const int32_t* res_layer, int grp, int tb, int n, const float* logits, int32_t* ids,
+                             float* w, uint32_t ring, strata::gpu::Stream cs, const float* q_x = nullptr);
     /// The experts of MoE layer `layer` for ring `ring`, token group `grp` of `groups` (tokens [tb, tb + n)).
     bool experts(int64_t layer, uint32_t ring, int grp, int groups, int tb, int n, strata::gpu::Stream cs,
                  std::string& err, const MoeExpertsMode& mode = {});

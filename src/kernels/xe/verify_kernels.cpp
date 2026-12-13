@@ -11,6 +11,7 @@
 // the 2026-09-30-xe-doorbell record: a volatile read followed by a system-scope acquire fence.  gpu_stamp writes
 // device-clock ticks, not the nanoseconds of CUDA's %globaltimer.
 #include "strata/kernels/verify_kernels.hpp"
+#include "router_top10_token.hpp"
 #include "xe_shuffle.hpp"
 #include "strata/kernels/resident_plan_mirror.hpp"
 #include "strata/kernels/gdn.hpp"
@@ -1352,93 +1353,162 @@ bool in_mirror_table(const int32_t* res_layer) {
     return g_mirror_entries <= 0 || res_layer - g_mirror_res < g_mirror_entries;
 }
 
+struct ResidentPlanArgs {
+    const int32_t* ids;
+    int n, k;
+    const int32_t* res;
+    int n_expert;
+    const uint8_t* cache_base;
+    const unsigned long long* slot_off;
+    long long blob;
+    int32_t* pl;
+    long long capx;
+    uint32_t* skip;
+    uint32_t ring;
+    const unsigned long long* mir;
+    int32_t* usage;
+};
+
 // One work-item per entry (one work-item alone grouped them in ~70 us a layer, upstream 882764d).  The plan is the host
 // loop's exactly: groups in order of first occurrence, entries in a group in index order.  Entry i: L = its expert's
 // first index; its group = the first occurrences before L; the group starts at the number of entries whose leader is
 // before L; its place in it = the earlier entries with leader L.  WG: 128 for the narrow window's entries (8 rows of 10
 // experts, as it always ran), 256 for a wider window's (upstream 9d3c8c366).
+// XeStrata-890M: single pass over s_ids for leader/count/pos, and the scan total saved by the last work-item in
+// s_excl[WG] so work-item 0 reads it without a second group reduction.
 template <int WG>
-sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
-                                 const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
-                                 int32_t* pl, long long capx, uint32_t* skip, uint32_t ring,
-                                 const unsigned long long* mir, int32_t* usage) {
+inline void resident_plan_group(const sycl::nd_item<1>& it, const ResidentPlanArgs& a,
+                                const sycl::local_accessor<int32_t, 1>& s_ids,
+                                const sycl::local_accessor<int32_t, 1>& s_excl) {
+    const int32_t* const ids = a.ids;
+    const int n = a.n, k = a.k, n_expert = a.n_expert;
+    const int32_t* const res = a.res;
+    const uint8_t* const cache_base = a.cache_base;
+    const unsigned long long* const slot_off = a.slot_off;
+    const long long blob = a.blob, capx = a.capx;
+    int32_t* const pl = a.pl;
+    uint32_t* const skip = a.skip;
+    const uint32_t ring = a.ring;
+    const unsigned long long* const mir = a.mir;
+    int32_t* const usage = a.usage;
+    const auto grp = it.get_group();
+    const int t = (int) it.get_local_id(0);
+    bool bad = false;
+    bool active = false;
+    if (t < n) {
+        const int32_t ex = ids[t];
+        s_ids[t] = ex;
+        if (ex == -1) {
+            // CED-MoE deferred sentinel slot: skip cleanly (0 FLOPs, excluded from groups/entries).
+        } else {
+            active = true;
+            const int32_t slot = ex >= 0 && ex < n_expert ? res[ex] : -1;
+            const unsigned long long maddr =
+                slot < 0 && ex >= 0 && ex < n_expert && mir != nullptr ? mir[ex] : 0ull;
+            if (usage != nullptr && ex >= 0 && ex < n_expert)
+                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(usage[ex]).fetch_add(1);
+            bad = ex < 0 || ex >= n_expert || (slot < 0 && maddr == 0ull);
+        }
+    }
+    if (sycl::any_of_group(grp, bad)) {
+        if (t == 0) *skip = 0;
+        return;
+    }
+    // Single pass over s_ids yields leader L, count cnt (when L == t), and rank pos within the leader's group.
+    int L = t, cnt = 0, pos = 0;
+    if (active) {
+        int first = t, all = 0;
+        const int32_t my_id = s_ids[t];
+        for (int j = 0; j < n; ++j) {
+            const bool eq = s_ids[j] == my_id;
+            all += eq ? 1 : 0;
+            pos += eq && j < t ? 1 : 0;
+            if (eq && j < first) first = j;
+        }
+        L = first;
+        cnt = L == t ? all : 0;
+    }
+    const int pack = active && L == t ? (cnt << 16) | 1 : 0;
+    const int excl = sycl::exclusive_scan_over_group(grp, pack, sycl::plus<int>());
+    s_excl[t] = excl;
+    if (t == WG - 1) s_excl[WG] = excl + pack;   // scan total for work-item 0 (no second reduction)
+    sycl::group_barrier(grp);
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (active) {
+        const int le = s_excl[L];
+        const int g = le & 0xffff, gstart = le >> 16;
+        dst[gstart + pos] = t;
+        tok[gstart + pos] = t / k;
+        if (L == t) {
+            const int32_t slot = res[s_ids[t]];
+            ptr[g] = slot >= 0
+                ? (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob))
+                : mir[s_ids[t]];
+            start[g] = gstart;
+        }
+    }
+    sycl::group_barrier(grp);
+    if (t != 0) return;
+    const int total = s_excl[WG];
+    const int groups = total & 0xffff;
+    const int active_entries = total >> 16;
+    start[groups] = active_entries;
+    start2[0] = active_entries;
+    counts[0] = groups;
+    counts[1] = active_entries;
+    counts[2] = 0;
+    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+    *skip = ring;
+}
+
+template <int WG>
+sycl::event resident_plan_launch(sycl::queue& q, const ResidentPlanArgs& a) {
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int32_t, 1> s_ids(sycl::range<1>(WG), h);
-        sycl::local_accessor<int32_t, 1> s_excl(sycl::range<1>(WG), h);
+        sycl::local_accessor<int32_t, 1> s_excl(sycl::range<1>(WG + 1), h);
         h.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG)]] {
-            const auto grp = it.get_group();
-            const int t = (int) it.get_local_id(0);
-            bool bad = false;
-            bool active = false;
-            if (t < n) {
-                const int32_t ex = ids[t];
-                s_ids[t] = ex;
-                if (ex == -1) {
-                    // CED-MoE deferred sentinel slot: skip cleanly (0 FLOPs, excluded from groups/entries).
-                } else {
-                    active = true;
-                    const int32_t slot = ex >= 0 && ex < n_expert ? res[ex] : -1;
-                    const unsigned long long maddr =
-                        slot < 0 && ex >= 0 && ex < n_expert && mir != nullptr ? mir[ex] : 0ull;
-                    if (usage != nullptr && ex >= 0 && ex < n_expert)
-                        sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                         sycl::access::address_space::global_space>(usage[ex]).fetch_add(1);
-                    bad = ex < 0 || ex >= n_expert || (slot < 0 && maddr == 0ull);
-                }
-            }
-            if (sycl::any_of_group(grp, bad)) {
-                if (t == 0) *skip = 0;
-                return;
-            }
-            // an entry's leader L (its expert's first index) and, for a leader, its entry count; then one scan of
-            // (entries << 16 | 1) over the leaders numbers the groups and gives their starts (upstream fe4de5de)
-            int L = t, cnt = 0, pos = 0;
-            if (active) {
-                for (int j = 0; j < t; ++j)
-                    if (s_ids[j] == s_ids[t]) { L = j; break; }
-                for (int j = 0; j < n; ++j) {
-                    if (s_ids[j] != s_ids[t]) continue;
-                    if (L == t) ++cnt;
-                    if (j < t) ++pos;
-                }
-            }
-            const int pack = active && L == t ? (cnt << 16) | 1 : 0;
-            const int excl = sycl::exclusive_scan_over_group(grp, pack, sycl::plus<int>());
-            s_excl[t] = excl;
-            const int total = sycl::reduce_over_group(grp, pack, sycl::plus<int>());
-            sycl::group_barrier(grp);
-            int32_t* counts = pl;
-            int32_t* start = pl + 4;
-            int32_t* dst = start + capx + 1;
-            int32_t* tok = dst + capx;
-            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-            unsigned long long* ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
-            int32_t* start2 = pl + ptr_off + 4 * capx;
-            if (active) {
-                const int le = s_excl[L];
-                const int g = le & 0xffff, gstart = le >> 16;
-                dst[gstart + pos] = t;
-                tok[gstart + pos] = t / k;
-                if (L == t) {
-                    const int32_t slot = res[s_ids[t]];
-                    ptr[g] = slot >= 0
-                        ? (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob))
-                        : mir[s_ids[t]];
-                    start[g] = gstart;
-                }
-            }
-            sycl::group_barrier(grp);
-            if (t != 0) return;
-            const int groups = total & 0xffff;
-            const int active_entries = total >> 16;
-            start[groups] = active_entries;
-            start2[0] = active_entries;
-            counts[0] = groups;
-            counts[1] = active_entries;
-            counts[2] = 0;
-            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
-            *skip = ring;
+            resident_plan_group<WG>(it, a, s_ids, s_excl);
         });
+    });
+}
+
+// XeStrata-890M: router top-10 for n_tok tokens (one sub-group per token via router_detail::top10_token) followed by
+// resident_plan_group in WG 0.  When q_n8 > 0, extra work-groups g0 > 0 write the Canon<256> q8_1 expert input image
+// alongside the plan launch (q8act::q8_1_canon256_item).
+template <int WG, int NPL>
+sycl::event launch_resident_plan_top10(sycl::queue& q, const float* logits, int32_t* ids, float* w, int n_tok,
+                                       const ResidentPlanArgs& a, const float* q_x, int64_t q_n8, uint8_t* q_y) {
+    const size_t q_groups = q_n8 > 0 ? (size_t) ((q_n8 + WG - 1) / WG) : 0u;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int32_t, 1> s_ids(sycl::range<1>(WG), h);
+        sycl::local_accessor<int32_t, 1> s_excl(sycl::range<1>(WG + 1), h);
+        h.parallel_for(
+            sycl::nd_range<1>((1u + q_groups) * (size_t) WG, (size_t) WG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(WARP)]] {
+                const int64_t g0 = (int64_t) it.get_group(0);
+                if (g0 > 0) {
+                    q8act::q8_1_canon256_item(it.get_sub_group(), (g0 - 1) * (int64_t) WG + (int64_t) it.get_local_id(0),
+                                              q_n8, q_x, q_y);
+                    return;
+                }
+                const sycl::sub_group sg = it.get_sub_group();
+                const int tk = (int) sg.get_group_linear_id();
+                if (tk < n_tok) {
+                    router_detail::top10_token<NPL>(sg, logits + (size_t) tk * (size_t) NPL * 32u,
+                                                    ids + (size_t) tk * 10u, w + (size_t) tk * 10u, nullptr, nullptr);
+                }
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+                sycl::group_barrier(it.get_group());
+                sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+                resident_plan_group<WG>(it, a, s_ids, s_excl);
+            });
     });
 }
 }  // namespace
@@ -1500,12 +1570,39 @@ void resident_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_e
         g_mirror_table != nullptr && in_mirror_table(res) ? g_mirror_table + (res - g_mirror_res) : nullptr;
     int32_t* use =
         g_mirror_usage != nullptr && in_mirror_table(res) ? g_mirror_usage + (res - g_mirror_res) : nullptr;
+    const ResidentPlanArgs a{ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring, mir, use};
     auto& q = Q(stream);
-    const auto e = n <= kNarrow ? resident_plan_launch<kNarrow>(q, ids, n, k, res, n_expert, cache_base, slot_off, blob,
-                                                                pl, capx, skip, ring, mir, use)
-                                : resident_plan_launch<2 * kNarrow>(q, ids, n, k, res, n_expert, cache_base, slot_off,
-                                                                    blob, pl, capx, skip, ring, mir, use);
+    const auto e = n <= kNarrow ? resident_plan_launch<kNarrow>(q, a) : resident_plan_launch<2 * kNarrow>(q, a);
     done(stream, e, "resident_plan");
+}
+
+bool resident_plan_top10_takes(int n_tok, int n_expert, int k) {
+    return n_tok >= 1 && n_tok <= 8 && k == 10 && (n_expert == 512 || n_expert == 256);
+}
+
+void resident_plan_top10(const float* logits, int32_t* ids, float* w, int n_tok, const int32_t* res, int n_expert,
+                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* pl,
+                         long long capx, uint32_t* skip, uint32_t ring, void* stream, const float* q_x, int64_t q_rows,
+                         int64_t q_cols, void* q_y) {
+    if (!resident_plan_top10_takes(n_tok, n_expert, 10) || logits == nullptr || ids == nullptr || w == nullptr)
+        throw std::invalid_argument("resident_plan_top10: 1..8 tokens, 256 or 512 experts, top 10");
+    const int64_t q_n8 = q_x != nullptr ? q_rows * q_cols / 8 : 0;
+    if (q_n8 > 0 && (q_cols % 256 != 0 || q_y == nullptr))
+        throw std::invalid_argument("resident_plan_top10: the q8_1 image takes rows of whole 256s");
+    auto* const qy = static_cast<uint8_t*>(q_y);
+    const unsigned long long* mir =
+        g_mirror_table != nullptr && in_mirror_table(res) ? g_mirror_table + (res - g_mirror_res) : nullptr;
+    int32_t* use =
+        g_mirror_usage != nullptr && in_mirror_table(res) ? g_mirror_usage + (res - g_mirror_res) : nullptr;
+    const ResidentPlanArgs a{ids, n_tok * 10, 10, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring, mir,
+                             use};
+    auto& q = Q(stream);
+    const auto e = n_expert == 512
+        ? (n_tok <= 4 ? launch_resident_plan_top10<128, 16>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
+                      : launch_resident_plan_top10<256, 16>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy))
+        : (n_tok <= 4 ? launch_resident_plan_top10<128, 8>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
+                      : launch_resident_plan_top10<256, 8>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy));
+    done(stream, e, "resident_plan_top10");
 }
 
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {

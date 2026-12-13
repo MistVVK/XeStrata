@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -211,11 +212,14 @@ bool native_moe_fuse_hits() {
     return on;
 }
 
-void native_moe_combine_multi_hits(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
-                                   const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
-                                   int n_tok, void* stream, const float* shared_gate) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || (shared_gate && !shared) || !hits || !dst || !count)
-        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens, hits");
+namespace {
+
+// native_moe_combine_multi_hits' launch.  kParts false: no `parts` rows are read, an entry is 0.0f + its hit row or
+// 0.0f (matching zero-filled parts bit for bit under -fno-fast-math).
+template <bool kParts>
+void combine_multi_hits(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
+                        const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k, int n_tok,
+                        void* stream, const float* shared_gate) {
     constexpr int WG = 256;
     const int cap = n_tok * (int) k;
     const size_t cols = (size_t) ((n_embd + WG - 1) / WG) * WG;
@@ -232,16 +236,30 @@ void native_moe_combine_multi_hits(const float* parts, const float* hits, const 
             sycl::group_barrier(it.get_group());
             const int64_t tk = int64_t(it.get_group(0)), col = int64_t(it.get_global_id(1));
             if (col >= n_embd) return;
-            const float* p = parts + tk * k * n_embd;
+            const float* p = kParts ? parts + tk * k * n_embd : nullptr;
             const float* hp = hits + tk * k * n_embd;
             const uint8_t* ht = &hit[(size_t) (tk * k)];
             output[tk * n_embd + col] = combine([&](int e) {
                 const int64_t o = int64_t(e) * n_embd + col;
-                return ht[e] ? p[o] + hp[o] : p[o];   // moe_hit_add's sum, then its product
+                if constexpr (kParts) return ht[e] ? p[o] + hp[o] : p[o];   // moe_hit_add's sum, then its product
+                else return ht[e] ? 0.0f + hp[o] : 0.0f;
             }, weights + tk * k, int(k), shared ? shared + tk * n_embd + col : nullptr,
                shared_gate ? shared_gate + tk : nullptr);
         });
     });
+}
+
+}  // namespace
+
+void native_moe_combine_multi_hits(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
+                                   const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                   int n_tok, void* stream, const float* shared_gate) {
+    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || (shared_gate && !shared) || !hits || !dst || !count)
+        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens, hits");
+    if (parts != nullptr)
+        combine_multi_hits<true>(parts, hits, dst, count, weights, shared, output, n_embd, k, n_tok, stream, shared_gate);
+    else
+        combine_multi_hits<false>(parts, hits, dst, count, weights, shared, output, n_embd, k, n_tok, stream, shared_gate);
 }
 
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
