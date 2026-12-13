@@ -1693,6 +1693,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 // indexer query on side 1, beside the K/V side; side 1 joins before the block scores, side 0 before
                 // attention (xq_ and mixed_ are not rewritten before then)
                 const bool qbr = br && qb;
+                // XeStrata-890M (XESTRATA_QSA_SKIP_IDENTITY, default on): while the window's last row selects every
+                // cell of the cache (n_kv <= width), every row's top-k is the identity and reads no score, so the
+                // indexer's query GEMV (and qsa_block_scores_rows) return immediately.
+                static const bool sel_skip = [] {
+                    const char* e = strata::env_get("QSA_SKIP_IDENTITY");
+                    return e == nullptr || std::strtol(e, nullptr, 10) != 0;
+                }();
+                const int32_t* sel_last = step_ + (ptrdiff_t) (te - 1) * kStepCount;
+                const int32_t* sel_all_a = sel_skip && qb && !batch_rec_ ? sel_last + kStepNKv : nullptr;
+                const int32_t* sel_all_b = sel_all_a != nullptr ? sel_last + kStepWidth : nullptr;
                 // q out of the q|gate rows, normed and rotated: one launch where the fused kernel applies, else the
                 // split copy and norm_rope (the batched rows only)
                 auto q_split_norm_rope = [&](strata::gpu::Stream on) -> bool {
@@ -1721,10 +1731,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         if (!fork(1)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
                         if (wiq->bf16_q8 != nullptr && (N % 128) == 0)
                             q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) wiq->bf16_q8,
-                                                    qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1]);
+                                                    qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1],
+                                                    sel_all_a, sel_all_b);
                         else
                             bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
-                                                      qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1]);
+                                                      qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1],
+                                                      sel_all_a, sel_all_b);
                         norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ,
                                      df_side_[1]);
                     }
@@ -1941,10 +1953,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     if (!qsa_below_bound_ && !wiq_done) {
                         if (wiq->bf16_q8 != nullptr && (N % 128) == 0)
                             q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) wiq->bf16_q8,
-                                                    qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs);
+                                                    qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs, sel_all_a,
+                                                    sel_all_b);
                         else
                             bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
-                                                      qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs);
+                                                      qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs, sel_all_a,
+                                                      sel_all_b);
                     }
                     bool q_prep_done = false;
                     if (st.kv_i4r != 0 && native_norm_rope_usable((int) HD, (int) s.n_rot) &&

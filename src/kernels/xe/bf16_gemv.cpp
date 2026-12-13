@@ -73,6 +73,9 @@ struct MmvfAux {
     const uint16_t* w = nullptr;
     float* y = nullptr;
     int64_t ldy = 0;
+    // bf16_gemv_fp32_mmvf_multi's skip_a / skip_b: the launch does nothing while *skip_a <= *skip_b
+    const int32_t* skip_a = nullptr;
+    const int32_t* skip_b = nullptr;
 };
 
 // W: uint16_t for BF16 weights, float for F32 ones (ggml-cuda's mmvf over a float2 pair, the same FMAs and sums).
@@ -84,6 +87,7 @@ sycl::event launch_mmvf(sycl::queue& q, const float* x, int64_t ldx, const W* w,
         sycl::local_accessor<float, 1> partials(sycl::range<1>(NT * 32), h);
         h.parallel_for(sycl::nd_range<1>((size_t) (n_out + (aux.w ? 1 : 0)) * BLOCK_SIZE, BLOCK_SIZE),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(BLOCK_SIZE), sycl::reqd_sub_group_size(WARP)]] {
+            if (aux.skip_a != nullptr && *aux.skip_a <= *aux.skip_b) return;   // the whole launch
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0);
             const size_t rowi = it.get_group(0);
@@ -158,6 +162,7 @@ sycl::event launch_mmvf_rows(sycl::queue& q, const float* x, int64_t ldx, const 
         sycl::local_accessor<float, 1> partials(sycl::range<1>((size_t) RPB * NT * 32), h);
         h.parallel_for(sycl::nd_range<1>((size_t) n_wgs * BLOCK_SIZE, BLOCK_SIZE),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(BLOCK_SIZE), sycl::reqd_sub_group_size(WARP)]] {
+            if (aux.skip_a != nullptr && *aux.skip_a <= *aux.skip_b) return;   // the whole launch
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0);
             const int64_t g_id = (int64_t) it.get_group(0);
@@ -556,6 +561,7 @@ struct MmvfMultiVecKernel {
                 (void) it;
                 return;
             } else {
+            if (aux.skip_a != nullptr && *aux.skip_a <= *aux.skip_b) return;
             const sycl::sub_group sg = it.get_sub_group();
             const int64_t sg_id = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
             const int64_t row0 = sg_id * R;
@@ -683,6 +689,7 @@ struct MmvfMultiVecSlmKernel {
                     (void) it;
                     return;
                 } else {
+                if (aux.skip_a != nullptr && *aux.skip_a <= *aux.skip_b) return;
                 const sycl::sub_group sg = it.get_sub_group();
                 const int tid = (int) it.get_local_id(0);
                 const int lane = (int) sg.get_local_linear_id();
@@ -1125,7 +1132,9 @@ bool mmvf_mma_eligible(const sycl::device& d, const float* x, int64_t ldx, const
     static const int mode = strata::env_auto("MMVF_MMA");
     if (mode == 0) return false;
     // Exclude small / router shapes (n_out < 512 or fused aux row) to keep strict FP32 x precision on routing.
-    if (aux.w != nullptr || n_tok < 4 || n_tok > 8 || n_out < 512 || (n_in & 31) != 0 || (ldx & 3) != 0) return false;
+    if (aux.w != nullptr || aux.skip_a != nullptr || n_tok < 4 || n_tok > 8 || n_out < 512 || (n_in & 31) != 0 ||
+        (ldx & 3) != 0)
+        return false;
     if ((reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w) & 15u) != 0) return false;
     const int p = detect_mmvf_bf16_path(d);
     if (p < 0) return false;
@@ -1494,6 +1503,7 @@ void multi_dispatch_form(sycl::queue& q, const float* x, int64_t ldx, const uint
     }
     const bool rows = (form == kMultiRows4 && n_out >= 64);
     switch (n_tok) {
+        case 1: dispatch_mmvf<1, true>(q, x, ldx, w, y, ldy, n_in, n_out, 1, false, aux); break;
         case 2: dispatch_mmvf<2, true>(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, rows, aux); break;
         case 3: dispatch_mmvf<3, true>(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, rows, aux); break;
         case 4: dispatch_mmvf<4, true>(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, rows, aux); break;
@@ -1508,21 +1518,25 @@ void multi_dispatch_form(sycl::queue& q, const float* x, int64_t ldx, const uint
 }  // namespace
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
-                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
-    if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+                               int64_t n_in, int64_t n_out, int n_tok, void* stream, const int32_t* skip_a,
+                               const int32_t* skip_b) {
+    const bool skip = skip_a != nullptr && skip_b != nullptr;
+    if (n_tok == 1 && ldy >= n_out && !skip) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok > kVerifyNarrowT && n_tok <= kWindowMaxT) {   // a wide window: its first 8 rows and the rest (wide
         // instances took VRAM from every run's start; each row's sums are its own either way)
-        bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, kVerifyNarrowT, stream);
+        bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, kVerifyNarrowT, stream, skip_a, skip_b);
         bf16_gemv_fp32_mmvf_multi(x + kVerifyNarrowT * ldx, ldx, w, y + kVerifyNarrowT * ldy, ldy, n_in, n_out,
-                                  n_tok - kVerifyNarrowT, stream);
+                                  n_tok - kVerifyNarrowT, stream, skip_a, skip_b);
         return;
     }
     if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
     auto& q = queue_for(stream);
-    const uint8_t form = multi_form_of(q, n_in, n_out, n_tok);
-    multi_dispatch_form(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, form);
+    MmvfAux aux;
+    if (skip) { aux.skip_a = skip_a; aux.skip_b = skip_b; }
+    const uint8_t form = n_tok >= 2 ? multi_form_of(q, n_in, n_out, n_tok) : uint8_t{0};
+    multi_dispatch_form(q, x, ldx, w, y, ldy, n_in, n_out, n_tok, form, aux);
     if (!stream) core::Runtime::get().finish(q);
 }
 

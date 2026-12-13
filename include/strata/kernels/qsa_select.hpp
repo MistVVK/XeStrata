@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/kernels/qsa_select.hpp - plan v0.3 P5/P7: the QSA indexer's block scores and top-k selection,
@@ -73,6 +74,7 @@ void qsa_block_scores_q8(const int8_t* pooled_q8, const float* pooled_s, const i
 /// The same scores for a verify window's rows (consecutive positions of one sequence, so their n_bid rise): one
 /// sub-group a block reads its key once for every row, and the four heads' lane sums reduce with the same pairings as
 /// qsa_block_scores' (the bits are its own, upstream 5b6c9398's STRATA_QSA_ROWS).  For a graph: the grid is max_blocks.
+/// Nothing is written while the last row's selection is every cell (n_kv <= width): qsa_block_topk then reads no score.
 void qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                            int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 /// The same with each row's own indexer keys (a batch window: a slot's pooled blocks and dead key; upstream

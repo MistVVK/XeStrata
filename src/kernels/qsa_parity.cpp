@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/qsa_parity.cpp - P2.S2's test for the QSA cache, indexer, selection and attention.
@@ -1989,6 +1990,51 @@ int main(int argc, char** argv) try {
                         "row0 cos " + std::to_string(row0c[0]) + ", " + std::to_string(moved) + " dims moved");
             }
         }
+    }
+    // ---- 10. qsa_block_scores_rows identity skip: writes nothing while the last row selects every cell (n_kv <= width).
+    {
+        constexpr int64_t NQ = 4, MB = 16;
+        const int64_t R = S.idx_block, H = S.idx_n_head, D = S.idx_dim;
+        std::mt19937 srng(2052);  // NOLINT(bugprone-random-generator-seed): reproducible fixtures.
+        std::normal_distribution<float> g(0.0f, 1.0f);
+        std::vector<float> pooled((size_t) (MB * D)), dead((size_t) D), q((size_t) (NQ * H * D));
+        for (float& v : pooled) v = g(srng);
+        for (float& v : dead) v = g(srng);
+        for (float& v : q) v = g(srng);
+        std::vector<int32_t> steps((size_t) (NQ * strata::kernels::kStepCount), 0);
+        for (int64_t qi = 0; qi < NQ; ++qi) {
+            const int64_t n_kv = 20 + qi;
+            steps[(size_t) qi * strata::kernels::kStepCount + strata::kernels::kStepPos] = (int32_t) (n_kv - 1);
+            steps[(size_t) qi * strata::kernels::kStepCount + strata::kernels::kStepNKv] = (int32_t) n_kv;
+            steps[(size_t) qi * strata::kernels::kStepCount + strata::kernels::kStepNBid] = (int32_t) (n_kv / R);
+            steps[(size_t) qi * strata::kernels::kStepCount + strata::kernels::kStepWidth] = (int32_t) (n_kv - 1);
+        }
+        Dev<float> d_pooled, d_dead, d_q, d_ref, d_rows, d_skip;
+        Dev<int32_t> d_steps, d_all;
+        d_pooled.put(pooled);
+        d_dead.put(dead);
+        d_q.put(q);
+        d_steps.put(steps);
+        const std::vector<float> mark((size_t) (NQ * MB), -777.0f);
+        d_ref.put(mark);
+        d_rows.put(mark);
+        strata::kernels::qsa_block_scores(d_pooled.p, d_dead.p, d_q.p, d_steps.p, NQ, MB, S, d_ref.p, cs_idx);
+        strata::kernels::qsa_block_scores_rows(d_pooled.p, d_dead.p, d_q.p, d_steps.p, NQ, MB, S, d_rows.p, cs_idx);
+        check(strata::gpu::stream_sync(cs_idx), "sync");
+        const auto got_ref = d_ref.get((size_t) (NQ * MB));
+        const auto got_rows = d_rows.get((size_t) (NQ * MB));
+        require("  qsa_block_scores_rows matches qsa_block_scores when n_kv > width",
+                std::memcmp(got_ref.data(), got_rows.data(), got_ref.size() * sizeof(float)) == 0, "scores differ");
+        for (int64_t qi = 0; qi < NQ; ++qi)
+            steps[(size_t) qi * strata::kernels::kStepCount + strata::kernels::kStepWidth] =
+                steps[(size_t) qi * strata::kernels::kStepCount + strata::kernels::kStepNKv];
+        d_all.put(steps);
+        d_skip.put(mark);
+        strata::kernels::qsa_block_scores_rows(d_pooled.p, d_dead.p, d_q.p, d_all.p, NQ, MB, S, d_skip.p, cs_idx);
+        check(strata::gpu::stream_sync(cs_idx), "sync");
+        const auto got_skip = d_skip.get((size_t) (NQ * MB));
+        require("  qsa_block_scores_rows skips writes when n_kv <= width",
+                std::memcmp(got_skip.data(), mark.data(), mark.size() * sizeof(float)) == 0, "skipped launch wrote");
     }
     strata::gpu::stream_destroy(cs_idx);
 

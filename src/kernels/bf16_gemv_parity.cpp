@@ -289,6 +289,66 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- 5. bf16_gemv_fp32_mmvf_multi runtime skip contract (skip_a / skip_b) over 1..8 rows.
+    for (const Shape& s : {shapes[1], shapes[2]}) {
+        std::mt19937 rng(2051);  // NOLINT(bugprone-random-generator-seed): reproducible fixtures.
+        std::normal_distribution<float> g(0.0f, 1.0f);
+        const int max_rows = 8;
+        std::vector<float> fx((size_t) (max_rows * s.n_in));
+        std::vector<uint16_t> w((size_t) (s.n_in * s.n_out));
+        for (auto& v : fx) v = g(rng);
+        for (auto& v : w) v = bf16_from_f32(g(rng) * 0.05f);
+        strata::parity::Device dev;
+        float* d_x = dev.upload(fx);
+        uint16_t* d_w = dev.upload(w);
+        float* d_y = dev.alloc<float>((size_t) (max_rows * s.n_out));
+        int32_t* d_flag = dev.alloc<int32_t>(2);
+        int shape_bad = 0;
+        double worst = 0.0;
+        for (int n = 1; n <= max_rows; ++n) {
+            const size_t count = (size_t) (n * s.n_out);
+            std::vector<float> got(count), want(count);
+            strata::kernels::bf16_gemv_fp32_mmvf_multi(d_x, s.n_in, d_w, d_y, s.n_out, s.n_in, s.n_out, n, nullptr);
+            strata::parity::copy_out(got.data(), d_y, count);
+            for (int t = 0; t < n; ++t) {
+                for (long long o = 0; o < s.n_out; ++o) {
+                    double sum = 0.0;
+                    for (long long i = 0; i < s.n_in; ++i)
+                        sum += (double) strata::kernels::f32_from_bf16(w[(size_t) (o * s.n_in + i)]) *
+                               (double) fx[(size_t) (t * s.n_in + i)];
+                    want[(size_t) (t * s.n_out + o)] = (float) sum;
+                }
+            }
+            worst = std::max(worst, rel_l1(want, got));
+            const std::vector<float> mark(count, -12345.0f);
+            const int32_t taken[2] = {5, 5}, not_taken[2] = {6, 5};
+            std::vector<float> kept(count), ran(count);
+            strata::parity::copy_in(d_y, mark.data(), count);
+            strata::parity::copy_in(d_flag, taken, 2);
+            strata::kernels::bf16_gemv_fp32_mmvf_multi(d_x, s.n_in, d_w, d_y, s.n_out, s.n_in, s.n_out, n, nullptr,
+                                                       d_flag, d_flag + 1);
+            strata::parity::copy_out(kept.data(), d_y, count);
+            strata::parity::copy_in(d_flag, not_taken, 2);
+            strata::kernels::bf16_gemv_fp32_mmvf_multi(d_x, s.n_in, d_w, d_y, s.n_out, s.n_in, s.n_out, n, nullptr,
+                                                       d_flag, d_flag + 1);
+            strata::parity::copy_out(ran.data(), d_y, count);
+            if (std::memcmp(kept.data(), mark.data(), count * sizeof(float)) != 0) {
+                std::printf("    *** %d rows: the skipped launch wrote ***\n", n);
+                ++shape_bad;
+            }
+            if (n >= 2 && std::memcmp(ran.data(), got.data(), count * sizeof(float)) != 0) {
+                std::printf("    *** %d rows: the launch with skip pointers differs ***\n", n);
+                ++shape_bad;
+            } else if (n == 1 && !(rel_l1(want, ran) <= 1e-5)) {
+                std::printf("    *** 1 row: skip-enabled launch over 1e-5 ***\n");
+                ++shape_bad;
+            }
+        }
+        std::printf("  %-34s rows 1..8 %.2e, skip %s\n", s.what, worst, shape_bad ? "*** NO ***" : "yes");
+        if (!(worst <= 1e-5)) { std::printf("    *** over 1e-5 ***\n"); ++shape_bad; }
+        bad += shape_bad;
+    }
+
     std::printf("\nbf16_gemv: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("bf16_gemv_parity OK\n");
