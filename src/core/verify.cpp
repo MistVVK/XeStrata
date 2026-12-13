@@ -3313,8 +3313,9 @@ bool Verifier::prepare_resident_graphs(int max_t, int64_t pos0, std::string& err
     if (!capture_commit(err)) return false;
     if (defer_ok() && !capture_commit(err, true)) return false;
     const int hi = std::clamp(max_t, 1, max_t_);
-    // Capture anchor sizes first (T=1, T=hi, T=(hi+1)/2) so tight-VRAM GPUs hold the most valuable speculative
-    // window sizes before hitting the headroom guard and avoid mid-decode eviction thrashing.
+    // Capture anchor sizes first (T=1, T=6 when hi>=6, T=(hi+1)/2, T=hi) so tight-VRAM GPUs retain the
+    // high-throughput mid-block speculative widths (T=4..6) before hitting the headroom guard instead of snapping
+    // every decode round up to T=8.
     int order[strata::kernels::kWindowMaxT] = {};
     int n_ord = 0;
     auto push_t = [&](int t) {
@@ -3324,8 +3325,9 @@ bool Verifier::prepare_resident_graphs(int max_t, int64_t pos0, std::string& err
         order[n_ord++] = t;
     };
     push_t(1);
-    push_t(hi);
+    if (hi >= 6) push_t(6);
     push_t((hi + 1) / 2);
+    push_t(hi);
     for (int t = hi - 1; t >= 2; --t) push_t(t);
     for (int idx = 0; idx < n_ord; ++idx) {
         const int T = order[idx];
@@ -4002,29 +4004,23 @@ bool Verifier::prepare_tree_graphs(int cap, int64_t pos0, std::string& err) {
     const int trunk_d = cap - 3;   // trunk_n = cap - 2, branch_len = 2 -> total M = cap
     int32_t dummy_trunk[strata::kernels::kWindowMaxT] = {};
     int32_t dummy_br[2] = {1000, 1001};
-    for (int i = 0; i < trunk_d; ++i) dummy_trunk[i] = i + 1;
+    int32_t dummy_br2[1] = {1002};
+    for (int i = 0; i < cap; ++i) dummy_trunk[i] = i + 1;
     int captured = 0;
     const size_t min_tree_free = std::max<size_t>(graph_bytes_max_ / 2 * 3, (size_t) 128 << 20) + ((size_t) 128 << 20);
-    for (int sp = 0; sp < 4 && sp < trunk_d && tree_exec_.size() < 16; ++sp) {
+    auto try_capture_topo = [&](const strata::spec::SpecTree& tr) {
+        if (tr.n_nodes != cap || tree_exec_.size() >= 16) return;
         size_t free_b = 0, total_b = 0;
-        if (strata::gpu::mem_info(&free_b, &total_b) && free_b < min_tree_free) break;
-        strata::spec::SpecTree tr;
-        tr.reset(0);
-        tr.add_trunk(dummy_trunk, trunk_d);
-        tr.add_branch_chain(sp, dummy_br, 2, cap, cap);
-        if (tr.n_nodes != cap) continue;
-        bool exists = false;
+        if (strata::gpu::mem_info(&free_b, &total_b) && free_b < min_tree_free) return;
         for (const auto& e : tree_exec_) {
             if (e.M == cap && e.use_tw == use_tw_ && e.below == qsa_below_bound_ &&
                 std::memcmp(e.parent, tr.parent, (size_t) cap * sizeof(int16_t)) == 0) {
-                exists = true;
-                break;
+                return;
             }
         }
-        if (exists) continue;
         tree_cur_ = &tr;
         tree_pos0_ = -1;
-        if (!strata::gpu::begin_capture(cs_)) continue;
+        if (!strata::gpu::begin_capture(cs_)) return;
         std::string rerr;
         bool cap_ok = false;
         try {
@@ -4044,6 +4040,31 @@ bool Verifier::prepare_tree_graphs(int cap, int64_t pos0, std::string& err) {
             ++captured;
         } else if (!cap_ok) {
             strata::gpu::abandon_capture(cs_);
+        }
+    };
+    for (int sp = 0; sp < 4 && sp < trunk_d; ++sp) {
+        strata::spec::SpecTree tr;
+        tr.reset(0);
+        tr.add_trunk(dummy_trunk, trunk_d);
+        tr.add_branch_chain(sp, dummy_br, 2, cap, cap);
+        try_capture_topo(tr);
+    }
+    if (cap >= 6) {
+        strata::spec::SpecTree tr;
+        tr.reset(0);
+        tr.add_trunk(dummy_trunk, cap - 3);
+        tr.add_branch_chain(0, dummy_br, 1, cap, cap);
+        tr.add_branch_chain(1, dummy_br2, 1, cap, cap);
+        try_capture_topo(tr);
+    }
+    if (cap >= 7) {
+        for (int sp : {0, 1}) {
+            strata::spec::SpecTree tr;
+            tr.reset(0);
+            tr.add_trunk(dummy_trunk, cap - 4);
+            tr.add_branch_chain(sp, dummy_br, 2, cap, cap);
+            tr.add_branch_chain(1 - sp, dummy_br2, 1, cap, cap);
+            try_capture_topo(tr);
         }
     }
     if (captured > 0) (void) strata::gpu::stream_sync(cs_);

@@ -1712,10 +1712,10 @@ bool df2_tree_enabled() {
 double df2_tree_margin() {
     static const double m = [] {
         const char* v = strata::env_get("DF2_TREE_MARGIN");
-        if (v == nullptr || v[0] == '\0') return 0.03;
+        if (v == nullptr || v[0] == '\0') return 0.01;
         char* end = nullptr;
         const double parsed = std::strtod(v, &end);
-        return (end != v && std::isfinite(parsed) && parsed >= 0.0) ? parsed : 0.03;
+        return (end != v && std::isfinite(parsed) && parsed >= 0.0) ? parsed : 0.01;
     }();
     return m;
 }
@@ -1794,32 +1794,96 @@ bool build_df2_branch_tree(strata::spec::SpecTree& tree, int32_t frontier, const
     };
     const int lin_d = std::clamp(linear_T - 1, 0, n_avail);
     const double e_lin = trunk_ev(lin_d);
-    double prefix_p = 1.0;
-    for (int i = 0; i < sp; ++i) prefix_p *= std::clamp((double) dprob[i], 0.0, 1.0);
-
-    const int bl_want = std::min(df2_tree_blen_override(), alt.len);
-    const double margin = df2_tree_margin();
-    const int bl_room = std::min(bl_want, room_depth - sp);
-    if (bl_room < 1) return false;
-    const int trunk_n = std::min(n_avail + 1, cap - bl_room);
-    const int trunk_d = trunk_n - 1;
-    if (trunk_d <= sp) return false;
-    const double e_tr = trunk_ev(trunk_d);
-    double e_br = 0.0, bp = prefix_p;
-    for (int k = 0; k < bl_room; ++k) {
-        if (alt.tok[k] < 0) break;
-        bp *= std::clamp((double) alt.prob[k], 0.0, 1.0);
-        e_br += bp;
-    }
-    // Weight any truncated tail drafts conservatively (1.35x) so high-acceptance models keep full linear runs unless
-    // the 2nd-choice branch clearly outweighs both truncated tail and measured tree verify overhead.
-    const double trunc_loss = std::max(0.0, e_lin - e_tr);
     const double exp_lin_tok = 1.0 + e_lin;
-    const double exp_tree_tok = 1.0 + e_lin - 1.35 * trunc_loss + e_br;
-    const double req_ratio = gate.cost_ratio(linear_T, trunk_n + bl_room) + margin;
-    if (exp_tree_tok <= exp_lin_tok * req_ratio) return false;
-    tree.add_trunk(drafts, trunk_d);
-    tree.add_branch_chain(sp, alt.tok, bl_room, cap, room_depth);
+    const double margin = df2_tree_margin();
+    double prefix_p[5] = {1.0, 1.0, 1.0, 1.0, 1.0};
+    for (int i = 0; i < 4 && i < n_avail; ++i) {
+        prefix_p[i + 1] = prefix_p[i] * std::clamp((double) dprob[i], 0.0, 1.0);
+    }
+
+    // Evaluate a compact fixed set of M == cap topologies (<= 7 cached graphs) and pick the highest EV/cost ratio:
+    //   0: single-branch chain at sp (bl_room = min(bl_want, alt.len))
+    //   1: dual 1-step branches at pos 0 and pos 1 (M = cap, trunk = cap - 2)
+    //   2: dual 2+1 branches at sp in {0, 1} (len 2) + pos (1 - sp) (len 1), M = cap, trunk = cap - 3
+    enum class CandKind { None, Single, Dual11, Dual21 };
+    CandKind best_kind = CandKind::None;
+    double best_gain = 0.0;
+    int best_trunk_d = 0;
+    int best_bl = 0;
+
+    auto consider = [&](CandKind kind, int trunk_n, int bl, double e_br, int total_m) {
+        const int trunk_d = trunk_n - 1;
+        if (trunk_d < 1 || total_m > cap) return;
+        const double e_tr = trunk_ev(trunk_d);
+        const double trunc_loss = std::max(0.0, e_lin - e_tr);
+        const double exp_tree_tok = 1.0 + e_lin - 1.10 * trunc_loss + e_br;
+        const double req_ratio = gate.cost_ratio(linear_T, total_m) + margin;
+        const double ratio = exp_tree_tok / std::max(1e-6, exp_lin_tok * req_ratio);
+        if (ratio > 1.0 && ratio > best_gain) {
+            best_gain = ratio;
+            best_kind = kind;
+            best_trunk_d = trunk_d;
+            best_bl = bl;
+        }
+    };
+
+    // Candidate 0: single-branch chain at sp
+    constexpr int kMaxAltTok = static_cast<int>(sizeof(alt.tok) / sizeof(alt.tok[0]));
+    const int bl_want = std::min(std::min(df2_tree_blen_override(), alt.len), kMaxAltTok);
+    const int bl_room = std::min(bl_want, room_depth - sp);
+    if (bl_room >= 1) {
+        const int trunk_n = std::min(n_avail + 1, cap - bl_room);
+        if (trunk_n - 1 > sp) {
+            double e_br = 0.0, bp = prefix_p[sp];
+            for (int k = 0; k < bl_room && k < kMaxAltTok; ++k) {
+                if (alt.tok[k] < 0) break;
+                bp *= std::clamp((double) alt.prob[k], 0.0, 1.0);
+                e_br += bp;
+            }
+            consider(CandKind::Single, trunk_n, bl_room, e_br, trunk_n + bl_room);
+        }
+    }
+
+    // Dual-branch candidates cover the two highest-miss positions (pos 0 and pos 1) in one narrow M == cap verify.
+    const bool have_dual01 = cap >= 6 && n_avail >= 2 && room_depth >= 2 &&
+                             alt.pos_alt[0] >= 0 && alt.pos_alt[0] != drafts[0] &&
+                             alt.pos_alt[1] >= 0 && alt.pos_alt[1] != drafts[1];
+    if (have_dual01) {
+        const double p0_alt = std::clamp((double) alt.pos_alt_p[0], 0.0, 1.0);
+        const double p1_alt = prefix_p[1] * std::clamp((double) alt.pos_alt_p[1], 0.0, 1.0);
+        // Candidate 1: Dual 1+1 (trunk = cap - 2, br(0, 1) + br(1, 1))
+        const int tn11 = std::min(n_avail + 1, cap - 2);
+        if (tn11 >= 3) {
+            consider(CandKind::Dual11, tn11, 2, p0_alt + p1_alt, tn11 + 2);
+        }
+        // Candidate 2: Dual 2+1 when sp is 0 or 1 and 2-step chain is available (trunk = cap - 3)
+        if (cap >= 7 && (sp == 0 || sp == 1) && alt.len >= 2 && room_depth >= sp + 2 && alt.tok[1] >= 0) {
+            const int tn21 = std::min(n_avail + 1, cap - 3);
+            if (tn21 >= 3) {
+                const int sp2 = 1 - sp;
+                const double e_primary = prefix_p[sp] * std::clamp((double) alt.prob[0], 0.0, 1.0) *
+                                         (1.0 + std::clamp((double) alt.prob[1], 0.0, 1.0));
+                const double e_second = prefix_p[sp2] * std::clamp((double) alt.pos_alt_p[sp2], 0.0, 1.0);
+                consider(CandKind::Dual21, tn21, 3, e_primary + e_second, tn21 + 3);
+            }
+        }
+    }
+
+    if (best_kind == CandKind::None) return false;
+    tree.add_trunk(drafts, best_trunk_d);
+    if (best_kind == CandKind::Single) {
+        tree.add_branch_chain(sp, alt.tok, best_bl, cap, room_depth);
+    } else if (best_kind == CandKind::Dual11) {
+        const int32_t b0 = alt.pos_alt[0];
+        const int32_t b1 = alt.pos_alt[1];
+        tree.add_branch_chain(0, &b0, 1, cap, room_depth);
+        tree.add_branch_chain(1, &b1, 1, cap, room_depth);
+    } else if (best_kind == CandKind::Dual21) {
+        const int sp2 = 1 - sp;
+        const int32_t b2 = alt.pos_alt[sp2];
+        tree.add_branch_chain(sp, alt.tok, 2, cap, room_depth);
+        tree.add_branch_chain(sp2, &b2, 1, cap, room_depth);
+    }
     return tree.has_branches();
 }
 
