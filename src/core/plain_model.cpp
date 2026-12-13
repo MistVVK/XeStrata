@@ -5398,6 +5398,7 @@ bool PlainModel::fill_tier(const std::vector<std::pair<int64_t, int32_t>>& want,
 bool PlainModel::preflight_helpers(const std::vector<int>& exclude_devs, std::string& err) {
     helper_dev_.fill(-1);
     helper_fit_.fill(false);
+    helper_is_auto_ = false;
     if (opt_.expert_cache_remote_placement != "stripe" && opt_.expert_cache_remote_placement != "layer") {
         err = "plain model: --expert-cache-remote-placement takes stripe or layer";
         return false;
@@ -5409,21 +5410,31 @@ bool PlainModel::preflight_helpers(const std::vector<int>& exclude_devs, std::st
             err.insert(0, "plain model: ");
             return false;
         }
+        helper_is_auto_ = is_auto;
         if (rdevs.empty() && is_auto) {
-            std::fprintf(stderr, "xestrata plain: --remote-device auto: no secondary discrete GPU available\n");
+            std::fprintf(stderr, "xestrata plain: --remote-device auto: no secondary GPU available\n");
             return true;
         }
-        for (size_t r = 0; r < rdevs.size() && r < 3; ++r) {
+        size_t out_r = 0;
+        for (size_t r = 0; r < rdevs.size() && out_r < 3; ++r) {
             double free_gib = 0;
             if (!RemoteExperts::preflight(rdevs[r], free_gib, err)) {
+                if (is_auto && device_info(rdevs[r]).integrated) {
+                    std::fprintf(stderr,
+                                 "xestrata plain: skipping integrated helper GPU %d (%s); using CPU\n",
+                                 rdevs[r], err.c_str());
+                    err.clear();
+                    continue;
+                }
                 err.insert(0, "plain model: --remote-device GPU " + std::to_string(rdevs[r]) + ": ");
                 return false;
             }
-            helper_dev_[r] = rdevs[r];
-            helper_fit_[r] = opt_.expert_cache_remote[r] <= 0;
+            helper_dev_[out_r] = rdevs[r];
+            helper_fit_[out_r] = opt_.expert_cache_remote[out_r] <= 0;
             std::fprintf(stderr, "xestrata plain: helper GPU %d (%s), %.2f GiB free before the experts' RAM copy%s\n",
                          rdevs[r], strata::gpu::device_name(rdevs[r]).c_str(), free_gib,
-                         helper_fit_[r] ? " (auto-fit)" : "");
+                         helper_fit_[out_r] ? " (auto-fit)" : "");
+            ++out_r;
         }
         return true;
     }
@@ -5475,9 +5486,42 @@ bool PlainModel::open_helpers(std::string& err) {
                   " experts: no unclaimed experts remain";
             return false;
         }
+        const bool is_igpu = device_info(helper_dev_[(size_t) r]).integrated;
+        if (is_igpu && helper_is_auto_) {
+            const auto igpu_mode = remote_igpu_mode();
+            if (igpu_mode == RemoteIgpuMode::Auto && pool_ != nullptr) {
+                RemoteIgpuProbe probe;
+                std::string perr;
+                (void) RemoteExperts::probe_igpu_vs_cpu(helper_dev_[(size_t) r], L, E, by[(size_t) r], cache_, *src_,
+                                                        claimed, *pool_, probe, perr);
+                if (!probe.ok || !probe.adopt) {
+                    std::fprintf(stderr,
+                                 "xestrata plain: helper GPU %d (%s) iGPU probe (%d experts): %s -> keeping experts on "
+                                 "CPU (XESTRATA_REMOTE_IGPU=1 forces iGPU)\n",
+                                 helper_dev_[(size_t) r], strata::gpu::device_name(helper_dev_[(size_t) r]).c_str(),
+                                 probe.sample_experts, probe.note.empty() ? perr.c_str() : probe.note.c_str());
+                    continue;
+                }
+                std::fprintf(stderr,
+                             "xestrata plain: helper GPU %d (%s) iGPU probe (%d experts): %s -> adopting iGPU helper "
+                             "(XESTRATA_REMOTE_IGPU=0 disables)\n",
+                             helper_dev_[(size_t) r], strata::gpu::device_name(helper_dev_[(size_t) r]).c_str(),
+                             probe.sample_experts, probe.note.c_str());
+            } else if (igpu_mode == RemoteIgpuMode::Force) {
+                std::fprintf(stderr,
+                             "xestrata plain: helper GPU %d (%s) integrated helper forced by XESTRATA_REMOTE_IGPU=1\n",
+                             helper_dev_[(size_t) r], strata::gpu::device_name(helper_dev_[(size_t) r]).c_str());
+            }
+        }
         auto h = std::make_unique<RemoteExperts>();
         if (!h->open(helper_dev_[(size_t) r], caps[(size_t) r], L, E, by[(size_t) r], cache_, *src_, claimed, err,
                      helper_fit_[(size_t) r])) {
+            if (is_igpu && helper_is_auto_) {
+                std::fprintf(stderr, "xestrata plain: integrated helper GPU %d skipped (%s); using CPU\n",
+                             helper_dev_[(size_t) r], err.c_str());
+                err.clear();
+                continue;
+            }
             err.insert(0, "plain model: ");
             return false;
         }

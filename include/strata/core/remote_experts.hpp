@@ -16,7 +16,36 @@
 #include <utility>
 #include <vector>
 
+namespace strata::kernels::cpu {
+class ExpertPool;
+}
+
 namespace strata::core {
+
+/// Policy for including integrated GPUs (UMA) as `--remote-device auto` expert helpers (`XESTRATA_REMOTE_IGPU`).
+enum class RemoteIgpuMode {
+    Auto,   ///< default: include iGPU candidates and benchmark them against the CPU pool before adopting
+    Off,    ///< exclude integrated GPUs from `--remote-device auto`
+    Force,  ///< include integrated GPUs and adopt without requiring a probe win
+};
+
+/// Read `XESTRATA_REMOTE_IGPU` (`auto` | `0`/`off` | `1`/`on`/`force`).
+RemoteIgpuMode remote_igpu_mode();
+
+/// Result of benchmarking a candidate integrated GPU helper against the CPU `ExpertPool` on a small sample of
+/// unclaimed experts (including simultaneous CPU+iGPU execution to capture UMA memory-bandwidth contention).
+struct RemoteIgpuProbe {
+    bool ok = false;
+    bool adopt = false;
+    double cpu_ms = 0.0;
+    double igpu_ms = 0.0;
+    double both_ms = 0.0;
+    int sample_experts = 0;
+    std::string note;
+};
+
+/// Adopt an iGPU helper when either iGPU alone or simultaneous CPU+iGPU execution beats CPU alone by at least 5%.
+bool remote_igpu_probe_adopt(double cpu_ms, double igpu_ms, double both_ms);
 
 /// The pairs several helpers fill from (--expert-cache-device1..3): `profile` first, then every other (layer, expert)
 /// expert by expert, each layer in turn, so that the tail spreads over the layers instead of piling on layer zero (the
@@ -38,7 +67,8 @@ bool remote_fp16_auto_choose(double link_gbs);
 
 /// Parse `--remote-device D[,D2..]|auto`: resolves engine device ordinals (1..N-1) or PCI bus addresses into up to 3
 /// helper GPU indices, excluding GPU 0 and any device in `exclude_devs` (such as layer-split stages).  `"auto"` selects
-/// all remaining non-integrated GPUs in runtime order (empty if none are available).
+/// remaining discrete GPUs first, followed by integrated GPUs unless `XESTRATA_REMOTE_IGPU=0` (evaluated at startup via
+/// `RemoteExperts::probe_igpu_vs_cpu`).
 bool parse_remote_devices(const std::string& spec, const std::vector<int>& exclude_devs,
                           std::vector<int>& out, bool& is_auto, std::string& err);
 
@@ -58,6 +88,14 @@ public:
     /// Initialise the device before the host expert arena registers
     /// tens of GiB of portable mapped memory with CUDA.
     static bool preflight(int device, double& free_gib, std::string& err);
+    /// Measure a small sample of unclaimed experts (up to 8 on one layer) on `pool` (CPU alone), on `device` alone,
+    /// and on both concurrently (capturing UMA DRAM contention) before committing a large cache on an integrated GPU.
+    /// Returns false only on invalid arguments; probe failures set `out.ok = false, out.adopt = false` with `out.note`.
+    static bool probe_igpu_vs_cpu(int device, int64_t layers, int64_t experts,
+                                  const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                                  const ExpertCache& primary, ExpertSource& source,
+                                  const std::vector<uint8_t>& claimed, strata::kernels::cpu::ExpertPool& pool,
+                                  RemoteIgpuProbe& out, std::string& err);
     /// `fit`: up to `slots` as far as the device's free memory takes them (HELPER on, after an image job that kept
     /// part of the card), instead of refusing when they do not all fit.
     bool open(int device, int slots, int64_t layers, int64_t experts,

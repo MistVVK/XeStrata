@@ -15,6 +15,7 @@
 #include "strata/core/runtime.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -29,11 +30,14 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <immintrin.h>
+#include <limits>
+#include <memory>
 
 namespace strata::core {
 namespace {
@@ -54,7 +58,41 @@ struct RemoteMeta {
 std::string failed(int device, const char* what) {
     return "GPU" + std::to_string(device) + " experts: " + what + ": " + gpu::last_error();
 }
+
+// Cap an integrated GPU's expert-tier allocation to half of the remaining system RAM above the headroom (at least
+// 4 GiB or the user's --ram-reserve-mib), so copying experts into UMA never triggers swap or OOM beside the CPU tier.
+size_t igpu_uma_budget_bytes(size_t gpu_free_bytes) {
+    detail::HostMemory hm;
+    if (!detail::host_available_memory(hm)) return gpu_free_bytes;
+    const uint64_t headroom = detail::ram_headroom(4ull << 30);
+    const uint64_t budget = hm.available > headroom ? (hm.available - headroom) / 2 : 0;
+    return (size_t) std::min<uint64_t>((uint64_t) gpu_free_bytes, budget);
+}
+
+double median_of(std::vector<double>& v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
 }  // namespace
+
+RemoteIgpuMode remote_igpu_mode() {
+    const char* raw = strata::env_get("REMOTE_IGPU");
+    if (raw == nullptr || raw[0] == '\0') return RemoteIgpuMode::Auto;
+    std::string s = raw;
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "0" || s == "off" || s == "false" || s == "no") return RemoteIgpuMode::Off;
+    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "force") return RemoteIgpuMode::Force;
+    return RemoteIgpuMode::Auto;
+}
+
+bool remote_igpu_probe_adopt(double cpu_ms, double igpu_ms, double both_ms) {
+    if (!(cpu_ms > 0.0) || !std::isfinite(cpu_ms)) return false;
+    double best = std::numeric_limits<double>::infinity();
+    if (igpu_ms > 0.0 && std::isfinite(igpu_ms)) best = std::min(best, igpu_ms);
+    if (both_ms > 0.0 && std::isfinite(both_ms)) best = std::min(best, both_ms);
+    return std::isfinite(best) && best <= cpu_ms * 0.95;
+}
 
 bool remote_fp16_auto_choose(double link_gbs) {
     return link_gbs > 0.0 && link_gbs < 12.0;
@@ -73,10 +111,18 @@ bool parse_remote_devices(const std::string& spec, const std::vector<int>& exclu
     };
     if (spec == "auto") {
         is_auto = true;
+        // Prefer discrete helper GPUs first; integrated GPUs follow when enabled (measured at open time).
         for (int d = 1; d < n_dev && out.size() < 3; ++d) {
             if (is_excluded(d)) continue;
             if (device_info(d).integrated) continue;
             out.push_back(d);
+        }
+        if (remote_igpu_mode() != RemoteIgpuMode::Off) {
+            for (int d = 1; d < n_dev && out.size() < 3; ++d) {
+                if (is_excluded(d)) continue;
+                if (!device_info(d).integrated) continue;
+                out.push_back(d);
+            }
         }
         return true;
     }
@@ -202,12 +248,230 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
             err = "GPU " + std::to_string(device) + ": " + gpu::last_error();
             return false;
         }
+        if (device_info(device).integrated) free_bytes = igpu_uma_budget_bytes(free_bytes);
         free_gib = (double) free_bytes / 1073741824.0;
         return true;
     } catch (const std::exception& e) {
         err = "GPU " + std::to_string(device) + ": " + e.what();
         return false;
     }
+}
+
+bool RemoteExperts::probe_igpu_vs_cpu(int device, int64_t layers, int64_t experts,
+                                      const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                                      const ExpertCache& primary, ExpertSource& source,
+                                      const std::vector<uint8_t>& claimed, strata::kernels::cpu::ExpertPool& pool,
+                                      RemoteIgpuProbe& out, std::string& err) {
+    out = RemoteIgpuProbe{};
+    err.clear();
+    if (device < 1 || device >= Runtime::count() || layers <= 0 || experts <= 0 ||
+        claimed.size() != (size_t) layers * (size_t) experts) {
+        err = "GPU" + std::to_string(device) + " iGPU probe: invalid arguments";
+        return false;
+    }
+    std::string why;
+    if (!computes_layout(why)) {
+        out.note = why;
+        return true;
+    }
+    constexpr int kProbeMax = 8;
+    std::vector<std::vector<int32_t>> by_layer((size_t) layers);
+    std::vector<uint8_t> seen((size_t) layers * (size_t) experts, 0);
+    int64_t probe_layer = -1;
+    for (const auto& pair : ranked) {
+        if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
+        const size_t idx = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
+        if (primary.slot_of(pair.first, pair.second) >= 0 || claimed[idx] || seen[idx]) continue;
+        seen[idx] = 1;
+        auto& vec = by_layer[(size_t) pair.first];
+        if ((int) vec.size() < kProbeMax) vec.push_back(pair.second);
+        if ((int) vec.size() == kProbeMax) {
+            probe_layer = pair.first;
+            break;
+        }
+    }
+    if (probe_layer < 0) {
+        size_t best_n = 0;
+        for (int64_t l = 0; l < layers; ++l) {
+            if (by_layer[(size_t) l].size() > best_n) {
+                best_n = by_layer[(size_t) l].size();
+                probe_layer = l;
+            }
+        }
+        if (best_n < 2 || probe_layer < 0) {
+            out.note = "fewer than 2 unclaimed experts on any layer";
+            return true;
+        }
+    }
+
+    const auto& exp_ids = by_layer[(size_t) probe_layer];
+    const int k = (int) exp_ids.size();
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const int64_t W = lay.native ? lay.fmt[(size_t) probe_layer].n_embd : H;
+
+    // Copy sample expert blobs into anonymous RAM once so both CPU and iGPU measure pure compute + UMA DRAM bandwidth,
+    // without file-cache variance or mmap direct copies on i915.
+    std::vector<std::pair<int32_t, int32_t>> probe_pairs;
+    probe_pairs.reserve((size_t) k);
+    std::vector<std::vector<uint8_t>> host_blobs((size_t) k);
+    for (int i = 0; i < k; ++i) {
+        const int32_t e = exp_ids[(size_t) i];
+        probe_pairs.emplace_back((int32_t) probe_layer, e);
+        const size_t nb = (size_t) lay.blob_bytes(probe_layer, e);
+        host_blobs[(size_t) i].resize(nb);
+        const uint8_t* raw = source.transient(probe_layer, e) ? nullptr : source.blob(probe_layer, e);
+        if (raw != nullptr) {
+            std::memcpy(host_blobs[(size_t) i].data(), raw, nb);
+        } else if (!source.copy_blob(probe_layer, e, host_blobs[(size_t) i].data())) {
+            out.note = "failed to stage sample expert blob";
+            return true;
+        }
+    }
+
+    struct ProbeSource final : ExpertSource {
+        int64_t layer = 0;
+        const std::vector<int32_t>* ids = nullptr;
+        const std::vector<std::vector<uint8_t>>* blobs = nullptr;
+        const uint8_t* blob(int64_t l, int64_t e) override {
+            if (l != layer) return nullptr;
+            for (size_t i = 0; i < ids->size(); ++i)
+                if ((*ids)[i] == e) return (*blobs)[i].data();
+            return nullptr;
+        }
+    } probe_src;
+    probe_src.layer = probe_layer;
+    probe_src.ids = &exp_ids;
+    probe_src.blobs = &host_blobs;
+
+    RemoteExperts helper;
+    std::vector<uint8_t> claimed_tmp = claimed;
+    std::string perr;
+    if (!helper.open(device, k, layers, experts, probe_pairs, primary, probe_src, claimed_tmp, perr, /*fit=*/true)) {
+        out.note = "probe open failed (" + perr + ")";
+        return true;
+    }
+    if (helper.resident() < k) {
+        helper.close();
+        out.note = "insufficient iGPU memory for sample experts";
+        return true;
+    }
+
+    std::vector<float> x((size_t) W);
+    for (int64_t i = 0; i < W; ++i) x[(size_t) i] = 0.01f * (float) ((i % 31) - 15);
+    std::vector<float> cpu_out((size_t) k * (size_t) W, 0.0f);
+    std::vector<float> igpu_out((size_t) k * (size_t) W, 0.0f);
+
+    strata::kernels::cpu::ActQ act_q{};
+    std::unique_ptr<strata::kernels::cpu::NativeAct> nact_q;
+    if (lay.native) nact_q = std::make_unique<strata::kernels::cpu::NativeAct>();
+    std::vector<strata::kernels::cpu::ExpertJobMulti> jobs((size_t) k);
+
+    auto run_cpu = [&](int start, int count) {
+        if (count <= 0) return;
+        if (lay.native) {
+            strata::kernels::cpu::native_quant_act(lay.fmt[(size_t) probe_layer], x.data(), nact_q->bytes);
+        } else {
+            strata::kernels::cpu::act_quant_q8_1(x.data(), (int) W, act_q);
+        }
+        for (int j = 0; j < count; ++j) {
+            const int idx = start + j;
+            auto& job = jobs[(size_t) j];
+            job = strata::kernels::cpu::ExpertJobMulti{};
+            job.blob = host_blobs[(size_t) idx].data();
+            job.nt = 1;
+            job.out[0] = cpu_out.data() + (size_t) idx * (size_t) W;
+            if (lay.native) {
+                job.nact[0] = nact_q->bytes;
+                job.fmt = lay.mixed() ? &lay.format(probe_layer, exp_ids[(size_t) idx]) : nullptr;
+            } else {
+                job.act[0] = &act_q;
+            }
+        }
+        if (lay.native) pool.run_split_multi_native(lay.fmt[(size_t) probe_layer], jobs.data(), count);
+        else pool.run_split_multi(jobs.data(), count);
+    };
+
+    auto run_igpu = [&](int count, std::string& ierr) -> bool {
+        if (count <= 0) return true;
+        return helper.begin(probe_layer, x.data(), exp_ids.data(), 1, count, nullptr, nullptr, ierr) &&
+               helper.finish(igpu_out.data(), ierr);
+    };
+
+    auto evict_cpu_cache = [&](int start, int count) {
+#if defined(__x86_64__) || defined(_M_X64)
+        // Evict sample expert blobs from CPU L1/L2/L3 before each timed iteration so CPU runs measure real DRAM
+        // bandwidth (matching decode's streaming misses across tens of GiB) rather than L3 cache hits.
+        for (int j = 0; j < count; ++j) {
+            const auto& b = host_blobs[(size_t) start + (size_t) j];
+            const char* p = reinterpret_cast<const char*>(b.data());
+            for (size_t off = 0; off < b.size(); off += 64) _mm_clflush(p + off);
+        }
+        _mm_mfence();
+#else
+        (void) start;
+        (void) count;
+#endif
+    };
+
+    constexpr int kWarm = 2;
+    constexpr int kReps = 7;
+    std::vector<double> t_cpu, t_igpu, t_both;
+    t_cpu.reserve(kReps);
+    t_igpu.reserve(kReps);
+    t_both.reserve(kReps);
+
+    for (int r = 0; r < kWarm + kReps; ++r) {
+        evict_cpu_cache(0, k);
+        const auto t0 = std::chrono::steady_clock::now();
+        run_cpu(0, k);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (r >= kWarm) t_cpu.push_back(ms);
+    }
+
+    for (int r = 0; r < kWarm + kReps; ++r) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!run_igpu(k, perr)) {
+            helper.close();
+            out.note = "iGPU probe run failed (" + perr + ")";
+            return true;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (r >= kWarm) t_igpu.push_back(ms);
+    }
+
+    const int half = k / 2;
+    for (int r = 0; r < kWarm + kReps; ++r) {
+        evict_cpu_cache(half, k - half);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!helper.begin(probe_layer, x.data(), exp_ids.data(), 1, half, nullptr, nullptr, perr)) {
+            helper.close();
+            out.note = "CPU+iGPU probe begin failed (" + perr + ")";
+            return true;
+        }
+        run_cpu(half, k - half);
+        if (!helper.finish(igpu_out.data(), perr)) {
+            helper.close();
+            out.note = "CPU+iGPU probe finish failed (" + perr + ")";
+            return true;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (r >= kWarm) t_both.push_back(ms);
+    }
+
+    helper.close();
+    out.ok = true;
+    out.sample_experts = k;
+    out.cpu_ms = median_of(t_cpu);
+    out.igpu_ms = median_of(t_igpu);
+    out.both_ms = median_of(t_both);
+    out.adopt = remote_igpu_probe_adopt(out.cpu_ms, out.igpu_ms, out.both_ms);
+    const double best = std::min(out.igpu_ms, out.both_ms);
+    const double pct = out.cpu_ms > 0.0 ? (1.0 - best / out.cpu_ms) * 100.0 : 0.0;
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "CPU=%.2f ms, iGPU=%.2f ms, CPU+iGPU=%.2f ms (%+.1f%%)",
+                  out.cpu_ms, out.igpu_ms, out.both_ms, pct);
+    out.note = buf;
+    return true;
 }
 
 bool RemoteExperts::computes_layout(std::string& why) {
@@ -281,14 +545,20 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         const auto& lay = strata::kernels::cpu::expert_layout();
         size_t free_bytes = 0, total_bytes = 0;
         if (!gpu::mem_info(&free_bytes, &total_bytes)) { err = failed(device, "free memory"); close(); return false; }
+        const bool is_igpu = device_info(device).integrated;
+        if (is_igpu) free_bytes = igpu_uma_budget_bytes(free_bytes);
         // Runtime check for cross-backend / foreign host-USM registration safety (e.g. Level Zero host USM cannot be
-        // registered with a CUDA context): only register the arena on `device` when both GPUs share a SYCL backend;
-        // otherwise (or if registration fails / blobs are transient) bounce each expert through a device-local pinned
-        // host staging buffer so copies always DMA safely at full link speed.
+        // registered with a CUDA context): only register the arena on `device` when both GPUs share a SYCL backend and
+        // `device` is discrete; integrated GPUs share system RAM and on i915 must never DMA directly from mmap'd files,
+        // so always bounce their fills through a device-owned anonymous host staging buffer.
         const bool same_be = gpu::same_backend(0, device);
         std::string why;
-        const bool reg_ok = same_be && source.register_on(device, why);
-        if (!same_be) {
+        const bool reg_ok = same_be && !is_igpu && source.register_on(device, why);
+        if (is_igpu) {
+            std::fprintf(stderr,
+                         "xestrata: GPU%d experts: integrated GPU (UMA, %.2f GiB RAM budget); using dedicated host staging\n",
+                         device, (double) free_bytes / 1073741824.0);
+        } else if (!same_be) {
             std::fprintf(stderr,
                          "xestrata: GPU%d experts: cross-backend helper (%s vs %s); using dedicated host staging\n",
                          device, gpu::device_name(0).c_str(), gpu::device_name(device).c_str());
@@ -336,7 +606,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
             uint8_t*& p;
             ~StageGuard() { if (p != nullptr) gpu::free(p); }
         } stage_guard{fill_stage};
-        bool force_stage = !same_be || !reg_ok;
+        bool force_stage = !same_be || !reg_ok || is_igpu;
         auto ensure_stage = [&](std::string& serr) -> bool {
             if (fill_stage != nullptr) return true;
             const size_t sb = std::max<size_t>((size_t) lay.max_blob, 256);

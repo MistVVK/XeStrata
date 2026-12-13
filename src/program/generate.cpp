@@ -3482,16 +3482,16 @@ int main(int argc, char** argv) {
     int remote_dev[3] = {1, 2, 3};
     // --layer-split auto's helper of a mixed pack, or --remote-device without explicit slot counts: takes what fits
     bool remote_fit = false;
+    bool remote_is_auto = false;
     if (!o.remote_device.empty()) {
         std::vector<int> rdevs;
-        bool is_auto = false;
         std::string rerr;
-        if (!strata::core::parse_remote_devices(o.remote_device, split_devs, rdevs, is_auto, rerr)) {
+        if (!strata::core::parse_remote_devices(o.remote_device, split_devs, rdevs, remote_is_auto, rerr)) {
             std::fprintf(stderr, "xestrata generate: %s\n", rerr.c_str());
             return 2;
         }
-        if (rdevs.empty() && is_auto) {
-            std::fprintf(stderr, "xestrata generate: --remote-device auto: no secondary discrete GPU available\n");
+        if (rdevs.empty() && remote_is_auto) {
+            std::fprintf(stderr, "xestrata generate: --remote-device auto: no secondary GPU available\n");
         } else {
             for (size_t r = 0; r < rdevs.size() && r < 3; ++r) {
                 remote_dev[r] = rdevs[r];
@@ -3956,11 +3956,19 @@ int main(int argc, char** argv) {
         // allocating GPU0 weights or mapping the large host expert arena.
         double free_gib = 0;
         if (!strata::core::RemoteExperts::preflight(remote_dev[0], free_gib, err)) {
-            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-            return 1;
+            if (remote_is_auto && strata::core::device_info(remote_dev[0]).integrated) {
+                std::fprintf(stderr, "xestrata generate: skipping integrated helper GPU%d (%s); using CPU\n",
+                             remote_dev[0], err.c_str());
+                o.expert_cache_remote[0] = 0;
+                err.clear();
+            } else {
+                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                return 1;
+            }
+        } else {
+            std::fprintf(stderr, "xestrata generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
+                         remote_dev[0], free_gib);
         }
-        std::fprintf(stderr, "xestrata generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
-                     remote_dev[0], free_gib);
     }
     // the VRAM free before the engine takes any: setup's warm-up reads it from the log (--vram-free-mib), so an
     // unknown one is not written as 0 (the warm-up kept a 0 in the config, and every start had no expert cache)
@@ -6610,6 +6618,13 @@ int main(int argc, char** argv) {
     for (int r = 1; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
         double free_gib = 0;
         if (!strata::core::RemoteExperts::preflight(remote_dev[r], free_gib, err)) {
+            if (remote_is_auto && strata::core::device_info(remote_dev[r]).integrated) {
+                std::fprintf(stderr, "xestrata generate: skipping integrated helper GPU%d (%s); using CPU\n",
+                             remote_dev[r], err.c_str());
+                o.expert_cache_remote[(size_t) r] = 0;
+                err.clear();
+                continue;
+            }
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
@@ -7765,12 +7780,14 @@ int main(int argc, char** argv) {
     startup_stage.release();
 
     std::array<strata::core::RemoteExperts, 3> remote_experts;
-    const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
+    const bool any_remote = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
+    const bool multi_remote = (o.expert_cache_remote[0] > 0) + (o.expert_cache_remote[1] > 0) +
+                              (o.expert_cache_remote[2] > 0) > 1;
     // the one helper's open() arguments, kept for HELPER on (serve, between requests): its ranked pairs and what was
     // claimed before it took its own
     std::vector<std::pair<int32_t, int32_t>> helper_ranked;
     std::vector<uint8_t> helper_claimed;
-    if (o.expert_cache_remote[0] > 0) {
+    if (any_remote) {
         if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {
             std::fprintf(stderr, "xestrata generate: remote experts need --expert-profile, "
                                  "a CUDA0 expert cache and the expert pool\n");
@@ -7791,14 +7808,16 @@ int main(int argc, char** argv) {
         }
         std::array<std::vector<std::pair<int32_t, int32_t>>, 3> by_device;
         if (multi_remote) {
-            const int devices = 1 + (o.expert_cache_remote[1] > 0) + (o.expert_cache_remote[2] > 0);
+            const int devices = (o.expert_cache_remote[0] > 0) + (o.expert_cache_remote[1] > 0) +
+                                (o.expert_cache_remote[2] > 0);
             by_device = strata::core::remote_placement(
                 ranked, g.n_layers, g.n_expert, o.expert_cache_remote, o.expert_cache_remote_placement == "layer",
                 [&](int32_t l, int32_t e) { return xcache.slot_of(l, e) >= 0; });
             std::fprintf(stderr, "xestrata generate: remote ranks %s across %d CUDA devices\n",
                          o.expert_cache_remote_placement == "layer" ? "grouped by layer" : "striped", devices);
         } else {
-            by_device[0] = std::move(ranked);
+            for (int r = 0; r < 3; ++r)
+                if (o.expert_cache_remote[(size_t) r] > 0) by_device[(size_t) r] = ranked;
         }
         std::vector<uint8_t> claimed((size_t) g.n_layers * (size_t) g.n_expert, 0);
         for (auto& st : stages)   // a layer split: what a stage's cache holds is no helper's
@@ -7810,8 +7829,44 @@ int main(int argc, char** argv) {
             helper_claimed = claimed;
         }
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
+            const bool is_igpu = strata::core::device_info(remote_dev[r]).integrated;
+            if (is_igpu && remote_is_auto) {
+                const auto igpu_mode = strata::core::remote_igpu_mode();
+                if (igpu_mode == strata::core::RemoteIgpuMode::Auto) {
+                    strata::core::RemoteIgpuProbe probe;
+                    std::string perr;
+                    (void) strata::core::RemoteExperts::probe_igpu_vs_cpu(
+                        remote_dev[r], g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, pool,
+                        probe, perr);
+                    if (!probe.ok || !probe.adopt) {
+                        std::fprintf(stderr,
+                                     "xestrata generate: GPU%d (%s) iGPU probe (%d experts): %s -> keeping experts on "
+                                     "CPU (XESTRATA_REMOTE_IGPU=1 forces iGPU)\n",
+                                     remote_dev[r], strata::gpu::device_name(remote_dev[r]).c_str(),
+                                     probe.sample_experts, probe.note.empty() ? perr.c_str() : probe.note.c_str());
+                        o.expert_cache_remote[(size_t) r] = 0;
+                        continue;
+                    }
+                    std::fprintf(stderr,
+                                 "xestrata generate: GPU%d (%s) iGPU probe (%d experts): %s -> adopting iGPU helper "
+                                 "(XESTRATA_REMOTE_IGPU=0 disables)\n",
+                                 remote_dev[r], strata::gpu::device_name(remote_dev[r]).c_str(), probe.sample_experts,
+                                 probe.note.c_str());
+                } else if (igpu_mode == strata::core::RemoteIgpuMode::Force) {
+                    std::fprintf(stderr,
+                                 "xestrata generate: GPU%d (%s) integrated helper forced by XESTRATA_REMOTE_IGPU=1\n",
+                                 remote_dev[r], strata::gpu::device_name(remote_dev[r]).c_str());
+                }
+            }
             if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
                      g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err, remote_fit)) {
+                if (is_igpu && remote_is_auto) {
+                    std::fprintf(stderr, "xestrata generate: integrated helper GPU%d skipped (%s); using CPU\n",
+                                 remote_dev[r], err.c_str());
+                    o.expert_cache_remote[(size_t) r] = 0;
+                    err.clear();
+                    continue;
+                }
                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                 return 1;
             }

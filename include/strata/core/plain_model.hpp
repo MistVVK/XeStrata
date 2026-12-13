@@ -993,6 +993,7 @@ private:
     /// the root's --remote-device / --expert-cache-device1..3: each helper's GPU (-1: none) and its cache
     std::array<int, 3> helper_dev_{-1, -1, -1};
     std::array<bool, 3> helper_fit_{false, false, false};
+    bool helper_is_auto_ = false;
     std::array<std::unique_ptr<RemoteExperts>, 3> helpers_;
     bool preflight_helpers(const std::vector<int>& exclude_devs, std::string& err);
     bool open_helpers(std::string& err);
