@@ -222,7 +222,7 @@ std::vector<int32_t> probe_prompt(const std::vector<std::string>& vocab) {
     std::unordered_map<std::string, int32_t> id;
     id.reserve(vocab.size());
     for (size_t i = 0; i < vocab.size(); ++i) id.emplace(vocab[i], (int32_t) i);
-    std::vector<int32_t> out;
+    std::vector<int32_t> body;
     const std::string gpt_space = "\xC4\xA0", sp_space = "\xE2\x96\x81";   // U+0120, U+2581
     const char* p = kText;
     bool first = true;
@@ -235,18 +235,51 @@ std::vector<int32_t> probe_prompt(const std::vector<std::string>& vocab) {
             const std::string forms[3] = {(first ? "" : gpt_space) + w, sp_space + w, w};
             for (const std::string& f : forms) {
                 auto it = id.find(f);
-                if (it != id.end()) { out.push_back(it->second); break; }
+                if (it != id.end()) { body.push_back(it->second); break; }
             }
             first = false;
         }
         if (*p == '.') {
             auto it = id.find(".");
-            if (it != id.end()) out.push_back(it->second);
+            if (it != id.end()) body.push_back(it->second);
             ++p;
         }
     }
-    if (out.size() < 16) out.clear();
-    return out;
+    if (body.size() < 16) return {};
+    // Chat-tuned models and drafters (e.g. DFlash2 on Qwen4) are trained on assistant turns after chat template markers
+    // rather than raw text continuations; wrap the probe text when standard ChatML tokens are present in the vocabulary.
+    auto find_any = [&](std::initializer_list<const char*> keys) -> int32_t {
+        for (const char* k : keys) {
+            auto it = id.find(k);
+            if (it != id.end()) return it->second;
+        }
+        return -1;
+    };
+    const int32_t im_start = find_any({"<|im_start|>"});
+    const int32_t im_end = find_any({"<|im_end|>"});
+    const int32_t tok_user = find_any({"user"});
+    const int32_t tok_asst = find_any({"assistant"});
+    const int32_t tok_nl = find_any({"\xC4\x8A", "\n"});   // BPE 'Ċ' (U+010A) or literal '\n'
+    if (im_start >= 0 && im_end >= 0 && tok_user >= 0 && tok_asst >= 0 && tok_nl >= 0) {
+        std::vector<int32_t> out;
+        out.reserve(body.size() + 12);
+        out.push_back(im_start);
+        out.push_back(tok_user);
+        out.push_back(tok_nl);
+        out.insert(out.end(), body.begin(), body.end());
+        out.push_back(im_end);
+        out.push_back(tok_nl);
+        out.push_back(im_start);
+        out.push_back(tok_asst);
+        out.push_back(tok_nl);
+        const int32_t tok_think = find_any({"<think>"});
+        if (tok_think >= 0) {
+            out.push_back(tok_think);
+            out.push_back(tok_nl);
+        }
+        return out;
+    }
+    return body;
 }
 
 }  // namespace strata::spec
