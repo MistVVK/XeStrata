@@ -41,7 +41,8 @@ constexpr double kProbeHeld = 0.5;
 constexpr double kDf2DraftPrior = 0.76;     // block-drafter prior conditional acceptance before real rounds
 constexpr double kDf2PriorMeanP = 0.82;     // block-drafter prior selector probability scale (top-k selector softmax)
 constexpr double kDf2WarmRounds = 8.0;      // block-drafter rounds before online cost-aware rule replaces fallback
-constexpr double kDf2SoloProbeQ = 0.65;     // block-drafter acceptance below which kProbes clean Solo rounds are sampled
+constexpr double kDf2SoloProbeQ = 0.52;     // block-drafter acceptance below which kProbes clean Solo rounds are sampled
+constexpr double kDf2SoloMinRounds = 16.0;  // block-drafter rounds required before Solo probe can engage
 constexpr double kSoloGuardFloor = 0.99;    // retreat to Solo (T=1) when speculative tok/ms < 99% of Solo reference
 constexpr double kSoloGuardMinRounds = 8.0; // speculative rounds required before the Solo guard can engage
 constexpr int kExplorePeriod = 250;         // 0.4% (1/250) periodic +1 probe against censored-bandit narrow lock-in
@@ -578,7 +579,7 @@ bool DraftPolicy::skip_df2_draft() const {
     if (fixed_) return false;
     if (solo_guarded()) return !explore_probe();
     const bool low_acc =
-        (df2_rounds_ >= 6.0 && df2_draft_q_mean() < kDf2SoloProbeQ) || wasted_t1_[(size_t) bk_] >= 4.0;
+        (df2_rounds_ >= kDf2SoloMinRounds && df2_draft_q_mean() < kDf2SoloProbeQ) || wasted_t1_[(size_t) bk_] >= 4.0;
     return cost_n_[bk_][1] < kProbes && spec_n_[bk_] >= kSoloGuardMinRounds && low_acc;
 }
 
@@ -732,7 +733,7 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
     // need a size not measured yet, it is tried (verification keeps the output; only the one round's speed is at stake)
-    if (!fixed_ && t_full > p.t && (cost_n_[bk_][t_full] < kProbes || stale(t_full)) && q >= 0.85) {
+    if (!fixed_ && !solo_guarded() && t_full > p.t && (cost_n_[bk_][t_full] < kProbes || stale(t_full)) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
     }

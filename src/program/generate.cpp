@@ -5243,13 +5243,31 @@ int main(int argc, char** argv) {
                         const uint64_t need = all_experts_bytes + (8ull << 30) + kv_host + (1ull << 30);
                         const auto avail = strata::core::available_host_bytes();
                         if (avail && *avail >= need) {
-                            o.kv_resident = 32768;
+                            // Keep 32768 resident KV cells/layer when VRAM has comfortable headroom for graphs; on
+                            // tight GPUs where all MoE experts barely fit, step down to 16384/8192 cells/layer so
+                            // verify graphs and drafter scratch fit without OOM or eager fallback.
+                            int chosen_rc = 32768;
+                            size_t live_free = 0, live_total = 0;
+                            const uint64_t avail_vram_now =
+                                strata::gpu::mem_info(&live_free, &live_total) ? (uint64_t) live_free
+                                : (free_b > fixed_used ? (free_b - fixed_used) : 0ull);
+                            const uint64_t graph_headroom = 512ull << 20;
+                            const uint64_t other_need =
+                                all_experts_bytes + base_res + pf_est + draft_est + graph_headroom;
+                            for (int cand : {32768, 16384, 8192}) {
+                                strata::core::qsa_set_kv_resident(cand);
+                                const uint64_t sess_c =
+                                    strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+                                chosen_rc = cand;
+                                if (avail_vram_now >= other_need + sess_c) break;
+                            }
+                            o.kv_resident = chosen_rc;
                             std::fprintf(stderr,
-                                         "xestrata generate: --kv-resident auto: 32768 resident cells/layer at "
+                                         "xestrata generate: --kv-resident auto: %lld resident cells/layer at "
                                          "--max-context %lld (%.2f GiB host K/V copy, %.1f GiB RAM available; "
                                          "--kv-resident off keeps all K/V in VRAM)\n",
-                                         (long long) o.max_context, (double) kv_host / 1073741824.0,
-                                         (double) *avail / 1073741824.0);
+                                         (long long) o.kv_resident, (long long) o.max_context,
+                                         (double) kv_host / 1073741824.0, (double) *avail / 1073741824.0);
                         } else {
                             o.kv_resident = 0;
                             std::fprintf(stderr,
@@ -14637,6 +14655,7 @@ int main(int argc, char** argv) {
             bool cur_df2 = req_df2;
             bool cur_mtp = req_mtp;
             bool next_skip_neural = false;
+            bool next_skip_for_copy = false;
             double last_neural_draft_ms = 0.0;
             std::vector<int32_t> copy64_buf((size_t) strata::spec::SuffixDrafter::kMaxCopyDrafts + 1, 0);
             // the windows this request checks: the measurement's arm, else the window the measurement kept
@@ -16975,7 +16994,9 @@ int main(int argc, char** argv) {
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 policy.set_context(p);         // STRATA_SPEC_COST: the round costs of this context length
                 const bool neural_ran_this_round = !next_skip_neural;
+                const bool copy_preempted_this_round = next_skip_for_copy;
                 next_skip_neural = false;
+                next_skip_for_copy = false;
                 bool static_window = false;
                 if (req_static && cur_df2 && neural_ran_this_round && !first_window) {
                     const int32_t prev = consumed.empty() ? -1 : consumed.back();
@@ -17072,10 +17093,11 @@ int main(int argc, char** argv) {
                         }
                         hdec = hybrid_ctrl.decide(policy, hreq);
                         // Require first-token agreement when a neural drafter already ran so plain copy never
-                        // overwrites an edit point predicted by MTP/DFlash2. When neural drafting was preempted
-                        // (`!neural_already_ran`), always commit the copy continuation instead of dropping to T=1.
+                        // overwrites an edit point predicted by MTP/DFlash2. Only force the copy continuation when
+                        // Copy itself preempted the neural draft (`copy_preempted_this_round`), never during Solo
+                        // guard retreat where weak n-gram hits would otherwise trigger unvetted full-width windows.
                         const bool agree_ok = !hreq.neural_already_ran || copy64_buf[0] == drafts[0];
-                        if ((hdec.use_copy && agree_ok) || !hreq.neural_already_ran) {
+                        if ((hdec.use_copy && agree_ok) || copy_preempted_this_round) {
                             const int copy_full = std::min(S, copy_prop.n + 1);
                             T = std::min(S, std::max(hdec.window_rows, copy_full));
                             hdec.use_copy = true;
@@ -17753,6 +17775,7 @@ int main(int argc, char** argv) {
                 // Pre-draft Copy preemption check: when Copy (D0) has a confirmed continuation for the next round,
                 // skip the neural drafter forward pass (`skip_neural = true`) and only keep its KV state current.
                 bool skip_neural_next = false;
+                bool skip_for_copy_next = false;
                 if (req_copy_hybrid && !eos && produced_n < max_new && !masked && !script.active() &&
                     req_logprobs < 0 && fol == nullptr && hist_n == 0 && (cur_df2 || cur_mtp)) {
                     const int64_t next_p = strata::core::coupled_window_next_pos(p, a);
@@ -17774,7 +17797,10 @@ int main(int argc, char** argv) {
                             });
                             nreq.neural_already_ran = false;
                             const auto ndec = hybrid_ctrl.decide(policy, nreq);
-                            if (ndec.use_copy && ndec.skip_neural) skip_neural_next = true;
+                            if (ndec.use_copy && ndec.skip_neural) {
+                                skip_neural_next = true;
+                                skip_for_copy_next = true;
+                            }
                         }
                     }
                 }
@@ -17817,6 +17843,7 @@ int main(int argc, char** argv) {
                 if (!drafted && skip_neural_next) {
                     drafted = true;
                     next_skip_neural = true;
+                    next_skip_for_copy = skip_for_copy_next;
                     if (df2_loaded && !dfly2_mode && (cur_df2 || req_probe == -2)) {
                         if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                         else drafted = false;
@@ -19660,6 +19687,7 @@ int main(int argc, char** argv) {
                                     o.spec_corrupt == 0 && follow.empty() && dump == nullptr && hashes == nullptr;
         std::vector<int32_t> copy64_buf((size_t) strata::spec::SuffixDrafter::kMaxCopyDrafts + 1, 0);
         bool next_skip_neural = false;
+        bool next_skip_for_copy = false;
         double last_neural_draft_ms = 0.0;
         const bool intra_hybrid_on = strata::spec::IntraRequestHybridSwitch::enabled() && df2_loaded && use_mtp &&
                                      mtp.loaded() && o.draft == "auto" && follow.empty() && dump == nullptr &&
@@ -19766,7 +19794,9 @@ int main(int argc, char** argv) {
             strata::core::progress_at("spec loop: choosing the window", (int64_t) produced.size());
             policy.set_context(p);   // STRATA_SPEC_COST: the round costs of this context length
             const bool neural_ran_this_round = !next_skip_neural;
+            const bool copy_preempted_this_round = next_skip_for_copy;
             next_skip_neural = false;
+            next_skip_for_copy = false;
             bool cli_static_window = false;
             if (cur_df2 && static_selected && neural_ran_this_round && !first_window) {
                 const int32_t prev = produced.size() > 1 ? (int32_t) produced[produced.size() - 2]
@@ -19858,7 +19888,7 @@ int main(int argc, char** argv) {
                     }
                     hdec = hybrid_ctrl.decide(policy, hreq);
                     const bool agree_ok = !hreq.neural_already_ran || copy64_buf[0] == drafts[0];
-                    if ((hdec.use_copy && agree_ok) || !hreq.neural_already_ran) {
+                    if ((hdec.use_copy && agree_ok) || copy_preempted_this_round) {
                         const int copy_full = std::min(o.spec, copy_prop.n + 1);
                         T = std::min(o.spec, std::max(hdec.window_rows, copy_full));
                         hdec.use_copy = true;
@@ -20341,6 +20371,7 @@ int main(int argc, char** argv) {
                 }
             }
             bool skip_neural_next = false;
+            bool skip_for_copy_next = false;
             if (copy_hybrid_on && (int64_t) produced.size() < max_new && (cur_df2 || cur_mtp)) {
                 const int64_t next_p = strata::core::coupled_window_next_pos(p, a);
                 if (next_p + 1 < o.max_context) {
@@ -20360,7 +20391,10 @@ int main(int argc, char** argv) {
                         });
                         nreq.neural_already_ran = false;
                         const auto ndec = hybrid_ctrl.decide(policy, nreq);
-                        if (ndec.use_copy && ndec.skip_neural) skip_neural_next = true;
+                        if (ndec.use_copy && ndec.skip_neural) {
+                            skip_neural_next = true;
+                            skip_for_copy_next = true;
+                        }
                     }
                 }
             }
@@ -20386,6 +20420,7 @@ int main(int argc, char** argv) {
             if (!drafted && skip_neural_next) {
                 drafted = true;
                 next_skip_neural = true;
+                next_skip_for_copy = skip_for_copy_next;
                 if (df2_loaded && !dfly2_mode && cur_df2) {
                     if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                     else drafted = false;

@@ -3018,6 +3018,16 @@ bool Verifier::sync_slot_offsets(const uint64_t* host_off, int64_t count) {
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
+    if (!tree_exec_.empty()) {
+        if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+            err = "verify: synchronizing before tree graph eviction failed";
+            return false;
+        }
+        if (tree_exec_.back().g != nullptr) strata::gpu::graph_destroy(tree_exec_.back().g);
+        tree_exec_.pop_back();
+        evicted = true;
+        return true;
+    }
     bool have[strata::kernels::kWindowMaxT + 1] = {};
     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
     for (int t = 1; t <= top; ++t)
@@ -3258,17 +3268,26 @@ bool Verifier::capture_res(int T, std::string& err) {
 
 bool Verifier::prepare_resident_graphs(int max_t, int64_t pos0, std::string& err) {
     if (ss_ == nullptr || g_ == nullptr || eager_graph_ || !res_graph_ || !all_resident()) return true;
+    // Capture the small commit graph(s) first so tight-VRAM GPUs never starve commit capture after window graphs.
+    if (!capture_commit(err)) return false;
+    if (defer_ok() && !capture_commit(err, true)) return false;
     const int hi = std::clamp(max_t, 1, max_t_);
     for (int T = 1; T <= hi; ++T) {
         const bool kv_cpu_split = qsa_kv_vram() > 0 && (pos0 + T) > qsa_kv_vram() &&
                                   ss_->qsa_states[ss_->qsa_primary()].kv_mode == 2 &&
                                   ss_->qsa_states[ss_->qsa_primary()].host.present();
         if (kv_cpu_split) continue;
+        // Stop precapturing once remaining free VRAM is tight (< 256 MiB) so small-VRAM GPUs retain headroom for
+        // runtime scratch and on-demand eviction without OOM or eager fallback.
+        size_t free_b = 0, total_b = 0;
+        if (T > 1 && (!window_fits(T) || (strata::gpu::mem_info(&free_b, &total_b) && free_b < ((size_t) 256 << 20)))) {
+            break;
+        }
         if (!ensure_batch_scratch(T, err)) return false;
         if (!prepare_twindex_graph(T, pos0, true, err)) return false;
         if (!capture_res(T, err)) return false;
     }
-    return capture_commit(err);
+    return true;
 }
 
 bool Verifier::stage_qsa_below_bound(int64_t max_n_kv, bool want_tw) const {
@@ -3909,7 +3928,10 @@ bool Verifier::prepare_tree_graphs(int cap, int64_t pos0, std::string& err) {
     int32_t dummy_br[2] = {1000, 1001};
     for (int i = 0; i < trunk_d; ++i) dummy_trunk[i] = i + 1;
     int captured = 0;
+    const size_t min_tree_free = std::max<size_t>(graph_bytes_max_ / 2 * 3, (size_t) 128 << 20) + ((size_t) 128 << 20);
     for (int sp = 0; sp < 4 && sp < trunk_d && tree_exec_.size() < 16; ++sp) {
+        size_t free_b = 0, total_b = 0;
+        if (strata::gpu::mem_info(&free_b, &total_b) && free_b < min_tree_free) break;
         strata::spec::SpecTree tr;
         tr.reset(0);
         tr.add_trunk(dummy_trunk, trunk_d);
@@ -4036,7 +4058,11 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
         err = "verify: the tree window runs past the context";
         return false;
     }
-    if (!ensure_batch_scratch(M, err) || !ensure_tree_bufs(err) || !capture_commit(err)) return false;
+    if (!ensure_batch_scratch(M, err) || !ensure_tree_bufs(err)) return false;
+    if (!eager_graph_ && !capture_commit(err)) {
+        switch_to_eager("commit capture", err);
+        err.clear();
+    }
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < M; ++t) {
         h_tok_[t] = tree.token[t];
@@ -4103,30 +4129,36 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
             }
         }
         if (tree_g == nullptr && tree_exec_.size() < 16) {
+            size_t free_b = 0, total_b = 0;
+            const size_t min_tree_free =
+                std::max<size_t>(graph_bytes_max_ / 2 * 3, (size_t) 128 << 20) + ((size_t) 64 << 20);
+            const bool tree_fits = !strata::gpu::mem_info(&free_b, &total_b) || free_b >= min_tree_free;
             // Capture with dynamic pos0 (-1 -> read tree_mask_dev_[kWindowMaxT]) so one graph serves every position.
-            tree_pos0_ = -1;
-            if (strata::gpu::begin_capture(cs_)) {
-                std::string rerr;
-                bool cap_ok = false;
-                try {
-                    cap_ok = record_window(M, cs_, rerr);
-                } catch (const std::exception& e) {
-                    rerr = e.what();
+            if (tree_fits) {
+                tree_pos0_ = -1;
+                if (strata::gpu::begin_capture(cs_)) {
+                    std::string rerr;
+                    bool cap_ok = false;
+                    try {
+                        cap_ok = record_window(M, cs_, rerr);
+                    } catch (const std::exception& e) {
+                        rerr = e.what();
+                    }
+                    if (cap_ok && strata::gpu::end_capture(cs_, &tree_g) && tree_g != nullptr) {
+                        TreeGraphEntry ent;
+                        ent.M = M;
+                        ent.use_tw = use_tw_;
+                        ent.below = qsa_below_bound_;
+                        std::memcpy(ent.parent, tree.parent, (size_t) M * sizeof(int16_t));
+                        ent.g = tree_g;
+                        tree_exec_.push_back(ent);
+                    } else {
+                        if (!cap_ok) strata::gpu::abandon_capture(cs_);
+                        tree_g = nullptr;
+                    }
                 }
-                if (cap_ok && strata::gpu::end_capture(cs_, &tree_g) && tree_g != nullptr) {
-                    TreeGraphEntry ent;
-                    ent.M = M;
-                    ent.use_tw = use_tw_;
-                    ent.below = qsa_below_bound_;
-                    std::memcpy(ent.parent, tree.parent, (size_t) M * sizeof(int16_t));
-                    ent.g = tree_g;
-                    tree_exec_.push_back(ent);
-                } else {
-                    if (!cap_ok) strata::gpu::abandon_capture(cs_);
-                    tree_g = nullptr;
-                }
+                tree_pos0_ = (int32_t) pos0;
             }
-            tree_pos0_ = (int32_t) pos0;
         }
     }
     bool ran_ok = false;
