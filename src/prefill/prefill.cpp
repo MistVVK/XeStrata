@@ -3288,7 +3288,7 @@ int64_t hc_strip_tokens(strata::gpu::Stream cs, int64_t n_embd) {
     if (l2 >= 22ull * 1024ull * 1024ull || strata::kernels::wmma_gfx(dev) >= 11) {
         return n_embd <= 2048 ? 2048 : 1536;
     }
-    if (l2 >= 12ull * 1024ull * 1024ull) return 1024;
+    if (l2 >= 12ull * 1024ull * 1024ull) return n_embd <= 2048 ? 2048 : 1024;
     return 0;
 }
 

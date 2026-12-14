@@ -744,7 +744,7 @@
   },
   "ESIMD_LV": {
    "reads": [
-    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5141"
+    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5229"
    ]
   },
   "EVENT_MARK": {
@@ -1011,7 +1011,7 @@
   "HC_ESIMD": {
    "reads": [
     "src/kernels/xe/fused_gr.cpp:4753",
-    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5474"
+    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5570"
    ]
   },
   "HC_FMT": {
@@ -2054,7 +2054,7 @@
   "NO_BF16_MMA": {
    "reads": [
     "src/kernels/xe/matrix_report.cpp:27",
-    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5389"
+    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5477"
    ]
   },
   "NO_BLAS": {
@@ -2772,12 +2772,12 @@
   },
   "QSA_GQA_PL": {
    "reads": [
-    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5257"
+    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5345"
    ]
   },
   "QSA_GQA_QL": {
    "reads": [
-    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5261"
+    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5349"
    ]
   },
   "QSA_IDX_Q8": {
@@ -2822,7 +2822,7 @@
   "QSA_PLANES": {
    "reads": [
     "src/kernels/xe/flash_attn.cpp:3493",
-    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5249"
+    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5337"
    ]
   },
   "QSA_ROWS": {
