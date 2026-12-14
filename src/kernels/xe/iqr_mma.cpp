@@ -407,18 +407,36 @@ inline void decode_madg_raw_to_vnni(const MadgRawUnit<G, KBITS> (&raws)[32 / JN]
                 st[e] = ((st[e] << static_cast<unsigned>(KBITS)) | code) & kStMask;
             }
             if constexpr (JN == 16) {
+                if constexpr (G == 4) {
+                    uint32_t pk4[4];
 #pragma unroll
-                for (int j = 0; j < G; ++j) {
-                    const uint32_t aj = c.mad_a_g[j];
-                    const uint32_t bj = c.mad_b_g[j];
-                    uint32_t v[4];
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t aj = c.mad_a_g[j];
+                        const uint32_t bj = c.mad_b_g[j];
+                        uint32_t v[4];
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const uint32_t h = mad_hash24(st[e], aj, bj);
-                        v[e] = static_cast<uint32_t>(xe::dp4a(static_cast<int>(h), 0x01010101, -126));
+                        for (int e = 0; e < 4; ++e) {
+                            const uint32_t h = mad_hash24(st[e], aj, bj);
+                            v[e] = static_cast<uint32_t>(xe::dp4a(static_cast<int>(h), 0x01010101, -126));
+                        }
+                        pk4[j] = pack4_i8(v[0], v[1], v[2], v[3]);
                     }
-                    bw_sg[static_cast<size_t>(vl) * kLd + static_cast<size_t>(s * G + j)] =
-                        pack4_i8(v[0], v[1], v[2], v[3]);
+                    *reinterpret_cast<sycl::uint4*>(bw_sg + static_cast<size_t>(vl) * kLd + static_cast<size_t>(s * 4)) =
+                        sycl::uint4(pk4[0], pk4[1], pk4[2], pk4[3]);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < G; ++j) {
+                        const uint32_t aj = c.mad_a_g[j];
+                        const uint32_t bj = c.mad_b_g[j];
+                        uint32_t v[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const uint32_t h = mad_hash24(st[e], aj, bj);
+                            v[e] = static_cast<uint32_t>(xe::dp4a(static_cast<int>(h), 0x01010101, -126));
+                        }
+                        bw_sg[static_cast<size_t>(vl) * kLd + static_cast<size_t>(s * G + j)] =
+                            pack4_i8(v[0], v[1], v[2], v[3]);
+                    }
                 }
             } else {
                 const int s_row = s * G;
