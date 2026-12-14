@@ -459,6 +459,7 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
         // LOOP: [0..G) running max, [G..2G) running sum, [2G..3G) rescale alpha (fused into softmax, no extra barrier
         // or per-thread run_m/run_l/acc arrays); !LOOP: [0..G) chunk max, [G..2G) chunk sum
         sycl::local_accessor<float, 1> sml(sycl::range<1>(LOOP ? 3 * G : 2 * G), hd);
+        sycl::local_accessor<uint32_t, 1> sv_raw(sycl::range<1>(KV_MODE == 5 ? (size_t) HD : 1), hd);
         hd.parallel_for(sycl::nd_range<3>({n_q, (size_t) n_kv_heads, (size_t) n_slots * THREADS}, {1, 1, THREADS}),
                         [=](sycl::nd_item<3> it) [[sycl::reqd_work_group_size(1, 1, THREADS),
                                                    sycl::reqd_sub_group_size(WARP)]] {
@@ -797,11 +798,35 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                 for (; c + 4 <= n_here; c += 4) {
                     const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
                     if ((r0 | r1 | r2 | r3) < 0) break;
-                    const auto vr = [&](int k) { const int g = ring_of(c + k); return g >= 0 ? g + v_ring : -1; };
-                    const float v0 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c], r0, t, tab, vr(0));
-                    const float v1 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 1], r1, t, tab, vr(1));
-                    const float v2 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 2], r2, t, tab, vr(2));
-                    const float v3 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 3], r3, t, tab, vr(3));
+                    float v0, v1, v2, v3;
+                    if constexpr (KV_MODE == 5) {
+                        constexpr int kRowWordsCap = HD / 4;
+                        const int rb = i4r::row_bytes(HD, cp.bits);
+                        const int rw = rb >> 2;
+                        const int ci = t / kRowWordsCap;
+                        const int wi = t - ci * kRowWordsCap;
+                        if (wi < rw) {
+                            const long long r_ci = srow[c + ci];
+                            const uint8_t* vp =
+                                (has_host && shost[c + ci] ? static_cast<const uint8_t*>(cp.hv)
+                                                           : static_cast<const uint8_t*>(cp.v)) +
+                                r_ci * (long long) rb;
+                            sv_raw[t] = reinterpret_cast<const uint32_t*>(vp)[wi];
+                        }
+                        sycl::group_barrier(grp);
+                        const uint8_t* sb = reinterpret_cast<const uint8_t*>(&sv_raw[0]);
+                        v0 = i4r::value(sb + 0 * kRowWordsCap * 4, HD, cp.bits, t);
+                        v1 = i4r::value(sb + 1 * kRowWordsCap * 4, HD, cp.bits, t);
+                        v2 = i4r::value(sb + 2 * kRowWordsCap * 4, HD, cp.bits, t);
+                        v3 = i4r::value(sb + 3 * kRowWordsCap * 4, HD, cp.bits, t);
+                        sycl::group_barrier(grp);
+                    } else {
+                        const auto vr = [&](int k) { const int g = ring_of(c + k); return g >= 0 ? g + v_ring : -1; };
+                        v0 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c], r0, t, tab, vr(0));
+                        v1 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 1], r1, t, tab, vr(1));
+                        v2 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 2], r2, t, tab, vr(2));
+                        v3 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 3], r3, t, tab, vr(3));
+                    }
                     fold(c, v0);
                     fold(c + 1, v1);
                     fold(c + 2, v2);
@@ -1318,6 +1343,28 @@ struct ChunkMqDp4aKernel {
                                     }
                                 }
                             }
+                        } else if constexpr (KV_MODE == 5) {
+                            const auto* kd = static_cast<const uint8_t*>(cp.k);
+                            const auto* kh = static_cast<const uint8_t*>(cp.hk);
+                            const int bits = cp.bits;
+                            const int rb = i4r::row_bytes(HD, bits);
+                            for (int k = warp; k < k_here; k += WARPS) {
+                                const int c = c_base + k;
+                                const long long rc = srow[c];
+                                if (rc >= 0) {
+                                    const bool use_h = has_host && shost[c] != 0;
+                                    const uint8_t* kp = (use_h ? kh : kd) + rc * (long long) rb;
+                                    float vals[N_FP];
+#pragma unroll
+                                    for (int e8 = 0; e8 < N_FP; e8 += 8) {
+                                        i4r::values<8>(kp, HD, bits, lane * N_FP + e8, vals + e8);
+                                    }
+#pragma unroll
+                                    for (int e = 0; e < N_FP; ++e) {
+                                        sk_f[((size_t) k * N_FP + (size_t) e) * SG + (size_t) lane] = vals[e] * scale;
+                                    }
+                                }
+                            }
                         } else {
                             const auto* kd = static_cast<const uint16_t*>(cp.k);
                             const auto* kh = static_cast<const uint16_t*>(cp.hk);
@@ -1442,14 +1489,35 @@ struct ChunkMqDp4aKernel {
                     for (; c + 4 <= n_cells; c += 4) {
                         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
                         if ((r0 | r1 | r2 | r3) < 0) break;
-                        const float v0 =
-                            load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c] != 0, r0, t, nullptr, -1);
-                        const float v1 =
-                            load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 1] != 0, r1, t, nullptr, -1);
-                        const float v2 =
-                            load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 2] != 0, r2, t, nullptr, -1);
-                        const float v3 =
-                            load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 3] != 0, r3, t, nullptr, -1);
+                        float v0, v1, v2, v3;
+                        if constexpr (KV_MODE == 5) {
+                            constexpr int kRowWordsCap = HD / 4;
+                            const int rb = i4r::row_bytes(HD, cp.bits);
+                            const int rw = rb >> 2;
+                            const int ci = t / kRowWordsCap;
+                            const int wi = t - ci * kRowWordsCap;
+                            auto* sv_raw = reinterpret_cast<uint32_t*>(&sk_f[0]);
+                            if (wi < rw) {
+                                const long long r_ci = srow[c + ci];
+                                const uint8_t* vp =
+                                    (has_host && shost[c + ci] != 0 ? static_cast<const uint8_t*>(cp.hv)
+                                                                    : static_cast<const uint8_t*>(cp.v)) +
+                                    r_ci * (long long) rb;
+                                sv_raw[t] = reinterpret_cast<const uint32_t*>(vp)[wi];
+                            }
+                            sycl::group_barrier(grp);
+                            const uint8_t* sb = reinterpret_cast<const uint8_t*>(sv_raw);
+                            v0 = i4r::value(sb + 0 * kRowWordsCap * 4, HD, cp.bits, t);
+                            v1 = i4r::value(sb + 1 * kRowWordsCap * 4, HD, cp.bits, t);
+                            v2 = i4r::value(sb + 2 * kRowWordsCap * 4, HD, cp.bits, t);
+                            v3 = i4r::value(sb + 3 * kRowWordsCap * 4, HD, cp.bits, t);
+                            sycl::group_barrier(grp);
+                        } else {
+                            v0 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c] != 0, r0, t, nullptr, -1);
+                            v1 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 1] != 0, r1, t, nullptr, -1);
+                            v2 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 2] != 0, r2, t, nullptr, -1);
+                            v3 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c + 3] != 0, r3, t, nullptr, -1);
+                        }
                         // Fold one V scalar across all QHP accumulators at a time to eliminate back-to-back
                         // FMA RAW stalls and keep only one float4 weight live in registers.
 #pragma unroll
@@ -1526,7 +1594,7 @@ sycl::event launch_chunk_mq_dp4a(sycl::queue& queue, const float* q_all, const Q
                                  const int32_t* ids_all, const int32_t* step_all, int n_kv_heads, int page_size,
                                  float scale, float* part_acc_all, float* part_m_all, float* part_l_all, int n_slots,
                                  size_t n_q, int cap, long long scratch_stride, int window = 0) {
-    static_assert(KV_MODE == 0 || KV_MODE == 1, "launch_chunk_mq_dp4a handles FP16 and INT8 KV");
+    static_assert(KV_MODE == 0 || KV_MODE == 1 || KV_MODE == 5, "launch_chunk_mq_dp4a handles FP16, INT8, and i4r/i6r KV");
     static_assert(SG == 16 || SG == 32, "SG must be 16 or 32");
     static_assert(HD == 128 || HD == 256, "HD must be 128 or 256");
     using K_t = ChunkMqDp4aKernel<HD, G, KV_MODE, SEL, SG>;
@@ -3032,11 +3100,12 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
         const bool allow_dense_mq =
             (ids == nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q > 1 && split == 1 && window >= 0);
         const bool allow_sel_mq =
-            (!use_nv && ids != nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q >= 4 && split == 1 &&
-             window == 0 && (kv_mode == 0 || kv_mode == 1));
+            (!use_nv && ids != nullptr && row_pools.n == 0 && pools.tree_mask == nullptr &&
+             ((n_q >= 4 && (kv_mode == 0 || kv_mode == 1)) || (n_q >= 2 && kv_mode == 5)) && split == 1 &&
+             window == 0);
         if (allow_dense_mq || allow_sel_mq) {
             const bool use_nv_fast = use_nv && (kv_mode == 0 || kv_mode == 1);
-            const bool use_dp4a_mq = !use_nv && (kv_mode == 0 || kv_mode == 1);
+            const bool use_dp4a_mq = !use_nv && (kv_mode == 0 || kv_mode == 1 || kv_mode == 5);
             const int dp4a_sg = xe::has_sub_group(queue.get_device(), 16) ? 16 : 32;
             const int qb = use_nv_fast  ? ((G <= 6) ? 8 : (G <= 12) ? 4 : 2)
                          : use_nv       ? ((G <= 8) ? 8 : (G <= 12) ? 4 : 2)
@@ -3093,7 +3162,10 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
                                                                     part_acc, part_m, part_l, n_slots, n_q, (int) cap,
                                                                     stride, window);
                 };
-                if (kv_mode == 1) {
+                if (kv_mode == 5) {
+                    if (allow_sel_mq) dispatch_dp4a(std::integral_constant<int, 5>{}, std::true_type{});
+                    else dispatch_dp4a(std::integral_constant<int, 5>{}, std::false_type{});
+                } else if (kv_mode == 1) {
                     if (allow_sel_mq) dispatch_dp4a(std::integral_constant<int, 1>{}, std::true_type{});
                     else dispatch_dp4a(std::integral_constant<int, 1>{}, std::false_type{});
                 } else {

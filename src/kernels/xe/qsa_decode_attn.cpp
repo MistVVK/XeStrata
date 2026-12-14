@@ -54,8 +54,8 @@ void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     constexpr bool kMqShape = (HD == 256 && (G == 12 || G == 8 || G == 6 || G == 4)) ||
                               (HD == 128 && (G == 16 || G == 10 || G == 8 || G == 6));
     const int kv_mode = kv_mode_of(pools);
-    const bool use_mq_sel = kMqShape && n_q >= 4 && ids != nullptr && rows.n == 0 && pools.tree_mask == nullptr &&
-                            window == 0 && (kv_mode == 0 || kv_mode == 1) &&
+    const bool use_mq_sel = kMqShape && ids != nullptr && rows.n == 0 && pools.tree_mask == nullptr &&
+                            window == 0 && ((n_q >= 4 && (kv_mode == 0 || kv_mode == 1)) || (n_q >= 2 && kv_mode == 5)) &&
                             !qsa_xe::nv_mma_attn_ok(queue_for(stream));
     // Selected multi-query windows (n_q >= 2, cap >= 512) already saturate all CUs across (n_q, n_kv, chunks),
     // so splitting each KV head across multiple WGs only doubles KV DRAM traffic for compressed KV modes.
