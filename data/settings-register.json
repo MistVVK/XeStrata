@@ -1838,8 +1838,8 @@
   },
   "MOE_2STAGE_I8": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14051",
-    "src/kernels/xe/iqr_moe.cpp:14411"
+    "src/kernels/xe/iqr_moe.cpp:14102",
+    "src/kernels/xe/iqr_moe.cpp:14462"
    ]
   },
   "MOE_CED_NATIVE_K": {
@@ -1854,43 +1854,43 @@
   },
   "MOE_DEDUP": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13590"
+    "src/kernels/xe/iqr_moe.cpp:13641"
    ]
   },
   "MOE_DEDUP_KCAP": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13608"
+    "src/kernels/xe/iqr_moe.cpp:13659"
    ]
   },
   "MOE_DIRECT_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13599"
+    "src/kernels/xe/iqr_moe.cpp:13650"
    ]
   },
   "MOE_DIRECT_MULTI": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13581"
+    "src/kernels/xe/iqr_moe.cpp:13632"
    ]
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13555"
+    "src/kernels/xe/iqr_moe.cpp:13606"
    ]
   },
   "MOE_FUSE_W2": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:15000"
+    "src/kernels/xe/iqr_moe.cpp:15051"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13575"
+    "src/kernels/xe/iqr_moe.cpp:13626"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:13570",
+    "src/kernels/xe/iqr_moe.cpp:13621",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
@@ -1899,7 +1899,7 @@
   },
   "MOE_PSHARE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13695"
+    "src/kernels/xe/iqr_moe.cpp:13746"
    ]
   },
   "MOE_TOPK": {
@@ -1919,14 +1919,14 @@
   },
   "MOE_W2_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13784",
-    "src/kernels/xe/iqr_moe.cpp:13871",
-    "src/kernels/xe/iqr_moe.cpp:13959"
+    "src/kernels/xe/iqr_moe.cpp:13835",
+    "src/kernels/xe/iqr_moe.cpp:13922",
+    "src/kernels/xe/iqr_moe.cpp:14010"
    ]
   },
   "MOE_WM_GU_BM128": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14213"
+    "src/kernels/xe/iqr_moe.cpp:14264"
    ]
   },
   "MOSS_EDIT": {

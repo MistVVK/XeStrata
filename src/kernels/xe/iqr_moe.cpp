@@ -7564,7 +7564,8 @@ struct IqrMoeXmx128EsimdKernel {
     static constexpr int kNShift = (BN == 256) ? 3 : 2;
     static constexpr int kNMask = kNThreads - 1;
     static constexpr uint32_t kSaOff = 0u;
-    static constexpr uint32_t kSaBytes = static_cast<uint32_t>(BM / 8) * 4u * 256u;   // 8 / 16 KiB
+    static constexpr uint32_t kSaBufBytes = static_cast<uint32_t>(BM / 8) * 4u * 256u;   // 8 / 16 KiB
+    static constexpr uint32_t kSaBytes = (B == 8) ? (2u * kSaBufBytes) : kSaBufBytes;    // double-buffered Sa for B=8
     static constexpr uint32_t kSbOff = kSaOff + kSaBytes;
     static constexpr uint32_t kSbBytes = (B == 8) ? 0u : (static_cast<uint32_t>(BN / 16) * 4u * 512u);  // 0 / 16 / 32 KiB
     static constexpr uint32_t kSpOff = kSbOff + kSbBytes;
@@ -7760,7 +7761,7 @@ struct IqrMoeXmx128EsimdKernel {
                     a.xq + static_cast<size_t>(safe_tok) * static_cast<size_t>(c.K) + k0));
             }
         };
-        auto store_a4_from_raw = [&](uint32_t mt, const simd<int32_t, 4>& tv,
+        auto store_a4_from_raw = [&](uint32_t sa_base, uint32_t mt, const simd<int32_t, 4>& tv,
                                      simd<int, 32> (&raw)[4]) SYCL_ESIMD_FUNCTION {
             simd<int, 32> ap[4];
 #pragma unroll
@@ -7773,10 +7774,11 @@ struct IqrMoeXmx128EsimdKernel {
             }
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                slm_block_store<int, 32>(kSaOff + (mt * 4u + static_cast<uint32_t>(p)) * 256u + sa_sub * 128u, ap[p]);
+                slm_block_store<int, 32>(kSaOff + sa_base + (mt * 4u + static_cast<uint32_t>(p)) * 256u + sa_sub * 128u,
+                                         ap[p]);
             }
         };
-        auto store_a2_from_raw = [&](uint32_t mt, const simd<int32_t, 2>& tv,
+        auto store_a2_from_raw = [&](uint32_t sa_base, uint32_t mt, const simd<int32_t, 2>& tv,
                                      simd<int, 32> (&raw)[2]) SYCL_ESIMD_FUNCTION {
             simd<int, 16> ap[4];
 #pragma unroll
@@ -7789,7 +7791,8 @@ struct IqrMoeXmx128EsimdKernel {
             }
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                slm_block_store<int, 16>(kSaOff + (mt * 4u + static_cast<uint32_t>(p)) * 256u + sa_sub * 64u, ap[p]);
+                slm_block_store<int, 16>(kSaOff + sa_base + (mt * 4u + static_cast<uint32_t>(p)) * 256u + sa_sub * 64u,
+                                         ap[p]);
             }
         };
 
@@ -7978,10 +7981,10 @@ struct IqrMoeXmx128EsimdKernel {
                     slm_block_store<uint32_t, 128>(sb_p0_off, z);
                     slm_block_store<uint32_t, 128>(sb_p1_off, z);
                 }
-                if constexpr (kA2Row) store_a2_from_raw(sa_mt0, my_tok2, ra0);
-                else store_a4_from_raw(sa_mt0, my_tok0, ra0);
+                if constexpr (kA2Row) store_a2_from_raw(0u, sa_mt0, my_tok2, ra0);
+                else store_a4_from_raw(0u, sa_mt0, my_tok0, ra0);
                 if constexpr (kAPasses >= 2) {
-                    store_a4_from_raw(8u + sa_mt0, my_tok1, ra1);
+                    store_a4_from_raw(0u, 8u + sa_mt0, my_tok1, ra1);
                 }
             } else if constexpr (is_madg_b(B)) {
                 if (u_live && kb + 1u < c.nkb) {
@@ -8001,18 +8004,19 @@ struct IqrMoeXmx128EsimdKernel {
                     slm_block_store<uint32_t, 128>(sb_p0_off, z);
                     slm_block_store<uint32_t, 128>(sb_p1_off, z);
                 }
-                if constexpr (kA2Row) store_a2_from_raw(sa_mt0, my_tok2, ra0);
-                else store_a4_from_raw(sa_mt0, my_tok0, ra0);
+                if constexpr (kA2Row) store_a2_from_raw(0u, sa_mt0, my_tok2, ra0);
+                else store_a4_from_raw(0u, sa_mt0, my_tok0, ra0);
                 if constexpr (kAPasses >= 2) {
-                    store_a4_from_raw(8u + sa_mt0, my_tok1, ra1);
+                    store_a4_from_raw(0u, 8u + sa_mt0, my_tok1, ra1);
                 }
             } else {
+                const uint32_t sa_base = (kb & 1u) * kSaBufBytes;
                 if (my_a0_live) {
-                    if constexpr (kA2Row) store_a2_from_raw(sa_mt0, my_tok2, cur_ra0);
-                    else store_a4_from_raw(sa_mt0, my_tok0, cur_ra0);
+                    if constexpr (kA2Row) store_a2_from_raw(sa_base, sa_mt0, my_tok2, cur_ra0);
+                    else store_a4_from_raw(sa_base, sa_mt0, my_tok0, cur_ra0);
                 }
                 if constexpr (kAPasses >= 2) {
-                    if (my_a1_live) store_a4_from_raw(8u + sa_mt0, my_tok1, cur_ra1);
+                    if (my_a1_live) store_a4_from_raw(sa_base, 8u + sa_mt0, my_tok1, cur_ra1);
                 }
             }
             barrier();
@@ -8075,6 +8079,7 @@ struct IqrMoeXmx128EsimdKernel {
                     }
                 }
                 if (m0_live && n0_live) {
+                    const uint32_t sa_base = (kb & 1u) * kSaBufBytes;
                     simd<int, 128> ci00 = 0, ci01 = 0, ci10 = 0, ci11 = 0;
                     [[maybe_unused]] simd<int, 128> ci20 = 0, ci21 = 0, ci30 = 0, ci31 = 0;
                     const uint32_t mt0 = static_cast<uint32_t>(wm * 2);
@@ -8094,19 +8099,19 @@ struct IqrMoeXmx128EsimdKernel {
                         const simd<int, 128> b0 = b0u.template bit_cast_view<int>();
                         const simd<int, 128> b1 = b1u.template bit_cast_view<int>();
                         const simd<int, 64> m0 =
-                            slm_block_load<int, 64>(kSaOff + (mt0 * 4u + static_cast<uint32_t>(p)) * 256u);
+                            slm_block_load<int, 64>(kSaOff + sa_base + (mt0 * 4u + static_cast<uint32_t>(p)) * 256u);
                         const simd<int, 64> m1 =
-                            slm_block_load<int, 64>(kSaOff + (mt1 * 4u + static_cast<uint32_t>(p)) * 256u);
+                            slm_block_load<int, 64>(kSaOff + sa_base + (mt1 * 4u + static_cast<uint32_t>(p)) * 256u);
                         ci00 = dpas8(ci00, b0, m0);
                         ci01 = dpas8(ci01, b1, m0);
                         ci10 = dpas8(ci10, b0, m1);
                         ci11 = dpas8(ci11, b1, m1);
                         if constexpr (BM >= 128) {
                             if (m1_live) {
-                                const simd<int, 64> m2 =
-                                    slm_block_load<int, 64>(kSaOff + ((8u + mt0) * 4u + static_cast<uint32_t>(p)) * 256u);
-                                const simd<int, 64> m3 =
-                                    slm_block_load<int, 64>(kSaOff + ((8u + mt1) * 4u + static_cast<uint32_t>(p)) * 256u);
+                                const simd<int, 64> m2 = slm_block_load<int, 64>(
+                                    kSaOff + sa_base + ((8u + mt0) * 4u + static_cast<uint32_t>(p)) * 256u);
+                                const simd<int, 64> m3 = slm_block_load<int, 64>(
+                                    kSaOff + sa_base + ((8u + mt1) * 4u + static_cast<uint32_t>(p)) * 256u);
                                 ci20 = dpas8(ci20, b0, m2);
                                 ci21 = dpas8(ci21, b1, m2);
                                 ci30 = dpas8(ci30, b0, m3);
@@ -8122,11 +8127,13 @@ struct IqrMoeXmx128EsimdKernel {
                     }
                 }
             }
-            if (kb + 1u < c.nkb) {
-                if constexpr (B < 8) {
-                    if (u_live) publish_p_to_slm<B>(nxt_r, sp_my);
+            if constexpr (B != 8) {
+                if (kb + 1u < c.nkb) {
+                    if constexpr (B < 8) {
+                        if (u_live) publish_p_to_slm<B>(nxt_r, sp_my);
+                    }
+                    barrier();
                 }
-                barrier();
             }
         };
 
@@ -8155,10 +8162,48 @@ struct IqrMoeXmx128EsimdKernel {
                         (a.y_bf16 != nullptr ? ((reinterpret_cast<uintptr_t>(a.y_bf16) & 15u) == 0u)
                                              : ((reinterpret_cast<uintptr_t>(a.y_f32) & 15u) == 0u)));
             const bool fast_bf16 = FAST || (a.y_bf16 != nullptr && aligned_y && col0 + 32u <= c.N);
+            const bool s2d_bf16 = fast_bf16 && ((reinterpret_cast<uintptr_t>(a.y_bf16) & 63u) == 0u) &&
+                                  ((a.ldy & 31) == 0) && (a.ldy >= 32) && (re.nrows > 0u);
             auto store_pass64 = [&](int pass_row0, const simd<int32_t, 16>& tok16, simd<float, 128>& a00,
                                     simd<float, 128>& a01, simd<float, 128>& a10,
                                     simd<float, 128>& a11) SYCL_ESIMD_FUNCTION {
-                if (fast_bf16) {
+                if (s2d_bf16) {
+                    uint16_t* const y_run = a.y_bf16 + static_cast<size_t>(re.rs) * static_cast<size_t>(a.ldy);
+                    const unsigned surf_w = static_cast<unsigned>(a.ldy * 2 - 1);
+                    const unsigned surf_h = re.nrows - 1u;
+                    const int rr_base0 = pass_row0 + row_base;
+                    if (static_cast<uint32_t>(rr_base0) < re.nrows) {
+                        simd<uint16_t, 256> out8;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const bool valid0 = (tok16[i] >= 0);
+                            const simd<float, 16> v0 =
+                                valid0 ? (a00.template select<16, 1>(i * 16) * rsc0) : simd<float, 16>(0.0f);
+                            const simd<float, 16> v1 =
+                                valid0 ? (a01.template select<16, 1>(i * 16) * rsc1) : simd<float, 16>(0.0f);
+                            out8.template select<16, 1>(i * 32) = bf16_from_f32_16(v0);
+                            out8.template select<16, 1>(i * 32 + 16) = bf16_from_f32_16(v1);
+                        }
+                        exp::lsc_store_2d<uint16_t, 32, 8, exp::cache_hint::streaming, exp::cache_hint::write_back>(
+                            y_run, surf_w, surf_h, surf_w, static_cast<int>(col0), rr_base0, out8);
+                    }
+                    const int rr_base1 = rr_base0 + 8;
+                    if (static_cast<uint32_t>(rr_base1) < re.nrows) {
+                        simd<uint16_t, 256> out8;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const bool valid1 = (tok16[8 + i] >= 0);
+                            const simd<float, 16> v0 =
+                                valid1 ? (a10.template select<16, 1>(i * 16) * rsc0) : simd<float, 16>(0.0f);
+                            const simd<float, 16> v1 =
+                                valid1 ? (a11.template select<16, 1>(i * 16) * rsc1) : simd<float, 16>(0.0f);
+                            out8.template select<16, 1>(i * 32) = bf16_from_f32_16(v0);
+                            out8.template select<16, 1>(i * 32 + 16) = bf16_from_f32_16(v1);
+                        }
+                        exp::lsc_store_2d<uint16_t, 32, 8, exp::cache_hint::streaming, exp::cache_hint::write_back>(
+                            y_run, surf_w, surf_h, surf_w, static_cast<int>(col0), rr_base1, out8);
+                    }
+                } else if (fast_bf16) {
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const uint32_t rr0 = static_cast<uint32_t>(pass_row0 + row_base + i);
@@ -8251,7 +8296,8 @@ struct IqrMoeXmx128GuActEsimdKernel {
     static constexpr int kNThreads = 8; // 0..3 gate, 4..7 up
     static constexpr int kThreads = 32; // 4 M x 8 N
     static constexpr uint32_t kSaOff = 0u;
-    static constexpr uint32_t kSaBytes = static_cast<uint32_t>(BM / 8) * 4u * 256u;  // 16 KiB
+    static constexpr uint32_t kSaBufBytes = static_cast<uint32_t>(BM / 8) * 4u * 256u;  // 16 KiB
+    static constexpr uint32_t kSaBytes = (B == 8) ? (2u * kSaBufBytes) : kSaBufBytes;   // double-buffered Sa for B=8
     static constexpr uint32_t kSbOff = kSaOff + kSaBytes;
     static constexpr uint32_t kSbBytes = (B == 8) ? 0u : (16u * 4u * 512u);          // 0 or 32 KiB (gate 16 + up 16)
     static constexpr uint32_t kSpOff = kSbOff + kSbBytes;
@@ -8402,7 +8448,7 @@ struct IqrMoeXmx128GuActEsimdKernel {
                     a.xq + static_cast<size_t>(safe_tok) * static_cast<size_t>(c.K) + k0));
             }
         };
-        auto store_a4_from_raw = [&](uint32_t mt, const simd<int32_t, 4>& tv,
+        auto store_a4_from_raw = [&](uint32_t sa_base, uint32_t mt, const simd<int32_t, 4>& tv,
                                      simd<int, 32> (&raw)[4]) SYCL_ESIMD_FUNCTION {
             simd<int, 32> ap[4];
 #pragma unroll
@@ -8415,7 +8461,8 @@ struct IqrMoeXmx128GuActEsimdKernel {
             }
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                slm_block_store<int, 32>(kSaOff + (mt * 4u + static_cast<uint32_t>(p)) * 256u + sa_sub * 128u, ap[p]);
+                slm_block_store<int, 32>(kSaOff + sa_base + (mt * 4u + static_cast<uint32_t>(p)) * 256u + sa_sub * 128u,
+                                         ap[p]);
             }
         };
 
@@ -8574,7 +8621,7 @@ struct IqrMoeXmx128GuActEsimdKernel {
                 simd<int, 32> ra0[4];
                 issue_a4(my_tok0, k0, ra0);
                 decode_trellis_vec_to_sb<B, FAST>(rv, st_mask, a24, mb, sb_p0_off);
-                store_a4_from_raw(sa_mt0, my_tok0, ra0);
+                store_a4_from_raw(0u, sa_mt0, my_tok0, ra0);
             } else if constexpr (is_madg_b(B)) {
                 if (kb + 1u < c.nkb) {
                     fetch_madg_vec16<madg_g_of(B), madg_k_of(B)>(c.w_u32, c.nkb, rt_u, rp_u, kb + 1u, half_u, nxt_mg);
@@ -8582,9 +8629,10 @@ struct IqrMoeXmx128GuActEsimdKernel {
                 simd<int, 32> ra0[4];
                 issue_a4(my_tok0, k0, ra0);
                 decode_madg_vec_to_sb<madg_g_of(B), madg_k_of(B)>(cur_mg, c, sb_p0_off);
-                store_a4_from_raw(sa_mt0, my_tok0, ra0);
+                store_a4_from_raw(0u, sa_mt0, my_tok0, ra0);
             } else {
-                if (my_a0_live) store_a4_from_raw(sa_mt0, my_tok0, cur_ra0);
+                const uint32_t sa_base = (kb & 1u) * kSaBufBytes;
+                if (my_a0_live) store_a4_from_raw(sa_base, sa_mt0, my_tok0, cur_ra0);
             }
             barrier();
 
@@ -8632,6 +8680,7 @@ struct IqrMoeXmx128GuActEsimdKernel {
                         w8_u32, w8_sw, w8_sh, w8_sw, x_nxt, static_cast<int>(col1));
                 }
                 if (m0_live) {
+                    const uint32_t sa_base = (kb & 1u) * kSaBufBytes;
                     simd<int, 128> ci00 = 0, ci01 = 0, ci10 = 0, ci11 = 0;
                     simd<int, 128> ci20 = 0, ci21 = 0, ci30 = 0, ci31 = 0;
                     const uint32_t mt0 = static_cast<uint32_t>(wm * 2);
@@ -8650,18 +8699,18 @@ struct IqrMoeXmx128GuActEsimdKernel {
                         const simd<int, 128> b0 = b0u.template bit_cast_view<int>();
                         const simd<int, 128> b1 = b1u.template bit_cast_view<int>();
                         const simd<int, 64> m0 =
-                            slm_block_load<int, 64>(kSaOff + (mt0 * 4u + static_cast<uint32_t>(p)) * 256u);
+                            slm_block_load<int, 64>(kSaOff + sa_base + (mt0 * 4u + static_cast<uint32_t>(p)) * 256u);
                         const simd<int, 64> m1 =
-                            slm_block_load<int, 64>(kSaOff + (mt1 * 4u + static_cast<uint32_t>(p)) * 256u);
+                            slm_block_load<int, 64>(kSaOff + sa_base + (mt1 * 4u + static_cast<uint32_t>(p)) * 256u);
                         ci00 = dpas8(ci00, b0, m0);
                         ci01 = dpas8(ci01, b1, m0);
                         ci10 = dpas8(ci10, b0, m1);
                         ci11 = dpas8(ci11, b1, m1);
                         if (m1_live) {
-                            const simd<int, 64> m2 =
-                                slm_block_load<int, 64>(kSaOff + ((8u + mt0) * 4u + static_cast<uint32_t>(p)) * 256u);
-                            const simd<int, 64> m3 =
-                                slm_block_load<int, 64>(kSaOff + ((8u + mt1) * 4u + static_cast<uint32_t>(p)) * 256u);
+                            const simd<int, 64> m2 = slm_block_load<int, 64>(
+                                kSaOff + sa_base + ((8u + mt0) * 4u + static_cast<uint32_t>(p)) * 256u);
+                            const simd<int, 64> m3 = slm_block_load<int, 64>(
+                                kSaOff + sa_base + ((8u + mt1) * 4u + static_cast<uint32_t>(p)) * 256u);
                             ci20 = dpas8(ci20, b0, m2);
                             ci21 = dpas8(ci21, b1, m2);
                             ci30 = dpas8(ci30, b0, m3);
@@ -8674,9 +8723,11 @@ struct IqrMoeXmx128GuActEsimdKernel {
                     }
                 }
             }
-            if (kb + 1u < c.nkb) {
-                if constexpr (B < 8) publish_p_to_slm<B>(nxt_r, sp_my);
-                barrier();
+            if constexpr (B != 8) {
+                if (kb + 1u < c.nkb) {
+                    if constexpr (B < 8) publish_p_to_slm<B>(nxt_r, sp_my);
+                    barrier();
+                }
             }
         };
 
