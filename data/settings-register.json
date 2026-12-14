@@ -1838,8 +1838,8 @@
   },
   "MOE_2STAGE_I8": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13433",
-    "src/kernels/xe/iqr_moe.cpp:13793"
+    "src/kernels/xe/iqr_moe.cpp:14051",
+    "src/kernels/xe/iqr_moe.cpp:14411"
    ]
   },
   "MOE_CED_NATIVE_K": {
@@ -1854,47 +1854,52 @@
   },
   "MOE_DEDUP": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13023"
+    "src/kernels/xe/iqr_moe.cpp:13590"
    ]
   },
   "MOE_DEDUP_KCAP": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13041"
+    "src/kernels/xe/iqr_moe.cpp:13608"
    ]
   },
   "MOE_DIRECT_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13032"
+    "src/kernels/xe/iqr_moe.cpp:13599"
    ]
   },
   "MOE_DIRECT_MULTI": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13014"
+    "src/kernels/xe/iqr_moe.cpp:13581"
    ]
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:12988"
+    "src/kernels/xe/iqr_moe.cpp:13555"
    ]
   },
   "MOE_FUSE_W2": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14382"
+    "src/kernels/xe/iqr_moe.cpp:15000"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13008"
+    "src/kernels/xe/iqr_moe.cpp:13575"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:13003",
+    "src/kernels/xe/iqr_moe.cpp:13570",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
     "src/kernels/xe/xmx_gemm.cpp:669"
+   ]
+  },
+  "MOE_PSHARE": {
+   "reads": [
+    "src/kernels/xe/iqr_moe.cpp:13695"
    ]
   },
   "MOE_TOPK": {
@@ -1914,14 +1919,14 @@
   },
   "MOE_W2_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13172",
-    "src/kernels/xe/iqr_moe.cpp:13253",
-    "src/kernels/xe/iqr_moe.cpp:13341"
+    "src/kernels/xe/iqr_moe.cpp:13784",
+    "src/kernels/xe/iqr_moe.cpp:13871",
+    "src/kernels/xe/iqr_moe.cpp:13959"
    ]
   },
   "MOE_WM_GU_BM128": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13595"
+    "src/kernels/xe/iqr_moe.cpp:14213"
    ]
   },
   "MOSS_EDIT": {
