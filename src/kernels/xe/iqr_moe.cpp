@@ -5724,6 +5724,7 @@ struct MoeGuActMmaArgs {
     const uint8_t* xform_sign = nullptr;
     float act_scale = 1.0f;
     bool zero_empty_scale = false;
+    uint16_t* act_out_bf16 = nullptr;
 };
 
 template<int BM, int BN, int kLanes>
@@ -8330,11 +8331,19 @@ struct IqrMoeXmx128GuActEsimdKernel {
             const simd<uint32_t, 32> z = 0u;
             for (uint32_t rr = static_cast<uint32_t>(t); rr < re.nrows; rr += static_cast<uint32_t>(kThreads)) {
                 const size_t row_abs = static_cast<size_t>(re.rs) + static_cast<size_t>(rr);
-                block_store<uint32_t, 32>(
-                    reinterpret_cast<uint32_t*>(a.h_q + row_abs * static_cast<size_t>(a.inter) +
-                                                static_cast<size_t>(tn) * 128u),
-                    z, properties{alignment<32>});
-                a.h_s[row_abs * static_cast<size_t>(ngrp_h) + static_cast<size_t>(tn)] = 1.0f;
+                if (a.act_out_bf16 != nullptr) {
+                    auto* dst = reinterpret_cast<uint32_t*>(a.act_out_bf16 + row_abs * static_cast<size_t>(a.inter) +
+                                                            static_cast<size_t>(tn) * 128u);
+                    block_store<uint32_t, 32>(dst, z, properties{alignment<32>});
+                    block_store<uint32_t, 32>(dst + 32u, z, properties{alignment<32>});
+                } else {
+                    block_store<uint32_t, 32>(
+                        reinterpret_cast<uint32_t*>(a.h_q + row_abs * static_cast<size_t>(a.inter) +
+                                                    static_cast<size_t>(tn) * 128u),
+                        z, properties{alignment<32>});
+                    a.h_s[row_abs * static_cast<size_t>(ngrp_h) + static_cast<size_t>(tn)] =
+                        a.zero_empty_scale ? 0.0f : 1.0f;
+                }
             }
             return;
         }
@@ -8788,15 +8797,16 @@ struct IqrMoeXmx128GuActEsimdKernel {
             }
             barrier();
             // All 32 threads transform 2 rows each (64 rows total), 128 cols in registers with zero extra barriers.
+            const bool swiglu_bf16_only = (a.act_out_bf16 != nullptr);
             simd<float, 128> sm_v(1.0f);
-            if (a.act_rotated && a.xform_smooth_inv != nullptr) {
+            if (!swiglu_bf16_only && a.act_rotated && a.xform_smooth_inv != nullptr) {
                 sm_v.template select<64, 1>(0) =
                     block_load<float, 64>(a.xform_smooth_inv + static_cast<size_t>(tn) * 128u);
                 sm_v.template select<64, 1>(64) =
                     block_load<float, 64>(a.xform_smooth_inv + static_cast<size_t>(tn) * 128u + 64u);
             }
             simd<uint32_t, 128> sign_xor(0u);
-            if (a.act_rotated && a.xform_sign != nullptr) {
+            if (!swiglu_bf16_only && a.act_rotated && a.xform_sign != nullptr) {
                 const auto* sp32 = reinterpret_cast<const uint32_t*>(a.xform_sign + static_cast<size_t>(tn) * 16u);
                 const simd<uint32_t, 32> bit_pos(0u, 1u);
 #pragma unroll
@@ -8811,49 +8821,74 @@ struct IqrMoeXmx128GuActEsimdKernel {
                 const uint32_t r_loc = static_cast<uint32_t>(t * 2 + ri);
                 const uint32_t rr = pass_row0 + r_loc;
                 if (rr < re.nrows) {
-                    simd<float, 128> v;
-#pragma unroll
-                    for (int half = 0; half < 2; ++half) {
-                        const uint32_t off = r_loc * 256u + static_cast<uint32_t>(half) * 128u;
-                        simd<uint32_t, 32> g32 = slm_block_load<uint32_t, 32>(kEpiGateOff + off);
-                        simd<uint32_t, 32> u32 = slm_block_load<uint32_t, 32>(kEpiUpOff + off);
-                        simd<uint16_t, 64> g16 = g32.template bit_cast_view<uint16_t>();
-                        simd<uint16_t, 64> u16 = u32.template bit_cast_view<uint16_t>();
-                        simd<uint32_t, 64> gf_u = simd<uint32_t, 64>(g16) << 16u;
-                        simd<uint32_t, 64> uf_u = simd<uint32_t, 64>(u16) << 16u;
-                        simd<float, 64> gv = gf_u.template bit_cast_view<float>();
-                        simd<float, 64> uv = uf_u.template bit_cast_view<float>();
-                        simd<float, 64> sw =
-                            (gv / (1.0f + sycl::ext::intel::esimd::exp(-gv))) * uv;
-                        // Match MoeActHadQuantGroupKernel<BF16_IN=true> BF16 intermediate rounding
-                        simd<uint32_t, 64> su = sw.template bit_cast_view<uint32_t>();
-                        const simd_mask<64> is_nan = (su & 0x7FFFFFFFu) > 0x7F800000u;
-                        simd<uint32_t, 64> sr = (su + ((su >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u;
-                        sr.merge(su | 0x00400000u, is_nan);
-                        v.template select<64, 1>(half * 64) = sr.template bit_cast_view<float>();
-                    }
-                    if (a.act_rotated) {
-                        if (a.xform_smooth_inv != nullptr) v = v * sm_v;
-                        if (a.xform_sign != nullptr) {
-                            simd<uint32_t, 128> vu = v.template bit_cast_view<uint32_t>() ^ sign_xor;
-                            v = vu.template bit_cast_view<float>();
-                        }
-                        fwht128_esimd(v);
-                        if (a.act_scale != 1.0f) v = v * a.act_scale;
-                    }
-                    const float amax = hmax<float>(abs(v));
-                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : (a.zero_empty_scale ? 0.0f : 1.0f);
-                    const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
-                    simd<float, 128> qf = max(min(rnde<float>(v * inv), simd<float, 128>(127.0f)),
-                                              simd<float, 128>(-127.0f));
-                    simd<int32_t, 128> qi32 = qf;
-                    simd<int8_t, 128> q8 = qi32;
                     const size_t row_abs = static_cast<size_t>(re.rs) + static_cast<size_t>(rr);
-                    block_store<uint32_t, 32>(
-                        reinterpret_cast<uint32_t*>(a.h_q + row_abs * static_cast<size_t>(a.inter) +
-                                                    static_cast<size_t>(tn) * 128u),
-                        q8.template bit_cast_view<uint32_t>(), properties{alignment<32>});
-                    a.h_s[row_abs * static_cast<size_t>(ngrp_h) + static_cast<size_t>(tn)] = sc;
+                    if (swiglu_bf16_only) {
+                        auto* dst = reinterpret_cast<uint32_t*>(a.act_out_bf16 + row_abs * static_cast<size_t>(a.inter) +
+                                                                static_cast<size_t>(tn) * 128u);
+#pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            const uint32_t off = r_loc * 256u + static_cast<uint32_t>(half) * 128u;
+                            simd<uint32_t, 32> g32 = slm_block_load<uint32_t, 32>(kEpiGateOff + off);
+                            simd<uint32_t, 32> u32 = slm_block_load<uint32_t, 32>(kEpiUpOff + off);
+                            simd<uint16_t, 64> g16 = g32.template bit_cast_view<uint16_t>();
+                            simd<uint16_t, 64> u16 = u32.template bit_cast_view<uint16_t>();
+                            simd<uint32_t, 64> gf_u = simd<uint32_t, 64>(g16) << 16u;
+                            simd<uint32_t, 64> uf_u = simd<uint32_t, 64>(u16) << 16u;
+                            simd<float, 64> gv = gf_u.template bit_cast_view<float>();
+                            simd<float, 64> uv = uf_u.template bit_cast_view<float>();
+                            simd<float, 64> sw = (gv / (1.0f + sycl::ext::intel::esimd::exp(-gv))) * uv;
+                            simd<uint32_t, 64> su = sw.template bit_cast_view<uint32_t>();
+                            const simd_mask<64> is_nan = (su & 0x7FFFFFFFu) > 0x7F800000u;
+                            simd<uint32_t, 64> sr = (su + ((su >> 16u) & 1u) + 0x7FFFu) >> 16u;
+                            sr.merge((su >> 16u) | 64u, is_nan);
+                            simd<uint16_t, 64> hb = sr;
+                            block_store<uint32_t, 32>(dst + static_cast<uint32_t>(half) * 32u,
+                                                      hb.template bit_cast_view<uint32_t>(), properties{alignment<32>});
+                        }
+                    } else {
+                        simd<float, 128> v;
+#pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            const uint32_t off = r_loc * 256u + static_cast<uint32_t>(half) * 128u;
+                            simd<uint32_t, 32> g32 = slm_block_load<uint32_t, 32>(kEpiGateOff + off);
+                            simd<uint32_t, 32> u32 = slm_block_load<uint32_t, 32>(kEpiUpOff + off);
+                            simd<uint16_t, 64> g16 = g32.template bit_cast_view<uint16_t>();
+                            simd<uint16_t, 64> u16 = u32.template bit_cast_view<uint16_t>();
+                            simd<uint32_t, 64> gf_u = simd<uint32_t, 64>(g16) << 16u;
+                            simd<uint32_t, 64> uf_u = simd<uint32_t, 64>(u16) << 16u;
+                            simd<float, 64> gv = gf_u.template bit_cast_view<float>();
+                            simd<float, 64> uv = uf_u.template bit_cast_view<float>();
+                            simd<float, 64> sw =
+                                (gv / (1.0f + sycl::ext::intel::esimd::exp(-gv))) * uv;
+                            // Match MoeActHadQuantGroupKernel<BF16_IN=true> BF16 intermediate rounding
+                            simd<uint32_t, 64> su = sw.template bit_cast_view<uint32_t>();
+                            const simd_mask<64> is_nan = (su & 0x7FFFFFFFu) > 0x7F800000u;
+                            simd<uint32_t, 64> sr = (su + ((su >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u;
+                            sr.merge(su | 0x00400000u, is_nan);
+                            v.template select<64, 1>(half * 64) = sr.template bit_cast_view<float>();
+                        }
+                        if (a.act_rotated) {
+                            if (a.xform_smooth_inv != nullptr) v = v * sm_v;
+                            if (a.xform_sign != nullptr) {
+                                simd<uint32_t, 128> vu = v.template bit_cast_view<uint32_t>() ^ sign_xor;
+                                v = vu.template bit_cast_view<float>();
+                            }
+                            fwht128_esimd(v);
+                            if (a.act_scale != 1.0f) v = v * a.act_scale;
+                        }
+                        const float amax = hmax<float>(abs(v));
+                        const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : (a.zero_empty_scale ? 0.0f : 1.0f);
+                        const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                        simd<float, 128> qf = max(min(rnde<float>(v * inv), simd<float, 128>(127.0f)),
+                                                  simd<float, 128>(-127.0f));
+                        simd<int32_t, 128> qi32 = qf;
+                        simd<int8_t, 128> q8 = qi32;
+                        block_store<uint32_t, 32>(
+                            reinterpret_cast<uint32_t*>(a.h_q + row_abs * static_cast<size_t>(a.inter) +
+                                                        static_cast<size_t>(tn) * 128u),
+                            q8.template bit_cast_view<uint32_t>(), properties{alignment<32>});
+                        a.h_s[row_abs * static_cast<size_t>(ngrp_h) + static_cast<size_t>(tn)] = sc;
+                    }
                 }
             }
         };
@@ -13503,6 +13538,7 @@ struct IqrMoeDequantToI8Kernel {
     const int32_t* expert_off;
     int8_t* w8_base;
     size_t w8_stride;
+    size_t scale_off;   // > 0: unified multi-bucket mode (slot=e, copy RowF32 scale to w8_base + e*w8_stride + scale_off)
     uint32_t wgs_per_exp;
     sycl::local_accessor<uint8_t, 1> lm;
 
@@ -13512,7 +13548,10 @@ struct IqrMoeDequantToI8Kernel {
         const uint32_t e = gid / wgs_per_exp;
         if (e >= w.n_expert) return;
         if (expert_off[e + 1u] <= expert_off[e]) return;
-        const int32_t sl = (w.blob_base != nullptr && w.res_slot != nullptr) ? w.res_slot[e] : static_cast<int32_t>(e);
+        const int32_t sl =
+            (scale_off > 0u) ? static_cast<int32_t>(e)
+                             : ((w.blob_base != nullptr && w.res_slot != nullptr) ? w.res_slot[e]
+                                                                                  : static_cast<int32_t>(e));
         if (sl < 0) return;
         DevCtx c{};
         if (!resolve_expert_dev(w, static_cast<int32_t>(e), c)) return;
@@ -13546,13 +13585,84 @@ struct IqrMoeDequantToI8Kernel {
                                                 static_cast<size_t>(c.K) +
                                       k0 + static_cast<size_t>(c16) * 16u) = v;
         }
+        if (scale_off > 0u && kb == 0u && lane < 16) {
+            reinterpret_cast<float*>(dst + scale_off)[row0 + static_cast<uint32_t>(lane)] =
+                static_cast<const float*>(c.scale)[row0 + static_cast<uint32_t>(lane)];
+        }
     }
 };
 
+// Native SG=16 MoE dequantizer for 16-wide GPUs (avoids SIMD32 emulation on Xe2 while keeping coalesced 128B stores).
 template<int B>
-sycl::event launch_moe_dequant_i8_k(sycl::queue& q, const MoeWeightsDev& w, const int32_t* expert_off, int8_t* w8_base,
-                                    size_t w8_stride) {
-    using K_t = IqrMoeDequantToI8Kernel<B>;
+struct IqrMoeDequantToI8Sg16Kernel {
+    static constexpr int kWaves = 8;
+    static constexpr int kLanes = kWaves * 16;  // 128 threads
+    static constexpr int kTrLd = 33;
+    static constexpr int kTrDwords = 16 * kTrLd;
+    static constexpr int kLocal = kWaves * kTrDwords * 4;  // 16896 B
+    MoeWeightsDev w;
+    const int32_t* expert_off;
+    int8_t* w8_base;
+    size_t w8_stride;
+    size_t scale_off;
+    uint32_t wgs_per_exp;
+    sycl::local_accessor<uint8_t, 1> lm;
+
+    [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(16))]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t gid = static_cast<uint32_t>(it.get_group(0));
+        const uint32_t e = gid / wgs_per_exp;
+        if (e >= w.n_expert) return;
+        if (expert_off[e + 1u] <= expert_off[e]) return;
+        const int32_t sl =
+            (scale_off > 0u) ? static_cast<int32_t>(e)
+                             : ((w.blob_base != nullptr && w.res_slot != nullptr) ? w.res_slot[e]
+                                                                                  : static_cast<int32_t>(e));
+        if (sl < 0) return;
+        DevCtx c{};
+        if (!resolve_expert_dev(w, static_cast<int32_t>(e), c)) return;
+
+        const auto sg = it.get_sub_group();
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const uint32_t wg_in_e = gid - e * wgs_per_exp;
+        const uint32_t n_tiles = c.N / 16u;
+        const uint32_t total = n_tiles * c.nkb;
+        const uint32_t uid = wg_in_e * static_cast<uint32_t>(kWaves) + static_cast<uint32_t>(sgid);
+        if (uid >= total) return;
+        const uint32_t rt = uid / c.nkb;
+        const uint32_t kb = uid - rt * c.nkb;
+
+        auto* s_tr = reinterpret_cast<uint32_t*>(lm.template get_multi_ptr<sycl::access::decorated::no>().get()) +
+                     static_cast<size_t>(sgid) * kTrDwords;
+        decode_unit_to_str32<B, kTrLd, 1>(c, rt, kb, lane, s_tr, 0);
+        decode_unit_to_str32<B, kTrLd, 1>(c, rt, kb, lane + 16, s_tr, 0);
+        sycl::group_barrier(sg);
+
+        int8_t* dst = w8_base + static_cast<size_t>(sl) * w8_stride;
+        const uint32_t row0 = rt * 16u;
+        const size_t k0 = static_cast<size_t>(kb) * kBlockK;
+        const int dr = lane >> 3;   // 0..1
+        const int c16 = lane & 7;   // 0..7 (8 * 16B = 128B coalesced line)
+#pragma unroll
+        for (int rr = 0; rr < 16; rr += 2) {
+            const uint32_t* src = s_tr + static_cast<size_t>(rr + dr) * kTrLd + static_cast<size_t>(c16) * 4u;
+            const u32x4 v{src[0], src[1], src[2], src[3]};
+            *reinterpret_cast<u32x4*>(dst + static_cast<size_t>(row0 + static_cast<uint32_t>(rr + dr)) *
+                                                static_cast<size_t>(c.K) +
+                                      k0 + static_cast<size_t>(c16) * 16u) = v;
+        }
+        if (scale_off > 0u && kb == 0u) {
+            reinterpret_cast<float*>(dst + scale_off)[row0 + static_cast<uint32_t>(lane)] =
+                static_cast<const float*>(c.scale)[row0 + static_cast<uint32_t>(lane)];
+        }
+    }
+};
+
+template<int B, template<int> class KT>
+sycl::event launch_moe_dequant_i8_kt(sycl::queue& q, const MoeWeightsDev& w, const int32_t* expert_off,
+                                     int8_t* w8_base, size_t w8_stride, size_t scale_off) {
+    using K_t = KT<B>;
     const uint32_t units_per_exp = (w.N / 16u) * w.nkb;
     const uint32_t wgs_per_exp = (units_per_exp + static_cast<uint32_t>(K_t::kWaves) - 1u) /
                                  static_cast<uint32_t>(K_t::kWaves);
@@ -13560,23 +13670,32 @@ sycl::event launch_moe_dequant_i8_k(sycl::queue& q, const MoeWeightsDev& w, cons
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(K_t::kLocal)), h);
         h.parallel_for(sycl::nd_range<1>(groups * static_cast<size_t>(K_t::kLanes), static_cast<size_t>(K_t::kLanes)),
-                       K_t{w, expert_off, w8_base, w8_stride, wgs_per_exp, lm});
+                       K_t{w, expert_off, w8_base, w8_stride, scale_off, wgs_per_exp, lm});
     });
 }
 
 sycl::event dispatch_moe_dequant_i8(sycl::queue& q, const MoeWeightsDev& w, const int32_t* expert_off, int b_code,
-                                    int8_t* w8_base, size_t w8_stride) {
+                                    int8_t* w8_base, size_t w8_stride, size_t scale_off = 0u) {
+    const bool use_sg16 = (pick_gemv_sg(q.get_device()) == 16);
+    auto go = [&](auto b_tag) {
+        constexpr int kB = decltype(b_tag)::value;
+        return use_sg16 ? launch_moe_dequant_i8_kt<kB, IqrMoeDequantToI8Sg16Kernel>(q, w, expert_off, w8_base,
+                                                                                    w8_stride, scale_off)
+                        : launch_moe_dequant_i8_kt<kB, IqrMoeDequantToI8Kernel>(q, w, expert_off, w8_base, w8_stride,
+                                                                                scale_off);
+    };
     switch (b_code) {
-        case 2: return launch_moe_dequant_i8_k<2>(q, w, expert_off, w8_base, w8_stride);
-        case 3: return launch_moe_dequant_i8_k<3>(q, w, expert_off, w8_base, w8_stride);
-        case 4: return launch_moe_dequant_i8_k<4>(q, w, expert_off, w8_base, w8_stride);
-        case 5: return launch_moe_dequant_i8_k<5>(q, w, expert_off, w8_base, w8_stride);
-        case 6: return launch_moe_dequant_i8_k<6>(q, w, expert_off, w8_base, w8_stride);
-        case 7: return launch_moe_dequant_i8_k<7>(q, w, expert_off, w8_base, w8_stride);
-        case 10: return launch_moe_dequant_i8_k<10>(q, w, expert_off, w8_base, w8_stride);
-        case 11: return launch_moe_dequant_i8_k<11>(q, w, expert_off, w8_base, w8_stride);
-        case 12: return launch_moe_dequant_i8_k<12>(q, w, expert_off, w8_base, w8_stride);
-        default: return launch_moe_dequant_i8_k<13>(q, w, expert_off, w8_base, w8_stride);
+        case 2: return go(std::integral_constant<int, 2>{});
+        case 3: return go(std::integral_constant<int, 3>{});
+        case 4: return go(std::integral_constant<int, 4>{});
+        case 5: return go(std::integral_constant<int, 5>{});
+        case 6: return go(std::integral_constant<int, 6>{});
+        case 7: return go(std::integral_constant<int, 7>{});
+        case 8: return go(std::integral_constant<int, 8>{});
+        case 10: return go(std::integral_constant<int, 10>{});
+        case 11: return go(std::integral_constant<int, 11>{});
+        case 12: return go(std::integral_constant<int, 12>{});
+        default: return go(std::integral_constant<int, 13>{});
     }
 }
 
@@ -14141,7 +14260,8 @@ void launch_moe_gu_act_esimd_bucket(sycl::queue& q, const MoeExpertWeights& w, c
                                     const MoeSortedRoute& route, int inter, bool act_rotated, int8_t* h_q, float* h_s,
                                     void* scratch, const float* xform_smooth_inv = nullptr,
                                     const uint8_t* xform_sign = nullptr, float act_scale = 1.0f,
-                                    bool zero_empty_scale = false, int8_t* w8_scratch = nullptr) {
+                                    bool zero_empty_scale = false, int8_t* w8_scratch = nullptr,
+                                    uint16_t* act_out_bf16 = nullptr) {
     const MoeWeightsDev wd = make_weights_dev(w);
     MoeWeightsDev wd_run = wd;
     bool eff_i8 = (w.mat.form.kind == Kind::SignedI8);
@@ -14191,6 +14311,7 @@ void launch_moe_gu_act_esimd_bucket(sycl::queue& q, const MoeExpertWeights& w, c
     args.xform_sign = xform_sign;
     args.act_scale = act_scale;
     args.zero_empty_scale = zero_empty_scale;
+    args.act_out_bf16 = act_out_bf16;
 
     if (eff_i8) {
         launch_moe_gu_act_esimd_k<MoeXmx128GuActEsimd<8>>(q, args, cap_mma);
@@ -14199,6 +14320,81 @@ void launch_moe_gu_act_esimd_bucket(sycl::queue& q, const MoeExpertWeights& w, c
         if (is_fast) dispatch_moe_gu_act_esimd_b<MoeXmx128GuActEsimdFast>(q, args, w.mat.form.bits, cap_mma);
         else dispatch_moe_gu_act_esimd_b<MoeXmx128GuActEsimd>(q, args, w.mat.form.bits, cap_mma);
     }
+}
+
+// Unify multiple RowF32 MoE buckets (e.g. mixed B=2/B=3/MadG in MIX2) into a single contiguous SignedI8
+// MoeExpertWeights backed by AuxW8Fp8Scratch so prefill launches ONE RunMap + ONE wide-tile GEMM instead of
+// N_buckets separate launches with tail wave imbalance and redundant empty WGs.
+bool try_unify_moe_buckets_i8(sycl::queue& q, void* stream, const MoeExpertWeights* buckets, int n_b,
+                              const int32_t* expert_off, int n_slots, bool is_gu, MoeExpertWeights& unified_out) {
+    if (n_b < 2 || !buckets || !expert_off) return false;
+    static const int moe_2stage_mode = strata::env_auto("MOE_2STAGE_I8");
+    if (moe_2stage_mode == 0) return false;
+    if (q.ext_oneapi_get_state() == syclex::queue_state::recording) return false;
+    const int n_expert = buckets[0].n_expert;
+    const int N = buckets[0].mat.rows;
+    const int K = buckets[0].mat.cols;
+    if (n_expert <= 0 || N <= 0 || K <= 0 || (N % 16) != 0 || (K % kBlockK) != 0) return false;
+    const uint32_t mean_rows = static_cast<uint32_t>(n_slots) / static_cast<uint32_t>(n_expert);
+    const uint32_t min_rows = is_gu ? 48u : ((moe_2stage_mode == 1) ? 48u : 384u);
+    if (mean_rows < min_rows) return false;
+
+    int sum_active = 0;
+    for (int b = 0; b < n_b; ++b) {
+        const auto& w = buckets[b];
+        if (w.n_expert != n_expert || w.mat.rows != N || w.mat.cols != K) return false;
+        if (w.mat.form.scale != ScaleKind::RowF32 || w.mat.has_scale2 || w.fallback_blobs != nullptr) return false;
+        const bool is_mad = (w.mat.form.kind == Kind::TrellisMad && w.mat.form.bits >= 2 && w.mat.form.bits <= 7);
+        const bool is_madg = (w.mat.form.kind == Kind::TrellisMadG &&
+                              madg_recipe_valid(w.mat.form.g, w.mat.form.bits, w.mat.form.state_bits, w.mat.form.run_rows));
+        const bool is_i8 = (w.mat.form.kind == Kind::SignedI8);
+        if (!is_mad && !is_madg && !is_i8) return false;
+        const bool mode12_ok = (w.blob_base != nullptr && w.fallback_blobs == nullptr);
+        const bool mode3_ok = (w.blob_base == nullptr && w.codes_ptrs != nullptr && w.scale_ptrs != nullptr);
+        if (!mode12_ok && !mode3_ok) return false;
+        if (w.n_active <= 0) return false;
+        sum_active += w.n_active;
+    }
+    if (sum_active != n_expert) return false;
+
+    const size_t w8_bytes = align256(static_cast<size_t>(N) * static_cast<size_t>(K));
+    const size_t sc_bytes = align256(static_cast<size_t>(N) * sizeof(float));
+    const size_t slot_stride = w8_bytes + sc_bytes;
+    const size_t total_bytes = static_cast<size_t>(n_expert) * slot_stride;
+    int8_t* w8_buf = acquire_moe_i8_scratch(q, stream, total_bytes);
+    if (w8_buf == nullptr) return false;
+
+    for (int b = 0; b < n_b; ++b) {
+        const auto& w = buckets[b];
+        const MoeWeightsDev wd = make_weights_dev(w);
+        const int orig_b = (w.mat.form.kind == Kind::SignedI8)
+                               ? 8
+                               : ((w.mat.form.kind == Kind::TrellisMadG)
+                                      ? madg_b_code(w.mat.form.g, w.mat.form.bits)
+                                      : w.mat.form.bits);
+        (void) dispatch_moe_dequant_i8(q, wd, expert_off, orig_b, w8_buf, slot_stride, w8_bytes);
+    }
+
+    unified_out = buckets[0];
+    unified_out.mat.form.kind = Kind::SignedI8;
+    unified_out.mat.form.bits = 8;
+    unified_out.mat.form.scale = ScaleKind::RowF32;
+    unified_out.mat.codes_off = 0u;
+    unified_out.mat.scale_off = w8_bytes;
+    unified_out.mat.has_scale2 = false;
+    unified_out.mat.has_aux = false;
+    unified_out.n_active = n_expert;
+    unified_out.blob_base = reinterpret_cast<const uint8_t*>(w8_buf);
+    unified_out.blob_stride = slot_stride;
+    unified_out.mat_off = 0u;
+    unified_out.res_slot = nullptr;
+    unified_out.slot_offsets = nullptr;
+    unified_out.fallback_blobs = nullptr;
+    unified_out.codes_ptrs = nullptr;
+    unified_out.scale_ptrs = nullptr;
+    unified_out.scale2_ptrs = nullptr;
+    unified_out.aux_ptrs = nullptr;
+    return true;
 }
 
 template<class KT>
@@ -14494,14 +14690,11 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
             // Standard SYCL IqrMoeXmx128M128 decodes group-scaled MIX2 v2 weights (TrellisMadG and non-RowF32
             // TrellisMad) across 256 work-items and measured 17-27% faster than 16-thread generic ESIMD on Arc Pro B70
             // 32k prefill (5,815 vs 4,945 / 4,584 tok/s). Keep ESIMD for MIX1 RowF32 TrellisMad fast-path and SignedI8
-            // (including 2-stage dequanted INT8 weights).
+            // (including 2-stage dequanted INT8 weights). Prefer 16-thread BM=128 BN=128 (2 WGs/Xe2-core at 256 GRF)
+            // over 32-thread BN=256 (1 WG/core) so K-loop barriers overlap across WGs (+25-42% on B70).
             const bool use_esimd =
                 (eff_is_i8 || (!is_madg && !w.mat.form.is_mix_v2())) && iqr_moe_esimd_enabled() && moe_esimd_usable(dev);
-            if (use_esimd && mean_rows >= 48u && eff_is_i8 && wd.N >= 256u &&
-                moe_esimd_fits<MoeXmx256EsimdM128<8>>(dev)) {
-                lg_tier = 8;
-                bm = 128u;
-            } else if (use_esimd && mean_rows >= 48u && moe_esimd_fits<MoeXmx128EsimdM128<4>>(dev)) {
+            if (use_esimd && mean_rows >= 48u && moe_esimd_fits<MoeXmx128EsimdM128<4>>(dev)) {
                 lg_tier = 6;
                 bm = 128u;
             } else if (use_esimd && mean_rows >= 24u && moe_esimd_fits<MoeXmx128Esimd<4>>(dev)) {
@@ -15431,6 +15624,9 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
     const bool dn_is_v2 = dn.mat.form.is_mix_v2();
     const bool allow_gu_fuse =
         !dn_is_v2 || (dn.mat.form.fwht_block == 0 || dn.mat.form.fwht_block == kBlockK);
+    const bool allow_gu_swiglu_only =
+        dn_is_v2 && (dn.mat.form.fwht_block == 256 || dn.mat.form.fwht_block == 512) &&
+        (gu_live == nullptr && gu_fb == nullptr);
     const bool fuse_act_rot = dn_is_v2 ? (dn.mat.form.fwht_block == kBlockK) : dn.mat.form.rotated;
     const float* fuse_sm = (dn_is_v2 && fuse_act_rot) ? dn.xform_smooth_inv : nullptr;
     const uint8_t* fuse_sg = (dn_is_v2 && fuse_act_rot) ? dn.xform_sign : nullptr;
@@ -15439,7 +15635,7 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
     int8_t* gu_w8_buf = nullptr;
     const bool use_gu_esimd_1stage =
         allow_gu_fuse && can_fuse_moe_gu_act_esimd(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q);
-    if (!use_gu_esimd_1stage && allow_gu_fuse &&
+    if (!use_gu_esimd_1stage && (allow_gu_fuse || allow_gu_swiglu_only) &&
         can_fuse_moe_gu_act_esimd_2stage(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q, gu_w8_bytes)) {
         gu_w8_buf = acquire_moe_i8_scratch(q, stream, gu_w8_bytes);
     }
@@ -15472,9 +15668,20 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                                            run_map_scr, fuse_sm, fuse_sg, fuse_sc, dn_is_v2);
         }
     } else if (gu_w8_buf != nullptr) {
-        for (int b = 0; b < n_gu; ++b) {
-            launch_moe_gu_act_esimd_bucket(q, gu_buckets[b], gu_xq, gu_xs, r_gu, inter, fuse_act_rot, h_q, h_s,
-                                           run_map_scr, fuse_sm, fuse_sg, fuse_sc, dn_is_v2, gu_w8_buf);
+        uint16_t* const act_bf16 = allow_gu_fuse ? nullptr : static_cast<uint16_t*>(gu_out);
+        MoeExpertWeights unified_gu{};
+        if (try_unify_moe_buckets_i8(q, stream, gu_buckets, n_gu, expert_off, n_slots, true, unified_gu)) {
+            launch_moe_gu_act_esimd_bucket(q, unified_gu, gu_xq, gu_xs, r_gu, inter, fuse_act_rot, h_q, h_s,
+                                           run_map_scr, fuse_sm, fuse_sg, fuse_sc, dn_is_v2, nullptr, act_bf16);
+        } else {
+            for (int b = 0; b < n_gu; ++b) {
+                launch_moe_gu_act_esimd_bucket(q, gu_buckets[b], gu_xq, gu_xs, r_gu, inter, fuse_act_rot, h_q, h_s,
+                                               run_map_scr, fuse_sm, fuse_sg, fuse_sc, dn_is_v2, gu_w8_buf, act_bf16);
+            }
+        }
+        if (act_bf16 != nullptr) {
+            had_quant_act_v2_i8_bf16(act_bf16, inter, n_slots, inter, dn.mat.form.fwht_block, dn.xform_smooth_inv,
+                                     dn.xform_sign, h_q, h_s, stream);
         }
     } else if (allow_gu_fuse && can_fuse_moe_gu_act_wmma(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q)) {
         for (int b = 0; b < n_gu; ++b) {
@@ -15495,9 +15702,15 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                                                 h_s, stream, row_expert, n_expert, gu_live, gu_fb);
         }
     }
-    for (int b = 0; b < n_dn; ++b) {
-        launch_moe_sorted_impl(dn_buckets[b], h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden,
+    MoeExpertWeights unified_dn{};
+    if (try_unify_moe_buckets_i8(q, stream, dn_buckets, n_dn, expert_off, n_slots, false, unified_dn)) {
+        launch_moe_sorted_impl(unified_dn, h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden,
                                run_map_scr, stream);
+    } else {
+        for (int b = 0; b < n_dn; ++b) {
+            launch_moe_sorted_impl(dn_buckets[b], h_q, h_s, r_dn, nullptr, static_cast<uint16_t*>(dn_out), hidden,
+                                   run_map_scr, stream);
+        }
     }
     join_shared();
     if (deferred_out != nullptr && !add_out && dn_live == nullptr) {

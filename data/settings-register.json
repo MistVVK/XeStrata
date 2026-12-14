@@ -1838,8 +1838,9 @@
   },
   "MOE_2STAGE_I8": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14102",
-    "src/kernels/xe/iqr_moe.cpp:14462"
+    "src/kernels/xe/iqr_moe.cpp:14221",
+    "src/kernels/xe/iqr_moe.cpp:14331",
+    "src/kernels/xe/iqr_moe.cpp:14658"
    ]
   },
   "MOE_CED_NATIVE_K": {
@@ -1854,43 +1855,43 @@
   },
   "MOE_DEDUP": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13641"
+    "src/kernels/xe/iqr_moe.cpp:13760"
    ]
   },
   "MOE_DEDUP_KCAP": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13659"
+    "src/kernels/xe/iqr_moe.cpp:13778"
    ]
   },
   "MOE_DIRECT_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13650"
+    "src/kernels/xe/iqr_moe.cpp:13769"
    ]
   },
   "MOE_DIRECT_MULTI": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13632"
+    "src/kernels/xe/iqr_moe.cpp:13751"
    ]
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13606"
+    "src/kernels/xe/iqr_moe.cpp:13725"
    ]
   },
   "MOE_FUSE_W2": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:15051"
+    "src/kernels/xe/iqr_moe.cpp:15244"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13626"
+    "src/kernels/xe/iqr_moe.cpp:13745"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:13621",
+    "src/kernels/xe/iqr_moe.cpp:13740",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
@@ -1899,7 +1900,7 @@
   },
   "MOE_PSHARE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13746"
+    "src/kernels/xe/iqr_moe.cpp:13865"
    ]
   },
   "MOE_TOPK": {
@@ -1919,14 +1920,14 @@
   },
   "MOE_W2_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:13835",
-    "src/kernels/xe/iqr_moe.cpp:13922",
-    "src/kernels/xe/iqr_moe.cpp:14010"
+    "src/kernels/xe/iqr_moe.cpp:13954",
+    "src/kernels/xe/iqr_moe.cpp:14041",
+    "src/kernels/xe/iqr_moe.cpp:14129"
    ]
   },
   "MOE_WM_GU_BM128": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14264"
+    "src/kernels/xe/iqr_moe.cpp:14460"
    ]
   },
   "MOSS_EDIT": {
