@@ -4738,15 +4738,17 @@ bool hc_norm_rs_inj_fast(const float* R, const float* w_norm, const uint16_t* w_
 
 bool hc_write_norm_rs_inj_fast(float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                                const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
-                               uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd, bool bo_bf16) {
+                               uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd, bool bo_bf16,
+                               bool r_f16) {
     if (T <= 0) return true;
     auto& q = queue_for(stream);
     sycl::event ev;
     if (xe::hc_write_norm_rs_inj_esimd(q, R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                       inj_next, T, n_embd, ev, bo_bf16)) {
+                                       inj_next, T, n_embd, ev, bo_bf16, r_f16)) {
         if (!stream) core::Runtime::get().wait(ev, "hc_write_norm_rs_inj_esimd");
         return true;
     }
+    if (r_f16) return false;
     if (T >= 16) {
         if (n_embd == 2048 &&
             (bo_bf16 ? launch_hc_write_wm<2048, 5>(q, nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo, inj_prev,
@@ -4783,16 +4785,17 @@ bool hc_moe_combine_write_norm_rs_inj_fast(const void* Dm, const int32_t* slot, 
                                            const float* sg_ptr, int k, float* R, const float* inj_prev, int64_t inj_ld,
                                            const float* w_norm_next, const uint16_t* w_inj_next, float eps,
                                            float* rs_out, uint16_t* xn16, float* inj_next, int64_t T, void* stream,
-                                           int n_embd, bool dm_bf16, bool shared_bf16) {
+                                           int n_embd, bool dm_bf16, bool shared_bf16, bool r_f16) {
     if (T <= 0) return true;
     auto& q = queue_for(stream);
     sycl::event ev;
     if (xe::hc_moe_combine_write_norm_rs_inj_esimd(q, Dm, slot, w_exp, shared, sg_ptr, k, R, inj_prev, inj_ld,
                                                    w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T, n_embd,
-                                                   dm_bf16, shared_bf16, ev)) {
+                                                   dm_bf16, shared_bf16, ev, r_f16)) {
         if (!stream) core::Runtime::get().wait(ev, "hc_moe_combine_write_norm_rs_inj_esimd");
         return true;
     }
+    if (r_f16) return false;
     if (k <= 0 || (!dm_bf16 && shared_bf16)) return false;
     if (T >= 16) {
         auto go_wm = [&](auto nt_tag) -> bool {

@@ -4404,7 +4404,7 @@ struct HcWriteEsimdArgs {
 // product (replacing scalar FMA loops). Independent per-stream SLM slices avoid inter-stream barriers; 0 B GRF spill.
 // MODE: 0 = GrNormRsInj (read-only R), 1 = GrWriteNormRsInj (F32 bo), 2 = MoeCombine(F32 Dm, F32 sh),
 //       3 = MoeCombine(BF16 Dm, F32 sh), 4 = MoeCombine(BF16 Dm, BF16 sh), 5 = GrWriteNormRsInj (BF16 bo).
-template <int Nt, int MODE>
+template <int Nt, int MODE, bool R_F16 = false>
 struct HcWriteEsimd {
     static constexpr int HC = 4;
     static constexpr int BM = 8;
@@ -4527,14 +4527,27 @@ struct HcWriteEsimd {
             for (int m = 0; m < BM; ++m) {
                 if (m < live) {
                     const int64_t row = (t0 + m) * HC + c;
-                    float* rp = a.R + (size_t) row * Nt + d0;
-                    const simd<float, COLS> rv = hc_load_f32<COLS>(rp);
+                    simd<float, COLS> rv;
+                    if constexpr (R_F16) {
+                        auto* rp16 = reinterpret_cast<uint16_t*>(a.R) + (size_t) row * Nt + d0;
+                        simd<uint16_t, COLS> hu = hc_load_u16<COLS>(rp16);
+                        rv = hu.template bit_cast_view<sycl::half>();
+                    } else {
+                        rv = hc_load_f32<COLS>(a.R + (size_t) row * Nt + d0);
+                    }
                     simd<float, COLS> xv;
                     if constexpr (MODE == 0) {
                         xv = rv;
                     } else {
                         xv = hc_fma<COLS>(bo[m], sc[m][c], rv);
-                        hc_store_f32<COLS>(rp, xv);
+                        if constexpr (R_F16) {
+                            auto* rp16 = reinterpret_cast<uint16_t*>(a.R) + (size_t) row * Nt + d0;
+                            simd<float, COLS> xc = min(max(xv, simd<float, COLS>(-65504.0f)), simd<float, COLS>(65504.0f));
+                            simd<sycl::half, COLS> hf = xc;
+                            hc_store_u16<COLS>(rp16, hf.template bit_cast_view<uint16_t>());
+                        } else {
+                            hc_store_f32<COLS>(a.R + (size_t) row * Nt + d0, xv);
+                        }
                     }
                     vx[m] = xv;
                     ss_vec[m] = hc_sum_sq<COLS>(xv);
@@ -5253,7 +5266,7 @@ bool hc_norm_rs_inj_esimd(sycl::queue& q, const float* R, const float* w_norm, c
 bool hc_write_norm_rs_inj_esimd(sycl::queue& q, float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                                 const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
                                 uint16_t* xn16, float* inj_next, int64_t T, int n_embd, sycl::event& e,
-                                bool bo_bf16) {
+                                bool bo_bf16, bool r_f16) {
     const uintptr_t am = reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(bo) |
                          reinterpret_cast<uintptr_t>(w_norm_next) | reinterpret_cast<uintptr_t>(xn16) |
                          reinterpret_cast<uintptr_t>(w_inj_next);
@@ -5261,26 +5274,23 @@ bool hc_write_norm_rs_inj_esimd(sycl::queue& q, float* R, const float* bo, const
     const HcWriteEsimdArgs args{nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo, inj_prev, inj_ld, w_norm_next,
                                 w_inj_next, eps, rs_out, xn16, inj_next, T};
     const size_t ng = (size_t) ((T + 7) / 8);
+    auto launch = [&]<int Nt, bool RB>() {
+        if (bo_bf16) {
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<Nt, 5, RB>{args});
+            });
+        } else {
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<Nt, 1, RB>{args});
+            });
+        }
+    };
     if (n_embd == 2048) {
-        if (bo_bf16) {
-            e = q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2048, 5>{args});
-            });
-        } else {
-            e = q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2048, 1>{args});
-            });
-        }
+        if (r_f16) launch.template operator()<2048, true>();
+        else launch.template operator()<2048, false>();
     } else {
-        if (bo_bf16) {
-            e = q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2560, 5>{args});
-            });
-        } else {
-            e = q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<2560, 1>{args});
-            });
-        }
+        if (r_f16) launch.template operator()<2560, true>();
+        else launch.template operator()<2560, false>();
     }
     return true;
 }
@@ -5290,7 +5300,7 @@ bool hc_moe_combine_write_norm_rs_inj_esimd(sycl::queue& q, const void* Dm, cons
                                             const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                                             const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16,
                                             float* inj_next, int64_t T, int n_embd, bool dm_bf16, bool shared_bf16,
-                                            sycl::event& e) {
+                                            sycl::event& e, bool r_f16) {
     if (k <= 0 || (!dm_bf16 && shared_bf16)) return false;
     const uintptr_t am = reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) |
                          reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm_next) |
@@ -5299,24 +5309,28 @@ bool hc_moe_combine_write_norm_rs_inj_esimd(sycl::queue& q, const void* Dm, cons
     const HcWriteEsimdArgs args{Dm, slot, w_exp, shared, sg_ptr, k, R, nullptr, inj_prev, inj_ld, w_norm_next,
                                 w_inj_next, eps, rs_out, xn16, inj_next, T};
     const size_t ng = (size_t) ((T + 7) / 8);
-    auto dispatch_mode = [&](auto nt_tag) {
-        constexpr int Nt = decltype(nt_tag)::value;
+    auto dispatch_mode = [&]<int Nt, bool RB>() {
         if (!dm_bf16) {
             e = q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<Nt, 2>{args});
+                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<Nt, 2, RB>{args});
             });
         } else if (!shared_bf16) {
             e = q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<Nt, 3>{args});
+                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<Nt, 3, RB>{args});
             });
         } else {
             e = q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<Nt, 4>{args});
+                h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), HcWriteEsimd<Nt, 4, RB>{args});
             });
         }
     };
-    if (n_embd == 2048) dispatch_mode(std::integral_constant<int, 2048>{});
-    else dispatch_mode(std::integral_constant<int, 2560>{});
+    if (n_embd == 2048) {
+        if (r_f16) dispatch_mode.template operator()<2048, true>();
+        else dispatch_mode.template operator()<2048, false>();
+    } else {
+        if (r_f16) dispatch_mode.template operator()<2560, true>();
+        else dispatch_mode.template operator()<2560, false>();
+    }
     return true;
 }
 

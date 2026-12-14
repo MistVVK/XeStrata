@@ -98,16 +98,16 @@ bool hc_norm_rs_inj_esimd(sycl::queue& q, const float* R, const float* w_norm, c
 bool hc_write_norm_rs_inj_esimd(sycl::queue& q, float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                                 const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
                                 uint16_t* xn16, float* inj_next, int64_t T, int n_embd, sycl::event& e,
-                                bool bo_bf16 = false);
+                                bool bo_bf16 = false, bool r_f16 = false);
 
 /// Multi-token Xe2 ESIMD fused MoE combine + HC residual write + next-half RMSNorm + XMX BF16 DPAS injection.
-/// Supports FP32 or BF16 `Dm` (`dm_bf16`) and FP32 or BF16 `shared` (`shared_bf16`).
+/// Supports FP32 or BF16 `Dm` (`dm_bf16`), FP32 or BF16 `shared` (`shared_bf16`), and FP32 or FP16 `R` (`r_f16`).
 bool hc_moe_combine_write_norm_rs_inj_esimd(sycl::queue& q, const void* Dm, const int32_t* slot, const float* w_exp,
                                             const void* shared, const float* sg_ptr, int k, float* R,
                                             const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                                             const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16,
                                             float* inj_next, int64_t T, int n_embd, bool dm_bf16, bool shared_bf16,
-                                            sycl::event& e);
+                                            sycl::event& e, bool r_f16 = false);
 
 /// Zero-SLM, zero-barrier Xe2 ESIMD BF16 XMX QSA block scorer: computes `sum_{h=0..3} max(0, q_bf[q,h,:] . pooled_bf[b,:])`
 /// using hardware-transposed `lsc_load_2d` + `dpas_bf16` and register-only ReLU+sum epilogue.

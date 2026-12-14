@@ -162,6 +162,24 @@ void round_f16(const float* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { y[i] = kernels::f32_from_f16(hf(x[i])); });
 }
+void from_f16(const uint16_t* x, float* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if ((n & 3) == 0 && ((reinterpret_cast<uintptr_t>(x) & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u)) {
+        const int64_t n4 = n / 4;
+        Q(stream).parallel_for(sycl::range<1>((size_t) n4), [=](sycl::id<1> id) {
+            const size_t i = id[0];
+            const sycl::ushort4 h = reinterpret_cast<const sycl::ushort4*>(x)[i];
+            reinterpret_cast<sycl::float4*>(y)[i] =
+                sycl::float4(kernels::f32_from_f16(h.x()), kernels::f32_from_f16(h.y()),
+                             kernels::f32_from_f16(h.z()), kernels::f32_from_f16(h.w()));
+        });
+        return;
+    }
+    Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        y[i] = kernels::f32_from_f16(x[i]);
+    });
+}
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo) {
     if (n <= 0) return;
     Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
@@ -360,7 +378,7 @@ bool hc_large_grf_ok(sycl::queue& q) {
     });
 }
 
-template <int Nt, bool GRF, bool BO_BF16 = false>
+template <int Nt, bool GRF, bool BO_BF16 = false, bool R_F16 = false>
 struct GrWriteNormRsInjKernel {
     static constexpr int kWg = 128;
     static constexpr int kV4PerThr = (Nt / 4) / kWg;
@@ -411,16 +429,29 @@ struct GrWriteNormRsInjKernel {
         for (int c = 0; c < HC; ++c) {
             const int64_t row = t * HC + c;
             float* r = R + (size_t) row * Nt;
+            uint16_t* r16 = reinterpret_cast<uint16_t*>(R) + (size_t) row * Nt;
             const float scc = sc[c];
             sycl::float4 vx[kV4PerThr];
             float ss = 0.0f;
 #pragma unroll
             for (int k = 0; k < kV4PerThr; ++k) {
                 const int d = (tid + k * kWg) * 4;
-                const sycl::float4 r4 = *reinterpret_cast<const sycl::float4*>(r + d);
+                sycl::float4 r4;
+                if constexpr (R_F16) {
+                    const sycl::ushort4 h4 = *reinterpret_cast<const sycl::ushort4*>(r16 + d);
+                    r4 = sycl::float4(kernels::f32_from_f16(h4.x()), kernels::f32_from_f16(h4.y()),
+                                      kernels::f32_from_f16(h4.z()), kernels::f32_from_f16(h4.w()));
+                } else {
+                    r4 = *reinterpret_cast<const sycl::float4*>(r + d);
+                }
                 const sycl::float4 x4(sycl::fma(bo4[k].x(), scc, r4.x()), sycl::fma(bo4[k].y(), scc, r4.y()),
                                       sycl::fma(bo4[k].z(), scc, r4.z()), sycl::fma(bo4[k].w(), scc, r4.w()));
-                *reinterpret_cast<sycl::float4*>(r + d) = x4;
+                if constexpr (R_F16) {
+                    *reinterpret_cast<sycl::ushort4*>(r16 + d) =
+                        sycl::ushort4(hf_sat(x4.x()), hf_sat(x4.y()), hf_sat(x4.z()), hf_sat(x4.w()));
+                } else {
+                    *reinterpret_cast<sycl::float4*>(r + d) = x4;
+                }
                 vx[k] = x4;
                 ss = sycl::fma(x4.x(), x4.x(), ss);
                 ss = sycl::fma(x4.y(), x4.y(), ss);
@@ -490,26 +521,28 @@ struct GrWriteNormRsInjKernel {
     }
 };
 
-template <int Nt, bool BO_BF16 = false>
+template <int Nt, bool BO_BF16 = false, bool R_F16 = false>
 void gr_write_norm_rs_inj_impl(float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                                const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
                                uint16_t* xn16, float* inj_next, int64_t T, void* stream) {
     auto& q = Q(stream);
     constexpr int kWg = 128;
     constexpr int kWarps = kWg / WARP;
-    if (hc_large_grf_ok<GrWriteNormRsInjKernel<Nt, true, BO_BF16>>(q)) {
+    if (hc_large_grf_ok<GrWriteNormRsInjKernel<Nt, true, BO_BF16, R_F16>>(q)) {
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sh(sycl::range<1>(static_cast<size_t>(HC) * static_cast<size_t>(kWarps)), h);
             h.parallel_for(sycl::nd_range<1>((size_t) T * kWg, kWg),
-                           GrWriteNormRsInjKernel<Nt, true, BO_BF16>{R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next,
-                                                                     eps, rs_out, xn16, inj_next, sh});
+                           GrWriteNormRsInjKernel<Nt, true, BO_BF16, R_F16>{R, bo, inj_prev, inj_ld, w_norm_next,
+                                                                             w_inj_next, eps, rs_out, xn16, inj_next,
+                                                                             sh});
         });
     } else {
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sh(sycl::range<1>(static_cast<size_t>(HC) * static_cast<size_t>(kWarps)), h);
             h.parallel_for(sycl::nd_range<1>((size_t) T * kWg, kWg),
-                           GrWriteNormRsInjKernel<Nt, false, BO_BF16>{R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next,
-                                                                      eps, rs_out, xn16, inj_next, sh});
+                           GrWriteNormRsInjKernel<Nt, false, BO_BF16, R_F16>{R, bo, inj_prev, inj_ld, w_norm_next,
+                                                                              w_inj_next, eps, rs_out, xn16, inj_next,
+                                                                              sh});
         });
     }
 }
@@ -525,29 +558,29 @@ void gr_norm_rs_inj(const float* R, const float* w_norm, const uint16_t* w_inj, 
 }
 void gr_write_norm_rs_inj(float* R, const float* bo, const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                           const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16, float* inj_next,
-                          int64_t T, void* stream, int n_embd, bool bo_bf16) {
+                          int64_t T, void* stream, int n_embd, bool bo_bf16, bool r_f16) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
     if (kernels::hc_write_norm_rs_inj_fast(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                           inj_next, T, stream, ne, bo_bf16))
+                                           inj_next, T, stream, ne, bo_bf16, r_f16))
         return;
-    if (ne == 2560) {
-        if (bo_bf16)
-            gr_write_norm_rs_inj_impl<2560, true>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                                  inj_next, T, stream);
+    auto go = [&]<int Nt>() {
+        if (bo_bf16 && r_f16)
+            gr_write_norm_rs_inj_impl<Nt, true, true>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                      xn16, inj_next, T, stream);
+        else if (bo_bf16)
+            gr_write_norm_rs_inj_impl<Nt, true, false>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                       xn16, inj_next, T, stream);
+        else if (r_f16)
+            gr_write_norm_rs_inj_impl<Nt, false, true>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                       xn16, inj_next, T, stream);
         else
-            gr_write_norm_rs_inj_impl<2560, false>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                                   inj_next, T, stream);
-    } else if (ne == 2048) {
-        if (bo_bf16)
-            gr_write_norm_rs_inj_impl<2048, true>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                                  inj_next, T, stream);
-        else
-            gr_write_norm_rs_inj_impl<2048, false>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                                   inj_next, T, stream);
-    } else {
-        throw core::DeviceError("gr_write_norm_rs_inj: unsupported n_embd");
-    }
+            gr_write_norm_rs_inj_impl<Nt, false, false>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                        xn16, inj_next, T, stream);
+    };
+    if (ne == 2560) go.template operator()<2560>();
+    else if (ne == 2048) go.template operator()<2048>();
+    else throw core::DeviceError("gr_write_norm_rs_inj: unsupported n_embd");
 }
 void gr_mix_xn16(const uint16_t* xn16, const float* g, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
                  uint16_t* mixed_h, uint16_t* mixed16_lo, int n_embd) {
@@ -1673,7 +1706,7 @@ void swiglu_pair_h(const uint16_t* g16, const uint16_t* u16, uint16_t* h16, int6
         h16[i] = hf_sat(a / (1.0f + sycl::exp(-a)) * kernels::f32_from_f16(u16[i]));
     });
 }
-void swiglu_pair_bf16(const uint16_t* g_bf16, const uint16_t* u_bf16, uint16_t* h16, bool out_bf16, int64_t n,
+void swiglu_pair_f16(const uint16_t* g_bf16, const uint16_t* u_bf16, uint16_t* h16, bool out_bf16, int64_t n,
                       void* stream, int64_t width) {
     if (n <= 0) return;
     if (out_bf16) {
@@ -1710,7 +1743,7 @@ void swiglu_pair_16(const ActView& g, const ActView& u, const ActView& out, void
                 return;
             }
             if (g.dtype == ActDtype::BF16) {
-                swiglu_pair_bf16(g.as_bf16(), u.as_bf16(), out_bf16 ? out.as_bf16() : out.as_f16(), out_bf16, n, stream,
+                swiglu_pair_f16(g.as_bf16(), u.as_bf16(), out_bf16 ? out.as_bf16() : out.as_f16(), out_bf16, n, stream,
                                  w);
                 return;
             }
@@ -1875,7 +1908,7 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     kernels::native_moe_combine_multi(Dm, w, shared, bo, ne, k, (int) T, stream, sg, slot);
 }
 namespace {
-template <int Nt, bool BF16_DM, bool BF16_SHARED, bool GRF>
+template <int Nt, bool BF16_DM, bool BF16_SHARED, bool GRF, bool R_F16 = false>
 struct MoeCombineGrWriteNormRsInjKernel {
     static constexpr int kWg = 128;
     static constexpr int kV4PerThr = (Nt / 4) / kWg;
@@ -1997,16 +2030,29 @@ struct MoeCombineGrWriteNormRsInjKernel {
         for (int c = 0; c < HC; ++c) {
             const int64_t row = t * HC + c;
             float* r = R + (size_t) row * Nt;
+            uint16_t* r16 = reinterpret_cast<uint16_t*>(R) + (size_t) row * Nt;
             const float scc = sc[c];
             sycl::float4 vx[kV4PerThr];
             float ss = 0.0f;
 #pragma unroll
             for (int j = 0; j < kV4PerThr; ++j) {
                 const int d = (tid + j * kWg) * 4;
-                const sycl::float4 r4 = *reinterpret_cast<const sycl::float4*>(r + d);
+                sycl::float4 r4;
+                if constexpr (R_F16) {
+                    const sycl::ushort4 h4 = *reinterpret_cast<const sycl::ushort4*>(r16 + d);
+                    r4 = sycl::float4(kernels::f32_from_f16(h4.x()), kernels::f32_from_f16(h4.y()),
+                                      kernels::f32_from_f16(h4.z()), kernels::f32_from_f16(h4.w()));
+                } else {
+                    r4 = *reinterpret_cast<const sycl::float4*>(r + d);
+                }
                 const sycl::float4 x4(sycl::fma(bo4[j].x(), scc, r4.x()), sycl::fma(bo4[j].y(), scc, r4.y()),
                                       sycl::fma(bo4[j].z(), scc, r4.z()), sycl::fma(bo4[j].w(), scc, r4.w()));
-                *reinterpret_cast<sycl::float4*>(r + d) = x4;
+                if constexpr (R_F16) {
+                    *reinterpret_cast<sycl::ushort4*>(r16 + d) =
+                        sycl::ushort4(hf_sat(x4.x()), hf_sat(x4.y()), hf_sat(x4.z()), hf_sat(x4.w()));
+                } else {
+                    *reinterpret_cast<sycl::float4*>(r + d) = x4;
+                }
                 vx[j] = x4;
                 ss = sycl::fma(x4.x(), x4.x(), ss);
                 ss = sycl::fma(x4.y(), x4.y(), ss);
@@ -2076,15 +2122,15 @@ struct MoeCombineGrWriteNormRsInjKernel {
     }
 };
 
-template <int Nt, bool BF16_DM = false, bool BF16_SHARED = false>
+template <int Nt, bool BF16_DM = false, bool BF16_SHARED = false, bool R_F16 = false>
 void moe_combine_gr_write_norm_rs_inj_impl(const void* Dm, const int32_t* slot, const float* w, const void* shared,
                                            const float* sg, int k, float* R, const float* inj_prev, int64_t inj_ld,
                                            const float* w_norm_next, const uint16_t* w_inj_next, float eps,
                                            float* rs_out, uint16_t* xn16, float* inj_next, int64_t T, void* stream) {
     auto& q = Q(stream);
     constexpr int kWg = 128;
-    using K256 = MoeCombineGrWriteNormRsInjKernel<Nt, BF16_DM, BF16_SHARED, true>;
-    using K128 = MoeCombineGrWriteNormRsInjKernel<Nt, BF16_DM, BF16_SHARED, false>;
+    using K256 = MoeCombineGrWriteNormRsInjKernel<Nt, BF16_DM, BF16_SHARED, true, R_F16>;
+    using K128 = MoeCombineGrWriteNormRsInjKernel<Nt, BF16_DM, BF16_SHARED, false, R_F16>;
     if (hc_large_grf_ok<K256>(q)) {
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sh(sycl::range<1>(32), h);
@@ -2111,53 +2157,61 @@ void moe_combine_gr_write_norm_rs_inj_impl(const void* Dm, const int32_t* slot, 
 void moe_combine_gr_write_norm_rs_inj(const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                       const float* sg, int k, float* R, const float* inj_prev, int64_t inj_ld,
                                       const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
-                                      uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd) {
+                                      uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd,
+                                      bool r_f16) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
     if (kernels::hc_moe_combine_write_norm_rs_inj_fast(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
                                                        w_inj_next, eps, rs_out, xn16, inj_next, T, stream, ne, false,
-                                                       false))
+                                                       false, r_f16))
         return;
-    if (ne == 2560)
-        moe_combine_gr_write_norm_rs_inj_impl<2560, false>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
-                                                           w_inj_next, eps, rs_out, xn16, inj_next, T, stream);
-    else if (ne == 2048)
-        moe_combine_gr_write_norm_rs_inj_impl<2048, false>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
-                                                           w_inj_next, eps, rs_out, xn16, inj_next, T, stream);
+    auto go = [&]<int Nt>() {
+        if (r_f16)
+            moe_combine_gr_write_norm_rs_inj_impl<Nt, false, false, true>(Dm, slot, w, shared, sg, k, R, inj_prev,
+                                                                          inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                                          xn16, inj_next, T, stream);
+        else
+            moe_combine_gr_write_norm_rs_inj_impl<Nt, false, false, false>(Dm, slot, w, shared, sg, k, R, inj_prev,
+                                                                           inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                                           xn16, inj_next, T, stream);
+    };
+    if (ne == 2560) go.template operator()<2560>();
+    else if (ne == 2048) go.template operator()<2048>();
     else throw core::DeviceError("moe_combine_gr_write_norm_rs_inj: unsupported n_embd");
 }
 void moe_combine_bf16_gr_write_norm_rs_inj(const uint16_t* Dm, const int32_t* slot, const float* w,
                                            const float* shared, const float* sg, int k, float* R,
                                            const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                                            const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16,
-                                           float* inj_next, int64_t T, void* stream, int n_embd, bool shared_bf16) {
+                                           float* inj_next, int64_t T, void* stream, int n_embd, bool shared_bf16,
+                                           bool r_f16) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
     if (kernels::hc_moe_combine_write_norm_rs_inj_fast(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
                                                        w_inj_next, eps, rs_out, xn16, inj_next, T, stream, ne, true,
-                                                       shared_bf16))
+                                                       shared_bf16, r_f16))
         return;
-    if (ne == 2560) {
-        if (shared_bf16)
-            moe_combine_gr_write_norm_rs_inj_impl<2560, true, true>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld,
-                                                                    w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                                                    inj_next, T, stream);
+    auto go = [&]<int Nt>() {
+        if (shared_bf16 && r_f16)
+            moe_combine_gr_write_norm_rs_inj_impl<Nt, true, true, true>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld,
+                                                                        w_norm_next, w_inj_next, eps, rs_out, xn16,
+                                                                        inj_next, T, stream);
+        else if (shared_bf16)
+            moe_combine_gr_write_norm_rs_inj_impl<Nt, true, true, false>(Dm, slot, w, shared, sg, k, R, inj_prev,
+                                                                         inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                                         xn16, inj_next, T, stream);
+        else if (r_f16)
+            moe_combine_gr_write_norm_rs_inj_impl<Nt, true, false, true>(Dm, slot, w, shared, sg, k, R, inj_prev,
+                                                                         inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                                         xn16, inj_next, T, stream);
         else
-            moe_combine_gr_write_norm_rs_inj_impl<2560, true, false>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld,
-                                                                     w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                                                     inj_next, T, stream);
-    } else if (ne == 2048) {
-        if (shared_bf16)
-            moe_combine_gr_write_norm_rs_inj_impl<2048, true, true>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld,
-                                                                    w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                                                    inj_next, T, stream);
-        else
-            moe_combine_gr_write_norm_rs_inj_impl<2048, true, false>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld,
-                                                                     w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                                                     inj_next, T, stream);
-    } else {
-        throw core::DeviceError("moe_combine_bf16_gr_write_norm_rs_inj: unsupported n_embd");
-    }
+            moe_combine_gr_write_norm_rs_inj_impl<Nt, true, false, false>(Dm, slot, w, shared, sg, k, R, inj_prev,
+                                                                          inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                                          xn16, inj_next, T, stream);
+    };
+    if (ne == 2560) go.template operator()<2560>();
+    else if (ne == 2048) go.template operator()<2048>();
+    else throw core::DeviceError("moe_combine_bf16_gr_write_norm_rs_inj: unsupported n_embd");
 }
 void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream, int64_t width) {
     if (T <= 0) return;

@@ -4056,6 +4056,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
             }
         }
+        const bool allow_r_f16 = (strata::env_auto("PREFILL_R_F16") != 0) && hc_fuse && !loop_on && !kva.capture &&
+                                  !kva_run && !strata::kernels::cvec().loaded() && (tap_next_attn_mix_ || tap_rows == 0) &&
+                                  m.xn16 != nullptr && T >= 16 && g.n_layers >= 4 && LB == 0 && LE == g.n_layers;
+        bool r_is_f16 = false;
+        auto R_ptr = [&](int64_t t0) -> float* {
+            return r_is_f16 ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(m.R) + (size_t) t0 * D)
+                             : (m.R + (size_t) t0 * D);
+        };
+        auto r_to_f32 = [&]() {
+            if (!r_is_f16) return;
+            strata::gpu::copy_async(m.xn16, m.R, (size_t) T * D * 2, m.cs);
+            from_f16(m.xn16, m.R, (int64_t) T * D, m.cs);
+            r_is_f16 = false;
+        };
         for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx) {
             const strata::kernels::flash_loop::Step& stp = loop_plan[sidx];
             const int64_t l = stp.layer;
@@ -4196,6 +4210,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (wd->data == nullptr) wdv.data = core::hc_bf16_view(wd, 0, m.cs);
                 if (wu->data == nullptr) wuv.data = core::hc_bf16_view(wu, 1, m.cs);
                 if (hc_fuse) {
+                    if (r_is_f16 && !normed) r_to_f32();
                     const bool wi_ok = (wi->kind == core::WeightKind::Bf16InF32 && wi->data != nullptr);
                     const bool need_mixed_f32 = hc_need_mixed_f32(half, l, pass, v, T_gemm);
                     float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
@@ -6627,17 +6642,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 dm_p,
                                                 mix_deferred.slot_map ? mix_deferred.slot_map + t0 * K : nullptr,
                                                 m.w + t0 * K, sh_p, m.sg ? m.sg + t0 : nullptr, (int) K,
-                                                m.R + t0 * D, m.inj + t0 * HC, HC, (const float*) wnn->data,
+                                                R_ptr(t0), m.inj + t0 * HC, HC, (const float*) wnn->data,
                                                 (const uint16_t*) win->data, EPS, m.xn + t0 * HC, m.xn16,
-                                                m.inj + t0 * HC, bt, m.cs, (int) N, shared_is_bf16);
+                                                m.inj + t0 * HC, bt, m.cs, (int) N, shared_is_bf16, r_is_f16);
                                         } else {
                                             const float* dm_p = m.slot_dev ? m.Dm : (m.Dm + t0 * K * N);
                                             moe_combine_gr_write_norm_rs_inj(
                                                 dm_p, m.slot_dev ? m.slot_dev + t0 * K : nullptr, m.w + t0 * K,
                                                 m.shared ? m.shared + t0 * N : nullptr, m.sg ? m.sg + t0 : nullptr,
-                                                (int) K, m.R + t0 * D, m.inj + t0 * HC, HC, (const float*) wnn->data,
+                                                (int) K, R_ptr(t0), m.inj + t0 * HC, HC, (const float*) wnn->data,
                                                 (const uint16_t*) win->data, EPS, m.xn + t0 * HC, m.xn16,
-                                                m.inj + t0 * HC, bt, m.cs, (int) N);
+                                                m.inj + t0 * HC, bt, m.cs, (int) N, r_is_f16);
                                         }
                                     } else {
                                         const float* bo_p =
@@ -6645,10 +6660,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 ? reinterpret_cast<const float*>(
                                                       reinterpret_cast<const uint16_t*>(m.bo) + t0 * N)
                                                 : (m.bo + t0 * N);
-                                        gr_write_norm_rs_inj(m.R + t0 * D, bo_p, m.inj + t0 * HC, HC,
+                                        gr_write_norm_rs_inj(R_ptr(t0), bo_p, m.inj + t0 * HC, HC,
                                                              (const float*) wnn->data, (const uint16_t*) win->data, EPS,
                                                              m.xn + t0 * HC, m.xn16, m.inj + t0 * HC, bt, m.cs,
-                                                             (int) N, bo_is_bf16);
+                                                             (int) N, bo_is_bf16, r_is_f16);
                                     }
                                     if (!strata::kernels::fused_gr_down_silu_bf16(
                                             m.xn16, (const uint16_t*) wdv_n.data, lo16_ring, bt, m.cs, (int) N, (int) LR)) {
@@ -6688,14 +6703,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               (const float*) wnn->data,
                                                               win_ok ? (const uint16_t*) win->data : nullptr, EPS, m.xn,
                                                               m.xn16, win_ok ? m.inj : nullptr, T, m.cs, (int) N,
-                                                              shared_is_bf16);
+                                                              shared_is_bf16, r_is_f16);
                         normed = true;
                         inj_ready = win_ok;
                     } else {
                         moe_combine_gr_write_norm_rs_inj(m.Dm, m.slot_dev, m.w, m.shared, m.sg, (int) K, m.R, m.inj, HC,
                                                          (const float*) wnn->data,
                                                          win_ok ? (const uint16_t*) win->data : nullptr, EPS, m.xn,
-                                                         m.xn16, win_ok ? m.inj : nullptr, T, m.cs, (int) N);
+                                                         m.xn16, win_ok ? m.inj : nullptr, T, m.cs, (int) N,
+                                                         r_is_f16);
                         normed = true;
                         inj_ready = win_ok;
                     }
@@ -6714,16 +6730,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             (win != nullptr && win->kind == core::WeightKind::Bf16InF32 && win->data != nullptr);
                         gr_write_norm_rs_inj(m.R, m.bo, m.inj, HC, (const float*) wnn->data,
                                              win_ok ? (const uint16_t*) win->data : nullptr, EPS, m.xn, m.xn16,
-                                             win_ok ? m.inj : nullptr, T, m.cs, (int) N, bo_is_bf16);
+                                             win_ok ? m.inj : nullptr, T, m.cs, (int) N, bo_is_bf16, r_is_f16);
                         normed = true;
                         inj_ready = win_ok;
                     } else {
+                        r_to_f32();
                         gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.xn, m.xn16, T, m.cs,
                                          m.xn16_lo, (int) N, bo_is_bf16);
                         normed = true;
                         inj_ready = false;
                     }
                 } else {
+                    r_to_f32();
                     if (combine_deferred) moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K, (int) N);
                     gr_write(m.R, m.bo, m.inj, HC, T, m.cs, (int) N, bo_is_bf16);
                     if (steered)   // --control-vector-scaled
@@ -6752,8 +6770,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                   tap_dev_ + (size_t) tap_slot_[(size_t) l] * N,
                                                   (int64_t) tap_local_.size() * N, N, (int) HC, (int) tap_rows, m.cs);
                 }
+                if (allow_r_f16 && !r_is_f16 && l == 1 && half == 1 && ring_done) {
+                    strata::kernels::f32_to_f16_bulk(m.R, m.xn16, (int64_t) T * D, m.cs);
+                    strata::gpu::copy_async(m.R, m.xn16, (size_t) T * D * 2, m.cs);
+                    r_is_f16 = true;
+                }
             }
         }
+        r_to_f32();
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
         if (stream_all && seq.size() != consumed) {
             err = "prefill: expert stream did not release every entry";

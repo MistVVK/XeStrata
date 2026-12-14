@@ -42,7 +42,7 @@ void gr_norm_rs_inj(const float* R, const float* w_norm, const uint16_t* w_inj, 
 /// next-half hc_inject projection (safe when inj_next == inj_prev because inj_prev is loaded before the first barrier).
 void gr_write_norm_rs_inj(float* R, const float* bo, const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                           const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next, int64_t T,
-                          void* stream, int n_embd = 2560, bool bo_bf16 = false);
+                          void* stream, int n_embd = 2560, bool bo_bf16 = false, bool r_f16 = false);
 /// E4 fallback mix: vectorized stream mix reading BF16 xn16 (half the bandwidth of FP32 R) with FP32 accumulation.
 void gr_mix_xn16(const uint16_t* xn16, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
                  uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr, int n_embd = 2560);
@@ -115,7 +115,7 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
 /// swiglu_pair from FP16 g and u (Gemm::native_half's sums), n rows of `width` each, h16's too.
 void swiglu_pair_h(const uint16_t* g16, const uint16_t* u16, uint16_t* h16, int64_t n, void* stream, int64_t width);
 /// swiglu_pair from BF16 g and u -> FP16 (hf_sat) or BF16 (out_bf16=true), n rows of `width` each.
-void swiglu_pair_bf16(const uint16_t* g_bf16, const uint16_t* u_bf16, uint16_t* h16, bool out_bf16, int64_t n,
+void swiglu_pair_f16(const uint16_t* g_bf16, const uint16_t* u_bf16, uint16_t* h16, bool out_bf16, int64_t n,
                       void* stream, int64_t width);
 /// Typed W0-2 SwiGLU dispatch over ActView (FP32 / FP16 / BF16 inputs -> FP16 hf_sat or BF16 output).
 /// When `u.data == nullptr`, `g` holds packed `[rows, 2 * out.cols]` (`[gate, up]`).
@@ -140,14 +140,15 @@ void moe_combine(const float* D, const int32_t* slot, const float* w, const floa
 void moe_combine_gr_write_norm_rs_inj(const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                       const float* sg, int k, float* R, const float* inj_prev, int64_t inj_ld,
                                       const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
-                                      uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd = 2560);
+                                      uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd = 2560,
+                                      bool r_f16 = false);
 /// BF16-Dm variant of `moe_combine_gr_write_norm_rs_inj` for paths whose down-projection output is BF16 (e.g. IQR/MIX1).
 void moe_combine_bf16_gr_write_norm_rs_inj(const uint16_t* Dm, const int32_t* slot, const float* w,
                                            const float* shared, const float* sg, int k, float* R,
                                            const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                                            const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16,
                                            float* inj_next, int64_t T, void* stream, int n_embd = 2560,
-                                           bool shared_bf16 = false);
+                                           bool shared_bf16 = false, bool r_f16 = false);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
 /// part of moe_combine, written before the routed experts are known.
 /// Layer-major prefill: initialize the super-chunk's MoE output accumulator with the gated shared expert,
@@ -179,6 +180,7 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
 
 /// fp32 -> bf16, n elements (the prompt GEMMs' BF16 activations; their FP16 ones: kernels::f32_to_f16_bulk).
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo = nullptr);
+void from_f16(const uint16_t* x, float* y, int64_t n, void* stream);
 /// bf16 -> fp16 bits, n elements, finite values past FP16's range saturated at +-65504 (Inf and NaN stay): exact for
 /// every value in FP16's normal range (Gemm::bf16 through FP16)
 void bf16_to_f16(const uint16_t* x, uint16_t* y, int64_t n, void* stream);
