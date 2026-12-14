@@ -16,6 +16,7 @@
 #include "strata/platform/thread_name.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include "strata/core/gpu.hpp"
 #include "strata/platform/env.hpp"
@@ -40,12 +41,14 @@ constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
 uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
-/// The floats one GDN layer's recurrent + conv state needs.  `gdn_buffers_bytes` carves them for ONE layer and
-/// `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
+/// The 32-bit float slots one GDN layer's recurrent + conv state needs.  `gdn_buffers_bytes` carves them for ONE layer
+/// and `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
 /// its own - they cannot share, because the recurrence is the whole point.
-uint64_t gdn_state_floats(const ModelGeometry& g) {
-    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-           (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+uint64_t gdn_state_slots(const ModelGeometry& g, bool bf16) {
+    return strata::kernels::gdn_recurrent_slots((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, bf16);
+}
+uint64_t gdn_state_floats(const ModelGeometry& g, bool bf16) {
+    return gdn_state_slots(g, bf16) + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
 }
 
 }  // namespace
@@ -66,9 +69,10 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t extra_g = strata::kernels::flash_loop::extra_gdn_slots(layer_lo, layer_hi, I);
     const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0) + extra_g;
+    const bool gdn_bf16 = strata::kernels::gdn_state_bf16_for(g.ssm_state_size);
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
-    n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+    n += (uint64_t) gdn_n * gdn_state_floats(g, gdn_bf16) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
@@ -104,8 +108,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
 
+    const bool gdn_bf16 = strata::kernels::gdn_state_bf16_for(g.ssm_state_size);
+    s.gdn_state_bf16 = gdn_bf16;
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
-    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    s.gdn.state_bf16 = gdn_bf16;
+    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g, gdn_bf16) * 4);
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of pointers and
     // `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the same way, which is a
@@ -245,7 +252,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         strata::gpu::memset_async(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
     }
     // every owned GDN layer's recurrence and conv history
-    strata::gpu::memset_async(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    strata::gpu::memset_async(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g, s.gdn_state_bf16) * 4, cs);
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
@@ -265,8 +272,9 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < layer; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
-    s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
-    s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g, s.gdn_state_bf16);
+    s.gdn.conv_state = s.gdn.state + gdn_state_slots(g, s.gdn_state_bf16);
+    s.gdn.state_bf16 = s.gdn_state_bf16;
 }
 
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
@@ -907,8 +915,9 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
         // shared scratch at the right slice before each call.  Sharing one state across 36 layers would make
         // every layer start from the previous layer's recurrence, which produces a perfectly finite answer.
         if (!is_qsa_layer(g, l)) {
-            s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
-            s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g, s.gdn_state_bf16);
+            s.gdn.conv_state = s.gdn.state + gdn_state_slots(g, s.gdn_state_bf16);
+            s.gdn.state_bf16 = s.gdn_state_bf16;
             ++gdn_index;
         }
 

@@ -10,6 +10,7 @@
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/env.hpp"
 
@@ -445,8 +446,11 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
         if (key[i] < 0 || (i != 1 && key[i] == 0)) return fail(error, "invalid model geometry");
     size_t recurrence = 0, convolution = 0;
     if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
-        !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
-        !add(recurrence, convolution) ||
+        !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}))
+        return fail(error, "running-state byte count overflow");
+    recurrence = static_cast<size_t>(
+        strata::kernels::gdn_recurrent_slots(recurrence, strata::kernels::gdn_state_bf16_for(g.ssm_state_size)));
+    if (!add(recurrence, convolution) ||
         !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
         !product(z.ple, {strata::kernels::NG_HIST, (uint64_t) g.hc_dim(), sizeof(float)}) ||
         !product(z.tail, {(uint64_t) (strata::kernels::qsa_real_shapes().idx_block - 1),

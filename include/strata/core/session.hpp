@@ -41,6 +41,7 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (gdn_alloc, gdn_state_floats): row 0 is GDN ordinal gdn_ord0
+    bool gdn_state_bf16 = false;    ///< true when each layer's recurrent matrix in gdn_state is stored in BF16
 
     // **THE LAYER-RANGE CARVE (multi-GPU, upstream #216).**  A layer split's stage runs a slice of the model, so its
     // session owns [layer_lo, layer_hi) only: `qsa_states`/`gdn_state` keep GLOBAL ordinal indexing, the arrays

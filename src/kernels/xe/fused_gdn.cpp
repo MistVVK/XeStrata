@@ -112,13 +112,22 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     finish(stream, e, "fused_gdn_ab");
 }
 
-void fused_gdn_step_norm(float* state, const float* q, const float* k, const float* v, const float* gate,
-                         const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                         void* stream) {
-    if (!state || !q || !k || !v || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k)
-        throw core::DeviceError("fused_gdn_step_norm: invalid arguments");
-    auto& qu = queue_for(stream, "fused_gdn_step_norm");
-    const auto e = qu.submit([&](sycl::handler& hd) {
+namespace {
+inline float fused_gdn_bf16_load(const uint16_t* p, size_t idx) noexcept {
+    return sycl::bit_cast<float>(static_cast<uint32_t>(p[idx]) << 16u);
+}
+inline void fused_gdn_bf16_store(uint16_t* p, size_t idx, float v) noexcept {
+    const uint32_t bits = sycl::bit_cast<uint32_t>(v);
+    const uint32_t lsb = (bits >> 16u) & 1u;
+    const uint32_t rounded = ((bits & 0x7fffffffu) > 0x7f800000u) ? (bits | 0x00400000u) : (bits + 0x7fffu + lsb);
+    p[idx] = static_cast<uint16_t>(rounded >> 16u);
+}
+
+template <bool BF16_STATE>
+sycl::event launch_fused_gdn_step_norm(sycl::queue& qu, float* state, const float* q, const float* k, const float* v,
+                                       const float* gate, const float* beta, const float* z, const float* gamma,
+                                       float eps, float* y, int h_k, int h_v) {
+    return qu.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd);
         sycl::local_accessor<float, 1> sq(sycl::range<1>(S), hd);
         sycl::local_accessor<float, 1> red(sycl::range<1>(size_t{RG} * S), hd);
@@ -126,7 +135,8 @@ void fused_gdn_step_norm(float* state, const float* q, const float* k, const flo
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
         const bool grouped = gdn_grouped_heads();
         // one work-group per head; work-item tid = rg * 128 + col, as CUDA's (col, rg) block linearises
-        hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, size_t{S} * RG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, size_t{S} * RG),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int head = (int) it.get_group(0);
             const int tid = (int) it.get_local_id(0);
@@ -134,9 +144,15 @@ void fused_gdn_step_norm(float* state, const float* q, const float* k, const flo
             const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
             float s[RPG];
-            float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+            const size_t st_off = ((size_t) (rg * RPG) * h_v + head) * S + col;
             const size_t row_stride = (size_t) h_v * S;
-            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+            if constexpr (BF16_STATE) {
+                const uint16_t* base16 = reinterpret_cast<const uint16_t*>(state) + st_off;
+                for (int r = 0; r < RPG; ++r) s[r] = fused_gdn_bf16_load(base16, (size_t) r * row_stride);
+            } else {
+                float* base = state + st_off;
+                for (int r = 0; r < RPG; ++r) s[r] = base[(size_t) r * row_stride];
+            }
             sycl::group_barrier(it.get_group());
             const float g = sycl::exp(gate[head]);
             float kv = 0.0f;
@@ -149,7 +165,11 @@ void fused_gdn_step_norm(float* state, const float* q, const float* k, const flo
             for (int r = 0; r < RPG; ++r) {
                 s[r] = sycl::fma(g, s[r], sk[rg * RPG + r] * delta);
                 o = sycl::fma(s[r], sq[rg * RPG + r], o);
-                base[r * row_stride] = s[r];
+                if constexpr (BF16_STATE) {
+                    fused_gdn_bf16_store(reinterpret_cast<uint16_t*>(state) + st_off, (size_t) r * row_stride, s[r]);
+                } else {
+                    (state + st_off)[(size_t) r * row_stride] = s[r];
+                }
             }
             sycl::group_barrier(it.get_group());   // every work-item has read red[] for kv_col
             red[rg * S + col] = o;
@@ -172,6 +192,17 @@ void fused_gdn_step_norm(float* state, const float* q, const float* k, const flo
             }
         });
     });
+}
+}  // namespace
+
+void fused_gdn_step_norm(float* state, const float* q, const float* k, const float* v, const float* gate,
+                         const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                         void* stream, bool state_bf16) {
+    if (!state || !q || !k || !v || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v <= 0 || h_v % h_k)
+        throw core::DeviceError("fused_gdn_step_norm: invalid arguments");
+    auto& qu = queue_for(stream, "fused_gdn_step_norm");
+    const auto e = state_bf16 ? launch_fused_gdn_step_norm<true>(qu, state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v)
+                              : launch_fused_gdn_step_norm<false>(qu, state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v);
     finish(stream, e, "fused_gdn_step_norm");
 }
 

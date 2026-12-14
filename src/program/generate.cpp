@@ -7152,8 +7152,10 @@ int main(int argc, char** argv) {
     // of IQ3_S blobs at 384 slots, and on the B70 with --layer-split 34 the cache left 12 MiB free and the first
     // verify window failed to launch.)
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
-        return (size_t) s0.gdn_alloc * ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                        (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * sizeof(float);
+        const uint64_t state_slots = strata::kernels::gdn_recurrent_slots(
+            (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, s0.gdn_state_bf16);
+        return (size_t) s0.gdn_alloc * (size_t) (state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) *
+               sizeof(float);
     };
     // `bind`: what binds on this GPU after its cache is sized (the drafters' heads and logits on the last stage)
     auto stage_room = [&](int dev, bool later, const strata::core::SessionState& s, int64_t bind) -> int64_t {
@@ -19049,16 +19051,17 @@ int main(int argc, char** argv) {
                         return false;
                     }
                 }
-                const uint64_t gdn_stride =
-                    (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                    (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+                const uint64_t gdn_state_slots = strata::kernels::gdn_recurrent_slots(
+                    (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, ss.gdn_state_bf16);
+                const uint64_t gdn_stride = gdn_state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
                 int64_t qsa_index = 0;
                 int64_t gdn_index = 0;
                 for (int64_t l = 0; l < g.n_layers; ++l) {
                     const bool qsa = strata::core::is_qsa_layer(g, l);
                     if (!qsa) {
                         ss.gdn.state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_stride;
-                        ss.gdn.conv_state = ss.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        ss.gdn.conv_state = ss.gdn.state + gdn_state_slots;
+                        ss.gdn.state_bf16 = ss.gdn_state_bf16;
                         ++gdn_index;
                     }
                     const strata::core::QsaState& qst = qsa ? ss.qsa_states[qsa_index] : ss.qsa_states[ss.qsa_primary()];
@@ -19122,16 +19125,17 @@ int main(int argc, char** argv) {
                     return false;
                 }
             }
-            const uint64_t gdn_stride =
-                (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+            const uint64_t gdn_state_slots = strata::kernels::gdn_recurrent_slots(
+                (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, ss.gdn_state_bf16);
+            const uint64_t gdn_stride = gdn_state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
             int64_t qsa_index = 0;
             int64_t gdn_index = 0;
             for (int64_t l = 0; l < g.n_layers; ++l) {
                 const bool qsa = strata::core::is_qsa_layer(g, l);
                 if (!qsa) {
                     ss.gdn.state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_stride;
-                    ss.gdn.conv_state = ss.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    ss.gdn.conv_state = ss.gdn.state + gdn_state_slots;
+                    ss.gdn.state_bf16 = ss.gdn_state_bf16;
                     ++gdn_index;
                 }
                 const strata::core::QsaState& qst = qsa ? ss.qsa_states[qsa_index] : ss.qsa_states[ss.qsa_primary()];

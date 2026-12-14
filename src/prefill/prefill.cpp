@@ -3542,8 +3542,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_state_elems = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const uint64_t gdn_state_slots = strata::kernels::gdn_recurrent_slots(gdn_state_elems, ss.gdn_state_bf16);
+    const uint64_t gdn_floats = gdn_state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    struct GdnF32Scratch {
+        float* ptr = nullptr;
+        ~GdnF32Scratch() {
+            if (ptr != nullptr) strata::gpu::free(ptr);
+        }
+    } gdn_f32_work;
+    if (ss.gdn_state_bf16 && gdn_state_elems > 0) {
+        if (!strata::gpu::alloc_device(&gdn_f32_work.ptr, (size_t) gdn_state_elems * sizeof(float))) {
+            err = std::string("prefill: GDN FP32 scratch allocation failed: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
     PfTimer pt;
     const strata::gpu::Stream cs = m.cs;
@@ -4308,7 +4321,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int64_t gi = loop_on ? stp.gdn_slot : gdn_index;
                     const bool has_gdn_l = loop_on && la.has_gdn_lora(pass, l);
                     float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-                    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    float* conv = state + gdn_state_slots;
                     // KVA: the gate projection feeds only the output normalization, which a state-only layer skips
                     // (STRATA_KVA_GDN_NORM=1 keeps the full recurrence as the A/B control for the state-only one)
                     static const bool kva_gdn_norm = [] {
@@ -4376,11 +4389,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs, HK, HV);
                     }
                     pt.mark(kPfGdnRec, cs);
+                    float* rec_state = state;
+                    if (ss.gdn_state_bf16) {
+                        strata::kernels::gdn_state_bf16_to_f32(state, gdn_f32_work.ptr, gdn_state_elems, m.cs);
+                        rec_state = gdn_f32_work.ptr;
+                    }
                     if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
-                        gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs, HK, HV);
+                        gdn_recurrence_state_only(rec_state, m.hbuf, m.gate, m.beta, m.y, T, m.cs, HK, HV);
                     else
-                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T,
+                        gdn_recurrence(rec_state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T,
                                        m.cs, HK, HV, false, 0, z_bf16 ? reinterpret_cast<const uint16_t*>(m.z) : nullptr);
+                    if (ss.gdn_state_bf16)
+                        strata::kernels::gdn_state_f32_to_bf16(gdn_f32_work.ptr, state, gdn_state_elems, m.cs);
                     pt.mark(kPfGdnOut, cs);
                     // KVA: the out projection feeds only the residual write and the MoE half
                     m.gemm.invalidate_iqr_cache();
@@ -6853,8 +6873,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::fprintf(stderr, "xestrata dbg: prompt end: last residual row");
         bad(m.R + last * D, D);
         if (ss.ple.ready()) { std::fprintf(stderr, "; PLE history"); bad(ss.ple.hist, (int64_t) strata::kernels::NG_HIST * D); }
-        std::fprintf(stderr, "; GDN state 0");
-        bad(ss.gdn_state, (int64_t) 64 * 1024);
+        if (!ss.gdn_state_bf16) {
+            std::fprintf(stderr, "; GDN state 0");
+            bad(ss.gdn_state, (int64_t) 64 * 1024);
+        }
         std::fprintf(stderr, "\n");
     }
     if (!strata::gpu::stream_sync(m.cs)) {
@@ -7472,8 +7494,21 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_state_elems = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const uint64_t gdn_state_slots = strata::kernels::gdn_recurrent_slots(gdn_state_elems, ss.gdn_state_bf16);
+    const uint64_t gdn_floats = gdn_state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    struct LmGdnF32Scratch {
+        float* ptr = nullptr;
+        ~LmGdnF32Scratch() {
+            if (ptr != nullptr) strata::gpu::free(ptr);
+        }
+    } gdn_f32_work;
+    if (ss.gdn_state_bf16 && gdn_state_elems > 0) {
+        if (!strata::gpu::alloc_device(&gdn_f32_work.ptr, (size_t) gdn_state_elems * sizeof(float))) {
+            err = std::string("prefill(lm): GDN FP32 scratch allocation failed: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
     PfTimer pt;
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites: written for
@@ -8460,7 +8495,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
                         pt.mark(kPfGdn, cs);
                         float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
-                        float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        float* conv = state + gdn_state_slots;
                         if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T_gemm, v.name("attn_qkv.weight"), err)) return false;
                         if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T_gemm, v.name("attn_gate.weight"), err)) return false;
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T_gemm, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
@@ -8476,7 +8511,14 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs, HK, HV);
                         }
                         pt.mark(kPfGdnRec, cs);
-                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs, HK, HV);
+                        float* rec_state = state;
+                        if (ss.gdn_state_bf16) {
+                            strata::kernels::gdn_state_bf16_to_f32(state, gdn_f32_work.ptr, gdn_state_elems, cs);
+                            rec_state = gdn_f32_work.ptr;
+                        }
+                        gdn_recurrence(rec_state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs, HK, HV);
+                        if (ss.gdn_state_bf16)
+                            strata::kernels::gdn_state_f32_to_bf16(gdn_f32_work.ptr, state, gdn_state_elems, cs);
                         pt.mark(kPfGdnOut, cs);
                         m.gemm.invalidate_iqr_cache();
                         if (lm_allow_bo_bf16 &&

@@ -591,6 +591,16 @@ namespace {
 // the squares by the same sub-groups (columns 32w .. 32w+31, the same butterfly) in the same order.
 constexpr int GS_COLS = 32;
 
+inline float gdn_bf16_load(const uint16_t* p, size_t idx) noexcept {
+    return sycl::bit_cast<float>(static_cast<uint32_t>(p[idx]) << 16u);
+}
+inline void gdn_bf16_store(uint16_t* p, size_t idx, float v) noexcept {
+    const uint32_t bits = sycl::bit_cast<uint32_t>(v);
+    const uint32_t lsb = (bits >> 16u) & 1u;
+    const uint32_t rounded = ((bits & 0x7fffffffu) > 0x7f800000u) ? (bits | 0x00400000u) : (bits + 0x7fffu + lsb);
+    p[idx] = static_cast<uint16_t>(rounded >> 16u);
+}
+
 inline int8_t gdn_quant_i8(float x) noexcept {
     const float r = sycl::rint(x);
     const float c = sycl::fmin(sycl::fmax(r, -127.0f), 127.0f);
@@ -637,7 +647,7 @@ inline void gdn_hq_warp0_store(const sycl::sub_group& sg, int lane, const SlmBuf
 // SNAP: the state after each of the first sn.n tokens also to sn.p[t] (the plain engine's drafts); its own instance, so
 // the forms the verify window takes keep their registers (a copy in the prefetch form took the RTX 4070's 512
 // work-items past the registers it has).
-template <bool Q8, bool SNAP = false, typename CP = GdnRowCopiesNarrow, bool HQ = false>
+template <bool Q8, bool SNAP = false, typename CP = GdnRowCopiesNarrow, bool HQ = false, bool BF16_STATE = false>
 sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
@@ -671,10 +681,16 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
             const int n = n_keep ? *n_keep : T;
             float s[RPG];
             const size_t st_off = ((size_t) (rg * RPG) * (size_t) h_v + (size_t) head) * (size_t) S + (size_t) col;
-            float* base = state + st_off;
             const size_t row_stride = (size_t) h_v * (size_t) S;
-            #pragma unroll
-            for (int r = 0; r < RPG; ++r) s[r] = base[(size_t) r * row_stride];
+            if constexpr (BF16_STATE) {
+                const uint16_t* base16 = reinterpret_cast<const uint16_t*>(state) + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = gdn_bf16_load(base16, (size_t) r * row_stride);
+            } else {
+                float* base = state + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = base[(size_t) r * row_stride];
+            }
             const int np = pn != nullptr ? *pn : 0;
             float* const skf = reinterpret_cast<float*>(&sk[0]);
             float* const sqf = reinterpret_cast<float*>(&sq[0]);
@@ -720,9 +736,15 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
                 sycl::group_barrier(it.get_group());   // next chunk or window staging reuses sk, sv, sg
             }
             if (np >= write_at && (n_keep == nullptr || n <= 0)) {
-                float* wb = state_wb + st_off;
-                #pragma unroll
-                for (int r = 0; r < RPG; ++r) wb[(size_t) r * row_stride] = s[r];
+                if constexpr (BF16_STATE) {
+                    uint16_t* wb16 = reinterpret_cast<uint16_t*>(state_wb) + st_off;
+                    #pragma unroll
+                    for (int r = 0; r < RPG; ++r) gdn_bf16_store(wb16, (size_t) r * row_stride, s[r]);
+                } else {
+                    float* wb = state_wb + st_off;
+                    #pragma unroll
+                    for (int r = 0; r < RPG; ++r) wb[(size_t) r * row_stride] = s[r];
+                }
             }
             for (int i = tid; i < n * S; i += GS_COLS * RG) {
                 const float* ht = hbuf + (size_t) (i / S) * (size_t) C;
@@ -771,9 +793,15 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
                 }
                 if constexpr (SNAP)
                     if (t < sn.n && sn.p[t] != nullptr) {   // the state after token t, to go back to
-                        float* d = sn.p[t] + st_off;
-                        #pragma unroll
-                        for (int r = 0; r < RPG; ++r) d[(size_t) r * row_stride] = s[r];
+                        if constexpr (BF16_STATE) {
+                            uint16_t* d16 = reinterpret_cast<uint16_t*>(sn.p[t]) + st_off;
+                            #pragma unroll
+                            for (int r = 0; r < RPG; ++r) gdn_bf16_store(d16, (size_t) r * row_stride, s[r]);
+                        } else {
+                            float* d = sn.p[t] + st_off;
+                            #pragma unroll
+                            for (int r = 0; r < RPG; ++r) d[(size_t) r * row_stride] = s[r];
+                        }
                     }
                 ro[rg * GS_COLS + lc] = o;
             }
@@ -786,9 +814,15 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
                         (ro[lc] + ro[GS_COLS + lc] + ro[2 * GS_COLS + lc] + ro[3 * GS_COLS + lc]) * sycl::rsqrt((float) S);
                 }
             if (n_keep != nullptr && n > 0) {
-                float* wb = state_wb + st_off;
-                #pragma unroll
-                for (int r = 0; r < RPG; ++r) wb[(size_t) r * row_stride] = s[r];
+                if constexpr (BF16_STATE) {
+                    uint16_t* wb16 = reinterpret_cast<uint16_t*>(state_wb) + st_off;
+                    #pragma unroll
+                    for (int r = 0; r < RPG; ++r) gdn_bf16_store(wb16, (size_t) r * row_stride, s[r]);
+                } else {
+                    float* wb = state_wb + st_off;
+                    #pragma unroll
+                    for (int r = 0; r < RPG; ++r) wb[(size_t) r * row_stride] = s[r];
+                }
             }
         });
     });
@@ -838,6 +872,7 @@ namespace {
 // the same order, so the state is every form's bit for bit.
 // `n_layers` layers in one launch (the commit's layers, upstream 6f3e3810): layer z's state at state + z * state_stride,
 // its rows at hbuf + z * h_stride and gate|beta + z * gb_stride; each layer's work-groups as its own launch's.
+template <bool BF16_STATE = false>
 sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, int C, const float* gate0,
                              const float* beta0, int h_k, int h_v, const int32_t* n_keep, int n_layers = 1, int64_t state_stride = 0,
                              int64_t h_stride = 0, int64_t gb_stride = 0) {
@@ -859,10 +894,17 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
             const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             const int qk = S * h_k;
             float s[RPG];
-            float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-            const size_t row_stride = (size_t) h_v * S;
-            #pragma unroll
-            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+            const size_t st_off = ((size_t) (rg * RPG) * (size_t) h_v + (size_t) head) * (size_t) S + (size_t) col;
+            const size_t row_stride = (size_t) h_v * (size_t) S;
+            if constexpr (BF16_STATE) {
+                const uint16_t* base16 = reinterpret_cast<const uint16_t*>(state) + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = gdn_bf16_load(base16, (size_t) r * row_stride);
+            } else {
+                float* base = state + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = base[(size_t) r * row_stride];
+            }
             for (int t = 0; t < n; ++t) {
                 const float* ht = hbuf + (size_t) t * C;
                 const float* hk = ht + qk;   // k and v stepped from the row, not ht[qk + ...] beside ht[2 * qk + ...]
@@ -881,8 +923,15 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
                 #pragma unroll
                 for (int r = 0; r < RPG; ++r) s[r] = sycl::fma(g, s[r], sk[rg * RPG + r] * delta);
             }
-            #pragma unroll
-            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+            if constexpr (BF16_STATE) {
+                uint16_t* base16 = reinterpret_cast<uint16_t*>(state) + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) gdn_bf16_store(base16, (size_t) r * row_stride, s[r]);
+            } else {
+                float* base = state + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) base[(size_t) r * row_stride] = s[r];
+            }
         });
     });
 }
@@ -890,7 +939,7 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
 
 namespace {
 // One work-group a head (512 work-items: (column, row group)).
-template <bool Q8, bool HQ = false>
+template <bool Q8, bool HQ = false, bool BF16_STATE = false>
 sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
@@ -911,10 +960,17 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
             const int value_dim = S * h_v;
             const int n = n_keep ? *n_keep : T;
             float s[RPG];
-            float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-            const size_t row_stride = (size_t) h_v * S;
-            #pragma unroll
-            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+            const size_t st_off = ((size_t) (rg * RPG) * (size_t) h_v + (size_t) head) * (size_t) S + (size_t) col;
+            const size_t row_stride = (size_t) h_v * (size_t) S;
+            if constexpr (BF16_STATE) {
+                const uint16_t* base16 = reinterpret_cast<const uint16_t*>(state) + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = gdn_bf16_load(base16, (size_t) r * row_stride);
+            } else {
+                float* base = state + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = base[(size_t) r * row_stride];
+            }
             for (int t = 0; t < n; ++t) {
                 const float* ht = hbuf + (size_t) t * C;
                 const float* hk = ht + qk;   // k and v stepped from the row, not ht[qk + ...] beside ht[2 * qk + ...]
@@ -966,9 +1022,17 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
                     if (tid < WARP) gdn_hq_warp0_store(sg, tid, red, t - t_out_begin, head, h_v, hq, hq_inv_sqrt);
                 }
             }
-            if (n_keep != nullptr && n > 0)
-                #pragma unroll
-                for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+            if (n_keep != nullptr && n > 0) {
+                if constexpr (BF16_STATE) {
+                    uint16_t* base16 = reinterpret_cast<uint16_t*>(state) + st_off;
+                    #pragma unroll
+                    for (int r = 0; r < RPG; ++r) gdn_bf16_store(base16, (size_t) r * row_stride, s[r]);
+                } else {
+                    float* base = state + st_off;
+                    #pragma unroll
+                    for (int r = 0; r < RPG; ++r) base[(size_t) r * row_stride] = s[r];
+                }
+            }
         };
         hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, (size_t) S * RG),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] {
@@ -978,7 +1042,7 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
 }
 
 // upstream ae3b249f: the same arithmetic with the next token's q/k staged while the current one runs.
-template <bool Q8, bool HQ = false>
+template <bool Q8, bool HQ = false, bool BF16_STATE = false>
 sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
@@ -1006,10 +1070,17 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
                 else if (rg == 1) sq[col] = hbuf[qh * S + col];
             }
             float s[RPG];
-            float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-            const size_t row_stride = (size_t) h_v * S;
-            #pragma unroll
-            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+            const size_t st_off = ((size_t) (rg * RPG) * (size_t) h_v + (size_t) head) * (size_t) S + (size_t) col;
+            const size_t row_stride = (size_t) h_v * (size_t) S;
+            if constexpr (BF16_STATE) {
+                const uint16_t* base16 = reinterpret_cast<const uint16_t*>(state) + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = gdn_bf16_load(base16, (size_t) r * row_stride);
+            } else {
+                float* base = state + st_off;
+                #pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = base[(size_t) r * row_stride];
+            }
             for (int t = 0; t < n; ++t) {
                 const int cur = (t & 1) * S, nxt = ((t + 1) & 1) * S;
                 const float* ht = hbuf + (size_t) t * C;
@@ -1065,9 +1136,17 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
                     if (tid < WARP) gdn_hq_warp0_store(sg, tid, red_o, t - t_out_begin, head, h_v, hq, hq_inv_sqrt);
                 }
             }
-            if (n_keep != nullptr && n > 0)
-                #pragma unroll
-                for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+            if (n_keep != nullptr && n > 0) {
+                if constexpr (BF16_STATE) {
+                    uint16_t* base16 = reinterpret_cast<uint16_t*>(state) + st_off;
+                    #pragma unroll
+                    for (int r = 0; r < RPG; ++r) gdn_bf16_store(base16, (size_t) r * row_stride, s[r]);
+                } else {
+                    float* base = state + st_off;
+                    #pragma unroll
+                    for (int r = 0; r < RPG; ++r) base[(size_t) r * row_stride] = s[r];
+                }
+            }
         };
         hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rg_s, rg_s),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] {
@@ -1081,7 +1160,7 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
 // gdn_step_tune times them once per window size on the device; until then the one-group form runs.
 enum GdnForm : int8_t { kGdnPlain = 0, kGdnSplit = 1, kGdnPrefetch = 2, kGdnForms = 3 };
 struct GdnChoice { std::array<int8_t, kVerifyMaxT + 1> form{}; };
-using GdnShape = std::tuple<int, int, int>;
+using GdnShape = std::tuple<int, int, int, int>;
 core::TimedCache<sycl::device, GdnShape, GdnChoice>& gdn_choices() {
     static core::TimedCache<sycl::device, GdnShape, GdnChoice> choices;
     return choices;
@@ -1096,71 +1175,118 @@ int gdn_forced() {   // XESTRATA_GDN_STEP=0|1|2: one form always (one group a he
     const int over = g_gdn_form_override.load(std::memory_order_relaxed);
     return over >= 0 ? over : forced;
 }
-sycl::event gdn_step_form(int form, sycl::queue& q, float* state, const float* hbuf, int C, const float* gate, const float* beta,
-                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
-                           const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
-                           const GdnRowCopiesNarrow sn, const GdnStepHadQuantV2* hq = nullptr) {
+template <bool BF16_STATE>
+sycl::event gdn_step_form_t(int form, sycl::queue& q, float* state, const float* hbuf, int C, const float* gate,
+                            const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k,
+                            int h_v, int T, const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
+                            const GdnRowCopiesNarrow sn, const GdnStepHadQuantV2* hq = nullptr) {
     const bool use_hq = hq != nullptr && hq->xq != nullptr && hq->xs != nullptr && y_q8_1 == nullptr && sn.n == 0 &&
                         (hq->fwht_block == 0 || hq->fwht_block == S);
     if (use_hq) {
         const float inv_sqrt_b = hq->fwht_block > 0 ? (1.0f / std::sqrt((float) hq->fwht_block)) : 1.0f;
         if (form == kGdnSplit)
-            return gdn_step_split<false, false, GdnRowCopiesNarrow, true>(q, state, hbuf, C, gate, beta, z, gamma, eps,
-                                                                          y, h_k, h_v, T, n_keep, t_out_begin, nullptr,
-                                                                          sn, *hq, inv_sqrt_b);
+            return gdn_step_split<false, false, GdnRowCopiesNarrow, true, BF16_STATE>(
+                q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin, nullptr, sn, *hq,
+                inv_sqrt_b);
         if (form == kGdnPrefetch)
-            return gdn_step_prefetch<false, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
-                                                  t_out_begin, nullptr, *hq, inv_sqrt_b);
-        return gdn_step_plain<false, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
-                                           t_out_begin, nullptr, *hq, inv_sqrt_b);
+            return gdn_step_prefetch<false, true, BF16_STATE>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v,
+                                                              T, n_keep, t_out_begin, nullptr, *hq, inv_sqrt_b);
+        return gdn_step_plain<false, true, BF16_STATE>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T,
+                                                       n_keep, t_out_begin, nullptr, *hq, inv_sqrt_b);
     }
     if (sn.n > 0) {   // the rows' copies: the split form's own instance
         if (hq != nullptr && hq->xq != nullptr && hq->xs != nullptr && y_q8_1 == nullptr &&
             (hq->fwht_block == 0 || hq->fwht_block == S)) {
             const float inv_sqrt_b = hq->fwht_block > 0 ? (1.0f / std::sqrt((float) hq->fwht_block)) : 1.0f;
-            return gdn_step_split<false, true, GdnRowCopiesNarrow, true>(q, state, hbuf, C, gate, beta, z, gamma, eps,
-                                                                         y, h_k, h_v, T, n_keep, t_out_begin, nullptr,
-                                                                         sn, *hq, inv_sqrt_b);
+            return gdn_step_split<false, true, GdnRowCopiesNarrow, true, BF16_STATE>(
+                q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin, nullptr, sn, *hq,
+                inv_sqrt_b);
         }
         if (y_q8_1 != nullptr)
-            return gdn_step_split<true, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
-                                              t_out_begin, y_q8_1, sn);
-        return gdn_step_split<false, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
-                                           t_out_begin, nullptr, sn);
+            return gdn_step_split<true, true, GdnRowCopiesNarrow, false, BF16_STATE>(
+                q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin, y_q8_1, sn);
+        return gdn_step_split<false, true, GdnRowCopiesNarrow, false, BF16_STATE>(
+            q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin, nullptr, sn);
     }
     if (y_q8_1 != nullptr) {
         if (form == kGdnSplit)
-            return gdn_step_split<true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin,
-                                        y_q8_1, sn);
+            return gdn_step_split<true, false, GdnRowCopiesNarrow, false, BF16_STATE>(
+                q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin, y_q8_1, sn);
         if (form == kGdnPrefetch)
-            return gdn_step_prefetch<true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
-                                           t_out_begin, y_q8_1);
-        return gdn_step_plain<true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin,
-                                    y_q8_1);
+            return gdn_step_prefetch<true, false, BF16_STATE>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v,
+                                                              T, n_keep, t_out_begin, y_q8_1);
+        return gdn_step_plain<true, false, BF16_STATE>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T,
+                                                       n_keep, t_out_begin, y_q8_1);
     }
     if (form == kGdnSplit)
-        return gdn_step_split<false>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin,
-                                     nullptr, sn);
+        return gdn_step_split<false, false, GdnRowCopiesNarrow, false, BF16_STATE>(
+            q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin, nullptr, sn);
     if (form == kGdnPrefetch)
-        return gdn_step_prefetch<false>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin,
-                                        nullptr);
-    return gdn_step_plain<false>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, t_out_begin,
-                                 nullptr);
+        return gdn_step_prefetch<false, false, BF16_STATE>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T,
+                                                           n_keep, t_out_begin, nullptr);
+    return gdn_step_plain<false, false, BF16_STATE>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T,
+                                                    n_keep, t_out_begin, nullptr);
+}
+sycl::event gdn_step_form(int form, sycl::queue& q, float* state, const float* hbuf, int C, const float* gate,
+                          const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                          int T, const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1, const GdnRowCopiesNarrow sn,
+                          const GdnStepHadQuantV2* hq = nullptr, bool state_bf16 = false) {
+    if (state_bf16)
+        return gdn_step_form_t<true>(form, q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
+                                     t_out_begin, y_q8_1, sn, hq);
+    return gdn_step_form_t<false>(form, q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep,
+                                  t_out_begin, y_q8_1, sn, hq);
 }
 }  // namespace
+
+bool gdn_state_bf16_enabled() {
+    static const bool on = [] {
+        const char* v = strata::env_get("GDN_STATE_BF16");
+        return v == nullptr || *v == '\0' || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+void gdn_state_bf16_to_f32(const void* src_bf16, float* dst_f32, uint64_t elems, void* stream) {
+    if (elems == 0) return;
+    if (!src_bf16 || !dst_f32) fail("gdn_state_bf16_to_f32: invalid arguments");
+    auto& q = Q(stream);
+    const auto* src = static_cast<const uint16_t*>(src_bf16);
+    const size_t n = (size_t) elems;
+    const size_t wg = 256;
+    const auto e = q.parallel_for(sycl::nd_range<1>((n + wg - 1) / wg * wg, wg), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i < n) dst_f32[i] = gdn_bf16_load(src, i);
+    });
+    done(stream, e, "gdn_state_bf16_to_f32");
+}
+
+void gdn_state_f32_to_bf16(const float* src_f32, void* dst_bf16, uint64_t elems, void* stream) {
+    if (elems == 0) return;
+    if (!src_f32 || !dst_bf16) fail("gdn_state_f32_to_bf16: invalid arguments");
+    auto& q = Q(stream);
+    auto* dst = static_cast<uint16_t*>(dst_bf16);
+    const size_t n = (size_t) elems;
+    const size_t wg = 256;
+    const auto e = q.parallel_for(sycl::nd_range<1>((n + wg - 1) / wg * wg, wg), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_id(0);
+        if (i < n) gdn_bf16_store(dst, i, src_f32[i]);
+    });
+    done(stream, e, "gdn_state_f32_to_bf16");
+}
 
 void gdn_step_force_form(int form) {
     g_gdn_form_override.store(form >= 0 && form < kGdnForms ? form : -1, std::memory_order_relaxed);
 }
 
-void gdn_step_tune(int C, int h_k, int h_v, void* stream) {
+void gdn_step_tune(int C, int h_k, int h_v, void* stream, bool state_bf16) {
     if (C <= 0 || h_k <= 0 || h_v <= 0 || h_v % h_k) fail("gdn_step_tune: invalid arguments");
     auto& q = Q(stream);
-    const GdnShape shape{C, h_k, h_v};
+    const GdnShape shape{C, h_k, h_v, state_bf16 ? 1 : 0};
     if (gdn_forced() >= 0 || gdn_choices().get(q.get_device(), shape)) return;
     const auto choice = [&] {
         GdnChoice c;
-        const auto key = core::tune_fields({C, h_k, h_v, kVerifyNarrowT});
+        const auto key = core::tune_fields({C, h_k, h_v, kVerifyNarrowT, state_bf16 ? 1 : 0});
         std::array<int64_t, kVerifyNarrowT> persisted{};
         if (core::probe_load(q, "probe.gdn_step", key, persisted) &&
             std::all_of(persisted.begin(), persisted.end(), [](auto f) { return f >= 0 && f < kGdnForms; })) {
@@ -1169,7 +1295,8 @@ void gdn_step_tune(int C, int h_k, int h_v, void* stream) {
             return c;
         }
         // scratch inputs of the model's shape; small values keep the recurrence finite
-        const size_t n_state = (size_t) S * S * h_v, n_h = (size_t) kVerifyNarrowT * C;
+        const size_t n_state = (size_t) gdn_recurrent_slots((uint64_t) S * S * h_v, state_bf16);
+        const size_t n_h = (size_t) kVerifyNarrowT * C;
         const size_t n_g = (size_t) kVerifyNarrowT * h_v, n_y = (size_t) kVerifyNarrowT * S * h_v;
         float* buf = sycl::malloc_device<float>(n_state + n_h + 2 * n_g + 2 * n_y + S + n_y / 32 * 9, q);
         if (buf == nullptr) fail("gdn_step_tune: device allocation failed");
@@ -1182,6 +1309,7 @@ void gdn_step_tune(int C, int h_k, int h_v, void* stream) {
         float *y = z + n_y, *gamma = y + n_y;
         auto* yq = reinterpret_cast<uint8_t*>(gamma + S);   // the window's q8_1 image (36 bytes a 32-value block)
         q.fill(buf, 0.01f, n_state + n_h + 2 * n_g + 2 * n_y + S).wait();
+        if (state_bf16) q.memset(state, 0, n_state * sizeof(float)).wait();
         // timed as the engine runs them: 32 launches of each form in a graph (submitted one by one, the host's launch
         // cost hid the kernels' on CUDA), the forms' graphs replayed in turns (a fresh process's B70 was still raising
         // its clock under the first ones), the first round a warm-up, each form's fastest round kept
@@ -1194,7 +1322,7 @@ void gdn_step_tune(int C, int h_k, int h_v, void* stream) {
                 graph.begin_recording(q);
                 for (int i = 0; i < 32; ++i)
                     gdn_step_form(form, q, state, h, C, gate, beta, z, gamma, 1e-6f, y, h_k, h_v, T, nullptr, 0, yq,
-                                  GdnRowCopiesNarrow{});
+                                  GdnRowCopiesNarrow{}, nullptr, state_bf16);
                 graph.end_recording(q);
                 exec.push_back(graph.finalize());
             }
@@ -1263,14 +1391,15 @@ const int32_t* gdn_dbg_keep(sycl::queue& q, const int32_t* n_keep, int n_max) {
 void gdn_step_norm_multi(float* state, const float* hbuf, int C, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* y_q8_1,
-                         const GdnRowCopies* snaps, const GdnStepHadQuantV2* hq) {
+                         const GdnRowCopies* snaps, const GdnStepHadQuantV2* hq, bool state_bf16) {
     if (!state || !hbuf || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT ||
         (snaps != nullptr && ((snaps->n > 0 && t_out_begin >= n_tok) || snaps->n > kVerifyMaxT)))
         fail("gdn_step_norm_multi: invalid arguments");   // the kernels read snaps->p[t] for t < snaps->n
     auto& q = Q(stream);
     const int forced = gdn_forced();
-    const auto picked = forced < 0 ? gdn_choices().get(q.get_device(), GdnShape{C, h_k, h_v}) : std::nullopt;
+    const auto picked =
+        forced < 0 ? gdn_choices().get(q.get_device(), GdnShape{C, h_k, h_v, state_bf16 ? 1 : 0}) : std::nullopt;
     const int form = forced >= 0 ? forced : picked ? picked->form[n_tok] : kGdnPlain;
     if (y_q8_1 != nullptr && (S * h_v) % 32 != 0) fail("gdn_step_norm_multi: q8_1 blocks need 32 | value_dim");
     if (n_keep != nullptr && t_out_begin >= n_tok) n_keep = gdn_dbg_keep(q, n_keep, n_tok);
@@ -1279,30 +1408,38 @@ void gdn_step_norm_multi(float* state, const float* hbuf, int C, const float* ga
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     if (commit_state && n_keep != nullptr && t_out_begin >= n_tok) {   // the commit: no outputs
-        done(stream, gdn_state_commit(q, state, hbuf, C, gate, beta, h_k, h_v, n_keep), "gdn_step_norm_multi");
+        const auto e = state_bf16 ? gdn_state_commit<true>(q, state, hbuf, C, gate, beta, h_k, h_v, n_keep)
+                                  : gdn_state_commit<false>(q, state, hbuf, C, gate, beta, h_k, h_v, n_keep);
+        done(stream, e, "gdn_step_norm_multi");
         return;
     }
     // more copies than the narrow form holds: the split's wide instance
     if (snaps != nullptr && snaps->n > kVerifyNarrowT) {
         uint8_t* yq = static_cast<uint8_t*>(y_q8_1);
-        const auto e = yq != nullptr
-                           ? gdn_step_split<true, true, GdnRowCopies>(q, state, hbuf, C, gate, beta, z, gamma, eps, y,
-                                                                      h_k, h_v, n_tok, n_keep, t_out_begin, yq, *snaps)
-                           : gdn_step_split<false, true, GdnRowCopies>(q, state, hbuf, C, gate, beta, z, gamma, eps, y,
-                                                                       h_k, h_v, n_tok, n_keep, t_out_begin, nullptr,
-                                                                       *snaps);
+        auto run_wide = [&]<bool BF16_ST>() {
+            return yq != nullptr
+                       ? gdn_step_split<true, true, GdnRowCopies, false, BF16_ST>(
+                             q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, yq,
+                             *snaps)
+                       : gdn_step_split<false, true, GdnRowCopies, false, BF16_ST>(
+                             q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin,
+                             nullptr, *snaps);
+        };
+        const auto e = state_bf16 ? run_wide.template operator()<true>() : run_wide.template operator()<false>();
         done(stream, e, "gdn_step_norm_multi");
         return;
     }
     const GdnRowCopiesNarrow sn = snaps != nullptr ? narrow_copies(*snaps) : GdnRowCopiesNarrow{};
-    done(stream, gdn_step_form(form, q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin,
-                               static_cast<uint8_t*>(y_q8_1), sn, hq),
+    done(stream,
+         gdn_step_form(form, q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin,
+                       static_cast<uint8_t*>(y_q8_1), sn, hq, state_bf16),
          "gdn_step_norm_multi");
 }
 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
-                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep,
+                       void* stream, bool state_bf16) {
     // only the per-layer commit's state-only kernel is batched (gdn_step_norm_multi above): its other choices keep the loop
     static const bool per_layer = [] {
         const char* cs = strata::env_get("GDN_COMMIT_SPLIT");
@@ -1313,16 +1450,19 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         h_v % h_k != 0)
         return false;
     gdn_conv_commit_layers(state + conv_off, state_stride, qkv, qkv_stride, conv_channels, n_layers, n_keep, stream);
-    done(stream, gdn_state_commit(Q(stream), state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_layers, state_stride,
-                                  h_stride, gb_stride),
-         "gdn_commit_layers");
+    const auto e = state_bf16
+                       ? gdn_state_commit<true>(Q(stream), state, h, conv_channels, gate, beta, h_k, h_v, n_keep,
+                                                n_layers, state_stride, h_stride, gb_stride)
+                       : gdn_state_commit<false>(Q(stream), state, h, conv_channels, gate, beta, h_k, h_v, n_keep,
+                                                 n_layers, state_stride, h_stride, gb_stride);
+    done(stream, e, "gdn_commit_layers");
     return true;
 }
 
 void gdn_step_norm_pending(float* state, const float* hbuf, int C, const float* gate, const float* beta, const float* z,
                            const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, const int32_t* n_keep,
                            void* stream, int t_out_begin, void* y_q8_1, const GdnPending& pend,
-                           const GdnStepHadQuantV2* hq) {
+                           const GdnStepHadQuantV2* hq, bool state_bf16) {
     if (!state || !hbuf || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT || !pend.h || !pend.gate || !pend.beta || !pend.n)
         fail("gdn_step_norm_pending: invalid arguments");
@@ -1331,24 +1471,24 @@ void gdn_step_norm_pending(float* state, const float* hbuf, int C, const float* 
     const GdnRowCopiesNarrow no_snap{};
     const bool use_hq = hq != nullptr && hq->xq != nullptr && hq->xs != nullptr && y_q8_1 == nullptr &&
                         (hq->fwht_block == 0 || hq->fwht_block == S);
-    if (use_hq) {
-        const float inv_sqrt_b = hq->fwht_block > 0 ? (1.0f / std::sqrt((float) hq->fwht_block)) : 1.0f;
-        done(stream,
-             gdn_step_split<false, false, GdnRowCopiesNarrow, true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y,
-                                                                    h_k, h_v, n_tok, n_keep, t_out_begin, nullptr,
-                                                                    no_snap, *hq, inv_sqrt_b, &pend),
-             "gdn_step_norm_pending");
-    } else if (y_q8_1 != nullptr) {
-        done(stream,
-             gdn_step_split<true>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin,
-                                  static_cast<uint8_t*>(y_q8_1), no_snap, {}, 1.0f, &pend),
-             "gdn_step_norm_pending");
-    } else {
-        done(stream,
-             gdn_step_split<false>(q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep,
-                                   t_out_begin, nullptr, no_snap, {}, 1.0f, &pend),
-             "gdn_step_norm_pending");
-    }
+    auto run = [&]<bool BF16_ST>() {
+        if (use_hq) {
+            const float inv_sqrt_b = hq->fwht_block > 0 ? (1.0f / std::sqrt((float) hq->fwht_block)) : 1.0f;
+            return gdn_step_split<false, false, GdnRowCopiesNarrow, true, BF16_ST>(
+                q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr, no_snap,
+                *hq, inv_sqrt_b, &pend);
+        }
+        if (y_q8_1 != nullptr) {
+            return gdn_step_split<true, false, GdnRowCopiesNarrow, false, BF16_ST>(
+                q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin,
+                static_cast<uint8_t*>(y_q8_1), no_snap, {}, 1.0f, &pend);
+        }
+        return gdn_step_split<false, false, GdnRowCopiesNarrow, false, BF16_ST>(
+            q, state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr, no_snap, {},
+            1.0f, &pend);
+    };
+    const auto e = state_bf16 ? run.template operator()<true>() : run.template operator()<false>();
+    done(stream, e, "gdn_step_norm_pending");
 }
 
 void gdn_pending_stash(const float* h, const float* gate, const float* beta, int C, int h_k, int h_v, int max_t,
@@ -1392,12 +1532,16 @@ void gdn_commit_layers_deferred(float* state, int64_t state_stride, int64_t conv
 }
 
 void gdn_pending_flush(float* state, int64_t state_stride, int C, int h_k, int h_v, int max_t, int n_layers,
-                       const GdnPending& pend, void* stream) {
+                       const GdnPending& pend, void* stream, bool state_bf16) {
     if (!state || !pend.h || !pend.gate || !pend.beta || !pend.n || n_layers <= 0 || max_t < 1 || max_t > kVerifyMaxT)
         fail("gdn_pending_flush: invalid arguments");
     auto& q = Q(stream);
-    gdn_state_commit(q, state, pend.h, C, pend.gate, pend.beta, h_k, h_v, pend.n, n_layers, state_stride,
-                     (int64_t) max_t * C, (int64_t) max_t * h_v);
+    if (state_bf16)
+        gdn_state_commit<true>(q, state, pend.h, C, pend.gate, pend.beta, h_k, h_v, pend.n, n_layers, state_stride,
+                               (int64_t) max_t * C, (int64_t) max_t * h_v);
+    else
+        gdn_state_commit<false>(q, state, pend.h, C, pend.gate, pend.beta, h_k, h_v, pend.n, n_layers, state_stride,
+                                (int64_t) max_t * C, (int64_t) max_t * h_v);
     gdn_pending_clear(const_cast<int32_t*>(pend.n), stream);
 }
 

@@ -38,6 +38,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -243,7 +244,13 @@ q8k_bytes(V),
 // conv_state
 };    uint64_t total = 0;    for (uint64_t v : parts) total += (v + 15) & ~(uint64_t) 15;    return total;}
 uint64_t gdn_buffers_init(const ModelGeometry& g, void* base, GdnBuffers& b) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd), (uint64_t) (g.n_embd / 32) * 34, (uint64_t) C * 4,        (uint64_t) C * 4, (uint64_t) C * 4,        (uint64_t) g.ssm_v_heads * 4, (uint64_t) g.ssm_v_heads * 4, (uint64_t) g.ssm_v_heads * 4,        (uint64_t) g.ssm_v_heads * g.ssm_state_size * 4, (uint64_t) V * 4, (uint64_t) V * 4, q8k_bytes(V),        (uint64_t) (V / 32) * 34,        (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size * 4, (uint64_t) C * (g.ssm_d_conv - 1) * 4,    };    uint8_t* p = (uint8_t*) base;    void* ptr[15];    uint64_t total = 0;    for (int i = 0; i < 15; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_q8k = (uint8_t*) ptr[0];    b.x_q8_0 = (uint8_t*) ptr[1];    b.qkv = (float*) ptr[2];    b.conv_out = (float*) ptr[3];    b.h = (float*) ptr[4];    b.alpha = (float*) ptr[5];    b.beta = (float*) ptr[6];    b.gate = (float*) ptr[7];    b.o = (float*) ptr[8];    b.z = (float*) ptr[9];    b.y = (float*) ptr[10];    b.y_q8k = (uint8_t*) ptr[11];    b.y_q8_0 = (uint8_t*) ptr[12];    b.state = (float*) ptr[13];    b.conv_state = (float*) ptr[14];    return total;}
-void gdn_buffers_zero_state(const GdnBuffers& b, const ModelGeometry& g, void* stream) {    const uint64_t st = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size * sizeof(float);    const uint64_t cs = (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * sizeof(float);    strata::gpu::memset_async(b.state, 0, st, stream);    strata::gpu::memset_async(b.conv_state, 0, cs, stream);}
+void gdn_buffers_zero_state(const GdnBuffers& b, const ModelGeometry& g, void* stream) {
+    const uint64_t st_elems = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const uint64_t st = strata::kernels::gdn_recurrent_slots(st_elems, b.state_bf16) * sizeof(float);
+    const uint64_t cs = (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * sizeof(float);
+    strata::gpu::memset_async(b.state, 0, st, stream);
+    strata::gpu::memset_async(b.conv_state, 0, cs, stream);
+}
 // Forward-declared because `gdn_layer` and `qsa_layer` are both defined above the timer's own definition, and
 // the sub-stage marks live inside them.
 static void st_begin(int64_t layer, int slot, void* stream);
@@ -305,7 +312,7 @@ st_begin(layer, 12, stream);
     st_end(layer, 12, stream); st_begin(layer, 13, stream);
     GdnShapes gs{g.ssm_state_size, g.ssm_k_heads, g.ssm_v_heads};
     // Plan v0.3 P3: with the native contract the step and the output norm are one kernel (after the z GEMV).
-    const bool fused_gdn = g_fused_gdn && g.ssm_state_size == 128;
+    const bool fused_gdn = (g_fused_gdn || b.state_bf16) && g.ssm_state_size == 128;
     if (!fused_gdn) try {
         native_gdn_step(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.o, gs, stream);
     } catch (const std::exception& error) {
@@ -322,7 +329,7 @@ if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g
                     (w_qkv->iq != nullptr && w_gate->iq != nullptr && w_qkv->iq->form.rotated && w_gate->iq->form.rotated))) return false;
 try {
     if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
-                                       (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
+                                       (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream, b.state_bf16);
     else native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
 } catch (const std::exception& error) { err = v.name("gdn_out_norm") + ": " + error.what(); return false; }
 st_end(layer, 14, stream);

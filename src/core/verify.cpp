@@ -640,7 +640,8 @@ void Verifier::tune_device(const ModelGeometry& g, void* stream) {
     // the GDN step's fastest form on this device for each window size
     if (!skip_graphs && g.ssm_v_heads > 0 && g.ssm_k_heads > 0) {
         try {
-            strata::kernels::gdn_step_tune((int) g.ssm_conv_channels, (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
+            strata::kernels::gdn_step_tune((int) g.ssm_conv_channels, (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream,
+                                           strata::kernels::gdn_state_bf16_for(g.ssm_state_size));
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xestrata verify: GDN step tuning failed (%s); keeping default kernel form\n", e.what());
         }
@@ -1113,7 +1114,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (gd_cfg == 1) {
         gdn_defer_pays_ = pend_n_ != nullptr;
     } else if (gd_cfg < 0 && pend_n_ != nullptr && nG > 0 && max_t_ >= 2) {
-        const uint64_t state_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+        const bool gdn_bf16 = ss_->gdn_state_bf16;
+        const uint64_t state_floats = strata::kernels::gdn_recurrent_slots(
+            (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, gdn_bf16);
         const uint64_t conv_floats = (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
         const uint64_t gdn_floats = state_floats + conv_floats;
         float* d_state = nullptr;
@@ -1150,11 +1153,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     for (int i = 0; i < kInner; ++i) {
                         strata::kernels::gdn_step_norm_multi(d_state, h_L_, (int) C, gate_L_, beta_L_, z_, d_norm,
                                                              1e-6f, y_, (int) g.ssm_k_heads, (int) HV, bm_t,
-                                                             nullptr, cs_, 0, nullptr, nullptr, nullptr);
+                                                             nullptr, cs_, 0, nullptr, nullptr, nullptr, gdn_bf16);
                         (void) strata::kernels::gdn_commit_layers(
                             d_state, (int64_t) gdn_floats, (int64_t) state_floats, qkv_L_, c_stride,
                             h_L_, c_stride, gate_L_, beta_L_, hv_stride, (int) C,
-                            (int) g.ssm_k_heads, (int) HV, max_t_, 1, commit_, cs_);
+                            (int) g.ssm_k_heads, (int) HV, max_t_, 1, commit_, cs_, gdn_bf16);
                     }
                 };
                 auto run_defer = [&] {
@@ -1162,7 +1165,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     for (int i = 0; i < kInner; ++i) {
                         strata::kernels::gdn_step_norm_pending(d_state, h_L_, (int) C, gate_L_, beta_L_, z_, d_norm,
                                                                1e-6f, y_, (int) g.ssm_k_heads, (int) HV, bm_t,
-                                                               nullptr, cs_, 0, nullptr, pd, nullptr);
+                                                               nullptr, cs_, 0, nullptr, pd, nullptr, gdn_bf16);
                         strata::kernels::gdn_commit_layers_deferred(
                             d_state, (int64_t) gdn_floats, (int64_t) state_floats, qkv_L_, c_stride,
                             h_L_, gate_L_, beta_L_, (int) C, (int) g.ssm_k_heads, (int) HV, max_t_, 1, commit_,
@@ -1259,8 +1262,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, MT = max_t_;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_state_slots =
+        gdn_recurrent_slots((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, ss.gdn_state_bf16);
+    const uint64_t gdn_floats = gdn_state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
@@ -1547,7 +1551,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 const bool has_ab_l = loop_on && (la.has_lora(pass, l, strata::kernels::flash_loop::Target::GdnA) ||
                                                   la.has_lora(pass, l, strata::kernels::flash_loop::Target::GdnB));
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                float* conv = state + gdn_state_slots;
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
@@ -1596,8 +1600,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
-                                          (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats + gdn_state_slots;
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data, hb + (size_t) first * C,
                                           (int) C, (int) (2 * HK), EPS, t - first, cs, 0);
                     }
@@ -1727,7 +1730,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                             y_ + (size_t) i0 * ZV, (int) HK, (int) HV, len, nullptr, cs, 0,
                             (!wout->iq && qfuse) ? (void*) (reinterpret_cast<uint8_t*>(xq_) + (size_t) i0 * q8_row)
                                                  : nullptr,
-                            st_snaps.n > 0 ? &st_snaps : nullptr, gdn_hq_fused ? &hq_sub : nullptr);
+                            st_snaps.n > 0 ? &st_snaps : nullptr, gdn_hq_fused ? &hq_sub : nullptr,
+                            ss.gdn_state_bf16);
                         i0 += len;
                     }
                 } else if (batch_rec_) {   // each slot's recurrence over its own rows, from its own state
@@ -1749,7 +1753,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         gdn_step_norm_multi(gg.state[i], hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV, (int) HK,
-                                            (int) HV, gg.ntok[i], nullptr, cs, 0, gg.y_q8_1[i]);
+                                            (int) HV, gg.ntok[i], nullptr, cs, 0, gg.y_q8_1[i], nullptr, nullptr,
+                                            slot_ss(first).gdn_state_bf16);
                     }
                 } else {
                     GdnStepHadQuantV2 hq_gdn{};
@@ -1770,12 +1775,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         gdn_step_norm_pending(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
                                               (int) HK, (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
                                               (!wout->iq && qfuse) ? (void*) xq_ : nullptr, pd,
-                                              gdn_hq_fused ? &hq_gdn : nullptr);
+                                              gdn_hq_fused ? &hq_gdn : nullptr, ss.gdn_state_bf16);
                     } else {
                         gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
                                             (int) HK, (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
                                             (!wout->iq && qfuse) ? (void*) xq_ : nullptr, nullptr,
-                                            gdn_hq_fused ? &hq_gdn : nullptr);
+                                            gdn_hq_fused ? &hq_gdn : nullptr, ss.gdn_state_bf16);
                     }
                 }
                 stamp(l, 6, grp);
@@ -2945,12 +2950,14 @@ bool Verifier::flush_gdn(std::string& err) {
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, MT = max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_state_slots =
+        gdn_recurrent_slots((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, ss.gdn_state_bf16);
+    const uint64_t gdn_floats = gdn_state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     try {   // every layer's (defer_ok: one stage holds them all)
         const GdnPending pd{pend_h_, pend_g_, pend_b_, pend_n_, 1};
         gdn_pending_flush(ss.gdn_state - (size_t) ss.gdn_ord0 * gdn_floats, (int64_t) gdn_floats, (int) C,
-                          (int) g.ssm_k_heads, (int) HV, (int) MT, (int) g.n_gdn_layers(), pd, cs_);
+                          (int) g.ssm_k_heads, (int) HV, (int) MT, (int) g.n_gdn_layers(), pd, cs_,
+                          ss.gdn_state_bf16);
     } catch (const std::exception& e) {
         err = std::string("verify: GDN flush: ") + e.what();
         return false;
@@ -3514,8 +3521,9 @@ bool Verifier::record_commit(std::string& err, bool defer) {
     SessionState& ss = *ss_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_state_slots =
+        gdn_recurrent_slots((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, ss.gdn_state_bf16);
+    const uint64_t gdn_floats = gdn_state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     bool ok = true;
@@ -3544,7 +3552,7 @@ bool Verifier::record_commit(std::string& err, bool defer) {
             if (ok && n_gdn > 0 && defer) {   // the state is the next window's (set_gdn_defer)
                 gdn_commit_layers_deferred(
                     ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
-                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
+                    (int64_t) gdn_state_slots, qkv_L_ + (size_t) gdn_index * MT * C,
                     MT * C, h_L_ + (size_t) gdn_index * MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
                     beta_L_ + (size_t) gdn_index * MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
                     (int) n_gdn, commit_, pend_h_ + (size_t) gdn_index * MT * C,
@@ -3553,10 +3561,10 @@ bool Verifier::record_commit(std::string& err, bool defer) {
             } else if (ok && n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
                     ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
-                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
+                    (int64_t) gdn_state_slots, qkv_L_ + (size_t) gdn_index * MT * C,
                     MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
-                    (int) n_gdn, commit_, cs_);
+                    (int) n_gdn, commit_, cs_, ss.gdn_state_bf16);
         }
         if (commit_batch_eff && ok) {
             QsaIndexerLayers il;
@@ -3606,13 +3614,14 @@ bool Verifier::record_commit(std::string& err, bool defer) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                float* conv = state + gdn_state_slots;
                 const float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
                 gdn_step_norm_multi(state, h_L_ + (size_t) gi * MT * C, (int) C, gate_L_ + (size_t) gi * MT * HV,
                                     beta_L_ + (size_t) gi * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
                                     (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_,
-                                    (int) MT);   // the state only: no token's output is read (upstream 22abb92d)
+                                    (int) MT, nullptr, nullptr, nullptr,
+                                    ss.gdn_state_bf16);   // the state only: no token's output is read (upstream 22abb92d)
                 ++gdn_index;
             } else {
                 const int64_t qi = loop_on ? stp.qsa_slot : qsa_index;
@@ -3987,7 +3996,11 @@ bool Verifier::ensure_tree_bufs(std::string& err) {
     }
     if (tree_gdn_tmp_.empty() && g_ != nullptr) {
         const ModelGeometry& g = *g_;
-        const size_t state_b = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size * 4;
+        const size_t state_b =
+            (size_t) strata::kernels::gdn_recurrent_slots(
+                (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size,
+                ss_ != nullptr && ss_->gdn_state_bf16) *
+            4;
         const size_t conv_b = (size_t) (g.ssm_d_conv - 1) * (size_t) g.ssm_conv_channels * 4;
         const int slots = std::clamp(max_t_, 2, strata::kernels::kWindowMaxT);
         tree_gdn_tmp_.assign((size_t) slots, nullptr);
@@ -4681,8 +4694,10 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
     const int64_t CB = 2 + MT, nQ = g.n_qsa_layers();
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const bool gdn_bf16 = ss_->gdn_state_bf16;
+    const uint64_t gdn_state_slots =
+        gdn_recurrent_slots((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, gdn_bf16);
+    const uint64_t gdn_floats = gdn_state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     if (!strata::gpu::begin_capture(cs_)) { err = "verify: begin batch commit capture failed"; return false; }    bool ok = true;
@@ -4704,7 +4719,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     SessionState& sx = *slots_[(size_t) rows[first]];
                     const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
                     float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    float* conv = state + gdn_state_slots;
                     gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, (int) C, keep, cs_);
                     gg.state[gg.n] = state;
                     gg.keep[gg.n] = keep;
@@ -4718,7 +4733,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                         beta_L_ + (size_t) gdn_index * MT * HV + (size_t) gg.first[i] * HV,
                                         z_ + (size_t) gg.first[i] * ZV, (const float*) wnm->data, EPS,
                                         y_dummy_ + (size_t) gg.first[i] * ZV, (int) g.ssm_k_heads, (int) HV,
-                                        gg.ntok[i], gg.keep[i], cs_, gg.ntok[i] > 1 ? gg.ntok[i] : 0);
+                                        gg.ntok[i], gg.keep[i], cs_, gg.ntok[i] > 1 ? gg.ntok[i] : 0, nullptr, nullptr,
+                                        nullptr, gdn_bf16);
                 ++gdn_index;
             } else {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
@@ -5058,8 +5074,10 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
     const int64_t R = dc_rows_, CB = 2 + MT, nQ = g.n_qsa_layers();
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const bool gdn_bf16 = ss_->gdn_state_bf16;
+    const uint64_t gdn_state_slots =
+        gdn_recurrent_slots((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, gdn_bf16);
+    const uint64_t gdn_floats = gdn_state_slots + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     const bool ple = ss_->ple.ready() && ple_stage();
@@ -5131,7 +5149,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         SessionState& sx = *slots_[(size_t) rows[first]];
                         const int32_t* keep = commitd_ + (size_t) rows[first] * CB;
                         float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
-                        float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        float* conv = state + gdn_state_slots;
                         const int64_t row = gdn_index * R + hbase + first;
                         gdn_conv_commit(conv, dc_qkv_ + (size_t) row * C, (int) C, keep, cs_);
                         // z only feeds the norm's output, which the commit discards (y_dummy_): the window scratch will do
@@ -5139,7 +5157,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                             dc_beta_ + (size_t) row * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_dummy_ + (size_t) first * ZV,
                                             (int) g.ssm_k_heads, (int) HV, t - first, keep, cs_,
-                                            t - first > 1 ? t - first : 0);
+                                            t - first > 1 ? t - first : 0, nullptr, nullptr, nullptr,
+                                            sx.gdn_state_bf16);
                     }
                     ++gdn_index;
                 } else {
