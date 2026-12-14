@@ -14050,11 +14050,10 @@ void launch_moe_direct_multi_dedup_impl(const MoeExpertWeights* buckets, int n_b
         if (kw_env == 2 && tbl.nkb >= 2u) return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
         if (kw_env == 4 && use_kw4) return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
         if constexpr (decltype(sg_tag)::value == 16) {
-            if (tbl.nkb <= 4u && groups >= 512u && w2_kw_env != 2) {
-                return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
-            }
-            if (use_kw4 && tbl.nkb >= 8u) {
-                return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
+            if constexpr (K_CAP <= 2) {
+                if (tbl.nkb <= 4u && groups >= 512u && w2_kw_env != 2) {
+                    return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
+                }
             }
             if (groups >= 512u && tbl.nkb >= 4u) {
                 return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
@@ -15358,9 +15357,9 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
         auto* d_n_entries = reinterpret_cast<uint32_t*>(dedup_scr);
         auto* dedup_entries = reinterpret_cast<MoeDedupEntry*>(dedup_scr + dedup_hdr);
         const int dedup_kcap_env = iqr_moe_dedup_kcap();
-        // 2-slot dedup packing avoids 4-accumulator register spills on both 128-GRF (SG=16) and warp-32 GPUs while
-        // still coalescing the vast majority of duplicate expert hits in T <= 8 verify windows.
-        const int multi_dedup_kcap = (dedup_kcap_env > 0) ? dedup_kcap_env : 2;
+        // At T >= 4 on SG=16 (Intel Xe), 4-slot dedup packing halves duplicate-expert DRAM reloads on heavy experts
+        // while keeping register usage within budget; keep 2-slot packing for smaller T and warp-32 GPUs.
+        const int multi_dedup_kcap = (dedup_kcap_env > 0) ? dedup_kcap_env : ((is_intel && T >= 4) ? 4 : 2);
         const int bucket_dedup_kcap = (dedup_kcap_env > 0) ? dedup_kcap_env : 2;
         if (use_multi_dedup) {
             const sycl::event pev =
