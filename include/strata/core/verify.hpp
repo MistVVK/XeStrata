@@ -884,6 +884,8 @@ private:
     int32_t* one_ = nullptr;
     float* ple_key_ = nullptr;   ///< the window rows' PLE key and value projections (ple_batch)
     float* ple_val_ = nullptr;   ///< device 1: a one-token window's n_keep (it commits itself)
+    float* ple_qnorm_ = nullptr; ///< MIX2 batched PLE post-ops scratch (when win_ expert buffers are absent)
+    float* ple_gated_ = nullptr;
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     int8_t* iqr_moe_xq_ = nullptr;                            // T * n_embd: MIX1 shared->routed MoE pre-quantized x
     float* iqr_moe_xs_ = nullptr;                             // T * (n_embd / 128)

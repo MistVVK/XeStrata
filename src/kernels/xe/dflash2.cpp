@@ -190,6 +190,49 @@ inline sycl::float4 df2_load_kv_f4(const KV_T* ptr) {
         return *reinterpret_cast<const sycl::float4*>(ptr);
     }
 }
+template <typename KV_T>
+void df2_kv_ring_multi_impl(const Df2KvRingLayers& layers, const int32_t* pos, const float* table,
+                            int slots, int rows, int heads, float eps, void* stream,
+                            int64_t* tag, const int32_t* epoch_ptr) {
+    Q(stream).submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> red(4, hd), y(HD, hd);
+        hd.parallel_for(sycl::nd_range<3>({(size_t) layers.n_layers, (size_t) heads, (size_t) rows * HD}, {1, 1, HD}),
+                        [=](sycl::nd_item<3> it) DF2_SG32 {
+            const int l = (int) it.get_group(0), h = (int) it.get_group(1), r = (int) it.get_group(2),
+                      d = (int) it.get_local_id(2);
+            const float* kin = layers.kin[l];
+            const float* vin = layers.vin[l];
+            const float* gk = layers.gk[l];
+            auto* kring = reinterpret_cast<KV_T*>(layers.kring[l]);
+            auto* vring = reinterpret_cast<KV_T*>(layers.vring[l]);
+            const float x = kin[((size_t) r * heads + h) * HD + d];
+            const sycl::sub_group sg = it.get_sub_group();
+            float s = x * x;
+            for (int o = 16; o > 0; o >>= 1) s += xorf(sg, s, o);
+            const int wid = d >> 5, lid = d & 31;
+            if (lid == 0) red[wid] = s;
+            sycl::group_barrier(it.get_group());
+            const float tot = red[0] + red[1] + red[2] + red[3];
+            const float v = x * sycl::rsqrt(tot / (float) HD + eps) * gk[d];
+            y[d] = v;
+            sycl::group_barrier(it.get_group());
+            const int i = d & 63;
+            const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
+            const int slot = (int) (pos[r] % slots);
+            const size_t at = ((size_t) h * slots + slot) * HD + d;
+            const float kv = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+            const float vv = vin[((size_t) r * heads + h) * HD + d];
+            if constexpr (std::is_same_v<KV_T, uint16_t>) {
+                kring[at] = sycl::bit_cast<uint16_t>(sycl::half(kv));
+                vring[at] = sycl::bit_cast<uint16_t>(sycl::half(vv));
+            } else {
+                kring[at] = kv;
+                vring[at] = vv;
+            }
+            if (tag != nullptr && l == 0 && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
+        });
+    });
+}
 }  // namespace
 
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
@@ -202,6 +245,16 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
                  uint16_t* kring, uint16_t* vring, int slots, int rows, int heads, float eps, void* stream,
                  int64_t* tag, const int32_t* epoch_ptr) {
     df2_kv_ring_impl<uint16_t>(kin, vin, gk, pos, table, kring, vring, slots, rows, heads, eps, stream, tag, epoch_ptr);
+}
+
+void df2_kv_ring_multi(const Df2KvRingLayers& layers, bool kv_f16, const int32_t* pos, const float* table,
+                       int slots, int rows, int heads, float eps, void* stream,
+                       int64_t* tag, const int32_t* epoch_ptr) {
+    if (layers.n_layers <= 0) return;
+    if (kv_f16)
+        df2_kv_ring_multi_impl<uint16_t>(layers, pos, table, slots, rows, heads, eps, stream, tag, epoch_ptr);
+    else
+        df2_kv_ring_multi_impl<float>(layers, pos, table, slots, rows, heads, eps, stream, tag, epoch_ptr);
 }
 
 // ---- attention: partials over 64-key chunks, then the combine.

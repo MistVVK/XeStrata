@@ -369,7 +369,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&xq_, strata::kernels::native_q8_1_rows_bytes(N_, capacity_rows_) + 4096) &&
               dev(&xqp_, (size_t) in_max_ * capacity_rows_ + 4096) && dev(&xdp_, (size_t) in_max_ / 32 * capacity_rows_ + 64) &&
               dev(&xqc_, (size_t) in_max_ * capacity_rows_ + 4096) && dev(&xdc_, (size_t) in_max_ / 32 * capacity_rows_ + 64) &&
-              dev(&fcy_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) &&
+              dev(&fcy_, B * N_) && dev(&kc_, (size_t) L_ * B * NKV_ * HD_) && dev(&vc_, (size_t) L_ * B * NKV_ * HD_) && dev(&h_, B * N_) &&
               dev(&xn_, B * N_) && dev(&dyn_, B * (size_t) (N_ / 4)) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) &&
               dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) && dev(&kblk_, B * NKV_ * HD_) && dev(&o_, B * N_) &&
               dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
@@ -942,7 +942,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
 bool Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols,
                           const uint8_t* xq, const float* xd, std::string& err) {
     try {
-        strata::kernels::Df2Mat mats[3];
+        strata::kernels::Df2Mat mats[5];
         int n = 0, n_in = 0;
         auto o = outs.begin();
         for (const char* name : names) {
@@ -1005,6 +1005,33 @@ bool Dflash2Drafter::record_context(const float* taps, int n, std::string& err) 
 bool Dflash2Drafter::record_kv(int n, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err) {
     using namespace strata::kernels;
     try {
+        if (L_ >= 2 && L_ <= 5) {
+            Df2Mat kmats[5];
+            Df2Mat vmats[5];
+            Df2KvRingLayers rl{};
+            rl.n_layers = L_;
+            const size_t layer_kv = (size_t) capacity_rows_ * (size_t) NKV_ * (size_t) HD_;
+            int n_in = 0;
+            for (int l = 0; l < L_; ++l) {
+                const std::string p = "layers." + std::to_string(l) + ".";
+                const Tensor& tk = find(p + "self_attn.k_proj.weight");
+                const Tensor& tv = find(p + "self_attn.v_proj.weight");
+                float* ko = kc_ + (size_t) l * layer_kv;
+                float* vo = vc_ + (size_t) l * layer_kv;
+                kmats[l] = Df2Mat{blob_ + tk.off, ko, (int) tk.rows, tk.dtype == "q4_0"};
+                vmats[l] = Df2Mat{blob_ + tv.off, vo, (int) tv.rows, tv.dtype == "q4_0"};
+                if (l == 0) n_in = (int) tk.cols;
+                rl.kin[l] = ko;
+                rl.vin[l] = vo;
+                rl.gk[l] = f32(p + "self_attn.k_norm.weight");
+                rl.kring[l] = kring_[l];
+                rl.vring[l] = vring_[l];
+            }
+            df2_gemm(kmats, L_, xq, xd, n_in, n, cs_);
+            df2_gemm(vmats, L_, xq, xd, n_in, n, cs_);
+            df2_kv_ring_multi(rl, kv_f16_, pos, rt_ctx_, kRing, n, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+            return true;
+        }
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
@@ -1149,9 +1176,22 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
             return gemm(names, outs, ncols, xqc_, xdc_, err);
         };
         for (int n = 1; n <= kRows; ++n) {
-            if (!warm({"fc.weight"}, {fcy_}, n) ||
-                !warm({"layers.0.self_attn.k_proj.weight", "layers.0.self_attn.v_proj.weight"}, {kc_, vc_}, n))
-                return false;
+            if (!warm({"fc.weight"}, {fcy_}, n)) return false;
+            if (L_ >= 2 && L_ <= 5) {
+                const size_t lkv = (size_t) capacity_rows_ * (size_t) NKV_ * (size_t) HD_;
+                strata::kernels::Df2Mat kmats[5];
+                int n_in = 0;
+                for (int l = 0; l < L_; ++l) {
+                    const Tensor& tk = find("layers." + std::to_string(l) + ".self_attn.k_proj.weight");
+                    kmats[l] = strata::kernels::Df2Mat{blob_ + tk.off, kc_ + (size_t) l * lkv, (int) tk.rows,
+                                                       tk.dtype == "q4_0"};
+                    if (l == 0) n_in = (int) tk.cols;
+                }
+                strata::kernels::df2_gemm(kmats, L_, xqc_, xdc_, n_in, n, cs_);
+            } else {
+                if (!warm({"layers.0.self_attn.k_proj.weight", "layers.0.self_attn.v_proj.weight"}, {kc_, vc_}, n))
+                    return false;
+            }
         }
         if (!warm({"layers.0.attention_conv.kernel_projection.weight"}, {dyn_}, kRows) ||
             !warm({"layers.0.self_attn.q_proj.weight", "layers.0.self_attn.k_proj.weight",

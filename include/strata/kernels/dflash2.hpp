@@ -58,6 +58,19 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
                  uint16_t* kring, uint16_t* vring, int slots, int rows, int heads, float eps, void* stream,
                  int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
+/// Multi-layer batched K/V ring write (up to 5 layers in a single launch, cutting graph-node barriers).
+struct Df2KvRingLayers {
+    const float* kin[5] = {};
+    const float* vin[5] = {};
+    const float* gk[5] = {};
+    void* kring[5] = {};
+    void* vring[5] = {};
+    int n_layers = 0;
+};
+void df2_kv_ring_multi(const Df2KvRingLayers& layers, bool kv_f16, const int32_t* pos, const float* table,
+                       int slots, int rows, int heads, float eps, void* stream,
+                       int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+
 /// Attention of the block's `rows` query rows (8 or 16; q [rows][kv_heads * gqa][128]) over the context ring and the
 /// block's own keys (kblk, vblk [rows][kv_heads][128]). Each row sees the ring within `window` positions and either the
 /// whole block (`causal == false`) or block keys up to its own row (`causal == true`).

@@ -1003,6 +1003,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         hist_snap_ = b.take<float>(T * HS);
         redo_hist_ = b.take<float>(HS);
         ple_key_ = b.take<float>(T * (uint64_t) g.hc_dim()); ple_val_ = b.take<float>(T * N);
+        if (mix_loader_ != nullptr) {
+            ple_qnorm_ = b.take<float>(T * (uint64_t) g.hc_dim());
+            ple_gated_ = b.take<float>(T * (uint64_t) g.hc_dim());
+        }
         tap_dev_ = tap_layers_.empty() ? nullptr : b.take<float>(T * tap_layers_.size() * N);
         qsa_sel_tap_ = qsa_sel_layers_.empty() ? nullptr : b.take<int32_t>(qsa_sel_layers_.size() * T * (uint64_t) cap_);
         if (gdn_defer_cfg() != 0 && nG > 0) {
@@ -1461,12 +1465,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 const char* e = strata::env_get("DF_PLE");
                 return e == nullptr || std::strtol(e, nullptr, 10) != 0;
             }();
-            const bool ple_pass = df_ple && batched && dec_batch && !batch_rec_ && mix_loader_ == nullptr;
+            const bool ple_pass =
+                df_ple && batched && dec_batch && !batch_rec_ &&
+                (mix_loader_ == nullptr || (ple_qnorm_ != nullptr && ple_gated_ != nullptr));
             if (ple_pass) {
                 try {
+                    float* qn_scr = (mix_loader_ == nullptr) ? win_.parts(tb) : (ple_qnorm_ + (size_t) tb * HD_PLE);
+                    float* gt_scr = (mix_loader_ == nullptr) ? win_.hit_out(tb) : (ple_gated_ + (size_t) tb * HD_PLE);
                     native_ple_postops_batch_snap(ple_key_ + (size_t) tb * HD_PLE, Rt(tb), ple_val_ + tb * N,
-                                                  ss.ple.hist, ss.ple.w, win_.parts(tb),
-                                                  win_.hit_out(tb), lo_ + (size_t) tb * g.hc_lr, n,
+                                                  ss.ple.hist, ss.ple.w, qn_scr, gt_scr,
+                                                  lo_ + (size_t) tb * g.hc_lr, n,
                                                   hist_snap_ + (size_t) tb * HS, cs, (int) N);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE (window): ") + e.what();
