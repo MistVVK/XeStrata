@@ -170,13 +170,19 @@ bool flash_attn_i8_prefixed(const uint16_t* q16, const uint16_t* k16, const uint
 /// When the active kernel applies the epilogue, `*applied` (if non-null) is set to true; otherwise `attn` is written
 /// normally and `*applied` is set to false so the caller runs the standard fallback.
 struct QsaAttnEpilogue {
-    const void* q_gate = nullptr;  ///< FP32 (when !gate_bf16) or BF16 (when gate_bf16) [n_q, n_head, 2, 256]
+    const void* q_gate = nullptr;         ///< FP32 (when !gate_bf16) or BF16 (when gate_bf16) [n_q, n_head, 2, 256]
     bool gate_bf16 = false;
-    uint16_t* out_f16 = nullptr;   ///< non-null -> write gated FP16 output [n_q, n_head * 256]
-    int8_t* out_xq = nullptr;      ///< non-null (with out_xs) -> write gated (+optional FWHT128) INT8 [n_q, n_head * 256]
-    float* out_xs = nullptr;       ///< [n_q, n_head * 2] group-128 scales
-    bool rotated = false;          ///< apply Sylvester FWHT128 before INT8 quantization
-    bool* applied = nullptr;       ///< output: set to true iff the fused epilogue ran
+    uint16_t* out_f16 = nullptr;          ///< non-null -> write gated FP16 output [n_q, n_head * 256]
+    int8_t* out_xq = nullptr;             ///< non-null (with out_xs) -> write gated (+FWHT) INT8 [n_q, n_head * 256]
+    float* out_xs = nullptr;              ///< [n_q, n_head * 2] group-128 scales
+    bool rotated = false;                 ///< apply Sylvester FWHT128 before INT8 quantization
+    bool rot256 = false;                  ///< apply Sylvester FWHT256 (per head) before INT8 quantization
+    bool i4r_inv = false;                 ///< apply inverse signed Sylvester FWHT256 (i4r/i6r KV un-rotation) before gate
+    const float* xform_smooth_inv = nullptr;  ///< optional MIX2 v2 per-column inverse smooth scale [n_head * 256]
+    const uint8_t* xform_sign = nullptr;  ///< optional MIX2 v2 bit-packed sign flip mask [n_head * 256 / 8]
+    float act_scale = 1.0f;               ///< optional post-FWHT scale (e.g. 1/sqrt(fwht_block) for MIX2 v2)
+    bool zero_empty_scale = false;        ///< write 0.0f scale (MIX2 v2) instead of 1.0f (MIX1) on all-zero block
+    bool* applied = nullptr;              ///< output: set to true iff the fused epilogue ran
 };
 
 bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,

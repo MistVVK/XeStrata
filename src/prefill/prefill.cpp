@@ -1226,7 +1226,6 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
         scratch_bytes_override >= min_scratch_bytes ? scratch_bytes_override : min_scratch_bytes;
     const int64_t q_width = shapes.n_head * shapes.head_dim;
     const bool was_i4r = (pools.k_i4r != nullptr);
-    const strata::kernels::QsaAttnEpilogue* active_epi = (!was_i4r && !rotate) ? epilogue : nullptr;
     if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
 
     // Pre-unpack resident i4r/i6r K/V pages ONCE per QSA layer into a reusable temporary INT8 pool so
@@ -1264,6 +1263,11 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
         }
     }
 
+    const strata::kernels::QsaAttnEpilogue* active_epi =
+        (!rotate && run_pools.k_i4r == nullptr && epilogue != nullptr && (!was_i4r || epilogue->i4r_inv))
+            ? epilogue
+            : nullptr;
+
     if (!strata::kernels::flash_attn_select(q, run_pools, ids, steps, cap, shapes, out, n, stream, scratch,
                                             scratch_bytes, active_epi)) {
         if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
@@ -1277,7 +1281,8 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
                                                        shapes, scratch, out + t * q_width, nb, stream);
         }
     }
-    if (was_i4r) strata::kernels::fwht_i4r(out, n * shapes.n_head, (int) shapes.head_dim, true, stream);
+    const bool epi_ran = (active_epi != nullptr && active_epi->applied != nullptr && *active_epi->applied);
+    if (was_i4r && !epi_ran) strata::kernels::fwht_i4r(out, n * shapes.n_head, (int) shapes.head_dim, true, stream);
     else if (rotate) strata::kernels::fwht256_inplace_cuda(out, n * shapes.n_head, stream);
 }
 
@@ -4766,14 +4771,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                       pools, s, m.cs);
                     }
                     pt.mark(kPfQsaAttn, cs);
+                    const bool wo_v2 = (wo->iq != nullptr && wo->iq->form.is_mix_v2());
                     const bool wo_iqr_fuse =
                         !prefill_fp32_ref_enabled() && !has_qsa_l && !st.kv_rot && !st.kv_hybrid &&
-                        pools.k_i4r == nullptr && wo->iq != nullptr && !wo->iq->form.is_mix_v2() &&
-                        wo->iq->cols == QDIM &&
+                        wo->iq != nullptr && wo->iq->cols == QDIM &&
                         ((wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad && wo->iq->form.bits >= 2 &&
                           wo->iq->form.bits <= 7) ||
-                         wo->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&
-                        !wo->iq->form.has_256_group() && T_gemm >= 2 && strata::kernels::iqr::mma_usable(m.cs);
+                         wo->iq->form.kind == strata::kernels::iqr::Kind::SignedI8 ||
+                         (wo_v2 && (wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisLut ||
+                                    wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisMadG))) &&
+                        (wo_v2 ? (wo->iq->form.fwht_block == 0 || wo->iq->form.fwht_block == 128 ||
+                                  wo->iq->form.fwht_block == 256)
+                               : (!wo->iq->form.has_256_group() && T_gemm >= 2 &&
+                                  strata::kernels::iqr::mma_usable(m.cs)));
                     int8_t* wo_xq = nullptr;
                     float* wo_xs = nullptr;
                     if (wo_iqr_fuse && m.gemm.scratch() != nullptr) {
@@ -4792,14 +4802,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     bool epi_applied = false;
                     strata::kernels::QsaAttnEpilogue epi{};
                     const strata::kernels::QsaAttnEpilogue* epi_ptr = nullptr;
-                    if (!prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && pools.k_i4r == nullptr &&
-                        QDIM == NH * 256) {
+                    if (!prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && QDIM == NH * 256) {
                         epi.q_gate = m.Qf;
                         epi.gate_bf16 = qf_is_bf16;
+                        epi.i4r_inv = (pools.k_i4r != nullptr);
                         if (wo_xq != nullptr && wo_xs != nullptr) {
                             epi.out_xq = wo_xq;
                             epi.out_xs = wo_xs;
-                            epi.rotated = wo->iq->form.rotated;
+                            if (wo_v2) {
+                                const int fb = wo->iq->form.fwht_block;
+                                epi.rotated = (fb == 128);
+                                epi.rot256 = (fb == 256);
+                                epi.xform_smooth_inv = (fb > 0) ? wo->iq->xform_smooth_inv : nullptr;
+                                epi.xform_sign = (fb > 0) ? wo->iq->xform_sign : nullptr;
+                                epi.act_scale = (fb > 0) ? (1.0f / std::sqrt(static_cast<float>(fb))) : 1.0f;
+                                epi.zero_empty_scale = true;
+                            } else {
+                                epi.rotated = wo->iq->form.rotated;
+                            }
                         } else {
                             epi.out_f16 = m.attn_h;
                         }
@@ -8719,13 +8739,19 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                                                      : core::qsa_attn_pools(st);
                         if (staged) { pools.k_sink = st.k_sink; pools.v_sink = st.v_sink; }
                         pt.mark(kPfQsaAttn, cs);
+                        const bool lm_wo_v2 = (wo->iq != nullptr && wo->iq->form.is_mix_v2());
                         const bool lm_wo_iqr_fuse =
-                            !prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && pools.k_i4r == nullptr &&
-                            wo->iq != nullptr && !wo->iq->form.is_mix_v2() && wo->iq->cols == QDIM &&
+                            !prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid &&
+                            wo->iq != nullptr && wo->iq->cols == QDIM &&
                             ((wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisMad && wo->iq->form.bits >= 2 &&
                               wo->iq->form.bits <= 7) ||
-                             wo->iq->form.kind == strata::kernels::iqr::Kind::SignedI8) &&
-                            !wo->iq->form.has_256_group() && T_gemm >= 2 && strata::kernels::iqr::mma_usable(cs);
+                             wo->iq->form.kind == strata::kernels::iqr::Kind::SignedI8 ||
+                             (lm_wo_v2 && (wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisLut ||
+                                           wo->iq->form.kind == strata::kernels::iqr::Kind::TrellisMadG))) &&
+                            (lm_wo_v2 ? (wo->iq->form.fwht_block == 0 || wo->iq->form.fwht_block == 128 ||
+                                         wo->iq->form.fwht_block == 256)
+                                      : (!wo->iq->form.has_256_group() && T_gemm >= 2 &&
+                                         strata::kernels::iqr::mma_usable(cs)));
                         int8_t* lm_wo_xq = nullptr;
                         float* lm_wo_xs = nullptr;
                         if (lm_wo_iqr_fuse && m.gemm.scratch() != nullptr) {
@@ -8744,14 +8770,24 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         bool lm_epi_applied = false;
                         strata::kernels::QsaAttnEpilogue lm_epi{};
                         const strata::kernels::QsaAttnEpilogue* lm_epi_ptr = nullptr;
-                        if (!prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && pools.k_i4r == nullptr &&
-                            QDIM == NH * 256) {
+                        if (!prefill_fp32_ref_enabled() && !st.kv_rot && !st.kv_hybrid && QDIM == NH * 256) {
                             lm_epi.q_gate = m.Qf;
                             lm_epi.gate_bf16 = lm_qf_bf16;
+                            lm_epi.i4r_inv = (pools.k_i4r != nullptr);
                             if (lm_wo_xq != nullptr && lm_wo_xs != nullptr) {
                                 lm_epi.out_xq = lm_wo_xq;
                                 lm_epi.out_xs = lm_wo_xs;
-                                lm_epi.rotated = wo->iq->form.rotated;
+                                if (lm_wo_v2) {
+                                    const int fb = wo->iq->form.fwht_block;
+                                    lm_epi.rotated = (fb == 128);
+                                    lm_epi.rot256 = (fb == 256);
+                                    lm_epi.xform_smooth_inv = (fb > 0) ? wo->iq->xform_smooth_inv : nullptr;
+                                    lm_epi.xform_sign = (fb > 0) ? wo->iq->xform_sign : nullptr;
+                                    lm_epi.act_scale = (fb > 0) ? (1.0f / std::sqrt(static_cast<float>(fb))) : 1.0f;
+                                    lm_epi.zero_empty_scale = true;
+                                } else {
+                                    lm_epi.rotated = wo->iq->form.rotated;
+                                }
                             } else {
                                 lm_epi.out_f16 = m.attn_h;
                             }

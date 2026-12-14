@@ -5043,6 +5043,8 @@ sycl::event launch_ptx(sycl::queue& q, const float* qv, QsaAttnPools p, const in
 inline int ptx_epi_setup(const QsaAttnEpilogue* epilogue, int i4r_bits, pv3::PtxEpiArgs& out) {
     out = pv3::PtxEpiArgs{};
     if (epilogue == nullptr || i4r_bits != 0 || epilogue->q_gate == nullptr ||
+        epilogue->i4r_inv || epilogue->rot256 || epilogue->xform_smooth_inv != nullptr ||
+        epilogue->xform_sign != nullptr || epilogue->act_scale != 1.0f || epilogue->zero_empty_scale ||
         ((reinterpret_cast<uintptr_t>(epilogue->q_gate) & 15u) != 0u))
         return 0;
     if (epilogue->out_xq != nullptr && epilogue->out_xs != nullptr &&
@@ -5418,7 +5420,9 @@ bool batch_gqa_fast(const float* q, const QsaAttnPools& pools, const int32_t* id
         if (!wmma_on || !has_form(queue.get_device(), MatrixForm::wmma)) return false;
         int epi_mode = 0;
         if constexpr (I4R == 0) {
-            if (epilogue != nullptr && epilogue->q_gate != nullptr) {
+            if (epilogue != nullptr && epilogue->q_gate != nullptr && !epilogue->i4r_inv && !epilogue->rot256 &&
+                epilogue->xform_smooth_inv == nullptr && epilogue->xform_sign == nullptr &&
+                epilogue->act_scale == 1.0f && !epilogue->zero_empty_scale) {
                 if (epilogue->out_xq != nullptr && epilogue->out_xs != nullptr &&
                     ((reinterpret_cast<uintptr_t>(epilogue->out_xq) & 3u) == 0u))
                     epi_mode = 2;

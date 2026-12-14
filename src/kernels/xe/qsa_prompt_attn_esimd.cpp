@@ -26,6 +26,7 @@
 
 #include "device_caps.hpp"
 #include "strata/core/per_device.hpp"
+#include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/platform/env.hpp"
@@ -141,9 +142,12 @@ struct Args {
     uint16_t* out_f16 = nullptr;    // optional gated FP16 output [nq, nkv*GH*256]
     int8_t* out_xq = nullptr;       // optional gated (+FWHT128) INT8 output [nq, nkv*GH*256]
     float* out_xs = nullptr;        // optional group-128 scales [nq, nkv*GH*2]
-    int epi_flags = 0;              // bit 0: gate_bf16, bit 1: rotated (FWHT128)
+    int epi_flags = 0;              // bit 0: gate_bf16, bit 1: rot128, bit 2: i4r_inv, bit 3: rot256, bit 4: zero_empty
     const uint16_t* kh = nullptr;   // optional FP16 K pool [rows][256]
     const uint16_t* vh = nullptr;   // optional FP16 V pool [rows][256]
+    const float* xform_smooth_inv = nullptr;
+    const uint8_t* xform_sign = nullptr;
+    float act_scale = 1.0f;
 };
 
 // Exact in-register Sylvester FWHT128 (len = 1, 2, 4, 8, 16, 32, 64 order; bitwise equal to hadamard_sub_group_block).
@@ -197,6 +201,20 @@ struct Args {
         v.template select<64, 1>(0) = a + b;
         v.template select<64, 1>(64) = a - b;
     }
+}
+
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<uint32_t, 128> i4r_sign_xor128(int half) {
+    const uint32_t w0 = (half == 0) ? kI4rSigns[0] : kI4rSigns[4];
+    const uint32_t w1 = (half == 0) ? kI4rSigns[1] : kI4rSigns[5];
+    const uint32_t w2 = (half == 0) ? kI4rSigns[2] : kI4rSigns[6];
+    const uint32_t w3 = (half == 0) ? kI4rSigns[3] : kI4rSigns[7];
+    const simd<uint32_t, 32> bit_pos(0u, 1u);
+    simd<uint32_t, 128> mask;
+    mask.template select<32, 1>(0) = ((simd<uint32_t, 32>(w0) >> bit_pos) & 1u) << 31u;
+    mask.template select<32, 1>(32) = ((simd<uint32_t, 32>(w1) >> bit_pos) & 1u) << 31u;
+    mask.template select<32, 1>(64) = ((simd<uint32_t, 32>(w2) >> bit_pos) & 1u) << 31u;
+    mask.template select<32, 1>(96) = ((simd<uint32_t, 32>(w3) >> bit_pos) & 1u) << 31u;
+    return mask;
 }
 
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, 64> load_qsa_gate64(const void* q_gate, size_t head_idx, int t,
@@ -645,6 +663,9 @@ struct Args {
     int epi_flags = 0;
     const uint16_t* kh = nullptr;
     const uint16_t* vh = nullptr;
+    const float* xform_smooth_inv = nullptr;
+    const uint8_t* xform_sign = nullptr;
+    float act_scale = 1.0f;
 };
 #endif
 
@@ -1568,35 +1589,96 @@ struct EsimdGqaUnionAttn {
             }
         } else if constexpr (EPI == 1) {
             const bool g_bf16 = (a.epi_flags & 1) != 0;
+            const bool i4r_inv = (a.epi_flags & 4) != 0;
+            if (!i4r_inv) {
 #pragma unroll
-            for (int q_off = 0; q_off < QG; ++q_off) {
-                const int qi = gq * QG + q_off;
-                if (qi >= a.nq) break;
+                for (int q_off = 0; q_off < QG; ++q_off) {
+                    const int qi = gq * QG + q_off;
+                    if (qi >= a.nq) break;
 #pragma unroll
-                for (int h_off = 0; h_off < GH; ++h_off) {
-                    const int hh = q_off * GH + h_off;
-                    const float lv = l[hh];
-                    const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
-                    const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
-                    simd<float, 64> v64;
+                    for (int h_off = 0; h_off < GH; ++h_off) {
+                        const int hh = q_off * GH + h_off;
+                        const float lv = l[hh];
+                        const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
+                        const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
+                        simd<float, 64> v64;
 #pragma unroll
-                    for (int nt = 0; nt < 4; ++nt) {
-                        v64.template select<16, 1>(nt * 16) =
-                            O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
+                        for (int nt = 0; nt < 4; ++nt) {
+                            v64.template select<16, 1>(nt * 16) =
+                                O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
+                        }
+                        const simd<float, 64> g64 = load_qsa_gate64(a.q_gate, head_idx, t, g_bf16);
+                        const simd<float, 64> gated = v64 / (1.0f + exp(-g64));
+                        simd<sycl::half, 64> h64 = gated;
+                        uint16_t* dst16 = a.out_f16 + head_idx * HD + (size_t) t * 64u;
+                        block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(dst16),
+                                                  h64.template bit_cast_view<uint32_t>(), properties{alignment<16>});
                     }
-                    const simd<float, 64> g64 = load_qsa_gate64(a.q_gate, head_idx, t, g_bf16);
-                    const simd<float, 64> gated = v64 / (1.0f + exp(-g64));
-                    simd<sycl::half, 64> h64 = gated;
-                    uint16_t* dst16 = a.out_f16 + head_idx * HD + (size_t) t * 64u;
-                    block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(dst16),
-                                              h64.template bit_cast_view<uint32_t>(), properties{alignment<16>});
+                }
+            } else {
+                static_assert((GH & 1) == 0, "EPI==1 i4r_inv pairs adjacent query heads across 4 threads");
+                const int my_p = t >> 1;
+                const int my_half = t & 1;
+                const simd<uint32_t, 128> i4r_s = i4r_sign_xor128(my_half);
+#pragma unroll
+                for (int q_off = 0; q_off < QG; ++q_off) {
+                    const int qi = gq * QG + q_off;
+                    if (qi >= a.nq) break;
+#pragma unroll
+                    for (int hp = 0; hp < GH; hp += 2) {
+#pragma unroll
+                        for (int p = 0; p < 2; ++p) {
+                            const int h_off = hp + p;
+                            const int hh = q_off * GH + h_off;
+                            const float lv = l[hh];
+                            const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
+                            simd<float, 64> v64;
+#pragma unroll
+                            for (int nt = 0; nt < 4; ++nt) {
+                                v64.template select<16, 1>(nt * 16) =
+                                    O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
+                            }
+                            slm_block_store<float, 64>(S_OFF + static_cast<uint32_t>(p * 256 + t * 64) * 4u, v64);
+                        }
+                        barrier();
+                        simd<float, 128> blk = slm_block_load<float, 128>(S_OFF + static_cast<uint32_t>(t) * 512u);
+                        fwht128_inplace(blk);
+                        slm_block_store<float, 128>(S_OFF + static_cast<uint32_t>(t) * 512u, blk);
+                        barrier();
+                        const simd<float, 128> partner =
+                            slm_block_load<float, 128>(S_OFF + static_cast<uint32_t>(t ^ 1) * 512u);
+                        blk = ((my_half == 0) ? (blk + partner) : (partner - blk)) * 0.0625f;
+                        {
+                            simd<uint32_t, 128> bu = blk.template bit_cast_view<uint32_t>() ^ i4r_s;
+                            blk = bu.template bit_cast_view<float>();
+                        }
+                        const int my_h = hp + my_p;
+                        const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) my_h;
+                        simd<float, 128> g128;
+                        g128.template select<64, 1>(0) = load_qsa_gate64(a.q_gate, head_idx, my_half * 2, g_bf16);
+                        g128.template select<64, 1>(64) = load_qsa_gate64(a.q_gate, head_idx, my_half * 2 + 1, g_bf16);
+                        simd<sycl::half, 128> h128 = blk / (1.0f + exp(-g128));
+                        uint16_t* dst16 = a.out_f16 + head_idx * HD + static_cast<size_t>(my_half) * 128u;
+                        auto h32 = h128.template bit_cast_view<uint32_t>();
+                        block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(dst16), h32.template select<32, 1>(0),
+                                                  properties{alignment<16>});
+                        block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(dst16) + 32,
+                                                  h32.template select<32, 1>(32), properties{alignment<16>});
+                        barrier();
+                    }
                 }
             }
         } else {
             static_assert((GH & 1) == 0, "EPI==2 pairs adjacent query heads across 4 threads");
             const bool g_bf16 = (a.epi_flags & 1) != 0;
-            const bool rot = (a.epi_flags & 2) != 0;
-            // Reuse S_OFF (4 KiB in FAST_2P) as a 2-head x 256-float (2 KiB) staging buffer so all 4 threads
+            const bool rot128 = (a.epi_flags & 2) != 0;
+            const bool i4r_inv = (a.epi_flags & 4) != 0;
+            const bool rot256 = (a.epi_flags & 8) != 0;
+            const bool zero_empty = (a.epi_flags & 16) != 0;
+            const int my_p = t >> 1;
+            const int my_half = t & 1;
+            const simd<uint32_t, 128> i4r_s = i4r_inv ? i4r_sign_xor128(my_half) : simd<uint32_t, 128>(0u);
+            // Reuse S_OFF (4 KiB in FAST_1P/FAST_2P) as a 2-head x 256-float (2 KiB) staging buffer so all 4 threads
             // transform and quantize one 128-element block each in parallel.
 #pragma unroll
             for (int q_off = 0; q_off < QG; ++q_off) {
@@ -1610,35 +1692,87 @@ struct EsimdGqaUnionAttn {
                         const int hh = q_off * GH + h_off;
                         const float lv = l[hh];
                         const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
-                        const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
                         simd<float, 64> v64;
 #pragma unroll
                         for (int nt = 0; nt < 4; ++nt) {
                             v64.template select<16, 1>(nt * 16) =
                                 O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
                         }
-                        const simd<float, 64> g64 = load_qsa_gate64(a.q_gate, head_idx, t, g_bf16);
-                        const simd<sycl::half, 64> h64 = v64 / (1.0f + exp(-g64));
-                        const simd<float, 64> vf = h64;
-                        slm_block_store<float, 64>(S_OFF + static_cast<uint32_t>(p * 256 + t * 64) * 4u, vf);
+                        if (!i4r_inv) {
+                            const size_t head_idx =
+                                (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
+                            const simd<float, 64> g64 = load_qsa_gate64(a.q_gate, head_idx, t, g_bf16);
+                            const simd<sycl::half, 64> h64 = v64 / (1.0f + exp(-g64));
+                            v64 = h64;
+                        }
+                        slm_block_store<float, 64>(S_OFF + static_cast<uint32_t>(p * 256 + t * 64) * 4u, v64);
                     }
                     barrier();
                     simd<float, 128> blk = slm_block_load<float, 128>(S_OFF + static_cast<uint32_t>(t) * 512u);
-                    if (rot) fwht128_inplace(blk);
+                    const int my_h = hp + my_p;
+                    const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) my_h;
+                    if (i4r_inv) {
+                        fwht128_inplace(blk);
+                        slm_block_store<float, 128>(S_OFF + static_cast<uint32_t>(t) * 512u, blk);
+                        barrier();
+                        const simd<float, 128> partner =
+                            slm_block_load<float, 128>(S_OFF + static_cast<uint32_t>(t ^ 1) * 512u);
+                        blk = ((my_half == 0) ? (blk + partner) : (partner - blk)) * 0.0625f;
+                        {
+                            simd<uint32_t, 128> bu = blk.template bit_cast_view<uint32_t>() ^ i4r_s;
+                            blk = bu.template bit_cast_view<float>();
+                        }
+                        simd<float, 128> g128;
+                        g128.template select<64, 1>(0) = load_qsa_gate64(a.q_gate, head_idx, my_half * 2, g_bf16);
+                        g128.template select<64, 1>(64) = load_qsa_gate64(a.q_gate, head_idx, my_half * 2 + 1, g_bf16);
+                        const simd<sycl::half, 128> h128 = blk / (1.0f + exp(-g128));
+                        blk = h128;
+                    }
+                    if (rot128 || rot256) {
+                        const size_t col0 =
+                            static_cast<size_t>(kvh * GH + my_h) * 256u + static_cast<size_t>(my_half) * 128u;
+                        if (a.xform_smooth_inv != nullptr) {
+                            simd<float, 128> sm128;
+                            sm128.template select<64, 1>(0) =
+                                block_load<float, 64>(a.xform_smooth_inv + col0, properties{alignment<16>});
+                            sm128.template select<64, 1>(64) =
+                                block_load<float, 64>(a.xform_smooth_inv + col0 + 64u, properties{alignment<16>});
+                            blk = blk * sm128;
+                        }
+                        if (a.xform_sign != nullptr) {
+                            const auto* sp32 = reinterpret_cast<const uint32_t*>(a.xform_sign + (col0 >> 3));
+                            const simd<uint32_t, 32> bit_pos(0u, 1u);
+                            simd<uint32_t, 128> s_xor;
+#pragma unroll
+                            for (int q32 = 0; q32 < 4; ++q32) {
+                                s_xor.template select<32, 1>(q32 * 32) =
+                                    ((simd<uint32_t, 32>(sp32[q32]) >> bit_pos) & 1u) << 31u;
+                            }
+                            simd<uint32_t, 128> bu = blk.template bit_cast_view<uint32_t>() ^ s_xor;
+                            blk = bu.template bit_cast_view<float>();
+                        }
+                        fwht128_inplace(blk);
+                        if (rot256) {
+                            barrier();
+                            slm_block_store<float, 128>(S_OFF + static_cast<uint32_t>(t) * 512u, blk);
+                            barrier();
+                            const simd<float, 128> p2 =
+                                slm_block_load<float, 128>(S_OFF + static_cast<uint32_t>(t ^ 1) * 512u);
+                            blk = (my_half == 0) ? (blk + p2) : (p2 - blk);
+                        }
+                        if (a.act_scale != 1.0f) blk = blk * a.act_scale;
+                    }
                     const float amax = hmax<float>(abs(blk));
-                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : (zero_empty ? 0.0f : 1.0f);
                     const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
                     simd<float, 128> qf = max(min(rnde<float>(blk * inv), simd<float, 128>(127.0f)),
                                               simd<float, 128>(-127.0f));
                     simd<int32_t, 128> qi32 = qf;
                     simd<int8_t, 128> q8 = qi32;
-                    const int my_h = hp + (t >> 1);
-                    const int my_blk = t & 1;
-                    const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) my_h;
-                    int8_t* dst_q = a.out_xq + head_idx * HD + static_cast<size_t>(my_blk) * 128u;
+                    int8_t* dst_q = a.out_xq + head_idx * HD + static_cast<size_t>(my_half) * 128u;
                     block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(dst_q),
                                               q8.template bit_cast_view<uint32_t>(), properties{alignment<32>});
-                    a.out_xs[head_idx * 2u + static_cast<size_t>(my_blk)] = sc;
+                    a.out_xs[head_idx * 2u + static_cast<size_t>(my_half)] = sc;
                     barrier();
                 }
             }
@@ -5069,13 +5203,25 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
     int epi_flags = 0;
     if (epilogue != nullptr && (fast_1p || fast_2p) && i4r_bits == 0 && epilogue->q_gate != nullptr &&
         ((reinterpret_cast<uintptr_t>(epilogue->q_gate) & 15u) == 0u)) {
-        if (epilogue->out_xq != nullptr && epilogue->out_xs != nullptr &&
-            ((reinterpret_cast<uintptr_t>(epilogue->out_xq) & 31u) == 0u)) {
-            epi_mode = 2;
-            epi_flags = (epilogue->gate_bf16 ? 1 : 0) | (epilogue->rotated ? 2 : 0);
-        } else if (epilogue->out_f16 != nullptr && ((reinterpret_cast<uintptr_t>(epilogue->out_f16) & 15u) == 0u)) {
-            epi_mode = 1;
-            epi_flags = epilogue->gate_bf16 ? 1 : 0;
+        const bool ext_epi = epilogue->i4r_inv || epilogue->rot256 || epilogue->xform_smooth_inv != nullptr ||
+                             epilogue->xform_sign != nullptr || epilogue->act_scale != 1.0f ||
+                             epilogue->zero_empty_scale;
+        const bool ext_align_ok =
+            (epilogue->xform_smooth_inv == nullptr ||
+             ((reinterpret_cast<uintptr_t>(epilogue->xform_smooth_inv) & 15u) == 0u)) &&
+            (epilogue->xform_sign == nullptr || ((reinterpret_cast<uintptr_t>(epilogue->xform_sign) & 3u) == 0u));
+        if (!ext_epi || (!use_xe1 && ext_align_ok)) {
+            if (epilogue->out_xq != nullptr && epilogue->out_xs != nullptr &&
+                ((reinterpret_cast<uintptr_t>(epilogue->out_xq) & 31u) == 0u)) {
+                epi_mode = 2;
+                epi_flags = (epilogue->gate_bf16 ? 1 : 0) | (epilogue->rotated ? 2 : 0) |
+                            (epilogue->i4r_inv ? 4 : 0) | (epilogue->rot256 ? 8 : 0) |
+                            (epilogue->zero_empty_scale ? 16 : 0);
+            } else if (epilogue->out_f16 != nullptr &&
+                       ((reinterpret_cast<uintptr_t>(epilogue->out_f16) & 15u) == 0u)) {
+                epi_mode = 1;
+                epi_flags = (epilogue->gate_bf16 ? 1 : 0) | (epilogue->i4r_inv ? 4 : 0);
+            }
         }
     }
     int sh = 0;
@@ -5101,7 +5247,11 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
                          (int) (n_q - q_off_tok), qg_ptr,
                          epi_mode == 1 ? (epilogue->out_f16 + head_off * HD) : nullptr,
                          epi_mode == 2 ? (epilogue->out_xq + head_off * HD) : nullptr,
-                         epi_mode == 2 ? (epilogue->out_xs + head_off * 2) : nullptr, epi_flags};
+                         epi_mode == 2 ? (epilogue->out_xs + head_off * 2) : nullptr, epi_flags,
+                         nullptr, nullptr,
+                         epi_mode == 2 ? epilogue->xform_smooth_inv : nullptr,
+                         epi_mode == 2 ? epilogue->xform_sign : nullptr,
+                         epi_mode == 2 ? epilogue->act_scale : 1.0f};
             if (use_xe1) {
                 if (fast_2p) {
                     if (epi_mode == 2) e = launch_gqa_union_xe1<2, 2, 0, GH, QG, 2>(q, a, ng);
