@@ -109,4 +109,11 @@ bool hc_moe_combine_write_norm_rs_inj_esimd(sycl::queue& q, const void* Dm, cons
                                             float* inj_next, int64_t T, int n_embd, bool dm_bf16, bool shared_bf16,
                                             sycl::event& e);
 
+/// Zero-SLM, zero-barrier Xe2 ESIMD BF16 XMX QSA block scorer: computes `sum_{h=0..3} max(0, q_bf[q,h,:] . pooled_bf[b,:])`
+/// using hardware-transposed `lsc_load_2d` + `dpas_bf16` and register-only ReLU+sum epilogue.
+/// When `out_bf16 != nullptr`, writes BF16 scores (`uint16_t`) to halve DRAM score traffic; else writes FP32 `out`.
+bool qsa_block_scores_bf16_esimd(sycl::queue& q, const uint16_t* pooled_bf, const uint16_t* q_bf, const int32_t* steps,
+                                 int step_count, int step_nbid, int64_t nq, int64_t max_blocks, int64_t reach,
+                                 float* out, uint16_t* out_bf16 = nullptr);
+
 }  // namespace strata::kernels::xe

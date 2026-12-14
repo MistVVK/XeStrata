@@ -5320,4 +5320,209 @@ bool hc_moe_combine_write_norm_rs_inj_esimd(sycl::queue& q, const void* Dm, cons
     return true;
 }
 
+struct QsaBlockScoresEsimdArgs {
+    const uint16_t* pooled_bf;
+    const uint16_t* q_bf;
+    const int32_t* steps;
+    float* out;
+    uint16_t* out_bf16;
+    int64_t nq;
+    int64_t max_blocks;
+    int64_t reach;
+    int step_count;
+    int step_nbid;
+};
+
+// Zero-SLM, zero-barrier Xe2 ESIMD BF16 XMX QSA block scorer: each 256-GRF thread computes 32 M-rows (8 queries x 4
+// indexer heads) x 64 pooled blocks (4 x 16) via hardware-transposed 2D loads + dpas_bf16, then folds ReLU+sum over
+// the 4 heads in registers and emits coalesced 64B float16 (or 32B bf16x16) block stores. A 4x4 WG covers 32 queries
+// x 256 blocks so concurrent threads reuse both q_bf and pooled_bf tiles in Xe-core L1/L2.
+template <bool OUT_BF16>
+struct QsaBlockScoresBf16Esimd {
+    static constexpr int CN = 4;
+    static constexpr int WG_M = 4;
+    static constexpr int WG_N = 4;
+    static constexpr int WG = WG_M * WG_N;
+    static constexpr int Q_PER_T = 8;
+    static constexpr int B_PER_T = CN * 16;   // 64
+    static constexpr int Q_PER_WG = WG_M * Q_PER_T;   // 32
+    static constexpr int B_PER_WG = WG_N * B_PER_T;   // 256
+    QsaBlockScoresEsimdArgs a;
+
+    void operator()(sycl::nd_item<2> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi; (void) a;
+#else
+        const int tid = (int) ndi.get_local_id(1);
+        const int lm = tid >> 2;   // 0..3
+        const int ln = tid & 3;    // 0..3
+        const int64_t q0 = (int64_t) ndi.get_group(1) * Q_PER_WG + (int64_t) lm * Q_PER_T;
+        const int64_t n_base = (int64_t) ndi.get_group(0) * B_PER_WG + (int64_t) ln * B_PER_T;
+        if (q0 >= a.nq || n_base >= a.reach) return;
+
+        const int64_t qlast = (q0 + Q_PER_T < a.nq ? q0 + Q_PER_T : a.nq) - 1;
+        const int64_t last_block = a.steps[qlast * a.step_count + a.step_nbid];
+        if (n_base >= last_block) return;
+
+        const int64_t b_lim = a.reach < last_block ? a.reach : last_block;
+        const auto* q_u8 = reinterpret_cast<const uint8_t*>(a.q_bf);
+        const auto* p_u32 = reinterpret_cast<const uint32_t*>(a.pooled_bf);
+        const unsigned surf_w = 128u * 2u - 1u;   // 256B row pitch (128 BF16)
+        const unsigned surf_h_q = (unsigned) (a.nq * 4 - 1);
+        const unsigned surf_h_p = (unsigned) (b_lim - 1);
+        const int m0 = (int) (q0 * 4);
+
+        simd<float, 128> acc[CN][4];
+#pragma unroll
+        for (int ci = 0; ci < CN; ++ci) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[ci][q] = 0.0f;
+        }
+
+        for (int k0 = 0; k0 < 128; k0 += 16) {
+            if (k0 + 32 < 128) {
+                esimd_exp::lsc_prefetch_2d<uint8_t, 32, 32, 1, esimd_exp::cache_hint::cached,
+                                           esimd_exp::cache_hint::cached>(
+                    q_u8, surf_w, surf_h_q, surf_w, (k0 + 32) * 2, m0);
+#pragma unroll
+                for (int ci = 0; ci < CN; ++ci) {
+                    const int n0 = (int) (n_base + ci * 16);
+                    esimd_exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, esimd_exp::cache_hint::cached,
+                                               esimd_exp::cache_hint::cached>(
+                        p_u32, surf_w, surf_h_p, surf_w, (k0 + 32) / 2, n0);
+                }
+            }
+            simd<uint8_t, 1024> ax = esimd_exp::lsc_load_2d<uint8_t, 32, 32, 1, false, false>(
+                q_u8, surf_w, surf_h_q, surf_w, k0 * 2, m0);
+            auto ax32 = ax.template bit_cast_view<uint32_t>();
+#pragma unroll
+            for (int ci = 0; ci < CN; ++ci) {
+                const int n0 = (int) (n_base + ci * 16);
+                const simd<uint32_t, 128> bw = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                    p_u32, surf_w, surf_h_p, surf_w, k0 / 2, n0);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    acc[ci][q] = dpas_bf16(acc[ci][q], bw, ax32.template select<64, 1>(q * 64));
+                }
+            }
+        }
+
+        int64_t nbid[Q_PER_T];
+#pragma unroll
+        for (int qi = 0; qi < Q_PER_T; ++qi) {
+            const int64_t qq = q0 + qi;
+            nbid[qi] = (qq < a.nq) ? (int64_t) a.steps[qq * a.step_count + a.step_nbid] : 0;
+        }
+        const simd<float, 16> z0(0.0f);
+        auto emit_row_f32 = [&](int64_t qq, int64_t lim, int64_t n0, const simd<float, 16>& sv) SYCL_ESIMD_FUNCTION {
+            float* dst = a.out + qq * a.max_blocks + n0;
+            if (n0 + 16 <= lim) {
+                block_store<float, 16>(dst, sv, properties{alignment<16>});
+            } else {
+                const int rem = (int) (lim - n0);
+                for (int j = 0; j < rem; ++j) dst[j] = sv[j];
+            }
+        };
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int64_t qq0 = q0 + (int64_t) q * 2;
+            const int64_t qq1 = qq0 + 1;
+            const int64_t lim0 = nbid[q * 2] < a.max_blocks ? nbid[q * 2] : a.max_blocks;
+            const int64_t lim1 = nbid[q * 2 + 1] < a.max_blocks ? nbid[q * 2 + 1] : a.max_blocks;
+            if constexpr (OUT_BF16) {
+                if (qq0 < a.nq && n_base < lim0) {
+                    simd<uint16_t, 64> hv64;
+#pragma unroll
+                    for (int ci = 0; ci < CN; ++ci) {
+                        const simd<float, 16> s0 =
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(0)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(16)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(32)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(48)), z0);
+                        hv64.template select<16, 1>(ci * 16) = bf16_rne16(s0);
+                    }
+                    uint16_t* dst0 = a.out_bf16 + qq0 * a.max_blocks + n_base;
+                    if (n_base + 64 <= lim0) {
+                        // Single 128B (2 full 64B cachelines) store eliminates 32B half-cacheline RFO in L2/DRAM.
+                        block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(dst0),
+                                                  hv64.template bit_cast_view<uint32_t>(), properties{alignment<16>});
+                    } else {
+                        const int rem = (int) (lim0 - n_base);
+                        for (int j = 0; j < rem; ++j) dst0[j] = hv64[j];
+                    }
+                }
+                if (qq1 < a.nq && n_base < lim1) {
+                    simd<uint16_t, 64> hv64;
+#pragma unroll
+                    for (int ci = 0; ci < CN; ++ci) {
+                        const simd<float, 16> s1 =
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(64)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(80)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(96)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(112)), z0);
+                        hv64.template select<16, 1>(ci * 16) = bf16_rne16(s1);
+                    }
+                    uint16_t* dst1 = a.out_bf16 + qq1 * a.max_blocks + n_base;
+                    if (n_base + 64 <= lim1) {
+                        block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(dst1),
+                                                  hv64.template bit_cast_view<uint32_t>(), properties{alignment<16>});
+                    } else {
+                        const int rem = (int) (lim1 - n_base);
+                        for (int j = 0; j < rem; ++j) dst1[j] = hv64[j];
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int ci = 0; ci < CN; ++ci) {
+                    const int64_t n0 = n_base + (int64_t) ci * 16;
+                    if (qq0 < a.nq && n0 < lim0) {
+                        const simd<float, 16> s0 =
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(0)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(16)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(32)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(48)), z0);
+                        emit_row_f32(qq0, lim0, n0, s0);
+                    }
+                    if (qq1 < a.nq && n0 < lim1) {
+                        const simd<float, 16> s1 =
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(64)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(80)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(96)), z0) +
+                            max<float>(simd<float, 16>(acc[ci][q].template select<16, 1>(112)), z0);
+                        emit_row_f32(qq1, lim1, n0, s1);
+                    }
+                }
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+bool qsa_block_scores_bf16_esimd(sycl::queue& q, const uint16_t* pooled_bf, const uint16_t* q_bf, const int32_t* steps,
+                                 int step_count, int step_nbid, int64_t nq, int64_t max_blocks, int64_t reach,
+                                 float* out, uint16_t* out_bf16) {
+    if (!bf16_dpas16(q.get_device())) return false;
+    if (nq <= 0 || reach <= 0 || max_blocks <= 0 || (max_blocks & 3) != 0) return false;
+    if (((reinterpret_cast<uintptr_t>(pooled_bf) | reinterpret_cast<uintptr_t>(q_bf)) & 63u) != 0u) return false;
+    const uintptr_t out_ptr = out_bf16 ? reinterpret_cast<uintptr_t>(out_bf16) : reinterpret_cast<uintptr_t>(out);
+    if (out_ptr == 0u || (out_ptr & 15u) != 0u) return false;
+    const QsaBlockScoresEsimdArgs args{pooled_bf, q_bf, steps, out, out_bf16, nq, max_blocks, reach, step_count, step_nbid};
+    using K = QsaBlockScoresBf16Esimd<false>;
+    const size_t gb = (size_t) ((reach + K::B_PER_WG - 1) / K::B_PER_WG);
+    const size_t gq = (size_t) ((nq + K::Q_PER_WG - 1) / K::Q_PER_WG);
+    q.submit([&](sycl::handler& h) {
+        if (out_bf16 != nullptr) {
+            h.parallel_for(sycl::nd_range<2>({gb, gq * (size_t) K::WG}, {1, (size_t) K::WG}),
+                           QsaBlockScoresBf16Esimd<true>{args});
+        } else {
+            h.parallel_for(sycl::nd_range<2>({gb, gq * (size_t) K::WG}, {1, (size_t) K::WG}),
+                           QsaBlockScoresBf16Esimd<false>{args});
+        }
+    });
+    return true;
+}
+
 }  // namespace strata::kernels::xe

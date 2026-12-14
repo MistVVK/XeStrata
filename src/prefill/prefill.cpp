@@ -4641,6 +4641,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 std::min<int64_t>((pos0 + n) / 4 + 1, m.max_blocks), m.cs)
                                : nullptr;
                     const float* score_pooled = use_tw ? tw_pooled : st.idx_pooled;
+                    int64_t pooled_bf_ready = 0;
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
@@ -4653,7 +4654,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else {
                             strata::kernels::qsa_select_prefill(score_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                                 m.max_blocks, active, m.cap, s, m.sel_scores,
-                                                                m.sel_ids + t0 * m.cap, m.cs);
+                                                                m.sel_ids + t0 * m.cap, m.cs, pooled_bf_ready);
+                            pooled_bf_ready = active;
                         }
                     }
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
@@ -8673,6 +8675,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                                     std::min<int64_t>((pos0 + n) / 4 + 1, m.max_blocks), cs)
                                    : nullptr;
                         const float* score_pooled = use_tw ? tw_pooled : st.idx_pooled;
+                        int64_t pooled_bf_ready = 0;
                         for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - q0);
                             const int32_t* steps0 = steps_d + q0 * strata::kernels::kStepCount;
@@ -8684,7 +8687,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             } else {
                                 strata::kernels::qsa_select_prefill(score_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
                                                                     m.max_blocks, active, m.cap, s, m.sel_scores,
-                                                                    m.sel_ids + q0 * m.cap, cs);
+                                                                    m.sel_ids + q0 * m.cap, cs, pooled_bf_ready);
+                                pooled_bf_ready = active;
                             }
                         }
                         strata::kernels::QsaAttnPools pools = staged ? pools_of(*kv_plane, m.ident_table)
