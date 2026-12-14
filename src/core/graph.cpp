@@ -79,8 +79,7 @@ void CapturedGraph::abandon(void* stream) {
 
 bool CapturedGraph::launch(void* stream, std::string& err) const {
     if (!exec_) { err = "launch: not recorded"; return false; }
-    if (!gpu::graph_launch(exec_, stream)) return fail(err, "graph_launch");
-    if (!gpu::event_record(done_, stream)) return fail(err, "event_record");
+    if (!gpu::graph_launch(exec_, stream, done_)) return fail(err, "graph_launch");
     return true;
 }
 

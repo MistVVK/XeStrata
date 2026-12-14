@@ -170,6 +170,10 @@ public:
     /// Right after launching the caller's graph: marks the queue's tail so `wait_ring` reads a device loss as Failed
     /// instead of a queue that is still working (issue #78).  Call again after each segment launch.
     bool mark_done(strata::gpu::Stream cs, std::string& err);
+    /// Completion event handle passed directly to gpu::graph_launch() so wait_ring watches the launch's own event
+    /// without submitting a second post-launch mark; pair with mark_launched() once the launch succeeds.
+    strata::gpu::Event* wait_event() const { return ev_wait_; }
+    void mark_launched() { wait_marked_ = true; }
     /// After the launch: answers `rings` rings in order, ring r being MoE layer layers[r - 1] for token group
     /// grps[r - 1] of `groups` (tokens [tb, tb + n) of the group's split).  `cs` is the stream the graph runs on.
     bool serve(int64_t rings, const int64_t* layers, const int* grps, int groups, const int* tbs, const int* ns,

@@ -223,7 +223,9 @@ bool stream_fork(Stream from, Stream to);
 /// The branch's end: what `into` is given next runs after everything `from` was given; `from` stops recording.
 bool stream_join(Stream into, Stream from);
 bool is_capturing(Stream s);
-bool graph_launch(const Graph* g, Stream s);
+/// Launches a finalized graph on `s`.  When `done` is non-null, stores the launch's own completion event in `done`
+/// (avoiding a redundant post-launch event submission on `s`).
+bool graph_launch(const Graph* g, Stream s, Event* done = nullptr);
 /// Whether a graph with branches may hold a kernel that waits for the host: false where the launch itself submits
 /// the graph's nodes from the host and blocks once its queue is full, so a wait the host serves after the launch
 /// never ends (HIP: the branched graph's nodes go through hip::Graph::RunOneNode, a kernel-argument ring).

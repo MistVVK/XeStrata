@@ -1089,14 +1089,11 @@ bool MoeWindow::next_segment(uint32_t want, strata::gpu::Graph* next, strata::gp
         err = std::string(who) + ": the PCIe share of layer " + std::to_string(layer) + " did not land";
         return false;
     }
-    if (next == nullptr || !strata::gpu::graph_launch(next, cs)) {
+    if (next == nullptr || !strata::gpu::graph_launch(next, cs, ev_wait_)) {
         err = std::string(who) + ": launch segment: " + strata::gpu::last_error();
         return false;
     }
-    if (!mark_done(cs, err)) {   // the next ring watches this segment, not the one before
-        err = std::string(who) + ": the segment of layer " + std::to_string(layer) + ": " + err;
-        return false;
-    }
+    wait_marked_ = true;   // the next ring watches this segment's own completion event (#78)
     return true;
 }
 
@@ -1165,7 +1162,7 @@ bool MoeWindow::serve(int64_t rings, const int64_t* layers, const int* grps, int
     static const bool times = strata::env_get("WINDOW_TIMES") != nullptr;
     static double t_wait = 0.0, t_answer = 0.0, t_tail = 0.0;
     static int64_t n_rings = 0, n_windows = 0;
-    if (!mark_done(cs, err)) return false;
+    if (!wait_marked_ && !mark_done(cs, err)) return false;
     double win_wait = 0.0, win_answer = 0.0;
     Clock::time_point last_answer = Clock::now();
     for (int64_t r = 0; r < rings; ++r) {

@@ -3024,7 +3024,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!exec_eager_window()) return false;
     } else {
     VDBG("staged; launching\n");
-    const bool le = strata::gpu::graph_launch(res ? exec_res_[T] : win_.segmented() ? segs_[T][0] : exec_[T], cs_);
+    const bool le = strata::gpu::graph_launch(res ? exec_res_[T] : win_.segmented() ? segs_[T][0] : exec_[T], cs_,
+                                              res ? nullptr : win_.wait_event());
     if (!le) {
         switch_to_eager("window graph launch", strata::gpu::last_error());
         run_eager = true;
@@ -3032,7 +3033,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (mix_loader_ == nullptr) win_.reset();
         if (!exec_eager_window()) return false;
     } else {
-    if (!res && !win_.mark_done(cs_, err)) return false;   // wait_ring reads DEVICE_LOST from this event (#78)
+    if (!res) win_.mark_launched();   // wait_ring reads DEVICE_LOST from the launch's own event (#78)
     (void) strata::gpu::stream_idle(cs_);
     VDBG("launched\n");
     if (ple_late) {   // while the GPU runs layer 0; layer 1 waits for ple_flag >= 1
@@ -3814,11 +3815,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    if (!strata::gpu::graph_launch(exec_bm_[exec_batch_key(rows, S, 0, last_batch_below_bound_)], cs_)) {
+    if (!strata::gpu::graph_launch(exec_bm_[exec_batch_key(rows, S, 0, last_batch_below_bound_)], cs_, win_.wait_event())) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
         return false;
     }
-    if (!win_.mark_done(cs_, err)) return false;
+    win_.mark_launched();
     (void) strata::gpu::stream_idle(cs_);
     for (int64_t k = 0; k < le_ - lb_; ++k) {
         const int64_t l = lb_ + k;
@@ -3894,10 +3895,9 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
 }
 
-bool Verifier::mark_batch(std::string& err) {
-    if ((ev_batch_ == nullptr && !strata::gpu::event_create(&ev_batch_)) ||
-        !strata::gpu::event_record(ev_batch_, cs_)) {
-        err = std::string("verify: batch event record: ") + strata::gpu::last_error();
+bool Verifier::ensure_batch_event(std::string& err) {
+    if (ev_batch_ == nullptr && !strata::gpu::event_create(&ev_batch_)) {
+        err = std::string("verify: batch event create: ") + strata::gpu::last_error();
         return false;
     }
     return true;
@@ -3908,14 +3908,13 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
-    if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+    if (!stage_batch(rows, S, base, tokens, pos, err) || !ensure_batch_event(err)) return false;
     // the commit right behind the window: every row of a batch window is kept
     if (!strata::gpu::graph_launch(exec_bm_[exec_batch_key(rows, S, base, last_batch_below_bound_)], cs_) ||
-        !strata::gpu::graph_launch(commit_bm_[batch_key(rows, S, base)], cs_)) {
+        !strata::gpu::graph_launch(commit_bm_[batch_key(rows, S, base)], cs_, ev_batch_)) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
         return false;
     }
-    if (!mark_batch(err)) return false;
     (void) strata::gpu::stream_idle(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
         for (int t = 0; t < S; ++t) {
@@ -4108,15 +4107,14 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     staging_deferred_ = true;
     const bool staged = stage_batch(rows, S, hbase, tokens, pos, err);
     staging_deferred_ = false;
-    if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
+    if (!staged || !capture_deferred(rows, S, hbase, err) || !ensure_batch_event(err)) return false;
     const std::vector<int> key = batch_key(rows, S, hbase);
     const std::vector<int> ekey = exec_batch_key(rows, S, hbase, last_batch_below_bound_);
     // the save right behind the window, as batch_launch queues its commit: both before the host serves a layer
-    if (!strata::gpu::graph_launch(exec_bm_[ekey], cs_) || !strata::gpu::graph_launch(save_bm_[key], cs_)) {
+    if (!strata::gpu::graph_launch(exec_bm_[ekey], cs_) || !strata::gpu::graph_launch(save_bm_[key], cs_, ev_batch_)) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
         return false;
     }
-    if (!mark_batch(err)) return false;
     (void) strata::gpu::stream_idle(cs_);
     b_running_ = true;
     b_k_ = 0;
@@ -4481,13 +4479,16 @@ bool Verifier::commit(int n_keep, std::string& err) {
             err.clear();
         }
     }
+    bool commit_marked = false;
     if (eager_graph_ || commit_exec_ == nullptr) {
         if (!record_commit(err)) return false;
     } else {
-        const bool le = strata::gpu::graph_launch(commit_exec_, cs_);
+        const bool le = strata::gpu::graph_launch(commit_exec_, cs_, g_commit_async ? commit_done_ : nullptr);
         if (!le) {
             switch_to_eager("commit graph launch", strata::gpu::last_error());
             if (!record_commit(err)) return false;
+        } else if (g_commit_async) {
+            commit_marked = true;
         }
     }
     // set_commit_async: no wait here - the next window runs on the same queue after it, and the drafter (its own
@@ -4498,7 +4499,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
     if (!g_commit_async) {
         if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify: commit: ") + strata::gpu::last_error(); return false; }
     } else {
-        if (!strata::gpu::event_record(commit_done_, cs_)) {
+        if (!commit_marked && !strata::gpu::event_record(commit_done_, cs_)) {
             err = std::string("verify: commit event: ") + strata::gpu::last_error();
             return false;
         }
@@ -4656,12 +4657,14 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     ms_host += ms_since(t0);
-    if (!strata::gpu::graph_launch(exec_[T], cs_)) {
+    if (!strata::gpu::graph_launch(exec_[T], cs_, fl_prof_ ? nullptr : ev_done_)) {
         err = std::string("verify: launch: ") + strata::gpu::last_error();
         return false;
     }
-    if (fl_prof_) strata::gpu::copy_async(prof_pin_, prof_, prof_h_.size() * 8, cs_);
-    if (!strata::gpu::event_record(ev_done_, cs_)) { err = "verify: event record failed"; return false; }
+    if (fl_prof_) {
+        strata::gpu::copy_async(prof_pin_, prof_, prof_h_.size() * 8, cs_);
+        if (!strata::gpu::event_record(ev_done_, cs_)) { err = "verify: event record failed"; return false; }
+    }
     (void) strata::gpu::stream_idle(cs_);
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
@@ -4814,11 +4817,10 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!strata::gpu::graph_launch(commit_exec_, cs_)) {
+    if (!strata::gpu::graph_launch(commit_exec_, cs_, ev_commit_)) {
         err = std::string("verify: commit launch: ") + strata::gpu::last_error();
         return false;
     }
-    if (!strata::gpu::event_record(ev_commit_, cs_)) { err = "verify: event record failed"; return false; }
     commit_live_ = true;
     const auto& la = strata::kernels::flash_loop::adapter();
     if (la.loaded() && !bypass_loaded_)

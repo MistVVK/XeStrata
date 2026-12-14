@@ -883,6 +883,11 @@ Runtime::Runtime(int ordinal, const sycl::device& device) : ordinal_(ordinal), p
 // STRATA_EVENT_MARK=tag or barrier chooses instead.
 bool Runtime::measure_marks() {
     if (const char* v = strata::env_get("EVENT_MARK")) return std::strcmp(v, "barrier") == 0;
+    // UR HIP's submit_profiling_tag (urEnqueueTimestampRecordingExp) lazily calls hipStreamCreateWithFlags on the first
+    // call to a non-profiling queue to allocate HostSubmitTimeStream.  On HIP/PAL, creating a stream while another
+    // graph is already spinning on a host flag can block on a PAL fence and deadlock; barriers never create a stream
+    // and match tag speed on HIP.
+    if (device_.get_backend() == sycl::backend::ext_oneapi_hip) return true;
     constexpr int kMarks = 64;
     constexpr double kCostUs = 6.0;
     try {

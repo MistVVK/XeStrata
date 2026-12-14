@@ -1061,12 +1061,13 @@ bool is_capturing(Stream s) {
     } catch (const std::exception& e) { return fail("is_capturing", e); }
 }
 
-bool graph_launch(const Graph* g, Stream s) {
+bool graph_launch(const Graph* g, Stream s, Event* done) {
     if (!g) { g_error = "graph_launch: null graph"; return false; }
     try {
         core::record_gpu_launch("graph_launch", -1, static_cast<int32_t>(std::min<size_t>(g->nodes, INT32_MAX)),
                                 static_cast<uint32_t>(g->nodes), 1, 1, 0, 0, 0, rt_of(s).ordinal());
-        q(s).ext_oneapi_graph(g->exec);
+        const sycl::event ev = q(s).ext_oneapi_graph(g->exec);
+        if (done != nullptr) done->ev = ev;
         return true;
     }
     catch (const std::exception& e) { return fail("graph_launch", e); }

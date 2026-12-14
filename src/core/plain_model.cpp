@@ -9947,10 +9947,11 @@ bool PlainModel::launch_serve(strata::gpu::Graph* g, std::vector<strata::gpu::Gr
         const int64_t misses0 = disp_.multi_misses;
         const int64_t pcie0 = disp_.pcie_experts;
         win_.reset();
-        if (!strata::gpu::graph_launch(seg ? segs[0] : g, cs_)) {
+        if (!strata::gpu::graph_launch(seg ? segs[0] : g, cs_, win_.wait_event())) {
             err = std::string("plain model: launch: ") + strata::gpu::last_error();
             return false;
         }
+        win_.mark_launched();
         (void) strata::gpu::stream_idle(cs_);
         if (seg) win_.set_segments(&segs);
         if (win_.serve(rings, layers, grps.data(), 1, tbs.data(), ns.data(), &PlainModel::pool_fn, this, cs_, err)) {
