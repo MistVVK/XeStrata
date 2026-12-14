@@ -12,7 +12,7 @@
 #   tools/lint/cudnn-headers.sh                       # fetch and unpack, print the root
 #   R=$(tools/lint/cudnn-headers.sh --path)           # just print the root, no download
 #   cmake -S . -B build/contrib-llvm -G Ninja ... -DSTRATA_CUDNN_ROOT="$R" ...
-#   XESTRATA_LINT_BUILD=build/contrib-llvm tools/lint/run.sh src/kernels/xe/sdpa_cudnn.cpp
+#   XESTRATA_LINT_BUILD=build/contrib-llvm tools/lint/run.sh --full src/kernels/xe/sdpa_cudnn.cpp
 #
 # CMake finds $STRATA_CUDNN_ROOT/include/cudnn.h and compiles that source into strata_kernels;
 # without it clang-tidy reports "skipped (not compiled)" and the file is never checked.  The

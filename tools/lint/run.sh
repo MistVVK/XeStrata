@@ -2,18 +2,28 @@
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later
 #
-# tools/lint/run.sh [FILE...] - the lints of AGENTS.md on the given files, by kind; without files, on the files that
-# differ from HEAD (changed or new, not deleted).  Run from the repository root.  Exits 1 when any lint reports.
-# The tools come from apt, except ruff, lychee and stylelint, which are in .lint/ (see AGENTS.md, Lints).
-# XESTRATA_LINT_BUILD names the build folder whose compile_commands.json clang-tidy reads (default build/free;
-# configure it with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON).  src/kernels/xe/sdpa_cudnn.cpp is only compiled in a
-# contrib build that finds cudnn.h: tools/lint/cudnn-headers.sh puts the headers under $HOME and prints the
-# STRATA_CUDNN_ROOT to configure that build with, so the source is checked here instead of being skipped.
+# Run from the repository root. Tools come from apt and .lint/.
+# For --full, XESTRATA_LINT_BUILD selects the build with compile_commands.json (default build/free;
+# configure with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON). For cuDNN see tools/lint/cudnn-headers.sh.
 set -u
 cd "$(git rev-parse --show-toplevel)" || exit 2
 C=tools/lint
 BUILD=${XESTRATA_LINT_BUILD:-${STRATA_LINT_BUILD:-build/free}}
-CLANG_TIDY=$(find /opt/intel/oneapi/compiler -path '*/bin/compiler/clang-tidy' 2>/dev/null | sort -V | tail -1)
+full=false
+usage() {
+  echo 'Usage: tools/lint/run.sh [--full] [FILE...]
+  Check the given paths or changes since HEAD (including new files, excluding deletions).
+  --full  Also run clang-tidy, cppcheck and mypy; require the selected tools.'
+}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --full) full=true ;;
+    -h|--help) usage; exit 0 ;;
+    -*) usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+  shift
+done
 
 if [ $# -gt 0 ]; then
   files=("$@")
@@ -31,11 +41,18 @@ mapfile -t files < <(printf '%s\n' "${files[@]}" | while read -r f; do
   echo "$f"
 done)
 
+# Overlap the repository-wide license scan with the file checks, using just one REUSE worker.
+REUSE=$(command -v reuse || echo .lint/venv/bin/reuse)
+echo "== reuse"
+"$REUSE" --no-multiprocessing lint --quiet &
+reuse_pid=$!
+
 status=0
 run() {   # run NAME TOOL ARGS...: run a lint, or say it is not installed
   local name=$1 tool=$2; shift 2
   if ! command -v "$tool" >/dev/null 2>&1 && [ ! -x "$tool" ]; then
     echo "== $name: skipped ($tool not installed)"
+    if $full; then status=1; fi
     return
   fi
   echo "== $name"
@@ -66,10 +83,17 @@ fi
 if [ ${#py[@]} -gt 0 ]; then
   run flake8 flake8 --config "$C/flake8.ini" "${py[@]}"
   run ruff .lint/venv/bin/ruff check --quiet --config "$C/ruff.toml" "${py[@]}"
-  run mypy mypy --config-file "$C/mypy.ini" --no-error-summary "${py[@]}"
+  if $full; then
+    run mypy mypy --config-file "$C/mypy.ini" --no-error-summary "${py[@]}"
+  else
+    echo "== mypy deferred (use --full)"
+  fi
 fi
 [ ${#sh[@]} -gt 0 ] && run shellcheck shellcheck "${sh[@]}"
-if [ ${#cpp[@]} -gt 0 ]; then
+if [ ${#cpp[@]} -gt 0 ] && ! $full; then
+  echo "== clang-tidy and cppcheck deferred (use --full)"
+elif [ ${#cpp[@]} -gt 0 ]; then
+  CLANG_TIDY=$(find /opt/intel/oneapi/compiler -path '*/bin/compiler/clang-tidy' 2>/dev/null | sort -V | tail -1)
   if [ -n "$CLANG_TIDY" ] && [ -f "$BUILD/compile_commands.json" ]; then
     tidy=("$CLANG_TIDY" --quiet -p "$BUILD" --config-file="$C/clang-tidy.yaml" --warnings-as-errors='*')
     mapfile -t tus < <(python3 -c 'import json, sys; print("\n".join(sorted({e["file"] for e in json.load(open(sys.argv[1]))})))' \
@@ -113,7 +137,8 @@ if [ ${#cpp[@]} -gt 0 ]; then
       done
     fi
   else
-    echo "== clang-tidy: skipped (needs oneAPI's clang-tidy and $BUILD/compile_commands.json)"
+    echo "== clang-tidy: needs oneAPI's clang-tidy and $BUILD/compile_commands.json" >&2
+    status=1
   fi
   run cppcheck cppcheck -j"$(nproc)" --quiet --error-exitcode=1 --std=c++20 --enable=warning,performance \
     --library="$C/cppcheck.cfg" --suppress=missingIncludeSystem --suppress=noCopyConstructor --suppress=noOperatorEq \
@@ -152,6 +177,5 @@ if [ ${#files[@]} -gt 0 ]; then
   echo "== license classes"
   python3 tools/license_class.py "${files[@]}" || status=1
 fi
-REUSE=$(command -v reuse || echo .lint/venv/bin/reuse)
-run reuse "$REUSE" lint --quiet
+wait "$reuse_pid" || status=1
 exit $status
