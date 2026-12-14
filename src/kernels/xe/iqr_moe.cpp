@@ -13963,6 +13963,9 @@ void launch_moe_direct_multi_impl(const MoeExpertWeights* buckets, int n_b, cons
             if (tbl.nkb <= 4u && groups >= 512u && w2_kw_env != 2) {
                 return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
             }
+            if (use_kw4 && tbl.nkb >= 8u) {
+                return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
+            }
             if (groups >= 512u && tbl.nkb >= 4u) {
                 return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
             }
@@ -14049,6 +14052,9 @@ void launch_moe_direct_multi_dedup_impl(const MoeExpertWeights* buckets, int n_b
         if constexpr (decltype(sg_tag)::value == 16) {
             if (tbl.nkb <= 4u && groups >= 512u && w2_kw_env != 2) {
                 return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
+            }
+            if (use_kw4 && tbl.nkb >= 8u) {
+                return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
             }
             if (groups >= 512u && tbl.nkb >= 4u) {
                 return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
