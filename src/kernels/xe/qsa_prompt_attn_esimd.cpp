@@ -4111,6 +4111,91 @@ template <int COLS>
     }
 }
 template <int COLS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, COLS> hc_load_f32_str(const float* p) {
+    simd<float, COLS> v;
+    v.template select<64, 1>(0) = esimd_exp::lsc_block_load<float, 64, esimd_exp::lsc_data_size::default_size,
+                                                            esimd_exp::cache_hint::streaming,
+                                                            esimd_exp::cache_hint::uncached>(p);
+    v.template select<64, 1>(64) = esimd_exp::lsc_block_load<float, 64, esimd_exp::lsc_data_size::default_size,
+                                                             esimd_exp::cache_hint::streaming,
+                                                             esimd_exp::cache_hint::uncached>(p + 64);
+    if constexpr (COLS == 160)
+        v.template select<32, 1>(128) = esimd_exp::lsc_block_load<float, 32, esimd_exp::lsc_data_size::default_size,
+                                                                  esimd_exp::cache_hint::streaming,
+                                                                  esimd_exp::cache_hint::uncached>(p + 128);
+    return v;
+}
+template <int COLS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void hc_store_f32_str(float* p, simd<float, COLS> v) {
+    esimd_exp::lsc_block_store<float, 64, esimd_exp::lsc_data_size::default_size, esimd_exp::cache_hint::streaming,
+                               esimd_exp::cache_hint::uncached>(p, v.template select<64, 1>(0));
+    esimd_exp::lsc_block_store<float, 64, esimd_exp::lsc_data_size::default_size, esimd_exp::cache_hint::streaming,
+                               esimd_exp::cache_hint::uncached>(p + 64, v.template select<64, 1>(64));
+    if constexpr (COLS == 160)
+        esimd_exp::lsc_block_store<float, 32, esimd_exp::lsc_data_size::default_size, esimd_exp::cache_hint::streaming,
+                                   esimd_exp::cache_hint::uncached>(p + 128, v.template select<32, 1>(128));
+}
+template <int COLS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<uint16_t, COLS> hc_load_u16_str(const uint16_t* p) {
+    if constexpr (COLS == 128) {
+        simd<uint32_t, 64> u = esimd_exp::lsc_block_load<uint32_t, 64, esimd_exp::lsc_data_size::default_size,
+                                                         esimd_exp::cache_hint::streaming,
+                                                         esimd_exp::cache_hint::uncached>(
+            reinterpret_cast<const uint32_t*>(p));
+        return u.template bit_cast_view<uint16_t>();
+    } else {
+        static_assert(COLS == 160);
+        simd<uint16_t, 160> v;
+        simd<uint32_t, 64> u0 = esimd_exp::lsc_block_load<uint32_t, 64, esimd_exp::lsc_data_size::default_size,
+                                                          esimd_exp::cache_hint::streaming,
+                                                          esimd_exp::cache_hint::uncached>(
+            reinterpret_cast<const uint32_t*>(p));
+        simd<uint32_t, 16> u1 = esimd_exp::lsc_block_load<uint32_t, 16, esimd_exp::lsc_data_size::default_size,
+                                                          esimd_exp::cache_hint::streaming,
+                                                          esimd_exp::cache_hint::uncached>(
+            reinterpret_cast<const uint32_t*>(p + 128));
+        v.template select<128, 1>(0) = u0.template bit_cast_view<uint16_t>();
+        v.template select<32, 1>(128) = u1.template bit_cast_view<uint16_t>();
+        return v;
+    }
+}
+template <int COLS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void hc_store_u16_str(uint16_t* p, simd<uint16_t, COLS> v) {
+    if constexpr (COLS == 128) {
+        esimd_exp::lsc_block_store<uint32_t, 64, esimd_exp::lsc_data_size::default_size,
+                                   esimd_exp::cache_hint::streaming, esimd_exp::cache_hint::uncached>(
+            reinterpret_cast<uint32_t*>(p), v.template bit_cast_view<uint32_t>());
+    } else {
+        static_assert(COLS == 160);
+        simd<uint16_t, 128> v0 = v.template select<128, 1>(0);
+        simd<uint16_t, 32> v1 = v.template select<32, 1>(128);
+        esimd_exp::lsc_block_store<uint32_t, 64, esimd_exp::lsc_data_size::default_size,
+                                   esimd_exp::cache_hint::streaming, esimd_exp::cache_hint::uncached>(
+            reinterpret_cast<uint32_t*>(p), v0.template bit_cast_view<uint32_t>());
+        esimd_exp::lsc_block_store<uint32_t, 16, esimd_exp::lsc_data_size::default_size,
+                                   esimd_exp::cache_hint::streaming, esimd_exp::cache_hint::uncached>(
+            reinterpret_cast<uint32_t*>(p + 128), v1.template bit_cast_view<uint32_t>());
+    }
+}
+template <int COLS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void hc_store_u16_wb(uint16_t* p, simd<uint16_t, COLS> v) {
+    if constexpr (COLS == 128) {
+        esimd_exp::lsc_block_store<uint32_t, 64, esimd_exp::lsc_data_size::default_size,
+                                   esimd_exp::cache_hint::uncached, esimd_exp::cache_hint::write_back>(
+            reinterpret_cast<uint32_t*>(p), v.template bit_cast_view<uint32_t>());
+    } else {
+        static_assert(COLS == 160);
+        simd<uint16_t, 128> v0 = v.template select<128, 1>(0);
+        simd<uint16_t, 32> v1 = v.template select<32, 1>(128);
+        esimd_exp::lsc_block_store<uint32_t, 64, esimd_exp::lsc_data_size::default_size,
+                                   esimd_exp::cache_hint::uncached, esimd_exp::cache_hint::write_back>(
+            reinterpret_cast<uint32_t*>(p), v0.template bit_cast_view<uint32_t>());
+        esimd_exp::lsc_block_store<uint32_t, 16, esimd_exp::lsc_data_size::default_size,
+                                   esimd_exp::cache_hint::uncached, esimd_exp::cache_hint::write_back>(
+            reinterpret_cast<uint32_t*>(p + 128), v1.template bit_cast_view<uint32_t>());
+    }
+}
+template <int COLS>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline void hc_store_u16(uint16_t* p, simd<uint16_t, COLS> v) {
     if constexpr (COLS == 128) {
         block_store<uint32_t, 64>(reinterpret_cast<uint32_t*>(p), v.template bit_cast_view<uint32_t>(),
@@ -4590,14 +4675,14 @@ struct HcWriteEsimd {
         if constexpr (MODE == 1) {
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
-                if (m < live) bo[m] = hc_load_f32<COLS>(a.bo + (size_t) (t0 + m) * Nt + d0);
+                if (m < live) bo[m] = hc_load_f32_str<COLS>(a.bo + (size_t) (t0 + m) * Nt + d0);
                 else bo[m] = 0.0f;
             }
         } else if constexpr (MODE == 5) {
             const auto* bo16 = reinterpret_cast<const uint16_t*>(a.bo);
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
-                if (m < live) bo[m] = bf16_to_f32_v<COLS>(hc_load_u16<COLS>(bo16 + (size_t) (t0 + m) * Nt + d0));
+                if (m < live) bo[m] = bf16_to_f32_v<COLS>(hc_load_u16_str<COLS>(bo16 + (size_t) (t0 + m) * Nt + d0));
                 else bo[m] = 0.0f;
             }
         } else if constexpr (MODE >= 2 && MODE <= 4) {
@@ -4619,10 +4704,10 @@ struct HcWriteEsimd {
                             simd<float, COLS> ve;
                             if constexpr (BF16_DM) {
                                 const auto* dm16 = reinterpret_cast<const uint16_t*>(a.Dm);
-                                ve = bf16_to_f32_v<COLS>(hc_load_u16<COLS>(dm16 + (size_t) re * Nt + d0));
+                                ve = bf16_to_f32_v<COLS>(hc_load_u16_str<COLS>(dm16 + (size_t) re * Nt + d0));
                             } else {
                                 const auto* dmf = reinterpret_cast<const float*>(a.Dm);
-                                ve = hc_load_f32<COLS>(dmf + (size_t) re * Nt + d0);
+                                ve = hc_load_f32_str<COLS>(dmf + (size_t) re * Nt + d0);
                             }
                             bo[m] += ve * we;
                         }
@@ -4637,10 +4722,10 @@ struct HcWriteEsimd {
                         simd<float, COLS> sv;
                         if constexpr (BF16_SH) {
                             const auto* sh16 = reinterpret_cast<const uint16_t*>(a.shared);
-                            sv = bf16_to_f32_v<COLS>(hc_load_u16<COLS>(sh16 + (size_t) tok * Nt + d0));
+                            sv = bf16_to_f32_v<COLS>(hc_load_u16_str<COLS>(sh16 + (size_t) tok * Nt + d0));
                         } else {
                             const auto* shf = reinterpret_cast<const float*>(a.shared);
-                            sv = hc_load_f32<COLS>(shf + (size_t) tok * Nt + d0);
+                            sv = hc_load_f32_str<COLS>(shf + (size_t) tok * Nt + d0);
                         }
                         if (a.sg_ptr != nullptr) {
                             const float sg_s = 1.0f / (1.0f + exp(-a.sg_ptr[tok]));
@@ -4664,10 +4749,10 @@ struct HcWriteEsimd {
                     simd<float, COLS> rv;
                     if constexpr (R_F16) {
                         auto* rp16 = reinterpret_cast<uint16_t*>(a.R) + (size_t) row * Nt + d0;
-                        simd<uint16_t, COLS> hu = hc_load_u16<COLS>(rp16);
+                        simd<uint16_t, COLS> hu = hc_load_u16_str<COLS>(rp16);
                         rv = hu.template bit_cast_view<sycl::half>();
                     } else {
-                        rv = hc_load_f32<COLS>(a.R + (size_t) row * Nt + d0);
+                        rv = hc_load_f32_str<COLS>(a.R + (size_t) row * Nt + d0);
                     }
                     simd<float, COLS> xv;
                     if constexpr (MODE == 0) {
@@ -4678,9 +4763,9 @@ struct HcWriteEsimd {
                             auto* rp16 = reinterpret_cast<uint16_t*>(a.R) + (size_t) row * Nt + d0;
                             simd<float, COLS> xc = min(max(xv, simd<float, COLS>(-65504.0f)), simd<float, COLS>(65504.0f));
                             simd<sycl::half, COLS> hf = xc;
-                            hc_store_u16<COLS>(rp16, hf.template bit_cast_view<uint16_t>());
+                            hc_store_u16_str<COLS>(rp16, hf.template bit_cast_view<uint16_t>());
                         } else {
-                            hc_store_f32<COLS>(a.R + (size_t) row * Nt + d0, xv);
+                            hc_store_f32_str<COLS>(a.R + (size_t) row * Nt + d0, xv);
                         }
                     }
                     vx[m] = xv;
@@ -4707,7 +4792,7 @@ struct HcWriteEsimd {
                 if (m < live) {
                     const int64_t row = (t0 + m) * HC + c;
                     hi[m] = bf16_rne_v<COLS>(vx[m] * ((float) rs_vec[m] * wn));
-                    hc_store_u16<COLS>(a.xn16 + (size_t) row * Nt + d0, hi[m]);
+                    hc_store_u16_wb<COLS>(a.xn16 + (size_t) row * Nt + d0, hi[m]);
                 } else {
                     hi[m] = 0;
                 }
