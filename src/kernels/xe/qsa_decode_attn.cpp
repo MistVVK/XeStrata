@@ -54,8 +54,11 @@ void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     constexpr bool kMqShape = (HD == 256 && (G == 12 || G == 8 || G == 6 || G == 4)) ||
                               (HD == 128 && (G == 16 || G == 10 || G == 8 || G == 6));
     const int kv_mode = kv_mode_of(pools);
+    // For sparse i4r selection (ids != nullptr, kv_mode == 5), queries in a speculative window pick mostly distinct
+    // blocks so ChunkMqDp4aKernel's is_shared check fails and degrades to 4x serial passes; keep parallel launch_chunk
+    // with no_split_sel=1 for sparse i4r.
     const bool use_mq_sel = kMqShape && ids != nullptr && rows.n == 0 && pools.tree_mask == nullptr &&
-                            window == 0 && ((n_q >= 4 && (kv_mode == 0 || kv_mode == 1)) || (n_q >= 2 && kv_mode == 5)) &&
+                            window == 0 && (n_q >= 4 && (kv_mode == 0 || kv_mode == 1)) &&
                             !qsa_xe::nv_mma_attn_ok(queue_for(stream));
     // Selected multi-query windows (n_q >= 2, cap >= 512) already saturate all CUs across (n_q, n_kv, chunks),
     // so splitting each KV head across multiple WGs only doubles KV DRAM traffic for compressed KV modes.

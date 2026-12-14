@@ -3101,8 +3101,7 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
             (ids == nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q > 1 && split == 1 && window >= 0);
         const bool allow_sel_mq =
             (!use_nv && ids != nullptr && row_pools.n == 0 && pools.tree_mask == nullptr &&
-             ((n_q >= 4 && (kv_mode == 0 || kv_mode == 1)) || (n_q >= 2 && kv_mode == 5)) && split == 1 &&
-             window == 0);
+             (n_q >= 4 && (kv_mode == 0 || kv_mode == 1)) && split == 1 && window == 0);
         if (allow_dense_mq || allow_sel_mq) {
             const bool use_nv_fast = use_nv && (kv_mode == 0 || kv_mode == 1);
             const bool use_dp4a_mq = !use_nv && (kv_mode == 0 || kv_mode == 1 || kv_mode == 5);

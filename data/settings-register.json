@@ -137,8 +137,8 @@
   },
   "ATTN_MERGE_PREFETCH": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:3189",
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:3239"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:3188",
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:3238"
    ]
   },
   "ATTN_TRAIN_FWD": {
@@ -2148,7 +2148,7 @@
    "reads": [
     "src/kernels/xe/dflash2.cpp:651",
     "src/kernels/xe/matrix_report.cpp:32",
-    "src/kernels/xe/qsa_decode_attn.cpp:378",
+    "src/kernels/xe/qsa_decode_attn.cpp:381",
     "src/kernels/xe/shead.cpp:50"
    ]
   },
@@ -2816,7 +2816,7 @@
   },
   "QSA_PERCELL": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:3215"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:3214"
    ]
   },
   "QSA_PLANES": {
@@ -2854,7 +2854,7 @@
   },
   "QSA_SPLIT": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn.cpp:65",
+    "src/kernels/xe/qsa_decode_attn.cpp:68",
     "src/kernels/xe/qsa_decode_attn_parts.hpp:2910"
    ]
   },
