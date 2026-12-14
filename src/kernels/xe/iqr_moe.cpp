@@ -15374,27 +15374,6 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
     const size_t xs_sorted_b = align256(static_cast<size_t>(n_slots) * x_ngrp * sizeof(float));
     const size_t dn_out_b = align256(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden) * elem_b);
     const size_t xq_raw_b = static_cast<size_t>(T) * static_cast<size_t>(hidden);
-    // Avoid pre-gathering activations when the ungathered [T, hidden] table fits in L2 (<= 24 MiB): pre-gathering
-    // expands it top_k-fold (e.g. 16.8 MiB -> 134 MiB at T=8192, K=8), paying an extra gather pass AND thrashing L2
-    // across all N-tiles of gate/up.
-    const bool pre_gather_gu = (T >= 8) && (xq_raw_b > size_t{24} * 1024u * 1024u) &&
-                               (xq_sorted_b + xs_sorted_b <= dn_out_b) &&
-                               ((reinterpret_cast<uintptr_t>(xq) & 15u) == 0u) && ((hidden & 15) == 0);
-    const int8_t* gu_xq = xq;
-    const float* gu_xs = xs;
-    if (pre_gather_gu) {
-        auto* xq_sorted = static_cast<int8_t*>(dn_out);
-        auto* xs_sorted = reinterpret_cast<float*>(static_cast<uint8_t*>(dn_out) + xq_sorted_b);
-        q.parallel_for(
-            sycl::nd_range<1>(static_cast<size_t>(n_slots) * MoeGatherActKernel::kWg, MoeGatherActKernel::kWg),
-            MoeGatherActKernel{xq, xs, sorted_slots, xq_sorted, xs_sorted, static_cast<uint32_t>(hidden),
-                               static_cast<uint32_t>(x_ngrp), static_cast<uint32_t>(top_k)});
-        gu_xq = xq_sorted;
-        gu_xs = xs_sorted;
-    }
-
-    MoeSortedRoute r_gu{sorted_slots, expert_off, n_slots, top_k, top_k, pre_gather_gu, false};
-    MoeSortedRoute r_dn{sorted_slots, expert_off, n_slots, top_k, top_k, true, false};
     // Prefill intermediates (gu_out and dn_out) always store BF16 to halve VRAM write/read bandwidth regardless of
     // whether external x/out/shared are FP32 or BF16. When all GU buckets qualify for the fused ESIMD SwiGLU+FWHT128
     // epilogue kernel, skip gu_out and MoeActHadQuantGroupKernel entirely and emit (h_q, h_s) directly.
@@ -15413,6 +15392,29 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
         can_fuse_moe_gu_act_esimd_2stage(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q, gu_w8_bytes)) {
         gu_w8_buf = acquire_moe_i8_scratch(q, stream, gu_w8_bytes);
     }
+    const bool gu_uses_esimd = use_gu_esimd_1stage || (gu_w8_buf != nullptr);
+    // Avoid pre-gathering activations when the ungathered [T, hidden] table fits in L2 (<= 24 MiB) or when GU runs on
+    // the ESIMD XMX kernel, which already issues contiguous 128B row block_loads per token directly from xq. Pre-gathering
+    // expands [T, hidden] top_k-fold (e.g. 64 MiB -> 512 MiB at T=32768, K=8), paying an extra gather pass AND thrashing
+    // L2 across all N-tiles of gate/up.
+    const bool pre_gather_gu = (T >= 8) && !gu_uses_esimd && (xq_raw_b > size_t{24} * 1024u * 1024u) &&
+                               (xq_sorted_b + xs_sorted_b <= dn_out_b) &&
+                               ((reinterpret_cast<uintptr_t>(xq) & 15u) == 0u) && ((hidden & 15) == 0);
+    const int8_t* gu_xq = xq;
+    const float* gu_xs = xs;
+    if (pre_gather_gu) {
+        auto* xq_sorted = static_cast<int8_t*>(dn_out);
+        auto* xs_sorted = reinterpret_cast<float*>(static_cast<uint8_t*>(dn_out) + xq_sorted_b);
+        q.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(n_slots) * MoeGatherActKernel::kWg, MoeGatherActKernel::kWg),
+            MoeGatherActKernel{xq, xs, sorted_slots, xq_sorted, xs_sorted, static_cast<uint32_t>(hidden),
+                               static_cast<uint32_t>(x_ngrp), static_cast<uint32_t>(top_k)});
+        gu_xq = xq_sorted;
+        gu_xs = xs_sorted;
+    }
+
+    MoeSortedRoute r_gu{sorted_slots, expert_off, n_slots, top_k, top_k, pre_gather_gu, false};
+    MoeSortedRoute r_dn{sorted_slots, expert_off, n_slots, top_k, top_k, true, false};
     if (use_gu_esimd_1stage) {
         for (int b = 0; b < n_gu; ++b) {
             launch_moe_gu_act_esimd_bucket(q, gu_buckets[b], gu_xq, gu_xs, r_gu, inter, fuse_act_rot, h_q, h_s,
