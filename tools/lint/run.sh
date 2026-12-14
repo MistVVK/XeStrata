@@ -10,14 +10,20 @@ cd "$(git rev-parse --show-toplevel)" || exit 2
 C=tools/lint
 BUILD=${XESTRATA_LINT_BUILD:-${STRATA_LINT_BUILD:-build/free}}
 full=false
+base=
 usage() {
-  echo 'Usage: tools/lint/run.sh [--full] [FILE...]
+  echo 'Usage: tools/lint/run.sh [--full] [--base REF | FILE...]
   Check the given paths or changes since HEAD (including new files, excluding deletions).
-  --full  Also run clang-tidy, cppcheck and mypy; require the selected tools.'
+  --base REF  Include commits since the merge base with REF, plus local changes.
+  --full      Also run clang-tidy, cppcheck and mypy; require the selected tools.'
 }
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --full) full=true ;;
+    --base)
+      [[ -z $base && -n ${2:-} && $2 != -* ]] || { usage >&2; exit 2; }
+      base=$(git merge-base HEAD "$2") || exit 2
+      shift ;;
     -h|--help) usage; exit 0 ;;
     -*) usage >&2; exit 2 ;;
     *) break ;;
@@ -25,10 +31,17 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+rules=()
 if [ $# -gt 0 ]; then
+  [ -z "$base" ] || { usage >&2; exit 2; }
   files=("$@")
 else
-  mapfile -t files < <( { git diff --name-only --diff-filter=d HEAD; git ls-files --others --exclude-standard; } | sort -u)
+  base=${base:-HEAD}
+  rules=(--base "$base")
+  # Check Git's status before reading its output: a failed diff is not an empty diff.
+  changed=$(git -c core.quotePath=false diff --name-only --diff-filter=d "$base" --) || exit 2
+  new=$(git -c core.quotePath=false ls-files --others --exclude-standard) || exit 2
+  mapfile -t files < <(printf '%s\n' "$changed" "$new" | sed '/^$/d' | sort -u)
 fi
 [ ${#files[@]} -gt 0 ] || { echo "nothing to lint"; exit 0; }
 all=("${files[@]}")
@@ -164,11 +177,7 @@ if [ ${#files[@]} -gt 0 ]; then
   echo "== upstream's name"
   python3 "$C/upstream_name.py" "${files[@]}" || status=1
   echo "== repository rules"
-  if [ $# -eq 0 ]; then
-    python3 "$C/repo_rules.py" --git-diff "${files[@]}" || status=1
-  else
-    python3 "$C/repo_rules.py" "${files[@]}" || status=1
-  fi
+  python3 "$C/repo_rules.py" "${rules[@]}" -- "${files[@]}" || status=1
   if [ ${#launcher_sync[@]} -gt 0 ]; then
     echo "== launcher i18n"
     python3 tools/launcher_i18n.py || status=1

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""tools/lint/repo_rules.py [--git-diff] [--include-probes] [FILE...] - executable repository invariants.
+"""tools/lint/repo_rules.py [--git-diff | --base REV] [--include-probes] [FILE...] - executable repository invariants.
 
 Enforces XeStrata's structural rules in tools/lint/run.sh:
   1. Engine CLI option parity: every option in src/program/generate.cpp is either shared with
@@ -178,7 +178,8 @@ def check_env_access(root: Path, files: list[str]) -> list[str]:
                     m_set = CPP_ENV_SET_RE.search(code)
                     if m_set and not (rel == "src/program/generate.cpp" and m_set.group(1) == "GPU_PCI"):
                         problems.append(
-                            f"{rel}:{idx}: pass option values via typed C++ APIs instead of setenv/_putenv_s on XESTRATA_*"
+                            f"{rel}:{idx}: pass option values via typed C++ APIs "
+                            "instead of setenv/_putenv_s on XESTRATA_*"
                         )
         elif rel.endswith(".py") and not _is_py_test(rel):
             text = p.read_text(encoding="utf-8", errors="replace")
@@ -445,12 +446,12 @@ def check_docs_parity(root: Path, files: list[str], diff_files: set[str] | None 
     return problems
 
 
-def git_changed_files(root: Path) -> set[str]:
+def git_changed_files(root: Path, base: str) -> set[str]:
     diff = subprocess.check_output(
-        ["git", "-C", str(root), "diff", "--name-only", "HEAD"], text=True
+        ["git", "-C", str(root), "-c", "core.quotePath=false", "diff", "--name-only", base, "--"], text=True
     ).splitlines()
     untracked = subprocess.check_output(
-        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"], text=True
+        ["git", "-C", str(root), "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"], text=True
     ).splitlines()
     return {f for f in (*diff, *untracked) if f}
 
@@ -458,18 +459,18 @@ def git_changed_files(root: Path) -> set[str]:
 def run_all(
     root: Path,
     target_files: list[str] | None = None,
-    git_diff_mode: bool = False,
+    base: str | None = None,
     include_probes: bool = False,
 ) -> list[str]:
     files = own_files(target_files if target_files is not None else tracked_files(root))
-    diff_set = git_changed_files(root) if git_diff_mode else None
+    diff_set = git_changed_files(root, base) if base else None
     problems: list[str] = []
     problems.extend(check_option_scope(root))
     problems.extend(check_env_access(root, files))
     problems.extend(check_hardware_independence(root, files))
     problems.extend(check_igc_gep(root, files, include_probes=include_probes))
     problems.extend(check_platform_and_cmake(root, files))
-    problems.extend(check_repo_hygiene(root, files, check_head_commit=git_diff_mode))
+    problems.extend(check_repo_hygiene(root, files, check_head_commit=bool(base)))
     problems.extend(check_docs_parity(root, files, diff_files=diff_set))
     return problems
 
@@ -477,14 +478,16 @@ def run_all(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
-    ap.add_argument("--git-diff", action="store_true", help="check HEAD diff bilingual pairing and commit message")
+    diff = ap.add_mutually_exclusive_group()
+    diff.add_argument("--git-diff", dest="base", action="store_const", const="HEAD", help="equivalent to --base HEAD")
+    diff.add_argument("--base", help="check bilingual pairing against this revision and the HEAD commit message")
     ap.add_argument("--include-probes", action="store_true", help="include *_probe.cpp in IGC GEP scan")
     ap.add_argument("files", nargs="*", help="specific repository-relative files to check (default: all tracked)")
     args = ap.parse_args(argv)
 
     root = args.root.resolve()
     targets = args.files if args.files else None
-    problems = run_all(root, target_files=targets, git_diff_mode=args.git_diff, include_probes=args.include_probes)
+    problems = run_all(root, target_files=targets, base=args.base, include_probes=args.include_probes)
     for p in problems:
         print(p)
     return 1 if problems else 0
