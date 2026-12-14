@@ -494,12 +494,12 @@
   },
   "DF2_GEMM_MMA": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:2287"
+    "src/kernels/xe/dflash2.cpp:2293"
    ]
   },
   "DF2_GEMM_PAIR16": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:2280"
+    "src/kernels/xe/dflash2.cpp:2286"
    ]
   },
   "DF2_HEAD": {

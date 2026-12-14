@@ -974,6 +974,12 @@ void df2_attention_impl(sycl::queue& qu, const float* q, const KV_T* kring, cons
         throw std::runtime_error("xestrata: XESTRATA_DF2_ATTN_256 must be auto, 0 or 1");
     }();
     const int forced = g_attn_variant != 0 ? (g_attn_variant == 2 ? 1 : -1) : env;
+    if (forced == 0 && df2_nv_attn_ok(qu)) {
+        df2_attention_nv<KvHeads, Gqa, Causal, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
+                                                     part, tag, epoch_ptr);
+        df2_attention_combine<8, KvHeads, Gqa>(qu, part, xq, xd);
+        return;
+    }
     const bool two =
         forced == 1 ||
         (forced == 0 && df2_attn_256_pays<KvHeads, Gqa, Causal, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos,
