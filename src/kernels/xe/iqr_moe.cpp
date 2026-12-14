@@ -3308,13 +3308,18 @@ inline void accum_direct_expert_mad(const sycl::sub_group& sg, const DevCtx& c, 
                               : eval_fold_scale_dyn(c, row0 + lr, kb);
                 ws_lane = fold_s * as_rw * rs_lane;
             }
+            RawUnit<B, true> cur[kVlanesPerLane];
 #pragma unroll
             for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                 const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                const RawUnit<B, true> raw = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
+                cur[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
+            }
+#pragma unroll
+            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
                 uint32_t cw[4][RawUnit<B, true>::NW];
                 uint32_t mw[4][RawUnit<B, true>::NW];
-                build_trellis_columns<B>(raw, cw);
+                build_trellis_columns<B>(cur[vl], cw);
                 build_trellis_mids<B>(cw, mw);
 
                 const size_t xoff = static_cast<size_t>(tok) * static_cast<size_t>(c.K) +
@@ -3810,13 +3815,18 @@ inline void accum_direct_expert_mad_pair(const sycl::sub_group& sg, const DevCtx
                 fold_lane = bf16_g128 ? dev_f32_from_bf16(s_bf16[(static_cast<size_t>(rt) * c.nkb + kb) * 16u + lr])
                                       : eval_fold_scale_dyn(c, row0 + lr, kb);
             }
+            RawUnit<B, true> cur[kVlanesPerLane];
 #pragma unroll
             for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                 const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                const RawUnit<B, true> raw = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
+                cur[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
+            }
+#pragma unroll
+            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
                 uint32_t cw[4][RawUnit<B, true>::NW];
                 uint32_t mw[4][RawUnit<B, true>::NW];
-                build_trellis_columns<B>(raw, cw);
+                build_trellis_columns<B>(cur[vl], cw);
                 build_trellis_mids<B>(cw, mw);
 
                 const size_t base_k = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
@@ -4261,56 +4271,44 @@ inline void accum_direct_expert_mad_quad(const sycl::sub_group& sg, const DevCtx
             fold_lane = bf16_g128 ? dev_f32_from_bf16(s_bf16[(static_cast<size_t>(rt) * c.nkb + kb) * 16u + lr])
                                   : eval_fold_scale_dyn(c, row0 + lr, kb);
         }
+        RawUnit<B, true> cur[kVlanesPerLane];
 #pragma unroll
         for (int vl = 0; vl < kVlanesPerLane; ++vl) {
             const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-            const RawUnit<B, true> raw = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
+            cur[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
+        }
+#pragma unroll
+        for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+            const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
             uint32_t cw[4][RawUnit<B, true>::NW];
             uint32_t mw[4][RawUnit<B, true>::NW];
-            build_trellis_columns<B>(raw, cw);
+            build_trellis_columns<B>(cur[vl], cw);
             build_trellis_mids<B>(cw, mw);
 
             const size_t base_k = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
-            const uint32_t xv0 =
-                *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + base_k);
-            const uint32_t xv1 =
-                *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok1) * static_cast<size_t>(c.K) + base_k);
-            const uint32_t xv2 =
-                *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok2) * static_cast<size_t>(c.K) + base_k);
-            const uint32_t xv3 =
-                has3 ? *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok3) * static_cast<size_t>(c.K) +
-                                                          base_k)
-                     : 0u;
-            const int xsum0 = xe::dp4a(static_cast<int>(xv0), 0x7E7E7E7E, 0);
-            const int xsum1 = xe::dp4a(static_cast<int>(xv1), 0x7E7E7E7E, 0);
-            const int xsum2 = xe::dp4a(static_cast<int>(xv2), 0x7E7E7E7E, 0);
-            const int xsum3 = xe::dp4a(static_cast<int>(xv3), 0x7E7E7E7E, 0);
-            uint32_t xs_rep0[4];
-            uint32_t xs_rep1[4];
-            uint32_t xs_rep2[4];
-            uint32_t xs_rep3[4];
-#pragma unroll
-            for (int e4 = 0; e4 < 4; ++e4) {
-                xs_rep0[e4] = splat_byte(xv0, static_cast<uint32_t>(e4));
-                xs_rep1[e4] = splat_byte(xv1, static_cast<uint32_t>(e4));
-                xs_rep2[e4] = splat_byte(xv2, static_cast<uint32_t>(e4));
-                xs_rep3[e4] = splat_byte(xv3, static_cast<uint32_t>(e4));
-            }
+            const int xv0 =
+                *reinterpret_cast<const int*>(xq + static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + base_k);
+            const int xv1 =
+                *reinterpret_cast<const int*>(xq + static_cast<size_t>(tok1) * static_cast<size_t>(c.K) + base_k);
+            const int xv2 =
+                *reinterpret_cast<const int*>(xq + static_cast<size_t>(tok2) * static_cast<size_t>(c.K) + base_k);
+            const int xv3 =
+                has3 ? *reinterpret_cast<const int*>(xq + static_cast<size_t>(tok3) * static_cast<size_t>(c.K) + base_k)
+                     : 0;
 #pragma unroll
             for (int q = 0; q < 16; ++q) {
                 const int r_loc = 15 - q;
-                int d0 = -xsum0;
-                int d1 = -xsum1;
-                int d2 = -xsum2;
-                int d3 = -xsum3;
+                uint32_t w[4];
 #pragma unroll
                 for (int e4 = 0; e4 < 4; ++e4) {
                     const int h = static_cast<int>(mad_hash24(trellis_state_fast<B>(cw, mw, q, e4, st_mask), a24, mb));
-                    d0 = xe::dp4a(h, static_cast<int>(xs_rep0[e4]), d0);
-                    d1 = xe::dp4a(h, static_cast<int>(xs_rep1[e4]), d1);
-                    d2 = xe::dp4a(h, static_cast<int>(xs_rep2[e4]), d2);
-                    d3 = xe::dp4a(h, static_cast<int>(xs_rep3[e4]), d3);
+                    w[e4] = static_cast<uint32_t>(xe::dp4a(h, 0x01010101, -126));
                 }
+                const int w4 = static_cast<int>(pack4_i8(w[0], w[1], w[2], w[3]));
+                const int d0 = xe::dp4a(w4, xv0, 0);
+                const int d1 = xe::dp4a(w4, xv1, 0);
+                const int d2 = xe::dp4a(w4, xv2, 0);
+                const int d3 = has3 ? xe::dp4a(w4, xv3, 0) : 0;
                 const float fold_r =
                     ROW_F32 ? 1.0f : sycl::select_from_group(sg, fold_lane, static_cast<uint32_t>(r_loc));
                 acc0[r_loc] = sycl::fma(static_cast<float>(d0), ROW_F32 ? ws0 : (fold_r * as0), acc0[r_loc]);
@@ -4357,31 +4355,15 @@ inline void accum_direct_expert_madg_quad(const sycl::sub_group& sg, const DevCt
             const MadgRawUnit<G, KBITS> raw =
                 fetch_madg_unit<G, KBITS>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
             const size_t base_k = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
-            const uint32_t xv0 =
-                *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + base_k);
-            const uint32_t xv1 =
-                *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok1) * static_cast<size_t>(c.K) + base_k);
-            const uint32_t xv2 =
-                *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok2) * static_cast<size_t>(c.K) + base_k);
-            const uint32_t xv3 =
-                has3 ? *reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(tok3) * static_cast<size_t>(c.K) +
-                                                          base_k)
-                     : 0u;
-            const int xsum0 = xe::dp4a(static_cast<int>(xv0), 0x7E7E7E7E, 0);
-            const int xsum1 = xe::dp4a(static_cast<int>(xv1), 0x7E7E7E7E, 0);
-            const int xsum2 = xe::dp4a(static_cast<int>(xv2), 0x7E7E7E7E, 0);
-            const int xsum3 = xe::dp4a(static_cast<int>(xv3), 0x7E7E7E7E, 0);
-            uint32_t xs_rep0[4];
-            uint32_t xs_rep1[4];
-            uint32_t xs_rep2[4];
-            uint32_t xs_rep3[4];
-#pragma unroll
-            for (int e4 = 0; e4 < 4; ++e4) {
-                xs_rep0[e4] = splat_byte(xv0, static_cast<uint32_t>(e4));
-                xs_rep1[e4] = splat_byte(xv1, static_cast<uint32_t>(e4));
-                xs_rep2[e4] = splat_byte(xv2, static_cast<uint32_t>(e4));
-                xs_rep3[e4] = splat_byte(xv3, static_cast<uint32_t>(e4));
-            }
+            const int xv0 =
+                *reinterpret_cast<const int*>(xq + static_cast<size_t>(tok0) * static_cast<size_t>(c.K) + base_k);
+            const int xv1 =
+                *reinterpret_cast<const int*>(xq + static_cast<size_t>(tok1) * static_cast<size_t>(c.K) + base_k);
+            const int xv2 =
+                *reinterpret_cast<const int*>(xq + static_cast<size_t>(tok2) * static_cast<size_t>(c.K) + base_k);
+            const int xv3 =
+                has3 ? *reinterpret_cast<const int*>(xq + static_cast<size_t>(tok3) * static_cast<size_t>(c.K) + base_k)
+                     : 0;
             uint32_t st[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
             for (int p = 0; p < kPrev; ++p) {
@@ -4405,18 +4387,17 @@ inline void accum_direct_expert_madg_quad(const sycl::sub_group& sg, const DevCt
                     const int r_loc = s * G + j;
                     const uint32_t aj = c.mad_a_g[j];
                     const uint32_t bj = c.mad_b_g[j];
-                    int d0 = -xsum0;
-                    int d1 = -xsum1;
-                    int d2 = -xsum2;
-                    int d3 = -xsum3;
+                    uint32_t w[4];
 #pragma unroll
                     for (int e4 = 0; e4 < 4; ++e4) {
                         const int h = static_cast<int>(mad_hash24(st[e4], aj, bj));
-                        d0 = xe::dp4a(h, static_cast<int>(xs_rep0[e4]), d0);
-                        d1 = xe::dp4a(h, static_cast<int>(xs_rep1[e4]), d1);
-                        d2 = xe::dp4a(h, static_cast<int>(xs_rep2[e4]), d2);
-                        d3 = xe::dp4a(h, static_cast<int>(xs_rep3[e4]), d3);
+                        w[e4] = static_cast<uint32_t>(xe::dp4a(h, 0x01010101, -126));
                     }
+                    const int w4 = static_cast<int>(pack4_i8(w[0], w[1], w[2], w[3]));
+                    const int d0 = xe::dp4a(w4, xv0, 0);
+                    const int d1 = xe::dp4a(w4, xv1, 0);
+                    const int d2 = xe::dp4a(w4, xv2, 0);
+                    const int d3 = has3 ? xe::dp4a(w4, xv3, 0) : 0;
                     const float fold_r =
                         ROW_F32 ? 1.0f : sycl::select_from_group(sg, fold_lane, static_cast<uint32_t>(r_loc));
                     acc0[r_loc] = sycl::fma(static_cast<float>(d0), ROW_F32 ? ws0 : (fold_r * as0), acc0[r_loc]);
@@ -13187,11 +13168,19 @@ void launch_moe_direct_multi_impl(const MoeExpertWeights* buckets, int n_b, cons
     };
     const bool is_hip = (q.get_device().get_backend() == sycl::backend::ext_oneapi_hip);
     const int kw_env = iqr_moe_direct_kw();
+    static const int w2_kw_env = [] {
+        const char* v = strata::env_get("MOE_W2_KW");
+        return v ? static_cast<int>(std::strtol(v, nullptr, 10)) : 0;
+    }();
     auto dispatch_kw = [&](auto sg_tag) {
+        if (tbl.nkb <= 4u && w2_kw_env == 1) return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
         if (kw_env == 1) return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
         if (kw_env == 2 && tbl.nkb >= 2u) return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
         if (kw_env == 4 && use_kw4) return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
         if constexpr (decltype(sg_tag)::value == 16) {
+            if (tbl.nkb <= 4u && groups >= 512u && w2_kw_env != 2) {
+                return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
+            }
             if (groups >= 512u && tbl.nkb >= 4u) {
                 return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
             }
@@ -13260,11 +13249,19 @@ void launch_moe_direct_multi_dedup_impl(const MoeExpertWeights* buckets, int n_b
     };
     const bool is_hip = (q.get_device().get_backend() == sycl::backend::ext_oneapi_hip);
     const int kw_env = iqr_moe_direct_kw();
+    static const int w2_kw_env = [] {
+        const char* v = strata::env_get("MOE_W2_KW");
+        return v ? static_cast<int>(std::strtol(v, nullptr, 10)) : 0;
+    }();
     auto dispatch_kw = [&](auto sg_tag) {
+        if (tbl.nkb <= 4u && w2_kw_env == 1) return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
         if (kw_env == 1) return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
         if (kw_env == 2 && tbl.nkb >= 2u) return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
         if (kw_env == 4 && use_kw4) return dispatch_fm(std::integral_constant<int, 4>{}, sg_tag);
         if constexpr (decltype(sg_tag)::value == 16) {
+            if (tbl.nkb <= 4u && groups >= 512u && w2_kw_env != 2) {
+                return dispatch_fm(std::integral_constant<int, 1>{}, sg_tag);
+            }
             if (groups >= 512u && tbl.nkb >= 4u) {
                 return dispatch_fm(std::integral_constant<int, 2>{}, sg_tag);
             }
