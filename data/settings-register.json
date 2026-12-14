@@ -2767,7 +2767,7 @@
   },
   "QSA_EAGER": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1529"
+    "src/kernels/xe/qsa_select.cpp:1593"
    ]
   },
   "QSA_GQA_PL": {
@@ -2789,8 +2789,8 @@
   },
   "QSA_L2_TILE": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3087",
-    "src/kernels/xe/qsa_select.cpp:3169"
+    "src/kernels/xe/qsa_select.cpp:3151",
+    "src/kernels/xe/qsa_select.cpp:3233"
    ]
   },
   "QSA_MERGE_FUSE": {
@@ -2837,14 +2837,14 @@
   },
   "QSA_SELECT_FAST": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3084",
-    "src/kernels/xe/qsa_select.cpp:3166",
-    "src/kernels/xe/qsa_select.cpp:3252"
+    "src/kernels/xe/qsa_select.cpp:3148",
+    "src/kernels/xe/qsa_select.cpp:3230",
+    "src/kernels/xe/qsa_select.cpp:3316"
    ]
   },
   "QSA_SEL_PROFILE": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3088"
+    "src/kernels/xe/qsa_select.cpp:3152"
    ]
   },
   "QSA_SKIP_IDENTITY": {
@@ -3066,18 +3066,18 @@
   },
   "SELECT_BF16": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:2775"
+    "src/kernels/xe/qsa_select.cpp:2839"
    ]
   },
   "SELECT_SIMT": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:2837",
-    "src/kernels/xe/qsa_select.cpp:2856"
+    "src/kernels/xe/qsa_select.cpp:2901",
+    "src/kernels/xe/qsa_select.cpp:2920"
    ]
   },
   "SELECT_WMMA": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:2859"
+    "src/kernels/xe/qsa_select.cpp:2923"
    ]
   },
   "SELF_MMAP_RECLAIM_CREDIT": {
@@ -3442,31 +3442,31 @@
   },
   "TOPK_MULTI": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:2988",
-    "src/kernels/xe/qsa_select.cpp:3232"
+    "src/kernels/xe/qsa_select.cpp:3052",
+    "src/kernels/xe/qsa_select.cpp:3296"
    ]
   },
   "TOPK_OLD": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:2982",
-    "src/kernels/xe/qsa_select.cpp:3086",
-    "src/kernels/xe/qsa_select.cpp:3168",
-    "src/kernels/xe/qsa_select.cpp:3234",
-    "src/kernels/xe/qsa_select.cpp:3254"
+    "src/kernels/xe/qsa_select.cpp:3046",
+    "src/kernels/xe/qsa_select.cpp:3150",
+    "src/kernels/xe/qsa_select.cpp:3232",
+    "src/kernels/xe/qsa_select.cpp:3298",
+    "src/kernels/xe/qsa_select.cpp:3318"
    ]
   },
   "TOPK_SAMPLE": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:2983",
-    "src/kernels/xe/qsa_select.cpp:3085",
-    "src/kernels/xe/qsa_select.cpp:3167",
-    "src/kernels/xe/qsa_select.cpp:3233",
-    "src/kernels/xe/qsa_select.cpp:3253"
+    "src/kernels/xe/qsa_select.cpp:3047",
+    "src/kernels/xe/qsa_select.cpp:3149",
+    "src/kernels/xe/qsa_select.cpp:3231",
+    "src/kernels/xe/qsa_select.cpp:3297",
+    "src/kernels/xe/qsa_select.cpp:3317"
    ]
   },
   "TOPK_SPLIT": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:2985"
+    "src/kernels/xe/qsa_select.cpp:3049"
    ]
   },
   "TOP_PROB_SPLIT": {

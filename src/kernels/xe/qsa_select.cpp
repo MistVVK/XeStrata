@@ -362,9 +362,29 @@ sycl::event launch_topk_slm(sycl::queue& q, const std::conditional_t<Bf16Sc, uin
                 const ScoreT* sc = scores + qi * max_blocks;
                 const int64_t nb = (n_bid + 1 <= MaxBlocks) ? (n_bid + 1) : MaxBlocks;
                 auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_kv - n_bid * BlockSize); };
-                for (int64_t b = t; b < nb; b += TK_SLM_T) {
-                    if constexpr (Bf16Sc) s_keys[b] = static_cast<uint16_t>(order_key_bf16(sc[b]));
-                    else s_keys[b] = order_key(sc[b]);
+                if constexpr (Bf16Sc) {
+                    if (((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u) && nb >= 8) {
+                        const int64_t nb_v8 = nb >> 3;
+                        for (int64_t v = t; v < nb_v8; v += TK_SLM_T) {
+                            const sycl::uint4 raw = *reinterpret_cast<const sycl::uint4*>(sc + v * 8);
+                            const int64_t b0 = v * 8;
+                            s_keys[b0 + 0] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.x() & 0xFFFFu)));
+                            s_keys[b0 + 1] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.x() >> 16)));
+                            s_keys[b0 + 2] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.y() & 0xFFFFu)));
+                            s_keys[b0 + 3] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.y() >> 16)));
+                            s_keys[b0 + 4] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.z() & 0xFFFFu)));
+                            s_keys[b0 + 5] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.z() >> 16)));
+                            s_keys[b0 + 6] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.w() & 0xFFFFu)));
+                            s_keys[b0 + 7] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.w() >> 16)));
+                        }
+                        for (int64_t b = (nb_v8 * 8) + t; b < nb; b += TK_SLM_T)
+                            s_keys[b] = static_cast<uint16_t>(order_key_bf16(sc[b]));
+                    } else {
+                        for (int64_t b = t; b < nb; b += TK_SLM_T)
+                            s_keys[b] = static_cast<uint16_t>(order_key_bf16(sc[b]));
+                    }
+                } else {
+                    for (int64_t b = t; b < nb; b += TK_SLM_T) s_keys[b] = order_key(sc[b]);
                 }
                 sycl::group_barrier(grp);
 
@@ -455,7 +475,9 @@ template <int BlockSize, bool Bf16Sc = false>
 sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, uint16_t, float>* scores,
                                const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap, int32_t* ids,
                                int32_t* fail) {
-    constexpr int kHistBanks = 4;
+    // 8 histogram banks for BF16 (32 KiB total SLM) halve SLM atomic contention on tied/zero ReLU scores;
+    // FP32 keeps 4 banks (36 KiB total SLM) to stay well within 48 KiB SLM across all GPU vendors.
+    constexpr int kHistBanks = Bf16Sc ? 8 : 4;
     constexpr int kShiftStart = Bf16Sc ? 8 : 24;
     constexpr int kSampleShiftEnd = Bf16Sc ? 0 : 16;
     using ScoreT = std::conditional_t<Bf16Sc, uint16_t, float>;
@@ -498,9 +520,38 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                     if (t == 0) fail[qi] = 1;
                     return;
                 }
-                for (int i = t; i < ns; i += TS_T) {
-                    const int64_t b = (int64_t) (i >> 3) * chunk_stride + (int64_t) (i & 7);
-                    s_key[i] = static_cast<KeyT>((b < nb && weight(b)) ? load_key(b) : 0u);
+                if constexpr (Bf16Sc) {
+                    if ((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u) {
+                        for (int c = t; c < int(n_chunks); c += TS_T) {
+                            const int64_t b0 = int64_t(c) * chunk_stride;
+                            if (b0 + 8 <= n_bid) {
+                                const sycl::uint4 raw = *reinterpret_cast<const sycl::uint4*>(sc + b0);
+                                s_key[c * 8 + 0] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.x() & 0xFFFFu)));
+                                s_key[c * 8 + 1] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.x() >> 16)));
+                                s_key[c * 8 + 2] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.y() & 0xFFFFu)));
+                                s_key[c * 8 + 3] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.y() >> 16)));
+                                s_key[c * 8 + 4] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.z() & 0xFFFFu)));
+                                s_key[c * 8 + 5] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.z() >> 16)));
+                                s_key[c * 8 + 6] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.w() & 0xFFFFu)));
+                                s_key[c * 8 + 7] = static_cast<uint16_t>(order_key_bf16(uint16_t(raw.w() >> 16)));
+                            } else {
+                                for (int j = 0; j < 8; ++j) {
+                                    const int64_t b = b0 + j;
+                                    s_key[c * 8 + j] = static_cast<KeyT>((b < nb && weight(b)) ? load_key(b) : 0u);
+                                }
+                            }
+                        }
+                    } else {
+                        for (int i = t; i < ns; i += TS_T) {
+                            const int64_t b = (int64_t) (i >> 3) * chunk_stride + (int64_t) (i & 7);
+                            s_key[i] = static_cast<KeyT>((b < nb && weight(b)) ? load_key(b) : 0u);
+                        }
+                    }
+                } else {
+                    for (int i = t; i < ns; i += TS_T) {
+                        const int64_t b = (int64_t) (i >> 3) * chunk_stride + (int64_t) (i & 7);
+                        s_key[i] = static_cast<KeyT>((b < nb && weight(b)) ? load_key(b) : 0u);
+                    }
                 }
                 const int64_t step_b = (int64_t) BlockSize * (int64_t) ts;
                 const int ks_want = (int) (2 * ((width + step_b - 1) / step_b) + 16);
@@ -539,67 +590,80 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                     sycl::group_barrier(grp);
                 }
                 const uint32_t lb = prefix;
-                if (t == 0) { s_meta[0] = 0; s_meta[1] = 0; }
-                sycl::group_barrier(grp);
                 const sycl::sub_group sg = it.get_sub_group();
                 const int lane = int(sg.get_local_linear_id());
                 int my_gt_cells = 0;
                 int my_eq_cells = 0;
+                int base = 0;
                 int64_t tail_start = 0;
+                // Work-group ordered single-pass filter: each iteration scans contiguous blocks in strict ascending
+                // thread order and compacts via group exclusive_scan, keeping s_idx[0..n-1] strictly sorted and
+                // eliminating the bitonic sort completely in the common tot_gt >= width path.
                 if constexpr (Bf16Sc) {
                     if (((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u) && n_bid >= 8) {
                         const int64_t nb_v8 = n_bid >> 3;
-                        const int64_t nb_v8_pad = ((nb_v8 + TS_T - 1) / TS_T) * TS_T;
-                        for (int64_t v = t; v < nb_v8_pad; v += TS_T) {
-                            uint32_t gt_mask = 0u;
-                            uint32_t k8[8];
-                            if (v < nb_v8) {
-                                const sycl::uint4 raw = *reinterpret_cast<const sycl::uint4*>(sc + v * 8);
-                                const uint32_t w0 = raw.x(), w1 = raw.y(), w2 = raw.z(), w3 = raw.w();
-                                const uint16_t h8[8] = {
-                                    uint16_t(w0 & 0xFFFFu), uint16_t(w0 >> 16),
-                                    uint16_t(w1 & 0xFFFFu), uint16_t(w1 >> 16),
-                                    uint16_t(w2 & 0xFFFFu), uint16_t(w2 >> 16),
-                                    uint16_t(w3 & 0xFFFFu), uint16_t(w3 >> 16),
-                                };
-                                int eq_c = 0;
+                        constexpr int kUnroll = 2;
+                        constexpr int64_t kStep = int64_t(TS_T) * kUnroll;
+                        for (int64_t v0 = 0; v0 < nb_v8; v0 += kStep) {
+                            uint32_t gt_mask[kUnroll];
+                            uint32_t k8[kUnroll][8];
+                            int my_cnt = 0;
 #pragma unroll
-                                for (int j = 0; j < 8; ++j) {
-                                    const uint32_t kj = order_key_bf16(h8[j]);
-                                    k8[j] = kj;
-                                    if (kj > lb) gt_mask |= (1u << j);
-                                    else if (kj == lb) ++eq_c;
-                                }
-                                my_eq_cells += eq_c * BlockSize;
-                            }
-                            if (sycl::any_of_group(sg, gt_mask != 0u)) {
-                                const int my_cnt = sycl::popcount(gt_mask);
-                                const int sg_cnt = sycl::reduce_over_group(sg, my_cnt, sycl::plus<int>());
-                                const int sg_off = sycl::exclusive_scan_over_group(sg, my_cnt, sycl::plus<int>());
-                                int sg_base = 0;
-                                if (lane == 0) sg_base = local_atomic(s_meta[0]).fetch_add(sg_cnt);
-                                sg_base = sycl::group_broadcast(sg, sg_base, 0);
-                                if (gt_mask != 0u) {
-                                    int pos = sg_base + sg_off;
-                                    const int64_t b0 = v * 8;
-                                    my_gt_cells += my_cnt * BlockSize;
+                            for (int u = 0; u < kUnroll; ++u) {
+                                const int64_t v = v0 + int64_t(t) * kUnroll + u;
+                                uint32_t gm = 0u;
+                                if (v < nb_v8) {
+                                    const sycl::uint4 raw = *reinterpret_cast<const sycl::uint4*>(sc + v * 8);
+                                    const uint32_t w0 = raw.x(), w1 = raw.y(), w2 = raw.z(), w3 = raw.w();
+                                    const uint16_t h8[8] = {
+                                        uint16_t(w0 & 0xFFFFu), uint16_t(w0 >> 16),
+                                        uint16_t(w1 & 0xFFFFu), uint16_t(w1 >> 16),
+                                        uint16_t(w2 & 0xFFFFu), uint16_t(w2 >> 16),
+                                        uint16_t(w3 & 0xFFFFu), uint16_t(w3 >> 16),
+                                    };
+                                    int eq_c = 0;
 #pragma unroll
                                     for (int j = 0; j < 8; ++j) {
-                                        if (gt_mask & (1u << j)) {
-                                            if (pos < TS_CAP) { s_key[pos] = static_cast<KeyT>(k8[j]); s_idx[pos] = int32_t(b0 + j); }
-                                            ++pos;
+                                        const uint32_t kj = order_key_bf16(h8[j]);
+                                        k8[u][j] = kj;
+                                        if (kj > lb) gm |= (1u << j);
+                                        else if (kj == lb) ++eq_c;
+                                    }
+                                    my_eq_cells += eq_c * BlockSize;
+                                }
+                                gt_mask[u] = gm;
+                                my_cnt += sycl::popcount(gm);
+                            }
+                            const int off = sycl::exclusive_scan_over_group(grp, my_cnt, sycl::plus<int>());
+                            const int step_tot = sycl::group_broadcast(grp, off + my_cnt, TS_T - 1);
+                            if (my_cnt > 0) {
+                                int pos = base + off;
+                                my_gt_cells += my_cnt * BlockSize;
+#pragma unroll
+                                for (int u = 0; u < kUnroll; ++u) {
+                                    const uint32_t gm = gt_mask[u];
+                                    if (gm != 0u) {
+                                        const int64_t b0 = (v0 + int64_t(t) * kUnroll + u) * 8;
+#pragma unroll
+                                        for (int j = 0; j < 8; ++j) {
+                                            if (gm & (1u << j)) {
+                                                if (pos < TS_CAP) {
+                                                    s_key[pos] = static_cast<KeyT>(k8[u][j]);
+                                                    s_idx[pos] = int32_t(b0 + j);
+                                                }
+                                                ++pos;
+                                            }
                                         }
                                     }
                                 }
                             }
+                            base += step_tot;
                         }
                         tail_start = nb_v8 * 8;
                     }
                 }
-                const int64_t rem_nb = nb - tail_start;
-                const int64_t nb_pad = ((rem_nb + TS_T - 1) / TS_T) * TS_T;
-                for (int64_t off = t; off < nb_pad; off += TS_T) {
-                    const int64_t b = tail_start + off;
+                for (int64_t b0 = tail_start; b0 < nb; b0 += TS_T) {
+                    const int64_t b = b0 + t;
                     int w = 0;
                     uint32_t k = 0u;
                     bool gt = false;
@@ -611,27 +675,23 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                             if (k == lb) my_eq_cells += w;
                         }
                     }
-                    if (sycl::any_of_group(sg, gt)) {
-                        const int p_int = gt ? 1 : 0;
-                        const int sg_cnt = sycl::reduce_over_group(sg, p_int, sycl::plus<int>());
-                        const int sg_off = sycl::exclusive_scan_over_group(sg, p_int, sycl::plus<int>());
-                        int sg_base = 0;
-                        if (lane == 0) sg_base = local_atomic(s_meta[0]).fetch_add(sg_cnt);
-                        sg_base = sycl::group_broadcast(sg, sg_base, 0);
-                        if (gt) {
-                            const int pos = sg_base + sg_off;
-                            if (pos < TS_CAP) { s_key[pos] = static_cast<KeyT>(k); s_idx[pos] = int32_t(b); }
-                            my_gt_cells += w;
+                    const int my_cnt = gt ? 1 : 0;
+                    const int off = sycl::exclusive_scan_over_group(grp, my_cnt, sycl::plus<int>());
+                    const int step_tot = sycl::group_broadcast(grp, off + my_cnt, TS_T - 1);
+                    if (gt) {
+                        const int pos = base + off;
+                        if (pos < TS_CAP) {
+                            s_key[pos] = static_cast<KeyT>(k);
+                            s_idx[pos] = int32_t(b);
                         }
+                        my_gt_cells += w;
                     }
+                    base += step_tot;
                 }
-                const int gt_cells = sycl::reduce_over_group(grp, my_gt_cells, sycl::plus<int>());
-                const int eq_cells = sycl::reduce_over_group(grp, my_eq_cells, sycl::plus<int>());
-                if (t == 0) { s_meta[1] = gt_cells; s_meta[2] = eq_cells; }
                 sycl::group_barrier(grp);
-                int n = s_meta[0];
-                const int tot_gt = s_meta[1];
-                const int tot_eq = s_meta[2];
+                const int tot_gt = sycl::reduce_over_group(grp, my_gt_cells, sycl::plus<int>());
+                const int tot_eq = sycl::reduce_over_group(grp, my_eq_cells, sycl::plus<int>());
+                int n = base;
                 if (n > TS_CAP || tot_gt + tot_eq < width) {
                     if (t == 0) fail[qi] = 1;
                     return;
@@ -639,9 +699,11 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                 if (t == 0) fail[qi] = 0;
                 uint32_t thr = 0;
                 int eq_budget = 0;
+                bool need_sort = false;
                 if (tot_gt < width) {
                     // Exact tie-overflow immunity (e.g. lb == 0.0f ReLU ties): true threshold is lb, so collect only the
                     // lowest-index blocks with k == lb until eq_budget is met, avoiding TS_CAP overflow and TopkWide.
+                    need_sort = true;
                     thr = lb;
                     eq_budget = int(width - tot_gt);
                     int need_cells = eq_budget;
@@ -706,84 +768,69 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                     thr = prefix;
                     eq_budget = int(width - above);
                 }
-                // Compact candidates to only blocks with k >= thr BEFORE bitonic sorting: cuts n2 from up to 4096
-                // down to typically 512 (10x-14x fewer bitonic barriers/swaps) with bit-identical sorted IDs.
                 constexpr int PER = TS_CAP / TS_T;
-                uint32_t rk[PER];
-                int32_t ri[PER];
-                int my_pass = 0;
+                int nc = n;
+                if (need_sort) {
+                    // Rare tie-overflow path (tot_gt < width): appended k==lb blocks must be merged in ascending s_idx
+                    // order with the already-ascending k>lb blocks via hybrid warp-bitonic sort.
+                    uint32_t rk[PER];
+                    int32_t ri[PER];
+                    int my_pass = 0;
 #pragma unroll
-                for (int r = 0; r < PER; ++r) {
-                    const int i = t * PER + r;
-                    if (i < n) {
-                        const uint32_t kv = static_cast<uint32_t>(s_key[i]);
-                        const int32_t iv = s_idx[i];
-                        rk[r] = kv;
-                        ri[r] = iv;
-                        if (kv >= thr) ++my_pass;
-                    } else {
-                        rk[r] = 0u;
-                        ri[r] = 0x7fffffff;
-                    }
-                }
-                int pass_base = sycl::exclusive_scan_over_group(grp, my_pass, sycl::plus<int>());
-                if (t == TS_T - 1) s_meta[0] = pass_base + my_pass;
-                sycl::group_barrier(grp);
-#pragma unroll
-                for (int r = 0; r < PER; ++r) {
-                    const int i = t * PER + r;
-                    if (i < n && rk[r] >= thr) {
-                        s_key[pass_base] = static_cast<KeyT>(rk[r]);
-                        s_idx[pass_base] = ri[r];
-                        ++pass_base;
-                    }
-                }
-                sycl::group_barrier(grp);
-                const int nc = s_meta[0];
-                int n2 = 1;
-                while (n2 < nc) n2 <<= 1;
-                if (n2 <= TS_T) {
-                    if (n2 < WARP) n2 = WARP;
-                    int my_idx = (t < nc) ? s_idx[t] : 0x7fffffff;
-                    uint32_t my_key = (t < nc) ? static_cast<uint32_t>(s_key[t]) : 0u;
-                    auto warp_bitonic = [&](int kk_cur, int j_start) {
-                        for (int j = j_start; j > 0; j >>= 1) {
-                            const int p_idx = strata_shfl_xor(sg, my_idx, j);
-                            const uint32_t p_key = strata_shfl_xor(sg, my_key, j);
-                            const bool hi = (lane & j) != 0;
-                            const bool up = ((t & kk_cur) == 0);
-                            if (my_idx != p_idx && ((my_idx > p_idx) == (up ^ hi))) {
-                                my_idx = p_idx;
-                                my_key = p_key;
-                            }
+                    for (int r = 0; r < PER; ++r) {
+                        const int i = t * PER + r;
+                        if (i < n) {
+                            const uint32_t kv = static_cast<uint32_t>(s_key[i]);
+                            const int32_t iv = s_idx[i];
+                            rk[r] = kv;
+                            ri[r] = iv;
+                            if (kv >= thr) ++my_pass;
+                        } else {
+                            rk[r] = 0u;
+                            ri[r] = 0x7fffffff;
                         }
-                    };
-                    for (int kk = 2; kk <= WARP && kk <= n2; kk <<= 1) warp_bitonic(kk, kk >> 1);
-                    for (int kk = WARP << 1; kk <= n2; kk <<= 1) {
-                        if (t < n2) { s_idx[t] = my_idx; s_key[t] = static_cast<KeyT>(my_key); }
-                        sycl::group_barrier(grp);
-                        for (int j = kk >> 1; j >= WARP; j >>= 1) {
-                            const int p = t ^ j;
-                            if (t < n2 && p > t) {
-                                const bool up = (t & kk) == 0;
-                                const int a = s_idx[t], b = s_idx[p];
-                                if ((a > b) == up) {
-                                    s_idx[t] = b; s_idx[p] = a;
-                                    const KeyT ka = s_key[t]; s_key[t] = s_key[p]; s_key[p] = ka;
-                                }
-                            }
-                            sycl::group_barrier(grp);
-                        }
-                        if (t < n2) { my_idx = s_idx[t]; my_key = static_cast<uint32_t>(s_key[t]); }
-                        warp_bitonic(kk, WARP >> 1);
                     }
-                    if (t < n2) { s_idx[t] = my_idx; s_key[t] = static_cast<KeyT>(my_key); }
+                    int pass_base = sycl::exclusive_scan_over_group(grp, my_pass, sycl::plus<int>());
+                    if (t == TS_T - 1) s_meta[0] = pass_base + my_pass;
                     sycl::group_barrier(grp);
-                } else {
+#pragma unroll
+                    for (int r = 0; r < PER; ++r) {
+                        const int i = t * PER + r;
+                        if (i < n && rk[r] >= thr) {
+                            s_key[pass_base] = static_cast<KeyT>(rk[r]);
+                            s_idx[pass_base] = ri[r];
+                            ++pass_base;
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                    nc = s_meta[0];
+                    int n2 = 1;
+                    while (n2 < nc) n2 <<= 1;
+                    if (n2 < WARP) n2 = WARP;
                     for (int i = nc + t; i < n2; i += TS_T) { s_idx[i] = 0x7fffffff; s_key[i] = static_cast<KeyT>(0u); }
                     sycl::group_barrier(grp);
-                    for (int kk = 2; kk <= n2; kk <<= 1) {
-                        for (int j = kk >> 1; j > 0; j >>= 1) {
+                    for (int b0 = 0; b0 < n2; b0 += TS_T) {
+                        const int idx = b0 + t;
+                        int my_idx = s_idx[idx];
+                        uint32_t my_key = static_cast<uint32_t>(s_key[idx]);
+                        for (int kk = 2; kk <= WARP; kk <<= 1) {
+                            for (int j = kk >> 1; j > 0; j >>= 1) {
+                                const int p_idx = strata_shfl_xor(sg, my_idx, j);
+                                const uint32_t p_key = strata_shfl_xor(sg, my_key, j);
+                                const bool hi = (lane & j) != 0;
+                                const bool up = ((idx & kk) == 0);
+                                if (my_idx != p_idx && ((my_idx > p_idx) == (up ^ hi))) {
+                                    my_idx = p_idx;
+                                    my_key = p_key;
+                                }
+                            }
+                        }
+                        s_idx[idx] = my_idx;
+                        s_key[idx] = static_cast<KeyT>(my_key);
+                    }
+                    sycl::group_barrier(grp);
+                    for (int kk = WARP << 1; kk <= n2; kk <<= 1) {
+                        for (int j = kk >> 1; j >= WARP; j >>= 1) {
                             for (int i = t; i < n2; i += TS_T) {
                                 const int p = i ^ j;
                                 if (p > i) {
@@ -797,6 +844,24 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                             }
                             sycl::group_barrier(grp);
                         }
+                        for (int b0 = 0; b0 < n2; b0 += TS_T) {
+                            const int idx = b0 + t;
+                            int my_idx = s_idx[idx];
+                            uint32_t my_key = static_cast<uint32_t>(s_key[idx]);
+                            for (int j = WARP >> 1; j > 0; j >>= 1) {
+                                const int p_idx = strata_shfl_xor(sg, my_idx, j);
+                                const uint32_t p_key = strata_shfl_xor(sg, my_key, j);
+                                const bool hi = (lane & j) != 0;
+                                const bool up = ((idx & kk) == 0);
+                                if (my_idx != p_idx && ((my_idx > p_idx) == (up ^ hi))) {
+                                    my_idx = p_idx;
+                                    my_key = p_key;
+                                }
+                            }
+                            s_idx[idx] = my_idx;
+                            s_key[idx] = static_cast<KeyT>(my_key);
+                        }
+                        sycl::group_barrier(grp);
                     }
                 }
                 if (nc <= TS_T) {
@@ -814,11 +879,12 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                         for (int c = 0; c < sel0; ++c) out[pos0 + c] = int32_t(b * BlockSize + c);
                     }
                 } else {
+                    const int per_n = (nc + TS_T - 1) / TS_T;
+                    const int i0 = t * per_n;
                     int eqc[PER], gtc[PER];
                     int my_eq = 0;
-#pragma unroll
-                    for (int r = 0; r < PER; ++r) {
-                        const int i = t * PER + r;
+                    for (int r = 0; r < per_n; ++r) {
+                        const int i = i0 + r;
                         const int w = i < nc ? weight(s_idx[i]) : 0;
                         const uint32_t k = static_cast<uint32_t>(s_key[i < nc ? i : 0]);
                         gtc[r] = (i < nc && k > thr) ? w : 0;
@@ -827,8 +893,7 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                     }
                     int eq_before = sycl::exclusive_scan_over_group(grp, my_eq, sycl::plus<int>());
                     int sel[PER], my_sel = 0;
-#pragma unroll
-                    for (int r = 0; r < PER; ++r) {
+                    for (int r = 0; r < per_n; ++r) {
                         const int left = eq_budget - eq_before;
                         const int take = left < 0 ? 0 : (left > eqc[r] ? eqc[r] : left);
                         sel[r] = gtc[r] + take;
@@ -836,9 +901,8 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                         eq_before += eqc[r];
                     }
                     int pos = sycl::exclusive_scan_over_group(grp, my_sel, sycl::plus<int>());
-#pragma unroll
-                    for (int r = 0; r < PER; ++r) {
-                        const int i = t * PER + r;
+                    for (int r = 0; r < per_n; ++r) {
+                        const int i = i0 + r;
                         if (sel[r] > 0) {
                             const int64_t b = s_idx[i];
                             for (int c = 0; c < sel[r]; ++c) out[pos + c] = int32_t(b * BlockSize + c);
