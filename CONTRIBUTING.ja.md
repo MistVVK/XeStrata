@@ -91,7 +91,9 @@ XeStrata に入る変更は、この追加の許可を含めた条件で入り�
 - 動かした GPU と CPU
 - 確かめていないことには `unverified`
 
-コミットの前に `tools/lint/run.sh` を通し、変更が関わる既存のテストを動かしてください（[AGENTS.md](AGENTS.md)）。
+手元でコミットする前は `tools/lint/run.sh` を通してください。プルリクエストやマージの前は、
+`tools/lint/run.sh --full --base dev`（`dev` は取り込み先のブランチに置き換えます）を通し、
+[AGENTS.md](AGENTS.md) にあるビルドとテストを済ませてください。
 
 ## 報告の仕方
 

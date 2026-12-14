@@ -94,7 +94,9 @@ A pull request says:
 - on which GPUs and CPUs it ran;
 - what was not checked, marked `unverified`.
 
-Before committing, run `tools/lint/run.sh` and the existing tests the change can affect ([AGENTS.md](AGENTS.md)).
+Before a local commit, run `tools/lint/run.sh`. Before a pull request or merge, run
+`tools/lint/run.sh --full --base dev` (replace `dev` with the target branch) and complete the builds and tests in
+[AGENTS.md](AGENTS.md).
 
 ## Reports
 
