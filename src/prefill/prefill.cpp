@@ -1237,28 +1237,64 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
         (pools.i4r_bits == 4 || pools.i4r_bits == 6) && shapes.head_dim == 256 && i4r_phys_pages > 0 && n >= 256) {
         const int64_t n_rows = i4r_phys_pages * shapes.n_head_kv * shapes.page_size;
         const auto up256 = [](uint64_t v) noexcept -> uint64_t { return (v + 255ull) & ~255ull; };
-        const uint64_t q_bytes = up256(static_cast<uint64_t>(n_rows) * 256ull);
-        const uint64_t s_bytes = up256(static_cast<uint64_t>(n_rows) * 4ull * sizeof(uint16_t));
-        const uint64_t need = 2ull * q_bytes + 2ull * s_bytes;
-        if (need <= (320ull << 20)) {
-            const auto grant = core::PrefillVramBudget::for_stream(stream).acquire(
-                core::BudgetSlot::AuxPromptAttn, need, need, 256u, stream);
-            if (grant.ok() && grant.bytes >= need) {
-                auto* base = static_cast<uint8_t*>(grant.ptr);
-                auto* k_q = reinterpret_cast<int8_t*>(base);
-                auto* v_q = reinterpret_cast<int8_t*>(base + q_bytes);
-                auto* k_sc = reinterpret_cast<uint16_t*>(base + 2ull * q_bytes);
-                auto* v_sc = reinterpret_cast<uint16_t*>(base + 2ull * q_bytes + s_bytes);
-                strata::kernels::kv_i4r_unpack_int8(pools.k_i4r, pools.v_i4r, pools.i4r_bits, n_rows, 256, k_q, v_q,
-                                                    k_sc, v_sc, stream);
-                run_pools.k_i4r = nullptr;
-                run_pools.v_i4r = nullptr;
-                run_pools.i4r_bits = 0;
-                run_pools.k_q = k_q;
-                run_pools.v_q = v_q;
-                run_pools.k_scale = k_sc;
-                run_pools.v_scale = v_sc;
-                run_pools.kv_1plane = true;
+        const bool gqa_union_shape =
+            (shapes.n_head == 4 * shapes.n_head_kv || shapes.n_head == 6 * shapes.n_head_kv ||
+             shapes.n_head == 8 * shapes.n_head_kv) &&
+            (shapes.page_size >= 4) && ((shapes.page_size & 3) == 0);
+        bool repacked_s4 = false;
+        if (pools.i4r_bits == 4 && (n_rows & 3) == 0 && gqa_union_shape &&
+            strata::kernels::qsa_s4_dpas_available(stream)) {
+            const uint64_t q_bytes = up256(static_cast<uint64_t>(n_rows) * 128ull);
+            const uint64_t s_bytes = up256(static_cast<uint64_t>(n_rows) * sizeof(uint16_t));
+            const uint64_t need = 2ull * q_bytes + 2ull * s_bytes;
+            if (need <= (320ull << 20)) {
+                const auto grant = core::PrefillVramBudget::for_stream(stream).acquire(
+                    core::BudgetSlot::AuxPromptAttn, need, need, 256u, stream);
+                if (grant.ok() && grant.bytes >= need) {
+                    auto* base = static_cast<uint8_t*>(grant.ptr);
+                    auto* k_s4 = base;
+                    auto* v_s4 = reinterpret_cast<uint16_t*>(base + q_bytes);
+                    auto* k_sc = reinterpret_cast<uint16_t*>(base + 2ull * q_bytes);
+                    auto* v_sc = reinterpret_cast<uint16_t*>(base + 2ull * q_bytes + s_bytes);
+                    strata::kernels::kv_i4r_repack_s4(pools.k_i4r, pools.v_i4r, n_rows, 256, k_s4, v_s4, k_sc, v_sc,
+                                                      stream);
+                    run_pools.k_i4r = nullptr;
+                    run_pools.v_i4r = nullptr;
+                    run_pools.i4r_bits = 0;
+                    run_pools.k_q = reinterpret_cast<const int8_t*>(k_s4);
+                    run_pools.v_q = reinterpret_cast<const int8_t*>(v_s4);
+                    run_pools.k_scale = k_sc;
+                    run_pools.v_scale = v_sc;
+                    run_pools.kv_1plane = true;
+                    run_pools.kv_s4 = true;
+                    repacked_s4 = true;
+                }
+            }
+        }
+        if (!repacked_s4) {
+            const uint64_t q_bytes = up256(static_cast<uint64_t>(n_rows) * 256ull);
+            const uint64_t s_bytes = up256(static_cast<uint64_t>(n_rows) * 4ull * sizeof(uint16_t));
+            const uint64_t need = 2ull * q_bytes + 2ull * s_bytes;
+            if (need <= (320ull << 20)) {
+                const auto grant = core::PrefillVramBudget::for_stream(stream).acquire(
+                    core::BudgetSlot::AuxPromptAttn, need, need, 256u, stream);
+                if (grant.ok() && grant.bytes >= need) {
+                    auto* base = static_cast<uint8_t*>(grant.ptr);
+                    auto* k_q = reinterpret_cast<int8_t*>(base);
+                    auto* v_q = reinterpret_cast<int8_t*>(base + q_bytes);
+                    auto* k_sc = reinterpret_cast<uint16_t*>(base + 2ull * q_bytes);
+                    auto* v_sc = reinterpret_cast<uint16_t*>(base + 2ull * q_bytes + s_bytes);
+                    strata::kernels::kv_i4r_unpack_int8(pools.k_i4r, pools.v_i4r, pools.i4r_bits, n_rows, 256, k_q, v_q,
+                                                        k_sc, v_sc, stream);
+                    run_pools.k_i4r = nullptr;
+                    run_pools.v_i4r = nullptr;
+                    run_pools.i4r_bits = 0;
+                    run_pools.k_q = k_q;
+                    run_pools.v_q = v_q;
+                    run_pools.k_scale = k_sc;
+                    run_pools.v_scale = v_sc;
+                    run_pools.kv_1plane = true;
+                }
             }
         }
     }

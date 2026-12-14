@@ -5274,6 +5274,7 @@ bool esimd_gqa_union(sycl::queue& queue, const float* q, const QsaAttnPools& poo
     const int64_t min_q = dkind == 8 ? 8 : MIN_Q_I8;
     if (!on || !esimd_on || dkind == 0 || n_q < min_q || scratch == nullptr) return false;
     if (pools.k_i4r == nullptr && (pools.k_q == nullptr || pools.v_q4 != nullptr)) return false;
+    if (pools.kv_s4 && dkind != 16) return false;
     // Keep ucap 4-byte aligned (so umasks[gq * ucap] always hits the vectorized 32-byte block_load in
     // EsimdGqaUnionAttn) with +16 cells of headroom for 4-block alignment padding when page_size % 4 == 0.
     const bool pad4 = (QG == 2) && (ps >= 4) && ((ps & 3) == 0);
@@ -5550,7 +5551,7 @@ bool batch_gqa_xmx(const float* q, const QsaAttnPools& pools, const int32_t* ids
     if (!has_xmx16) return false;
     // Single-query 8-row XMX regressed i6r on B70 (13.97 s vs 10.34 s scalar at 32K); keep i4r/i6r on the scalar
     // fallback when ESIMD union is unavailable, while keeping XMX single-query for FP16/Q4_0/INT8 (FP16: 8.20 s).
-    if (pools.k_i4r != nullptr) return false;
+    if (pools.k_i4r != nullptr || pools.kv_s4) return false;
     return batch_xmx_single<GH>(q, pools, ids, steps, cap, s, attn, n_q, stream);
 }
 
@@ -5806,6 +5807,13 @@ bool flash_attn_tuned(const FlashAttnArgs& a, void* stream) {
         cache.flush();
     }
     return flash_attn(a, stream, nsg);
+}
+
+bool qsa_s4_dpas_available(void* stream) {
+    static const bool on = strata::env_auto("KV_I4R_S4_DPAS") != 0;
+    if (!on) return false;
+    auto& queue = core::Runtime::get().stream(stream);
+    return xe::s4_dpas16(queue);
 }
 
 bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,

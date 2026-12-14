@@ -665,6 +665,46 @@ void kv_i4r_unpack_int8(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, in
     finish(stream, e, "kv_i4r_unpack_int8");
 }
 
+void kv_i4r_repack_s4(const uint8_t* k_i4r, const uint8_t* v_i4r, int64_t n_rows, int head_dim, uint8_t* k_s4,
+                      uint16_t* v_s4_blk4, uint16_t* k_scale, uint16_t* v_scale, void* stream) {
+    if (n_rows <= 0) return;
+    if (head_dim != 256 || (n_rows & 3) != 0 || !k_i4r || !v_i4r || !k_s4 || !v_s4_blk4 || !k_scale || !v_scale)
+        throw core::DeviceError("kv_i4r_repack_s4: invalid arguments");
+    constexpr int RB = 132;  // 128 B codes + 4 B scale (FP16 in bytes 128..129)
+    constexpr int WG = 128;  // 1 thread per byte (2 dims) of a 4-row block
+    const int64_t n_blk4 = n_rows / 4;
+    sycl::queue& q = queue_for(stream);
+    const sycl::event e = q.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(n_blk4) * WG, WG), [=](sycl::nd_item<1> it) {
+            const int64_t b = static_cast<int64_t>(it.get_group(0));
+            const int lane = static_cast<int>(it.get_local_id(0));  // 0..127 (dims 2*lane, 2*lane+1)
+            const int64_t r0 = b * 4;
+            // K: copy raw s4 code bytes verbatim into 128-byte-aligned rows (raw i4r nibbles are exact two's-complement s4)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t* ks = k_i4r + static_cast<size_t>(r0 + j) * RB;
+                k_s4[static_cast<size_t>(r0 + j) * 128u + static_cast<size_t>(lane)] = ks[lane];
+            }
+            // V: transpose 4 rows' s4 nibbles into 4-cell VNNI uint16 per dim: n0 | (n1<<4) | (n2<<8) | (n3<<12)
+            const uint32_t vb0 = v_i4r[static_cast<size_t>(r0 + 0) * RB + static_cast<size_t>(lane)];
+            const uint32_t vb1 = v_i4r[static_cast<size_t>(r0 + 1) * RB + static_cast<size_t>(lane)];
+            const uint32_t vb2 = v_i4r[static_cast<size_t>(r0 + 2) * RB + static_cast<size_t>(lane)];
+            const uint32_t vb3 = v_i4r[static_cast<size_t>(r0 + 3) * RB + static_cast<size_t>(lane)];
+            const uint16_t lo_d = static_cast<uint16_t>((vb0 & 15u) | ((vb1 & 15u) << 4u) | ((vb2 & 15u) << 8u) |
+                                                        ((vb3 & 15u) << 12u));
+            const uint16_t hi_d = static_cast<uint16_t>(((vb0 >> 4u) & 15u) | (((vb1 >> 4u) & 15u) << 4u) |
+                                                        (((vb2 >> 4u) & 15u) << 8u) | (((vb3 >> 4u) & 15u) << 12u));
+            uint16_t* vdst = v_s4_blk4 + static_cast<size_t>(b) * 256u + static_cast<size_t>(lane) * 2u;
+            *reinterpret_cast<uint32_t*>(vdst) = static_cast<uint32_t>(lo_d) | (static_cast<uint32_t>(hi_d) << 16u);
+            if (lane < 4) {
+                const int64_t r = r0 + lane;
+                k_scale[r] = *reinterpret_cast<const uint16_t*>(k_i4r + static_cast<size_t>(r) * RB + 128u);
+                v_scale[r] = *reinterpret_cast<const uint16_t*>(v_i4r + static_cast<size_t>(r) * RB + 128u);
+            }
+        });
+    finish(stream, e, "kv_i4r_repack_s4");
+}
+
 void qk_norm_rope_fwht_kv_i4r(const QkNormRopeFwhtKvI4r& a, const QsaShapes& s, void* stream) {
     if (a.n_tok < 1) return;
     if (!kv_i4r_hd_ok(s.head_dim) || s.n_head_kv <= 0 || s.page_size <= 0)

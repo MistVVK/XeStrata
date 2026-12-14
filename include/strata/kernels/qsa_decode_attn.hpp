@@ -44,6 +44,7 @@ struct QsaAttnPools {
     const uint16_t* k_sink = nullptr;   ///< optional exact BF16 attention sinks [4, n_head_kv, head_dim] (kv_sink.hpp)
     const uint16_t* v_sink = nullptr;
     bool kv_1plane = false;             ///< unpacked low-bit KV in k_q/v_q: allow 1-plane INT8 Q/P MMA as i4r/i6r does
+    bool kv_s4 = false;                 ///< pre-repacked 4-bit s4 K [n_rows,128] + blk4-VNNI V [n_rows/4,256] u16 + 1-per-row f16 scales
     const int32_t* page_table = nullptr;
     /// KV streaming (the plain engine's dense attention, --kv-resident): the authoritative host copy and the number
     /// of trailing cells the VRAM ring holds. With host.present(), a dense query reads a cell below n_kv - resident

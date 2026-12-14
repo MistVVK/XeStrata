@@ -101,6 +101,12 @@ void kv_i4r_refresh_sink(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, c
 void kv_i4r_unpack_int8(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, int64_t n_rows, int head_dim,
                         int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream);
 
+/// Repack `n_rows` (multiple of 4) rotated 4-bit i4r K and V rows (HD=256) into compact Xe2 s4 DPAS pools:
+/// `k_s4` [n_rows, 128 B] (raw two's-complement s4 nibbles), `v_s4_blk4` [n_rows/4, 256] uint16 (4 cells/word VNNI),
+/// and 1-per-row FP16 scales `k_scale` / `v_scale` [n_rows] (exact value = scale * (s4 + 0.5)).
+void kv_i4r_repack_s4(const uint8_t* k_i4r, const uint8_t* v_i4r, int64_t n_rows, int head_dim, uint8_t* k_s4,
+                      uint16_t* v_s4_blk4, uint16_t* k_scale, uint16_t* v_scale, void* stream);
+
 /// Single-pass fused Q/K RMSNorm + NeoX RoPE + signed Sylvester FWHT + i4r/i6r KV quantization store (F3, W0-2).
 /// Promotes Q/K/V inputs to FP32 immediately on load and executes RMSNorm, RoPE, FWHT, and 16-candidate MSE KV
 /// quantization in FP32 registers without intermediate narrowing; only `q_out` converts on final store if narrow.

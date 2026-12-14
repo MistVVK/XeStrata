@@ -185,6 +185,9 @@ struct QsaAttnEpilogue {
     bool* applied = nullptr;              ///< output: set to true iff the fused epilogue ran
 };
 
+/// Whether `stream`'s GPU supports Xe2 native s4 DPAS for 4-bit i4r QSA prompt attention (and env allows it).
+bool qsa_s4_dpas_available(void* stream);
+
 bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                        const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* scratch = nullptr,
                        size_t scratch_bytes = 0, const QsaAttnEpilogue* epilogue = nullptr);
