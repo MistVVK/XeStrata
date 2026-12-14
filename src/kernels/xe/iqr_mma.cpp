@@ -666,7 +666,8 @@ struct IqrExtractScalesKernel {
 // 1. Intel XMX (8x16x32 Xe2 and 8x8x32 Xe-HPG)
 // ============================================================================
 
-template<int B, bool TWO_RT, bool VHEAD, bool GLOBAL_A = false, bool Paired = false, int KW_V = 4>
+template<int B, bool TWO_RT, bool VHEAD, bool GLOBAL_A = false, bool Paired = false, int KW_V = 4,
+         bool GRF256 = false>
 struct IqrXmx16SmallKernel {
     static constexpr int KW = KW_V;
     static constexpr int JN = 16;
@@ -676,7 +677,10 @@ struct IqrXmx16SmallKernel {
     static constexpr int kBwLd = kVnniLd<JN>;
     static constexpr int kBwBytes = 32 * kBwLd * 4;
     static constexpr int kAlRows = TWO_RT ? 16 : 8;
-    static constexpr int kGrf = !TWO_RT ? 128 : 256;
+    // B >= 5 / MadG / SignedI8 carry double-buffered weight units + trellis intermediates alongside joint_matrix tiles;
+    // on Xe2 wide/medium projections (N >= 2048) benefit from 256 GRFs to avoid spills, while narrow-N (shared/kv)
+    // keeps 128 GRFs for higher occupancy.
+    static constexpr int kGrf = (TWO_RT || GRF256) ? 256 : 128;
     // GLOBAL_A: the A operand is read straight from global (2D block loads), so no activation SLM is staged; the smaller
     // work-group footprint lets more work-groups reside per Xe core, reducing the narrow-N wave tail.
     static constexpr int kAlBytes = GLOBAL_A ? 0 : kAlRows * kBlockK * (VHEAD ? 2 : 1);
@@ -1576,18 +1580,24 @@ struct IqrXmx16FusedGemmKernel {
 template<int B> using Xmx16Fused64 = IqrXmx16FusedGemmKernel<B, false>;
 template<int B> using Xmx16Fused64Pair = IqrXmx16FusedGemmKernel<B, true>;
 template<int B> using Xmx16Small8 = IqrXmx16SmallKernel<B, false, false>;
+template<int B> using Xmx16Small8G256 = IqrXmx16SmallKernel<B, false, false, false, false, 4, true>;
 template<int B> using Xmx16Small8Kw8 = IqrXmx16SmallKernel<B, false, false, false, false, 8>;
+template<int B> using Xmx16Small8Kw8G256 = IqrXmx16SmallKernel<B, false, false, false, false, 8, true>;
 template<int B> using Xmx16Small16 = IqrXmx16SmallKernel<B, true, false>;
 template<int B> using Xmx16Small8Pair = IqrXmx16SmallKernel<B, false, false, false, true>;
 template<int B> using Xmx16Small8Kw8Pair = IqrXmx16SmallKernel<B, false, false, false, true, 8>;
+template<int B> using Xmx16Small8Kw8G256Pair = IqrXmx16SmallKernel<B, false, false, false, true, 8, true>;
 template<int B> using Xmx16Small16Pair = IqrXmx16SmallKernel<B, true, false, false, true>;
 template<int B> using Xmx16Small8Vh = IqrXmx16SmallKernel<B, false, true>;
 template<int B> using Xmx16Small16Vh = IqrXmx16SmallKernel<B, true, true>;
 template<int B> using Xmx16Small8Global = IqrXmx16SmallKernel<B, false, false, true>;
+template<int B> using Xmx16Small8G256Global = IqrXmx16SmallKernel<B, false, false, true, false, 4, true>;
 template<int B> using Xmx16Small8Kw8Global = IqrXmx16SmallKernel<B, false, false, true, false, 8>;
+template<int B> using Xmx16Small8Kw8G256Global = IqrXmx16SmallKernel<B, false, false, true, false, 8, true>;
 template<int B> using Xmx16Small16Global = IqrXmx16SmallKernel<B, true, false, true>;
 template<int B> using Xmx16Small8GlobalPair = IqrXmx16SmallKernel<B, false, false, true, true>;
 template<int B> using Xmx16Small8Kw8GlobalPair = IqrXmx16SmallKernel<B, false, false, true, true, 8>;
+template<int B> using Xmx16Small8Kw8G256GlobalPair = IqrXmx16SmallKernel<B, false, false, true, true, 8, true>;
 template<int B> using Xmx16Small16GlobalPair = IqrXmx16SmallKernel<B, true, false, true, true>;
 template<int B> using Xmx16Small8VhGlobal = IqrXmx16SmallKernel<B, false, true, true>;
 template<int B> using Xmx16Small16VhGlobal = IqrXmx16SmallKernel<B, true, true, true>;
@@ -7079,9 +7089,9 @@ int xmx_small_kw_env() noexcept {
 bool xmx16_small_kw8_ok(const sycl::queue& q, uint32_t nkb, uint32_t n_rows) {
     const int kw_env = xmx_small_kw_env();
     if (kw_env == 4 || nkb < 8u) return false;
-    // Large-N projections (e.g. lm_head 248k/106k, qkv 8192) already saturate all Xe-cores with >= 512 row-tiles;
-    // KW=4 doubles per-SG K-iterations so software pipelining hides global latency and halves SLM reduction cost.
-    if (kw_env != 8 && n_rows >= 8192u) return false;
+    // Very wide projections (e.g. lm_head 248k/106k) already saturate all Xe-cores with thousands of row-tiles;
+    // projections up to qkv+z pairs (<= 16384) benefit from KW=8 on Xe2.
+    if (kw_env != 8 && n_rows >= 32768u) return false;
     static core::PerDevice<bool> fits;
     return fits.get(q.get_device(), [&q] {
         const auto d = q.get_device();
@@ -7111,9 +7121,13 @@ bool run_mma_pair_small(sycl::queue& q, int backend, const MmaArgs& a, const Pai
     switch (backend) {
         case 1:
             if (a.M <= 8) {
-                const bool kw8 = xmx16_small_kw8_ok(q, a.c.nkb, a.c.N + pr.c1.N);
-                ev = kw8 ? dispatch_xmx16_small<8, Xmx16Small8Kw8GlobalPair, Xmx16Small8Kw8Pair, false, true>(q, a, b,
-                                                                                                              pr)
+                const uint32_t tot_n = a.c.N + pr.c1.N;
+                const bool kw8 = xmx16_small_kw8_ok(q, a.c.nkb, tot_n);
+                const bool g256 = (b >= 5) && (tot_n >= 2048u);
+                ev = kw8 ? (g256 ? dispatch_xmx16_small<8, Xmx16Small8Kw8G256GlobalPair, Xmx16Small8Kw8G256Pair, false,
+                                                        true>(q, a, b, pr)
+                                 : dispatch_xmx16_small<8, Xmx16Small8Kw8GlobalPair, Xmx16Small8Kw8Pair, false, true>(
+                                       q, a, b, pr))
                          : dispatch_xmx16_small<8, Xmx16Small8GlobalPair, Xmx16Small8Pair, false, true>(q, a, b, pr);
             } else {
                 ev = dispatch_xmx16_small<16, Xmx16Small16GlobalPair, Xmx16Small16Pair, false, true>(q, a, b, pr);
@@ -7147,8 +7161,14 @@ bool run_mma_one(sycl::queue& q, void* stream, int backend, const MmaArgs& a, in
                 if (small) {
                     if (a.M <= 8) {
                         const bool kw8 = xmx16_small_kw8_ok(q, a.c.nkb, a.c.N);
-                        ev = kw8 ? dispatch_xmx16_small<8, Xmx16Small8Kw8Global, Xmx16Small8Kw8, false>(q, a, b)
-                                 : dispatch_xmx16_small<8, Xmx16Small8Global, Xmx16Small8, false>(q, a, b);
+                        const bool g256 = (b >= 5) && (a.c.N >= 2048u) && (a.c.nkb >= 16u || a.c.N >= 32768u);
+                        ev = kw8 ? (g256 ? dispatch_xmx16_small<8, Xmx16Small8Kw8G256Global, Xmx16Small8Kw8G256, false>(
+                                               q, a, b)
+                                         : dispatch_xmx16_small<8, Xmx16Small8Kw8Global, Xmx16Small8Kw8, false>(q, a,
+                                                                                                                b))
+                                 : (g256 ? dispatch_xmx16_small<8, Xmx16Small8G256Global, Xmx16Small8G256, false>(q, a,
+                                                                                                                 b)
+                                         : dispatch_xmx16_small<8, Xmx16Small8Global, Xmx16Small8, false>(q, a, b));
                     } else {
                         ev = dispatch_xmx16_small<16, Xmx16Small16Global, Xmx16Small16, false>(q, a, b);
                     }
