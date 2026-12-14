@@ -3830,6 +3830,11 @@
     "tools/lint/run.sh:11"
    ]
   },
+  "XESTRATA_LINT_JOBS": {
+   "reads": [
+    "tools/lint/run.sh:113"
+   ]
+  },
   "XESTRATA_NONFREE": {
    "reads": [
     "container/install.sh:100"

@@ -29,7 +29,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 
 - Run `tools/lint/run.sh --full --base dev` (replace `dev` with the target branch) to include committed changes,
   clang-tidy, cppcheck and mypy. For sources skipped by the default build, rerun with `XESTRATA_LINT_BUILD` set to
-  a build that compiles them.
+  a build that compiles them. Set `XESTRATA_LINT_JOBS` to override clang-tidy parallelism (default `min(nproc, 8)`).
 - Build all targets in `free` and `contrib-llvm`, run CTest in both and check affected Windows `.obj` files and
   Python/launcher tests. Verify quality and performance on all supported GPUs, including 256k context for text.
 - Report the configurations tested and mark any missing checks `unverified`. A local commit is not a merge pass.

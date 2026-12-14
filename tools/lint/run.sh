@@ -15,7 +15,8 @@ usage() {
   echo 'Usage: tools/lint/run.sh [--full] [--base REF | FILE...]
   Check the given paths or changes since HEAD (including new files, excluding deletions).
   --base REF  Include commits since the merge base with REF, plus local changes.
-  --full      Also run clang-tidy, cppcheck and mypy; require the selected tools.'
+  --full      Also run clang-tidy, cppcheck and mypy; require the selected tools.
+  XESTRATA_LINT_JOBS sets the number of parallel clang-tidy jobs (default: min(nproc, 8)).'
 }
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -108,47 +109,9 @@ if [ ${#cpp[@]} -gt 0 ] && ! $full; then
 elif [ ${#cpp[@]} -gt 0 ]; then
   CLANG_TIDY=$(find /opt/intel/oneapi/compiler -path '*/bin/compiler/clang-tidy' 2>/dev/null | sort -V | tail -1)
   if [ -n "$CLANG_TIDY" ] && [ -f "$BUILD/compile_commands.json" ]; then
-    tidy=("$CLANG_TIDY" --quiet -p "$BUILD" --config-file="$C/clang-tidy.yaml" --warnings-as-errors='*')
-    mapfile -t tus < <(python3 -c 'import json, sys; print("\n".join(sorted({e["file"] for e in json.load(open(sys.argv[1]))})))' \
-      "$BUILD/compile_commands.json")
-    # a source this build does not compile (another GPU maker's, as the AMD-only HIP files on a build without HIP):
-    # clang-tidy would guess its command from a neighbor and report the headers it cannot find, so it is left out
-    cxx=()
-    for f in "${cpp[@]}"; do
-      [[ $f == *.cpp ]] || continue
-      if grep -qxF "$PWD/$f" <<<"$(printf '%s\n' "${tus[@]}")"; then   # not a pipe: grep -q ends it early
-        cxx+=("$f")
-      else
-        echo "== clang-tidy: $f skipped (not compiled in $BUILD)"
-      fi
-    done
-    mapfile -t hpp < <(printf '%s\n' "${cpp[@]}" | grep '\.hpp$')
-    if [ ${#cxx[@]} -gt 0 ]; then
-      # Select only these source files. A header filter alone can match an external path containing /src/../.
-      line_filter=$(python3 -c 'import json, os, sys; print(json.dumps([{"name": os.path.abspath(f)} for f in sys.argv[1:]]))' \
-        "${cxx[@]}")
-      run clang-tidy "${tidy[@]}" --header-filter='.*' --line-filter="$line_filter" "${cxx[@]}"
-    fi
-    # A header is checked inside a source that includes it, with that source's command: alone it gets the command of
-    # whichever source's path is nearest, often one without -fsycl, and misses the macros a source defines before the
-    # include (strata/kernels/device_arch_tag.hpp).  --line-filter keeps the header's findings only.
-    if [ ${#hpp[@]} -gt 0 ]; then
-      for h in "${hpp[@]}"; do
-        case "$h" in include/*) inc="[<\"]${h#include/}[>\"]" ;; *) inc="\"([^\"]*/)?${h##*/}\"" ;; esac
-        tu=$(grep -l -E "^#include $inc" "${tus[@]}" 2>/dev/null | head -n 1)
-        if [ -z "$tu" ]; then   # a header only another header includes (a shape's in layout.hpp): a source of that one
-          while read -r p; do
-            tu=$(grep -l -E "^#include [<\"]${p#include/}[>\"]" "${tus[@]}" 2>/dev/null | head -n 1)
-            [ -n "$tu" ] && break
-          done < <(grep -rl -E "^#include $inc" include 2>/dev/null)
-        fi
-        if [ -n "$tu" ]; then
-          run "clang-tidy $h (in ${tu#"$PWD"/})" "${tidy[@]}" --header-filter='.*' --line-filter="[{\"name\":\"$PWD/$h\"}]" "$tu"
-        else
-          run "clang-tidy $h" "${tidy[@]}" --header-filter='.*' --line-filter="[{\"name\":\"$PWD/$h\"}]" "$h"
-        fi
-      done
-    fi
+    cpus=$(nproc)
+    jobs=${XESTRATA_LINT_JOBS:-$((cpus < 8 ? cpus : 8))}
+    run clang-tidy python3 "$C/clang_tidy.py" "$CLANG_TIDY" "$BUILD" "$jobs" "${cpp[@]}"
   else
     echo "== clang-tidy: needs oneAPI's clang-tidy and $BUILD/compile_commands.json" >&2
     status=1
