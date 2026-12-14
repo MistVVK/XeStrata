@@ -970,22 +970,22 @@
   },
   "GR_READ_DP4A": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:1219"
+    "src/kernels/xe/fused_gr.cpp:1363"
    ]
   },
   "GR_UP_COLS": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:1304"
+    "src/kernels/xe/fused_gr.cpp:1448"
    ]
   },
   "GR_UP_DP4A": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:627"
+    "src/kernels/xe/fused_gr.cpp:763"
    ]
   },
   "GR_UP_PTX": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:4006"
+    "src/kernels/xe/fused_gr.cpp:4151"
    ]
   },
   "GUIDANCE_DUMP": {
@@ -1005,23 +1005,23 @@
   },
   "HC_DOWN_FUSE": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:4672"
+    "src/kernels/xe/fused_gr.cpp:4817"
    ]
   },
   "HC_ESIMD": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:4608",
+    "src/kernels/xe/fused_gr.cpp:4753",
     "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5239"
    ]
   },
   "HC_FMT": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:2684"
+    "src/kernels/xe/fused_gr.cpp:2829"
    ]
   },
   "HC_FUSE": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:1435"
+    "src/kernels/xe/fused_gr.cpp:1579"
    ]
   },
   "HC_HOST": {
@@ -1054,7 +1054,7 @@
   },
   "HC_SPLIT": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:2340"
+    "src/kernels/xe/fused_gr.cpp:2485"
    ]
   },
   "HC_STRIP_B": {
@@ -1064,7 +1064,7 @@
   },
   "HC_V2": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:1429"
+    "src/kernels/xe/fused_gr.cpp:1573"
    ]
   },
   "HEAD_MIX_MULTI": {

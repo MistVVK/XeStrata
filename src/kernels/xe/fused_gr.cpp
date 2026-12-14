@@ -257,14 +257,145 @@ GrUpArgs<T> pack_gr_up_args(const GrMulti& m) {
     return a;
 }
 
-template <int N, int LR, int T, int COLS, bool DP4A, int SG>
+template <HcQuantFmt FMT>
+constexpr size_t hc_row_bytes_ct(int ne0) {
+    if constexpr (FMT == HcQuantFmt::Q6_0) return (size_t) (ne0 / 32) * 26u;
+    if constexpr (FMT == HcQuantFmt::Q5_0) return (size_t) (ne0 / 32) * 22u;
+    if constexpr (FMT == HcQuantFmt::Q4_0) return (size_t) (ne0 / 32) * 18u;
+    return (size_t) (ne0 / 32) * 34u;
+}
+
+// Unpack 4 quantized weights (lo16 = 4 nibbles in element order, hi = 0 / 4-bit / 8-bit high bits) to 4 signed int8s.
+template <HcQuantFmt FMT>
+inline uint32_t unpack_hc_4(uint32_t lo16, uint32_t hi) {
+    const uint32_t u_lo = (lo16 & 0x000Fu) | ((lo16 & 0x00F0u) << 4u) | ((lo16 & 0x0F00u) << 8u) |
+                          ((lo16 & 0xF000u) << 12u);
+    if constexpr (FMT == HcQuantFmt::Q4_0) {
+        const uint32_t neg = (~u_lo) & 0x08080808u;
+        return (u_lo & 0x07070707u) | (neg * 31u);
+    } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+        const uint32_t u = u_lo | ((hi * 0x02040810u) & 0x10101010u);
+        const uint32_t neg = (~u) & 0x10101010u;
+        return (u & 0x0F0F0F0Fu) | (neg * 15u);
+    } else {   // Q6_0
+        const uint32_t u_hi = ((hi & 0x03u) << 4u) | ((hi & 0x0Cu) << 10u) | ((hi & 0x30u) << 16u) |
+                              ((hi & 0xC0u) << 22u);
+        const uint32_t u = u_lo | u_hi;
+        const uint32_t neg = (~u) & 0x20202020u;
+        return (u & 0x1F1F1F1Fu) | (neg * 7u);
+    }
+}
+
+template <HcQuantFmt FMT, int NE0>
+inline void load_hc_q16(const uint8_t* qrow, int v0, uint4& q_out, float& s_out) {
+    constexpr size_t kRowB = hc_row_bytes_ct<FMT>(NE0);
+    if constexpr (FMT == HcQuantFmt::Q8_0) {
+        const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + NE0);
+        if constexpr (kRowB % 16 == 0) {
+            q_out = *reinterpret_cast<const uint4*>(qrow + v0);
+        } else {
+            const uint32_t* qp = reinterpret_cast<const uint32_t*>(qrow + v0);
+            q_out = uint4(qp[0], qp[1], qp[2], qp[3]);
+        }
+        s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+    } else {
+        uint32_t lo0, lo1;
+        if constexpr (kRowB % 8 == 0) {
+            const sycl::uint2 ql = *reinterpret_cast<const sycl::uint2*>(qrow + (v0 >> 1));
+            lo0 = ql.x();
+            lo1 = ql.y();
+        } else {
+            const uint32_t* qp = reinterpret_cast<const uint32_t*>(qrow + (v0 >> 1));
+            lo0 = qp[0];
+            lo1 = qp[1];
+        }
+        if constexpr (FMT == HcQuantFmt::Q4_0) {
+            const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1));
+            q_out = uint4(unpack_hc_4<FMT>(lo0 & 0xFFFFu, 0u), unpack_hc_4<FMT>(lo0 >> 16u, 0u),
+                          unpack_hc_4<FMT>(lo1 & 0xFFFFu, 0u), unpack_hc_4<FMT>(lo1 >> 16u, 0u));
+            s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+        } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+            const uint32_t qh = *reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1) + (v0 >> 3));
+            const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1) + (NE0 >> 3));
+            q_out = uint4(unpack_hc_4<FMT>(lo0 & 0xFFFFu, qh & 0xFu),
+                          unpack_hc_4<FMT>(lo0 >> 16u, (qh >> 4u) & 0xFu),
+                          unpack_hc_4<FMT>(lo1 & 0xFFFFu, (qh >> 8u) & 0xFu),
+                          unpack_hc_4<FMT>(lo1 >> 16u, (qh >> 12u) & 0xFu));
+            s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+        } else {   // Q6_0
+            const uint32_t qh = *reinterpret_cast<const uint32_t*>(qrow + (NE0 >> 1) + (v0 >> 2));
+            const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1) + (NE0 >> 2));
+            q_out = uint4(unpack_hc_4<FMT>(lo0 & 0xFFFFu, qh & 0xFFu),
+                          unpack_hc_4<FMT>(lo0 >> 16u, (qh >> 8u) & 0xFFu),
+                          unpack_hc_4<FMT>(lo1 & 0xFFFFu, (qh >> 16u) & 0xFFu),
+                          unpack_hc_4<FMT>(lo1 >> 16u, (qh >> 24u) & 0xFFu));
+            s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+        }
+    }
+}
+
+template <HcQuantFmt FMT, int NE0>
+inline void load_hc_q8(const uint8_t* qrow, int v0, sycl::uint2& q_out, float& s_out) {
+    if constexpr (FMT == HcQuantFmt::Q8_0) {
+        const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + NE0);
+        q_out = *reinterpret_cast<const sycl::uint2*>(qrow + v0);
+        s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+    } else {
+        const uint32_t lo = *reinterpret_cast<const uint32_t*>(qrow + (v0 >> 1));
+        if constexpr (FMT == HcQuantFmt::Q4_0) {
+            const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1));
+            q_out = sycl::uint2(unpack_hc_4<FMT>(lo & 0xFFFFu, 0u), unpack_hc_4<FMT>(lo >> 16u, 0u));
+            s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+        } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+            const uint32_t qh = qrow[(NE0 >> 1) + (v0 >> 3)];
+            const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1) + (NE0 >> 3));
+            q_out = sycl::uint2(unpack_hc_4<FMT>(lo & 0xFFFFu, qh & 0xFu),
+                                unpack_hc_4<FMT>(lo >> 16u, (qh >> 4u) & 0xFu));
+            s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+        } else {   // Q6_0
+            const uint32_t qh = *reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1) + (v0 >> 2));
+            const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1) + (NE0 >> 2));
+            q_out = sycl::uint2(unpack_hc_4<FMT>(lo & 0xFFFFu, qh & 0xFFu),
+                                unpack_hc_4<FMT>(lo >> 16u, (qh >> 8u) & 0xFFu));
+            s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+        }
+    }
+}
+
+template <HcQuantFmt FMT, int NE0>
+inline void load_hc_q4(const uint8_t* qrow, int v0, uint32_t& q_out, float& s_out) {
+    if constexpr (FMT == HcQuantFmt::Q8_0) {
+        const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + NE0);
+        q_out = *reinterpret_cast<const uint32_t*>(qrow + v0);
+        s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+    } else {
+        const uint32_t lo16 = *reinterpret_cast<const uint16_t*>(qrow + (v0 >> 1));
+        if constexpr (FMT == HcQuantFmt::Q4_0) {
+            const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1));
+            q_out = unpack_hc_4<FMT>(lo16, 0u);
+            s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+        } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+            const uint32_t qh = ((uint32_t) qrow[(NE0 >> 1) + (v0 >> 3)] >> ((uint32_t) v0 & 4u)) & 0xFu;
+            const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1) + (NE0 >> 3));
+            q_out = unpack_hc_4<FMT>(lo16, qh);
+            s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+        } else {   // Q6_0
+            const uint32_t qh = qrow[(NE0 >> 1) + (v0 >> 2)];
+            const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + (NE0 >> 1) + (NE0 >> 2));
+            q_out = unpack_hc_4<FMT>(lo16, qh);
+            s_out = (float) sycl::bit_cast<sycl::half>(drow[v0 >> 5]);
+        }
+    }
+}
+
+template <int N, int LR, int T, int COLS, bool DP4A, int SG, HcQuantFmt FMT = HcQuantFmt::Q8_0>
 struct GrUpQ8Kernel {
     static_assert(COLS == 16 || COLS == 32, "a work-group's columns");
     static_assert(SG == 16 || SG == 32, "gr_up_q8 sub-group width");
     static_assert((LR == 256 || LR == 320) && (HC * COLS) % 32 == 0, "gr_up_q8 16-lane geometry");
     static constexpr int kSgs = THREADS / SG;
     static constexpr int PR = LR + HC;
-    static constexpr size_t Q8_ROW_U = (size_t) LR / 32 * 34;
+    static constexpr size_t Q8_ROW_U = hc_row_bytes_ct<FMT>(LR);
     static constexpr bool kHasTail64 = (LR == 320);
     static constexpr bool kAligned16 = (Q8_ROW_U % 16 == 0);
 
@@ -479,17 +610,9 @@ struct GrUpQ8Kernel {
                     const int r = base + grp16 + 16 * p;
                     const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
                     const uint8_t* qrow = args.q8_up + (size_t) i * Q8_ROW_U;
-                    const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR);
-                    if constexpr (kAligned16) {
-                        q0[p] = *reinterpret_cast<const uint4*>(qrow + static_cast<size_t>(j) * 16);
-                    } else {
-                        const uint32_t* qp = reinterpret_cast<const uint32_t*>(qrow + static_cast<size_t>(j) * 16);
-                        q0[p] = uint4(qp[0], qp[1], qp[2], qp[3]);
-                    }
-                    s0[p] = (float) sycl::bit_cast<sycl::half>(drow[j >> 1]);
+                    load_hc_q16<FMT, LR>(qrow, j * 16, q0[p], s0[p]);
                     if constexpr (kHasTail64) {
-                        q1[p] = *reinterpret_cast<const uint32_t*>(qrow + 256 + static_cast<size_t>(j) * 4);
-                        s1[p] = (float) sycl::bit_cast<sycl::half>(drow[8 + (j >> 3)]);
+                        load_hc_q4<FMT, LR>(qrow, 256 + j * 4, q1[p], s1[p]);
                     } else {
                         q1[p] = 0u;
                         s1[p] = 0.0f;
@@ -594,7 +717,7 @@ struct GrUpQ8Kernel {
     }
 };
 
-template <int N, int LR, int T, int COLS, bool DP4A = false, int SG = WARP>
+template <int N, int LR, int T, int COLS, bool DP4A = false, int SG = WARP, HcQuantFmt FMT = HcQuantFmt::Q8_0>
 sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
     const GrUpArgs<T> args = pack_gr_up_args<T>(m);
     return q.submit([&](sycl::handler& h) {
@@ -606,7 +729,8 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
         sycl::local_accessor<float, 1> mx(sycl::range<1>((size_t) T * COLS), h);
         sycl::local_accessor<GrUpTokPtrs, 1> s_tok(sycl::range<1>(T > 1 ? (size_t) T : 1), h);
         h.parallel_for(sycl::nd_range<1>((size_t) (N / COLS) * THREADS, THREADS),
-                       GrUpQ8Kernel<N, LR, T, COLS, DP4A, SG>{args, part, ssg, lo, lo_q, lo_d, rs_s, g, mx, s_tok});
+                       GrUpQ8Kernel<N, LR, T, COLS, DP4A, SG, FMT>{args, part, ssg, lo, lo_q, lo_d, rs_s, g, mx,
+                                                                   s_tok});
     });
 }
 
@@ -616,6 +740,18 @@ template <int N, int LR, int T, int COLS>
 sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
     const auto device = q.get_device();
     const int sg_w = xe::native_sg_16_or_32(device);
+    const HcQuantFmt fmt = m.a[0].hc_fmt;
+    // Keep FP32 activations in gr_up_q8 for sub-Q8 formats: SiLU(lo) is heavily positive-skewed, so symmetric int8
+    // quantization loses half its dynamic range and pushes combined down+up error past gr_parity's 5e-3 tolerance.
+    constexpr bool kSubQ8UpDp4a = false;
+    if (fmt == HcQuantFmt::Q6_0) {
+        return sg_w == 16 ? gr_up_q8<N, LR, T, COLS, kSubQ8UpDp4a, 16, HcQuantFmt::Q6_0>(q, m, part, ssg)
+                          : gr_up_q8<N, LR, T, COLS, kSubQ8UpDp4a, 32, HcQuantFmt::Q6_0>(q, m, part, ssg);
+    }
+    if (fmt == HcQuantFmt::Q5_0) {
+        return sg_w == 16 ? gr_up_q8<N, LR, T, COLS, kSubQ8UpDp4a, 16, HcQuantFmt::Q5_0>(q, m, part, ssg)
+                          : gr_up_q8<N, LR, T, COLS, kSubQ8UpDp4a, 32, HcQuantFmt::Q5_0>(q, m, part, ssg);
+    }
     const auto legacy = [&] {
         return sg_w == 16 ? gr_up_q8<N, LR, T, COLS, false, 16>(q, m, part, ssg)
                           : gr_up_q8<N, LR, T, COLS, false, 32>(q, m, part, ssg);
@@ -698,7 +834,7 @@ sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part,
 // and then T * Q8_NKC sums of squares.  Supports native SG=16 (Intel Xe/Xe2: 16 SGs x 2 rows = 32 rows/WG) and
 // SG=32 (NVIDIA/AMD: 8 SGs x 4 rows = 32 rows/WG), plus optional SLM Q8_0 quantization of `xs` for DP4a reuse across
 // rows and tokens (while `inj` rows always read the exact FP32 `xs`).
-template <int N, int LR, int T, bool DP4A, int SG, bool SYM_FOLD = false>
+template <int N, int LR, int T, bool DP4A, int SG, bool SYM_FOLD = false, HcQuantFmt FMT = HcQuantFmt::Q8_0>
 struct GrReadQ8DownKernel {
     static_assert(SG == 16 || SG == 32, "gr_read_q8 sub-group width");
     static constexpr int D = N * HC;
@@ -713,7 +849,7 @@ struct GrReadQ8DownKernel {
     static constexpr int NB_KC = Q8_KC / 32;
     static constexpr int Q8_SPB = Q8_KC / 128;
     static constexpr int PR = LR + HC;
-    static constexpr size_t Q8_ROW_D = (size_t) D / 32 * 34;
+    static constexpr size_t Q8_ROW_D = hc_row_bytes_ct<FMT>(D);
     static constexpr bool kHasTail128 = (Q8_KC == 640);
     static_assert((Q8_KC == 512 || Q8_KC == 640) && Q8_ROW_D % 16 == 0 && LR % (kSgs * kRpw) == 0,
                   "gr_read_q8 geometry");
@@ -752,24 +888,19 @@ struct GrReadQ8DownKernel {
             for (int r = 0; r < kRpw; ++r) {   // the rows' values first, their loads beside the staging below
                 if (inj || r >= nrows) continue;
                 const uint8_t* qrow = m.a[0].q8_down + (size_t) (row0 + r) * Q8_ROW_D;
-                const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + D);
                 const int v0a = kc * Q8_KC + lane * 16;
-                qv0a[r] = *reinterpret_cast<const uint4*>(qrow + v0a);
-                sv0a[r] = (float) sycl::bit_cast<sycl::half>(drow[v0a >> 5]);
+                load_hc_q16<FMT, D>(qrow, v0a, qv0a[r], sv0a[r]);
                 if constexpr (SG == 16) {
                     const int v0b = kc * Q8_KC + 256 + lane * 16;
-                    qv0b[r] = *reinterpret_cast<const uint4*>(qrow + v0b);
-                    sv0b[r] = (float) sycl::bit_cast<sycl::half>(drow[v0b >> 5]);
+                    load_hc_q16<FMT, D>(qrow, v0b, qv0b[r], sv0b[r]);
                 }
                 if constexpr (kHasTail128) {
                     if constexpr (SG == 32) {
                         const int v1 = kc * Q8_KC + 512 + lane * 4;
-                        qv1_32[r] = *reinterpret_cast<const uint32_t*>(qrow + v1);
-                        sv1[r] = (float) sycl::bit_cast<sycl::half>(drow[v1 >> 5]);
+                        load_hc_q4<FMT, D>(qrow, v1, qv1_32[r], sv1[r]);
                     } else {
                         const int v1 = kc * Q8_KC + 512 + lane * 8;
-                        qv1_16[r] = *reinterpret_cast<const sycl::uint2*>(qrow + v1);
-                        sv1[r] = (float) sycl::bit_cast<sycl::half>(drow[v1 >> 5]);
+                        load_hc_q8<FMT, D>(qrow, v1, qv1_16[r], sv1[r]);
                     }
                 }
             }
@@ -1169,9 +1300,9 @@ struct GrReadQ8DownKernel {
     }
 };
 
-template <int N, int LR, int T, bool DP4A, int SG, bool SYM_FOLD = false>
+template <int N, int LR, int T, bool DP4A, int SG, bool SYM_FOLD = false, HcQuantFmt FMT = HcQuantFmt::Q8_0>
 sycl::event gr_read_q8_down(sycl::queue& q, const GrMulti& m, float* part) {
-    using K = GrReadQ8DownKernel<N, LR, T, DP4A, SG, SYM_FOLD>;
+    using K = GrReadQ8DownKernel<N, LR, T, DP4A, SG, SYM_FOLD, FMT>;
     float* ssg = part + (size_t) T * Q8_NKC * K::PR;
     constexpr int kLaunchRg = K::kSymFold ? K::Q8_RG : (K::Q8_RG + 1);
     return q.submit([&](sycl::handler& h) {
@@ -1200,6 +1331,19 @@ sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part
              // tail penalties on 46-SM GPUs where 144 WGs (3.13 waves) achieves higher SM utilization.
              return cu > 0u && (cu <= 32u || (64u % cu) == 0u);
          }));
+    const HcQuantFmt fmt = m.a[0].hc_fmt;
+    constexpr bool kSubQ8Dp4a = true;
+    auto dispatch_fmt_dp4a = [&](auto fmt_tag) -> sycl::event {
+        constexpr HcQuantFmt F = decltype(fmt_tag)::value;
+        if (sg_w == 16) {
+            return use_sym_fold ? gr_read_q8_down<N, LR, T, kSubQ8Dp4a, 16, true, F>(q, m, part)
+                                : gr_read_q8_down<N, LR, T, kSubQ8Dp4a, 16, false, F>(q, m, part);
+        }
+        return use_sym_fold ? gr_read_q8_down<N, LR, T, kSubQ8Dp4a, 32, true, F>(q, m, part)
+                            : gr_read_q8_down<N, LR, T, kSubQ8Dp4a, 32, false, F>(q, m, part);
+    };
+    if (fmt == HcQuantFmt::Q6_0) return dispatch_fmt_dp4a(std::integral_constant<HcQuantFmt, HcQuantFmt::Q6_0>{});
+    if (fmt == HcQuantFmt::Q5_0) return dispatch_fmt_dp4a(std::integral_constant<HcQuantFmt, HcQuantFmt::Q5_0>{});
     const auto legacy = [&] {
         if (sg_w == 16) {
             return use_sym_fold ? gr_read_q8_down<N, LR, T, false, 16, true>(q, m, part)
@@ -2230,7 +2374,8 @@ sycl::event gr_read_q8_or_v2(sycl::queue& q, const GrMulti& m, float* xn_scratch
         return e;
     };
     const int mode = hc_v2_mode();
-    if (m.a[0].hc_fmt != HcQuantFmt::Q8_0) return use_v2();
+    if (m.a[0].hc_fmt == HcQuantFmt::Q4_1 || m.a[0].hc_fmt == HcQuantFmt::Q4_0) return use_v2();
+    if (m.a[0].hc_fmt != HcQuantFmt::Q8_0) return use_q8();
     if (mode == 0 || stamp_buf != nullptr) return use_q8();
     if (mode == 1) return (gpu::is_capturing(&q) && !v2_work_ready(q)) ? use_q8() : use_v2();
 
