@@ -43,11 +43,19 @@ void df2_rope_table_cpu(const int32_t* pos, int rows, float theta, float* table)
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo,
                       float* ko, int rows, int q_heads, int k_heads, float eps, void* stream);
 
+/// Whether DFlash2's K/V context ring is stored in FP16 (half VRAM & attention bandwidth vs FP32).
+/// Controlled by XESTRATA_DF2_KV_F16 (default on; 0 keeps FP32 storage).
+bool df2_kv_f16_enabled();
+
 /// The context update's ring write: K (norm + rope) and V of `rows` rows into the head-major rings ([head][slot][128])
 /// at slot pos[r] % slots.  With `tag` (int64 per slot) the slot is stamped (*epoch << 32 | pos); the attention (same
 /// tag / epoch) ignores a slot whose stamp is not the position it expects.
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
                  float* kring, float* vring, int slots, int rows, int heads, float eps, void* stream,
+                 int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+/// Same ring write into IEEE FP16 (uint16_t) K/V rings.
+void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                 uint16_t* kring, uint16_t* vring, int slots, int rows, int heads, float eps, void* stream,
                  int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
 /// Attention of the block's `rows` query rows (8 or 16; q [rows][kv_heads * gqa][128]) over the context ring and the
@@ -58,11 +66,21 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                    const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd,
                    void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, int rows = 8,
                    int kv_heads = kDf2Kv, int gqa = kDf2Gqa, bool causal = false);
+/// Same attention reading IEEE FP16 (uint16_t) context rings.
+void df2_attention(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk,
+                   const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd,
+                   void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, int rows = 8,
+                   int kv_heads = kDf2Kv, int gqa = kDf2Gqa, bool causal = false);
 /// The same attention, returning eight FP32 rows [8][kv_heads * gqa * 128] instead of quantizing them. The output can
 /// feed a weight format with its own activation quantizer. The rings, block keys and partials have the same layout.
 void df2_attention_f32(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
                        const int32_t* anchor_pos, int ring_slots, int window, float* part, float* out, void* stream,
                        const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
+                       int kv_heads = kDf2Kv, int gqa = kDf2Gqa, bool causal = false);
+/// Same FP32-output attention reading IEEE FP16 (uint16_t) context rings.
+void df2_attention_f32(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk,
+                       const float* vblk, const int32_t* anchor_pos, int ring_slots, int window, float* part,
+                       float* out, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
                        int kv_heads = kDf2Kv, int gqa = kDf2Gqa, bool causal = false);
 /// 0: XESTRATA_DF2_ATTN_256 (auto: timed on the first window), 1: the 8-query-group form, 2: the 256-work-item
 /// form (the tests run both; the engine leaves 0).

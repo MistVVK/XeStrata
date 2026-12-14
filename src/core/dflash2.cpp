@@ -359,6 +359,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
         if (slab != nullptr) *p = reinterpret_cast<T*>(slab + off);
         return true;
     };
+    kv_f16_ = strata::kernels::df2_kv_f16_enabled();
+    const size_t ring_elem_bytes = kv_f16_ ? sizeof(uint16_t) : sizeof(float);
     const size_t B = (size_t) capacity_rows_;
     const size_t rb_cap = (size_t) kRing + capacity_rows_;
     auto carve = [&]() {
@@ -374,11 +376,12 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&part_, (size_t) strata::kernels::kDf2PartChunks * (size_t) NKV_ * (size_t) capacity_rows_ *
                           (size_t) (NH_ / NKV_) * 130) && dev(&fn_, B * N_) &&
               dev(&topval_, (size_t) (capacity_rows_ - 1) * 16) && dev(&toptok_, (size_t) (capacity_rows_ - 1) * 16) &&
-              dev(&hsel_, (size_t) (capacity_rows_ - 1) * rank_) &&
+              dev(&hsel_, B * rank_) &&
               dev(&topscratch_, (size_t) (capacity_rows_ - 1) * strata::kernels::kDf2TopBlocks * strata::kernels::kDf2TopK * 2) &&
               dev(&tag_, (size_t) kRing);
         for (int l = 0; ok && l < L_; ++l)
-            ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
+            ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_ * ring_elem_bytes) &&
+                 dev(&vring_[l], (size_t) kRing * NKV_ * HD_ * ring_elem_bytes);
         ok = ok && dev(&rb_q_, rb_cap * N_) && dev(&rb_d_, rb_cap * (N_ / 32)) && dev(&rb_pos_, rb_cap);
         return ok;
     };
@@ -432,8 +435,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
         return false;
     }
     for (int l = 0; l < L_; ++l) {
-        if (!strata::gpu::memset_async(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4, cs_) ||
-            !strata::gpu::memset_async(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4, cs_)) {
+        if (!strata::gpu::memset_async(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * ring_elem_bytes, cs_) ||
+            !strata::gpu::memset_async(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * ring_elem_bytes, cs_)) {
             err = "dflash2: ring init";
             return false;
         }
@@ -631,7 +634,17 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                     }
                 }
             }
-            if (want_subset && int4_mode != 0 && !iq_w->form.rotated) {
+            bool try_int4_subset = want_subset;
+            if (!try_int4_subset && int4_mode != 0 && !iq_w->form.rotated && full_head_ms > 0.55) {
+                size_t free_b = 0, total_b = 0;
+                const size_t est_b = (size_t) DraftHeadInt4::estimate_bytes(131072, N_);
+                const size_t min_leave = size_t(512) << 20;
+                if (!strata::gpu::mem_info(&free_b, &total_b) || free_b == 0 ||
+                    (free_b > min_leave && est_b <= free_b - min_leave)) {
+                    try_int4_subset = true;
+                }
+            }
+            if (try_int4_subset && int4_mode != 0 && !iq_w->form.rotated) {
                 auto sub = std::make_shared<DraftSubset>();
                 std::string sub_err;
                 if (sub->load_ids(vocab_file, iq_w->rows, "xestrata dflash2", sub_err) && sub->size() > 0 &&
@@ -996,8 +1009,15 @@ bool Dflash2Drafter::record_kv(int n, const uint8_t* xq, const float* xd, const 
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             if (!gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, xq, xd, err)) return false;
-            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_,
-                        eps_, cs_, tag_, d_meta_ + 18);
+            if (kv_f16_) {
+                df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_,
+                            reinterpret_cast<uint16_t*>(kring_[l]), reinterpret_cast<uint16_t*>(vring_[l]), kRing, n,
+                            NKV_, eps_, cs_, tag_, d_meta_ + 18);
+            } else {
+                df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_,
+                            reinterpret_cast<float*>(kring_[l]), reinterpret_cast<float*>(vring_[l]), kRing, n, NKV_,
+                            eps_, cs_, tag_, d_meta_ + 18);
+            }
         }
         return true;
     } catch (const std::exception& e) {
@@ -1028,8 +1048,15 @@ bool Dflash2Drafter::record_block(std::string& err) {
         if (!gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, xqp_, xdp_, err)) return false;
         df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_,
                          kblk_, B, NH_, NKV_, eps_, cs_);
-        df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs_, tag_,
-                      d_meta_ + 18, B, NKV_, NH_ / NKV_, causal_);
+        if (kv_f16_) {
+            df2_attention(qn_, reinterpret_cast<const uint16_t*>(kring_[l]),
+                          reinterpret_cast<const uint16_t*>(vring_[l]), kblk_, v_, d_meta_ + 17, kRing, window_, part_,
+                          xqp_, xdp_, cs_, tag_, d_meta_ + 18, B, NKV_, NH_ / NKV_, causal_);
+        } else {
+            df2_attention(qn_, reinterpret_cast<const float*>(kring_[l]), reinterpret_cast<const float*>(vring_[l]),
+                          kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs_, tag_, d_meta_ + 18, B, NKV_,
+                          NH_ / NKV_, causal_);
+        }
         if (!gemm({op.c_str()}, {o_}, B, xqp_, xdp_, err)) return false;
         df2_conv_rms_quant(o_, dyn_ + dyn_w / 2, dyn_w, base_a + (ptrdiff_t) 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_,
                            B, N_, group_, eps_, xqp_, xdp_, cs_);
@@ -1045,8 +1072,10 @@ bool Dflash2Drafter::record_block(std::string& err) {
     }
     // rows 1..ndraft, the head's format (fp32: fn_ + N_)
     if (!head_int4_ && !head_uses_xf_) quantize_q8_1(fn_ + N_, xq_, N_, drafts, Q81Rule::Decode, cs_);
-    df2_quant_rows(fn_ + N_, N_, drafts, xqp_, xdp_, cs_);   // and the selector projection's
-    if (!gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, drafts, xqp_, xdp_, err)) return false;
+    // The final layer's df2_conv_rms_quant already quantized all B rows of fn_ into (xqp_, xdp_).
+    // Running hidden_projection over all B rows skips a redundant quantize launch and hits the
+    // ncols == 8 MMA fast path; df2_select reads rows 1..drafts at hsel_ + rank_.
+    if (!gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, B, xqp_, xdp_, err)) return false;
     if (head_int4_) {
         head_int4_->logits(fn_ + N_, drafts, logits_, cs_);
     } else {
@@ -1055,7 +1084,7 @@ bool Dflash2Drafter::record_block(std::string& err) {
                      std::min(8, drafts - r), logits_ + (size_t) r * n_dvocab_, cs_);
     }
     df2_topk(logits_, (int) n_dvocab_, dvocab_, drafts, topscratch_, topval_, toptok_, cs_);
-    df2_select(hsel_, topval_, toptok_,
+    df2_select(hsel_ + rank_, topval_, toptok_,
                reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
                reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_,
                drafts, d_meta_ + 16, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, sel_q4_, d_draw_, d_dists_,
@@ -1131,10 +1160,7 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
             !warm({"layers.0.self_attn.o_proj.weight"}, {o_}, kRows) ||
             !warm({"layers.0.mlp.gate_proj.weight", "layers.0.mlp.up_proj.weight"}, {gate_, up_}, kRows) ||
             !warm({"layers.0.mlp.down_proj.weight"}, {mlp_}, kRows) ||
-            !warm({"candidate_selector.hidden_projection.weight"}, {hsel_}, std::min(ndraft_, kDrafts)))
-            return false;
-        if (ndraft_ > kDrafts && ndraft_ - kRows > 0 &&
-            !warm({"candidate_selector.hidden_projection.weight"}, {hsel_}, std::min(kRows, ndraft_ - kRows)))
+            !warm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kRows))
             return false;
     }
     const int saved_rows = block_rows_;
@@ -1230,11 +1256,51 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
     kv.resize((size_t) L_ * 2 * per);
     tags.resize((size_t) kRing);
     if (!strata::gpu::stream_sync(cs_)) { err = "dflash2: debug ring"; return false; }
-    for (int l = 0; l < L_; ++l) {
-        if (!strata::gpu::copy(kv.data() + ((size_t) l * 2) * per, kring_[l], per * 4) ||
-            !strata::gpu::copy(kv.data() + ((size_t) l * 2 + 1) * per, vring_[l], per * 4)) {
-            err = "dflash2: debug ring";
-            return false;
+    if (kv_f16_) {
+        auto f16_to_f32 = [](uint16_t h) -> float {
+            const uint32_t s = (uint32_t) (h >> 15) << 31;
+            const uint32_t e = (h >> 10) & 0x1fu;
+            const uint32_t m = h & 0x3ffu;
+            uint32_t u = 0;
+            if (e == 0) {
+                if (m == 0) {
+                    u = s;
+                } else {
+                    uint32_t mm = m, ee = 127u - 14u;
+                    while ((mm & 0x400u) == 0) { mm <<= 1; --ee; }
+                    u = s | (ee << 23) | ((mm & 0x3ffu) << 13);
+                }
+            } else if (e == 31u) {
+                u = s | 0x7f800000u | (m << 13);
+            } else {
+                u = s | ((e + (127u - 15u)) << 23) | (m << 13);
+            }
+            float out = 0.0f;
+            std::memcpy(&out, &u, sizeof(out));
+            return out;
+        };
+        std::vector<uint16_t> tmp(per);
+        for (int l = 0; l < L_; ++l) {
+            if (!strata::gpu::copy(tmp.data(), kring_[l], per * sizeof(uint16_t))) {
+                err = "dflash2: debug ring";
+                return false;
+            }
+            float* kd = kv.data() + ((size_t) l * 2) * per;
+            for (size_t i = 0; i < per; ++i) kd[i] = f16_to_f32(tmp[i]);
+            if (!strata::gpu::copy(tmp.data(), vring_[l], per * sizeof(uint16_t))) {
+                err = "dflash2: debug ring";
+                return false;
+            }
+            float* vd = kv.data() + ((size_t) l * 2 + 1) * per;
+            for (size_t i = 0; i < per; ++i) vd[i] = f16_to_f32(tmp[i]);
+        }
+    } else {
+        for (int l = 0; l < L_; ++l) {
+            if (!strata::gpu::copy(kv.data() + ((size_t) l * 2) * per, kring_[l], per * 4) ||
+                !strata::gpu::copy(kv.data() + ((size_t) l * 2 + 1) * per, vring_[l], per * 4)) {
+                err = "dflash2: debug ring";
+                return false;
+            }
         }
     }
     if (!strata::gpu::copy(tags.data(), tag_, (size_t) kRing * 8)) { err = "dflash2: debug ring"; return false; }
@@ -1315,8 +1381,15 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                             ok = false;
                             break;
                         }
-                        df2_kv_ring(d_kc, d_vc, f32(p + "self_attn.k_norm.weight"), d_pos, d_rope, kring_[l], vring_[l],
-                                    kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+                        if (kv_f16_) {
+                            df2_kv_ring(d_kc, d_vc, f32(p + "self_attn.k_norm.weight"), d_pos, d_rope,
+                                        reinterpret_cast<uint16_t*>(kring_[l]), reinterpret_cast<uint16_t*>(vring_[l]),
+                                        kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+                        } else {
+                            df2_kv_ring(d_kc, d_vc, f32(p + "self_attn.k_norm.weight"), d_pos, d_rope,
+                                        reinterpret_cast<float*>(kring_[l]), reinterpret_cast<float*>(vring_[l]),
+                                        kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+                        }
                     }
                     if (!ok) break;
                     if (!strata::gpu::stream_sync(cs_)) throw std::runtime_error("dflash2: batch context sync");

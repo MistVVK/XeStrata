@@ -24,6 +24,7 @@
 #include "nv_mma.hpp"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -138,9 +139,19 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
     });
 }
 
-void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
-                 float* kring, float* vring, int slots, int rows, int heads, float eps, void* stream,
-                 int64_t* tag, const int32_t* epoch_ptr) {
+bool df2_kv_f16_enabled() {
+    static const bool on = [] {
+        const char* v = strata::env_get("DF2_KV_F16");
+        return v == nullptr || *v == '\0' || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+namespace {
+template <typename KV_T>
+void df2_kv_ring_impl(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                      KV_T* kring, KV_T* vring, int slots, int rows, int heads, float eps, void* stream,
+                      int64_t* tag, const int32_t* epoch_ptr) {
     Q(stream).submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> red(4, hd), y(HD, hd);
         hd.parallel_for(sycl::nd_range<2>({(size_t) heads, (size_t) rows * HD}, {1, HD}),
@@ -155,11 +166,42 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
             const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
             const int slot = (int) (pos[r] % slots);
             const size_t at = ((size_t) h * slots + slot) * HD + d;
-            kring[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
-            vring[at] = vin[((size_t) r * heads + h) * HD + d];
+            const float kv = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+            const float vv = vin[((size_t) r * heads + h) * HD + d];
+            if constexpr (std::is_same_v<KV_T, uint16_t>) {
+                kring[at] = sycl::bit_cast<uint16_t>(sycl::half(kv));
+                vring[at] = sycl::bit_cast<uint16_t>(sycl::half(vv));
+            } else {
+                kring[at] = kv;
+                vring[at] = vv;
+            }
             if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
         });
     });
+}
+
+template <typename KV_T>
+inline sycl::float4 df2_load_kv_f4(const KV_T* ptr) {
+    if constexpr (std::is_same_v<KV_T, uint16_t>) {
+        const auto h = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(ptr);
+        return sycl::float4((float) sycl::bit_cast<sycl::half>(h[0]), (float) sycl::bit_cast<sycl::half>(h[1]),
+                            (float) sycl::bit_cast<sycl::half>(h[2]), (float) sycl::bit_cast<sycl::half>(h[3]));
+    } else {
+        return *reinterpret_cast<const sycl::float4*>(ptr);
+    }
+}
+}  // namespace
+
+void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                 float* kring, float* vring, int slots, int rows, int heads, float eps, void* stream,
+                 int64_t* tag, const int32_t* epoch_ptr) {
+    df2_kv_ring_impl<float>(kin, vin, gk, pos, table, kring, vring, slots, rows, heads, eps, stream, tag, epoch_ptr);
+}
+
+void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                 uint16_t* kring, uint16_t* vring, int slots, int rows, int heads, float eps, void* stream,
+                 int64_t* tag, const int32_t* epoch_ptr) {
+    df2_kv_ring_impl<uint16_t>(kin, vin, gk, pos, table, kring, vring, slots, rows, heads, eps, stream, tag, epoch_ptr);
 }
 
 // ---- attention: partials over 64-key chunks, then the combine.
@@ -175,8 +217,8 @@ void df2_attention_variant(int v) { g_attn_variant = v; }
 
 namespace {
 
-template <int Rows, int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false>
-sycl::event df2_attention_v1(sycl::queue& qu, const float* q, const float* kring, const float* vring, const float* kblk,
+template <int Rows, int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false, typename KV_T = float>
+sycl::event df2_attention_v1(sycl::queue& qu, const float* q, const KV_T* kring, const KV_T* vring, const float* kblk,
                              const float* vblk, const int32_t* anchor_pos, int ring_slots, int window, float* part,
                              void* xq, float* xd, const int64_t* tag, const int32_t* epoch_ptr) {
     constexpr int CK = kDf2Chunk;
@@ -217,7 +259,7 @@ sycl::event df2_attention_v1(sycl::queue& qu, const float* q, const float* kring
 #pragma unroll
                 for (int j = 0; j < 4; ++j) O[qi][j] = 0.0f;
             const int k_end = sycl::min(k_begin + CK, nkeys);
-            auto load_tile = [&](int k0, const float* ring, const float* blk) {
+            auto load_tile = [&](int k0, const KV_T* ring, const float* blk) {
                 for (int i = lane; i < 32 * (HD / 4); i += WARP) {
                     const int t = i / (HD / 4), d = (i % (HD / 4)) * 4, k = k0 + t;
                     sycl::float4 v(0.0f);
@@ -225,7 +267,7 @@ sycl::event df2_attention_v1(sycl::queue& qu, const float* q, const float* kring
                         const int64_t pos = lo + k;
                         const int slot = (int) (pos % ring_slots);
                         const bool ok = tag == nullptr || tag[slot] == (ep | pos);
-                        if (ok) v = *reinterpret_cast<const sycl::float4*>(ring + ((size_t) kvh * ring_slots + slot) * HD + d);
+                        if (ok) v = df2_load_kv_f4(ring + ((size_t) kvh * ring_slots + slot) * HD + d);
                     } else if (k < nkeys) {
                         v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * KvHeads + kvh) * HD + d);
                     }
@@ -305,8 +347,8 @@ sycl::event df2_attention_v1(sycl::queue& qu, const float* q, const float* kring
     });
 }
 
-template <int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false>
-sycl::event df2_attention_v2(sycl::queue& qu, const float* q, const float* kring, const float* vring, const float* kblk,
+template <int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false, typename KV_T = float>
+sycl::event df2_attention_v2(sycl::queue& qu, const float* q, const KV_T* kring, const KV_T* vring, const float* kblk,
                              const float* vblk, const int32_t* anchor_pos, int ring_slots, int window, float* part,
                              void* xq, float* xd, const int64_t* tag, const int32_t* epoch_ptr) {
     constexpr int CK = kDf2Chunk;
@@ -356,15 +398,14 @@ sycl::event df2_attention_v2(sycl::queue& qu, const float* q, const float* kring
 #pragma unroll
             for (int qi = 0; qi < 4; ++qi) O[qi] = sycl::float4(0.0f);
             const int k_end = sycl::min(k_begin + CK, nkeys);
-            auto load_tile = [&](int k0, const float* ring, const float* blk) {
+            auto load_tile = [&](int k0, const KV_T* ring, const float* blk) {
                 for (int i = tid; i < 32 * HD4; i += 256) {
                     const int t = i / HD4, d4 = i % HD4, k = k0 + t;
                     sycl::float4 v(0.0f);
                     if (k < nctx) {
                         if (s_ctx_ok[t] != 0u) {
                             const int slot = (int) ((lo + k) % ring_slots);
-                            v = *reinterpret_cast<const sycl::float4*>(
-                                ring + ((size_t) kvh * ring_slots + slot) * HD + (size_t) d4 * 4);
+                            v = df2_load_kv_f4(ring + ((size_t) kvh * ring_slots + slot) * HD + (size_t) d4 * 4);
                         }
                     } else if (k < nkeys) {
                         v = *reinterpret_cast<const sycl::float4*>(
@@ -481,13 +522,13 @@ sycl::event df2_attention_combine(sycl::queue& qu, const float* part, void* xq, 
     });
 }
 
-template <int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false>
-bool df2_attn_256_pays(sycl::queue& qu, const float* q, const float* kring, const float* vring, const float* kblk,
+template <int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false, typename KV_T = float>
+bool df2_attn_256_pays(sycl::queue& qu, const float* q, const KV_T* kring, const KV_T* vring, const float* kblk,
                        const float* vblk, const int32_t* anchor_pos, int ring_slots, int window, float* part,
                        void* xq, float* xd, const int64_t* tag, const int32_t* epoch_ptr) {
-    using Key = std::tuple<int, int, int, int, int>;
+    using Key = std::tuple<int, int, int, int, int, int>;
     static core::TimedCache<sycl::device, Key, bool> choices;
-    const Key key{ring_slots, window, KvHeads, Gqa, Causal ? 1 : 0};
+    const Key key{ring_slots, window, KvHeads, Gqa, Causal ? 1 : 0, (int) sizeof(KV_T)};
     if (const auto cached = choices.get(qu.get_device(), key)) return *cached;
     if (core::timing_depth != 0) return false;
     // The decode windows first come here while their queue records a graph: the two forms are then timed on a queue
@@ -502,10 +543,10 @@ bool df2_attn_256_pays(sycl::queue& qu, const float* q, const float* kring, cons
     std::vector<int8_t> b0(nxq), b1(nxq);
     std::vector<float> d0(nxd), d1(nxd);
     auto trial = [&](bool two) {
-        (two ? df2_attention_v2<KvHeads, Gqa, Causal>(pq, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
-                                                      part, xq, xd, tag, epoch_ptr)
-             : df2_attention_v1<8, KvHeads, Gqa, Causal>(pq, q, kring, vring, kblk, vblk, anchor_pos, ring_slots,
-                                                         window, part, xq, xd, tag, epoch_ptr))
+        (two ? df2_attention_v2<KvHeads, Gqa, Causal, KV_T>(pq, q, kring, vring, kblk, vblk, anchor_pos, ring_slots,
+                                                            window, part, xq, xd, tag, epoch_ptr)
+             : df2_attention_v1<8, KvHeads, Gqa, Causal, KV_T>(pq, q, kring, vring, kblk, vblk, anchor_pos, ring_slots,
+                                                               window, part, xq, xd, tag, epoch_ptr))
             .wait_and_throw();
         df2_attention_combine<8, KvHeads, Gqa>(pq, part, xq, xd).wait_and_throw();
         return true;
@@ -575,7 +616,7 @@ bool df2_nv_attn_ok(sycl::queue& qu) {
 // Matrix-engine attention for Bdraft2 (32 queries = 8 rows x 4 GQA heads, HD=128, 64-key split-K chunks):
 // 4 warps (128 threads) split HD (32 dims/warp), read FP32 K/V via coalesced float4 into 4 KiB XOR-swizzled
 // per-warp SLM, compute Q@K^T and P@V with mma.sync m16n8k16 + ldmatrix (13.4 KiB SLM -> 4 WGs/SM, zero spills).
-template <int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false>
+template <int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false, typename KV_T = float>
 struct Df2AttnNvKernel {
     static constexpr int NH = KvHeads * Gqa;
     static constexpr int QPerKv = kDf2Rows * Gqa;
@@ -588,8 +629,8 @@ struct Df2AttnNvKernel {
     static constexpr int KV_CH = 16;
 
     const float* q;
-    const float* kring;
-    const float* vring;
+    const KV_T* kring;
+    const KV_T* vring;
     const float* kblk;
     const float* vblk;
     const int32_t* anchor_pos;
@@ -671,9 +712,9 @@ struct Df2AttnNvKernel {
         float* s_part_raw = s_part.template get_multi_ptr<sycl::access::decorated::no>().get();
         sycl::group_barrier(grp);
 
-        const auto load_warp_kv = [&](const float* ring, const float* blk, int k0) {
+        const auto load_warp_kv = [&](const KV_T* ring, const float* blk, int k0) {
             using u32x4 = sycl::vec<uint32_t, 4>;
-            // D_WARP = 32 -> 4 lanes per row (each loads 8 floats = 2 float4s -> 8 halves = u32x4), 8 rows/step
+            // D_WARP = 32 -> 4 lanes per row (each loads 8 values -> 8 halves = u32x4), 8 rows/step
             const int col16 = lane & 3;
             const int row0 = lane >> 2;
             const int d_abs = dim0 + col16 * 8;
@@ -686,11 +727,15 @@ struct Df2AttnNvKernel {
                     const int64_t pos = lo + k;
                     const int slot = (int) (pos % ring_slots);
                     if (tag == nullptr || tag[slot] == (ep | pos)) {
-                        const float* src = ring + ((size_t) kvh * ring_slots + slot) * HD + d_abs;
-                        const sycl::float4 f0 = *reinterpret_cast<const sycl::float4*>(src);
-                        const sycl::float4 f1 = *reinterpret_cast<const sycl::float4*>(src + 4);
-                        v4 = u32x4{df2_pack_h2(f0.x(), f0.y()), df2_pack_h2(f0.z(), f0.w()),
-                                   df2_pack_h2(f1.x(), f1.y()), df2_pack_h2(f1.z(), f1.w())};
+                        const KV_T* src = ring + ((size_t) kvh * ring_slots + slot) * HD + d_abs;
+                        if constexpr (std::is_same_v<KV_T, uint16_t>) {
+                            v4 = *reinterpret_cast<const u32x4*>(src);
+                        } else {
+                            const sycl::float4 f0 = *reinterpret_cast<const sycl::float4*>(src);
+                            const sycl::float4 f1 = *reinterpret_cast<const sycl::float4*>(src + 4);
+                            v4 = u32x4{df2_pack_h2(f0.x(), f0.y()), df2_pack_h2(f0.z(), f0.w()),
+                                       df2_pack_h2(f1.x(), f1.y()), df2_pack_h2(f1.z(), f1.w())};
+                        }
                     }
                 } else if (k < nkeys) {
                     const float* src = blk + ((size_t) (k - nctx) * KvHeads + kvh) * HD + d_abs;
@@ -836,11 +881,11 @@ struct Df2AttnNvKernel {
     }
 };
 
-template <int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false>
-sycl::event df2_attention_nv(sycl::queue& qu, const float* q, const float* kring, const float* vring, const float* kblk,
+template <int KvHeads = kDf2Kv, int Gqa = kDf2Gqa, bool Causal = false, typename KV_T = float>
+sycl::event df2_attention_nv(sycl::queue& qu, const float* q, const KV_T* kring, const KV_T* vring, const float* kblk,
                              const float* vblk, const int32_t* anchor_pos, int ring_slots, int window, float* part,
                              const int64_t* tag, const int32_t* epoch_ptr) {
-    using K = Df2AttnNvKernel<KvHeads, Gqa, Causal>;
+    using K = Df2AttnNvKernel<KvHeads, Gqa, Causal, KV_T>;
     return qu.submit([&](sycl::handler& h) {
         K kern{
             q, kring, vring, kblk, vring == nullptr ? nullptr : vblk, anchor_pos, ring_slots, window, part, tag, epoch_ptr,
@@ -857,13 +902,13 @@ sycl::event df2_attention_nv(sycl::queue& qu, const float* q, const float* kring
     });
 }
 
-template <int KvHeads, int Gqa, bool Causal>
-void df2_attention_impl(sycl::queue& qu, const float* q, const float* kring, const float* vring, const float* kblk,
+template <int KvHeads, int Gqa, bool Causal, typename KV_T>
+void df2_attention_impl(sycl::queue& qu, const float* q, const KV_T* kring, const KV_T* vring, const float* kblk,
                         const float* vblk, const int32_t* anchor_pos, int ring_slots, int window, float* part,
                         void* xq, float* xd, const int64_t* tag, const int32_t* epoch_ptr, int rows) {
     if (rows == 16) {
-        df2_attention_v1<16, KvHeads, Gqa, Causal>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
-                                                   part, xq, xd, tag, epoch_ptr);
+        df2_attention_v1<16, KvHeads, Gqa, Causal, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots,
+                                                         window, part, xq, xd, tag, epoch_ptr);
         df2_attention_combine<16, KvHeads, Gqa>(qu, part, xq, xd);
         return;
     }
@@ -876,29 +921,30 @@ void df2_attention_impl(sycl::queue& qu, const float* q, const float* kring, con
         throw std::runtime_error("xestrata: XESTRATA_DF2_ATTN_256 must be auto, 0 or 1");
     }();
     const int forced = g_attn_variant != 0 ? (g_attn_variant == 2 ? 1 : -1) : env;
-    const bool two = forced == 1 ||
-                     (forced == 0 &&
-                      df2_attn_256_pays<KvHeads, Gqa, Causal>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots,
-                                                              window, part, xq, xd, tag, epoch_ptr));
-    (two ? df2_attention_v2<KvHeads, Gqa, Causal>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
-                                                  part, xq, xd, tag, epoch_ptr)
-         : df2_attention_v1<8, KvHeads, Gqa, Causal>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
-                                                     part, xq, xd, tag, epoch_ptr));
+    const bool two =
+        forced == 1 ||
+        (forced == 0 && df2_attn_256_pays<KvHeads, Gqa, Causal, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos,
+                                                                      ring_slots, window, part, xq, xd, tag,
+                                                                      epoch_ptr));
+    (two ? df2_attention_v2<KvHeads, Gqa, Causal, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
+                                                        part, xq, xd, tag, epoch_ptr)
+         : df2_attention_v1<8, KvHeads, Gqa, Causal, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots,
+                                                           window, part, xq, xd, tag, epoch_ptr));
     df2_attention_combine<8, KvHeads, Gqa>(qu, part, xq, xd);
 }
 
-template <int KvHeads, int Gqa, bool Causal>
-void df2_attention_f32_impl(sycl::queue& qu, const float* q, const float* kring, const float* vring, const float* kblk,
+template <int KvHeads, int Gqa, bool Causal, typename KV_T>
+void df2_attention_f32_impl(sycl::queue& qu, const float* q, const KV_T* kring, const KV_T* vring, const float* kblk,
                             const float* vblk, const int32_t* anchor_pos, int ring_slots, int window, float* part,
                             float* out, const int64_t* tag, const int32_t* epoch) {
     constexpr int NH = KvHeads * Gqa;
     constexpr int QPerKv = kDf2Rows * Gqa;
     if (df2_nv_attn_ok(qu)) {
-        df2_attention_nv<KvHeads, Gqa, Causal>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
-                                               tag, epoch);
+        df2_attention_nv<KvHeads, Gqa, Causal, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
+                                                     part, tag, epoch);
     } else {
-        df2_attention_v2<KvHeads, Gqa, Causal>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
-                                               nullptr, nullptr, tag, epoch);
+        df2_attention_v2<KvHeads, Gqa, Causal, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
+                                                     part, nullptr, nullptr, tag, epoch);
     }
     qu.parallel_for(sycl::nd_range<1>((size_t) KvHeads * (size_t) QPerKv * HD, HD), [=](nd_item<1> it) {
         const int a = (int) it.get_group(0), kvh = a / QPerKv, qi = a % QPerKv, d = (int) it.get_local_id(0);
@@ -917,57 +963,91 @@ void df2_attention_f32_impl(sycl::queue& qu, const float* q, const float* kring,
     });
 }
 
+template <typename KV_T>
+void df2_attention_dispatch(const float* q, const KV_T* kring, const KV_T* vring, const float* kblk, const float* vblk,
+                            const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd,
+                            void* stream, const int64_t* tag, const int32_t* epoch_ptr, int rows, int kv_heads, int gqa,
+                            bool causal) {
+    sycl::queue& qu = Q(stream);
+    if (kv_heads == 8 && gqa == 4) {
+        if (causal)
+            df2_attention_impl<8, 4, true, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
+                                                 xq, xd, tag, epoch_ptr, rows);
+        else
+            df2_attention_impl<8, 4, false, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
+                                                  xq, xd, tag, epoch_ptr, rows);
+        return;
+    }
+    if (kv_heads == 2 && gqa == 8) {
+        if (causal)
+            df2_attention_impl<2, 8, true, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
+                                                 xq, xd, tag, epoch_ptr, rows);
+        else
+            df2_attention_impl<2, 8, false, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
+                                                  xq, xd, tag, epoch_ptr, rows);
+        return;
+    }
+    throw std::invalid_argument("df2_attention: unsupported (kv_heads, gqa) shape");
+}
+
+template <typename KV_T>
+void df2_attention_f32_dispatch(const float* q, const KV_T* kring, const KV_T* vring, const float* kblk,
+                                const float* vblk, const int32_t* anchor_pos, int ring_slots, int window, float* part,
+                                float* out, void* stream, const int64_t* tag, const int32_t* epoch, int kv_heads,
+                                int gqa, bool causal) {
+    sycl::queue& qu = Q(stream);
+    if (kv_heads == 8 && gqa == 4) {
+        if (causal)
+            df2_attention_f32_impl<8, 4, true, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
+                                                     part, out, tag, epoch);
+        else
+            df2_attention_f32_impl<8, 4, false, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
+                                                      part, out, tag, epoch);
+        return;
+    }
+    if (kv_heads == 2 && gqa == 8) {
+        if (causal)
+            df2_attention_f32_impl<2, 8, true, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
+                                                     part, out, tag, epoch);
+        else
+            df2_attention_f32_impl<2, 8, false, KV_T>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
+                                                      part, out, tag, epoch);
+        return;
+    }
+    throw std::invalid_argument("df2_attention_f32: unsupported (kv_heads, gqa) shape");
+}
+
 }  // namespace
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
                    const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd,
                    void* stream, const int64_t* tag, const int32_t* epoch_ptr, int rows,
                    int kv_heads, int gqa, bool causal) {
-    sycl::queue& qu = Q(stream);
-    if (kv_heads == 8 && gqa == 4) {
-        if (causal)
-            df2_attention_impl<8, 4, true>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd,
-                                           tag, epoch_ptr, rows);
-        else
-            df2_attention_impl<8, 4, false>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd,
-                                            tag, epoch_ptr, rows);
-        return;
-    }
-    if (kv_heads == 2 && gqa == 8) {
-        if (causal)
-            df2_attention_impl<2, 8, true>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd,
-                                           tag, epoch_ptr, rows);
-        else
-            df2_attention_impl<2, 8, false>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd,
-                                            tag, epoch_ptr, rows);
-        return;
-    }
-    throw std::invalid_argument("df2_attention: unsupported (kv_heads, gqa) shape");
+    df2_attention_dispatch<float>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream,
+                                  tag, epoch_ptr, rows, kv_heads, gqa, causal);
+}
+
+void df2_attention(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk,
+                   const int32_t* anchor_pos, int ring_slots, int window, float* part, void* xq, float* xd,
+                   void* stream, const int64_t* tag, const int32_t* epoch_ptr, int rows,
+                   int kv_heads, int gqa, bool causal) {
+    df2_attention_dispatch<uint16_t>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream,
+                                     tag, epoch_ptr, rows, kv_heads, gqa, causal);
 }
 
 void df2_attention_f32(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk,
                        const int32_t* anchor_pos, int ring_slots, int window, float* part, float* out, void* stream,
                        const int64_t* tag, const int32_t* epoch, int kv_heads, int gqa, bool causal) {
-    sycl::queue& qu = Q(stream);
-    if (kv_heads == 8 && gqa == 4) {
-        if (causal)
-            df2_attention_f32_impl<8, 4, true>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
-                                               out, tag, epoch);
-        else
-            df2_attention_f32_impl<8, 4, false>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
-                                                out, tag, epoch);
-        return;
-    }
-    if (kv_heads == 2 && gqa == 8) {
-        if (causal)
-            df2_attention_f32_impl<2, 8, true>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
-                                               out, tag, epoch);
-        else
-            df2_attention_f32_impl<2, 8, false>(qu, q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
-                                                out, tag, epoch);
-        return;
-    }
-    throw std::invalid_argument("df2_attention_f32: unsupported (kv_heads, gqa) shape");
+    df2_attention_f32_dispatch<float>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, out, stream,
+                                      tag, epoch, kv_heads, gqa, causal);
+}
+
+void df2_attention_f32(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk,
+                       const float* vblk, const int32_t* anchor_pos, int ring_slots, int window, float* part,
+                       float* out, void* stream, const int64_t* tag, const int32_t* epoch, int kv_heads, int gqa,
+                       bool causal) {
+    df2_attention_f32_dispatch<uint16_t>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, out, stream,
+                                         tag, epoch, kv_heads, gqa, causal);
 }
 
 // ---- the drafter's GEMM: fused multi-matrix launch (Df2Segs) with warp row-split variants (R rows per sub-group).
@@ -1890,8 +1970,7 @@ struct Df2Q8MmaKernel {
     }
 #endif
 
-    [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
-    void operator()(nd_item<1> it) const {
+    void run_body(nd_item<1> it) const {
 #if defined(__SYCL_DEVICE_ONLY__) && !defined(__NVPTX__) && !defined(__AMDGCN__)
         if constexpr (P == 0 || P == 1) {
             jm_body(it);
@@ -1909,6 +1988,21 @@ struct Df2Q8MmaKernel {
         }
 #endif
         (void) it;
+    }
+
+    [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(nd_item<1> it) const requires(P != 0) {
+        run_body(it);
+    }
+    void operator()(nd_item<1> it) const requires(P == 0) {
+        run_body(it);
+    }
+    // Xe2 XMX16 (P == 0) holds weight/activation/accumulator tiles live across the K-step loop;
+    // requesting large-GRF (256) eliminates 128-GRF register spills on Xe2 hardware.
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const requires(P == 0) {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<STRATA_SUB_GROUP(SG)>};
     }
 };
 

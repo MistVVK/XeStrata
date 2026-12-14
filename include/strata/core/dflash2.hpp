@@ -269,8 +269,9 @@ private:
     }();
     bool coupled_draft_ = false;
     AltBranch alt_branch_{};
-    float* kring_[8] = {};
-    float* vring_[8] = {};
+    uint8_t* kring_[8] = {};        ///< [NKV_][kRing][HD_] in FP16 (kv_f16_) or FP32
+    uint8_t* vring_[8] = {};
+    bool kv_f16_ = false;           ///< K/V context ring stored in FP16 (XESTRATA_DF2_KV_F16, default on)
     uint8_t* xq_ = nullptr;         ///< the head's q8_1 activations
     uint8_t* xqp_ = nullptr;        ///< planar activations of the block's GEMMs
     float* xdp_ = nullptr;

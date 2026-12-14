@@ -483,7 +483,7 @@
   },
   "DF2_ATTN_256": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:872"
+    "src/kernels/xe/dflash2.cpp:917"
    ]
   },
   "DF2_BLOCK_LOG": {
@@ -494,24 +494,29 @@
   },
   "DF2_GEMM_MMA": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:2140"
+    "src/kernels/xe/dflash2.cpp:2234"
    ]
   },
   "DF2_GEMM_PAIR16": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:2133"
+    "src/kernels/xe/dflash2.cpp:2227"
    ]
   },
   "DF2_HEAD": {
    "reads": [
-    "src/core/dflash2.cpp:445",
-    "src/core/dflash2.cpp:451"
+    "src/core/dflash2.cpp:448",
+    "src/core/dflash2.cpp:454"
+   ]
+  },
+  "DF2_KV_F16": {
+   "reads": [
+    "src/kernels/xe/dflash2.cpp:144"
    ]
   },
   "DF2_LOG_MIB": {
    "reads": [
     "src/core/bdraft2_runner.cpp:266",
-    "src/core/dflash2.cpp:415",
+    "src/core/dflash2.cpp:418",
     "src/core/rad_dflash2_runner.cpp:582"
    ]
   },
@@ -525,13 +530,13 @@
   "DF2_RING_LOG": {
    "reads": [
     "src/core/bdraft2_runner.cpp:264",
-    "src/core/dflash2.cpp:413",
+    "src/core/dflash2.cpp:416",
     "src/core/rad_dflash2_runner.cpp:580"
    ]
   },
   "DF2_RING_STATS": {
    "reads": [
-    "src/core/dflash2.cpp:1215"
+    "src/core/dflash2.cpp:1241"
    ]
   },
   "DF2_STATIC": {
@@ -2133,7 +2138,7 @@
   },
   "NO_XMX": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:557",
+    "src/kernels/xe/dflash2.cpp:598",
     "src/kernels/xe/matrix_report.cpp:32",
     "src/kernels/xe/qsa_decode_attn.cpp:378",
     "src/kernels/xe/shead.cpp:50"
