@@ -52,6 +52,11 @@ bool is_owned(const void* p);
 /// When `owner_device` is non-null, writes the owning engine device ordinal.
 bool contains(const void* p, int* owner_device = nullptr);
 
+/// True when memory registered via gpu::host_register on the current HIP device has an identity device pointer
+/// (hipHostGetDevicePointer(p) == p), so GPU kernels can read registered host memory at its host address.
+/// Probed once per device and cached.
+bool registered_identity_alias();
+
 const char* mode_name(int mode);
 
 }  // namespace strata::core::hip_arena

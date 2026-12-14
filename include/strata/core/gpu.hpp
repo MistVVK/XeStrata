@@ -90,9 +90,9 @@ inline bool device_pointer(void** d, const void* h) {
     return *d != nullptr;
 }
 /// Whether the current GPU's kernels can read the host memory at `p` in place, as the PCIe share reads the missed
-/// experts: host USM of its own runtime.  A CUDA or HIP GPU also reads host memory registered on it (host_register,
-/// mapped at the same address: kernels_read_registered); a Level Zero GPU reads neither another context's host USM
-/// nor a registration, which is for copies only.
+/// experts: host USM of its own runtime.  A CUDA GPU (and a HIP runtime whose hipHostRegister gives an identity
+/// device pointer, probed once per device) also reads host memory registered on it (kernels_read_registered); a Level
+/// Zero GPU or a HIP runtime with non-identity registration aliases uses registrations for copies only.
 bool kernels_read_host(const void* p);
 bool kernels_read_registered();
 /// Whether the current GPU's copies can read a mapped file's pages in place (neither USM nor registered).  Not a Level

@@ -732,7 +732,12 @@ bool kernels_read_host(const void* p) {
     catch (const std::exception&) { return false; }
 }
 
-bool kernels_read_registered() { return rt().device().get_backend() != sycl::backend::ext_oneapi_level_zero; }
+bool kernels_read_registered() {
+    const auto b = rt().device().get_backend();
+    if (b == sycl::backend::ext_oneapi_level_zero) return false;
+    if (b == sycl::backend::ext_oneapi_hip) return core::hip_arena::registered_identity_alias();
+    return true;
+}
 
 bool copies_read_mapped_files() { return rt().device().get_backend() == sycl::backend::ext_oneapi_cuda; }
 

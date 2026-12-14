@@ -835,4 +835,34 @@ bool contains(const void* p, int* owner_device) {
     return false;
 }
 
+bool registered_identity_alias() {
+    if (!active()) return false;
+    auto& rt = Runtime::get();
+    const int ordinal = rt.ordinal();
+    static std::mutex mu;
+    static std::map<int, bool> cache;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (auto it = cache.find(ordinal); it != cache.end()) return it->second;
+    }
+    bool identity = false;
+    constexpr size_t kProbeBytes = 4096;
+    if (void* p = page_alloc(kProbeBytes); p != nullptr) {
+        if (gpu::host_register(p, kProbeBytes)) {
+            const HipApi& api = hip_api();
+            const int hip_dev = current_hip_device(rt);
+            HipDevGuard dg(api, hip_dev);
+            void* d = nullptr;
+            const int rc = api.host_dev_ptr(&d, p, 0u);
+            if (rc == 0 && d == p) identity = true;
+            else clear_hip_error(api);
+            gpu::host_unregister(p);
+        }
+        page_free(p);
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    cache[ordinal] = identity;
+    return identity;
+}
+
 }  // namespace strata::core::hip_arena
