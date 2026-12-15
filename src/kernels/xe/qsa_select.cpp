@@ -1322,22 +1322,22 @@ sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores_all,
                 int64_t base_b = b0;
                 const bool f4_ok = ((reinterpret_cast<uintptr_t>(scores + b0) & 15u) == 0u);
                 if (f4_ok) {
-                    for (; base_b + 4 * kFilterT <= b1; base_b += 4 * kFilterT) {
+                    // All blocks strictly below n_bid have constant weight BlockSize: eliminate redundant
+                    // reduce_over_group barrier on every active 1024-block slice.
+                    const int64_t b1_full = (b1 < n_bid) ? b1 : n_bid;
+                    for (; base_b + 4 * kFilterT <= b1_full; base_b += 4 * kFilterT) {
                         const int64_t tb = base_b + (int64_t) t * 4;
                         const sycl::float4 sv = *reinterpret_cast<const sycl::float4*>(scores + tb);
                         const uint32_t k0 = order_key(sv.x()), k1 = order_key(sv.y());
                         const uint32_t k2 = order_key(sv.z()), k3 = order_key(sv.w());
-                        const int w0 = weight(tb + 0), w1 = weight(tb + 1), w2 = weight(tb + 2), w3 = weight(tb + 3);
-                        const int h0 = (w0 > 0 && k0 >= lb) ? 1 : 0;
-                        const int h1 = (w1 > 0 && k1 >= lb) ? 1 : 0;
-                        const int h2 = (w2 > 0 && k2 >= lb) ? 1 : 0;
-                        const int h3 = (w3 > 0 && k3 >= lb) ? 1 : 0;
+                        const int h0 = (k0 >= lb) ? 1 : 0;
+                        const int h1 = (k1 >= lb) ? 1 : 0;
+                        const int h2 = (k2 >= lb) ? 1 : 0;
+                        const int h3 = (k3 >= lb) ? 1 : 0;
                         const int nh = h0 + h1 + h2 + h3;
                         if (!sycl::any_of_group(grp, nh != 0)) continue;
                         const int off = sycl::exclusive_scan_over_group(grp, nh, sycl::plus<int>());
                         const int tot_hit = sycl::group_broadcast(grp, off + nh, kFilterT - 1);
-                        const int my_c = (h0 ? w0 : 0) + (h1 ? w1 : 0) + (h2 ? w2 : 0) + (h3 ? w3 : 0);
-                        const int tot_cells = sycl::reduce_over_group(grp, my_c, sycl::plus<int>());
                         if (local_cnt + tot_hit <= kTopkWgCap) {
                             int pos = local_cnt + off;
                             if (h0) { scratch->wg_key[wg][pos] = k0; scratch->wg_idx[wg][pos++] = int32_t(tb + 0); }
@@ -1348,7 +1348,7 @@ sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores_all,
                             local_ovf = true;
                         }
                         local_cnt += tot_hit;
-                        local_cells += tot_cells;
+                        local_cells += tot_hit * BlockSize;
                     }
                 }
                 for (; base_b < b1; base_b += kFilterT) {
@@ -3388,10 +3388,11 @@ void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq
     static const bool multi_on = strata::env_auto("TOPK_MULTI") != 0;
     static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
     static const bool old = strata::env_get("TOPK_OLD") != nullptr;
-    if (nq == 1 && multi_on && sample_on && !old && max_blocks > static_cast<int64_t>(TK_CACHED_T) * TK_CACHED_ROUNDS &&
-        topk_sample_fits<R>(q) && topk_wide_fits<R, false>(q)) {
+    if (nq <= kTopkMultiMaxQ && multi_on && sample_on && !old &&
+        max_blocks > static_cast<int64_t>(TK_CACHED_T) * TK_CACHED_ROUNDS && topk_sample_fits<R>(q) &&
+        topk_wide_fits<R, false>(q)) {
         if (TopkT1Scratch* scratch = topk_t1_scratch_buf(q); scratch != nullptr) {
-            launch_topk_t1_multi<R, true>(q, scores, steps, max_blocks, cap, budget, ids, scratch);
+            launch_topk_t1_multi<R, true>(q, scores, steps, max_blocks, cap, budget, ids, scratch, nq);
             return;
         }
     }
