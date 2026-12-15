@@ -6965,34 +6965,37 @@ struct MadgRawVec16 {
 
 template<int KBITS>
 SYCL_ESIMD_FUNCTION inline simd<uint32_t, 16> fetch_madg_step16(const uint32_t* p) {
-    simd<uint32_t, 16> buf = 0u;
     if constexpr (KBITS == 3) {
-        buf.template select<4, 1>(0) = block_load<uint32_t, 4>(p);
-        buf.template select<2, 1>(4) = block_load<uint32_t, 2>(p + 4);
+        const simd<uint32_t, 4> b0 = block_load<uint32_t, 4>(p);
+        const simd<uint32_t, 2> b1 = block_load<uint32_t, 2>(p + 4);
+        const uint32_t u0 = b0[0], u1 = b0[1], u2 = b0[2], u3 = b0[3], u4 = b1[0], u5 = b1[1];
+        const simd<uint32_t, 16> lo({u0, u0, u0, u1, u1, u1, u2, u2, u3, u3, u3, u4, u4, u4, u5, u5});
+        const simd<uint32_t, 16> hi({0u, 0u, u1, 0u, 0u, u2, 0u, 0u, 0u, 0u, u4, 0u, 0u, u5, 0u, 0u});
+        const simd<uint32_t, 16> sb({0u, 12u, 24u, 4u, 16u, 28u, 8u, 20u, 0u, 12u, 24u, 4u, 16u, 28u, 8u, 20u});
+        const simd<uint32_t, 16> rsb({0u, 0u, 8u, 0u, 0u, 4u, 0u, 0u, 0u, 0u, 8u, 0u, 0u, 4u, 0u, 0u});
+        return (lo >> sb) | (hi << rsb);
     } else if constexpr (KBITS == 5) {
-        buf.template select<8, 1>(0) = block_load<uint32_t, 8>(p);
-        buf.template select<2, 1>(8) = block_load<uint32_t, 2>(p + 8);
+        const simd<uint32_t, 8> b0 = block_load<uint32_t, 8>(p);
+        const simd<uint32_t, 2> b1 = block_load<uint32_t, 2>(p + 8);
+        const uint32_t u0 = b0[0], u1 = b0[1], u2 = b0[2], u3 = b0[3], u4 = b0[4], u5 = b0[5], u6 = b0[6], u7 = b0[7],
+                       u8 = b1[0], u9 = b1[1];
+        const simd<uint32_t, 16> lo({u0, u0, u1, u1, u2, u3, u3, u4, u5, u5, u6, u6, u7, u8, u8, u9});
+        const simd<uint32_t, 16> hi({0u, u1, 0u, u2, u3, 0u, u4, 0u, 0u, u6, 0u, u7, u8, 0u, u9, 0u});
+        const simd<uint32_t, 16> sb({0u, 20u, 8u, 28u, 16u, 4u, 24u, 12u, 0u, 20u, 8u, 28u, 16u, 4u, 24u, 12u});
+        const simd<uint32_t, 16> rsb({0u, 12u, 0u, 4u, 16u, 0u, 8u, 0u, 0u, 12u, 0u, 4u, 16u, 0u, 8u, 0u});
+        return (lo >> sb) | (hi << rsb);
     } else {
-        buf.template select<8, 1>(0) = block_load<uint32_t, 8>(p);
-        buf.template select<4, 1>(8) = block_load<uint32_t, 4>(p + 8);
-        buf.template select<2, 1>(12) = block_load<uint32_t, 2>(p + 12);
+        const simd<uint32_t, 8> b0 = block_load<uint32_t, 8>(p);
+        const simd<uint32_t, 4> b1 = block_load<uint32_t, 4>(p + 8);
+        const simd<uint32_t, 2> b2 = block_load<uint32_t, 2>(p + 12);
+        const uint32_t u0 = b0[0], u1 = b0[1], u2 = b0[2], u3 = b0[3], u4 = b0[4], u5 = b0[5], u6 = b0[6], u7 = b0[7],
+                       u8 = b1[0], u9 = b1[1], u10 = b1[2], u11 = b1[3], u12 = b2[0], u13 = b2[1];
+        const simd<uint32_t, 16> lo({u0, u0, u1, u2, u3, u4, u5, u6, u7, u7, u8, u9, u10, u11, u12, u13});
+        const simd<uint32_t, 16> hi({0u, u1, u2, u3, u4, u5, u6, 0u, 0u, u8, u9, u10, u11, u12, u13, 0u});
+        const simd<uint32_t, 16> sb({0u, 28u, 24u, 20u, 16u, 12u, 8u, 4u, 0u, 28u, 24u, 20u, 16u, 12u, 8u, 4u});
+        const simd<uint32_t, 16> rsb({0u, 4u, 8u, 12u, 16u, 20u, 24u, 0u, 0u, 4u, 8u, 12u, 16u, 20u, 24u, 0u});
+        return (lo >> sb) | (hi << rsb);
     }
-    simd<uint32_t, 16> out;
-    constexpr uint32_t kWidth = static_cast<uint32_t>(4 * KBITS);
-    unroll_n<16>([&](auto l_tag) SYCL_ESIMD_FUNCTION {
-        constexpr int l = decltype(l_tag)::value;
-        constexpr uint32_t bit0 = static_cast<uint32_t>(l) * kWidth;
-        constexpr int qi = static_cast<int>(bit0 >> 5);
-        constexpr uint32_t sb = bit0 & 31u;
-        const uint32_t lo = buf[qi];
-        if constexpr (sb + kWidth > 32u) {
-            const uint32_t hi = buf[qi + 1];
-            out[l] = (lo >> sb) | (hi << (32u - sb));
-        } else {
-            out[l] = lo >> sb;
-        }
-    });
-    return out;
 }
 
 template<int G, int KBITS>
