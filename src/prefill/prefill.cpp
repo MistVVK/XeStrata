@@ -1650,11 +1650,21 @@ namespace {
 constexpr int64_t kDefaultGemmScratchElems = 32ll << 20;   // baseline FP16 elements for Qwen3.8 dense weights
 
 int64_t dynamic_gemm_scratch_elems(const core::ModelGeometry& g, int device,
-                                   uint64_t avail_bytes = core::PrefillVramBudget::kAutoAvail) {
+                                   uint64_t avail_bytes = core::PrefillVramBudget::kAutoAvail,
+                                   int64_t chunk = 0) {
     // Largest dense projection in Qwen3.8 family: attn_qkv (10240 x 2560 = 26.2M) or q_proj (12288 x 2560 = 31.5M).
+    // When chunk > 0, also cover unsplit IQR quantized activations + group128 FP32 scales [chunk, max_act_k] so large
+    // chunks (e.g. 32768 on 32 GiB GPUs) keep Gemm::can_cache_iqr, fused QSA EPI==2, and unsplit ssm_out enabled.
     const int64_t q_dim = g.n_head * g.head_dim;
-    const int64_t max_elems = std::max<int64_t>({kDefaultGemmScratchElems, q_dim * 2 * g.n_embd,
-                                                 (int64_t) g.n_embd * g.n_embd * 4});
+    int64_t max_elems = std::max<int64_t>({kDefaultGemmScratchElems, q_dim * 2 * g.n_embd,
+                                           (int64_t) g.n_embd * g.n_embd * 4});
+    if (chunk > 0) {
+        const int64_t max_act_k =
+            (std::max<int64_t>({g.n_embd + g.n_ff, q_dim, g.ssm_value_dim, 128}) + 127) & ~int64_t{127};
+        const int64_t per_row_b = max_act_k + (max_act_k / 128) * (int64_t) sizeof(float);
+        const int64_t want_act_b = chunk * per_row_b + 1024;
+        max_elems = std::max<int64_t>(max_elems, (want_act_b + 1) / 2);
+    }
     const int64_t max_k = std::max<int64_t>({g.n_embd, q_dim, (int64_t) g.hc * g.n_embd});
     const int64_t min_strip = std::min<int64_t>(max_elems, 16ll * std::max<int64_t>(max_k, 1));
     const uint64_t planned_b = core::PrefillVramBudget::for_device(device).plan_gemm_scratch_bytes(
@@ -2579,7 +2589,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                 borrow != nullptr ? std::max<uint64_t>(pool, borrow_bytes) : pool, reserve, tight, is_uma);
         }
         m.gemm_scratch_elems = dynamic_gemm_scratch_elems(
-            g, dev, borrow != nullptr ? borrow_bytes : core::PrefillVramBudget::kAutoAvail);
+            g, dev, borrow != nullptr ? borrow_bytes : core::PrefillVramBudget::kAutoAvail, chunk);
         uint16_t* gs = o.take<uint16_t>((size_t) m.gemm_scratch_elems, ok);
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
         core::PrefillVramBudget::for_device(dev).reserve_external(
@@ -3141,7 +3151,9 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     bool ok = true;
     Alloc o;
     o.count_only = true;
-    o.take<uint16_t>((size_t) dynamic_gemm_scratch_elems(g, core::current_device()), ok);
+    o.take<uint16_t>((size_t) dynamic_gemm_scratch_elems(g, core::current_device(),
+                                                         core::PrefillVramBudget::kAutoAvail, chunk),
+                     ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     f(T * N); f(T * D); f(T * HC);
     if (strata::kernels::flash_loop::adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }   // R_anchor/mprev/m0/cd_omega
@@ -3182,7 +3194,9 @@ uint64_t Prefill::bytes_needed_mix_est(const core::ModelGeometry& g, int64_t max
     bool ok = true;
     Alloc o;
     o.count_only = true;
-    o.take<uint16_t>((size_t) dynamic_gemm_scratch_elems(g, core::current_device()), ok);
+    o.take<uint16_t>((size_t) dynamic_gemm_scratch_elems(g, core::current_device(),
+                                                         core::PrefillVramBudget::kAutoAvail, chunk),
+                     ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     f(T * N); f(T * D); f(T * HC);
     if (strata::kernels::flash_loop::adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }
@@ -4073,16 +4087,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                       (wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::TrellisLut ||
                        wsg_chk->iq->form.kind == strata::kernels::iqr::Kind::TrellisMadG))) &&
                     (wsg_chk->iq->form.is_mix_v2() || strata::kernels::iqr::mma_usable(m.cs))) {
+                    const core::WeightRef* wsd_chk = lv.get("ffn_down_shexp.weight");
                     const bool v2_sh = wsg_chk->iq->form.is_mix_v2();
                     const bool r_sh = wsg_chk->iq->form.rotated;
                     const bool g2_sh = !v2_sh &&
                                        (wsg_chk->iq->form.scale == strata::kernels::iqr::ScaleKind::U8Group256RowBf16);
+                    const bool d_v2 = (wsd_chk != nullptr && wsd_chk->iq != nullptr) && wsd_chk->iq->form.is_mix_v2();
+                    const bool d_g2 = (wsd_chk != nullptr && wsd_chk->iq != nullptr) && !d_v2 &&
+                                      wsd_chk->iq->form.has_256_group();
                     const size_t xq_b = (static_cast<size_t>(T) * static_cast<size_t>(N) + 255u) & ~size_t{255u};
                     const size_t ngrp = static_cast<size_t>(N / (g2_sh ? 256 : strata::kernels::iqr::kBlockK));
                     const size_t xs_b = (static_cast<size_t>(T) * ngrp * sizeof(float) + 255u) & ~size_t{255u};
-                    mix_skips = m.mix_moe->can_reuse_pre_xq(l_idx, r_sh, g2_sh, v2_sh, wsg_chk->iq->form.fwht_block,
+                    const size_t c_xq_b = (static_cast<size_t>(t_gemm_v) * static_cast<size_t>(N) + 255u) & ~size_t{255u};
+                    const size_t c_xs_b = (static_cast<size_t>(t_gemm_v) * ngrp * sizeof(float) + 255u) & ~size_t{255u};
+                    const size_t d_ngrp = static_cast<size_t>(FF / (d_g2 ? 256 : strata::kernels::iqr::kBlockK));
+                    const size_t sh_xq_b =
+                        (static_cast<size_t>(t_gemm_v) * static_cast<size_t>(FF) + 255u) & ~size_t{255u};
+                    const size_t sh_xs_b =
+                        (static_cast<size_t>(t_gemm_v) * d_ngrp * sizeof(float) + 255u) & ~size_t{255u};
+                    const size_t scr_b = static_cast<size_t>(m.gemm.scratch_elems()) * sizeof(uint16_t);
+                    mix_skips = wsd_chk != nullptr && wsd_chk->iq != nullptr &&
+                                m.mix_moe->can_reuse_pre_xq(l_idx, r_sh, g2_sh, v2_sh, wsg_chk->iq->form.fwht_block,
                                                             wsg_chk->iq->form.xform_id) &&
-                                m.gemm.can_cache_iqr(t_gemm_v, N, g2_sh) && (xq_b + xs_b <= m.mix_moe_scratch_bytes);
+                                m.gemm.can_cache_iqr(t_gemm_v, N, g2_sh) &&
+                                (c_xq_b + c_xs_b + sh_xq_b + sh_xs_b <= scr_b) && (xq_b + xs_b <= m.mix_moe_scratch_bytes);
                 }
             }
             return ((h_idx != 0) && !mix_skips) ||
@@ -4926,6 +4954,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (has_gate_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert,
                                                                            pass, l, strata::kernels::flash_loop::Target::MoeGate, (int) T, m.cs);
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs, (int) K);
+                    // Run shared-expert scalar gate before iqr_pair so CUDA/HIP bf16_through_f16 never overwrites
+                    // moe_pre_xq cached inside m.gemm.scratch().
+                    if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
+                    m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T_gemm, 1, N);
+                    if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T_gemm, 1, N, 0, true);
                     // the shared expert and its scalar gate
                     auto can_defer_combine = [&]() -> bool {
                         static const bool dbg_nan_env = strata::env_get("DBG_NAN") != nullptr;
@@ -5104,9 +5137,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (has_sh_l) strata::kernels::flash_loop::lora_add_f16(m.sh_h, (int) FF, m.shared, (int) N, pass, l,
                                                                                  strata::kernels::flash_loop::Target::ShDown, (int) T, m.cs);
                     }
-                    if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-                    m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T_gemm, 1, N);
-                    if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T_gemm, 1, N, 0, true);
                     // group the (token, k) pairs by expert (E1 GPU grouping when enabled, else host grouping)
                     pt.mark(kPfHostGroup, cs);
                     const auto t_route = Clock::now();
