@@ -74,7 +74,7 @@ template <int NPL>
 sycl::event launch_native_router(sycl::queue& q, const float* logits_all, int32_t* ids_all, float* weights_all, int n_tok,
                                  int n_expert, int k, bool norm = true, float scale = 1.0f, int ced_native_k = 0,
                                  float ced_theta = 0.0f) {
-    if (n_tok >= 8)
+    if (n_tok >= 64)
         return launch_native_router_per<NPL, 8>(q, logits_all, ids_all, weights_all, n_tok, n_expert, k, norm, scale,
                                                 ced_native_k, ced_theta);
     return launch_native_router_per<NPL, 1>(q, logits_all, ids_all, weights_all, n_tok, n_expert, k, norm, scale,
