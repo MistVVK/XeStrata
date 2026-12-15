@@ -985,7 +985,7 @@
   },
   "GR_UP_PTX": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:4168"
+    "src/kernels/xe/fused_gr.cpp:4227"
    ]
   },
   "GUIDANCE_DUMP": {
@@ -1005,12 +1005,12 @@
   },
   "HC_DOWN_FUSE": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:4966"
+    "src/kernels/xe/fused_gr.cpp:5025"
    ]
   },
   "HC_ESIMD": {
    "reads": [
-    "src/kernels/xe/fused_gr.cpp:4902",
+    "src/kernels/xe/fused_gr.cpp:4961",
     "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5912"
    ]
   },

@@ -3788,20 +3788,28 @@ struct FusedGrUpMixWmKernel {
     }
 };
 
-// Multi-token Wave32 fused HC norm/write/combine+write+norm+inject kernel (BM=4 tokens/WG, kWg = Nt/4 = 512 or 640
-// threads, 1 float4 per thread). Shares w_norm_next (8 KiB/stream) and w_inj_next (16 KiB/stream) across 4 tokens so
-// per-stream weight footprint (24 KiB) stays resident in 32 KiB L1 instead of thrashing per-token.
+// Multi-token Wave32 fused HC norm/write/combine+write+norm+inject kernel (BM=2 tokens/WG, kWg = Nt/8 = 256 or 320
+// threads, 8 columns = 16B BF16/FP16 uint4 per thread). Keeping kWg <= 320 (8-10 waves) and ~56 VGPRs allows 3-5
+// concurrent WGs per CU/SM across RDNA3/4 and CUDA for high scattered-Dm memory-level parallelism, while 128-bit
+// vector loads/stores saturate L2/DRAM bandwidth and share w_norm_next + w_inj_next across tokens and waves.
 // MODE: 0=norm+inj, 1=write(f32)+norm+inj, 2=moe_combine(f32/f32)+write+norm+inj,
 //       3=moe_combine(bf16/f32)+write+norm+inj, 4=moe_combine(bf16/bf16)+write+norm+inj, 5=write(bf16)+norm+inj.
 template <int Nt, int MODE, bool R_F16 = false>
 struct HcWriteWmKernel {
-    static constexpr int BM = 4;
-    static constexpr int kWg = Nt / 4;       // 512 (Nt=2048) or 640 (Nt=2560)
-    static constexpr int kWarps = kWg / 32;  // 16 or 20
+    static constexpr int BM = 2;
+    static constexpr int kWg = Nt / 8;       // 256 (Nt=2048) or 320 (Nt=2560)
+    static constexpr int kWarps = kWg / 32;  // 8 or 10
     static constexpr int kN4 = Nt / 4;
+    static constexpr int kN8 = Nt / 8;
     static constexpr int Dt = Nt * HC;
     static constexpr int kMaxK = 16;
-    static_assert(Nt % 128 == 0);
+    static constexpr size_t kSlmRowOff = 0u;
+    static constexpr size_t kSlmRedOff = kSlmRowOff + sizeof(int64_t) * BM * kMaxK;         // 256
+    static constexpr size_t kSlmWOff   = kSlmRedOff + sizeof(float) * HC * BM * kWarps;     // <= 576
+    static constexpr size_t kSlmSgOff  = kSlmWOff + sizeof(float) * BM * kMaxK;
+    static constexpr size_t kSlmScOff  = kSlmSgOff + sizeof(float) * BM;
+    static constexpr size_t kSlmBytes  = (kSlmScOff + sizeof(float) * BM * HC + 63u) & ~size_t{63u};
+    static_assert(Nt % 256 == 0);
 
     const void* Dm;
     const int32_t* slot;
@@ -3820,11 +3828,14 @@ struct HcWriteWmKernel {
     uint16_t* xn16;
     float* inj_next;
     int64_t T;
-    sycl::local_accessor<float, 1> sh;
-    sycl::local_accessor<int64_t, 1> sh_row;
-    sycl::local_accessor<float, 1> sh_w;
-    sycl::local_accessor<float, 1> sh_sg;
-    sycl::local_accessor<float, 1> sh_sc;
+    sycl::local_accessor<uint8_t, 1> sm;
+
+    static inline void unpack_bf16x8(const sycl::uint4& u, float4& lo, float4& hi) {
+        lo = float4(sycl::bit_cast<float>(u.x() << 16), sycl::bit_cast<float>(u.x() & 0xFFFF0000u),
+                    sycl::bit_cast<float>(u.y() << 16), sycl::bit_cast<float>(u.y() & 0xFFFF0000u));
+        hi = float4(sycl::bit_cast<float>(u.z() << 16), sycl::bit_cast<float>(u.z() & 0xFFFF0000u),
+                    sycl::bit_cast<float>(u.w() << 16), sycl::bit_cast<float>(u.w() & 0xFFFF0000u));
+    }
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
@@ -3834,10 +3845,17 @@ struct HcWriteWmKernel {
         const int tid = (int) it.get_local_id(0);
         const int lane = tid & 31;
         const int warp = tid >> 5;
-        const int d = tid * 4;
+        const int d = tid * 8;
         const int live = (T - t0 < BM) ? (int) (T - t0) : BM;
         if (live <= 0) return;
         const bool do_inj = (w_inj_next != nullptr && inj_next != nullptr);
+
+        uint8_t* sm_ptr = sm.template get_multi_ptr<sycl::access::decorated::no>().get();
+        auto* sh_row = reinterpret_cast<int64_t*>(sm_ptr + kSlmRowOff);
+        auto* sh_red = reinterpret_cast<float*>(sm_ptr + kSlmRedOff);
+        auto* sh_w   = reinterpret_cast<float*>(sm_ptr + kSlmWOff);
+        auto* sh_sg  = reinterpret_cast<float*>(sm_ptr + kSlmSgOff);
+        auto* sh_sc  = reinterpret_cast<float*>(sm_ptr + kSlmScOff);
 
         // Read inj_prev into shared memory before inj_next can be overwritten (callers may alias inj_prev == inj_next).
         if constexpr (MODE != 0) {
@@ -3852,24 +3870,29 @@ struct HcWriteWmKernel {
             if constexpr (MODE == 1 || MODE == 5) sycl::group_barrier(grp);
         }
 
-        float4 bo4[BM];
+        float4 bo_lo[BM], bo_hi[BM];
         if constexpr (MODE == 1) {
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
-                bo4[m] = (m < live) ? *reinterpret_cast<const float4*>(bo + (size_t) (t0 + m) * Nt + d) : float4(0.0f);
+                if (m < live) {
+                    const float* p = bo + (size_t) (t0 + m) * Nt + d;
+                    bo_lo[m] = *reinterpret_cast<const float4*>(p);
+                    bo_hi[m] = *reinterpret_cast<const float4*>(p + 4);
+                } else {
+                    bo_lo[m] = float4(0.0f);
+                    bo_hi[m] = float4(0.0f);
+                }
             }
         } else if constexpr (MODE == 5) {
             const auto* bp16 = reinterpret_cast<const uint16_t*>(bo);
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
                 if (m < live) {
-                    const sycl::ushort4 h4 = *reinterpret_cast<const sycl::ushort4*>(bp16 + (size_t) (t0 + m) * Nt + d);
-                    bo4[m] = float4(sycl::bit_cast<float>((uint32_t) h4.x() << 16),
-                                    sycl::bit_cast<float>((uint32_t) h4.y() << 16),
-                                    sycl::bit_cast<float>((uint32_t) h4.z() << 16),
-                                    sycl::bit_cast<float>((uint32_t) h4.w() << 16));
+                    const sycl::uint4 u = *reinterpret_cast<const sycl::uint4*>(bp16 + (size_t) (t0 + m) * Nt + d);
+                    unpack_bf16x8(u, bo_lo[m], bo_hi[m]);
                 } else {
-                    bo4[m] = float4(0.0f);
+                    bo_lo[m] = float4(0.0f);
+                    bo_hi[m] = float4(0.0f);
                 }
             }
         } else if constexpr (MODE >= 2 && MODE <= 4) {
@@ -3895,30 +3918,31 @@ struct HcWriteWmKernel {
             }
             sycl::group_barrier(grp);
 
-            auto load_dm4 = [&](int64_t row) -> float4 {
+            auto load_dm8 = [&](int64_t row, float4& lo, float4& hi) {
                 if constexpr (BF16_DM) {
-                    const sycl::ushort4 u = *(reinterpret_cast<const sycl::ushort4*>(Dm) + (size_t) row * kN4 + tid);
-                    return float4(sycl::bit_cast<float>((uint32_t) u.x() << 16),
-                                  sycl::bit_cast<float>((uint32_t) u.y() << 16),
-                                  sycl::bit_cast<float>((uint32_t) u.z() << 16),
-                                  sycl::bit_cast<float>((uint32_t) u.w() << 16));
+                    const sycl::uint4 u = *(reinterpret_cast<const sycl::uint4*>(Dm) + (size_t) row * kN8 + tid);
+                    unpack_bf16x8(u, lo, hi);
                 } else {
-                    return *(reinterpret_cast<const float4*>(Dm) + (size_t) row * kN4 + tid);
+                    const float4* p = reinterpret_cast<const float4*>(Dm) + (size_t) row * kN4 + tid * 2;
+                    lo = p[0];
+                    hi = p[1];
                 }
             };
-            auto load_sh4 = [&](int64_t row) -> float4 {
+            auto load_sh8 = [&](int64_t row, float4& lo, float4& hi) {
                 if constexpr (BF16_SH) {
-                    const sycl::ushort4 u = *(reinterpret_cast<const sycl::ushort4*>(shared) + (size_t) row * kN4 + tid);
-                    return float4(sycl::bit_cast<float>((uint32_t) u.x() << 16),
-                                  sycl::bit_cast<float>((uint32_t) u.y() << 16),
-                                  sycl::bit_cast<float>((uint32_t) u.z() << 16),
-                                  sycl::bit_cast<float>((uint32_t) u.w() << 16));
+                    const sycl::uint4 u = *(reinterpret_cast<const sycl::uint4*>(shared) + (size_t) row * kN8 + tid);
+                    unpack_bf16x8(u, lo, hi);
                 } else {
-                    return *(reinterpret_cast<const float4*>(shared) + (size_t) row * kN4 + tid);
+                    const float4* p = reinterpret_cast<const float4*>(shared) + (size_t) row * kN4 + tid * 2;
+                    lo = p[0];
+                    hi = p[1];
                 }
             };
 #pragma unroll
-            for (int m = 0; m < BM; ++m) bo4[m] = float4(0.0f);
+            for (int m = 0; m < BM; ++m) {
+                bo_lo[m] = float4(0.0f);
+                bo_hi[m] = float4(0.0f);
+            }
             for (int e = 0; e < k; ++e) {
 #pragma unroll
                 for (int m = 0; m < BM; ++m) {
@@ -3926,9 +3950,12 @@ struct HcWriteWmKernel {
                     const int64_t re = sh_row[m * kMaxK + e];
                     if (we != 0.0f && re >= 0) {
 #pragma clang fp contract(off)
-                        const float4 ve = load_dm4(re);
-                        bo4[m] = float4(bo4[m].x() + ve.x() * we, bo4[m].y() + ve.y() * we,
-                                        bo4[m].z() + ve.z() * we, bo4[m].w() + ve.w() * we);
+                        float4 vlo, vhi;
+                        load_dm8(re, vlo, vhi);
+                        bo_lo[m] = float4(bo_lo[m].x() + vlo.x() * we, bo_lo[m].y() + vlo.y() * we,
+                                          bo_lo[m].z() + vlo.z() * we, bo_lo[m].w() + vlo.w() * we);
+                        bo_hi[m] = float4(bo_hi[m].x() + vhi.x() * we, bo_hi[m].y() + vhi.y() * we,
+                                          bo_hi[m].z() + vhi.z() * we, bo_hi[m].w() + vhi.w() * we);
                     }
                 }
             }
@@ -3937,13 +3964,17 @@ struct HcWriteWmKernel {
                 for (int m = 0; m < BM; ++m) {
                     if (m < live) {
 #pragma clang fp contract(off)
-                        float4 sv = load_sh4(t0 + m);
+                        float4 slo, shi;
+                        load_sh8(t0 + m, slo, shi);
                         if (sg_ptr != nullptr) {
                             const float sg_s = sh_sg[m];
-                            sv = float4(sv.x() * sg_s, sv.y() * sg_s, sv.z() * sg_s, sv.w() * sg_s);
+                            slo = float4(slo.x() * sg_s, slo.y() * sg_s, slo.z() * sg_s, slo.w() * sg_s);
+                            shi = float4(shi.x() * sg_s, shi.y() * sg_s, shi.z() * sg_s, shi.w() * sg_s);
                         }
-                        bo4[m] = float4(bo4[m].x() + sv.x(), bo4[m].y() + sv.y(), bo4[m].z() + sv.z(),
-                                        bo4[m].w() + sv.w());
+                        bo_lo[m] = float4(bo_lo[m].x() + slo.x(), bo_lo[m].y() + slo.y(), bo_lo[m].z() + slo.z(),
+                                          bo_lo[m].w() + slo.w());
+                        bo_hi[m] = float4(bo_hi[m].x() + shi.x(), bo_hi[m].y() + shi.y(), bo_hi[m].z() + shi.z(),
+                                          bo_hi[m].w() + shi.w());
                     }
                 }
             }
@@ -3957,52 +3988,76 @@ struct HcWriteWmKernel {
         }
 
         for (int c = 0; c < HC; ++c) {
-            const float4 w4 = *reinterpret_cast<const float4*>(w_norm_next + (size_t) c * Nt + d);
-            float4 vx[BM];
+            const float* wn_p = w_norm_next + (size_t) c * Nt + d;
+            const float4 w_lo = *reinterpret_cast<const float4*>(wn_p);
+            const float4 w_hi = *reinterpret_cast<const float4*>(wn_p + 4);
+            float4 vx_lo[BM], vx_hi[BM];
             float ss[BM];
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
                 if (m < live) {
                     const int64_t row = (t0 + m) * HC + c;
-                    float4 r4;
+                    float4 r_lo, r_hi;
                     if constexpr (R_F16) {
-                        const sycl::ushort4 rh4 = *reinterpret_cast<const sycl::ushort4*>(
+                        const sycl::uint4 ru = *reinterpret_cast<const sycl::uint4*>(
                             reinterpret_cast<const uint16_t*>(R) + (size_t) row * Nt + d);
-                        r4 = float4(f16_gpu::f32_from_f16(rh4.x()), f16_gpu::f32_from_f16(rh4.y()),
-                                    f16_gpu::f32_from_f16(rh4.z()), f16_gpu::f32_from_f16(rh4.w()));
+                        r_lo = float4(f16_gpu::f32_from_f16((uint16_t) ru.x()),
+                                      f16_gpu::f32_from_f16((uint16_t) (ru.x() >> 16)),
+                                      f16_gpu::f32_from_f16((uint16_t) ru.y()),
+                                      f16_gpu::f32_from_f16((uint16_t) (ru.y() >> 16)));
+                        r_hi = float4(f16_gpu::f32_from_f16((uint16_t) ru.z()),
+                                      f16_gpu::f32_from_f16((uint16_t) (ru.z() >> 16)),
+                                      f16_gpu::f32_from_f16((uint16_t) ru.w()),
+                                      f16_gpu::f32_from_f16((uint16_t) (ru.w() >> 16)));
                     } else {
-                        r4 = *reinterpret_cast<const float4*>(R + (size_t) row * Nt + d);
+                        const float* rp = R + (size_t) row * Nt + d;
+                        r_lo = *reinterpret_cast<const float4*>(rp);
+                        r_hi = *reinterpret_cast<const float4*>(rp + 4);
                     }
-                    float4 x4;
+                    float4 x_lo, x_hi;
                     if constexpr (MODE == 0) {
-                        x4 = r4;
+                        x_lo = r_lo;
+                        x_hi = r_hi;
                     } else {
                         const float scc = sh_sc[m * HC + c];
-                        x4 = float4(sycl::fma(bo4[m].x(), scc, r4.x()), sycl::fma(bo4[m].y(), scc, r4.y()),
-                                    sycl::fma(bo4[m].z(), scc, r4.z()), sycl::fma(bo4[m].w(), scc, r4.w()));
+                        x_lo = float4(sycl::fma(bo_lo[m].x(), scc, r_lo.x()), sycl::fma(bo_lo[m].y(), scc, r_lo.y()),
+                                      sycl::fma(bo_lo[m].z(), scc, r_lo.z()), sycl::fma(bo_lo[m].w(), scc, r_lo.w()));
+                        x_hi = float4(sycl::fma(bo_hi[m].x(), scc, r_hi.x()), sycl::fma(bo_hi[m].y(), scc, r_hi.y()),
+                                      sycl::fma(bo_hi[m].z(), scc, r_hi.z()), sycl::fma(bo_hi[m].w(), scc, r_hi.w()));
                         if constexpr (R_F16) {
-                            *reinterpret_cast<sycl::ushort4*>(
+                            *reinterpret_cast<sycl::uint4*>(
                                 reinterpret_cast<uint16_t*>(R) + (size_t) row * Nt + d) =
-                                sycl::ushort4(f16_gpu::hf_sat(x4.x()), f16_gpu::hf_sat(x4.y()),
-                                              f16_gpu::hf_sat(x4.z()), f16_gpu::hf_sat(x4.w()));
+                                sycl::uint4((uint32_t) f16_gpu::hf_sat(x_lo.x()) | ((uint32_t) f16_gpu::hf_sat(x_lo.y()) << 16),
+                                            (uint32_t) f16_gpu::hf_sat(x_lo.z()) | ((uint32_t) f16_gpu::hf_sat(x_lo.w()) << 16),
+                                            (uint32_t) f16_gpu::hf_sat(x_hi.x()) | ((uint32_t) f16_gpu::hf_sat(x_hi.y()) << 16),
+                                            (uint32_t) f16_gpu::hf_sat(x_hi.z()) | ((uint32_t) f16_gpu::hf_sat(x_hi.w()) << 16));
                         } else {
-                            *reinterpret_cast<float4*>(R + (size_t) row * Nt + d) = x4;
+                            float* rp = R + (size_t) row * Nt + d;
+                            *reinterpret_cast<float4*>(rp) = x_lo;
+                            *reinterpret_cast<float4*>(rp + 4) = x_hi;
                         }
                     }
-                    vx[m] = x4;
-                    float s = sycl::fma(x4.x(), x4.x(), 0.0f);
-                    s = sycl::fma(x4.y(), x4.y(), s);
-                    s = sycl::fma(x4.z(), x4.z(), s);
-                    ss[m] = sycl::fma(x4.w(), x4.w(), s);
+                    vx_lo[m] = x_lo;
+                    vx_hi[m] = x_hi;
+                    float s = sycl::fma(x_lo.x(), x_lo.x(), 0.0f);
+                    s = sycl::fma(x_lo.y(), x_lo.y(), s);
+                    s = sycl::fma(x_lo.z(), x_lo.z(), s);
+                    s = sycl::fma(x_lo.w(), x_lo.w(), s);
+                    s = sycl::fma(x_hi.x(), x_hi.x(), s);
+                    s = sycl::fma(x_hi.y(), x_hi.y(), s);
+                    s = sycl::fma(x_hi.z(), x_hi.z(), s);
+                    ss[m] = sycl::fma(x_hi.w(), x_hi.w(), s);
                 } else {
-                    vx[m] = float4(0.0f);
+                    vx_lo[m] = float4(0.0f);
+                    vx_hi[m] = float4(0.0f);
                     ss[m] = 0.0f;
                 }
             }
+            float* sh_c = sh_red + (c * BM) * kWarps;
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
                 const float ws = warp_sum(sg, ss[m]);
-                if (lane == 0) sh[m * kWarps + warp] = ws;
+                if (lane == 0) sh_c[m * kWarps + warp] = ws;
             }
             sycl::group_barrier(grp);
 
@@ -4011,7 +4066,7 @@ struct HcWriteWmKernel {
             for (int m = 0; m < BM; ++m) {
                 float tot = 0.0f;
 #pragma unroll
-                for (int w = 0; w < kWarps; ++w) tot += sh[m * kWarps + w];
+                for (int w = 0; w < kWarps; ++w) tot += sh_c[m * kWarps + w];
                 rs[m] = sycl::rsqrt(tot / (float) Nt + eps);
             }
             if (tid == 0 && rs_out != nullptr) {
@@ -4021,45 +4076,58 @@ struct HcWriteWmKernel {
                 }
             }
 
-            // Write BF16 xn16 first so vx[BM] dies before streaming w_inj_next one output stream at a time,
-            // keeping live register count low enough for high SM occupancy at kWg = 512..640.
-            sycl::ushort4 xh[BM];
+            sycl::uint4 xh_u[BM];
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
                 if (m < live) {
                     const int64_t row = (t0 + m) * HC + c;
-                    const float4 v4 = vx[m] * (rs[m] * w4);
-                    const sycl::ushort4 hi4(bf16_from_f32(v4.x()), bf16_from_f32(v4.y()),
-                                            bf16_from_f32(v4.z()), bf16_from_f32(v4.w()));
-                    *reinterpret_cast<sycl::ushort4*>(xn16 + (size_t) row * Nt + d) = hi4;
-                    xh[m] = hi4;
+                    const float4 vlo = vx_lo[m] * (rs[m] * w_lo);
+                    const float4 vhi = vx_hi[m] * (rs[m] * w_hi);
+                    const uint16_t h0 = bf16_from_f32(vlo.x());
+                    const uint16_t h1 = bf16_from_f32(vlo.y());
+                    const uint16_t h2 = bf16_from_f32(vlo.z());
+                    const uint16_t h3 = bf16_from_f32(vlo.w());
+                    const uint16_t h4 = bf16_from_f32(vhi.x());
+                    const uint16_t h5 = bf16_from_f32(vhi.y());
+                    const uint16_t h6 = bf16_from_f32(vhi.z());
+                    const uint16_t h7 = bf16_from_f32(vhi.w());
+                    const sycl::uint4 pu((uint32_t) h0 | ((uint32_t) h1 << 16),
+                                         (uint32_t) h2 | ((uint32_t) h3 << 16),
+                                         (uint32_t) h4 | ((uint32_t) h5 << 16),
+                                         (uint32_t) h6 | ((uint32_t) h7 << 16));
+                    *reinterpret_cast<sycl::uint4*>(xn16 + (size_t) row * Nt + d) = pu;
+                    xh_u[m] = pu;
                 } else {
-                    xh[m] = sycl::ushort4(0u);
+                    xh_u[m] = sycl::uint4(0u);
                 }
             }
             if (do_inj) {
+                float4 xrf_lo[BM], xrf_hi[BM];
+#pragma unroll
+                for (int m = 0; m < BM; ++m) unpack_bf16x8(xh_u[m], xrf_lo[m], xrf_hi[m]);
 #pragma unroll
                 for (int co = 0; co < HC; ++co) {
-                    const sycl::ushort4 wi4 = *reinterpret_cast<const sycl::ushort4*>(
+                    const sycl::uint4 wiu = *reinterpret_cast<const sycl::uint4*>(
                         w_inj_next + (size_t) co * Dt + (size_t) c * Nt + (size_t) d);
-                    const float w0 = sycl::bit_cast<float>((uint32_t) wi4.x() << 16);
-                    const float w1 = sycl::bit_cast<float>((uint32_t) wi4.y() << 16);
-                    const float w2 = sycl::bit_cast<float>((uint32_t) wi4.z() << 16);
-                    const float w3 = sycl::bit_cast<float>((uint32_t) wi4.w() << 16);
+                    float4 wi_lo, wi_hi;
+                    unpack_bf16x8(wiu, wi_lo, wi_hi);
 #pragma unroll
                     for (int m = 0; m < BM; ++m) {
                         if (m < live) {
                             float acc = inj_acc[m][co];
-                            acc = sycl::fma(sycl::bit_cast<float>((uint32_t) xh[m].x() << 16), w0, acc);
-                            acc = sycl::fma(sycl::bit_cast<float>((uint32_t) xh[m].y() << 16), w1, acc);
-                            acc = sycl::fma(sycl::bit_cast<float>((uint32_t) xh[m].z() << 16), w2, acc);
-                            acc = sycl::fma(sycl::bit_cast<float>((uint32_t) xh[m].w() << 16), w3, acc);
+                            acc = sycl::fma(xrf_lo[m].x(), wi_lo.x(), acc);
+                            acc = sycl::fma(xrf_lo[m].y(), wi_lo.y(), acc);
+                            acc = sycl::fma(xrf_lo[m].z(), wi_lo.z(), acc);
+                            acc = sycl::fma(xrf_lo[m].w(), wi_lo.w(), acc);
+                            acc = sycl::fma(xrf_hi[m].x(), wi_hi.x(), acc);
+                            acc = sycl::fma(xrf_hi[m].y(), wi_hi.y(), acc);
+                            acc = sycl::fma(xrf_hi[m].z(), wi_hi.z(), acc);
+                            acc = sycl::fma(xrf_hi[m].w(), wi_hi.w(), acc);
                             inj_acc[m][co] = acc;
                         }
                     }
                 }
             }
-            if (c + 1 < HC) sycl::group_barrier(grp);
         }
 
         if (do_inj) {
@@ -4069,7 +4137,7 @@ struct HcWriteWmKernel {
 #pragma unroll
                 for (int co = 0; co < HC; ++co) {
                     const float wv = warp_sum(sg, inj_acc[m][co]);
-                    if (lane == 0) sh[(m * HC + co) * kWarps + warp] = wv;
+                    if (lane == 0) sh_red[(m * HC + co) * kWarps + warp] = wv;
                 }
             }
             sycl::group_barrier(grp);
@@ -4079,7 +4147,7 @@ struct HcWriteWmKernel {
                 if (m < live) {
                     float tot = 0.0f;
 #pragma unroll
-                    for (int w = 0; w < kWarps; ++w) tot += sh[tid * kWarps + w];
+                    for (int w = 0; w < kWarps; ++w) tot += sh_red[tid * kWarps + w];
                     inj_next[(size_t) (t0 + m) * HC + (size_t) co] = tot;
                 }
             }
@@ -4098,32 +4166,23 @@ bool launch_hc_write_wm(sycl::queue& q, const void* Dm, const int32_t* slot, con
     if (!xe::has_sub_group(d, 32)) return false;
     if (d.get_info<sycl::info::device::max_work_group_size>() < (size_t) K::kWg) return false;
     if (xe::kernel_work_group<K>(q) < (size_t) K::kWg) return false;
-    constexpr uintptr_t kRMask = R_F16 ? 7u : 15u;
-    if ((reinterpret_cast<uintptr_t>(R) & kRMask) != 0u) return false;
+    if ((reinterpret_cast<uintptr_t>(R) & 15u) != 0u) return false;
     if ((reinterpret_cast<uintptr_t>(w_norm_next) & 15u) != 0u) return false;
-    if ((reinterpret_cast<uintptr_t>(xn16) & 7u) != 0u) return false;
-    if (w_inj_next != nullptr && (reinterpret_cast<uintptr_t>(w_inj_next) & 7u) != 0u) return false;
-    if constexpr (MODE == 1) {
+    if ((reinterpret_cast<uintptr_t>(xn16) & 15u) != 0u) return false;
+    if (w_inj_next != nullptr && (reinterpret_cast<uintptr_t>(w_inj_next) & 15u) != 0u) return false;
+    if constexpr (MODE == 1 || MODE == 5) {
         if ((reinterpret_cast<uintptr_t>(bo) & 15u) != 0u) return false;
-    } else if constexpr (MODE == 5) {
-        if ((reinterpret_cast<uintptr_t>(bo) & 7u) != 0u) return false;
     } else if constexpr (MODE >= 2 && MODE <= 4) {
         if (k <= 0 || k > K::kMaxK) return false;
-        constexpr uintptr_t kDmMask = (MODE == 2) ? 15u : 7u;
-        constexpr uintptr_t kShMask = (MODE == 4) ? 7u : 15u;
-        if ((reinterpret_cast<uintptr_t>(Dm) & kDmMask) != 0u) return false;
-        if (shared != nullptr && (reinterpret_cast<uintptr_t>(shared) & kShMask) != 0u) return false;
+        if ((reinterpret_cast<uintptr_t>(Dm) & 15u) != 0u) return false;
+        if (shared != nullptr && (reinterpret_cast<uintptr_t>(shared) & 15u) != 0u) return false;
     }
     const size_t groups = (size_t) ((T + K::BM - 1) / K::BM);
     const auto ev = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sh(sycl::range<1>((size_t) K::BM * HC * K::kWarps), h);
-        sycl::local_accessor<int64_t, 1> sh_row(sycl::range<1>((size_t) K::BM * K::kMaxK), h);
-        sycl::local_accessor<float, 1> sh_w(sycl::range<1>((size_t) K::BM * K::kMaxK), h);
-        sycl::local_accessor<float, 1> sh_sg(sycl::range<1>((size_t) K::BM), h);
-        sycl::local_accessor<float, 1> sh_sc(sycl::range<1>((size_t) K::BM * HC), h);
+        sycl::local_accessor<uint8_t, 1> sm(sycl::range<1>(K::kSlmBytes), h);
         h.parallel_for(sycl::nd_range<1>(groups * (size_t) K::kWg, (size_t) K::kWg),
                        K{Dm, slot, w_exp, shared, sg_ptr, k, R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps,
-                         rs_out, xn16, inj_next, T, sh, sh_row, sh_w, sh_sg, sh_sc});
+                         rs_out, xn16, inj_next, T, sm});
     });
     if (!stream) core::Runtime::get().wait(ev, "hc_write_wm");
     return true;
