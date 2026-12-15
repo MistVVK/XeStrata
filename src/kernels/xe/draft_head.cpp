@@ -1696,12 +1696,300 @@ sycl::event launch_int4_dp4a(sycl::queue& q, const uint32_t* q_pack, const uint1
     });
 }
 
+struct Int4ActScratch {
+    sycl::queue q_;
+    uint8_t* buf = nullptr;
+    size_t cap = 0;
+
+    explicit Int4ActScratch(sycl::queue& q) : q_(q) {}
+    ~Int4ActScratch() {
+        if (buf != nullptr) sycl::free(buf, q_);
+    }
+    Int4ActScratch(const Int4ActScratch&) = delete;
+    Int4ActScratch& operator=(const Int4ActScratch&) = delete;
+
+    bool ensure(size_t need_bytes) {
+        if (cap >= need_bytes) return true;
+        if (q_.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return false;
+        const size_t alloc_b = std::max<size_t>(need_bytes, size_t{128} << 10);
+        uint8_t* p = static_cast<uint8_t*>(sycl::malloc_device(alloc_b, q_));
+        if (p == nullptr) return false;
+        if (buf != nullptr) sycl::free(buf, q_);
+        buf = p;
+        cap = alloc_b;
+        return true;
+    }
+};
+
+// Stage 1: runs FWHT-128/64 + per-16-group INT8 quantization once across the batch (instead of redundantly in every
+// output-column WG) and writes g-major packed activations so Stage 2 reads contiguous 16B int4 vectors per group with
+// zero SLM and zero barriers.
+template <int SG, int HAD_BLK>
+struct DraftHeadInt4PrepKernel {
+    static constexpr int WG = 128;
+    static constexpr int NSG = WG / SG;
+    static constexpr int NJ = HAD_BLK / SG;
+    static constexpr int NG = HAD_BLK / kInt4Group;
+
+    const float* x;
+    const int8_t* signs;
+    int* xq_out;       // [n_groups, n_batch, 4] packed int8x4
+    int* xsum_out;     // [n_groups, n_batch] -8 * sum(xq)
+    float* sx_out;     // [n_groups, n_batch] amax / 127
+    int n_in;
+    int n_batch;
+
+    [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (SG == 16 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int sgi = static_cast<int>(sg.get_group_linear_id());
+            const int n_blk = n_in / HAD_BLK;
+            const int sg_id = static_cast<int>(it.get_group(0)) * NSG + sgi;
+            if (sg_id >= n_batch * n_blk) return;
+
+            const int m = sg_id / n_blk;
+            const int blk = sg_id - m * n_blk;
+            const int base = blk * HAD_BLK;
+            const int g0 = blk * NG;
+
+            float v[NJ];
+            const float* xm = x + static_cast<size_t>(m) * static_cast<size_t>(n_in) + static_cast<size_t>(base);
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                const int off = j * SG + lane;
+                v[j] = xm[off] * static_cast<float>(signs[base + off]);
+            }
+            int4_fwht_in_reg<SG, HAD_BLK>(sg, v, lane);
+
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                float amax = sycl::fabs(v[j]);
+                if constexpr (SG == 16) {
+                    amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                } else {
+                    amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, 1u));
+                    amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, 2u));
+                    amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, 4u));
+                    amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, 8u));
+                }
+                const float sx = amax * (1.0f / 127.0f);
+                const float inv_sx = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                const int qi = static_cast<int>(sycl::clamp(sycl::rint(v[j] * inv_sx), -127.0f, 127.0f));
+                int qsum = qi;
+                if constexpr (SG == 16) {
+                    qsum = sycl::reduce_over_group(sg, qi, sycl::plus<int>());
+                } else {
+                    qsum += strata_shfl_xor(sg, qsum, 1u);
+                    qsum += strata_shfl_xor(sg, qsum, 2u);
+                    qsum += strata_shfl_xor(sg, qsum, 4u);
+                    qsum += strata_shfl_xor(sg, qsum, 8u);
+                }
+                const uint32_t b0 = static_cast<uint32_t>(qi) & 0xFFu;
+                const uint32_t b1 = strata_shfl_xor(sg, b0, 1u);
+                const uint32_t b2 = strata_shfl_xor(sg, b0, 2u);
+                const uint32_t b3 = strata_shfl_xor(sg, b1, 2u);
+                const int g = g0 + (SG == 16 ? j : (j * 2 + (lane >> 4)));
+                const size_t slot = static_cast<size_t>(g) * static_cast<size_t>(n_batch) + static_cast<size_t>(m);
+                if ((lane & 3) == 0) {
+                    const uint32_t pack4 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    xq_out[slot * 4 + static_cast<size_t>((lane & 15) >> 2)] = static_cast<int>(pack4);
+                }
+                if ((lane & 15) == 0) {
+                    sx_out[slot] = sx;
+                    xsum_out[slot] = -8 * qsum;
+                }
+            }
+        }
+    }
+};
+
+// Stage 2: barrier-free, zero-SLM 2-column-per-thread INT4-G16 DP4a GEMM consuming prepped g-major activations.
+// Each thread processes two coalesced columns (col0, col0 + WG) to halve activation load instructions and increase MLP.
+template <int SG, int M_EXACT>
+struct DraftHeadInt4PreppedKernel {
+    static constexpr int WG = 128;
+
+    const uint32_t* q_pack;
+    const uint16_t* u_pack;
+    const float* d_row;
+    const int* xq_in;
+    const int* xsum_in;
+    const float* sx_in;
+    float* out;
+    int n_in;
+    int64_t n_out;
+    int64_t stride_n;
+
+    [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (SG == 16 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
+            const int lid = static_cast<int>(it.get_local_id(0));
+            const int64_t col0 = static_cast<int64_t>(it.get_group(0)) * (2 * WG) + lid;
+            const int64_t col1 = col0 + WG;
+            const bool v0 = col0 < n_out;
+            const bool v1 = col1 < n_out;
+            if (!v0 && !v1) return;
+
+            float acc0[M_EXACT];
+            float acc1[M_EXACT];
+#pragma unroll
+            for (int m = 0; m < M_EXACT; ++m) {
+                acc0[m] = 0.0f;
+                acc1[m] = 0.0f;
+            }
+
+            const size_t stride = static_cast<size_t>(stride_n);
+            const uint32_t* qp0 = v0 ? (q_pack + static_cast<size_t>(col0)) : q_pack;
+            const uint32_t* qp1 = v1 ? (q_pack + static_cast<size_t>(col1)) : q_pack;
+            const uint16_t* up0 = v0 ? (u_pack + static_cast<size_t>(col0)) : u_pack;
+            const uint16_t* up1 = v1 ? (u_pack + static_cast<size_t>(col1)) : u_pack;
+            const auto* xq4 = reinterpret_cast<const sycl::int4*>(xq_in);
+            const int n_h = n_in / 64;
+
+            for (int h = 0; h < n_h; ++h) {
+                const uint32_t u4_0 = v0 ? static_cast<uint32_t>(*up0) : 0u;
+                const uint32_t u4_1 = v1 ? static_cast<uint32_t>(*up1) : 0u;
+                up0 += stride;
+                up1 += stride;
+
+                uint32_t wa0_b[4], wb0_b[4], wa1_b[4], wb1_b[4];
+#pragma unroll
+                for (int g4 = 0; g4 < 4; ++g4) {
+                    wa0_b[g4] = v0 ? *qp0 : 0u;
+                    qp0 += stride;
+                    wb0_b[g4] = v0 ? *qp0 : 0u;
+                    qp0 += stride;
+                    wa1_b[g4] = v1 ? *qp1 : 0u;
+                    qp1 += stride;
+                    wb1_b[g4] = v1 ? *qp1 : 0u;
+                    qp1 += stride;
+                }
+
+#pragma unroll
+                for (int g4 = 0; g4 < 4; ++g4) {
+                    const int g = h * 4 + g4;
+                    const float ug0 = static_cast<float>(((u4_0 >> (4 * g4)) & 0xFu) + 1u);
+                    const float ug1 = static_cast<float>(((u4_1 >> (4 * g4)) & 0xFu) + 1u);
+                    const uint32_t wa0 = wa0_b[g4], wb0 = wb0_b[g4];
+                    const uint32_t wa1 = wa1_b[g4], wb1 = wb1_b[g4];
+                    const int qa0_0 = static_cast<int>(wa0 & 0x0F0F0F0Fu);
+                    const int qa1_0 = static_cast<int>((wa0 >> 4) & 0x0F0F0F0Fu);
+                    const int qb0_0 = static_cast<int>(wb0 & 0x0F0F0F0Fu);
+                    const int qb1_0 = static_cast<int>((wb0 >> 4) & 0x0F0F0F0Fu);
+                    const int qa0_1 = static_cast<int>(wa1 & 0x0F0F0F0Fu);
+                    const int qa1_1 = static_cast<int>((wa1 >> 4) & 0x0F0F0F0Fu);
+                    const int qb0_1 = static_cast<int>(wb1 & 0x0F0F0F0Fu);
+                    const int qb1_1 = static_cast<int>((wb1 >> 4) & 0x0F0F0F0Fu);
+                    const size_t g_off = static_cast<size_t>(g) * static_cast<size_t>(M_EXACT);
+#pragma unroll
+                    for (int m = 0; m < M_EXACT; ++m) {
+                        const size_t slot = g_off + static_cast<size_t>(m);
+                        const sycl::int4 xv = xq4[slot];
+                        const int xsum = xsum_in[slot];
+                        const float sx = sx_in[slot];
+                        if (v0) {
+                            int dot0 = xsum;
+                            dot0 = xe::dp4a(qa0_0, xv.x(), dot0);
+                            dot0 = xe::dp4a(qa1_0, xv.y(), dot0);
+                            dot0 = xe::dp4a(qb0_0, xv.z(), dot0);
+                            dot0 = xe::dp4a(qb1_0, xv.w(), dot0);
+                            acc0[m] = sycl::fma(static_cast<float>(dot0) * sx, ug0, acc0[m]);
+                        }
+                        if (v1) {
+                            int dot1 = xsum;
+                            dot1 = xe::dp4a(qa0_1, xv.x(), dot1);
+                            dot1 = xe::dp4a(qa1_1, xv.y(), dot1);
+                            dot1 = xe::dp4a(qb0_1, xv.z(), dot1);
+                            dot1 = xe::dp4a(qb1_1, xv.w(), dot1);
+                            acc1[m] = sycl::fma(static_cast<float>(dot1) * sx, ug1, acc1[m]);
+                        }
+                    }
+                }
+            }
+
+            if (v0) {
+                const float d0 = d_row[col0];
+#pragma unroll
+                for (int m = 0; m < M_EXACT; ++m)
+                    out[static_cast<size_t>(m) * static_cast<size_t>(n_out) + static_cast<size_t>(col0)] =
+                        acc0[m] * d0;
+            }
+            if (v1) {
+                const float d1 = d_row[col1];
+#pragma unroll
+                for (int m = 0; m < M_EXACT; ++m)
+                    out[static_cast<size_t>(m) * static_cast<size_t>(n_out) + static_cast<size_t>(col1)] =
+                        acc1[m] * d1;
+            }
+        }
+    }
+};
+
+template <int SG, int M_EXACT>
+sycl::event launch_int4_prepped_m(sycl::queue& q, const uint32_t* q_pack, const uint16_t* u_pack, const float* d_row,
+                                  const int* xq_in, const int* xsum_in, const float* sx_in, float* out, int n_in,
+                                  int64_t n_out, int64_t stride_n) {
+    using K = DraftHeadInt4PreppedKernel<SG, M_EXACT>;
+    const int64_t groups = (n_out + (2 * K::WG) - 1) / (2 * K::WG);
+    return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(groups) * K::WG, K::WG),
+                          K{q_pack, u_pack, d_row, xq_in, xsum_in, sx_in, out, n_in, n_out, stride_n});
+}
+
+template <int SG, int HAD_BLK>
+sycl::event launch_int4_two_stage(sycl::queue& q, Int4ActScratch& scratch, const uint32_t* q_pack,
+                                  const uint16_t* u_pack, const float* d_row, const int8_t* signs, const float* x,
+                                  float* out, int n_in, int64_t n_out, int64_t stride_n, int n_batch) {
+    const size_t n_groups = static_cast<size_t>(n_in / kInt4Group);
+    const size_t slots = n_groups * static_cast<size_t>(n_batch);
+    const size_t xq_bytes = ((slots * 4 * sizeof(int)) + 255u) & ~size_t{255};
+    const size_t xsum_bytes = ((slots * sizeof(int)) + 255u) & ~size_t{255};
+    int* xq_buf = reinterpret_cast<int*>(scratch.buf);
+    int* xsum_buf = reinterpret_cast<int*>(scratch.buf + xq_bytes);
+    float* sx_buf = reinterpret_cast<float*>(scratch.buf + xq_bytes + xsum_bytes);
+
+    using P = DraftHeadInt4PrepKernel<SG, HAD_BLK>;
+    const int total_sg = n_batch * (n_in / HAD_BLK);
+    const int prep_groups = (total_sg + P::NSG - 1) / P::NSG;
+    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(prep_groups) * P::WG, P::WG),
+                   P{x, signs, xq_buf, xsum_buf, sx_buf, n_in, n_batch});
+    switch (n_batch) {
+        case 2: return launch_int4_prepped_m<SG, 2>(q, q_pack, u_pack, d_row, xq_buf, xsum_buf, sx_buf, out, n_in, n_out, stride_n);
+        case 3: return launch_int4_prepped_m<SG, 3>(q, q_pack, u_pack, d_row, xq_buf, xsum_buf, sx_buf, out, n_in, n_out, stride_n);
+        case 4: return launch_int4_prepped_m<SG, 4>(q, q_pack, u_pack, d_row, xq_buf, xsum_buf, sx_buf, out, n_in, n_out, stride_n);
+        case 5: return launch_int4_prepped_m<SG, 5>(q, q_pack, u_pack, d_row, xq_buf, xsum_buf, sx_buf, out, n_in, n_out, stride_n);
+        case 6: return launch_int4_prepped_m<SG, 6>(q, q_pack, u_pack, d_row, xq_buf, xsum_buf, sx_buf, out, n_in, n_out, stride_n);
+        case 7: return launch_int4_prepped_m<SG, 7>(q, q_pack, u_pack, d_row, xq_buf, xsum_buf, sx_buf, out, n_in, n_out, stride_n);
+        case 8: return launch_int4_prepped_m<SG, 8>(q, q_pack, u_pack, d_row, xq_buf, xsum_buf, sx_buf, out, n_in, n_out, stride_n);
+        default: return launch_int4_dp4a<SG, HAD_BLK, 8>(q, q_pack, u_pack, d_row, signs, x, out, n_in, n_out, stride_n, n_batch);
+    }
+}
+
 template <int SG, int HAD_BLK>
 sycl::event dispatch_int4_m(sycl::queue& q, const uint32_t* q_pack, const uint16_t* u_pack, const float* d_row,
                             const int8_t* signs, const float* x, float* out, int n_in, int64_t n_out, int64_t stride_n,
                             int n_batch) {
     if (n_batch <= 1)
         return launch_int4_m1<SG, HAD_BLK>(q, q_pack, u_pack, d_row, signs, x, out, n_in, n_out, stride_n);
+    if (n_batch >= 2 && n_batch <= 8) {
+        const size_t n_groups = static_cast<size_t>(n_in / kInt4Group);
+        const size_t slots = n_groups * static_cast<size_t>(n_batch);
+        const size_t need_bytes = (((slots * 4 * sizeof(int)) + 255u) & ~size_t{255}) +
+                                  (((slots * sizeof(int)) + 255u) & ~size_t{255}) +
+                                  (((slots * sizeof(float)) + 255u) & ~size_t{255});
+        auto& scratch = core::Runtime::of_queue(q).queue_item<Int4ActScratch>(q);
+        if (scratch.ensure(need_bytes)) {
+            return launch_int4_two_stage<SG, HAD_BLK>(q, scratch, q_pack, u_pack, d_row, signs, x, out, n_in, n_out,
+                                                      stride_n, n_batch);
+        }
+    }
     if (n_batch <= 4)
         return launch_int4_dp4a<SG, HAD_BLK, 4>(q, q_pack, u_pack, d_row, signs, x, out, n_in, n_out, stride_n, n_batch);
     if constexpr (SG == 16) {
