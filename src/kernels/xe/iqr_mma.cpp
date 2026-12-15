@@ -3402,6 +3402,26 @@ struct IqrXmx128EsimdSmall8Kernel {
             simd<int, 128> ci = 0;
             if constexpr (HALF_SPLIT) {
                 run_hu(kb, hu_fixed, ci);
+            } else if constexpr (B < 8) {
+                simd<int, 64> a0, a1;
+                load_a_half(kb, 0, a0, a1);
+                RawUnitNoP<B> raw0{};
+                fetch_unit_nop<B>(c.w_u32, c.nkb, rt, kb, 0u, raw0);
+                simd<uint32_t, 16> ext_p0[4];
+                if (p_ext) fetch_p_only<B>(c.w_u32, c.nkb, rp, kb, 0u, ext_p0);
+                const RawUnitVec16<B> rv0 = unpack_unit_nop<B>(raw0, false, p_ext, 0u, ext_p0);
+                RawUnitNoP<B> raw1{};
+                fetch_unit_nop<B>(c.w_u32, c.nkb, rt, kb, 16u, raw1);
+                simd<uint32_t, 16> ext_p1[4];
+                if (p_ext) fetch_p_only<B>(c.w_u32, c.nkb, rp, kb, 16u, ext_p1);
+                decode_trellis_vec_to_sb<B, false>(rv0, st_mask, c.mad_a24, c.mad_b, slm_t_off);
+                ci = dpas8(ci, slm_block_load<int, 128>(slm_t_off), a0);
+                ci = dpas8(ci, slm_block_load<int, 128>(slm_t_off + 512u), a1);
+                load_a_half(kb, 1, a0, a1);
+                const RawUnitVec16<B> rv1 = unpack_unit_nop<B>(raw1, false, p_ext, 0u, ext_p1);
+                decode_trellis_vec_to_sb<B, false>(rv1, st_mask, c.mad_a24, c.mad_b, slm_t_off);
+                ci = dpas8(ci, slm_block_load<int, 128>(slm_t_off), a0);
+                ci = dpas8(ci, slm_block_load<int, 128>(slm_t_off + 512u), a1);
             } else {
                 run_hu(kb, 0, ci);
                 run_hu(kb, 1, ci);
@@ -3410,22 +3430,28 @@ struct IqrXmx128EsimdSmall8Kernel {
         }
 
         if constexpr (B < 8) barrier();
-        slm_block_store<float, 128>(static_cast<uint32_t>(tid) * 512u, acc);
+        const uint32_t stride_b = (a.M <= 4) ? 256u : 512u;
+        if (a.M <= 4) {
+            slm_block_store<float, 64>(static_cast<uint32_t>(tid) * 256u, acc.template select<64, 1>(0));
+        } else {
+            slm_block_store<float, 128>(static_cast<uint32_t>(tid) * 512u, acc);
+        }
         barrier();
-        if (tid == 0) {
-            simd<float, 128> sum = acc;
-#pragma unroll
-            for (int t = 1; t < kThreads; ++t) {
-                sum += slm_block_load<float, 128>(static_cast<uint32_t>(t) * 512u);
-            }
+        if (tid < a.M) {
             const simd<float, 16> rsc = eval_row_scale_vec16(c, col0, g256);
             const bool aligned_y =
                 ((ldy & 15) == 0) && (y_f16 != nullptr    ? ((reinterpret_cast<uintptr_t>(y_f16) & 15u) == 0u)
                                       : y_bf16 != nullptr ? ((reinterpret_cast<uintptr_t>(y_bf16) & 15u) == 0u)
                                                           : ((reinterpret_cast<uintptr_t>(y_f32) & 15u) == 0u));
-            for (int m = 0; m < a.M; ++m) {
-                const simd<float, 16> v = sum.template select<16, 1>(m * 16) * rsc;
-                store_row16_mma(y_f32, y_bf16, y_f16, ldy, static_cast<uint32_t>(m), col0, c.N, aligned_y, a.add, v);
+            for (int m = tid; m < a.M; m += kThreads) {
+                const uint32_t m_off = static_cast<uint32_t>(m) * 64u;
+                simd<float, 16> sum = slm_block_load<float, 16>(m_off);
+#pragma unroll
+                for (int t = 1; t < kThreads; ++t) {
+                    sum += slm_block_load<float, 16>(static_cast<uint32_t>(t) * stride_b + m_off);
+                }
+                store_row16_mma(y_f32, y_bf16, y_f16, ldy, static_cast<uint32_t>(m), col0, c.N, aligned_y, a.add,
+                                sum * rsc);
             }
         }
 #endif
@@ -3439,6 +3465,7 @@ struct IqrXmx128EsimdSmall8Kernel {
 template<int B> using Xmx128EsimdSmall8Kw4 = IqrXmx128EsimdSmall8Kernel<B, 4, false, false>;
 template<int B> using Xmx128EsimdSmall8Kw8 = IqrXmx128EsimdSmall8Kernel<B, 8, false, false>;
 template<int B> using Xmx128EsimdSmall8Kw4Hu = IqrXmx128EsimdSmall8Kernel<B, 4, true, false>;
+template<int B> using Xmx128EsimdSmall8Kw8Pair = IqrXmx128EsimdSmall8Kernel<B, 8, false, true>;
 template<int B> using Xmx128EsimdSmall8Kw4HuPair = IqrXmx128EsimdSmall8Kernel<B, 4, true, true>;
 template<int B> using Xmx128EsimdSmall8Kw8HuPair = IqrXmx128EsimdSmall8Kernel<B, 8, true, true>;
 
@@ -7341,8 +7368,14 @@ bool run_mma_pair_small(sycl::queue& q, int backend, const MmaArgs& a, const Pai
         case 1:
             if (a.M <= 8) {
                 if (esimd_small8_pair_ok(q, backend, a, pr, b)) {
-                    ev = (a.c.nkb >= 8u) ? dispatch_esimd_b_pair<Xmx128EsimdSmall8Kw8HuPair>(q, a, pr, b)
-                                         : dispatch_esimd_b_pair<Xmx128EsimdSmall8Kw4HuPair>(q, a, pr, b);
+                    const uint32_t tot_n = a.c.N + pr.c1.N;
+                    if (a.c.nkb < 8u) {
+                        ev = dispatch_esimd_b_pair<Xmx128EsimdSmall8Kw4HuPair>(q, a, pr, b);
+                    } else if (tot_n >= 4096u) {
+                        ev = dispatch_esimd_b_pair<Xmx128EsimdSmall8Kw8Pair>(q, a, pr, b);
+                    } else {
+                        ev = dispatch_esimd_b_pair<Xmx128EsimdSmall8Kw8HuPair>(q, a, pr, b);
+                    }
                     return true;
                 }
                 const uint32_t tot_n = a.c.N + pr.c1.N;
