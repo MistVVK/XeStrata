@@ -2596,31 +2596,30 @@ void df2_q4_tile(const void* blocks_, void* qs_, void* dpl_, int n_in, int64_t c
 namespace {
 constexpr int TK_CHUNK_MAX = 4096;
 inline bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
-}  // namespace
 
-void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok,
-              void* stream) {
-    if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
-    float* cval = reinterpret_cast<float*>(scratch);
-    int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
-    sycl::queue& qu = Q(stream);
+template <int kPerThread>
+void launch_df2_topk_pass1(sycl::queue& qu, const float* logits, int n, int rows, float* cval, int32_t* cidx) {
+    // Keep each thread's chunk slice in registers (eliminating the 16 KiB SLM vals[4096] array) and double-buffer
+    // the 8-warp reduction slots so each top-k step needs only a single work-group barrier instead of two.
     qu.submit([&](sycl::handler& hd) {
-        sycl::local_accessor<float, 1> vals(TK_CHUNK_MAX, hd), wv(8, hd);
-        sycl::local_accessor<int, 1> wi(8, hd), picked_s(1, hd);
+        sycl::local_accessor<float, 1> wv(16, hd);
+        sycl::local_accessor<int, 1> wi(16, hd);
         hd.parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) kDf2TopBlocks * 256}, {1, 256}),
                         [=](nd_item<2> it) DF2_SG32 {
             const sycl::sub_group sg = it.get_sub_group();
             const int row = (int) it.get_group(0), blk = (int) it.get_group(1), tid = (int) it.get_local_id(1);
             const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
             const int c0 = blk * cs, c1 = sycl::min(c0 + cs, n);
+            float rv[kPerThread];
             float tbv = -INFINITY;
             int tbi = 0x7fffffff;
-            for (int i = tid; i < cs; i += 256) {
-                const float x = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
-                vals[i] = x;
+#pragma unroll
+            for (int j = 0; j < kPerThread; ++j) {
+                const int i = tid + j * 256;
+                const float x = (i < cs && c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
+                rv[j] = x;
                 if (better(x, i, tbv, tbi)) { tbv = x; tbi = i; }
             }
-            sycl::group_barrier(it.get_group());
             for (int k = 0; k < kDf2TopK; ++k) {
                 float bv = tbv;
                 int bi = tbi;
@@ -2629,39 +2628,56 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
                     const int oi = xori(sg, bi, o);
                     if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
                 }
-                if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; }
+                const int base = (k & 1) * 8;
+                if ((tid & 31) == 0) { wv[base + (tid >> 5)] = bv; wi[base + (tid >> 5)] = bi; }
                 sycl::group_barrier(it.get_group());
+                float v = wv[base];
+                int ix = wi[base];
+#pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    const float cand_v = wv[base + w];
+                    const int cand_i = wi[base + w];
+                    if (better(cand_v, cand_i, v, ix)) { v = cand_v; ix = cand_i; }
+                }
                 if (tid == 0) {
-                    float v = wv[0];
-                    int ix = wi[0];
-                    for (int w = 1; w < 8; ++w)
-                        if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; }
                     const size_t o = ((size_t) row * kDf2TopBlocks + blk) * kDf2TopK + k;
                     cval[o] = v;
                     cidx[o] = v == -INFINITY ? -1 : c0 + ix;
-                    if (v != -INFINITY) vals[ix] = -INFINITY;
-                    picked_s[0] = v != -INFINITY ? ix : -1;
                 }
-                sycl::group_barrier(it.get_group());
-                if (k + 1 < kDf2TopK) {
-                    const int pk = picked_s[0];
-                    if (pk >= 0 && (pk & 255) == tid) {
-                        tbv = -INFINITY;
-                        tbi = 0x7fffffff;
-                        for (int i = tid; i < cs; i += 256) {
-                            const float x = vals[i];
-                            if (better(x, i, tbv, tbi)) { tbv = x; tbi = i; }
-                        }
+                if (k + 1 < kDf2TopK && v != -INFINITY && (ix & 255) == tid) {
+                    rv[ix >> 8] = -INFINITY;
+                    tbv = -INFINITY;
+                    tbi = 0x7fffffff;
+#pragma unroll
+                    for (int j = 0; j < kPerThread; ++j) {
+                        const float x = rv[j];
+                        const int i = tid + j * 256;
+                        if (better(x, i, tbv, tbi)) { tbv = x; tbi = i; }
                     }
                 }
             }
         });
     });
+}
+}  // namespace
+
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok,
+              void* stream) {
+    const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
+    if (cs > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
+    float* cval = reinterpret_cast<float*>(scratch);
+    int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
+    sycl::queue& qu = Q(stream);
+    if (cs <= 2048) {
+        launch_df2_topk_pass1<8>(qu, logits, n, rows, cval, cidx);
+    } else {
+        launch_df2_topk_pass1<16>(qu, logits, n, rows, cval, cidx);
+    }
     qu.submit([&](sycl::handler& hd) {
         constexpr int NC = kDf2TopBlocks * kDf2TopK;
         constexpr int kPerThread = (NC + 255) / 256;
-        sycl::local_accessor<float, 1> wv(8, hd);
-        sycl::local_accessor<int, 1> wi(8, hd), wp(8, hd), picked_p(1, hd);
+        sycl::local_accessor<float, 1> wv(16, hd);
+        sycl::local_accessor<int, 1> wi(16, hd), wp(16, hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) rows * 256, 256), [=](nd_item<1> it) DF2_SG32 {
             const sycl::sub_group sg = it.get_sub_group();
             const int row = (int) it.get_group(0), tid = (int) it.get_local_id(0);
@@ -2692,33 +2708,38 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
                     const int op = xori(sg, bp, o);
                     if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; bp = op; }
                 }
-                if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; wp[tid >> 5] = bp; }
+                const int base = (k & 1) * 8;
+                if ((tid & 31) == 0) {
+                    wv[base + (tid >> 5)] = bv;
+                    wi[base + (tid >> 5)] = bi;
+                    wp[base + (tid >> 5)] = bp;
+                }
                 sycl::group_barrier(it.get_group());
+                float v = wv[base];
+                int ix = wi[base], p = wp[base];
+#pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    const float cand_v = wv[base + w];
+                    const int cand_i = wi[base + w];
+                    const int cand_p = wp[base + w];
+                    if (better(cand_v, cand_i, v, ix)) { v = cand_v; ix = cand_i; p = cand_p; }
+                }
                 if (tid == 0) {
-                    float v = wv[0];
-                    int ix = wi[0], p = wp[0];
-                    for (int w = 1; w < 8; ++w)
-                        if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; p = wp[w]; }
-                    picked_p[0] = p;
                     val[row * kDf2TopK + k] = v;
                     tok[row * kDf2TopK + k] = p >= 0 ? (idx_map ? idx_map[ix] : ix) : 0;
                 }
-                sycl::group_barrier(it.get_group());
-                if (k + 1 < kDf2TopK) {
-                    const int pk = picked_p[0];
-                    if (pk >= 0 && (pk & 255) == tid) {
-                        ri[pk >> 8] = -1;
-                        tbv = -INFINITY;
-                        tbi = 0x7fffffff;
-                        tbp = -1;
+                if (k + 1 < kDf2TopK && p >= 0 && (p & 255) == tid) {
+                    ri[p >> 8] = -1;
+                    tbv = -INFINITY;
+                    tbi = 0x7fffffff;
+                    tbp = -1;
 #pragma unroll
-                        for (int j = 0; j < kPerThread; ++j) {
-                            const int ix = ri[j];
-                            if (ix >= 0 && better(rv[j], ix, tbv, tbi)) {
-                                tbv = rv[j];
-                                tbi = ix;
-                                tbp = tid + j * 256;
-                            }
+                    for (int j = 0; j < kPerThread; ++j) {
+                        const int ix2 = ri[j];
+                        if (ix2 >= 0 && better(rv[j], ix2, tbv, tbi)) {
+                            tbv = rv[j];
+                            tbi = ix2;
+                            tbp = tid + j * 256;
                         }
                     }
                 }
