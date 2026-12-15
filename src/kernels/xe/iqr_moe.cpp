@@ -10543,6 +10543,17 @@ struct IqrMoeWm128GuActKernel {
         const uint32_t ngrp_h = a.inter / static_cast<uint32_t>(kBlockK);
         if (re.expert == kTailExpert) {
             const uint32_t tot_u32 = re.nrows * 32u;
+            if (a.act_out_bf16 != nullptr) {
+                for (uint32_t idx = static_cast<uint32_t>(lid); idx < tot_u32; idx += static_cast<uint32_t>(kLanes)) {
+                    const uint32_t rr = idx >> 5;
+                    const uint32_t c4 = idx & 31u;
+                    const size_t row_abs = static_cast<size_t>(re.rs + rr);
+                    *reinterpret_cast<u32x2*>(a.act_out_bf16 + row_abs * static_cast<size_t>(a.inter) +
+                                              static_cast<size_t>(tn) * 128u + static_cast<size_t>(c4) * 4u) =
+                        u32x2{0u, 0u};
+                }
+                return;
+            }
             for (uint32_t idx = static_cast<uint32_t>(lid); idx < tot_u32; idx += static_cast<uint32_t>(kLanes)) {
                 const uint32_t rr = idx >> 5;
                 const uint32_t c4 = idx & 31u;
@@ -10836,17 +10847,29 @@ struct IqrMoeWm128GuActKernel {
                     const size_t row_off = static_cast<size_t>(rl) * BN_OUT + static_cast<size_t>(lane) * 4u;
                     const u32x2 g2 = *reinterpret_cast<const u32x2*>(s_epi_g + row_off);
                     const u32x2 u2 = *reinterpret_cast<const u32x2*>(s_epi_u + row_off);
-                    auto swiglu_bf = [](uint16_t gh, uint16_t uh) noexcept -> float {
+                    auto swiglu_bf_u16 = [](uint16_t gh, uint16_t uh) noexcept -> uint16_t {
                         const float gv = dev_f32_from_bf16(gh);
                         const float uv = dev_f32_from_bf16(uh);
-                        const float sw = (gv / (1.0f + sycl::exp(-gv))) * uv;
-                        return dev_f32_from_bf16(dev_bf16_from_f32(sw));
+                        return dev_bf16_from_f32((gv / (1.0f + sycl::exp(-gv))) * uv);
                     };
-                    float v[4];
-                    v[0] = swiglu_bf(static_cast<uint16_t>(g2[0] & 0xFFFFu), static_cast<uint16_t>(u2[0] & 0xFFFFu));
-                    v[1] = swiglu_bf(static_cast<uint16_t>(g2[0] >> 16), static_cast<uint16_t>(u2[0] >> 16));
-                    v[2] = swiglu_bf(static_cast<uint16_t>(g2[1] & 0xFFFFu), static_cast<uint16_t>(u2[1] & 0xFFFFu));
-                    v[3] = swiglu_bf(static_cast<uint16_t>(g2[1] >> 16), static_cast<uint16_t>(u2[1] >> 16));
+                    const uint16_t h0 =
+                        swiglu_bf_u16(static_cast<uint16_t>(g2[0] & 0xFFFFu), static_cast<uint16_t>(u2[0] & 0xFFFFu));
+                    const uint16_t h1 =
+                        swiglu_bf_u16(static_cast<uint16_t>(g2[0] >> 16), static_cast<uint16_t>(u2[0] >> 16));
+                    const uint16_t h2 =
+                        swiglu_bf_u16(static_cast<uint16_t>(g2[1] & 0xFFFFu), static_cast<uint16_t>(u2[1] & 0xFFFFu));
+                    const uint16_t h3 =
+                        swiglu_bf_u16(static_cast<uint16_t>(g2[1] >> 16), static_cast<uint16_t>(u2[1] >> 16));
+                    if (a.act_out_bf16 != nullptr) {
+                        const size_t row_abs = static_cast<size_t>(re.rs + rr);
+                        *reinterpret_cast<u32x2*>(a.act_out_bf16 + row_abs * static_cast<size_t>(a.inter) +
+                                                  static_cast<size_t>(tn) * 128u + static_cast<size_t>(lane) * 4u) =
+                            u32x2{static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16),
+                                  static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16)};
+                        continue;
+                    }
+                    float v[4] = {dev_f32_from_bf16(h0), dev_f32_from_bf16(h1), dev_f32_from_bf16(h2),
+                                  dev_f32_from_bf16(h3)};
                     if (a.act_rotated) {
                         if (a.xform_smooth_inv != nullptr) {
                             v[0] *= sm0;
@@ -14990,7 +15013,7 @@ void launch_moe_gu_act_wmma_bucket(sycl::queue& q, const MoeExpertWeights& w, co
                                    const MoeSortedRoute& route, int inter, bool act_rotated, int8_t* h_q, float* h_s,
                                    void* scratch, const float* xform_smooth_inv = nullptr,
                                    const uint8_t* xform_sign = nullptr, float act_scale = 1.0f,
-                                   bool zero_empty_scale = false) {
+                                   bool zero_empty_scale = false, uint16_t* act_out_bf16 = nullptr) {
     const MoeWeightsDev wd = make_weights_dev(w);
     const uint32_t n_slots = static_cast<uint32_t>(route.n_slots);
     const uint32_t tok_div = static_cast<uint32_t>(route.tok_div > 0 ? route.tok_div : std::max(1, route.top_k));
@@ -15032,6 +15055,7 @@ void launch_moe_gu_act_wmma_bucket(sycl::queue& q, const MoeExpertWeights& w, co
     args.xform_sign = xform_sign;
     args.act_scale = act_scale;
     args.zero_empty_scale = zero_empty_scale;
+    args.act_out_bf16 = act_out_bf16;
 
     const int b_code = (w.mat.form.kind == Kind::SignedI8)
                            ? 8
@@ -16250,10 +16274,16 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
             had_quant_act_v2_i8_bf16(act_bf16, inter, n_slots, inter, dn.mat.form.fwht_block, dn.xform_smooth_inv,
                                      dn.xform_sign, h_q, h_s, stream);
         }
-    } else if (allow_gu_fuse && can_fuse_moe_gu_act_wmma(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q)) {
+    } else if ((allow_gu_fuse || allow_gu_swiglu_only) &&
+               can_fuse_moe_gu_act_wmma(q, gu_buckets, n_gu, n_slots, inter, act, h_sm, h_q)) {
+        uint16_t* const act_bf16 = allow_gu_fuse ? nullptr : static_cast<uint16_t*>(gu_out);
         for (int b = 0; b < n_gu; ++b) {
             launch_moe_gu_act_wmma_bucket(q, gu_buckets[b], gu_xq, gu_xs, r_gu, inter, fuse_act_rot, h_q, h_s,
-                                          run_map_scr, fuse_sm, fuse_sg, fuse_sc, dn_is_v2);
+                                          run_map_scr, fuse_sm, fuse_sg, fuse_sc, dn_is_v2, act_bf16);
+        }
+        if (act_bf16 != nullptr) {
+            had_quant_act_v2_i8_bf16(act_bf16, inter, n_slots, inter, dn.mat.form.fwht_block, dn.xform_smooth_inv,
+                                     dn.xform_sign, h_q, h_s, stream);
         }
     } else {
         for (int b = 0; b < n_gu; ++b) {
