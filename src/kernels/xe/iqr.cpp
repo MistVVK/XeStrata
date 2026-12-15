@@ -3207,6 +3207,9 @@ sycl::event dispatch_gemv_mad_kw(sycl::queue& q, const DevCtx& c, const int8_t* 
     // - SG=32 (AMD/NVIDIA, 32 lanes/SG): KW=4 (128 threads/WG) beats KW=8 on n_tot >= 1024 (cuts B=5 register pressure
     //   from 74->56 regs on SM89 for +25% SM occupancy and doubles kb iterations/wave on RDNA4); narrow <1024 uses KW=8.
     // - Shallow K (nkb <= 4, e.g. shared_down) stays on KW=4 so 128 WGs x 4 waves = 512 waves hides DRAM latency.
+    const bool use_kw16 =
+        (sg == 16 && M == 1 && c.nkb >= 16u) &&
+        ((kw_override == 16) || (kw_override == 0 && n_tot <= 1024u));
     const bool use_kw2 = (kw_override == 2 && n_tot >= 1024u && c.nkb >= 4u) ||
                          (kw_override == 0 && !is_hip && n_tot >= 8192u);
     const bool use_kw8 =
@@ -3219,6 +3222,13 @@ sycl::event dispatch_gemv_mad_kw(sycl::queue& q, const DevCtx& c, const int8_t* 
             constexpr int kSg = decltype(sg_tag)::value;
             constexpr bool kM24 = decltype(m24_tag)::value;
             if constexpr (kM24) {
+                if constexpr (!BF16_OUT && kSg == 16 && kMt == 1 && (B == 4 || B == 5 || B == 6) &&
+                              SC == static_cast<int>(ScaleKind::Bf16Group128)) {
+                    if (use_kw16) {
+                        return submit_gemv_mad<B, SC, kMt, 16, kSg, BF16_OUT, true, Paired>(
+                            q, c, xq, xs, y_f32, y_bf16, ldy, 0, m_cnt, add, pr);
+                    }
+                }
                 if (use_kw2) {
                     return submit_gemv_mad<B, SC, kMt, 2, kSg, BF16_OUT, true, Paired>(
                         q, c, xq, xs, y_f32, y_bf16, ldy, 0, m_cnt, add, pr);
