@@ -839,11 +839,12 @@ struct GrReadQ8DownKernel {
     static_assert(SG == 16 || SG == 32, "gr_read_q8 sub-group width");
     static constexpr int D = N * HC;
     static constexpr int kSgs = THREADS / SG;
-    // When SYM_FOLD is enabled (LR=256 on GPUs where 64 WGs fit cleanly without heavy tail waves: SG=16 wide Xe arrays
-    // or SG=32 GPUs with cu <= 32 or cu dividing 64), doubling rows/SG yields Q8_RG=4 == HC (64 WGs total), cutting
-    // redundant R/w_norm/bo_prev loads by 2.25x and folding 1 BF16 inject row per rg with zero straggler WG.
+    // When SYM_FOLD is enabled (LR=256):
+    // - SG=16 (Intel Xe/Xe2): keep kRpw=2 -> Q8_RG=8 (128 WGs x 16 SGs = 2048 waves = 100% occupancy on B70,
+    //   halving live Q8 weight registers from 40 -> 20) while folding 1 BF16 inject row on rg in [0..HC).
+    // - SG=32 (AMD/NVIDIA where cu <= 32 or cu | 64): kRpw=8 -> Q8_RG=4 == HC (64 WGs, 1 inject row/rg).
     static constexpr bool kSymFold = (SYM_FOLD && LR == 256);
-    static constexpr int kRpw = (SG == 16) ? (kSymFold ? 4 : 2) : (kSymFold ? 8 : Q8_RPW);
+    static constexpr int kRpw = (SG == 16) ? 2 : (kSymFold ? 8 : Q8_RPW);
     static constexpr int Q8_RG = LR / (kSgs * kRpw);
     static constexpr int Q8_KC = N / Q8_CPS;
     static constexpr int NB_KC = Q8_KC / 32;
@@ -853,7 +854,7 @@ struct GrReadQ8DownKernel {
     static constexpr bool kHasTail128 = (Q8_KC == 640);
     static_assert((Q8_KC == 512 || Q8_KC == 640) && Q8_ROW_D % 16 == 0 && LR % (kSgs * kRpw) == 0,
                   "gr_read_q8 geometry");
-    static_assert(!kSymFold || Q8_RG == HC, "symmetric inject fold requires Q8_RG == HC");
+    static_assert(!kSymFold || Q8_RG >= HC, "symmetric inject fold requires Q8_RG >= HC");
 
     GrMulti m;
     float* part;
@@ -990,7 +991,7 @@ struct GrReadQ8DownKernel {
                 float inj_acc[kSymFold ? T : 1];
 #pragma unroll
                 for (int k = 0; k < (kSymFold ? T : 1); ++k) inj_acc[k] = 0.0f;
-                const bool do_inj = kSymFold && (m.a[0].w_inject != nullptr);
+                const bool do_inj = kSymFold && (rg < HC) && (m.a[0].w_inject != nullptr);
                 for (int blk = warp; blk < NB_KC; blk += kSgs) {
                     if constexpr (SG == 32) {
                         const int col = kc * Q8_KC + blk * 32 + lane;
@@ -1264,8 +1265,8 @@ struct GrReadQ8DownKernel {
                 }
             }
             if constexpr (kSymFold && !DP4A) {
-                // Every rg in 0..3 computes one BF16 inject row cooperatively across all 256 threads (zero straggler).
-                if (m.a[0].w_inject != nullptr) {
+                // rg in 0..HC-1 computes one BF16 inject row cooperatively across all 256 threads (zero straggler).
+                if (rg < HC && m.a[0].w_inject != nullptr) {
                     float acc[T];
 #pragma unroll
                     for (int k = 0; k < T; ++k) acc[k] = 0.0f;
