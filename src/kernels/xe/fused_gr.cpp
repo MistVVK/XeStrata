@@ -420,24 +420,19 @@ struct GrUpQ8Kernel {
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
             const int grp = (int) it.get_group(0);
             const int d0 = grp * COLS;
-            float ep_rw = 0.0f;
+            float rs_l[HC] = {};
             if constexpr (T == 1) {
-                // Coalesced 4-stream prefetch across HC*COLS (64 or 128) threads before barriers and q8_up dots,
-                // hiding R/w_norm/bo_prev DRAM latency completely behind the down-partial reduction and up GEMV.
-                if (t < HC * COLS) {
-                    const int c_ep = t / COLS;
-                    const int col_ep = t - c_ep * COLS;
-                    const int idx_ep = c_ep * N + d0 + col_ep;
-                    float rv = args.R[0][idx_ep];
-                    if (args.apply) {
-                        const float bo = args.bo_prev[0][d0 + col_ep];
-                        rv = sycl::fma(bo, 2.0f * sigmoidf_(args.inj_prev[0][c_ep] / (float) HC), rv);
-                        args.R_out[0][idx_ep] = rv;
-                    }
-                    ep_rw = rv * args.w_norm[idx_ep];
+                // Compute all HC rms scales directly in registers from L1-resident ssg[HC*Q8_CPS] (64 B):
+                // eliminates Barrier 1 across all 81 HC calls/token.
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    float ss = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < Q8_CPS; ++j) ss += ssg[c * Q8_CPS + j];
+                    rs_l[c] = sycl::rsqrt(ss / (float) N + args.eps);
                 }
-            }
-            if constexpr (T > 1) {
+                if (grp == 0 && t < HC) args.rs[0][t] = rs_l[t];
+            } else {
                 if (t == 0) {
 #pragma unroll
                     for (int k = 0; k < T; ++k) {
@@ -445,20 +440,20 @@ struct GrUpQ8Kernel {
                                     args.q8_mixed[k]};
                     }
                 }
-            }
-            if (t < HC) {
-                const int c = t;
+                if (t < HC) {
+                    const int c = t;
 #pragma unroll
-                for (int k = 0; k < T; ++k) {
-                    float ss = 0.0f;
+                    for (int k = 0; k < T; ++k) {
+                        float ss = 0.0f;
 #pragma unroll
-                    for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
-                    const float r = sycl::rsqrt(ss / (float) N + args.eps);
-                    rs_s[k * HC + c] = r;
-                    if (grp == 0) args.rs[k][c] = r;
+                        for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+                        const float r = sycl::rsqrt(ss / (float) N + args.eps);
+                        rs_s[k * HC + c] = r;
+                        if (grp == 0) args.rs[k][c] = r;
+                    }
                 }
+                sycl::group_barrier(it.get_group());
             }
-            sycl::group_barrier(it.get_group());
             const bool injects = args.has_inject;
             if constexpr (DP4A) {
                 constexpr int NB = LR / 32;
@@ -474,7 +469,8 @@ struct GrUpQ8Kernel {
 #pragma unroll
                             for (int j = 0; j < Q8_CPS; ++j)
                                 pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR + r];
-                            sum = sycl::fma(rs_s[k * HC + c], pp, sum);
+                            const float rsc = (T == 1) ? rs_l[c] : rs_s[k * HC + c];
+                            sum = sycl::fma(rsc, pp, sum);
                         }
                         const float x_raw = sum / (float) HC;
                         const float x = x_raw / (1.0f + sycl::exp(-x_raw));
@@ -504,7 +500,7 @@ struct GrUpQ8Kernel {
                                 pp0 += part[row_off + r0];
                                 pp1 += part[row_off + r1];
                             }
-                            const float rsc = rs_s[k * HC + c];
+                            const float rsc = (T == 1) ? rs_l[c] : rs_s[k * HC + c];
                             sum0 = sycl::fma(rsc, pp0, sum0);
                             sum1 = sycl::fma(rsc, pp1, sum1);
                         }
@@ -538,7 +534,8 @@ struct GrUpQ8Kernel {
 #pragma unroll
                             for (int j = 0; j < Q8_CPS; ++j)
                                 pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR + r_inj];
-                            isum = sycl::fma(rs_s[k * HC + c], pp, isum);
+                            const float rsc = (T == 1) ? rs_l[c] : rs_s[k * HC + c];
+                            isum = sycl::fma(rsc, pp, isum);
                         }
                         args.inject_out[k][t] = isum;
                     }
@@ -552,7 +549,7 @@ struct GrUpQ8Kernel {
                         float pp = 0.0f;
 #pragma unroll
                         for (int j = 0; j < Q8_CPS; ++j) pp += part[(size_t) (c * Q8_CPS + j) * PR + t];
-                        sum = sycl::fma(rs_s[c], pp, sum);
+                        sum = sycl::fma(rs_l[c], pp, sum);
                     }
                     const float x = sum / (float) HC;
                     reinterpret_cast<float*>(&lo[0])[t] = x / (1.0f + sycl::exp(-x));
@@ -564,7 +561,7 @@ struct GrUpQ8Kernel {
                             float pp = 0.0f;
 #pragma unroll
                             for (int j = 0; j < Q8_CPS; ++j) pp += part[(size_t) (c * Q8_CPS + j) * PR + r_inj];
-                            isum = sycl::fma(rs_s[c], pp, isum);
+                            isum = sycl::fma(rs_l[c], pp, isum);
                         }
                         args.inject_out[0][t] = isum;
                     }
@@ -580,7 +577,8 @@ struct GrUpQ8Kernel {
 #pragma unroll
                                 for (int j = 0; j < Q8_CPS; ++j)
                                     pp += part[(size_t) (k * Q8_NKC + c * Q8_CPS + j) * PR + r];
-                                sum = sycl::fma(rs_s[k * HC + c], pp, sum);
+                                const float rsc = (T == 1) ? rs_l[c] : rs_s[k * HC + c];
+                                sum = sycl::fma(rsc, pp, sum);
                             }
                             if (r < LR) {
                                 const float x = sum / (float) HC;
@@ -654,16 +652,18 @@ struct GrUpQ8Kernel {
             // Coalesced parallel epilogue across all T tokens: per-token pointers were staged into SLM with
             // compile-time constant indices above, keeping CUDA .local spills and Intel private copies at zero.
             if constexpr (T == 1) {
-                if (t < HC * COLS) {
-                    const int c_ep = t / COLS;
-                    g[t] = (ep_rw * rs_s[c_ep]) * sigmoidf_(g[t]);
-                }
-                sycl::group_barrier(it.get_group());
                 if (t < COLS) {
+                    const float bo = args.apply ? args.bo_prev[0][d0 + t] : 0.0f;
                     float sum = 0.0f;
 #pragma unroll
                     for (int c = 0; c < HC; ++c) {
-                        sum += g[c * COLS + t];
+                        const int idx = c * N + d0 + t;
+                        float rv = args.R[0][idx];
+                        if (args.apply) {
+                            rv = sycl::fma(bo, 2.0f * sigmoidf_(args.inj_prev[0][c] / (float) HC), rv);
+                            args.R_out[0][idx] = rv;
+                        }
+                        sum = sycl::fma(rv * args.w_norm[idx] * rs_l[c], sigmoidf_(g[c * COLS + t]), sum);
                     }
                     const float mv = sum / (float) HC;
                     args.mixed[0][d0 + t] = mv;
