@@ -6007,23 +6007,37 @@ int main(int argc, char** argv) {
             const auto& elay = strata::kernels::cpu::expert_layout();
             for (int64_t l = 0; l < elay.n_layers; ++l) experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
             const auto available = strata::core::available_host_bytes();
-            if (auto_ram != nullptr && (int) std::strtol(auto_ram, nullptr, 10) != 0 && need > 0 && experts_ram > 0 &&
+            const bool want_lock_ram =
+                auto_ram != nullptr && (int) std::strtol(auto_ram, nullptr, 10) != 0 && need > 0 && experts_ram > 0 &&
                 strata::core::conversation_memory_admit(available, need + experts_ram,
-                                                        strata::core::detail::ram_headroom(8ull << 30))) {
+                                                        strata::core::detail::ram_headroom(8ull << 30));
+            // When all experts live on GPU (experts_ram == 0, e.g. MIX2) and generous host RAM is free
+            // (table + 32 GiB headroom), page-cache mmap (lock=false) eliminates O_DIRECT syscall latency
+            // on every decode step with zero mlock OOM risk.
+            const bool want_pagecache_mmap =
+                !want_lock_ram && need > 0 && experts_ram == 0 && available.has_value() &&
+                *available >= need + (32ull << 30);
+            if (want_lock_ram || want_pagecache_mmap) {
                 const strata::kernels::PleIoOptions direct_pio = pio;
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = true;
+                pio.lock = want_lock_ram;
                 pio.keepalive_ms = 0;
                 std::string ram_err;
                 if (ple_table.open(o.ple_gguf, ram_err, pio)) {
                     ple_auto_ram = true;
                     ple_lock_by_policy = ple_table.locked();
-                    std::fprintf(stderr, "xestrata generate: --ple-io ram chosen by the residency policy (the table is %.1f "
-                                         "GiB, the expert arena %.1f GiB and %.1f GiB of RAM is available; "
-                                         "XESTRATA_PLE_AUTO_RAM=1 asked for it)\n",
-                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
-                                 (double) *available / (1ull << 30));
+                    if (want_lock_ram) {
+                        std::fprintf(stderr, "xestrata generate: --ple-io ram chosen by the residency policy (the table is %.1f "
+                                             "GiB, the expert arena %.1f GiB and %.1f GiB of RAM is available; "
+                                             "XESTRATA_PLE_AUTO_RAM=1 asked for it)\n",
+                                     (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                     (double) *available / (1ull << 30));
+                    } else {
+                        std::fprintf(stderr, "xestrata generate: --ple-io mmap chosen by the residency policy (the table is %.1f "
+                                             "GiB and %.1f GiB of RAM is available; unlocked OS page cache)\n",
+                                     (double) need / (1ull << 30), (double) *available / (1ull << 30));
+                    }
                 } else {   // back to what was asked for: a table that cannot be mapped must not stop the engine
                     std::fprintf(stderr, "xestrata generate: resident PLE table failed (%s); keeping direct reads\n",
                                  ram_err.c_str());
