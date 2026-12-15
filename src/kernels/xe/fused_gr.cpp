@@ -3793,7 +3793,7 @@ struct FusedGrUpMixWmKernel {
 // per-stream weight footprint (24 KiB) stays resident in 32 KiB L1 instead of thrashing per-token.
 // MODE: 0=norm+inj, 1=write(f32)+norm+inj, 2=moe_combine(f32/f32)+write+norm+inj,
 //       3=moe_combine(bf16/f32)+write+norm+inj, 4=moe_combine(bf16/bf16)+write+norm+inj, 5=write(bf16)+norm+inj.
-template <int Nt, int MODE>
+template <int Nt, int MODE, bool R_F16 = false>
 struct HcWriteWmKernel {
     static constexpr int BM = 4;
     static constexpr int kWg = Nt / 4;       // 512 (Nt=2048) or 640 (Nt=2560)
@@ -3964,8 +3964,15 @@ struct HcWriteWmKernel {
             for (int m = 0; m < BM; ++m) {
                 if (m < live) {
                     const int64_t row = (t0 + m) * HC + c;
-                    float* r = R + (size_t) row * Nt + d;
-                    const float4 r4 = *reinterpret_cast<const float4*>(r);
+                    float4 r4;
+                    if constexpr (R_F16) {
+                        const sycl::ushort4 rh4 = *reinterpret_cast<const sycl::ushort4*>(
+                            reinterpret_cast<const uint16_t*>(R) + (size_t) row * Nt + d);
+                        r4 = float4(f16_gpu::f32_from_f16(rh4.x()), f16_gpu::f32_from_f16(rh4.y()),
+                                    f16_gpu::f32_from_f16(rh4.z()), f16_gpu::f32_from_f16(rh4.w()));
+                    } else {
+                        r4 = *reinterpret_cast<const float4*>(R + (size_t) row * Nt + d);
+                    }
                     float4 x4;
                     if constexpr (MODE == 0) {
                         x4 = r4;
@@ -3973,7 +3980,14 @@ struct HcWriteWmKernel {
                         const float scc = sh_sc[m * HC + c];
                         x4 = float4(sycl::fma(bo4[m].x(), scc, r4.x()), sycl::fma(bo4[m].y(), scc, r4.y()),
                                     sycl::fma(bo4[m].z(), scc, r4.z()), sycl::fma(bo4[m].w(), scc, r4.w()));
-                        *reinterpret_cast<float4*>(r) = x4;
+                        if constexpr (R_F16) {
+                            *reinterpret_cast<sycl::ushort4*>(
+                                reinterpret_cast<uint16_t*>(R) + (size_t) row * Nt + d) =
+                                sycl::ushort4(f16_gpu::hf_sat(x4.x()), f16_gpu::hf_sat(x4.y()),
+                                              f16_gpu::hf_sat(x4.z()), f16_gpu::hf_sat(x4.w()));
+                        } else {
+                            *reinterpret_cast<float4*>(R + (size_t) row * Nt + d) = x4;
+                        }
                     }
                     vx[m] = x4;
                     float s = sycl::fma(x4.x(), x4.x(), 0.0f);
@@ -4000,7 +4014,7 @@ struct HcWriteWmKernel {
                 for (int w = 0; w < kWarps; ++w) tot += sh[m * kWarps + w];
                 rs[m] = sycl::rsqrt(tot / (float) Nt + eps);
             }
-            if (tid == 0) {
+            if (tid == 0 && rs_out != nullptr) {
 #pragma unroll
                 for (int m = 0; m < BM; ++m) {
                     if (m < live) rs_out[(t0 + m) * HC + c] = rs[m];
@@ -4073,18 +4087,20 @@ struct HcWriteWmKernel {
     }
 };
 
-template <int Nt, int MODE>
+template <int Nt, int MODE, bool R_F16 = false>
 bool launch_hc_write_wm(sycl::queue& q, const void* Dm, const int32_t* slot, const float* w_exp, const void* shared,
                         const float* sg_ptr, int k, float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16,
                         float* inj_next, int64_t T, void* stream) {
-    using K = HcWriteWmKernel<Nt, MODE>;
+    using K = HcWriteWmKernel<Nt, MODE, R_F16>;
     const sycl::device d = q.get_device();
     if (!has_form(d, MatrixForm::wmma) && !has_form(d, MatrixForm::mma_s8)) return false;
     if (!xe::has_sub_group(d, 32)) return false;
     if (d.get_info<sycl::info::device::max_work_group_size>() < (size_t) K::kWg) return false;
     if (xe::kernel_work_group<K>(q) < (size_t) K::kWg) return false;
-    if (((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm_next)) & 15u) != 0u) return false;
+    constexpr uintptr_t kRMask = R_F16 ? 7u : 15u;
+    if ((reinterpret_cast<uintptr_t>(R) & kRMask) != 0u) return false;
+    if ((reinterpret_cast<uintptr_t>(w_norm_next) & 15u) != 0u) return false;
     if ((reinterpret_cast<uintptr_t>(xn16) & 7u) != 0u) return false;
     if (w_inj_next != nullptr && (reinterpret_cast<uintptr_t>(w_inj_next) & 7u) != 0u) return false;
     if constexpr (MODE == 1) {
@@ -4327,6 +4343,138 @@ void launch_fused_gr_down_silu_xe1(sycl::queue& q, const uint16_t* xn16, const u
     });
     if (!stream) core::Runtime::get().wait(ev, "fused_gr_down_silu_xe1");
 }
+
+// Model-agnostic 2-stage XOR-swizzled RDNA3/4 WMMA BF16 fused HC down+silu kernel (BM=64, BN=64, BK=32, 4 waves = 128
+// threads, 16 KiB LDS, 0 bank conflicts, 1 barrier/step, zero-LDS / zero-barrier register epilogue).
+struct FusedGrDownSiluWmKernel {
+    static constexpr int BM = 64;
+    static constexpr int BN = 64;
+    static constexpr int BK = 32;
+    static constexpr int WGM = 2, WGN = 2;
+    [[maybe_unused]] static constexpr int SGM = 2, SGN = 2;
+    static constexpr int NSG = WGM * WGN;                            // 4 waves
+    static constexpr int WG = NSG * 32;                              // 128 threads
+    static constexpr size_t kSaHalves = (size_t) BM * BK;            // 2048 halves (4 KiB)
+    static constexpr size_t kSbHalves = (size_t) BN * BK;            // 2048 halves (4 KiB)
+    static constexpr size_t kStageHalves = kSaHalves + kSbHalves;    // 4096 halves (8 KiB)
+    static constexpr size_t kSmemBytes = 2u * kStageHalves * 2u;     // 16 KiB <= 64 KiB
+    static constexpr size_t kSmemV4 = kSmemBytes / 16u;
+
+    const uint16_t* xn16;
+    const uint16_t* w_down;
+    uint16_t* lo16;
+    int64_t T;
+    int64_t D;
+    int64_t LR;
+    sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
+
+    [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<2> it) const {
+#if STRATA_AMD_WMMA
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int64_t t0 = (int64_t) it.get_group(0) * BM;
+        const int64_t n0 = (int64_t) it.get_group(1) * BN;
+        const int tid = (int) it.get_local_id(1);
+        const int sg_id = (int) sg.get_group_linear_id();
+        const int lane = (int) sg.get_local_linear_id();
+        const int sg_m = sg_id >> 1;  // 0..1
+        const int sg_n = sg_id & 1;   // 0..1
+        const int lo = lane & 15;
+        const int hi = lane >> 4;
+
+        auto* sm_base = reinterpret_cast<uint16_t*>(
+            smem.template get_multi_ptr<sycl::access::decorated::no>().get());
+
+        xe::wmma::C acc[SGM][SGN];
+#pragma unroll
+        for (int mt = 0; mt < SGM; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < SGN; ++nt) xe::wmma::fill(sg, acc[mt][nt], 0.0f);
+        }
+
+        // 128 threads load 64x32 s_a (2 vec8/thr) and 64x32 s_b (2 vec8/thr).
+        using V8 = sycl::vec<uint16_t, 8>;
+        const int r0 = tid >> 2;  // 0..31
+        const int c8 = tid & 3;
+        const int sc0 = xe::wmma::swiz_chunk<BK>(r0, c8);
+        const int sc1 = xe::wmma::swiz_chunk<BK>(r0 + 32, c8);
+        const int64_t tok0 = t0 + r0;
+        const int64_t tok1 = tok0 + 32;
+
+        auto load_regs = [&](int64_t k0, V8 (&av)[2], V8 (&bv)[2]) {
+            const int64_t ko = k0 + (int64_t) (c8 * 8);
+            av[0] = (tok0 < T) ? *reinterpret_cast<const V8*>(xn16 + tok0 * D + ko) : V8((uint16_t) 0u);
+            av[1] = (tok1 < T) ? *reinterpret_cast<const V8*>(xn16 + tok1 * D + ko) : V8((uint16_t) 0u);
+            bv[0] = *reinterpret_cast<const V8*>(w_down + (n0 + r0) * D + ko);
+            bv[1] = *reinterpret_cast<const V8*>(w_down + (n0 + r0 + 32) * D + ko);
+        };
+        auto store_lds = [&](int stage, const V8 (&av)[2], const V8 (&bv)[2]) {
+            uint16_t* s_a = sm_base + (size_t) stage * kStageHalves;
+            uint16_t* s_b = s_a + kSaHalves;
+            *reinterpret_cast<V8*>(s_a + (size_t) r0 * BK + (size_t) sc0 * 8u) = av[0];
+            *reinterpret_cast<V8*>(s_a + (size_t) (r0 + 32) * BK + (size_t) sc1 * 8u) = av[1];
+            *reinterpret_cast<V8*>(s_b + (size_t) r0 * BK + (size_t) sc0 * 8u) = bv[0];
+            *reinterpret_cast<V8*>(s_b + (size_t) (r0 + 32) * BK + (size_t) sc1 * 8u) = bv[1];
+        };
+
+        const int64_t n_steps = D / BK;
+        V8 av[2], bv[2];
+        load_regs(0, av, bv);
+        store_lds(0, av, bv);
+        sycl::group_barrier(grp);
+
+        for (int64_t step = 0; step < n_steps; ++step) {
+            const int cur = (int) (step & 1);
+            const int nxt = cur ^ 1;
+            const bool has_next = (step + 1 < n_steps);
+            if (has_next) load_regs((step + 1) * BK, av, bv);
+
+            const uint16_t* s_a = sm_base + (size_t) cur * kStageHalves;
+            const uint16_t* s_b = s_a + kSaHalves;
+#pragma unroll
+            for (int kk = 0; kk < BK / 16; ++kk) {
+                xe::wmma::A<uint16_t> af[SGM];
+#pragma unroll
+                for (int mt = 0; mt < SGM; ++mt) {
+                    xe::wmma::load_swiz<uint16_t, BK>(sg, af[mt], s_a, (sg_m * SGM + mt) * 16, kk * 16);
+                }
+#pragma unroll
+                for (int nt = 0; nt < SGN; ++nt) {
+                    xe::wmma::Bc<uint16_t> bf;
+                    xe::wmma::load_swiz<uint16_t, BK>(sg, bf, s_b, (sg_n * SGN + nt) * 16, kk * 16);
+#pragma unroll
+                    for (int mt = 0; mt < SGM; ++mt) xe::wmma::mad(sg, acc[mt][nt], af[mt], bf, acc[mt][nt]);
+                }
+            }
+            if (has_next) {
+                store_lds(nxt, av, bv);
+                sycl::group_barrier(grp);
+            }
+        }
+
+        constexpr float kInvHc = 1.0f / (float) HC;
+#pragma unroll
+        for (int mt = 0; mt < SGM; ++mt) {
+            const int64_t t_base = t0 + (int64_t) ((sg_m * SGM + mt) * 16);
+#pragma unroll
+            for (int nt = 0; nt < SGN; ++nt) {
+                const int64_t col = n0 + (int64_t) ((sg_n * SGN + nt) * 16 + lo);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int64_t t = t_base + (int64_t) xe::wmma::row_of(hi, e);
+                    if (t < T) {
+                        const float x = acc[mt][nt].v[e] * kInvHc;
+                        lo16[t * LR + col] = bf16_from_f32(x * sigmoidf_(x));
+                    }
+                }
+            }
+        }
+#else
+        (void) it;
+#endif
+    }
+};
 
 // Model-agnostic 3-stage cp.async + mma.sync BF16 fused HC down+silu kernel for NVIDIA SM80+ (BM=64, BN=64, BK=32,
 // 4 warps = 128 threads, 24 KiB SMEM -> 2 WGs/SM and zero wave tail at bt=2048). Works for any D % 32 == 0, LR % 64 == 0.
@@ -4700,7 +4848,7 @@ struct HcWriteXe1Kernel {
                 if (lane == 0) {
                     const float rsv = sycl::rsqrt(tot * (1.0f / (float) Nt) + a.eps);
                     s_rs[sg_id] = rsv;
-                    if (sg_id < live) a.rs_out[(t0 + sg_id) * HC_ + c] = rsv;
+                    if (sg_id < live && a.rs_out != nullptr) a.rs_out[(t0 + sg_id) * HC_ + c] = rsv;
                 }
             }
             sycl::group_barrier(grp);
@@ -4835,6 +4983,20 @@ bool fused_gr_down_silu_bf16(const uint16_t* xn16, const uint16_t* w_down, uint1
             if (!stream) core::Runtime::get().wait(ev_nv, "fused_gr_down_silu_nv");
             return true;
         }
+        if (p == 3 && d.get_info<sycl::info::device::local_mem_size>() >= FusedGrDownSiluWmKernel::kSmemBytes &&
+            d.get_info<sycl::info::device::max_work_group_size>() >= (size_t) FusedGrDownSiluWmKernel::WG) {
+            using K = FusedGrDownSiluWmKernel;
+            const size_t t_tiles = (size_t) ((T + K::BM - 1) / K::BM);
+            const size_t n_tiles = (size_t) (lr / K::BN);
+            const auto ev_wm = q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem(sycl::range<1>(K::kSmemV4), h);
+                h.parallel_for(sycl::nd_range<2>(sycl::range<2>(t_tiles, n_tiles * (size_t) K::WG),
+                                                 sycl::range<2>(1, (size_t) K::WG)),
+                               K{xn16, w_down, lo16, T, D, lr, smem});
+            });
+            if (!stream) core::Runtime::get().wait(ev_wm, "fused_gr_down_silu_wm");
+            return true;
+        }
     }
     if (p == 1 &&
         d.get_info<sycl::info::device::local_mem_size>() >= FusedGrDownSiluXe1Kernel<2560, 320>::kSmemBytes &&
@@ -4894,27 +5056,23 @@ bool hc_write_norm_rs_inj_fast(float* R, const float* bo, const float* inj_prev,
         if (!stream) core::Runtime::get().wait(ev, "hc_write_norm_rs_inj_esimd");
         return true;
     }
-    if (r_f16) return false;
     if (T >= 16) {
-        if (n_embd == 2048 &&
-            (bo_bf16 ? launch_hc_write_wm<2048, 5>(q, nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo, inj_prev,
-                                                   inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T,
-                                                   stream)
-                     : launch_hc_write_wm<2048, 1>(q, nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo, inj_prev,
-                                                   inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T,
-                                                   stream))) {
+        auto go_wm = [&]<int Nt, bool RF>() -> bool {
+            return bo_bf16 ? launch_hc_write_wm<Nt, 5, RF>(q, nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo,
+                                                           inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                           xn16, inj_next, T, stream)
+                           : launch_hc_write_wm<Nt, 1, RF>(q, nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo,
+                                                           inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                           xn16, inj_next, T, stream);
+        };
+        if (n_embd == 2048 && (r_f16 ? go_wm.template operator()<2048, true>()
+                                     : go_wm.template operator()<2048, false>()))
             return true;
-        }
-        if (n_embd == 2560 &&
-            (bo_bf16 ? launch_hc_write_wm<2560, 5>(q, nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo, inj_prev,
-                                                   inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T,
-                                                   stream)
-                     : launch_hc_write_wm<2560, 1>(q, nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo, inj_prev,
-                                                   inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T,
-                                                   stream))) {
+        if (n_embd == 2560 && (r_f16 ? go_wm.template operator()<2560, true>()
+                                     : go_wm.template operator()<2560, false>()))
             return true;
-        }
     }
+    if (r_f16) return false;
     const uintptr_t am = reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(bo) |
                          reinterpret_cast<uintptr_t>(w_norm_next) | reinterpret_cast<uintptr_t>(xn16) |
                          reinterpret_cast<uintptr_t>(w_inj_next);
@@ -4941,25 +5099,31 @@ bool hc_moe_combine_write_norm_rs_inj_fast(const void* Dm, const int32_t* slot, 
         if (!stream) core::Runtime::get().wait(ev, "hc_moe_combine_write_norm_rs_inj_esimd");
         return true;
     }
-    if (r_f16) return false;
     if (k <= 0 || (!dm_bf16 && shared_bf16)) return false;
     if (T >= 16) {
-        auto go_wm = [&](auto nt_tag) -> bool {
-            constexpr int Nt = decltype(nt_tag)::value;
+        auto go_wm = [&]<int Nt, bool RF>() -> bool {
             if (!dm_bf16 && !shared_bf16)
-                return launch_hc_write_wm<Nt, 2>(q, Dm, slot, w_exp, shared, sg_ptr, k, R, nullptr, inj_prev, inj_ld,
-                                                 w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T, stream);
+                return launch_hc_write_wm<Nt, 2, RF>(q, Dm, slot, w_exp, shared, sg_ptr, k, R, nullptr, inj_prev,
+                                                     inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T,
+                                                     stream);
             if (dm_bf16 && !shared_bf16)
-                return launch_hc_write_wm<Nt, 3>(q, Dm, slot, w_exp, shared, sg_ptr, k, R, nullptr, inj_prev, inj_ld,
-                                                 w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T, stream);
+                return launch_hc_write_wm<Nt, 3, RF>(q, Dm, slot, w_exp, shared, sg_ptr, k, R, nullptr, inj_prev,
+                                                     inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T,
+                                                     stream);
             if (dm_bf16 && shared_bf16)
-                return launch_hc_write_wm<Nt, 4>(q, Dm, slot, w_exp, shared, sg_ptr, k, R, nullptr, inj_prev, inj_ld,
-                                                 w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T, stream);
+                return launch_hc_write_wm<Nt, 4, RF>(q, Dm, slot, w_exp, shared, sg_ptr, k, R, nullptr, inj_prev,
+                                                     inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T,
+                                                     stream);
             return false;
         };
-        if (n_embd == 2048 && go_wm(std::integral_constant<int, 2048>{})) return true;
-        if (n_embd == 2560 && go_wm(std::integral_constant<int, 2560>{})) return true;
+        if (n_embd == 2048 && (r_f16 ? go_wm.template operator()<2048, true>()
+                                     : go_wm.template operator()<2048, false>()))
+            return true;
+        if (n_embd == 2560 && (r_f16 ? go_wm.template operator()<2560, true>()
+                                     : go_wm.template operator()<2560, false>()))
+            return true;
     }
+    if (r_f16) return false;
     const uintptr_t am = reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) |
                          reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm_next) |
                          reinterpret_cast<uintptr_t>(xn16) | reinterpret_cast<uintptr_t>(w_inj_next);

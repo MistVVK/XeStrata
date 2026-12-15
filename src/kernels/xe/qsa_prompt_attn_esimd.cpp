@@ -4496,9 +4496,9 @@ struct HcDownSiluEsimd {
             for (int q = 0; q < 4; ++q) acc[ci][q] = 0.0f;
         }
 
-        for (int64_t k0 = 0; k0 < a.D; k0 += 16) {
+        for (int64_t k0 = 0; k0 < a.D; k0 += 32) {
             if (k0 + 64 < a.D) {
-                esimd_exp::lsc_prefetch_2d<uint8_t, 32, 32, 1, esimd_exp::cache_hint::cached,
+                esimd_exp::lsc_prefetch_2d<uint8_t, 32, 32, 2, esimd_exp::cache_hint::cached,
                                            esimd_exp::cache_hint::cached>(
                     x_u8, surf_w, surf_h_x, surf_w, (int) ((k0 + 64) * 2), (int) m0);
 #pragma unroll
@@ -4509,17 +4509,25 @@ struct HcDownSiluEsimd {
                         w_u32, surf_w, surf_h_w, surf_w, (int) ((k0 + 64) / 2), n0);
                 }
             }
-            simd<uint8_t, 1024> ax = esimd_exp::lsc_load_2d<uint8_t, 32, 32, 1, false, false>(
+            simd<uint8_t, 2048> ax = esimd_exp::lsc_load_2d<uint8_t, 32, 32, 2, false, false,
+                                                            esimd_exp::cache_hint::cached,
+                                                            esimd_exp::cache_hint::cached>(
                 x_u8, surf_w, surf_h_x, surf_w, (int) (k0 * 2), (int) m0);
             auto ax32 = ax.template bit_cast_view<uint32_t>();
 #pragma unroll
-            for (int ci = 0; ci < CN; ++ci) {
-                const int n0 = (t * CN + ci) * 16;
-                const simd<uint32_t, 128> bw = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
-                    w_u32, surf_w, surf_h_w, surf_w, (int) (k0 / 2), n0);
+            for (int ks = 0; ks < 2; ++ks) {
+                const int w_x = (int) ((k0 + ks * 16) / 2);
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    acc[ci][q] = dpas_bf16(acc[ci][q], bw, ax32.template select<64, 1>(q * 64));
+                for (int ci = 0; ci < CN; ++ci) {
+                    const int n0 = (t * CN + ci) * 16;
+                    const simd<uint32_t, 128> bw =
+                        esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false, esimd_exp::cache_hint::cached,
+                                               esimd_exp::cache_hint::cached>(
+                            w_u32, surf_w, surf_h_w, surf_w, w_x, n0);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        acc[ci][q] = dpas_bf16(acc[ci][q], bw, ax32.template select<64, 1>(ks * 256 + q * 64));
+                    }
                 }
             }
         }
@@ -4536,8 +4544,10 @@ struct HcDownSiluEsimd {
                     const simd<float, 16> xv = acc[ci][q].template select<16, 1>(r * 16) * a.pre_scale;
                     const simd<float, 16> sv = xv / (1.0f + exp(-xv));
                     simd<uint16_t, 16> lo_h = bf16_rne16(sv);
-                    block_store<uint32_t, 8>(reinterpret_cast<uint32_t*>(a.lo16 + row * a.LR + n0),
-                                             lo_h.template bit_cast_view<uint32_t>(), properties{alignment<32>});
+                    esimd_exp::lsc_block_store<uint32_t, 8, esimd_exp::lsc_data_size::default_size,
+                                               esimd_exp::cache_hint::uncached, esimd_exp::cache_hint::write_back>(
+                        reinterpret_cast<uint32_t*>(a.lo16 + row * a.LR + n0),
+                        lo_h.template bit_cast_view<uint32_t>());
                 }
             }
         }
@@ -4548,15 +4558,17 @@ struct HcDownSiluEsimd {
     }
 };
 
-// 2D-tiled Xe2 ESIMD BF16 HC down-projection + SiLU for LR=256 and T >= 1024.
-// 2 M x 4 N = 8 threads at 256 GRF (4 WGs/Xe2-core, BM=64, BN=128): shares xn16 across 4 N-threads and
-// w_down across 2 M-threads in Xe-core L1 while issuing 64B-aligned lo16 stores (2x DPAS per xn16 load).
+// 2D-tiled Xe2 ESIMD BF16 HC down-projection + SiLU for LR=256 and T >= 256.
+// CN=1 (BN=64, 16 cols/thr) doubles WG count to 128 WGs (100% 32-core occupancy) at T=2048 and 64 WGs at T=1024;
+// CN=2 (BN=128, 32 cols/thr) maximizes xn16 register reuse once T >= 4096. Steps K by 32 BF16 (64-byte full cacheline)
+// via NBlocks=2 2D loads, halving xn16 LSC load and prefetch messages.
+template <int CN>
 struct HcDownSilu2DEsimd {
     static constexpr int TM = 2;
     static constexpr int TN = 4;
-    static constexpr int BM = TM * 32;   // 64
-    static constexpr int BN = TN * 32;   // 128
-    static constexpr int WG = TM * TN;   // 8
+    static constexpr int BM = TM * 32;            // 64
+    static constexpr int BN = TN * CN * 16;       // 64 (CN=1) or 128 (CN=2)
+    static constexpr int WG = TM * TN;            // 8
     HcDownSiluArgs a;
 
     void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
@@ -4571,7 +4583,7 @@ struct HcDownSilu2DEsimd {
         const int tm = tid / TN;
         const int tn = tid % TN;
         const int64_t m0 = gm * BM + (int64_t) tm * 32;
-        const int64_t n0 = gn * BN + (int64_t) tn * 32;
+        const int64_t n0 = gn * BN + (int64_t) tn * (CN * 16);
         if (m0 >= a.T) return;
 
         const auto* x_u8 = reinterpret_cast<const uint8_t*>(a.xn16);
@@ -4580,37 +4592,56 @@ struct HcDownSilu2DEsimd {
         const unsigned surf_h_x = (unsigned) (a.T - 1);
         const unsigned surf_h_w = (unsigned) (a.LR - 1);
 
-        simd<float, 128> acc0[4], acc1[4];
+        simd<float, 128> acc0[4];
+        [[maybe_unused]] simd<float, 128> acc1[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             acc0[q] = 0.0f;
-            acc1[q] = 0.0f;
+            if constexpr (CN == 2) acc1[q] = 0.0f;
         }
 
-        for (int64_t k0 = 0; k0 < a.D; k0 += 16) {
+        for (int64_t k0 = 0; k0 < a.D; k0 += 32) {
             if (k0 + 64 < a.D) {
-                esimd_exp::lsc_prefetch_2d<uint8_t, 32, 32, 1, esimd_exp::cache_hint::cached,
+                esimd_exp::lsc_prefetch_2d<uint8_t, 32, 32, 2, esimd_exp::cache_hint::cached,
                                            esimd_exp::cache_hint::cached>(
                     x_u8, surf_w, surf_h_x, surf_w, (int) ((k0 + 64) * 2), (int) m0);
                 esimd_exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, esimd_exp::cache_hint::cached,
                                            esimd_exp::cache_hint::cached>(
                     w_u32, surf_w, surf_h_w, surf_w, (int) ((k0 + 64) / 2), (int) n0);
-                esimd_exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, esimd_exp::cache_hint::cached,
-                                           esimd_exp::cache_hint::cached>(
-                    w_u32, surf_w, surf_h_w, surf_w, (int) ((k0 + 64) / 2), (int) (n0 + 16));
+                if constexpr (CN == 2) {
+                    esimd_exp::lsc_prefetch_2d<uint32_t, 8, 16, 1, esimd_exp::cache_hint::cached,
+                                               esimd_exp::cache_hint::cached>(
+                        w_u32, surf_w, surf_h_w, surf_w, (int) ((k0 + 64) / 2), (int) (n0 + 16));
+                }
             }
-            simd<uint8_t, 1024> ax = esimd_exp::lsc_load_2d<uint8_t, 32, 32, 1, false, false>(
+            simd<uint8_t, 2048> ax = esimd_exp::lsc_load_2d<uint8_t, 32, 32, 2, false, false>(
                 x_u8, surf_w, surf_h_x, surf_w, (int) (k0 * 2), (int) m0);
             auto ax32 = ax.template bit_cast_view<uint32_t>();
-            const simd<uint32_t, 128> bw0 = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
-                w_u32, surf_w, surf_h_w, surf_w, (int) (k0 / 2), (int) n0);
-            const simd<uint32_t, 128> bw1 = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
-                w_u32, surf_w, surf_h_w, surf_w, (int) (k0 / 2), (int) (n0 + 16));
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const simd<uint32_t, 64> aq = ax32.template select<64, 1>(q * 64);
-                acc0[q] = dpas_bf16(acc0[q], bw0, aq);
-                acc1[q] = dpas_bf16(acc1[q], bw1, aq);
+            for (int ks = 0; ks < 2; ++ks) {
+                const int w_x = (int) ((k0 + ks * 16) / 2);
+                const simd<uint32_t, 128> bw0 =
+                    esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false, esimd_exp::cache_hint::cached,
+                                           esimd_exp::cache_hint::cached>(
+                        w_u32, surf_w, surf_h_w, surf_w, w_x, (int) n0);
+                if constexpr (CN == 2) {
+                    const simd<uint32_t, 128> bw1 =
+                        esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false, esimd_exp::cache_hint::cached,
+                                               esimd_exp::cache_hint::cached>(
+                            w_u32, surf_w, surf_h_w, surf_w, w_x, (int) (n0 + 16));
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const simd<uint32_t, 64> aq = ax32.template select<64, 1>(ks * 256 + q * 64);
+                        acc0[q] = dpas_bf16(acc0[q], bw0, aq);
+                        acc1[q] = dpas_bf16(acc1[q], bw1, aq);
+                    }
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const simd<uint32_t, 64> aq = ax32.template select<64, 1>(ks * 256 + q * 64);
+                        acc0[q] = dpas_bf16(acc0[q], bw0, aq);
+                    }
+                }
             }
         }
 
@@ -4621,12 +4652,22 @@ struct HcDownSilu2DEsimd {
                 const int64_t row = m0 + (int64_t) q * 8 + r;
                 if (row >= a.T) break;
                 const simd<float, 16> x0 = acc0[q].template select<16, 1>(r * 16) * a.pre_scale;
-                const simd<float, 16> x1 = acc1[q].template select<16, 1>(r * 16) * a.pre_scale;
-                simd<uint16_t, 32> h32;
-                h32.template select<16, 1>(0) = bf16_rne16(x0 / (1.0f + exp(-x0)));
-                h32.template select<16, 1>(16) = bf16_rne16(x1 / (1.0f + exp(-x1)));
-                block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(a.lo16 + row * a.LR + n0),
-                                          h32.template bit_cast_view<uint32_t>(), properties{alignment<64>});
+                if constexpr (CN == 2) {
+                    const simd<float, 16> x1 = acc1[q].template select<16, 1>(r * 16) * a.pre_scale;
+                    simd<uint16_t, 32> h32;
+                    h32.template select<16, 1>(0) = bf16_rne16(x0 / (1.0f + exp(-x0)));
+                    h32.template select<16, 1>(16) = bf16_rne16(x1 / (1.0f + exp(-x1)));
+                    esimd_exp::lsc_block_store<uint32_t, 16, esimd_exp::lsc_data_size::default_size,
+                                               esimd_exp::cache_hint::uncached, esimd_exp::cache_hint::write_back>(
+                        reinterpret_cast<uint32_t*>(a.lo16 + row * a.LR + n0),
+                        h32.template bit_cast_view<uint32_t>());
+                } else {
+                    simd<uint16_t, 16> h16 = bf16_rne16(x0 / (1.0f + exp(-x0)));
+                    esimd_exp::lsc_block_store<uint32_t, 8, esimd_exp::lsc_data_size::default_size,
+                                               esimd_exp::cache_hint::uncached, esimd_exp::cache_hint::write_back>(
+                        reinterpret_cast<uint32_t*>(a.lo16 + row * a.LR + n0),
+                        h16.template bit_cast_view<uint32_t>());
+                }
             }
         }
 #endif
@@ -4825,10 +4866,14 @@ struct FusedGrUpMixSlmEsimd {
                 acc1[q] = 0.0f;
             }
             for (int ks = 0; ks < N_KS; ++ks) {
-                const simd<uint32_t, 128> bw0 = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
-                    w_u32, surf_w, surf_h_w, surf_w, ks * 8, (int) (c * a.N + n0));
-                const simd<uint32_t, 128> bw1 = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
-                    w_u32, surf_w, surf_h_w, surf_w, ks * 8, (int) (c * a.N + n0 + 16));
+                const simd<uint32_t, 128> bw0 =
+                    esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false, esimd_exp::cache_hint::cached,
+                                           esimd_exp::cache_hint::cached>(
+                        w_u32, surf_w, surf_h_w, surf_w, ks * 8, (int) (c * a.N + n0));
+                const simd<uint32_t, 128> bw1 =
+                    esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false, esimd_exp::cache_hint::cached,
+                                           esimd_exp::cache_hint::cached>(
+                        w_u32, surf_w, surf_h_w, surf_w, ks * 8, (int) (c * a.N + n0 + 16));
                 const uint32_t slm_off = my_m_slm + (uint32_t) ks * 1024u;
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
@@ -4870,8 +4915,11 @@ struct FusedGrUpMixSlmEsimd {
                 mv.template select<16, 1>(0) = mix0[q].template select<16, 1>(r * 16) * 0.25f;
                 mv.template select<16, 1>(16) = mix1[q].template select<16, 1>(r * 16) * 0.25f;
                 const int64_t out_off = row * a.N + n0;
-                if (a.mixed != nullptr && row < a.T)
-                    block_store<float, 32>(a.mixed + out_off, mv, properties{alignment<64>});
+                if (a.mixed != nullptr && row < a.T) {
+                    esimd_exp::lsc_block_store<float, 32, esimd_exp::lsc_data_size::default_size,
+                                               esimd_exp::cache_hint::streaming, esimd_exp::cache_hint::write_back>(
+                        a.mixed + out_off, mv);
+                }
                 if (a.mixed16 != nullptr) {
                     simd<uint16_t, 32> hb = bf16_rne_v<32>(mv);
                     if (s2d_m16) {
@@ -4897,12 +4945,14 @@ struct FusedGrUpMixSlmEsimd {
                 }
             }
             if (s2d_m16) {
-                esimd_exp::lsc_store_2d<uint16_t, 32, 8>(a.mixed16, surf_w_out, surf_h_lo, surf_w_out,
-                                                         (int) n0, (int) q_row0, obf);
+                esimd_exp::lsc_store_2d<uint16_t, 32, 8, esimd_exp::cache_hint::streaming,
+                                        esimd_exp::cache_hint::write_back>(
+                    a.mixed16, surf_w_out, surf_h_lo, surf_w_out, (int) n0, (int) q_row0, obf);
             }
             if (s2d_mh) {
-                esimd_exp::lsc_store_2d<uint16_t, 32, 8>(a.mixed_h, surf_w_out, surf_h_lo, surf_w_out,
-                                                         (int) n0, (int) q_row0, ohf);
+                esimd_exp::lsc_store_2d<uint16_t, 32, 8, esimd_exp::cache_hint::streaming,
+                                        esimd_exp::cache_hint::write_back>(
+                    a.mixed_h, surf_w_out, surf_h_lo, surf_w_out, (int) n0, (int) q_row0, ohf);
             }
         }
 #endif
@@ -5005,31 +5055,87 @@ struct HcWriteEsimd {
             constexpr bool BF16_SH = (MODE == 4);
 #pragma unroll
             for (int m = 0; m < BM; ++m) bo[m] = 0.0f;
-            for (int e = 0; e < a.k; ++e) {
+            if (a.k == 8 && live == BM && a.slot != nullptr &&
+                ((reinterpret_cast<uintptr_t>(a.w_exp) | reinterpret_cast<uintptr_t>(a.slot)) & 15u) == 0u) {
+                const simd<float, 64> w_all =
+                    block_load<float, 64>(a.w_exp + (size_t) t0 * 8u, properties{alignment<16>});
+                const simd<int32_t, 64> s_all =
+                    block_load<int32_t, 64>(a.slot + (size_t) t0 * 8u, properties{alignment<16>});
+                for (int e = 0; e < 8; ++e) {
 #pragma unroll
-                for (int m = 0; m < BM; ++m) {
-                    if (m < live) {
-                        const int64_t tok = t0 + m;
-                        const float we = a.w_exp[(size_t) tok * (size_t) a.k + (size_t) e];
-                        const int64_t re =
-                            (we != 0.0f) ? (a.slot ? (int64_t) a.slot[(size_t) tok * (size_t) a.k + (size_t) e]
-                                                   : (tok * a.k + e))
-                                         : -1;
-                        if (re >= 0) {
-                            simd<float, COLS> ve;
-                            if constexpr (BF16_DM) {
-                                const auto* dm16 = reinterpret_cast<const uint16_t*>(a.Dm);
-                                ve = bf16_to_f32_v<COLS>(hc_load_u16_str<COLS>(dm16 + (size_t) re * Nt + d0));
-                            } else {
-                                const auto* dmf = reinterpret_cast<const float*>(a.Dm);
-                                ve = hc_load_f32_str<COLS>(dmf + (size_t) re * Nt + d0);
+                    for (int mh = 0; mh < 2; ++mh) {
+                        int64_t re4[4];
+                        float we4[4];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int m = mh * 4 + j;
+                            const float we = w_all[m * 8 + e];
+                            const int64_t re = (int64_t) s_all[m * 8 + e];
+                            const bool ok = (we != 0.0f && re >= 0);
+                            we4[j] = ok ? we : 0.0f;
+                            re4[j] = ok ? re : 0;
+                        }
+                        if constexpr (BF16_DM) {
+                            const auto* dm16 = reinterpret_cast<const uint16_t*>(a.Dm);
+                            const simd<uint16_t, COLS> u0 = hc_load_u16_str<COLS>(dm16 + (size_t) re4[0] * Nt + d0);
+                            const simd<uint16_t, COLS> u1 = hc_load_u16_str<COLS>(dm16 + (size_t) re4[1] * Nt + d0);
+                            const simd<uint16_t, COLS> u2 = hc_load_u16_str<COLS>(dm16 + (size_t) re4[2] * Nt + d0);
+                            const simd<uint16_t, COLS> u3 = hc_load_u16_str<COLS>(dm16 + (size_t) re4[3] * Nt + d0);
+                            if (we4[0] != 0.0f) bo[mh * 4 + 0] += bf16_to_f32_v<COLS>(u0) * we4[0];
+                            if (we4[1] != 0.0f) bo[mh * 4 + 1] += bf16_to_f32_v<COLS>(u1) * we4[1];
+                            if (we4[2] != 0.0f) bo[mh * 4 + 2] += bf16_to_f32_v<COLS>(u2) * we4[2];
+                            if (we4[3] != 0.0f) bo[mh * 4 + 3] += bf16_to_f32_v<COLS>(u3) * we4[3];
+                        } else {
+                            const auto* dmf = reinterpret_cast<const float*>(a.Dm);
+                            const simd<float, COLS> v0 = hc_load_f32_str<COLS>(dmf + (size_t) re4[0] * Nt + d0);
+                            const simd<float, COLS> v1 = hc_load_f32_str<COLS>(dmf + (size_t) re4[1] * Nt + d0);
+                            const simd<float, COLS> v2 = hc_load_f32_str<COLS>(dmf + (size_t) re4[2] * Nt + d0);
+                            const simd<float, COLS> v3 = hc_load_f32_str<COLS>(dmf + (size_t) re4[3] * Nt + d0);
+                            if (we4[0] != 0.0f) bo[mh * 4 + 0] += v0 * we4[0];
+                            if (we4[1] != 0.0f) bo[mh * 4 + 1] += v1 * we4[1];
+                            if (we4[2] != 0.0f) bo[mh * 4 + 2] += v2 * we4[2];
+                            if (we4[3] != 0.0f) bo[mh * 4 + 3] += v3 * we4[3];
+                        }
+                    }
+                }
+            } else {
+                for (int e = 0; e < a.k; ++e) {
+#pragma unroll
+                    for (int m = 0; m < BM; ++m) {
+                        if (m < live) {
+                            const int64_t tok = t0 + m;
+                            const float we = a.w_exp[(size_t) tok * (size_t) a.k + (size_t) e];
+                            const int64_t re =
+                                (we != 0.0f) ? (a.slot ? (int64_t) a.slot[(size_t) tok * (size_t) a.k + (size_t) e]
+                                                       : (tok * a.k + e))
+                                             : -1;
+                            if (re >= 0) {
+                                simd<float, COLS> ve;
+                                if constexpr (BF16_DM) {
+                                    const auto* dm16 = reinterpret_cast<const uint16_t*>(a.Dm);
+                                    ve = bf16_to_f32_v<COLS>(hc_load_u16_str<COLS>(dm16 + (size_t) re * Nt + d0));
+                                } else {
+                                    const auto* dmf = reinterpret_cast<const float*>(a.Dm);
+                                    ve = hc_load_f32_str<COLS>(dmf + (size_t) re * Nt + d0);
+                                }
+                                bo[m] += ve * we;
                             }
-                            bo[m] += ve * we;
                         }
                     }
                 }
             }
             if (a.shared != nullptr) {
+                simd<float, BM> sg_vec = 1.0f;
+                if (a.sg_ptr != nullptr) {
+                    if (live == BM && (reinterpret_cast<uintptr_t>(a.sg_ptr + t0) & 15u) == 0u) {
+                        sg_vec = 1.0f / (1.0f + exp(-block_load<float, BM>(a.sg_ptr + t0, properties{alignment<16>})));
+                    } else {
+#pragma unroll
+                        for (int m = 0; m < BM; ++m) {
+                            if (m < live) sg_vec[m] = 1.0f / (1.0f + exp(-a.sg_ptr[t0 + m]));
+                        }
+                    }
+                }
 #pragma unroll
                 for (int m = 0; m < BM; ++m) {
                     if (m < live) {
@@ -5042,10 +5148,7 @@ struct HcWriteEsimd {
                             const auto* shf = reinterpret_cast<const float*>(a.shared);
                             sv = hc_load_f32_str<COLS>(shf + (size_t) tok * Nt + d0);
                         }
-                        if (a.sg_ptr != nullptr) {
-                            const float sg_s = 1.0f / (1.0f + exp(-a.sg_ptr[tok]));
-                            sv *= sg_s;
-                        }
+                        if (a.sg_ptr != nullptr) sv *= (float) sg_vec[m];
                         bo[m] += sv;
                     }
                 }
@@ -5094,7 +5197,7 @@ struct HcWriteEsimd {
 #pragma unroll
             for (int w = 0; w < WG_T; ++w) tot_ss += slm_block_load<float, BM>(c_slm + (uint32_t) w * 32u);
             const simd<float, BM> rs_vec = 1.0f / sqrt_ieee(tot_ss * (1.0f / (float) Nt) + a.eps);
-            if (tid == 0) {
+            if (tid == 0 && a.rs_out != nullptr) {
 #pragma unroll
                 for (int m = 0; m < BM; ++m) {
                     if (m < live) a.rs_out[(t0 + m) * HC + c] = rs_vec[m];
@@ -5737,8 +5840,14 @@ bool fused_gr_down_silu_esimd(sycl::queue& q, const uint16_t* xn16, const uint16
     const HcDownSiluArgs args{xn16, w_down, lo16, T, D, LR, pre_scale};
     const size_t gm = (size_t) ((T + 31) / 32);
     if (LR == 256) {
-        if (T >= 1536 && ((reinterpret_cast<uintptr_t>(lo16) & 63u) == 0u)) {
-            using K = HcDownSilu2DEsimd;
+        if (T >= 4096 && ((reinterpret_cast<uintptr_t>(lo16) & 63u) == 0u)) {
+            using K = HcDownSilu2DEsimd<2>;
+            const size_t ng = (size_t) ((T + K::BM - 1) / K::BM) * (size_t) (LR / K::BN);
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(ng * (size_t) K::WG, (size_t) K::WG), K{args});
+            });
+        } else if (T >= 256 && ((reinterpret_cast<uintptr_t>(lo16) & 31u) == 0u)) {
+            using K = HcDownSilu2DEsimd<1>;
             const size_t ng = (size_t) ((T + K::BM - 1) / K::BM) * (size_t) (LR / K::BN);
             e = q.submit([&](sycl::handler& h) {
                 h.parallel_for(sycl::nd_range<1>(ng * (size_t) K::WG, (size_t) K::WG), K{args});

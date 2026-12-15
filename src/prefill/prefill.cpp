@@ -3326,8 +3326,9 @@ int64_t hc_strip_tokens(strata::gpu::Stream cs, int64_t n_embd) {
     const sycl::device dev = core::Runtime::get().stream(cs).get_device();
     const uint64_t l2 = dev.get_info<sycl::info::device::global_mem_cache_size>();
     // RDNA3/RDNA4 (gfx11/gfx12) report only the per-chiplet L2 (4-6 MiB) and omit their 32-96 MiB Infinity Cache.
+    // At strip=1024, xn16 (16 MiB at n_embd=2048) + lo16 + w_down/w_up (4.5 MiB) fit inside 32-36 MiB L2/IC.
     if (l2 >= 22ull * 1024ull * 1024ull || strata::kernels::wmma_gfx(dev) >= 11) {
-        return n_embd <= 2048 ? 2048 : 1536;
+        return n_embd <= 2048 ? 1024 : 768;
     }
     if (l2 >= 12ull * 1024ull * 1024ull) return n_embd <= 2048 ? 2048 : 1024;
     return 0;
@@ -4272,7 +4273,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int64_t rem = T - t0;
                             const int64_t bt = (rem <= hc_strip_b + 64) ? rem : hc_strip_b;
                             gr_norm_rs_inj(m.R + t0 * D, (const float*) wn->data, (const uint16_t*) wi->data, EPS,
-                                           m.xn + t0 * HC, m.xn16, m.inj + t0 * HC, bt, m.cs, (int) N);
+                                           nullptr, m.xn16, m.inj + t0 * HC, bt, m.cs, (int) N);
                             if (!strata::kernels::fused_gr_down_silu_bf16(m.xn16, (const uint16_t*) wdv.data, m.lo16,
                                                                           bt, m.cs, (int) N, (int) LR)) {
                                 if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, bt, sd, err, 0, nullptr)) return false;
@@ -6704,7 +6705,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 mix_deferred.slot_map ? mix_deferred.slot_map + t0 * K : nullptr,
                                                 m.w + t0 * K, sh_p, m.sg ? m.sg + t0 : nullptr, (int) K,
                                                 R_ptr(t0), m.inj + t0 * HC, HC, (const float*) wnn->data,
-                                                (const uint16_t*) win->data, EPS, m.xn + t0 * HC, m.xn16,
+                                                (const uint16_t*) win->data, EPS, nullptr, m.xn16,
                                                 m.inj + t0 * HC, bt, m.cs, (int) N, shared_is_bf16, r_is_f16);
                                         } else {
                                             const float* dm_p = m.slot_dev ? m.Dm : (m.Dm + t0 * K * N);
@@ -6712,7 +6713,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 dm_p, m.slot_dev ? m.slot_dev + t0 * K : nullptr, m.w + t0 * K,
                                                 m.shared ? m.shared + t0 * N : nullptr, m.sg ? m.sg + t0 : nullptr,
                                                 (int) K, R_ptr(t0), m.inj + t0 * HC, HC, (const float*) wnn->data,
-                                                (const uint16_t*) win->data, EPS, m.xn + t0 * HC, m.xn16,
+                                                (const uint16_t*) win->data, EPS, nullptr, m.xn16,
                                                 m.inj + t0 * HC, bt, m.cs, (int) N, r_is_f16);
                                         }
                                     } else {
@@ -6723,7 +6724,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 : (m.bo + t0 * N);
                                         gr_write_norm_rs_inj(R_ptr(t0), bo_p, m.inj + t0 * HC, HC,
                                                              (const float*) wnn->data, (const uint16_t*) win->data, EPS,
-                                                             m.xn + t0 * HC, m.xn16, m.inj + t0 * HC, bt, m.cs,
+                                                             nullptr, m.xn16, m.inj + t0 * HC, bt, m.cs,
                                                              (int) N, bo_is_bf16, r_is_f16);
                                     }
                                     if (!strata::kernels::fused_gr_down_silu_bf16(

@@ -319,7 +319,7 @@ void gr_norm_rs_inj_impl(const float* R, const float* w_norm, const uint16_t* w_
                     ss = sycl::fma(x4.w(), x4.w(), ss);
                 }
                 const float rs = sycl::rsqrt(block_sum(it, ss, &sh[0]) / (float) Nt + eps);
-                if (tid == 0) rs_out[row] = rs;
+                if (tid == 0 && rs_out != nullptr) rs_out[row] = rs;
                 const float* wc = w_norm + (int64_t) c * Nt;
                 uint16_t* xd = xn16 + row * Nt;
 #pragma unroll
@@ -465,7 +465,7 @@ struct GrWriteNormRsInjKernel {
 #pragma unroll
             for (int w = 0; w < kWarps; ++w) tot_ss += sh[c * kWarps + w];
             const float rs = sycl::rsqrt(tot_ss / (float) Nt + eps);
-            if (tid == 0) rs_out[row] = rs;
+            if (tid == 0 && rs_out != nullptr) rs_out[row] = rs;
             const float* wc = w_norm_next + (size_t) c * Nt;
             uint16_t* xd = xn16 + (size_t) row * Nt;
 #pragma unroll
@@ -2066,7 +2066,7 @@ struct MoeCombineGrWriteNormRsInjKernel {
 #pragma unroll
             for (int w_i = 0; w_i < kWarps; ++w_i) tot_ss += sh[c * kWarps + w_i];
             const float rs = sycl::rsqrt(tot_ss / (float) Nt + eps);
-            if (tid == 0) rs_out[row] = rs;
+            if (tid == 0 && rs_out != nullptr) rs_out[row] = rs;
             const float* wc = w_norm_next + (size_t) c * Nt;
             uint16_t* xd = xn16 + (size_t) row * Nt;
 #pragma unroll
