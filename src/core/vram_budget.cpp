@@ -134,7 +134,10 @@ uint64_t PrefillVramBudget::slot_cap_locked(BudgetSlot slot, uint64_t pool_rem, 
             cap = std::min<uint64_t>({cap, uint64_t{256} * kMiB, pool_rem / 2});
             break;
         }
-        case BudgetSlot::AuxW8Fp8Scratch:
+        case BudgetSlot::AuxW8Fp8Scratch: {
+            cap = std::min(cap, pool_rem);
+            break;
+        }
         case BudgetSlot::AuxGdnChunk:
         case BudgetSlot::AuxPromptAttn: {
             cap = std::min(cap, pool_rem / 2);

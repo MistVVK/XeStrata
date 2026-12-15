@@ -10170,11 +10170,11 @@ int main(int argc, char** argv) {
                             const uint64_t keep_auto =
                                 draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
                             const int64_t max_ch = std::min<int64_t>(32768, std::max<int64_t>(2048, o.max_context));
-                            for (const int64_t cand : {32768, 24576, 16384, 12288, 8192, 4096, 2048}) {
+                            for (const int64_t cand : {32768, 24576, 16384, 12288, 8192, 6144, 4096, 3072, 2048}) {
                                 if (cand > max_ch || cand <= ch) continue;
                                 const uint64_t need =
                                     strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
-                                if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
+                                if (need / 2 <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
                                     need <= eff_fb - keep_auto) {
                                     ch = cand;
                                     break;
@@ -18766,22 +18766,23 @@ int main(int argc, char** argv) {
                         // fits in one chunk (1 PCIe pass); otherwise keep ch=2048 to preserve VRAM for layer-major.
                         const bool prefer_lm_headroom = mix_lm_overflow && !lm_off;
                         // Standalone CLI calls prefill.reset() before verifier/df2.bind(), and df2.load() is already
-                        // accounted for in `fb`, so only reserve MTP bind bytes (bound during prefill) here.
+                        // accounted for in `fb`, so only reserve MTP bind bytes + PrefillVramBudget transient headroom here.
                         const uint64_t draft_b =
                             !o.mtp.empty() ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0ull;
-                        const uint64_t keep_auto =
-                            draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
+                        const int64_t pf_keep_mib =
+                            o.vram_reserve_given ? std::max<int64_t>(320, o.vram_reserve_mib) : 320;
+                        const uint64_t keep_auto = draft_b + ((uint64_t) pf_keep_mib << 20);
                         int64_t want_ch = 2048;
-                        for (const int64_t step : {2048, 4096, 8192, 12288, 16384, 24576, 32768}) {
+                        for (const int64_t step : {2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768}) {
                             want_ch = step;
                             if (want_ch >= (int64_t) o.tokens.size()) break;
                         }
                         const int64_t max_ch = std::min<int64_t>(want_ch, std::max<int64_t>(2048, o.max_context));
-                        for (const int64_t cand : {32768, 24576, 16384, 12288, 8192, 4096, 2048}) {
+                        for (const int64_t cand : {32768, 24576, 16384, 12288, 8192, 6144, 4096, 3072, 2048}) {
                             if (cand > max_ch || cand <= ch) continue;
                             if (prefer_lm_headroom && cand < (int64_t) o.tokens.size()) continue;
                             const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
-                            if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
+                            if (need / 2 <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
                                 need <= eff_fb - keep_auto) {
                                 ch = cand;
                                 break;

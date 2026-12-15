@@ -1701,8 +1701,9 @@ uint64_t max_alloc_bytes() {
         // its pieces fallback covers that.
         const uint64_t total = Runtime::get().device().get_info<sycl::info::device::global_mem_size>();
         if (claim >= (1ull << 30) || total < (8ull << 30)) return claim;
+        const uint64_t probe_cap = std::min<uint64_t>(std::max<uint64_t>(1ull << 30, total / 4), 4ull << 30);
         uint64_t good = claim;
-        for (uint64_t want = claim * 2; want <= (1ull << 30); want *= 2) {
+        for (uint64_t want = claim * 2; want <= probe_cap; want *= 2) {
             void* p = strata::gpu::alloc_device((size_t) want);
             if (p == nullptr) break;
             strata::gpu::free(p);
