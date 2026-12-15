@@ -1848,9 +1848,9 @@
   },
   "MOE_2STAGE_I8": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14782",
-    "src/kernels/xe/iqr_moe.cpp:14892",
-    "src/kernels/xe/iqr_moe.cpp:15220"
+    "src/kernels/xe/iqr_moe.cpp:15324",
+    "src/kernels/xe/iqr_moe.cpp:15434",
+    "src/kernels/xe/iqr_moe.cpp:15839"
    ]
   },
   "MOE_CED_NATIVE_K": {
@@ -1865,58 +1865,58 @@
   },
   "MOE_DEDUP": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14249"
+    "src/kernels/xe/iqr_moe.cpp:14791"
    ]
   },
   "MOE_DEDUP_KCAP": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14267"
+    "src/kernels/xe/iqr_moe.cpp:14809"
    ]
   },
   "MOE_DIRECT_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14258"
+    "src/kernels/xe/iqr_moe.cpp:14800"
    ]
   },
   "MOE_DIRECT_MULTI": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14240"
+    "src/kernels/xe/iqr_moe.cpp:14782"
    ]
   },
   "MOE_ESIMD": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14214"
+    "src/kernels/xe/iqr_moe.cpp:14756"
    ]
   },
   "MOE_ESIMD_DEDUP": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14276"
+    "src/kernels/xe/iqr_moe.cpp:14818"
    ]
   },
   "MOE_ESIMD_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14505"
+    "src/kernels/xe/iqr_moe.cpp:15047"
    ]
   },
   "MOE_ESIMD_W2_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14509"
+    "src/kernels/xe/iqr_moe.cpp:15051"
    ]
   },
   "MOE_FUSE_W2": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:15806"
+    "src/kernels/xe/iqr_moe.cpp:16432"
    ]
   },
   "MOE_GU_FUSE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14234"
+    "src/kernels/xe/iqr_moe.cpp:14776"
    ]
   },
   "MOE_LARGE_M": {
    "reads": [
     "src/kernels/xe/iq_mmq.cpp:351",
-    "src/kernels/xe/iqr_moe.cpp:14229",
+    "src/kernels/xe/iqr_moe.cpp:14771",
     "src/kernels/xe/mma_gemm.cpp:719",
     "src/kernels/xe/mma_gemm.cpp:843",
     "src/kernels/xe/xmx_gemm.cpp:610",
@@ -1925,7 +1925,7 @@
   },
   "MOE_PSHARE": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14365"
+    "src/kernels/xe/iqr_moe.cpp:14907"
    ]
   },
   "MOE_TOPK": {
@@ -1945,14 +1945,14 @@
   },
   "MOE_W2_KW": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:14459",
-    "src/kernels/xe/iqr_moe.cpp:14596",
-    "src/kernels/xe/iqr_moe.cpp:14690"
+    "src/kernels/xe/iqr_moe.cpp:15001",
+    "src/kernels/xe/iqr_moe.cpp:15138",
+    "src/kernels/xe/iqr_moe.cpp:15232"
    ]
   },
   "MOE_WM_GU_BM128": {
    "reads": [
-    "src/kernels/xe/iqr_moe.cpp:15021"
+    "src/kernels/xe/iqr_moe.cpp:15564"
    ]
   },
   "MOSS_EDIT": {

@@ -1045,10 +1045,16 @@ size_t moe_ffn_scratch_bytes(int T, int top_k, int n_expert, int hidden, int int
     const size_t dedup_pack_bytes =
         (T <= 16) ? (align256(12u * sizeof(uint32_t)) + align256(12u * n_slots * 16u)) : 0u;
     total += std::max(csr_and_run_map, dedup_pack_bytes);
-    total += align256(n_slots * gu_rows * elem_b);                                       // gu_out
+    const size_t gu_out_b = align256(n_slots * gu_rows * elem_b);
+    const size_t dn_out_b = align256(n_slots * static_cast<size_t>(hidden) * elem_b);
+    const size_t xq_raw_b = static_cast<size_t>(T) * static_cast<size_t>(hidden);
+    const size_t pre_gather_b =
+        (T > 8 && xq_raw_b > (size_t{24} << 20))
+            ? (align256(n_slots * static_cast<size_t>(hidden)) + align256(n_slots * x_ngrp * sizeof(float)))
+            : 0u;
+    total += std::max(dn_out_b, gu_out_b + pre_gather_b);                                // union(dn_out, gu_out + pre_gather)
     total += align256(n_slots * static_cast<size_t>(inter));                             // h_q
     total += align256(n_slots * h_ngrp * sizeof(float));                                 // h_s
-    total += align256(n_slots * static_cast<size_t>(hidden) * elem_b);                   // dn_out
     return total;
 }
 
