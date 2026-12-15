@@ -1615,7 +1615,12 @@ void Prefill::release() {
     if (impl_->ple_emb_free) strata::gpu::event_destroy(impl_->ple_emb_free);
     if (impl_->copy) strata::gpu::stream_destroy(impl_->copy);
     if (impl_->cs) {
-        core::PrefillVramBudget::for_stream(impl_->cs).release(core::BudgetSlot::GemmScratch, impl_->cs);
+        auto& budget = core::PrefillVramBudget::for_stream(impl_->cs);
+        budget.release(core::BudgetSlot::GemmScratch, impl_->cs);
+        budget.release(core::BudgetSlot::AuxPromptAttn, impl_->cs);
+        budget.release(core::BudgetSlot::AuxGdnChunk, impl_->cs);
+        budget.release(core::BudgetSlot::AuxW8Fp8Scratch, impl_->cs);
+        budget.release(core::BudgetSlot::AuxIqrScratch, impl_->cs);
     }
     for (void* p : impl_->owned) strata::gpu::free(p);
     for (int32_t** p : {&impl_->gpu_grp_cnt_dev, &impl_->gpu_grp_off_dev, &impl_->gpu_grp_cur_dev,

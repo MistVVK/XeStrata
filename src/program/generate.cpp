@@ -5311,11 +5311,12 @@ int main(int argc, char** argv) {
                         const uint64_t graph_headroom = 512ull << 20;
                         const uint64_t other_need =
                             all_experts_bytes + base_res + pf_est + draft_est + graph_headroom;
-                        // Keep all KV in VRAM when it fits alongside all experts, prefill/draft scratch, graphs, and
-                        // >= 1 GiB spare headroom (avoids host KV copy and per-round kv-resolve overhead).
+                        // Keep all KV in VRAM when it fits alongside all experts, prefill/draft scratch, graphs
+                        // (512 MiB already in other_need), and >= 512 MiB extra headroom (avoids host KV copy and
+                        // per-round kv-resolve overhead).
                         strata::core::qsa_set_kv_resident(0);
                         const uint64_t sess_full = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
-                        if (avail_vram_now >= other_need + sess_full + (1ull << 30)) {
+                        if (avail_vram_now >= other_need + sess_full + (512ull << 20)) {
                             o.kv_resident = 0;
                             std::fprintf(stderr,
                                          "xestrata generate: --kv-resident auto: off (all %lld cells fit in VRAM, "
@@ -18750,9 +18751,10 @@ int main(int argc, char** argv) {
                         // When MIX1 overflows experts to CPU/PCIe, only expand chunk above 2048 if the whole prompt
                         // fits in one chunk (1 PCIe pass); otherwise keep ch=2048 to preserve VRAM for layer-major.
                         const bool prefer_lm_headroom = mix_lm_overflow && !lm_off;
-                        const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
-                                               : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
-                                                                        : 0ull;
+                        // Standalone CLI calls prefill.reset() before verifier/df2.bind(), and df2.load() is already
+                        // accounted for in `fb`, so only reserve MTP bind bytes (bound during prefill) here.
+                        const uint64_t draft_b =
+                            !o.mtp.empty() ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0ull;
                         const uint64_t keep_auto =
                             draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
                         int64_t want_ch = 2048;
@@ -18951,8 +18953,10 @@ int main(int argc, char** argv) {
         ss.ple_prev[0] = pos_start >= 2 ? (int32_t) o.tokens[(size_t) (pos_start - 2)] : -1;
         ss.ple_prev[1] = pos_start >= 1 ? (int32_t) o.tokens[(size_t) (pos_start - 1)] : -1;
         saved_prefill_stats = prefill.stats();
+        // Standalone CLI never runs prefill again after this point; release its scratch and budgeted buffers before
+        // verifier init and drafter binding so decode and draft head selection see the full free VRAM.
+        prefill.reset();
         if (defer_draft) {
-            prefill.reset();
             strata::gpu::free(prompt_trial);
         }
         const strata::prefill::PrefillStats& ps = saved_prefill_stats;
