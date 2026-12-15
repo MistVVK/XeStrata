@@ -1796,25 +1796,30 @@
     "src/prefill/prefill.cpp:1766"
    ]
   },
+  "MMVF_ESIMD_HQ": {
+   "reads": [
+    "src/kernels/xe/bf16_gemv.cpp:1324"
+   ]
+  },
   "MMVF_MMA": {
    "reads": [
-    "src/kernels/xe/bf16_gemv.cpp:1322",
-    "src/kernels/xe/bf16_gemv.cpp:1554"
+    "src/kernels/xe/bf16_gemv.cpp:1620",
+    "src/kernels/xe/bf16_gemv.cpp:1852"
    ]
   },
   "MMVF_MULTI_VEC": {
    "reads": [
-    "src/kernels/xe/bf16_gemv.cpp:1338"
+    "src/kernels/xe/bf16_gemv.cpp:1636"
    ]
   },
   "MMVF_ROWS": {
    "reads": [
-    "src/kernels/xe/bf16_gemv.cpp:1548"
+    "src/kernels/xe/bf16_gemv.cpp:1846"
    ]
   },
   "MMVF_T1": {
    "reads": [
-    "src/kernels/xe/bf16_gemv.cpp:1559"
+    "src/kernels/xe/bf16_gemv.cpp:1857"
    ]
   },
   "MMVQ_LDS": {

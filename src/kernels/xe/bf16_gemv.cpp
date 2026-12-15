@@ -21,9 +21,26 @@
 #include "device_caps.hpp"
 #include "device_target.hpp"
 #include "hadamard_device.hpp"
+#include "qsa_prompt_attn_esimd.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_bf16_gemv
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
+
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#if defined(__SYCL_DEVICE_ONLY__) && (defined(__NVPTX__) || defined(__AMDGCN__))
+#define MMVF_ESIMD_BODY 0
+#if defined(__AMDGCN__)
+#define SYCL_ESIMD_KERNEL __attribute__((sycl_explicit_simd))
+#define SYCL_ESIMD_FUNCTION __attribute__((sycl_explicit_simd))
+#else
+#include <sycl/ext/intel/esimd.hpp>
+#endif
+#else
+#define MMVF_ESIMD_BODY 1
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1031,6 +1048,287 @@ struct MmvfMultiVecSlmHadQuantV2Kernel {
     }
 };
 
+#if MMVF_ESIMD_BODY
+namespace mmvf_esimd {
+using namespace sycl::ext::intel::esimd;
+namespace esimd_exp = sycl::ext::intel::experimental::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
+
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, 128> dpas_bf16(const simd<float, 128>& acc,
+                                                                       const simd<uint32_t, 128>& b,
+                                                                       const simd<uint32_t, 64>& a) {
+    return xmx::dpas<8, 8, float, float, uint32_t, uint32_t, xmx::dpas_argument_type::bf16,
+                     xmx::dpas_argument_type::bf16>(acc, b, a);
+}
+
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<uint16_t, 16> bf16_rne_16(simd<float, 16> f) {
+    const simd<uint32_t, 16> i = f.template bit_cast_view<uint32_t>();
+    const simd_mask<16> is_nan = (i & 0x7FFFFFFFu) > 0x7F800000u;
+    simd<uint32_t, 16> r = (i + ((i >> 16u) & 1u) + 0x7FFFu) >> 16u;
+    r.merge((i >> 16u) | 64u, is_nan);
+    return simd<uint16_t, 16>(r);
+}
+
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void fwht128_reg(simd<float, 128>& v) {
+    {
+        const simd<float, 64> a = v.template select<64, 2>(0);
+        const simd<float, 64> b = v.template select<64, 2>(1);
+        v.template select<64, 2>(0) = a + b;
+        v.template select<64, 2>(1) = a - b;
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const simd<float, 32> a = v.template select<32, 4>(i);
+        const simd<float, 32> b = v.template select<32, 4>(i + 2);
+        v.template select<32, 4>(i) = a + b;
+        v.template select<32, 4>(i + 2) = a - b;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const simd<float, 16> a = v.template select<16, 8>(i);
+        const simd<float, 16> b = v.template select<16, 8>(i + 4);
+        v.template select<16, 8>(i) = a + b;
+        v.template select<16, 8>(i + 4) = a - b;
+    }
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const simd<float, 8> a = v.template select<8, 1>(g * 16);
+        const simd<float, 8> b = v.template select<8, 1>(g * 16 + 8);
+        v.template select<8, 1>(g * 16) = a + b;
+        v.template select<8, 1>(g * 16 + 8) = a - b;
+    }
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const simd<float, 16> a = v.template select<16, 1>(g * 32);
+        const simd<float, 16> b = v.template select<16, 1>(g * 32 + 16);
+        v.template select<16, 1>(g * 32) = a + b;
+        v.template select<16, 1>(g * 32 + 16) = a - b;
+    }
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const simd<float, 32> a = v.template select<32, 1>(g * 64);
+        const simd<float, 32> b = v.template select<32, 1>(g * 64 + 32);
+        v.template select<32, 1>(g * 64) = a + b;
+        v.template select<32, 1>(g * 64 + 32) = a - b;
+    }
+    {
+        const simd<float, 64> a = v.template select<64, 1>(0);
+        const simd<float, 64> b = v.template select<64, 1>(64);
+        v.template select<64, 1>(0) = a + b;
+        v.template select<64, 1>(64) = a - b;
+    }
+}
+}  // namespace mmvf_esimd
+#endif
+
+// Intel Xe2 ESIMD split-BF16 XMX dpas + fused FWHT-128 INT8 quantization (T = 2..8):
+// Replaces scalar SLM-staged BF16 GEMV + sub-group FWHT with hardware-transposed lsc_load_2d + split-BF16 XMX dpas
+// (preserving ~1e-5 FP32 accuracy from a single weight read) and register-only 7-stage FWHT-128.
+struct MmvfMultiXmxHadQuantV2EsimdKernel {
+    static constexpr int kThreads = 8;
+    static constexpr uint32_t kLocal = static_cast<uint32_t>(kThreads) * 512u;
+
+    const float* x;
+    const uint16_t* w;
+    float* y;
+    int64_t ldy;
+    const uint16_t* w_aux;
+    float* y_aux;
+    int64_t ldy_aux;
+    const float* smooth_inv;
+    const uint8_t* sign_u8;
+    int8_t* xq_out;
+    float* xs_out;
+    int n_in;
+    int64_t n_out;
+    int64_t n_aux;
+    int64_t ldx;
+    int n_tok;
+    int64_t n_gemv_wg;
+    int64_t n_aux_wg;
+    float inv_sqrt_b;
+
+    void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
+#if !MMVF_ESIMD_BODY
+        (void) ndi;
+#else
+        using namespace mmvf_esimd;
+        slm_init<kLocal>();
+        const int64_t wg = static_cast<int64_t>(ndi.get_group(0));
+        const int tid = static_cast<int>(ndi.get_local_id(0));
+
+        if (wg < n_gemv_wg) {
+            const int64_t row0 = wg * 16;
+            const auto* w_u32 = reinterpret_cast<const uint32_t*>(w);
+            const bool aligned_2d =
+                ((reinterpret_cast<uintptr_t>(w) & 63u) == 0u) && ((n_in & 31) == 0);
+            const uint32_t slm_t_off = static_cast<uint32_t>(tid) * 512u;
+            const simd<uint32_t, 8> k_lane(0u, 1u);
+            const simd<uint32_t, 8> off_lo = simd<uint32_t, 8>(slm_t_off) + k_lane * 64u;
+            const unsigned sw_b = static_cast<unsigned>(n_in * 2 - 1);
+            const unsigned sh = static_cast<unsigned>(n_out - 1);
+
+            simd<float, 128> acc = 0.0f;
+            for (int k0 = tid * 16; k0 < n_in; k0 += kThreads * 16) {
+                simd<uint32_t, 64> a_hi = 0u;
+                simd<uint32_t, 64> a_lo = 0u;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (k < n_tok) {
+                        const simd<float, 16> xf =
+                            block_load<float, 16>(x + static_cast<size_t>(k) * static_cast<size_t>(ldx) + k0);
+                        simd<uint16_t, 16> h16 = bf16_rne_16(xf);
+                        simd<uint32_t, 16> hf_bits = simd<uint32_t, 16>(h16) << 16u;
+                        const simd<float, 16> lo_f = xf - hf_bits.template bit_cast_view<float>();
+                        simd<uint16_t, 16> l16 = bf16_rne_16(lo_f);
+                        a_hi.template select<8, 1>(k * 8) = h16.template bit_cast_view<uint32_t>();
+                        a_lo.template select<8, 1>(k * 8) = l16.template bit_cast_view<uint32_t>();
+                    }
+                }
+                simd<uint32_t, 128> b_mat;
+                if (aligned_2d) {
+                    b_mat = esimd_exp::lsc_load_2d<uint32_t, 8, 16, 1, true, false, esimd_exp::cache_hint::cached,
+                                                   esimd_exp::cache_hint::cached>(
+                        w_u32, sw_b, sh, sw_b, k0 >> 1, static_cast<int>(row0));
+                } else {
+                    simd<uint32_t, 64> w_lo, w_hi;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        w_lo.template select<8, 1>(r * 8) = block_load<uint32_t, 8>(
+                            reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(row0 + r) * n_in + k0));
+                        w_hi.template select<8, 1>(r * 8) = block_load<uint32_t, 8>(
+                            reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(row0 + 8 + r) * n_in + k0));
+                    }
+                    esimd_exp::lsc_slm_scatter<uint32_t, 8>(off_lo, w_lo);
+                    esimd_exp::lsc_slm_scatter<uint32_t, 8>(off_lo + 32u, w_hi);
+                    b_mat = slm_block_load<uint32_t, 128>(slm_t_off);
+                }
+                acc = dpas_bf16(acc, b_mat, a_hi);
+                acc = dpas_bf16(acc, b_mat, a_lo);
+            }
+
+            if (!aligned_2d) barrier();
+            const uint32_t stride_b = (n_tok <= 4) ? 256u : 512u;
+            if (n_tok <= 4) {
+                slm_block_store<float, 64>(static_cast<uint32_t>(tid) * 256u, acc.template select<64, 1>(0));
+            } else {
+                slm_block_store<float, 128>(static_cast<uint32_t>(tid) * 512u, acc);
+            }
+            barrier();
+            if (tid < n_tok) {
+                const uint32_t k_off = static_cast<uint32_t>(tid) * 64u;
+                simd<float, 16> sum = slm_block_load<float, 16>(k_off);
+#pragma unroll
+                for (int t = 1; t < kThreads; ++t) {
+                    sum += slm_block_load<float, 16>(static_cast<uint32_t>(t) * stride_b + k_off);
+                }
+                block_store<float, 16>(y + static_cast<size_t>(tid) * static_cast<size_t>(ldy) + row0, sum);
+            }
+            return;
+        }
+
+        if (wg < n_gemv_wg + n_aux_wg) {
+            const int64_t ar = wg - n_gemv_wg;
+            simd<float, 8> acc = 0.0f;
+            for (int k0 = tid * 32; k0 < n_in; k0 += kThreads * 32) {
+                const simd<uint16_t, 32> raw = block_load<uint16_t, 32>(w_aux + static_cast<size_t>(ar) * n_in + k0);
+                simd<uint32_t, 32> wb = simd<uint32_t, 32>(raw) << 16u;
+                const simd<float, 32> wf = wb.template bit_cast_view<float>();
+                for (int k = 0; k < n_tok; ++k) {
+                    const simd<float, 32> xf =
+                        block_load<float, 32>(x + static_cast<size_t>(k) * static_cast<size_t>(ldx) + k0);
+                    acc[k] += reduce<float>(wf * xf, std::plus<>{});
+                }
+            }
+            slm_block_store<float, 8>(static_cast<uint32_t>(tid) * 32u, acc);
+            barrier();
+            if (tid < n_tok) {
+                float s = 0.0f;
+#pragma unroll
+                for (int t = 0; t < kThreads; ++t) {
+                    s += slm_block_load<float, 8>(static_cast<uint32_t>(t) * 32u)[tid];
+                }
+                y_aux[static_cast<size_t>(tid) * static_cast<size_t>(ldy_aux) + ar] = s;
+            }
+            return;
+        }
+
+        const int nblk = n_in / 128;
+        const int64_t total_hq = static_cast<int64_t>(n_tok) * nblk;
+        const int64_t hq_id = (wg - n_gemv_wg - n_aux_wg) * kThreads + tid;
+        if (hq_id >= total_hq) return;
+        const int t = static_cast<int>(hq_id / nblk);
+        const int blk = static_cast<int>(hq_id - static_cast<int64_t>(t) * nblk);
+        const int bbase = blk * 128;
+        const float* xt = x + static_cast<size_t>(t) * static_cast<size_t>(ldx) + bbase;
+
+        simd<float, 128> v;
+        v.template select<32, 1>(0) = block_load<float, 32>(xt + 0);
+        v.template select<32, 1>(32) = block_load<float, 32>(xt + 32);
+        v.template select<32, 1>(64) = block_load<float, 32>(xt + 64);
+        v.template select<32, 1>(96) = block_load<float, 32>(xt + 96);
+
+        if (smooth_inv != nullptr) {
+            const float* sp = smooth_inv + bbase;
+            v.template select<32, 1>(0) *= block_load<float, 32>(sp + 0);
+            v.template select<32, 1>(32) *= block_load<float, 32>(sp + 32);
+            v.template select<32, 1>(64) *= block_load<float, 32>(sp + 64);
+            v.template select<32, 1>(96) *= block_load<float, 32>(sp + 96);
+        }
+        if (sign_u8 != nullptr) {
+            const simd<uint8_t, 16> sb = block_load<uint8_t, 16>(sign_u8 + (bbase >> 3));
+            const simd<uint32_t, 8> bit_sh(0u, 1u);
+            simd<uint32_t, 128> bits;
+#pragma unroll
+            for (int b = 0; b < 16; ++b) {
+                const uint32_t byte_v = sb[b];
+                bits.template select<8, 1>(b * 8) = (byte_v >> bit_sh) & 1u;
+            }
+            simd<uint32_t, 128> vu = v.template bit_cast_view<uint32_t>();
+            vu ^= (bits << 31u);
+            v = vu.template bit_cast_view<float>();
+        }
+
+        fwht128_reg(v);
+        v *= inv_sqrt_b;
+        const float amax = hmax<float>(abs(v));
+        const float sx = amax * (1.0f / 127.0f);
+        xs_out[static_cast<size_t>(t) * static_cast<size_t>(nblk) + blk] = sx;
+        int8_t* dst = xq_out + static_cast<size_t>(t) * static_cast<size_t>(n_in) + bbase;
+        if (sx == 0.0f) {
+            const simd<int8_t, 32> z(0);
+            block_store<int8_t, 32>(dst + 0, z);
+            block_store<int8_t, 32>(dst + 32, z);
+            block_store<int8_t, 32>(dst + 64, z);
+            block_store<int8_t, 32>(dst + 96, z);
+        } else {
+            const float inv = 1.0f / sx;
+            simd<float, 128> qf = rnde<float>(v * inv);
+            qf = max(min(qf, simd<float, 128>(127.0f)), simd<float, 128>(-127.0f));
+            simd<int32_t, 128> q32(qf);
+            simd<int8_t, 128> qi(q32);
+            block_store<int8_t, 32>(dst + 0, qi.template select<32, 1>(0));
+            block_store<int8_t, 32>(dst + 32, qi.template select<32, 1>(32));
+            block_store<int8_t, 32>(dst + 64, qi.template select<32, 1>(64));
+            block_store<int8_t, 32>(dst + 96, qi.template select<32, 1>(96));
+        }
+#endif
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+};
+
+bool mmvf_esimd_hq_enabled(const sycl::device& d) {
+    static const int mode = strata::env_auto("MMVF_ESIMD_HQ");
+    if (mode == 0) return false;
+    static core::PerDevice<bool> usable;
+    return usable.get(d, [&d] {
+        return xe::int8_dpas16(d) && d.get_info<sycl::info::device::local_mem_size>() >= 8192u;
+    });
+}
+
 template<int NT, int SG, int B>
 sycl::event launch_mmvf_multi_vec_slm_hq(sycl::queue& q, const float* x, int64_t ldx, const uint16_t* w, float* y,
                                          int64_t ldy, int n_in, int64_t n_out, int n_tok_arg, const uint16_t* w_aux,
@@ -1825,6 +2123,21 @@ bool bf16_gemv_fp32_mmvf_multi_hadquant_v2(const float* x, int64_t ldx, const ui
         (has_aux && (reinterpret_cast<uintptr_t>(w_aux) & 15u) != 0))
         return false;
     auto& q = queue_for(stream);
+    if ((n_out % 16) == 0 && mmvf_esimd_hq_enabled(q.get_device())) {
+        using EK = MmvfMultiXmxHadQuantV2EsimdKernel;
+        const int64_t n_gemv_wg = n_out / 16;
+        const int64_t n_aux_wg = has_aux ? n_out_aux : 0;
+        const int64_t total_hq = static_cast<int64_t>(n_tok) * (n_in / 128);
+        const int64_t n_hq_wg = (total_hq + EK::kThreads - 1) / EK::kThreads;
+        const size_t n_wg = static_cast<size_t>(n_gemv_wg + n_aux_wg + n_hq_wg);
+        const float inv_sqrt_b = 1.0f / std::sqrt(128.0f);
+        q.parallel_for(
+            sycl::nd_range<1>(n_wg * EK::kThreads, EK::kThreads),
+            EK{x, w, y, ldy, w_aux, y_aux, ldy_aux, smooth_inv, sign_u8, xq_out, xs_out, static_cast<int>(n_in), n_out,
+               n_aux_wg, ldx, n_tok, n_gemv_wg, n_aux_wg, inv_sqrt_b});
+        if (!stream) core::Runtime::get().finish(q);
+        return true;
+    }
     if (!multi_vec_enabled()) return false;
     const uint8_t form = multi_form_of(q, n_in, n_out, n_tok);
     if (form == kMultiSmallMma &&
