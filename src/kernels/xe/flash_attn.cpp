@@ -3059,6 +3059,9 @@ struct PromptAttnWmma {
     uint16_t* out_f16;
     int8_t* out_xq;
     float* out_xs;
+    const float* xform_smooth_inv;
+    const uint8_t* xform_sign;
+    float act_scale;
     uint32_t epi_flags;
     sycl::local_accessor<float, 1> part;    // [NG][NR][PR]: q.k per 64-dim group (reused in EPI==2)
     sycl::local_accessor<float, 1> pr;      // [NR][PR]: p
@@ -3417,13 +3420,14 @@ struct PromptAttnWmma {
                 }
             }
         } else {
-            // EPI == 2: gated (+ FP16 round parity) -> reuse part LDS [kEpiRows][256] -> 4 sub-groups run FWHT128 +
-            // group-128 INT8 quantization -> coalesced 32-bit stores into (out_xq, out_xs).
+            // EPI == 2: gated (+ FP16 round parity) -> reuse part LDS [kEpiRows][256] -> each wave transforms a full
+            // 256-dim head in registers (optional smooth_inv + sign + FWHT128/256 + act_scale) -> INT8 quantize.
             constexpr int kEpiRows = (NR >= 16) ? 8 : (NR >= 8) ? 4 : 2;
-            constexpr int kBlksPerSg = (kEpiRows * 2) / NG;
             static_assert(NG * NR * pw::PR >= kEpiRows * HD, "part LDS holds kEpiRows x 256 floats");
             const bool g_bf16 = (epi_flags & 1u) != 0u;
-            const bool rot = (epi_flags & 2u) != 0u;
+            const bool rot128 = (epi_flags & 2u) != 0u;
+            const bool rot256 = (epi_flags & 8u) != 0u;
+            const bool zero_empty = (epi_flags & 16u) != 0u;
             float* s_epi = part.template get_multi_ptr<sycl::access::decorated::no>().get();
             for (int r_base = 0; r_base < nr; r_base += kEpiRows) {
                 for (int e = 0; e < 8; ++e) {
@@ -3445,33 +3449,72 @@ struct PromptAttnWmma {
                     }
                 }
                 sycl::group_barrier(grp);
-#pragma unroll
-                for (int bi = 0; bi < kBlksPerSg; ++bi) {
-                    const int blk_id = g * kBlksPerSg + bi;
-                    const int r_loc = blk_id >> 1;
-                    const int half_b = blk_id & 1;
+                for (int r_loc = g; r_loc < kEpiRows; r_loc += NG) {
                     const int r = r_base + r_loc;
-                    if (r < nr) {
-                        const sycl::float4 f4 = *reinterpret_cast<const sycl::float4*>(
-                            s_epi + (size_t) r_loc * HD + (size_t) half_b * 128u + (size_t) lane * 4u);
-                        float v[4] = {f4.x(), f4.y(), f4.z(), f4.w()};
-                        if (rot) xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v);
-                        float amax = sycl::fmax(sycl::fmax(sycl::fabs(v[0]), sycl::fabs(v[1])),
-                                                sycl::fmax(sycl::fabs(v[2]), sycl::fabs(v[3])));
+                    if (r >= nr) continue;
+                    const sycl::float4 f0 = *reinterpret_cast<const sycl::float4*>(
+                        s_epi + (size_t) r_loc * HD + (size_t) lane * 4u);
+                    const sycl::float4 f1 = *reinterpret_cast<const sycl::float4*>(
+                        s_epi + (size_t) r_loc * HD + 128u + (size_t) lane * 4u);
+                    float v0[4] = {f0.x(), f0.y(), f0.z(), f0.w()};
+                    float v1[4] = {f1.x(), f1.y(), f1.z(), f1.w()};
+                    if (rot128 || rot256) {
+                        const size_t col0 = (size_t) (kvh * GH + (r % GH)) * 256u + (size_t) lane * 4u;
+                        const size_t col1 = col0 + 128u;
+                        if (xform_smooth_inv != nullptr) {
+                            const sycl::float4 sm0 = *reinterpret_cast<const sycl::float4*>(xform_smooth_inv + col0);
+                            const sycl::float4 sm1 = *reinterpret_cast<const sycl::float4*>(xform_smooth_inv + col1);
+                            v0[0] *= sm0.x(); v0[1] *= sm0.y(); v0[2] *= sm0.z(); v0[3] *= sm0.w();
+                            v1[0] *= sm1.x(); v1[1] *= sm1.y(); v1[2] *= sm1.z(); v1[3] *= sm1.w();
+                        }
+                        if (xform_sign != nullptr) {
+                            const uint32_t sb0 = xform_sign[col0 >> 3];
+                            const uint32_t sb1 = xform_sign[col1 >> 3];
+                            const int bshift = (lane & 1) * 4;
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const uint32_t m0 = ((sb0 >> (bshift + c)) & 1u) << 31u;
+                                const uint32_t m1 = ((sb1 >> (bshift + c)) & 1u) << 31u;
+                                v0[c] = sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v0[c]) ^ m0);
+                                v1[c] = sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v1[c]) ^ m1);
+                            }
+                        }
+                        xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v0);
+                        xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v1);
+                        if (rot256) {
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const float a0 = v0[c], a1 = v1[c];
+                                v0[c] = a0 + a1;
+                                v1[c] = a0 - a1;
+                            }
+                        }
+                        if (act_scale != 1.0f) {
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                v0[c] *= act_scale;
+                                v1[c] *= act_scale;
+                            }
+                        }
+                    }
+                    const size_t head_idx =
+                        (size_t) (qi + r / GH) * (size_t) n_head + (size_t) kvh * GH + (size_t) (r % GH);
+                    auto quant_store_half = [&](const float (&vh)[4], size_t half_b) {
+                        float amax = sycl::fmax(sycl::fmax(sycl::fabs(vh[0]), sycl::fabs(vh[1])),
+                                                sycl::fmax(sycl::fabs(vh[2]), sycl::fabs(vh[3])));
                         amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
-                        const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                        const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : (zero_empty ? 0.0f : 1.0f);
                         const float inv_s = amax > 0.0f ? 1.0f / sc : 0.0f;
                         auto q_u8 = [](float x) noexcept -> uint32_t {
                             return (uint32_t) (uint8_t) (int8_t) sycl::clamp(sycl::rint(x), -127.0f, 127.0f);
                         };
-                        const uint32_t p4 = q_u8(v[0] * inv_s) | (q_u8(v[1] * inv_s) << 8) |
-                                            (q_u8(v[2] * inv_s) << 16) | (q_u8(v[3] * inv_s) << 24);
-                        const size_t head_idx =
-                            (size_t) (qi + r / GH) * (size_t) n_head + (size_t) kvh * GH + (size_t) (r % GH);
-                        *reinterpret_cast<uint32_t*>(out_xq + head_idx * HD + (size_t) half_b * 128u +
-                                                     (size_t) lane * 4u) = p4;
-                        if (lane == 0) out_xs[head_idx * 2u + (size_t) half_b] = sc;
-                    }
+                        const uint32_t p4 = q_u8(vh[0] * inv_s) | (q_u8(vh[1] * inv_s) << 8) |
+                                            (q_u8(vh[2] * inv_s) << 16) | (q_u8(vh[3] * inv_s) << 24);
+                        *reinterpret_cast<uint32_t*>(out_xq + head_idx * HD + half_b * 128u + (size_t) lane * 4u) = p4;
+                        if (lane == 0) out_xs[head_idx * 2u + half_b] = sc;
+                    };
+                    quant_store_half(v0, 0u);
+                    quant_store_half(v1, 1u);
                 }
                 if (r_base + kEpiRows < nr) sycl::group_barrier(grp);
             }
@@ -3512,11 +3555,16 @@ sycl::event submit_wmma_planes(sycl::queue& q, const float* qv, QsaAttnPools p, 
     uint16_t* out_f16 = epi ? epi->out_f16 : nullptr;
     int8_t* out_xq = epi ? epi->out_xq : nullptr;
     float* out_xs = epi ? epi->out_xs : nullptr;
+    const float* xform_sm = epi ? epi->xform_smooth_inv : nullptr;
+    const uint8_t* xform_sg = epi ? epi->xform_sign : nullptr;
+    const float act_sc = epi ? epi->act_scale : 1.0f;
     const uint32_t epi_flags =
-        epi ? ((epi->gate_bf16 ? 1u : 0u) | (epi->rotated ? 2u : 0u)) : 0u;
+        epi ? ((epi->gate_bf16 ? 1u : 0u) | (epi->rotated ? 2u : 0u) | (epi->rot256 ? 8u : 0u) |
+               (epi->zero_empty_scale ? 16u : 0u))
+            : 0u;
     return q.submit([&](sycl::handler& h) {
         PromptAttnWmma<I4R_BITS, GH, QG, EPI, PLANES> k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
-                         masks, n_q, q_gate, out_f16, out_xq, out_xs, epi_flags,
+                         masks, n_q, q_gate, out_f16, out_xq, out_xs, xform_sm, xform_sg, act_sc, epi_flags,
                          sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * NR * pw::PR), h),
                          sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NR * pw::PR), h),
                          sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * pw::CH), h),
@@ -3533,7 +3581,13 @@ template<int I4R_BITS = 0, int GH = G, int QG = 1, int EPI = 0>
 sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
                         int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q,
                         const uint8_t* masks = nullptr, const QsaAttnEpilogue* epi = nullptr) {
-    const int planes = qsa_int8_planes(I4R_BITS, p.kv_1plane);
+    static const bool env_planes_set = [] {
+        const char* v = strata::env_get("QSA_PLANES");
+        return v != nullptr && v[0] != '\0';
+    }();
+    const int planes = (QG == 1 && I4R_BITS == 0 && !p.kv_1plane && !env_planes_set)
+                           ? 3
+                           : qsa_int8_planes(I4R_BITS, p.kv_1plane);
     if (planes == 1) {
         return submit_wmma_planes<I4R_BITS, GH, QG, EPI, 1>(q, qv, p, ids, steps, cap, n_kv, page_size, attn, n_q,
                                                             masks, epi);
@@ -4175,7 +4229,10 @@ struct PtxEpiArgs {
     uint16_t* out_f16 = nullptr;
     int8_t* out_xq = nullptr;
     float* out_xs = nullptr;
-    int flags = 0;  // bit 0: gate_bf16, bit 1: rotated (FWHT128)
+    const float* xform_smooth_inv = nullptr;
+    const uint8_t* xform_sign = nullptr;
+    float act_scale = 1.0f;
+    int flags = 0;  // bit 0: gate_bf16, bit 1: rotated (FWHT128), bit 3: rot256, bit 4: zero_empty_scale
 };
 [[maybe_unused]] inline void split2(float x, int& h, int& l) {
     const int X = (int) sycl::rint(x * 256.0f);
@@ -4518,28 +4575,31 @@ struct PromptAttnPtx3 {
             }
             sycl::group_barrier(grp);
             const bool gate_bf16 = (epi.flags & 1) != 0;
-            const bool rotated = (epi.flags & 2) != 0;
-            for (int b = warp; b < GH * 2; b += 4) {
-                const int row = b >> 1;
-                const int blk = b & 1;
-                const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) row;
-                const int d_base = blk * 128 + lane * 4;
-                const sycl::float4 av = *reinterpret_cast<const __attribute__((opencl_local)) sycl::float4*>(
-                    stage + (size_t) row * HD + d_base);
-                float gv[4];
-                const size_t g_off = head_idx * 512u + 256u + (size_t) d_base;
-                if (gate_bf16) {
-                    const sycl::vec<uint16_t, 4> raw16 = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(
-                        static_cast<const uint16_t*>(epi.q_gate) + g_off);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) gv[c] = sycl::bit_cast<float>(static_cast<uint32_t>(raw16[c]) << 16u);
-                } else {
-                    const sycl::float4 raw32 =
-                        *reinterpret_cast<const sycl::float4*>(static_cast<const float*>(epi.q_gate) + g_off);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) gv[c] = raw32[c];
-                }
-                if constexpr (EPI == 1) {
+            const bool rot128 = (epi.flags & 2) != 0;
+            const bool rot256 = (epi.flags & 8) != 0;
+            const bool zero_empty = (epi.flags & 16) != 0;
+            if constexpr (EPI == 1) {
+                for (int b = warp; b < GH * 2; b += 4) {
+                    const int row = b >> 1;
+                    const int blk = b & 1;
+                    const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) row;
+                    const int d_base = blk * 128 + lane * 4;
+                    const sycl::float4 av = *reinterpret_cast<const __attribute__((opencl_local)) sycl::float4*>(
+                        stage + (size_t) row * HD + d_base);
+                    float gv[4];
+                    const size_t g_off = head_idx * 512u + 256u + (size_t) d_base;
+                    if (gate_bf16) {
+                        const sycl::vec<uint16_t, 4> raw16 = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(
+                            static_cast<const uint16_t*>(epi.q_gate) + g_off);
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                            gv[c] = sycl::bit_cast<float>(static_cast<uint32_t>(raw16[c]) << 16u);
+                    } else {
+                        const sycl::float4 raw32 =
+                            *reinterpret_cast<const sycl::float4*>(static_cast<const float*>(epi.q_gate) + g_off);
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) gv[c] = raw32[c];
+                    }
                     sycl::vec<uint16_t, 4> h4;
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
@@ -4547,28 +4607,94 @@ struct PromptAttnPtx3 {
                         h4[c] = f16_gpu::f16_from_f32(av[c] * sig);
                     }
                     *reinterpret_cast<sycl::vec<uint16_t, 4>*>(epi.out_f16 + head_idx * HD + d_base) = h4;
-                } else {
-                    float v[4];
+                }
+            } else {
+                for (int row = warp; row < GH; row += 4) {
+                    const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) row;
+                    float v0[4], v1[4];
                     #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const float sig = 1.0f / (1.0f + sycl::exp(-gv[c]));
-                        v[c] = f32_from_f16(f16_gpu::f16_from_f32(av[c] * sig));
+                    for (int blk = 0; blk < 2; ++blk) {
+                        const int d_base = blk * 128 + lane * 4;
+                        const sycl::float4 av = *reinterpret_cast<const __attribute__((opencl_local)) sycl::float4*>(
+                            stage + (size_t) row * HD + d_base);
+                        float gv[4];
+                        const size_t g_off = head_idx * 512u + 256u + (size_t) d_base;
+                        if (gate_bf16) {
+                            const sycl::vec<uint16_t, 4> raw16 = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(
+                                static_cast<const uint16_t*>(epi.q_gate) + g_off);
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                                gv[c] = sycl::bit_cast<float>(static_cast<uint32_t>(raw16[c]) << 16u);
+                        } else {
+                            const sycl::float4 raw32 =
+                                *reinterpret_cast<const sycl::float4*>(static_cast<const float*>(epi.q_gate) + g_off);
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) gv[c] = raw32[c];
+                        }
+                        float (&vh)[4] = (blk == 0) ? v0 : v1;
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const float sig = 1.0f / (1.0f + sycl::exp(-gv[c]));
+                            vh[c] = f32_from_f16(f16_gpu::f16_from_f32(av[c] * sig));
+                        }
                     }
-                    if (rotated) xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v);
-                    float amax = sycl::fmax(sycl::fmax(sycl::fabs(v[0]), sycl::fabs(v[1])),
-                                            sycl::fmax(sycl::fabs(v[2]), sycl::fabs(v[3])));
-                    #pragma unroll
-                    for (int o = 1; o < 32; o <<= 1)
-                        amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, (size_t) o));
-                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
-                    const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
-                    int q4[4];
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c)
-                        q4[c] = static_cast<int>(sycl::fmin(sycl::fmax(sycl::rint(v[c] * inv), -127.0f), 127.0f));
-                    reinterpret_cast<uint32_t*>(epi.out_xq + head_idx * HD + (size_t) blk * 128u)[lane] =
-                        pack4(q4[0], q4[1], q4[2], q4[3]);
-                    if (lane == 0) epi.out_xs[head_idx * 2u + (size_t) blk] = sc;
+                    if (rot128 || rot256) {
+                        const size_t col0 = (size_t) (kvh * GH + row) * 256u + (size_t) lane * 4u;
+                        const size_t col1 = col0 + 128u;
+                        if (epi.xform_smooth_inv != nullptr) {
+                            const sycl::float4 sm0 = *reinterpret_cast<const sycl::float4*>(epi.xform_smooth_inv + col0);
+                            const sycl::float4 sm1 = *reinterpret_cast<const sycl::float4*>(epi.xform_smooth_inv + col1);
+                            v0[0] *= sm0.x(); v0[1] *= sm0.y(); v0[2] *= sm0.z(); v0[3] *= sm0.w();
+                            v1[0] *= sm1.x(); v1[1] *= sm1.y(); v1[2] *= sm1.z(); v1[3] *= sm1.w();
+                        }
+                        if (epi.xform_sign != nullptr) {
+                            const uint32_t sb0 = epi.xform_sign[col0 >> 3];
+                            const uint32_t sb1 = epi.xform_sign[col1 >> 3];
+                            const int bshift = (lane & 1) * 4;
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const uint32_t m0 = ((sb0 >> (bshift + c)) & 1u) << 31u;
+                                const uint32_t m1 = ((sb1 >> (bshift + c)) & 1u) << 31u;
+                                v0[c] = sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v0[c]) ^ m0);
+                                v1[c] = sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v1[c]) ^ m1);
+                            }
+                        }
+                        xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v0);
+                        xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v1);
+                        if (rot256) {
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const float a0 = v0[c], a1 = v1[c];
+                                v0[c] = a0 + a1;
+                                v1[c] = a0 - a1;
+                            }
+                        }
+                        if (epi.act_scale != 1.0f) {
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                v0[c] *= epi.act_scale;
+                                v1[c] *= epi.act_scale;
+                            }
+                        }
+                    }
+                    auto quant_store_half = [&](const float (&vh)[4], size_t blk) {
+                        float amax = sycl::fmax(sycl::fmax(sycl::fabs(vh[0]), sycl::fabs(vh[1])),
+                                                sycl::fmax(sycl::fabs(vh[2]), sycl::fabs(vh[3])));
+                        #pragma unroll
+                        for (int o = 1; o < 32; o <<= 1)
+                            amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, (size_t) o));
+                        const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : (zero_empty ? 0.0f : 1.0f);
+                        const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                        int q4[4];
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                            q4[c] = static_cast<int>(sycl::fmin(sycl::fmax(sycl::rint(vh[c] * inv), -127.0f), 127.0f));
+                        reinterpret_cast<uint32_t*>(epi.out_xq + head_idx * HD + blk * 128u)[lane] =
+                            pack4(q4[0], q4[1], q4[2], q4[3]);
+                        if (lane == 0) epi.out_xs[head_idx * 2u + blk] = sc;
+                    };
+                    quant_store_half(v0, 0u);
+                    quant_store_half(v1, 1u);
                 }
             }
         }
@@ -4951,32 +5077,35 @@ struct PromptAttnPtx3Union {
             }
             sycl::group_barrier(grp);
             const bool gate_bf16 = (epi.flags & 1) != 0;
-            const bool rotated = (epi.flags & 2) != 0;
-            for (int b = warp; b < ROWS * 2; b += 4) {
-                const int row = b >> 1;
-                const int blk = b & 1;
-                const int q_off = row / GH;
-                const int h_off = row - q_off * GH;
-                const int qi = gq * QG + q_off;
-                if (qi >= n_q) continue;
-                const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
-                const int d_base = blk * 128 + lane * 4;
-                const sycl::float4 av = *reinterpret_cast<const __attribute__((opencl_local)) sycl::float4*>(
-                    stage + (size_t) row * HD + d_base);
-                float gv[4];
-                const size_t g_off = head_idx * 512u + 256u + (size_t) d_base;
-                if (gate_bf16) {
-                    const sycl::vec<uint16_t, 4> raw16 = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(
-                        static_cast<const uint16_t*>(epi.q_gate) + g_off);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) gv[c] = sycl::bit_cast<float>(static_cast<uint32_t>(raw16[c]) << 16u);
-                } else {
-                    const sycl::float4 raw32 =
-                        *reinterpret_cast<const sycl::float4*>(static_cast<const float*>(epi.q_gate) + g_off);
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) gv[c] = raw32[c];
-                }
-                if constexpr (EPI == 1) {
+            const bool rot128 = (epi.flags & 2) != 0;
+            const bool rot256 = (epi.flags & 8) != 0;
+            const bool zero_empty = (epi.flags & 16) != 0;
+            if constexpr (EPI == 1) {
+                for (int b = warp; b < ROWS * 2; b += 4) {
+                    const int row = b >> 1;
+                    const int blk = b & 1;
+                    const int q_off = row / GH;
+                    const int h_off = row - q_off * GH;
+                    const int qi = gq * QG + q_off;
+                    if (qi >= n_q) continue;
+                    const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
+                    const int d_base = blk * 128 + lane * 4;
+                    const sycl::float4 av = *reinterpret_cast<const __attribute__((opencl_local)) sycl::float4*>(
+                        stage + (size_t) row * HD + d_base);
+                    float gv[4];
+                    const size_t g_off = head_idx * 512u + 256u + (size_t) d_base;
+                    if (gate_bf16) {
+                        const sycl::vec<uint16_t, 4> raw16 = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(
+                            static_cast<const uint16_t*>(epi.q_gate) + g_off);
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                            gv[c] = sycl::bit_cast<float>(static_cast<uint32_t>(raw16[c]) << 16u);
+                    } else {
+                        const sycl::float4 raw32 =
+                            *reinterpret_cast<const sycl::float4*>(static_cast<const float*>(epi.q_gate) + g_off);
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) gv[c] = raw32[c];
+                    }
                     sycl::vec<uint16_t, 4> h4;
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
@@ -4984,28 +5113,98 @@ struct PromptAttnPtx3Union {
                         h4[c] = f16_gpu::f16_from_f32(av[c] * sig);
                     }
                     *reinterpret_cast<sycl::vec<uint16_t, 4>*>(epi.out_f16 + head_idx * HD + d_base) = h4;
-                } else {
-                    float v[4];
+                }
+            } else {
+                for (int row = warp; row < ROWS; row += 4) {
+                    const int q_off = row / GH;
+                    const int h_off = row - q_off * GH;
+                    const int qi = gq * QG + q_off;
+                    if (qi >= n_q) continue;
+                    const size_t head_idx = (size_t) qi * (size_t) n_head + (size_t) kvh * GH + (size_t) h_off;
+                    float v0[4], v1[4];
                     #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const float sig = 1.0f / (1.0f + sycl::exp(-gv[c]));
-                        v[c] = f32_from_f16(f16_gpu::f16_from_f32(av[c] * sig));
+                    for (int blk = 0; blk < 2; ++blk) {
+                        const int d_base = blk * 128 + lane * 4;
+                        const sycl::float4 av = *reinterpret_cast<const __attribute__((opencl_local)) sycl::float4*>(
+                            stage + (size_t) row * HD + d_base);
+                        float gv[4];
+                        const size_t g_off = head_idx * 512u + 256u + (size_t) d_base;
+                        if (gate_bf16) {
+                            const sycl::vec<uint16_t, 4> raw16 = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(
+                                static_cast<const uint16_t*>(epi.q_gate) + g_off);
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                                gv[c] = sycl::bit_cast<float>(static_cast<uint32_t>(raw16[c]) << 16u);
+                        } else {
+                            const sycl::float4 raw32 =
+                                *reinterpret_cast<const sycl::float4*>(static_cast<const float*>(epi.q_gate) + g_off);
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) gv[c] = raw32[c];
+                        }
+                        float (&vh)[4] = (blk == 0) ? v0 : v1;
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const float sig = 1.0f / (1.0f + sycl::exp(-gv[c]));
+                            vh[c] = f32_from_f16(f16_gpu::f16_from_f32(av[c] * sig));
+                        }
                     }
-                    if (rotated) xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v);
-                    float amax = sycl::fmax(sycl::fmax(sycl::fabs(v[0]), sycl::fabs(v[1])),
-                                            sycl::fmax(sycl::fabs(v[2]), sycl::fabs(v[3])));
-                    #pragma unroll
-                    for (int o = 1; o < 32; o <<= 1)
-                        amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, (size_t) o));
-                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
-                    const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
-                    int q4[4];
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c)
-                        q4[c] = static_cast<int>(sycl::fmin(sycl::fmax(sycl::rint(v[c] * inv), -127.0f), 127.0f));
-                    reinterpret_cast<uint32_t*>(epi.out_xq + head_idx * HD + (size_t) blk * 128u)[lane] =
-                        pack4(q4[0], q4[1], q4[2], q4[3]);
-                    if (lane == 0) epi.out_xs[head_idx * 2u + (size_t) blk] = sc;
+                    if (rot128 || rot256) {
+                        const size_t col0 = (size_t) (kvh * GH + h_off) * 256u + (size_t) lane * 4u;
+                        const size_t col1 = col0 + 128u;
+                        if (epi.xform_smooth_inv != nullptr) {
+                            const sycl::float4 sm0 = *reinterpret_cast<const sycl::float4*>(epi.xform_smooth_inv + col0);
+                            const sycl::float4 sm1 = *reinterpret_cast<const sycl::float4*>(epi.xform_smooth_inv + col1);
+                            v0[0] *= sm0.x(); v0[1] *= sm0.y(); v0[2] *= sm0.z(); v0[3] *= sm0.w();
+                            v1[0] *= sm1.x(); v1[1] *= sm1.y(); v1[2] *= sm1.z(); v1[3] *= sm1.w();
+                        }
+                        if (epi.xform_sign != nullptr) {
+                            const uint32_t sb0 = epi.xform_sign[col0 >> 3];
+                            const uint32_t sb1 = epi.xform_sign[col1 >> 3];
+                            const int bshift = (lane & 1) * 4;
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const uint32_t m0 = ((sb0 >> (bshift + c)) & 1u) << 31u;
+                                const uint32_t m1 = ((sb1 >> (bshift + c)) & 1u) << 31u;
+                                v0[c] = sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v0[c]) ^ m0);
+                                v1[c] = sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v1[c]) ^ m1);
+                            }
+                        }
+                        xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v0);
+                        xe::hadamard_sub_group_block_vec4<128, 32>(sg, lane, v1);
+                        if (rot256) {
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const float a0 = v0[c], a1 = v1[c];
+                                v0[c] = a0 + a1;
+                                v1[c] = a0 - a1;
+                            }
+                        }
+                        if (epi.act_scale != 1.0f) {
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                v0[c] *= epi.act_scale;
+                                v1[c] *= epi.act_scale;
+                            }
+                        }
+                    }
+                    auto quant_store_half = [&](const float (&vh)[4], size_t blk) {
+                        float amax = sycl::fmax(sycl::fmax(sycl::fabs(vh[0]), sycl::fabs(vh[1])),
+                                                sycl::fmax(sycl::fabs(vh[2]), sycl::fabs(vh[3])));
+                        #pragma unroll
+                        for (int o = 1; o < 32; o <<= 1)
+                            amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, (size_t) o));
+                        const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : (zero_empty ? 0.0f : 1.0f);
+                        const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                        int q4[4];
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                            q4[c] = static_cast<int>(sycl::fmin(sycl::fmax(sycl::rint(vh[c] * inv), -127.0f), 127.0f));
+                        reinterpret_cast<uint32_t*>(epi.out_xq + head_idx * HD + blk * 128u)[lane] =
+                            pack4(q4[0], q4[1], q4[2], q4[3]);
+                        if (lane == 0) epi.out_xs[head_idx * 2u + blk] = sc;
+                    };
+                    quant_store_half(v0, 0u);
+                    quant_store_half(v1, 1u);
                 }
             }
         }
@@ -5042,20 +5241,26 @@ sycl::event launch_ptx(sycl::queue& q, const float* qv, QsaAttnPools p, const in
 
 inline int ptx_epi_setup(const QsaAttnEpilogue* epilogue, int i4r_bits, pv3::PtxEpiArgs& out) {
     out = pv3::PtxEpiArgs{};
-    if (epilogue == nullptr || i4r_bits != 0 || epilogue->q_gate == nullptr ||
-        epilogue->i4r_inv || epilogue->rot256 || epilogue->xform_smooth_inv != nullptr ||
-        epilogue->xform_sign != nullptr || epilogue->act_scale != 1.0f || epilogue->zero_empty_scale ||
-        ((reinterpret_cast<uintptr_t>(epilogue->q_gate) & 15u) != 0u))
+    if (epilogue == nullptr || i4r_bits != 0 || epilogue->q_gate == nullptr || epilogue->i4r_inv ||
+        ((reinterpret_cast<uintptr_t>(epilogue->q_gate) & 15u) != 0u) ||
+        (epilogue->xform_smooth_inv != nullptr &&
+         ((reinterpret_cast<uintptr_t>(epilogue->xform_smooth_inv) & 15u) != 0u)))
         return 0;
     if (epilogue->out_xq != nullptr && epilogue->out_xs != nullptr &&
         ((reinterpret_cast<uintptr_t>(epilogue->out_xq) & 15u) == 0u)) {
         out.q_gate = epilogue->q_gate;
         out.out_xq = epilogue->out_xq;
         out.out_xs = epilogue->out_xs;
-        out.flags = (epilogue->gate_bf16 ? 1 : 0) | (epilogue->rotated ? 2 : 0);
+        out.xform_smooth_inv = epilogue->xform_smooth_inv;
+        out.xform_sign = epilogue->xform_sign;
+        out.act_scale = epilogue->act_scale;
+        out.flags = (epilogue->gate_bf16 ? 1 : 0) | (epilogue->rotated ? 2 : 0) | (epilogue->rot256 ? 8 : 0) |
+                    (epilogue->zero_empty_scale ? 16 : 0);
         return 2;
     }
-    if (epilogue->out_f16 != nullptr && ((reinterpret_cast<uintptr_t>(epilogue->out_f16) & 15u) == 0u)) {
+    if (epilogue->out_f16 != nullptr && ((reinterpret_cast<uintptr_t>(epilogue->out_f16) & 15u) == 0u) &&
+        !epilogue->rot256 && epilogue->xform_smooth_inv == nullptr && epilogue->xform_sign == nullptr &&
+        epilogue->act_scale == 1.0f && !epilogue->zero_empty_scale) {
         out.q_gate = epilogue->q_gate;
         out.out_f16 = epilogue->out_f16;
         out.flags = epilogue->gate_bf16 ? 1 : 0;
@@ -5094,7 +5299,13 @@ template<int I4R_BITS, int GH, int QG, int EPI = 0>
 sycl::event launch_ptx3_union(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* uids,
                               const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
                               int64_t page_size, float* attn, int64_t n_q, int64_t groups, pv3::PtxEpiArgs epi = {}) {
-    const int planes = qsa_int8_planes(I4R_BITS, p.kv_1plane);
+    static const bool env_planes_set = [] {
+        const char* v = strata::env_get("QSA_PLANES");
+        return v != nullptr && v[0] != '\0';
+    }();
+    const int planes = (QG == 1 && I4R_BITS == 0 && !p.kv_1plane && !env_planes_set)
+                           ? 3
+                           : qsa_int8_planes(I4R_BITS, p.kv_1plane);
     if (planes == 1) {
         return submit_ptx3_union_planes<I4R_BITS, GH, QG, EPI, 1>(q, qv, p, uids, umasks, ucount, ucap, n_kv, page_size,
                                                                   attn, n_q, groups, epi);
@@ -5421,13 +5632,15 @@ bool batch_gqa_fast(const float* q, const QsaAttnPools& pools, const int32_t* id
         if (!wmma_on || !has_form(queue.get_device(), MatrixForm::wmma)) return false;
         int epi_mode = 0;
         if constexpr (I4R == 0) {
-            if (epilogue != nullptr && epilogue->q_gate != nullptr && !epilogue->i4r_inv && !epilogue->rot256 &&
-                epilogue->xform_smooth_inv == nullptr && epilogue->xform_sign == nullptr &&
-                epilogue->act_scale == 1.0f && !epilogue->zero_empty_scale) {
+            if (epilogue != nullptr && epilogue->q_gate != nullptr && !epilogue->i4r_inv &&
+                (epilogue->xform_smooth_inv == nullptr ||
+                 ((reinterpret_cast<uintptr_t>(epilogue->xform_smooth_inv) & 15u) == 0u))) {
                 if (epilogue->out_xq != nullptr && epilogue->out_xs != nullptr &&
                     ((reinterpret_cast<uintptr_t>(epilogue->out_xq) & 3u) == 0u))
                     epi_mode = 2;
-                else if (epilogue->out_f16 != nullptr)
+                else if (epilogue->out_f16 != nullptr && !epilogue->rot256 &&
+                         epilogue->xform_smooth_inv == nullptr && epilogue->xform_sign == nullptr &&
+                         epilogue->act_scale == 1.0f && !epilogue->zero_empty_scale)
                     epi_mode = 1;
             }
         }

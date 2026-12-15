@@ -1496,7 +1496,7 @@
   },
   "KV_I4R_S4_DPAS": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5813"
+    "src/kernels/xe/flash_attn.cpp:6026"
    ]
   },
   "KV_MAIN_OFF": {
@@ -2696,10 +2696,10 @@
   },
   "PROMPT_ATTN_ESIMD": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5266",
-    "src/kernels/xe/flash_attn.cpp:5574",
-    "src/kernels/xe/flash_attn.cpp:5673",
-    "src/kernels/xe/flash_attn.cpp:5699"
+    "src/kernels/xe/flash_attn.cpp:5477",
+    "src/kernels/xe/flash_attn.cpp:5787",
+    "src/kernels/xe/flash_attn.cpp:5886",
+    "src/kernels/xe/flash_attn.cpp:5912"
    ]
   },
   "PROMPT_ATTN_FLASH": {
@@ -2709,9 +2709,9 @@
   },
   "PROMPT_ATTN_IMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5330",
-    "src/kernels/xe/flash_attn.cpp:5409",
-    "src/kernels/xe/flash_attn.cpp:5611"
+    "src/kernels/xe/flash_attn.cpp:5541",
+    "src/kernels/xe/flash_attn.cpp:5620",
+    "src/kernels/xe/flash_attn.cpp:5824"
    ]
   },
   "PROMPT_ATTN_MMA": {
@@ -2728,25 +2728,25 @@
   },
   "PROMPT_ATTN_PTX": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5326",
-    "src/kernels/xe/flash_attn.cpp:5405",
-    "src/kernels/xe/flash_attn.cpp:5606"
+    "src/kernels/xe/flash_attn.cpp:5537",
+    "src/kernels/xe/flash_attn.cpp:5616",
+    "src/kernels/xe/flash_attn.cpp:5819"
    ]
   },
   "PROMPT_ATTN_Q4": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5122"
+    "src/kernels/xe/flash_attn.cpp:5333"
    ]
   },
   "PROMPT_ATTN_SELECT": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5827"
+    "src/kernels/xe/flash_attn.cpp:6040"
    ]
   },
   "PROMPT_ATTN_WMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5413",
-    "src/kernels/xe/flash_attn.cpp:5616"
+    "src/kernels/xe/flash_attn.cpp:5624",
+    "src/kernels/xe/flash_attn.cpp:5829"
    ]
   },
   "PROMPT_PROFILE": {
@@ -2846,7 +2846,9 @@
   },
   "QSA_PLANES": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:3493",
+    "src/kernels/xe/flash_attn.cpp:3536",
+    "src/kernels/xe/flash_attn.cpp:3585",
+    "src/kernels/xe/flash_attn.cpp:5303",
     "src/kernels/xe/qsa_prompt_attn_esimd.cpp:5667"
    ]
   },
@@ -2885,10 +2887,10 @@
   },
   "QSA_UNION": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:5240",
-    "src/kernels/xe/flash_attn.cpp:5264",
-    "src/kernels/xe/flash_attn.cpp:5324",
-    "src/kernels/xe/flash_attn.cpp:5416"
+    "src/kernels/xe/flash_attn.cpp:5451",
+    "src/kernels/xe/flash_attn.cpp:5475",
+    "src/kernels/xe/flash_attn.cpp:5535",
+    "src/kernels/xe/flash_attn.cpp:5627"
    ]
   },
   "QUANT_GATHER": {
