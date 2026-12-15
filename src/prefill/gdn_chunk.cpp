@@ -82,7 +82,7 @@ constexpr int CK_TC = 32;       // larger chunk for XMX / NVIDIA Tensor Core pat
 constexpr int KP = S + 8;       // the k and q rows in local memory (halves)
 constexpr int KTP = CK + 8;     // k^T's, T's and P's rows (halves)
 constexpr int NB_MOST = 256;       // chunks a super-block at CK=16 (4096 tokens), scaled to budget
-constexpr int NB_MOST_TC = 128;    // chunks a super-block at CK_TC=32 (4096 tokens), scaled to budget
+constexpr int NB_MOST_TC = 512;    // chunks a super-block at CK_TC=32 (16384 tokens), scaled to budget
 
 template<typename T, typename U>
 [[maybe_unused]] inline auto local_as(

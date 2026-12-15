@@ -1246,7 +1246,8 @@ struct GdnChunkScan4Esimd {
     static constexpr uint32_t O_SX0 = NORM ? (O_SN + 1024u) : O_SN;
     static constexpr uint32_t O_SX1 = O_SX0 + (uint32_t) NC * 2048u;
     static constexpr uint32_t O_SX2 = O_SX1 + (uint32_t) NC * 2048u;
-    static constexpr uint32_t SLM_BYTES = O_SX2 + (uint32_t) NC * 2048u;
+    static constexpr uint32_t O_SX3 = O_SX2 + (uint32_t) NC * 2048u;
+    static constexpr uint32_t SLM_BYTES = O_SX3 + (uint32_t) NC * 1024u;
 
     float* state;
     const float* h;
@@ -1281,6 +1282,7 @@ struct GdnChunkScan4Esimd {
         const int kk_base = r_q * 2;
         const int c0 = col_idx * TN;
         const uint32_t col_off = (uint32_t) col_idx * 2048u;
+        const uint32_t col_half_off = (uint32_t) col_idx * 1024u;
 
         float* scol = state + (size_t) vh * S + (size_t) c0;
         simd<float, 128> st[4];
@@ -1434,9 +1436,12 @@ struct GdnChunkScan4Esimd {
                     xv[m] = dpas_f16(xv[m], blo, ak);
                 }
             }
-            // Publish X partials so r_q=0 reduces tokens 0..15 and r_q=3 reduces tokens 16..31 in parallel
-            // with zero extra SLM (r_q=0 puts its m=2..3 into O_SX2[2..3], r_q=3 puts its m=0..1 into O_SX2[0..1]).
+            // Publish X partials so r_q=0 (D[0..1]), r_q=1 (D_left[2..3]), and r_q=3 (D_right[2..3]) each run 6 DPAS
+            // in parallel (halving the critical path from 12 DPAS on r_q=0 to 6 DPAS across 3 quarters).
             if (r_q == 0) {
+#pragma unroll
+                for (int m = 0; m < 2; ++m)
+                    slm_block_store<float, 128>(O_SX3 + col_half_off + (uint32_t) m * 512u, xv[m]);
 #pragma unroll
                 for (int m = 2; m < 4; ++m) slm_block_store<float, 128>(O_SX2 + col_off + (uint32_t) m * 512u, xv[m]);
             } else if (r_q == 1) {
@@ -1449,7 +1454,7 @@ struct GdnChunkScan4Esimd {
 #pragma unroll
                 for (int m = 0; m < 2; ++m) slm_block_store<float, 128>(O_SX2 + col_off + (uint32_t) m * 512u, xv[m]);
             }
-            barrier();   // (2) O_SK/O_SQ reads done -> O_SD free; X partials visible in O_SX0..2
+            barrier();   // (2) O_SK/O_SQ reads done -> O_SD free; X partials visible in O_SX0..3
 
             const float el = ev[CK - 1];
             simd<float, 128> dv[4];
@@ -1483,24 +1488,71 @@ struct GdnChunkScan4Esimd {
                 simd<sycl::half, 256> yhi, ylo;
                 pack_vnni_hi_lo(xv[0], xv[1], yhi, ylo);
                 {
-                    simd<sycl::half, 128> a[4];
+                    dv[0] = 0.0f;
+                    dv[1] = 0.0f;
+                    const simd<sycl::half, 128> a0 = slm_block_load<sycl::half, 128>(O_ST + 0u * 256u);
+                    const simd<sycl::half, 128> a1 = slm_block_load<sycl::half, 128>(O_ST + 2u * 256u);
+                    dv[0] = dpas_f16(dv[0], yhi, a0);
+                    dv[1] = dpas_f16(dv[1], yhi, a1);
+                    dv[0] = dpas_f16(dv[0], ylo, a0);
+                    dv[1] = dpas_f16(dv[1], ylo, a1);
+                    const simd<sycl::half, 128> l0 = slm_block_load<sycl::half, 128>(O_STL + 0u * 256u);
+                    const simd<sycl::half, 128> l1 = slm_block_load<sycl::half, 128>(O_STL + 2u * 256u);
+                    dv[0] = dpas_f16(dv[0], yhi, l0);
+                    dv[1] = dpas_f16(dv[1], yhi, l1);
+                }
+                slm_block_store<float, 128>(O_SD + col_off + 0u * 512u, dv[0]);
+                slm_block_store<float, 128>(O_SD + col_off + 1u * 512u, dv[1]);
 #pragma unroll
-                    for (int m = 0; m < 4; ++m) {
-                        dv[m] = 0.0f;
-                        a[m] = slm_block_load<sycl::half, 128>(O_ST + (uint32_t) (m * 2) * 256u);
-                    }
+                for (int i = 0; i < 4; ++i) st[i] *= el;
+            } else if (r_q == 1) {
 #pragma unroll
-                    for (int m = 0; m < 4; ++m) dv[m] = dpas_f16(dv[m], yhi, a[m]);
-#pragma unroll
-                    for (int m = 0; m < 4; ++m) dv[m] = dpas_f16(dv[m], ylo, a[m]);
-#pragma unroll
-                    for (int m = 0; m < 4; ++m)
-                        a[m] = slm_block_load<sycl::half, 128>(O_STL + (uint32_t) (m * 2) * 256u);
-#pragma unroll
-                    for (int m = 0; m < 4; ++m) dv[m] = dpas_f16(dv[m], yhi, a[m]);
+                for (int m = 0; m < 2; ++m) {
+                    const simd<float, 128> x0 = slm_block_load<float, 128>(O_SX3 + col_half_off + (uint32_t) m * 512u);
+                    const simd<float, 128> x2 = slm_block_load<float, 128>(O_SX1 + col_off + (uint32_t) m * 512u);
+                    const simd<float, 128> x3 = slm_block_load<float, 128>(O_SX2 + col_off + (uint32_t) m * 512u);
+                    xv[m] = x0 + ((xv[m] + x2) + x3);
                 }
 #pragma unroll
-                for (int m = 0; m < 4; ++m) slm_block_store<float, 128>(O_SD + col_off + (uint32_t) m * 512u, dv[m]);
+                for (int m = 0; m < 2; ++m) {
+                    simd<float, 16> vrow[8];
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const int tok = m * 8 + u;
+                        const int64_t gtok = (tb + tok < T) ? (tb + tok) : (T - 1);
+                        vrow[u] = block_load<float, 16>(h + (size_t) gtok * C + (size_t) (2 * HK * S + vh * S + c0),
+                                                        esimd::properties{esimd::alignment<64>});
+                    }
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const int tok = m * 8 + u;
+                        simd<float, 16> vv(0.0f);
+                        vv.merge(vrow[u], simd_mask<16>(tok < n ? 1 : 0));
+                        const simd<float, 16> xr = xv[m].template select<16, 1>(u * 16);
+                        xv[m].template select<16, 1>(u * 16) =
+                            simd<float, 16>(bv[tok]) * (vv - simd<float, 16>(ev[tok]) * xr);
+                    }
+                }
+                simd<sycl::half, 256> yhi, ylo;
+                pack_vnni_hi_lo(xv[0], xv[1], yhi, ylo);
+                {
+                    dv[2] = 0.0f;
+                    dv[3] = 0.0f;
+                    const simd<sycl::half, 128> a2 = slm_block_load<sycl::half, 128>(O_ST + 4u * 256u);
+                    const simd<sycl::half, 128> a3 = slm_block_load<sycl::half, 128>(O_ST + 6u * 256u);
+                    dv[2] = dpas_f16(dv[2], yhi, a2);
+                    dv[3] = dpas_f16(dv[3], yhi, a3);
+                    dv[2] = dpas_f16(dv[2], ylo, a2);
+                    dv[3] = dpas_f16(dv[3], ylo, a3);
+                    const simd<sycl::half, 128> l2 = slm_block_load<sycl::half, 128>(O_STL + 4u * 256u);
+                    const simd<sycl::half, 128> l3 = slm_block_load<sycl::half, 128>(O_STL + 6u * 256u);
+                    dv[2] = dpas_f16(dv[2], yhi, l2);
+                    dv[3] = dpas_f16(dv[3], yhi, l3);
+                }
+                slm_block_store<float, 128>(O_SD + col_off + 2u * 512u, dv[2]);
+                slm_block_store<float, 128>(O_SD + col_off + 3u * 512u, dv[3]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) st[i] *= el;
             } else if (r_q == 3) {
 #pragma unroll
                 for (int m = 2; m < 4; ++m) {
@@ -1560,8 +1612,6 @@ struct GdnChunkScan4Esimd {
                 slm_block_store<float, 128>(O_SX0 + col_off + 1u * 512u, qsv[1]);
                 slm_block_store<float, 128>(O_SX0 + col_off + 2u * 512u, qsv[2]);
                 slm_block_store<float, 128>(O_SX0 + col_off + 3u * 512u, qsv[3]);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) st[i] *= el;
             } else if (r_q == 1) {
                 ov_mine = qsv[1];
                 slm_block_store<float, 128>(O_SX0 + col_off + 0u * 512u, qsv[0]);
