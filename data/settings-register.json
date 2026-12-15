@@ -1330,7 +1330,7 @@
   },
   "IQR_GEMV_KW": {
    "reads": [
-    "src/kernels/xe/iqr.cpp:3194"
+    "src/kernels/xe/iqr.cpp:3199"
    ]
   },
   "IQR_XMX_SMALL_KW": {

@@ -965,7 +965,7 @@ struct IqrGemvMadKernel {
             }
 
             constexpr bool kSingleBuf = (SG == 16 || B >= 5);
-            RawUnit<B, true> cur[kVlanesPerLane];
+            [[maybe_unused]] RawUnit<B, true> cur[kVlanesPerLane];
             [[maybe_unused]] RawUnit<B, true> nxt[kVlanesPerLane];
             if constexpr (!kSingleBuf) {
 #pragma unroll
@@ -978,7 +978,7 @@ struct IqrGemvMadKernel {
             }
 
             for (uint32_t kb = static_cast<uint32_t>(wave); kb < c_use.nkb; kb += static_cast<uint32_t>(KW)) {
-                if constexpr (kSingleBuf) {
+                if constexpr (kSingleBuf && !(SG == 16 && MT == 1)) {
                     // Single-buffered for 128-GRF SG=16 and wider B>=5 units (saves 11-15 regs -> drops B=5 below 64
                     // regs for 2x SM occupancy on SM80+/89 and eliminates 40-GRF spills on Intel Xe).
 #pragma unroll
@@ -986,12 +986,14 @@ struct IqrGemvMadKernel {
                         const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
                         cur[vl] = fetch_unit<B, true>(c_use.w_u32, c_use.nkb, c_use.run_tiles, rt, kb, vlane, true);
                     }
-                } else if (kb + static_cast<uint32_t>(KW) < c_use.nkb) {
+                } else if constexpr (!kSingleBuf) {
+                    if (kb + static_cast<uint32_t>(KW) < c_use.nkb) {
 #pragma unroll
-                    for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                        const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                        nxt[vl] = fetch_unit<B, true>(c_use.w_u32, c_use.nkb, c_use.run_tiles, rt,
-                                                      kb + static_cast<uint32_t>(KW), vlane, true);
+                        for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                            const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                            nxt[vl] = fetch_unit<B, true>(c_use.w_u32, c_use.nkb, c_use.run_tiles, rt,
+                                                          kb + static_cast<uint32_t>(KW), vlane, true);
+                        }
                     }
                 }
 
@@ -1019,46 +1021,49 @@ struct IqrGemvMadKernel {
                 for (int m = 0; m < MT; ++m) sc_m[m] = cf_val * as[m];
 
                 if constexpr (SG == 16 && MT == 1) {
-                    // Fuse vl=0 and vl=1 integer dots before scaling/FMA: halves select_from_group shuffles,
-                    // int->float conversions, and FMAs on SG=16 M=1 decode (e.g. mix-s B=5 Bf16Group128).
+                    // Fetch one vlane at a time and decode one column e at a time (e outer, q inner) into d_acc[16]:
+                    // cuts live registers by ~42 (cur[2]->cur_vl + cw[4][NW]/mw[4][NW]->cw_e/mw_e) to eliminate
+                    // 128-GRF spills on Intel Xe2 while halving select_from_group + FMA per kb.
                     int d_acc[16];
 #pragma unroll
                     for (int vl = 0; vl < kVlanesPerLane; ++vl) {
                         const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                        uint32_t cw[4][RawUnit<B, true>::NW];
-                        uint32_t mw[4][RawUnit<B, true>::NW];
-                        build_trellis_columns<B>(cur[vl], cw);
-                        build_trellis_mids<B>(cw, mw);
+                        const RawUnit<B, true> cur_vl =
+                            fetch_unit<B, true>(c_use.w_u32, c_use.nkb, c_use.run_tiles, rt, kb, vlane, true);
 
                         const size_t xoff = static_cast<size_t>(m0) * static_cast<size_t>(c_use.K) +
                                             static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
                         const uint32_t xv = *reinterpret_cast<const uint32_t*>(xq + xoff);
                         const int xsum = xe::dp4a(static_cast<int>(xv), 0x7E7E7E7E, 0);
-                        uint32_t xs_rep[4];
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) xs_rep[e] = splat_byte(xv, static_cast<uint32_t>(e));
+                        for (int r = 0; r < 16; ++r) d_acc[r] = (vl == 0) ? -xsum : (d_acc[r] - xsum);
 
+                        auto run_col = [&](auto e_tag) {
+                            constexpr int E = decltype(e_tag)::value;
+                            uint32_t cw_e[RawUnit<B, true>::NW];
+                            uint32_t mw_e[RawUnit<B, true>::NW];
+                            build_trellis_col_and_mids_1<B, E>(cur_vl, cw_e, mw_e);
+                            const int xr = static_cast<int>(splat_byte(xv, static_cast<uint32_t>(E)));
 #pragma unroll
-                        for (int q = 0; q < 16; ++q) {
-                            const int r_loc = 15 - q;
-                            int d = (vl == 0) ? -xsum : (d_acc[r_loc] - xsum);
-#pragma unroll
-                            for (int e = 0; e < 4; ++e) {
+                            for (int q = 0; q < 16; ++q) {
+                                const int r_loc = 15 - q;
                                 const uint32_t h =
-                                    mad_hash_t<M24>(trellis_state_fast<B>(cw, mw, q, e, st_mask), a24, mb);
-                                d = xe::dp4a(static_cast<int>(h), static_cast<int>(xs_rep[e]), d);
+                                    mad_hash_t<M24>(trellis_state_fast_1<B>(cw_e, mw_e, q, st_mask), a24, mb);
+                                d_acc[r_loc] = xe::dp4a(static_cast<int>(h), xr, d_acc[r_loc]);
                             }
-                            if (vl == 0) {
-                                d_acc[r_loc] = d;
-                            } else {
-                                const float scale_q =
-                                    (SC == static_cast<int>(ScaleKind::RowF32))
-                                        ? sc_m[0]
-                                        : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
-                                acc[r_loc][0] = sycl::fma(static_cast<float>(d), scale_q, acc[r_loc][0]);
-                            }
-                        }
-                        if constexpr (!kSingleBuf) cur[vl] = nxt[vl];
+                        };
+                        run_col(std::integral_constant<int, 0>{});
+                        run_col(std::integral_constant<int, 1>{});
+                        run_col(std::integral_constant<int, 2>{});
+                        run_col(std::integral_constant<int, 3>{});
+                    }
+#pragma unroll
+                    for (int r_loc = 0; r_loc < 16; ++r_loc) {
+                        const float scale_q =
+                            (SC == static_cast<int>(ScaleKind::RowF32))
+                                ? sc_m[0]
+                                : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
+                        acc[r_loc][0] = sycl::fma(static_cast<float>(d_acc[r_loc]), scale_q, acc[r_loc][0]);
                     }
                 } else {
 #pragma unroll

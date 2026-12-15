@@ -400,6 +400,48 @@ inline void build_trellis_mids(const uint32_t (&cw)[4][RawUnit<B, true>::NW],
     }
 }
 
+/// Single-column trellis extraction (`e` in 0..3): builds `cw[0..NW-1]` and `mw[0..NW-1]` for one column at a time,
+/// cutting live column/mid state by 4x (e.g. 32 -> 8 registers at B=5) when iterating `e` outer, `q` inner.
+template<int B, int E>
+inline void build_trellis_col_and_mids_1(const RawUnit<B, true>& r, uint32_t (&cw)[RawUnit<B, true>::NW],
+                                         uint32_t (&mw)[RawUnit<B, true>::NW]) noexcept {
+    constexpr int CB = 16 * B;
+    constexpr int ND = 2 * B;
+    constexpr int NW = RawUnit<B, true>::NW;
+    constexpr int pbit = (E * CB) & 31;
+    constexpr int oe = E * CB + CB;
+#pragma unroll
+    for (int i = 0; i < NW; ++i) {
+        const int a = E * CB + 32 * i;
+        const int q = a >> 5;
+        const int s = a & 31;
+        if (a + 32 <= oe) {
+            cw[i] = (s == 0) ? r.d[q] : funnel_shr(r.d[q + 1], r.d[q], static_cast<unsigned>(s));
+        } else if (a >= oe) {
+            const int sh = pbit + (a - oe);
+            cw[i] = sh < 32 ? (r.p[E] >> static_cast<unsigned>(sh)) : 0u;
+        } else {
+            const int n0 = oe - a;
+            const uint32_t lo = extract_bits<ND>(r.d, a, n0);
+            cw[i] = lo | ((r.p[E] >> static_cast<unsigned>(pbit)) << static_cast<unsigned>(n0));
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < NW; ++i) {
+        mw[i] = (i + 1 < NW) ? funnel_shr(cw[i + 1], cw[i], 16u) : 0u;
+    }
+}
+
+template<int B>
+inline uint32_t trellis_state_fast_1(const uint32_t (&cw)[RawUnit<B, true>::NW],
+                                     const uint32_t (&mw)[RawUnit<B, true>::NW], int q, uint32_t st_mask) noexcept {
+    const int o = q * B;
+    const int i = o >> 5;
+    const int s = o & 31;
+    if (s + 16 <= 32) return (cw[i] >> static_cast<unsigned>(s)) & st_mask;
+    return (mw[i] >> static_cast<unsigned>(s - 16)) & st_mask;
+}
+
 /// Fast row `q` (0..15, bottom-up) state extraction using precomputed `mw` and precomputed `st_mask = (1u << L) - 1u`.
 template<int B>
 inline uint32_t trellis_state_fast(const uint32_t (&cw)[4][RawUnit<B, true>::NW],
