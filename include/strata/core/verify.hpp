@@ -680,11 +680,13 @@ private:
     bool recording_res_ = false;
     bool use_tw_ = false;
     bool qsa_below_bound_ = false;
+    bool qsa_slm_bound_ = false;
     strata::gpu::Graph* exec_res_[strata::kernels::kWindowMaxT + 1] = {};
-    int8_t exec_tw_[strata::kernels::kWindowMaxT + 1] = {};       ///< -1 none, 0 full QSA, 1 twindex, 2 below exact bound
-    int8_t exec_res_tw_[strata::kernels::kWindowMaxT + 1] = {};   ///< -1 none, 0 full QSA, 1 twindex, 2 below exact bound
+    int8_t exec_tw_[strata::kernels::kWindowMaxT + 1] = {};       ///< -1 none, 0 full QSA, 1 twindex, 2 below exact bound, 3 SLM <=4096 blocks
+    int8_t exec_res_tw_[strata::kernels::kWindowMaxT + 1] = {};   ///< -1 none, 0 full QSA, 1 twindex, 2 below exact bound, 3 SLM <=4096 blocks
     bool all_resident() const;
     bool stage_qsa_below_bound(int64_t max_n_kv, bool want_tw) const;
+    bool stage_qsa_slm_bound(int64_t max_n_kv, bool want_tw, bool want_below) const;
     bool batch_qsa_below_bound(const int* rows, int S, const int64_t* pos) const;
     bool capture_res(int T, std::string& err);
     bool prepare_twindex_graph(int T, int64_t pos0, bool res, std::string& err);
@@ -836,6 +838,7 @@ private:
         int M = 0;
         bool use_tw = false;
         bool below = false;
+        bool slm = false;
         int16_t parent[strata::kernels::kWindowMaxT] = {};
         strata::gpu::Graph* g = nullptr;
     };

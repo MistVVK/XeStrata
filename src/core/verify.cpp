@@ -865,6 +865,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     std::fill_n(exec_res_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
     use_tw_ = false;
     qsa_below_bound_ = false;
+    qsa_slm_bound_ = false;
     for (int l : tap_req_) {
         const int l_exec = tap_next_attn_mix_ ? (l + 1) : l;
         if (l >= 0 && l < g.n_layers - 1 && l_exec >= lb_ && l_exec < le_ && l_exec < g.n_layers) {
@@ -2256,19 +2257,22 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         const bool has_idx_q8 = idx_q8_on && st.idx_pooled_q8 != nullptr &&
                                                 st.idx_pooled_q8_s != nullptr && st.idx_dead_q8 != nullptr &&
                                                 st.idx_dead_q8_s != nullptr;
+                        const int64_t qsa_ab = qsa_slm_bound_ ? std::min<int64_t>(max_blocks_, 4096) : -1;
                         if (qsa_rows && n > 1 && has_idx_q8)
                             qsa_block_scores_rows_q8(st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8,
-                                                     st.idx_dead_q8_s, q_win, st_win, n, max_blocks_, s, sc_win, cs);
+                                                     st.idx_dead_q8_s, q_win, st_win, n, max_blocks_, s, sc_win, cs,
+                                                     qsa_ab);
                         else if (qsa_rows && n > 1)
                             qsa_block_scores_rows(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win,
                                                   cs);
                         else if (has_idx_q8)
                             qsa_block_scores_q8(st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s,
-                                                q_win, st_win, n, max_blocks_, s, sc_win, cs);
+                                                q_win, st_win, n, max_blocks_, s, sc_win, cs, qsa_ab);
                         else
-                            qsa_block_scores(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win, cs);
+                            qsa_block_scores(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win, cs,
+                                             qsa_ab);
                         qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + (size_t) tb * kStepCount, n,
-                                       max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, cs);
+                                       max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, cs, qsa_ab);
                     }
                 }
                 stamp(l, 11, grp);
@@ -3282,7 +3286,7 @@ bool Verifier::capture(int T, std::string& err) {
                                      "--vram-reserve-mib or --vram-reserve-later-mib keeps them)\n", T, freed_sizes);
             if (win_.segmented()) segs_[T].push_back(last);
             else exec_[T] = last;
-            exec_tw_[T] = use_tw_ ? int8_t{1} : (qsa_below_bound_ ? int8_t{2} : int8_t{0});
+            exec_tw_[T] = use_tw_ ? int8_t{1} : (qsa_below_bound_ ? int8_t{2} : (qsa_slm_bound_ ? int8_t{3} : int8_t{0}));
             if (strata::env_get("VERIFY_NODES") != nullptr)   // what the window graph holds (SYCL names no kernels)
                 std::fprintf(stderr, "xestrata verify: the %d-token window graph has %zu nodes\n", T,
                              strata::gpu::graph_nodes(win_.segmented() ? segs_[T].back() : exec_[T]));
@@ -3344,7 +3348,7 @@ bool Verifier::capture_res(int T, std::string& err) {
                 std::fprintf(stderr, "xestrata verify: no VRAM for the %d-token resident window graph: freed the graphs "
                                      "of %d other window sizes\n", T, freed_sizes);
             }
-            exec_res_tw_[T] = use_tw_ ? int8_t{1} : (qsa_below_bound_ ? int8_t{2} : int8_t{0});
+            exec_res_tw_[T] = use_tw_ ? int8_t{1} : (qsa_below_bound_ ? int8_t{2} : (qsa_slm_bound_ ? int8_t{3} : int8_t{0}));
             const bool synced = strata::gpu::stream_sync(cs_);
             std::fprintf(stderr, "xestrata verify: captured the %d-token window with every expert resident (sync %s)\n", T,
                          synced ? "ok" : strata::gpu::last_error());
@@ -3434,15 +3438,25 @@ bool Verifier::batch_qsa_below_bound(const int* rows, int S, const int64_t* pos)
     return has_qsa;
 }
 
+bool Verifier::stage_qsa_slm_bound(int64_t max_n_kv, bool want_tw, bool want_below) const {
+    if (want_tw || want_below || g_ == nullptr || ss_ == nullptr || max_blocks_ <= 4096) return false;
+    const strata::kernels::QsaShapes s = shapes_of(*g_);
+    if (s.idx_block <= 0) return false;
+    const int64_t n_blocks = (max_n_kv / s.idx_block) + 1;
+    return max_n_kv > 0 && n_blocks <= 4096;
+}
+
 bool Verifier::prepare_twindex_graph(int T, int64_t pos0, bool res, std::string& err) {
     const auto& tw = ss_->twindex;
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const bool has_tw = tw != nullptr && tw->ready();
     const bool want_tw = has_tw && tw->should_select(pos0 + T, T, s.idx_top_k);
     const bool want_below = stage_qsa_below_bound(pos0 + T, want_tw);
+    const bool want_slm = stage_qsa_slm_bound(pos0 + T, want_tw, want_below);
     use_tw_ = want_tw;
     qsa_below_bound_ = want_below;
-    const int8_t target = want_tw ? int8_t{1} : (want_below ? int8_t{2} : int8_t{0});
+    qsa_slm_bound_ = want_slm;
+    const int8_t target = want_tw ? int8_t{1} : (want_below ? int8_t{2} : (want_slm ? int8_t{3} : int8_t{0}));
     if (res) {
         if (exec_res_[T] != nullptr && exec_res_tw_[T] != target) {
             if (!wait_commit(err)) return false;
@@ -3705,6 +3719,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const bool want_tw = tw != nullptr && tw->ready() && tw->should_select(pos0 + T, T, shapes_of(g).idx_top_k);
         use_tw_ = want_tw;
         qsa_below_bound_ = stage_qsa_below_bound(pos0 + T, want_tw);
+        qsa_slm_bound_ = stage_qsa_slm_bound(pos0 + T, want_tw, qsa_below_bound_);
     }
     captured_last_ = !run_eager && (res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty());
     const bool need_commit_cap = !run_eager && (commit_exec_ == nullptr || (defer_ok() && commit_def_exec_ == nullptr));
@@ -4047,19 +4062,22 @@ bool Verifier::prepare_tree_graphs(int cap, int64_t pos0, std::string& err) {
     const bool prev_res_rec = recording_res_;
     const bool prev_tw = use_tw_;
     const bool prev_below = qsa_below_bound_;
+    const bool prev_slm = qsa_slm_bound_;
     use_tw_ = tw != nullptr && tw->ready() && tw->should_select(pos0 + cap, cap, s.idx_top_k);
     qsa_below_bound_ = stage_qsa_below_bound(pos0 + cap, use_tw_);
+    qsa_slm_bound_ = stage_qsa_slm_bound(pos0 + cap, use_tw_, qsa_below_bound_);
     recording_res_ = true;
     struct TreeGuard {
         Verifier& v;
-        bool prev_res, prev_tw, prev_below;
+        bool prev_res, prev_tw, prev_below, prev_slm;
         ~TreeGuard() {
             v.tree_cur_ = nullptr;
             v.recording_res_ = prev_res;
             v.use_tw_ = prev_tw;
             v.qsa_below_bound_ = prev_below;
+            v.qsa_slm_bound_ = prev_slm;
         }
-    } guard{*this, prev_res_rec, prev_tw, prev_below};
+    } guard{*this, prev_res_rec, prev_tw, prev_below, prev_slm};
     const int trunk_d = cap - 3;   // trunk_n = cap - 2, branch_len = 2 -> total M = cap
     int32_t dummy_trunk[strata::kernels::kWindowMaxT] = {};
     int32_t dummy_br[2] = {1000, 1001};
@@ -4072,7 +4090,7 @@ bool Verifier::prepare_tree_graphs(int cap, int64_t pos0, std::string& err) {
         size_t free_b = 0, total_b = 0;
         if (strata::gpu::mem_info(&free_b, &total_b) && free_b < min_tree_free) return;
         for (const auto& e : tree_exec_) {
-            if (e.M == cap && e.use_tw == use_tw_ && e.below == qsa_below_bound_ &&
+            if (e.M == cap && e.use_tw == use_tw_ && e.below == qsa_below_bound_ && e.slm == qsa_slm_bound_ &&
                 std::memcmp(e.parent, tr.parent, (size_t) cap * sizeof(int16_t)) == 0) {
                 return;
             }
@@ -4093,6 +4111,7 @@ bool Verifier::prepare_tree_graphs(int cap, int64_t pos0, std::string& err) {
             ent.M = cap;
             ent.use_tw = use_tw_;
             ent.below = qsa_below_bound_;
+            ent.slm = qsa_slm_bound_;
             std::memcpy(ent.parent, tr.parent, (size_t) cap * sizeof(int16_t));
             ent.g = g_new;
             tree_exec_.push_back(ent);
@@ -4259,26 +4278,29 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
     const bool prev_res_rec = recording_res_;
     const bool prev_tw = use_tw_;
     const bool prev_below = qsa_below_bound_;
+    const bool prev_slm = qsa_slm_bound_;
     const auto& tw = ss.twindex;
     use_tw_ = tw != nullptr && tw->ready() && tw->should_select(pos0 + M, M, s.idx_top_k);
     qsa_below_bound_ = stage_qsa_below_bound(pos0 + M, use_tw_);
+    qsa_slm_bound_ = stage_qsa_slm_bound(pos0 + M, use_tw_, qsa_below_bound_);
     recording_res_ = true;
     struct TreeGuard {
         Verifier& v;
-        bool prev_res, prev_tw, prev_below;
+        bool prev_res, prev_tw, prev_below, prev_slm;
         ~TreeGuard() {
             v.tree_cur_ = nullptr;
             v.recording_res_ = prev_res;
             v.use_tw_ = prev_tw;
             v.qsa_below_bound_ = prev_below;
+            v.qsa_slm_bound_ = prev_slm;
         }
-    } guard{*this, prev_res_rec, prev_tw, prev_below};
+    } guard{*this, prev_res_rec, prev_tw, prev_below, prev_slm};
     const bool can_graph = !eager_graph_ && !prof_on_ && !batch_rec_ && !trav_tree && !eager_kv_split_ &&
                            res_graph_ && all_resident();
     strata::gpu::Graph* tree_g = nullptr;
     if (can_graph) {
         for (const auto& e : tree_exec_) {
-            if (e.M == M && e.use_tw == use_tw_ && e.below == qsa_below_bound_ &&
+            if (e.M == M && e.use_tw == use_tw_ && e.below == qsa_below_bound_ && e.slm == qsa_slm_bound_ &&
                 std::memcmp(e.parent, tree.parent, (size_t) M * sizeof(int16_t)) == 0) {
                 tree_g = e.g;
                 break;
@@ -4305,6 +4327,7 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
                         ent.M = M;
                         ent.use_tw = use_tw_;
                         ent.below = qsa_below_bound_;
+                        ent.slm = qsa_slm_bound_;
                         std::memcpy(ent.parent, tree.parent, (size_t) M * sizeof(int16_t));
                         ent.g = tree_g;
                         tree_exec_.push_back(ent);
@@ -4663,7 +4686,9 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool below_bound
     }
     if (!strata::gpu::begin_capture(cs_)) { err = "verify: begin batch capture failed"; return false; }
     const bool prev_below = qsa_below_bound_;
+    const bool prev_slm = qsa_slm_bound_;
     qsa_below_bound_ = below_bound;
+    qsa_slm_bound_ = false;
     batch_rec_ = true;
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
@@ -4676,6 +4701,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool below_bound
     }
     batch_rec_ = false;
     qsa_below_bound_ = prev_below;
+    qsa_slm_bound_ = prev_slm;
     row_base_ = 0;
     if (!ok) {
         strata::gpu::abandon_capture(cs_);
@@ -5679,6 +5705,7 @@ bool Verifier::capture_all(std::string& err) {
     if (rt_dump_ || rt_replay_) { err = "XESTRATA_ROUTE_DUMP / XESTRATA_ROUTE_REPLAY: not with pipelined windows"; return false; }
     use_tw_ = ss_->twindex != nullptr && ss_->twindex->ready() && ss_->twindex->force_on();
     qsa_below_bound_ = stage_qsa_below_bound(1, use_tw_);
+    qsa_slm_bound_ = false;
     if (!ensure_batch_scratch(max_t_, err)) return false;
     for (int T = 1; T <= max_t_; ++T)
         if (!capture(T, err)) return false;

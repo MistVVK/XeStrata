@@ -41,6 +41,8 @@ template <int BlockSize, bool Cached = false, bool Bf16Sc = false, bool SmallWg 
 class TopkWideKernel;   // the wide top-k's kernel, asked for its work-group size (topk_wide_fits)
 template <int BlockSize, int MaxBlocks, bool Bf16Sc = false>
 class TopkSlmKernel;    // 1-read SLM-cached exact top-k (zero register-array spill)
+template <int BlockSize, int MaxBlocks>
+class TopkSlmSg16Kernel;   // 1-read SG=16 SLM-cached exact top-k for Intel Xe/Xe2 decode <= 16K
 template <int BlockSize, bool Bf16Sc = false>
 class TopkSampleKernel;   // 1-read sampled exact top-k for long contexts
 
@@ -462,6 +464,162 @@ sycl::event launch_topk_slm(sycl::queue& q, const std::conditional_t<Bf16Sc, uin
                     for (int c = 0; c < my_sel; ++c) dst[c] = int32_t(b * BlockSize + c);
                     run_eq += sycl::group_broadcast(sg, pe, WARP - 1);
                     run_sel += sycl::group_broadcast(sg, ps, WARP - 1);
+                }
+            });
+    });
+}
+
+// Native SG=16 1-read SLM-cached exact top-k for Intel Xe/Xe2 decode up to MaxBlocks blocks (16K cells at R=4):
+// runs 16 sub-groups of 16 lanes (256 threads), tracks min/max keys during coalesced load to skip redundant top
+// radix passes, and avoids emulated SIMD-32 shuffles and 3-kernel sampling launches at 4K-16K contexts.
+template <int BlockSize, int MaxBlocks>
+sycl::event launch_topk_slm_sg16(sycl::queue& q, const float* scores, const int32_t* steps, int64_t nq,
+                                 int64_t max_blocks, int64_t cap, int32_t* ids) {
+    constexpr int kSg = 16;
+    constexpr int kT = 256;
+    constexpr int kWarps = kT / kSg;       // 16
+    constexpr int kHistBanks = 8;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> s_keys(sycl::range<1>(MaxBlocks), h);
+        sycl::local_accessor<int, 2> hist(sycl::range<2>(kHistBanks, 256), h);
+        sycl::local_accessor<int, 1> s_gt(sycl::range<1>(kWarps), h);
+        sycl::local_accessor<int, 1> s_eq(sycl::range<1>(kWarps), h);
+        sycl::local_accessor<int, 1> s_sg(sycl::range<1>(kWarps), h);
+        sycl::local_accessor<int, 1> s_digit_above(sycl::range<1>(2), h);
+        h.parallel_for<TopkSlmSg16Kernel<BlockSize, MaxBlocks>>(
+            sycl::nd_range<1>(size_t(nq) * kT, kT),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kT), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(kSg))]] {
+                if constexpr (STRATA_DEVICE_NOT_INTEL) {
+                    (void) it;
+                } else {
+                    const auto grp = it.get_group();
+                    const sycl::sub_group sg = it.get_sub_group();
+                    const int64_t qi = int64_t(it.get_group(0));
+                    const int32_t* st = steps + qi * kStepCount;
+                    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+                    int32_t* out = ids + qi * cap;
+                    const int t = int(it.get_local_id(0));
+                    const int lane = int(sg.get_local_linear_id());
+                    const int warp = int(sg.get_group_linear_id());
+                    if (n_kv <= width) {
+                        for (int64_t j = t; j < n_kv; j += kT) out[j] = int32_t(j);
+                        return;
+                    }
+                    const float* sc = scores + qi * max_blocks;
+                    const int64_t nb = (n_bid + 1 <= MaxBlocks) ? (n_bid + 1) : MaxBlocks;
+                    auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_kv - n_bid * BlockSize); };
+                    uint32_t my_min = 0xFFFFFFFFu;
+                    uint32_t my_max = 0u;
+                    for (int64_t b = t; b < nb; b += kT) {
+                        const uint32_t k = order_key(sc[b]);
+                        s_keys[b] = k;
+                        if (weight(b) > 0) {
+                            if (k < my_min) my_min = k;
+                            if (k > my_max) my_max = k;
+                        }
+                    }
+                    const uint32_t min_k = sycl::reduce_over_group(grp, my_min, sycl::minimum<uint32_t>());
+                    const uint32_t max_k = sycl::reduce_over_group(grp, my_max, sycl::maximum<uint32_t>());
+                    sycl::group_barrier(grp);
+
+                    const int hbank = warp & (kHistBanks - 1);
+                    uint32_t prefix = 0;
+                    int above = 0;
+                    for (int shift = 24; shift >= 0; shift -= 8) {
+                        if (((min_k ^ max_k) >> shift) == 0u) {
+                            prefix |= (min_k & (0xFFu << shift));
+                            continue;
+                        }
+                        for (int i = t; i < kHistBanks * 256; i += kT) hist[i >> 8][i & 255] = 0;
+                        sycl::group_barrier(grp);
+                        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+                        for (int64_t b = t; b < nb; b += kT) {
+                            const int w = weight(b);
+                            if (w == 0) continue;
+                            const uint32_t k = s_keys[b];
+                            if ((k & hi_mask) == (prefix & hi_mask))
+                                local_atomic(hist[hbank][(k >> shift) & 255]).fetch_add(w);
+                        }
+                        sycl::group_barrier(grp);
+                        int v = 0;
+                        const int bin = 255 - t;
+#pragma unroll
+                        for (int bk = 0; bk < kHistBanks; ++bk) v += hist[bk][bin];
+                        const int sg_inc = sycl::inclusive_scan_over_group(sg, v, sycl::plus<int>());
+                        if (lane == kSg - 1) s_sg[warp] = sg_inc;
+                        sycl::group_barrier(grp);
+                        if (warp == 0) {
+                            const int sv = s_sg[lane];
+                            s_sg[lane] = sycl::inclusive_scan_over_group(sg, sv, sycl::plus<int>());
+                        }
+                        sycl::group_barrier(grp);
+                        const int incl = sg_inc + (warp > 0 ? s_sg[warp - 1] : 0);
+                        const int excl = incl - v;
+                        if (t < 255) {
+                            if (above + excl < width && above + incl >= width) {
+                                s_digit_above[0] = 255 - t;
+                                s_digit_above[1] = above + excl;
+                            }
+                        } else if (above + excl < width) {
+                            s_digit_above[0] = 0;
+                            s_digit_above[1] = above + excl;
+                        }
+                        sycl::group_barrier(grp);
+                        prefix |= uint32_t(s_digit_above[0]) << shift;
+                        above = s_digit_above[1];
+                        sycl::group_barrier(grp);
+                    }
+
+                    const uint32_t thr = prefix;
+                    const int eq_budget = int(width - above);
+                    const int64_t per = (nb + kT - 1) / kT;
+                    const int64_t w0 = int64_t(warp) * kSg * per;
+                    int gt = 0, eq = 0;
+                    for (int64_t i = 0; i < per; ++i) {
+                        const int64_t b = w0 + i * kSg + lane;
+                        if (b >= nb) break;
+                        const int w = weight(b);
+                        if (!w) continue;
+                        const uint32_t k = s_keys[b];
+                        if (k > thr) gt += w;
+                        else if (k == thr) eq += w;
+                    }
+                    gt = sycl::reduce_over_group(sg, gt, sycl::plus<int>());
+                    eq = sycl::reduce_over_group(sg, eq, sycl::plus<int>());
+                    if (lane == 0) {
+                        s_gt[warp] = gt;
+                        s_eq[warp] = eq;
+                    }
+                    sycl::group_barrier(grp);
+                    if (t == 0) {
+                        int eb = 0, sb = 0;
+                        for (int w2 = 0; w2 < kWarps; ++w2) {
+                            const int g2 = s_gt[w2], e2 = s_eq[w2];
+                            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+                            s_gt[w2] = sb;
+                            s_eq[w2] = eb;
+                            sb += g2 + take;
+                            eb += e2;
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                    int run_sel = s_gt[warp], run_eq = s_eq[warp];
+                    for (int64_t i = 0; i < per && w0 + i * kSg < nb; ++i) {
+                        const int64_t b = w0 + i * kSg + lane;
+                        const int w = b < nb ? weight(b) : 0;
+                        const uint32_t k = w ? s_keys[b] : 0u;
+                        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+                        if (!sycl::any_of_group(sg, (my_gt | my_eq) != 0)) continue;
+                        const int pe = sycl::inclusive_scan_over_group(sg, my_eq, sycl::plus<int>());
+                        const int left = eq_budget - (run_eq + pe - my_eq);
+                        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+                        const int my_sel = my_gt + take;
+                        const int ps = sycl::inclusive_scan_over_group(sg, my_sel, sycl::plus<int>());
+                        int32_t* dst = out + run_sel + ps - my_sel;
+                        for (int c = 0; c < my_sel; ++c) dst[c] = int32_t(b * BlockSize + c);
+                        run_eq += sycl::group_broadcast(sg, pe, kSg - 1);
+                        run_sel += sycl::group_broadcast(sg, ps, kSg - 1);
+                    }
                 }
             });
     });
@@ -2130,16 +2288,19 @@ struct BlockScoresRowsQ8Kernel {
 
 void qsa_block_scores_rows_q8(const int8_t* pooled_q8, const float* pooled_s, const int8_t* dead_q8,
                               const float* dead_s, const float* q_idx, const int32_t* steps, int64_t nq,
-                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                              int64_t active_blocks) {
     if (nq <= 0) return;
     if (nq == 1 || nq > kQsaRowsMax) {
-        qsa_block_scores_q8(pooled_q8, pooled_s, dead_q8, dead_s, q_idx, steps, nq, max_blocks, s, scores, stream);
+        qsa_block_scores_q8(pooled_q8, pooled_s, dead_q8, dead_s, q_idx, steps, nq, max_blocks, s, scores, stream,
+                            active_blocks);
         return;
     }
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R)
         throw core::DeviceError("qsa_block_scores_rows_q8: unsupported indexer geometry");
     constexpr int64_t kBlocksPerWg = 128;
-    const size_t gx = size_t((max_blocks + kBlocksPerWg - 1) / kBlocksPerWg);
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    const size_t gx = size_t((reach + kBlocksPerWg - 1) / kBlocksPerWg);
     const bool aligned16 =
         ((reinterpret_cast<uintptr_t>(pooled_q8) | reinterpret_cast<uintptr_t>(dead_q8)) & 15u) == 0u;
     auto& queue = queue_for(stream);
@@ -3131,8 +3292,32 @@ static bool topk_sample_fits(sycl::queue& q) {
     return fits.emplace(dev, ok).first->second;
 }
 
+template <int BlockSize, int MaxBlocks>
+static bool topk_slm_sg16_fits(sycl::queue& q) {
+    static std::mutex mu;
+    static std::unordered_map<sycl::device, bool> fits;
+    const sycl::device dev = q.get_device();
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = fits.find(dev); it != fits.end()) return it->second;
+    constexpr size_t slm_bytes = static_cast<size_t>(MaxBlocks) * sizeof(uint32_t) +
+                                 (static_cast<size_t>(8u) * 256u + 50u) * sizeof(int);
+    bool ok = xe::max_work_group(q) >= 256 && xe::has_sub_group(dev, 16) &&
+              dev.get_info<sycl::info::device::local_mem_size>() >= slm_bytes;
+    if (ok) {
+        try {
+            const auto id = sycl::get_kernel_id<TopkSlmSg16Kernel<BlockSize, MaxBlocks>>();
+            const auto bundle = sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {dev}, {id});
+            ok = bundle.get_kernel(id).template get_info<sycl::info::kernel_device_specific::work_group_size>(dev) >=
+                 256;
+        } catch (const sycl::exception&) {
+            ok = false;
+        }
+    }
+    return fits.emplace(dev, ok).first->second;
+}
+
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream) {
+                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // STRATA_TOPK_OLD=1: the kernel with one shared histogram, which a device whose wide kernel takes no TK_T-item
     // work-group (topk_wide_fits) runs as well; the same ids
     static const bool old = strata::env_get("TOPK_OLD") != nullptr;
@@ -3152,6 +3337,18 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
             const auto e = s.idx_block == 1 ? launch_topk_split<1>(q, scores, steps, nq, max_blocks, cap, ids, ws)
                                             : launch_topk_split<R>(q, scores, steps, nq, max_blocks, cap, ids, ws);
             finish(stream, e, "qsa_block_topk split");
+            return;
+        }
+    }
+    if (!old && s.idx_block == R && active_blocks > 0 && active_blocks <= TK_SLM_CAP_SM) {
+        if (topk_slm_sg16_fits<R, TK_SLM_CAP_SM>(q)) {
+            finish(stream, launch_topk_slm_sg16<R, TK_SLM_CAP_SM>(q, scores, steps, nq, max_blocks, cap, ids),
+                   "qsa_block_topk slm4k_sg16");
+            return;
+        }
+        if (topk_slm_fits<R, TK_SLM_CAP_SM>(q)) {
+            finish(stream, launch_topk_slm<R, TK_SLM_CAP_SM>(q, scores, steps, nq, max_blocks, cap, ids),
+                   "qsa_block_topk slm4k");
             return;
         }
     }

@@ -82,7 +82,8 @@ void qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
 /// Bit-exact with `qsa_block_scores_q8` for every row; skips writes when the last row selects every cell.
 void qsa_block_scores_rows_q8(const int8_t* pooled_q8, const float* pooled_s, const int8_t* dead_q8,
                               const float* dead_s, const float* q_idx, const int32_t* steps, int64_t nq,
-                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                              int64_t active_blocks = -1);
 /// The same with each row's own indexer keys (a batch window: a slot's pooled blocks and dead key; upstream
 /// 7a9245b6c).  `rows.n` must be nq; every row's keys are read for its own blocks only.
 struct QsaScoreRows {
@@ -114,7 +115,7 @@ void qsa_select_prefill_with_current(const float* pooled, const float* dead, con
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream);
+                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks = -1);
 /// Select complete blocks up to the token budget, plus all causal cells in the query's current block.
 /// The latter includes a just-completed block even when it was not in the ranked set. Updates each step's width;
 /// ids need a capacity of at least idx_top_k + idx_block cells per query.
