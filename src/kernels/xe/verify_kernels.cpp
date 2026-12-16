@@ -654,115 +654,190 @@ inline void gdn_hq_warp0_store(const sycl::sub_group& sg, int lane, const SlmBuf
 // doubles hardware wave occupancy (1024 -> 2048 waves on 256-XVE Intel Xe2) and halves per-thread state registers
 // (32 -> 16 FP32 regs) for the hot V(1) decode path without touching multi-token or CUDA/ROCm paths.
 template <bool BF16_STATE>
+struct GdnStepSplitT1Sg16Kernel {
+    static constexpr int kRg = 8;
+    static constexpr int kRpg = S / kRg;   // 16 rows/thread
+    const float* state;
+    float* state_wb;
+    const float* hbuf;
+    const float* gate;
+    const float* beta;
+    float* y;
+    int h_k;
+    int h_v;
+    const int32_t* n_keep;
+    int t_out_begin;
+    bool grouped;
+    sycl::local_accessor<sycl::float4, 1> sk;
+    sycl::local_accessor<sycl::float4, 1> sq;
+    sycl::local_accessor<float, 1> sv;
+    sycl::local_accessor<float, 1> redk;
+    sycl::local_accessor<float, 1> redo;
+
+    [[sycl::reqd_work_group_size(GS_COLS * kRg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(16))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+        } else {
+            const int n = n_keep ? *n_keep : 1;
+            if (n <= 0) return;
+            const int grp = (int) it.get_group(0);
+            const int head = grp / (S / GS_COLS), c0 = (grp % (S / GS_COLS)) * GS_COLS;
+            const int tid = (int) it.get_local_id(0), lc = tid % GS_COLS, rg = tid / GS_COLS;
+            const int col = c0 + lc;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
+            const int qk = S * h_k;
+            float* const skf = reinterpret_cast<float*>(&sk[0]);
+            float* const sqf = reinterpret_cast<float*>(&sq[0]);
+            if (tid < S) {
+                skf[tid] = hbuf[(size_t) (qk + qh * S + tid)];
+                sqf[tid] = hbuf[(size_t) (qh * S + tid)];
+            } else if (tid < S + GS_COLS) {
+                const int l = tid - S;
+                sv[l] = hbuf[(size_t) (2 * qk + head * S + c0 + l)];
+            }
+            float s[kRpg];
+            const size_t st_off =
+                ((size_t) (rg * kRpg) * (size_t) h_v + (size_t) head) * (size_t) S + (size_t) col;
+            const size_t row_stride = (size_t) h_v * (size_t) S;
+            if constexpr (BF16_STATE) {
+                const uint16_t* base16 = reinterpret_cast<const uint16_t*>(state) + st_off;
+#pragma unroll
+                for (int r = 0; r < kRpg; ++r) s[r] = gdn_bf16_load(base16, (size_t) r * row_stride);
+            } else {
+                const float* base = state + st_off;
+#pragma unroll
+                for (int r = 0; r < kRpg; ++r) s[r] = base[(size_t) r * row_stride];
+            }
+            sycl::group_barrier(it.get_group());
+            const float g = sycl::exp(gate[head]);
+            const float bt = beta[head];
+            const sycl::float4* kt = &sk[(size_t) (rg * kRpg) / 4];
+            const sycl::float4* qt = &sq[(size_t) (rg * kRpg) / 4];
+            sycl::float4 kk[kRpg / 4];
+#pragma unroll
+            for (int j = 0; j < kRpg / 4; ++j) kk[j] = kt[j];
+            float kv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < kRpg; r += 4) {
+                const sycl::float4 kr = kk[r / 4];
+                kv = sycl::fma(s[r], kr.x(), kv);
+                kv = sycl::fma(s[r + 1], kr.y(), kv);
+                kv = sycl::fma(s[r + 2], kr.z(), kv);
+                kv = sycl::fma(s[r + 3], kr.w(), kv);
+            }
+            redk[rg * GS_COLS + lc] = kv;
+            sycl::group_barrier(it.get_group());
+            const float kv_col =
+                ((redk[lc] + redk[GS_COLS + lc]) + (redk[2 * GS_COLS + lc] + redk[3 * GS_COLS + lc])) +
+                ((redk[4 * GS_COLS + lc] + redk[5 * GS_COLS + lc]) +
+                 (redk[6 * GS_COLS + lc] + redk[7 * GS_COLS + lc]));
+            const float delta = (sv[lc] - g * kv_col) * bt;
+            float o = 0.0f;
+#pragma unroll
+            for (int r = 0; r < kRpg; r += 4) {
+                const sycl::float4 kr = kk[r / 4], qv = qt[r / 4];
+                s[r] = sycl::fma(g, s[r], kr.x() * delta);
+                o = sycl::fma(s[r], qv.x(), o);
+                s[r + 1] = sycl::fma(g, s[r + 1], kr.y() * delta);
+                o = sycl::fma(s[r + 1], qv.y(), o);
+                s[r + 2] = sycl::fma(g, s[r + 2], kr.z() * delta);
+                o = sycl::fma(s[r + 2], qv.z(), o);
+                s[r + 3] = sycl::fma(g, s[r + 3], kr.w() * delta);
+                o = sycl::fma(s[r + 3], qv.w(), o);
+            }
+            redo[rg * GS_COLS + lc] = o;
+            sycl::group_barrier(it.get_group());
+            if (rg == 0 && t_out_begin == 0) {
+                const float o_col =
+                    ((redo[lc] + redo[GS_COLS + lc]) + (redo[2 * GS_COLS + lc] + redo[3 * GS_COLS + lc])) +
+                    ((redo[4 * GS_COLS + lc] + redo[5 * GS_COLS + lc]) +
+                     (redo[6 * GS_COLS + lc] + redo[7 * GS_COLS + lc]));
+                y[(size_t) (head * S + col)] = o_col * sycl::rsqrt((float) S);
+            }
+            if (n_keep != nullptr) {
+                if constexpr (BF16_STATE) {
+                    uint16_t* wb16 = reinterpret_cast<uint16_t*>(state_wb) + st_off;
+#pragma unroll
+                    for (int r = 0; r < kRpg; ++r) gdn_bf16_store(wb16, (size_t) r * row_stride, s[r]);
+                } else {
+                    float* wb = state_wb + st_off;
+#pragma unroll
+                    for (int r = 0; r < kRpg; ++r) wb[(size_t) r * row_stride] = s[r];
+                }
+            }
+        }
+    }
+};
+
+template <bool HQ>
+struct GdnStepSplitNormSg16Kernel {
+    float* y;
+    const float* z;
+    const float* gamma;
+    float eps;
+    int h_v;
+    int T;
+    const int32_t* n_keep;
+    int t_out_begin;
+    bool silu;
+    GdnStepHadQuantV2 hq;
+    float hq_inv_sqrt;
+    sycl::local_accessor<float, 1> wsum;
+    sycl::local_accessor<float, 1> s_hq;
+
+    [[sycl::reqd_work_group_size(S), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(16))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+        } else {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int grp = (int) it.get_group(0), head = grp % h_v, t = grp / h_v + t_out_begin;
+            const int col = (int) it.get_local_id(0);
+            const int n = n_keep ? *n_keep : T;
+            if (t >= n) return;
+            const int value_dim = S * h_v;
+            const int col_global = head * S + col;
+            const size_t at = (size_t) t * value_dim + (size_t) col_global;
+            const float oc = y[at];
+            float sq_part = oc * oc;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) sq_part += strata_shfl_xor(sg, sq_part, o);
+            if ((col & 15) == 0) wsum[col >> 4] = sq_part;
+            sycl::group_barrier(it.get_group());
+            const float ss = ((wsum[0] + wsum[1]) + (wsum[2] + wsum[3])) +
+                             ((wsum[4] + wsum[5]) + (wsum[6] + wsum[7]));
+            const float scale = sycl::rsqrt(ss / (float) S + eps);
+            const float zz = z[at];
+            const float gz = 1.0f / (1.0f + sycl::exp(-zz));
+            const float out = oc * scale * gamma[col] * (silu ? zz * gz : gz);
+            if (!HQ || hq.write_y) y[at] = out;
+            if constexpr (HQ) {
+                s_hq[col] = gdn_hq_pre(out, col_global, hq);
+                sycl::group_barrier(it.get_group());
+                if (col < 16)
+                    gdn_hq_warp0_store_sg<16>(sg, col, s_hq, t - t_out_begin, head, h_v, hq, hq_inv_sqrt);
+            }
+        }
+    }
+};
+
+template <bool BF16_STATE>
 sycl::event gdn_step_split_t1_sg16(sycl::queue& q, float* state, const float* hbuf, int /*C*/, const float* gate,
                                    const float* beta, float* y, int h_k, int h_v, const int32_t* n_keep,
                                    int t_out_begin) {
-    constexpr int kRg = 8;
-    constexpr int kRpg = S / kRg;   // 16 rows/thread
+    using K_t = GdnStepSplitT1Sg16Kernel<BF16_STATE>;
     float* const state_wb = state;
     return q.submit([&](sycl::handler& hd) {
         const bool grouped = gdn_grouped_heads();
         sycl::local_accessor<sycl::float4, 1> sk(sycl::range<1>(S / 4), hd), sq(sycl::range<1>(S / 4), hd);
         sycl::local_accessor<float, 1> sv(sycl::range<1>(GS_COLS), hd),
-            redk(sycl::range<1>((size_t) kRg * (size_t) GS_COLS), hd),
-            redo(sycl::range<1>((size_t) kRg * (size_t) GS_COLS), hd);
+            redk(sycl::range<1>((size_t) K_t::kRg * (size_t) GS_COLS), hd),
+            redo(sycl::range<1>((size_t) K_t::kRg * (size_t) GS_COLS), hd);
         hd.parallel_for(
-            sycl::nd_range<1>((size_t) h_v * (size_t) (S / GS_COLS) * (size_t) GS_COLS * (size_t) kRg,
-                              (size_t) GS_COLS * (size_t) kRg),
-            [=](sycl::nd_item<1> it)
-                [[sycl::reqd_work_group_size(GS_COLS * kRg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(16))]] {
-                    if constexpr (STRATA_DEVICE_NOT_INTEL) {
-                        (void) it;
-                    } else {
-                        const int n = n_keep ? *n_keep : 1;
-                        if (n <= 0) return;
-                        const int grp = (int) it.get_group(0);
-                        const int head = grp / (S / GS_COLS), c0 = (grp % (S / GS_COLS)) * GS_COLS;
-                        const int tid = (int) it.get_local_id(0), lc = tid % GS_COLS, rg = tid / GS_COLS;
-                        const int col = c0 + lc;
-                        const int qh = grouped ? head / (h_v / h_k) : head % h_k;
-                        const int qk = S * h_k;
-                        float* const skf = reinterpret_cast<float*>(&sk[0]);
-                        float* const sqf = reinterpret_cast<float*>(&sq[0]);
-                        if (tid < S) {
-                            skf[tid] = hbuf[(size_t) (qk + qh * S + tid)];
-                            sqf[tid] = hbuf[(size_t) (qh * S + tid)];
-                        } else if (tid < S + GS_COLS) {
-                            const int l = tid - S;
-                            sv[l] = hbuf[(size_t) (2 * qk + head * S + c0 + l)];
-                        }
-                        float s[kRpg];
-                        const size_t st_off =
-                            ((size_t) (rg * kRpg) * (size_t) h_v + (size_t) head) * (size_t) S + (size_t) col;
-                        const size_t row_stride = (size_t) h_v * (size_t) S;
-                        if constexpr (BF16_STATE) {
-                            const uint16_t* base16 = reinterpret_cast<const uint16_t*>(state) + st_off;
-#pragma unroll
-                            for (int r = 0; r < kRpg; ++r) s[r] = gdn_bf16_load(base16, (size_t) r * row_stride);
-                        } else {
-                            const float* base = state + st_off;
-#pragma unroll
-                            for (int r = 0; r < kRpg; ++r) s[r] = base[(size_t) r * row_stride];
-                        }
-                        sycl::group_barrier(it.get_group());
-                        const float g = sycl::exp(gate[head]);
-                        const float bt = beta[head];
-                        const sycl::float4* kt = &sk[(size_t) (rg * kRpg) / 4];
-                        const sycl::float4* qt = &sq[(size_t) (rg * kRpg) / 4];
-                        sycl::float4 kk[kRpg / 4];
-#pragma unroll
-                        for (int j = 0; j < kRpg / 4; ++j) kk[j] = kt[j];
-                        float kv = 0.0f;
-#pragma unroll
-                        for (int r = 0; r < kRpg; r += 4) {
-                            const sycl::float4 kr = kk[r / 4];
-                            kv = sycl::fma(s[r], kr.x(), kv);
-                            kv = sycl::fma(s[r + 1], kr.y(), kv);
-                            kv = sycl::fma(s[r + 2], kr.z(), kv);
-                            kv = sycl::fma(s[r + 3], kr.w(), kv);
-                        }
-                        redk[rg * GS_COLS + lc] = kv;
-                        sycl::group_barrier(it.get_group());
-                        const float kv_col =
-                            ((redk[lc] + redk[GS_COLS + lc]) + (redk[2 * GS_COLS + lc] + redk[3 * GS_COLS + lc])) +
-                            ((redk[4 * GS_COLS + lc] + redk[5 * GS_COLS + lc]) +
-                             (redk[6 * GS_COLS + lc] + redk[7 * GS_COLS + lc]));
-                        const float delta = (sv[lc] - g * kv_col) * bt;
-                        float o = 0.0f;
-#pragma unroll
-                        for (int r = 0; r < kRpg; r += 4) {
-                            const sycl::float4 kr = kk[r / 4], qv = qt[r / 4];
-                            s[r] = sycl::fma(g, s[r], kr.x() * delta);
-                            o = sycl::fma(s[r], qv.x(), o);
-                            s[r + 1] = sycl::fma(g, s[r + 1], kr.y() * delta);
-                            o = sycl::fma(s[r + 1], qv.y(), o);
-                            s[r + 2] = sycl::fma(g, s[r + 2], kr.z() * delta);
-                            o = sycl::fma(s[r + 2], qv.z(), o);
-                            s[r + 3] = sycl::fma(g, s[r + 3], kr.w() * delta);
-                            o = sycl::fma(s[r + 3], qv.w(), o);
-                        }
-                        redo[rg * GS_COLS + lc] = o;
-                        sycl::group_barrier(it.get_group());
-                        if (rg == 0 && t_out_begin == 0) {
-                            const float o_col =
-                                ((redo[lc] + redo[GS_COLS + lc]) + (redo[2 * GS_COLS + lc] + redo[3 * GS_COLS + lc])) +
-                                ((redo[4 * GS_COLS + lc] + redo[5 * GS_COLS + lc]) +
-                                 (redo[6 * GS_COLS + lc] + redo[7 * GS_COLS + lc]));
-                            y[(size_t) (head * S + col)] = o_col * sycl::rsqrt((float) S);
-                        }
-                        if (n_keep != nullptr) {
-                            if constexpr (BF16_STATE) {
-                                uint16_t* wb16 = reinterpret_cast<uint16_t*>(state_wb) + st_off;
-#pragma unroll
-                                for (int r = 0; r < kRpg; ++r) gdn_bf16_store(wb16, (size_t) r * row_stride, s[r]);
-                            } else {
-                                float* wb = state_wb + st_off;
-#pragma unroll
-                                for (int r = 0; r < kRpg; ++r) wb[(size_t) r * row_stride] = s[r];
-                            }
-                        }
-                    }
-                });
+            sycl::nd_range<1>((size_t) h_v * (size_t) (S / GS_COLS) * (size_t) GS_COLS * (size_t) K_t::kRg,
+                              (size_t) GS_COLS * (size_t) K_t::kRg),
+            K_t{state, state_wb, hbuf, gate, beta, y, h_k, h_v, n_keep, t_out_begin, grouped, sk, sq, sv, redk, redo});
     });
 }
 
@@ -966,40 +1041,8 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
                 sycl::local_accessor<float, 1> s_hq(sycl::range<1>(HQ ? S : 1), hd);
                 hd.parallel_for(
                     sycl::nd_range<1>((size_t) h_v * rows * S, S),
-                    [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(S), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(16))]] {
-                        if constexpr (STRATA_DEVICE_NOT_INTEL) {
-                            (void) it;
-                        } else {
-                            const sycl::sub_group sg = it.get_sub_group();
-                            const int grp = (int) it.get_group(0), head = grp % h_v, t = grp / h_v + t_out_begin;
-                            const int col = (int) it.get_local_id(0);
-                            const int n = n_keep ? *n_keep : T;
-                            if (t >= n) return;
-                            const int value_dim = S * h_v;
-                            const int col_global = head * S + col;
-                            const size_t at = (size_t) t * value_dim + (size_t) col_global;
-                            const float oc = y[at];
-                            float sq_part = oc * oc;
-#pragma unroll
-                            for (int o = 8; o > 0; o >>= 1) sq_part += strata_shfl_xor(sg, sq_part, o);
-                            if ((col & 15) == 0) wsum[col >> 4] = sq_part;
-                            sycl::group_barrier(it.get_group());
-                            const float ss = ((wsum[0] + wsum[1]) + (wsum[2] + wsum[3])) +
-                                             ((wsum[4] + wsum[5]) + (wsum[6] + wsum[7]));
-                            const float scale = sycl::rsqrt(ss / (float) S + eps);
-                            const float zz = z[at];
-                            const float gz = 1.0f / (1.0f + sycl::exp(-zz));
-                            const float out = oc * scale * gamma[col] * (silu ? zz * gz : gz);
-                            if (!HQ || hq.write_y) y[at] = out;
-                            if constexpr (HQ) {
-                                s_hq[col] = gdn_hq_pre(out, col_global, hq);
-                                sycl::group_barrier(it.get_group());
-                                if (col < 16)
-                                    gdn_hq_warp0_store_sg<16>(sg, col, s_hq, t - t_out_begin, head, h_v, hq,
-                                                              hq_inv_sqrt);
-                            }
-                        }
-                    });
+                    GdnStepSplitNormSg16Kernel<HQ>{y, z, gamma, eps, h_v, T, n_keep, t_out_begin, silu, hq, hq_inv_sqrt,
+                                                   wsum, s_hq});
             });
         }
     }
