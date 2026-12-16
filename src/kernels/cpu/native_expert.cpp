@@ -78,7 +78,7 @@ TypeGeom type_geom(int type) noexcept {
     case kTypeBF16:    return {1, 2, kTypeF32};
     case kTypeQ4_0:    return {32, 18, kTypeQ8_0};
     case kTypeQ5_0:    return {32, 22, kTypeQ8_0};
-    case kTypeQ5_1:    return {32, 24, -1};  // dequant-only (e.g. PLE tables)
+    case kTypeQ5_1:    return {32, 24, kTypeQ8_0};
     case kTypeQ8_0:    return {32, 34, kTypeQ8_0};
     case kTypeQ2_K:    return {256, 84, kTypeQ8_K};
     case kTypeQ3_K:    return {256, 110, kTypeQ8_K};
@@ -445,6 +445,32 @@ float scalar_dot_row(int type, const uint8_t* row, const void* act, int n) {
                 s += w0 * (int) y[i].qs[j] + w1 * (int) y[i].qs[j + 16];
             }
             sum += (float) s * dw * dx;
+        }
+        return sum;
+    }
+    if (type == kTypeQ5_1) {
+        const auto* y = static_cast<const block_q8_0*>(act);
+        const int nb = n / 32;
+        float sum = 0.f;
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* b = row + (size_t) i * 24;
+            const float dw = strata::fp16_to_fp32(strata::read_u16(b));
+            const float mw = strata::fp16_to_fp32(strata::read_u16(b + 2));
+            const float dx = strata::fp16_to_fp32(strata::read_u16(reinterpret_cast<const uint8_t*>(&y[i].d)));
+            uint32_t h = 0;
+            std::memcpy(&h, b + 4, 4);
+            const uint8_t* qs = b + 8;
+            int s = 0;
+            int sq = 0;
+            for (int j = 0; j < 16; ++j) {
+                const int w0 = (int) (qs[j] & 0x0F) | (int) (((h >> j) & 1u) << 4);
+                const int w1 = (int) (qs[j] >> 4)   | (int) (((h >> (j + 16)) & 1u) << 4);
+                const int q0 = (int) y[i].qs[j];       // NOLINT(bugprone-signed-char-misuse): q8_0's values are signed
+                const int q1 = (int) y[i].qs[j + 16];  // NOLINT(bugprone-signed-char-misuse): q8_0's values are signed
+                s += w0 * q0 + w1 * q1;
+                sq += q0 + q1;
+            }
+            sum += ((float) s * dw + (float) sq * mw) * dx;
         }
         return sum;
     }

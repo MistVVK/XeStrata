@@ -1315,7 +1315,7 @@
   },
   "IQ512_IQ4XS": {
    "reads": [
-    "src/kernels/cpu/native_expert.cpp:497"
+    "src/kernels/cpu/native_expert.cpp:523"
    ]
   },
   "IQR_CPU_ISA": {
@@ -1382,7 +1382,7 @@
   },
   "IQ_MT_MIN": {
    "reads": [
-    "src/kernels/cpu/native_expert.cpp:740"
+    "src/kernels/cpu/native_expert.cpp:766"
    ]
   },
   "IQ_PREFETCH": {
@@ -2117,28 +2117,28 @@
   },
   "NO_IQ256": {
    "reads": [
-    "src/kernels/cpu/native_expert.cpp:766",
-    "src/kernels/cpu/native_expert.cpp:906",
-    "src/kernels/cpu/native_expert.cpp:975",
+    "src/kernels/cpu/native_expert.cpp:1001",
+    "src/kernels/cpu/native_expert.cpp:792",
+    "src/kernels/cpu/native_expert.cpp:932",
     "src/program/generate.cpp:4374"
    ]
   },
   "NO_IQ4NL": {
    "reads": [
-    "src/kernels/cpu/native_expert.cpp:767",
-    "src/kernels/cpu/native_expert.cpp:950"
+    "src/kernels/cpu/native_expert.cpp:793",
+    "src/kernels/cpu/native_expert.cpp:976"
    ]
   },
   "NO_IQ512": {
    "reads": [
-    "src/kernels/cpu/native_expert.cpp:765",
-    "src/kernels/cpu/native_expert.cpp:905",
-    "src/kernels/cpu/native_expert.cpp:974"
+    "src/kernels/cpu/native_expert.cpp:1000",
+    "src/kernels/cpu/native_expert.cpp:791",
+    "src/kernels/cpu/native_expert.cpp:931"
    ]
   },
   "NO_KQ256": {
    "reads": [
-    "src/kernels/cpu/native_expert.cpp:752"
+    "src/kernels/cpu/native_expert.cpp:778"
    ]
   },
   "NO_MULTI_GR": {
@@ -2153,22 +2153,22 @@
   },
   "NO_NVFP4_256": {
    "reads": [
-    "src/kernels/cpu/native_expert.cpp:784",
-    "src/kernels/cpu/native_expert.cpp:895",
-    "src/kernels/cpu/native_expert.cpp:959"
+    "src/kernels/cpu/native_expert.cpp:810",
+    "src/kernels/cpu/native_expert.cpp:921",
+    "src/kernels/cpu/native_expert.cpp:985"
    ]
   },
   "NO_NVFP4_512": {
    "reads": [
-    "src/kernels/cpu/native_expert.cpp:783",
-    "src/kernels/cpu/native_expert.cpp:894",
-    "src/kernels/cpu/native_expert.cpp:958"
+    "src/kernels/cpu/native_expert.cpp:809",
+    "src/kernels/cpu/native_expert.cpp:920",
+    "src/kernels/cpu/native_expert.cpp:984"
    ]
   },
   "NO_Q8K_AVX2": {
    "reads": [
-    "src/kernels/cpu/native_expert.cpp:535",
-    "src/kernels/cpu/native_expert.cpp:695"
+    "src/kernels/cpu/native_expert.cpp:561",
+    "src/kernels/cpu/native_expert.cpp:721"
    ]
   },
   "NO_TQ_KERNELS": {
