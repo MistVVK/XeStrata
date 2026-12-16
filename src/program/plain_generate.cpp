@@ -334,7 +334,7 @@ bool wants_wide_window(const strata::core::PlainOptions& opt, bool serve) {
 
 // The K/V cache's format, as --kv names it
 const char* kv_name(const strata::core::PlainOptions& o) {
-    return o.kv_i4r == 4 ? "i4r" : o.kv_i4r == 6 ? "i6r"
+    return o.kv_i4r == 4 ? "i4r" : o.kv_i4r == 5 ? "k5v4" : o.kv_i4r == 6 ? "i6r"
          : o.kv_tcq == 4 ? "tcq4" : o.kv_tcq == 5 ? "tcq5" : o.kv_q4 == 1 ? "q4_0" : o.kv_q4 == 2 ? "k8v4"
          : o.kv_int8 ? "int8" : "fp16";
 }
@@ -4279,11 +4279,14 @@ static void plain_usage(const std::string& arch) {
                  "                       --resident-cpu-experts: the copy in ordinary RAM, not page-locked\n"
                  "  --no-pcie-split      the CPU computes every expert the VRAM tier misses\n"
                  "  --pcie-frac F        that share of the missed experts over PCIe, not the measured split (0 .. 1)\n"
-                 "  --kv i6r|i4r         the attention layers' K/V cache: rotated midrise 6/4-bit with signed Hadamard\n"
-                 "                       rotation and 16-candidate MSE clipping (196/132 B/head at 256, 100/68 at 128).\n"
-                 "                       Not given: i6r where the model takes it (head_dim 128/256, no sliding window,\n"
-                 "                       not MLA/ERNIE/Inkling), i4r on tight VRAM; else FP16, or the first of int8,\n"
-                 "                       tcq5, tcq4 whose blocks the GPU holds\n"
+                 "  --kv i6r|k5v4|i4r    the attention layers' K/V cache: rotated midrise 6-bit, k5v4 (asymmetric\n"
+                 "                       K 5-bit + V 4-bit with g=32 hierarchical scales and Adaptive 2-Mode\n"
+                 "                       MidRise/Gauss codebook, 4.75 bpw, 304 B/head at 256), or rotated midrise\n"
+                 "                       4-bit (196/132 B/head at 256, 100/68 at 128), all with signed Hadamard\n"
+                 "                       rotation and MSE clipping.  Not given: i6r where the model takes it\n"
+                 "                       (head_dim 128/256, no sliding window, not MLA/ERNIE/Inkling), i4r on\n"
+                 "                       tight VRAM; else FP16, or the first of int8, tcq5, tcq4 whose blocks the\n"
+                 "                       GPU holds\n"
                  "  --kv fp16|int8       FP16, or int8 codes with a scale per 64 values (half the VRAM; the answers\n"
                  "                       differ slightly; not GLM-5.3-Flash)\n"
                  "  --kv q4_0|k8v4|tcq4|tcq5  rotated low-bit K/V: Q4_0 (144 B/head at 256), INT8 K + Q4_0 V,\n"
@@ -4822,15 +4825,16 @@ int plain_main(int argc, char** argv) {
             std::string v = next("--kv");
             if (v == "q4") v = "q4_0";
             if (v != "fp16" && v != "int8" && v != "q4_0" && v != "k8v4" && v != "tcq4" && v != "tcq5" &&
-                v != "i4r" && v != "i6r") {
-                std::fprintf(stderr, "xestrata (%s): --kv takes fp16, int8, q4_0, k8v4, tcq4, tcq5, i4r or i6r, not \"%s\"\n",
+                v != "i4r" && v != "k5v4" && v != "i6r") {
+                std::fprintf(stderr,
+                             "xestrata (%s): --kv takes fp16, int8, q4_0, k8v4, tcq4, tcq5, i4r, k5v4 or i6r, not \"%s\"\n",
                              arch.c_str(), v.c_str());
                 return 2;
             }
             opt.kv_int8 = v == "int8";
             opt.kv_q4 = v == "q4_0" ? 1 : v == "k8v4" ? 2 : 0;
             opt.kv_tcq = v == "tcq4" ? 4 : v == "tcq5" ? 5 : 0;
-            opt.kv_i4r = v == "i4r" ? 4 : v == "i6r" ? 6 : 0;
+            opt.kv_i4r = v == "i4r" ? 4 : v == "k5v4" ? 5 : v == "i6r" ? 6 : 0;
             opt.kv_auto = false;
         }
         else if (a == "--spill-scan") spill_scan = true;

@@ -2259,7 +2259,8 @@ void PlainModel::auto_kv_format(Fits fits, KvRow kv_row, int64_t nl) {
         // tight VRAM prefers the smaller i4r to keep expert headroom; otherwise i6r (the default) first
         const int order[2] = {tight_vram_ ? 4 : 6, tight_vram_ ? 6 : 4};
         for (int bits : order) {
-            if (fits(2 * k::kv_i4r_bytes_per_head(hd, bits), nullptr) == nl) {
+            if (fits(k::kv_i4r_plane_bytes_per_head(hd, bits, false) +
+                         k::kv_i4r_plane_bytes_per_head(hd, bits, true), nullptr) == nl) {
                 opt_.kv_i4r = bits;
                 std::fprintf(stderr, "xestrata plain: the K/V cache in i%dr (rotated %d-bit; --kv fp16 keeps 16-bit%s)\n",
                              bits, bits, bits == 4 ? ", tight VRAM" : "");
@@ -2383,7 +2384,8 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     const auto kv_row = [&](bool i8, int q4, int tcq, int i4r = 0) -> uint64_t {
         const int hd = (int) s.key_length;
         const uint64_t i8_row = (uint64_t) hd + (uint64_t) hd / k::KV_Q8_GROUP * 2;
-        if (i4r != 0) return 2 * k::kv_i4r_bytes_per_head(hd, i4r);
+        if (i4r != 0)
+            return k::kv_i4r_plane_bytes_per_head(hd, i4r, false) + k::kv_i4r_plane_bytes_per_head(hd, i4r, true);
         if (tcq != 0) return 2 * k::kv_tcq_bytes_per_head(hd, tcq);
         if (q4 == 1) return 2 * k::kv_q4_bytes_per_head(hd);
         if (q4 == 2) return i8_row + k::kv_q4_bytes_per_head(hd);
@@ -3334,7 +3336,8 @@ bool PlainModel::load_qwen(std::string& err) {
             const uint64_t cells_h = (uint64_t) std::max<int64_t>(want, 0) * (uint64_t) qs.n_head_kv;
             const uint64_t codes = cells_h * hd, scales = cells_h * (hd / k::KV_Q8_GROUP) * 2,
                            q4 = cells_h * (uint64_t) k::kv_q4_bytes_per_head((int) hd);
-            return opt_.kv_i4r != 0 ? 2 * cells_h * k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r)
+            return opt_.kv_i4r != 0 ? cells_h * (k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, false) +
+                                                k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, true))
                    : opt_.kv_tcq != 0 ? 2 * cells_h * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
                    : opt_.kv_q4 == 1 ? 2 * q4
                    : opt_.kv_q4 == 2 ? codes + scales + q4
@@ -3458,7 +3461,8 @@ bool PlainModel::load_qwen(std::string& err) {
                 const uint64_t hd = static_cast<uint64_t>(qs.head_dim);
                 const uint64_t i8_row = hd + hd / k::KV_Q8_GROUP * 2;
                 const uint64_t kv_row =
-                    opt_.kv_i4r != 0 ? 2 * k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r)
+                    opt_.kv_i4r != 0 ? k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, false) +
+                                       k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, true)
                     : opt_.kv_tcq != 0 ? 2 * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
                     : opt_.kv_q4 == 1 ? 2 * static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd))
                     : opt_.kv_q4 == 2 ? (i8_row + static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd)))
@@ -3835,7 +3839,8 @@ bool PlainModel::load_qwen(std::string& err) {
             const uint64_t cells = (uint64_t) std::max<int64_t>(want, 0) * (uint64_t) qs.n_head_kv;
             const uint64_t codes = cells * kv_head_dim, scales = cells * (kv_head_dim / k::KV_Q8_GROUP) * 2,
                            q4 = cells * (uint64_t) k::kv_q4_bytes_per_head((int) kv_head_dim);
-            return opt_.kv_i4r != 0 ? 2 * cells * k::kv_i4r_bytes_per_head((int) kv_head_dim, opt_.kv_i4r)
+            return opt_.kv_i4r != 0 ? cells * (k::kv_i4r_plane_bytes_per_head((int) kv_head_dim, opt_.kv_i4r, false) +
+                                              k::kv_i4r_plane_bytes_per_head((int) kv_head_dim, opt_.kv_i4r, true))
                    : opt_.kv_tcq != 0 ? 2 * cells * k::kv_tcq_bytes_per_head((int) kv_head_dim, opt_.kv_tcq)
                    : opt_.kv_q4 == 1 ? 2 * q4
                    : opt_.kv_q4 == 2 ? codes + scales + q4
@@ -4377,8 +4382,9 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         const uint64_t codes = pairs * HD, scales = pairs * (HD / k::KV_Q8_GROUP) * 2,
                        q4 = pairs * (uint64_t) k::kv_q4_bytes_per_head((int) HD);
         if (opt_.kv_i4r != 0) {
-            const uint64_t i4 = pairs * (uint64_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r);
-            take(b.kv_stage.k_i4r, i4); take(b.kv_stage.v_i4r, i4);
+            const uint64_t i4k = pairs * (uint64_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, false);
+            const uint64_t i4v = pairs * (uint64_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, true);
+            take(b.kv_stage.k_i4r, i4k); take(b.kv_stage.v_i4r, i4v);
             b.kv_stage.i4r_bits = opt_.kv_i4r;
         } else if (opt_.kv_q4 == 1) { take(b.kv_stage.k_q4, q4); take(b.kv_stage.v_q4, q4); }
         else if (opt_.kv_q4 == 2) {
@@ -5891,10 +5897,11 @@ std::vector<PlainModel::StatePart> PlainModel::kv_planes(size_t a, int slot, siz
     const size_t codes = cells * HD, scales = cells * (HD / k::KV_Q8_GROUP) * 2,
                  q4 = cells * (size_t) k::kv_q4_bytes_per_head((int) HD),
                  tc = cells * (size_t) k::kv_tcq_bytes_per_head((int) HD, opt_.kv_tcq),
-                 i4 = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r) : 0;
+                 i4k = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, false) : 0,
+                 i4v = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, true) : 0;
     std::vector<StatePart> v;
     if (p.k_i4r != nullptr) {
-        v = {{p.k_i4r, i4}, {p.v_i4r, i4}};
+        v = {{p.k_i4r, i4k}, {p.v_i4r, i4v}};
         if (p.k_sink != nullptr && p.v_sink != nullptr) {
             const size_t sb =
                 (size_t) k::kv_sink_plane_bytes(attn_shapes().n_head_kv, (int64_t) HD, k::kv_sink_tokens());
@@ -5918,9 +5925,10 @@ std::vector<PlainModel::StatePart> PlainModel::kv_host_planes(size_t a, size_t c
     const size_t HD = (size_t) attn_shapes().head_dim;
     const size_t codes = cells * HD, scales = cells * (HD / k::KV_Q8_GROUP) * 2,
                  q4 = cells * (size_t) k::kv_q4_bytes_per_head((int) HD),
-                 i4 = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r) : 0;
+                 i4k = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, false) : 0,
+                 i4v = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, true) : 0;
     std::vector<StatePart> v;
-    if (h.k_i4r != nullptr) v = {{h.k_i4r, i4}, {h.v_i4r, i4}};
+    if (h.k_i4r != nullptr) v = {{h.k_i4r, i4k}, {h.v_i4r, i4v}};
     else if (h.k_pool != nullptr) v = {{h.k_pool, codes * 2, 2}, {h.v_pool, codes * 2, 2}};
     else if (h.k_q4 != nullptr) v = {{h.k_q4, q4}, {h.v_q4, q4}};
     else if (h.v_q4 != nullptr) v = {{h.k_q, codes}, {h.k_scale, scales}, {h.v_q4, q4}};
@@ -5934,7 +5942,8 @@ uint64_t PlainModel::kv_host_bytes() const {
     const uint64_t pairs = (uint64_t) n_pages_ * qs.n_head_kv * qs.page_size;   // one layer, the whole context
     const uint64_t codes = pairs * HD, scales = pairs * (HD / k::KV_Q8_GROUP) * 2,
                    q4 = pairs * (uint64_t) k::kv_q4_bytes_per_head((int) HD);
-    const uint64_t per = opt_.kv_i4r != 0 ? 2 * pairs * (uint64_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r)
+    const uint64_t per = opt_.kv_i4r != 0 ? pairs * (k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, false) +
+                                                k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, true))
                        : opt_.kv_q4 == 1 ? 2 * q4
                        : opt_.kv_q4 == 2 ? codes + scales + q4
                        : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
@@ -5963,7 +5972,8 @@ bool PlainModel::kv_resident_fits_vram() const {
     const uint64_t cells = (uint64_t) opt_.max_cells * (uint64_t) qs.n_head_kv;
     const uint64_t codes = cells * (size_t) qs.head_dim, scales = cells * ((size_t) qs.head_dim / k::KV_Q8_GROUP) * 2,
                    q4 = cells * (uint64_t) k::kv_q4_bytes_per_head((int) qs.head_dim);
-    const uint64_t one = opt_.kv_i4r != 0 ? 2 * cells * (uint64_t) k::kv_i4r_bytes_per_head((int) qs.head_dim, opt_.kv_i4r)
+    const uint64_t one = opt_.kv_i4r != 0 ? cells * (k::kv_i4r_plane_bytes_per_head((int) qs.head_dim, opt_.kv_i4r, false) +
+                                                   k::kv_i4r_plane_bytes_per_head((int) qs.head_dim, opt_.kv_i4r, true))
                        : opt_.kv_q4 == 1 ? 2 * q4
                        : opt_.kv_q4 == 2 ? codes + scales + q4
                        : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
@@ -6058,9 +6068,10 @@ bool PlainModel::alloc_kv_host(size_t a, std::string& err) {
     const size_t pairs = (size_t) (n_pages_ * qs.n_head_kv * qs.page_size);
     const size_t codes = pairs * HD, scales = pairs * (HD / k::KV_Q8_GROUP) * 2,
                  q4 = pairs * (size_t) k::kv_q4_bytes_per_head((int) HD),
-                 i4 = opt_.kv_i4r != 0 ? pairs * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r) : 0;
+                 i4k = opt_.kv_i4r != 0 ? pairs * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, false) : 0,
+                 i4v = opt_.kv_i4r != 0 ? pairs * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, true) : 0;
     // One pinned block a layer, the pools its slices (Qwen3.8-Flash-Next's layer.cpp, the same form).
-    const size_t bytes = (opt_.kv_i4r != 0 ? 2 * i4
+    const size_t bytes = (opt_.kv_i4r != 0 ? i4k + i4v
                         : opt_.kv_q4 == 1 ? 2 * q4
                         : opt_.kv_q4 == 2 ? codes + scales + q4
                         : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes) + size_t{4} * 256;
@@ -6076,7 +6087,7 @@ bool PlainModel::alloc_kv_host(size_t a, std::string& err) {
         used = (used + n * sizeof(std::remove_pointer_t<P>) + 15) & ~(uint64_t) 15;
     };
     k::KvHostPools h;
-    if (opt_.kv_i4r != 0) { take(h.k_i4r, i4); take(h.v_i4r, i4); h.i4r_bits = opt_.kv_i4r; }
+    if (opt_.kv_i4r != 0) { take(h.k_i4r, i4k); take(h.v_i4r, i4v); h.i4r_bits = opt_.kv_i4r; }
     else if (opt_.kv_q4 == 1) { take(h.k_q4, q4); take(h.v_q4, q4); }
     else if (opt_.kv_q4 == 2) { take(h.k_q, codes); take(h.k_scale, scales / 2); take(h.v_q4, q4); }
     else if (opt_.kv_int8) { take(h.k_q, codes); take(h.v_q, codes); take(h.k_scale, scales / 2); take(h.v_scale, scales / 2); }
@@ -6105,9 +6116,10 @@ bool PlainModel::alloc_kv(KvPtrs& p, size_t cells, bool vmm) {
         return true;
     };
     if (opt_.kv_i4r != 0) {
-        const size_t i4 = cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r);
-        take(p.k_i4r, i4);
-        take(p.v_i4r, i4);
+        const size_t i4k = cells * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, false);
+        const size_t i4v = cells * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, true);
+        take(p.k_i4r, i4k);
+        take(p.v_i4r, i4v);
         // Configurable BF16 attention-sink planes (default 4, up to Sink-16) live outside --kv-grow VMM mapping.
         if (ok && k::kv_sink_enabled()) {
             const size_t sb =
@@ -6184,7 +6196,8 @@ uint64_t PlainModel::kv_unmapped_reserve_bytes() const {
     const uint64_t codes = cells_page * hd, scales = cells_page * (hd / k::KV_Q8_GROUP) * 2,
                    q4 = cells_page * (uint64_t) k::kv_q4_bytes_per_head((int) hd);
     const uint64_t layer_page_b =
-        opt_.kv_i4r != 0 ? 2 * cells_page * k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r)
+        opt_.kv_i4r != 0 ? cells_page * (k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, false) +
+                                         k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, true))
         : opt_.kv_tcq != 0 ? 2 * cells_page * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
         : opt_.kv_q4 == 1 ? 2 * q4
         : opt_.kv_q4 == 2 ? codes + scales + q4
@@ -6235,8 +6248,9 @@ bool PlainModel::kv_usm_resize(int64_t target_pages, std::string& err) {
         if (a >= kv_usm_attn_.size() || !kv_usm_attn_[a]) continue;
         bool ok = true;
         if (opt_.kv_i4r != 0) {
-            const size_t p_b = cells_page * (size_t) k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r);
-            ok = resize_one(k_i4r_[a], p_b) && resize_one(v_i4r_[a], p_b);
+            const size_t p_kb = cells_page * (size_t) k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, false);
+            const size_t p_vb = cells_page * (size_t) k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, true);
+            ok = resize_one(k_i4r_[a], p_kb) && resize_one(v_i4r_[a], p_vb);
         } else if (opt_.kv_tcq != 0) {
             const size_t p_b = cells_page * (size_t) k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq);
             ok = resize_one(k_tc_[a], p_b) && resize_one(v_tc_[a], p_b);
@@ -6283,7 +6297,8 @@ bool PlainModel::kv_grow_to(int64_t cells, std::string& err) {
         const uint64_t codes = cells_page * hd, scales = cells_page * (hd / k::KV_Q8_GROUP) * 2,
                        q4 = cells_page * (uint64_t) k::kv_q4_bytes_per_head((int) hd);
         const uint64_t layer_page_b =
-            opt_.kv_i4r != 0 ? 2 * cells_page * k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r)
+            opt_.kv_i4r != 0 ? cells_page * (k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, false) +
+                                             k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, true))
             : opt_.kv_tcq != 0 ? 2 * cells_page * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
             : opt_.kv_q4 == 1 ? 2 * q4
             : opt_.kv_q4 == 2 ? codes + scales + q4
@@ -7842,6 +7857,7 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
             const int64_t pages = (snap.tokens + qs.page_size - 1) / qs.page_size;
             const int64_t b0 = std::max<int64_t>(0, pages - st->kv_stream_slots_);
             const int fmt = st->opt_.kv_i4r == 4 ? k::kKvI4r : st->opt_.kv_i4r == 6 ? k::kKvI6r
+                          : st->opt_.kv_i4r == 5 ? k::kKvK5v4
                           : st->opt_.kv_q4 == 1 ? k::kKvQ4 : st->opt_.kv_q4 == 2 ? k::kKvHybrid
                           : st->opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
             for (size_t a = 0; a < st->k_pool_.size(); ++a)
@@ -11224,12 +11240,15 @@ bool PlainModel::promote_kv_cell(size_t a, int64_t src_cell, int64_t dst_cell, s
     const size_t q8_b = (size_t) hd;
     const size_t sc_b = (size_t) (hd / k::KV_Q8_GROUP) * 2;
     const size_t q4_b = (size_t) k::kv_q4_bytes_per_head((int) hd);
-    const size_t i4_b = opt_.kv_i4r != 0 ? (size_t) k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r) : 0;
+    const size_t i4_kb =
+        opt_.kv_i4r != 0 ? (size_t) k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, false) : 0;
+    const size_t i4_vb =
+        opt_.kv_i4r != 0 ? (size_t) k::kv_i4r_plane_bytes_per_head((int) hd, opt_.kv_i4r, true) : 0;
     return copy_plane(kp.k_pool, fp16_b) && copy_plane(kp.v_pool, fp16_b) &&
            copy_plane(kp.k_q, q8_b) && copy_plane(kp.v_q, q8_b) &&
            copy_plane(kp.k_scale, sc_b) && copy_plane(kp.v_scale, sc_b) &&
            copy_plane(kp.k_q4, q4_b) && copy_plane(kp.v_q4, q4_b) &&
-           copy_plane(kp.k_i4r, i4_b) && copy_plane(kp.v_i4r, i4_b);
+           copy_plane(kp.k_i4r, i4_kb) && copy_plane(kp.v_i4r, i4_vb);
 }
 
 bool PlainModel::forward_tree(const strata::spec::SpecTree& tree, int64_t pos0, int32_t* out, std::string& err) {

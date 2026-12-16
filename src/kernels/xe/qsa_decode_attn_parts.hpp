@@ -308,7 +308,7 @@ STRATA_QSA_ALWAYS_INLINE float load_v1_compact(const CompactPools& c, bool use_h
         if (ring >= 0 && c.v_scale != nullptr)
             return sycl::bit_cast<float>(static_cast<uint32_t>(c.v_scale[(long long) ring * HD + d]) << 16);
         const auto* vi = static_cast<const uint8_t*>(use_host ? c.hv : c.v);
-        return i4r::value(vi + row * (long long) i4r::row_bytes(HD, c.bits), HD, c.bits, d);
+        return i4r::value(vi + row * (long long) i4r::row_bytes(HD, c.bits, true), HD, c.bits, d, true);
     } else if constexpr (KV_MODE == 4) {
         if (ring >= 0) {
             const int8_t* codes = tcq::ring_codes(c.tc_ring, ring, HD);
@@ -343,7 +343,7 @@ STRATA_QSA_ALWAYS_INLINE void loadn_compact(const CompactPools& c, bool use_host
             return;
         }
         const auto* ptr = static_cast<const uint8_t*>(use_host ? (value ? c.hv : c.hk) : (value ? c.v : c.k));
-        i4r::values<N>(ptr + row * (long long) i4r::row_bytes(HD, c.bits), HD, c.bits, d0, out);
+        i4r::values<N>(ptr + row * (long long) i4r::row_bytes(HD, c.bits, value), HD, c.bits, d0, out, value);
     } else if constexpr (KV_MODE == 4) {
         if (ring >= 0) {
             const int8_t* codes = tcq::ring_codes(c.tc_ring, ring, HD) + d0;
@@ -804,7 +804,7 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                     float v0, v1, v2, v3;
                     if constexpr (KV_MODE == 5) {
                         constexpr int kRowWordsCap = HD / 4;
-                        const int rb = i4r::row_bytes(HD, cp.bits);
+                        const int rb = i4r::row_bytes(HD, cp.bits, true);
                         const int rw = rb >> 2;
                         const int ci = t / kRowWordsCap;
                         const int wi = t - ci * kRowWordsCap;
@@ -818,10 +818,11 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                         }
                         sycl::group_barrier(grp);
                         const uint8_t* sb = reinterpret_cast<const uint8_t*>(&sv_raw[0]);
-                        v0 = i4r::value(sb + 0 * kRowWordsCap * 4, HD, cp.bits, t);
-                        v1 = i4r::value(sb + 1 * kRowWordsCap * 4, HD, cp.bits, t);
-                        v2 = i4r::value(sb + 2 * kRowWordsCap * 4, HD, cp.bits, t);
-                        v3 = i4r::value(sb + 3 * kRowWordsCap * 4, HD, cp.bits, t);
+                        constexpr ptrdiff_t kRowCapBytes = static_cast<ptrdiff_t>(kRowWordsCap) * 4;
+                        v0 = i4r::value(sb + 0 * kRowCapBytes, HD, cp.bits, t, true);
+                        v1 = i4r::value(sb + 1 * kRowCapBytes, HD, cp.bits, t, true);
+                        v2 = i4r::value(sb + 2 * kRowCapBytes, HD, cp.bits, t, true);
+                        v3 = i4r::value(sb + 3 * kRowCapBytes, HD, cp.bits, t, true);
                         sycl::group_barrier(grp);
                     } else {
                         const auto vr = [&](int k) { const int g = ring_of(c + k); return g >= 0 ? g + v_ring : -1; };
@@ -1351,7 +1352,7 @@ struct ChunkMqDp4aKernel {
                             const auto* kd = static_cast<const uint8_t*>(cp.k);
                             const auto* kh = static_cast<const uint8_t*>(cp.hk);
                             const int bits = cp.bits;
-                            const int rb = i4r::row_bytes(HD, bits);
+                            const int rb = i4r::row_bytes(HD, bits, false);
                             for (int k = warp; k < k_here; k += WARPS) {
                                 const int c = c_base + k;
                                 const long long rc = srow[c];
@@ -1359,9 +1360,16 @@ struct ChunkMqDp4aKernel {
                                     const bool use_h = has_host && shost[c] != 0;
                                     const uint8_t* kp = (use_h ? kh : kd) + rc * (long long) rb;
                                     float vals[N_FP];
+                                    if constexpr (N_FP % 8 == 0) {
 #pragma unroll
-                                    for (int e8 = 0; e8 < N_FP; e8 += 8) {
-                                        i4r::values<8>(kp, HD, bits, lane * N_FP + e8, vals + e8);
+                                        for (int e8 = 0; e8 < N_FP; e8 += 8) {
+                                            i4r::values<8>(kp, HD, bits, lane * N_FP + e8, vals + e8, false);
+                                        }
+                                    } else {
+#pragma unroll
+                                        for (int e4 = 0; e4 < N_FP; e4 += 4) {
+                                            i4r::values<4>(kp, HD, bits, lane * N_FP + e4, vals + e4, false);
+                                        }
                                     }
 #pragma unroll
                                     for (int e = 0; e < N_FP; ++e) {
@@ -1496,7 +1504,7 @@ struct ChunkMqDp4aKernel {
                         float v0, v1, v2, v3;
                         if constexpr (KV_MODE == 5) {
                             constexpr int kRowWordsCap = HD / 4;
-                            const int rb = i4r::row_bytes(HD, cp.bits);
+                            const int rb = i4r::row_bytes(HD, cp.bits, true);
                             const int rw = rb >> 2;
                             const int ci = t / kRowWordsCap;
                             const int wi = t - ci * kRowWordsCap;
@@ -1511,10 +1519,11 @@ struct ChunkMqDp4aKernel {
                             }
                             sycl::group_barrier(grp);
                             const uint8_t* sb = reinterpret_cast<const uint8_t*>(sv_raw);
-                            v0 = i4r::value(sb + 0 * kRowWordsCap * 4, HD, cp.bits, t);
-                            v1 = i4r::value(sb + 1 * kRowWordsCap * 4, HD, cp.bits, t);
-                            v2 = i4r::value(sb + 2 * kRowWordsCap * 4, HD, cp.bits, t);
-                            v3 = i4r::value(sb + 3 * kRowWordsCap * 4, HD, cp.bits, t);
+                            constexpr ptrdiff_t kRowCapBytes = static_cast<ptrdiff_t>(kRowWordsCap) * 4;
+                            v0 = i4r::value(sb + 0 * kRowCapBytes, HD, cp.bits, t, true);
+                            v1 = i4r::value(sb + 1 * kRowCapBytes, HD, cp.bits, t, true);
+                            v2 = i4r::value(sb + 2 * kRowCapBytes, HD, cp.bits, t, true);
+                            v3 = i4r::value(sb + 3 * kRowCapBytes, HD, cp.bits, t, true);
                             sycl::group_barrier(grp);
                         } else {
                             v0 = load_v1_compact<HD, KV_MODE>(cp, has_host && shost[c] != 0, r0, t, nullptr, -1);
@@ -1715,7 +1724,8 @@ inline sycl::vec<uint32_t, 4> load_kv8_h16(const QsaAttnPools& p, bool value, lo
             for (int j = 0; j < 8; ++j) vals[j] = sycl::bit_cast<float>(static_cast<uint32_t>(rowp[j]) << 16);
         } else {
             const int bits = p.i4r_bits;
-            i4r::values<8>((value ? p.v_i4r : p.k_i4r) + row * (long long) i4r::row_bytes(HD, bits), HD, bits, d0, vals);
+            i4r::values<8>((value ? p.v_i4r : p.k_i4r) + row * (long long) i4r::row_bytes(HD, bits, value), HD, bits,
+                           d0, vals, value);
         }
         u32x4 out;
 #pragma unroll

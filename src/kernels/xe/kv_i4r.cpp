@@ -244,11 +244,158 @@ inline void quantize_store_i4r_row(const sycl::sub_group& sg, int lane, const fl
     if (stage.k_i4r != nullptr) store_row(is_v ? stage.v_i4r : stage.k_i4r, row_id);
 }
 
+
+// ---- k5v4 asymmetric 4.75-bit row quantizer (K 5-bit, V 4-bit), g=32 6-bit hierarchical scale, Adaptive 2-Mode
+// (MidRise / Gauss) codebook chosen by exact MSE over 4 clipping candidates per mode (kusuriya-labs/shelf section 3.1).
+
+template<int HD, bool IS_V>
+inline void quantize_store_k5v4_plane(const sycl::sub_group& sg, int lane, const float (&y)[HD / WARP],
+                                      long long page, long long row, long long row_id, uint8_t* k_i4r,
+                                      uint8_t* v_i4r, const KvHostPools& host, const KvHostPools& stage) {
+    static_assert(HD == 64 || HD == 128 || HD == 256);
+    constexpr int VPL = HD / WARP;        // 2, 4 or 8 elements per lane
+    constexpr int LPG = WARP / VPL;       // lanes per 32-element subgroup: 4, 8 or 16
+    constexpr int NGRP = HD / 32;         // 8, 4 or 2 subgroups
+    constexpr int CBITS = IS_V ? 4 : 5;   // V uses the 4-bit codebook, K the 5-bit one
+    constexpr int ROW_BYTES = (int) kv_i4r_plane_bytes_per_head(HD, 5, IS_V);
+    constexpr int HDR_OFF = kv_i4r_k5v4_hdr_offset(HD, IS_V);
+
+    float am_local = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VPL; ++k) am_local = sycl::fmax(am_local, sycl::fabs(y[k]));
+    float am_g = am_local;
+#pragma unroll
+    for (int o = 1; o < LPG; o <<= 1) am_g = sycl::fmax(am_g, strata_shfl_xor(sg, am_g, (size_t) o));
+    float am_vec = am_g;
+#pragma unroll
+    for (int o = LPG; o < WARP; o <<= 1) am_vec = sycl::fmax(am_vec, strata_shfl_xor(sg, am_vec, (size_t) o));
+
+    uint8_t* const vram_row = IS_V ? v_i4r : k_i4r;
+    const auto zero_row = [&](uint8_t* pool, long long dst_row) {
+        uint8_t* dst = pool + dst_row * (long long) ROW_BYTES;
+        for (int i = lane; i < ROW_BYTES; i += WARP) dst[i] = 0;
+    };
+    if (am_vec <= 0.0f) {
+        if (page >= 0 && vram_row != nullptr) zero_row(vram_row, row);
+        if (host.k_i4r != nullptr) zero_row(IS_V ? host.v_i4r : host.k_i4r, row_id);
+        if (stage.k_i4r != nullptr) zero_row(IS_V ? stage.v_i4r : stage.k_i4r, row_id);
+        return;
+    }
+    const int r_g = am_g <= 0.0f
+                        ? 0
+                        : (int) sycl::fmin(63.0f, sycl::fmax(1.0f, sycl::rint(63.0f * am_g / am_vec)));
+
+    const auto nearest_code = [&](int mode, float z) -> int {
+        if (mode == 0) {
+            const float kk = CBITS == 5 ? 15.5f : 7.5f;
+            const float off = CBITS == 5 ? 16.0f : 8.0f;
+            const float hi = CBITS == 5 ? 31.0f : 15.0f;
+            return (int) sycl::floor(sycl::fmin(sycl::fmax(z * kk + off, 0.0f), hi));
+        }
+        const float a = sycl::fabs(z);
+        int lo = 0;
+        if constexpr (CBITS == 5) {
+#pragma unroll
+            for (int st = 8; st >= 1; st >>= 1)
+                if (kK5v4Gauss5[lo + st] < a) lo += st;
+            int idx = lo;
+            if (lo + 1 < 16 && sycl::fabs(a - kK5v4Gauss5[lo + 1]) < sycl::fabs(a - kK5v4Gauss5[lo])) idx = lo + 1;
+            return z < 0.0f ? (15 - idx) : (16 + idx);
+        } else {
+#pragma unroll
+            for (int st = 4; st >= 1; st >>= 1)
+                if (kK5v4Gauss4[lo + st] < a) lo += st;
+            int idx = lo;
+            if (lo + 1 < 8 && sycl::fabs(a - kK5v4Gauss4[lo + 1]) < sycl::fabs(a - kK5v4Gauss4[lo])) idx = lo + 1;
+            return z < 0.0f ? (7 - idx) : (8 + idx);
+        }
+    };
+
+    int best_mode = 0;
+    uint16_t best_sh = 0;
+    float best_err = 0.0f;
+    for (int mode = 0; mode < 2; ++mode) {
+#pragma unroll
+        for (int cj = 0; cj < 4; ++cj) {
+            const float c = mode == 0 ? (cj == 0 ? 1.0f : cj == 1 ? 0.96f : cj == 2 ? 0.92f : 0.88f)
+                                      : (cj == 0 ? 1.0f : cj == 1 ? 0.95f : cj == 2 ? 0.90f : 0.85f);
+            const uint16_t sh = f16_gpu::f16_from_f32(sycl::fmin(am_vec * c, 65504.0f)) & 0x7FFFu;
+            const float s_vec = f16_gpu::f32_from_f16(sh);
+            const float s_g = s_vec * ((float) r_g * (1.0f / 63.0f));
+            const float inv = s_g > 0.0f ? 1.0f / s_g : 0.0f;
+            float e = 0.0f;
+#pragma unroll
+            for (int k = 0; k < VPL; ++k) {
+                const float z = y[k] * inv;
+                const float q = k5v4_level(CBITS, mode, nearest_code(mode, z));
+                const float d = sycl::fma(q, s_g, -y[k]);
+                e = sycl::fma(d, d, e);
+            }
+            for (int o = 1; o < WARP; o <<= 1) e += strata_shfl_xor(sg, e, (size_t) o);
+            if ((mode == 0 && cj == 0) || e < best_err) {
+                best_err = e;
+                best_mode = mode;
+                best_sh = sh;
+            }
+        }
+    }
+
+    const float s_vec = f16_gpu::f32_from_f16(best_sh);
+    const float s_g = s_vec * ((float) r_g * (1.0f / 63.0f));
+    const float inv = s_g > 0.0f ? 1.0f / s_g : 0.0f;
+    int code[VPL];
+#pragma unroll
+    for (int k = 0; k < VPL; ++k) code[k] = nearest_code(best_mode, y[k] * inv);
+
+    uint32_t lo_pack = 0u;
+#pragma unroll
+    for (int k = 0; k < VPL; ++k) lo_pack |= ((uint32_t) code[k] & 15u) << (4 * k);
+    constexpr int LPB = 8 / VPL;   // lanes sharing one MSB byte (K plane)
+    uint32_t msb_byte = 0u;
+    if constexpr (!IS_V) {
+#pragma unroll
+        for (int k = 0; k < VPL; ++k) msb_byte |= (((uint32_t) code[k] >> 4) & 1u) << k;
+        msb_byte <<= (lane & (LPB - 1)) * VPL;
+#pragma unroll
+        for (int o = 1; o < LPB; o <<= 1) msb_byte |= strata_shfl_xor(sg, msb_byte, (size_t) o);
+    }
+    uint64_t hdr = (uint64_t) (best_sh & 0x7FFFu) | ((uint64_t) best_mode << 15);
+#pragma unroll
+    for (int gg = 0; gg < NGRP; ++gg) {
+        const int rg_g = sycl::select_from_group(sg, r_g, (size_t) (gg * LPG));
+        hdr |= (uint64_t) (rg_g & 63) << (16 + 6 * gg);
+    }
+
+    const auto store_row = [&](uint8_t* pool, long long dst_row) {
+        uint8_t* dst = pool + dst_row * (long long) ROW_BYTES;
+        if constexpr (VPL == 8) reinterpret_cast<uint32_t*>(dst)[lane] = lo_pack;
+        else if constexpr (VPL == 4) reinterpret_cast<uint16_t*>(dst)[lane] = (uint16_t) lo_pack;
+        else dst[lane] = (uint8_t) lo_pack;
+        if constexpr (!IS_V) {
+            if ((lane & (LPB - 1)) == 0) dst[HD / 2 + (lane * VPL) / 8] = (uint8_t) msb_byte;
+        }
+        if (lane == 0) *reinterpret_cast<uint64_t*>(dst + HDR_OFF) = hdr;
+    };
+    if (page >= 0 && vram_row != nullptr) store_row(vram_row, row);
+    if (host.k_i4r != nullptr) store_row(IS_V ? host.v_i4r : host.k_i4r, row_id);
+    if (stage.k_i4r != nullptr) store_row(IS_V ? stage.v_i4r : stage.k_i4r, row_id);
+}
+
+template<int HD>
+inline void quantize_store_k5v4_row(const sycl::sub_group& sg, int lane, const float (&y)[HD / WARP], bool is_v,
+                                    long long page, long long row, long long row_id, uint8_t* k_i4r, uint8_t* v_i4r,
+                                    const KvHostPools& host, const KvHostPools& stage) {
+    if (is_v)
+        quantize_store_k5v4_plane<HD, true>(sg, lane, y, page, row, row_id, k_i4r, v_i4r, host, stage);
+    else
+        quantize_store_k5v4_plane<HD, false>(sg, lane, y, page, row, row_id, k_i4r, v_i4r, host, stage);
+}
+
 template<int HD, int BITS>
 sycl::event launch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int page_size, int planes,
                           int64_t cur_stride, int n_sink, const KvHostPools& host, const KvHostPools& stage) {
     static_assert(HD == 64 || HD == 128 || HD == 256);
-    static_assert(BITS == 4 || BITS == 6);
+    static_assert(BITS == 4 || BITS == 5 || BITS == 6);
     constexpr int VPL = HD / WARP;
     constexpr int rows_per_group = 4;
     const int64_t total_rows = p.n_tok * (int64_t) planes * (int64_t) kv_heads;
@@ -283,7 +430,10 @@ sycl::event launch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int p
                     for (int k = 0; k < VPL; ++k) sink_dst[soff + k] = bf16_from_f32(y[k]);
                 }
             }
-            quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, is_v, p.k_i4r, p.v_i4r, host, stage);
+            if constexpr (BITS == 5)
+                quantize_store_k5v4_row<HD>(sg, lane, y, is_v, page, row, row_id, p.k_i4r, p.v_i4r, host, stage);
+            else
+                quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, is_v, p.k_i4r, p.v_i4r, host, stage);
         });
 }
 
@@ -309,7 +459,7 @@ sycl::event launch_fused_qk_kv(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int
                                int n_sink, const KvHostPools& host, const KvHostPools& stage, MRope mtab, RopeTab tab,
                                float theta_scale, bool scaled, RopeKernelArgs ka) {
     static_assert(HD == 64 || HD == 128 || HD == 256);
-    static_assert(BITS == 4 || BITS == 6);
+    static_assert(BITS == 4 || BITS == 5 || BITS == 6);
     static_assert(N_ROT == 0 || N_ROT == 64 || N_ROT == HD);
     constexpr int VPL = HD / WARP;
     constexpr int rows_per_group = 4;
@@ -415,7 +565,11 @@ sycl::event launch_fused_qk_kv(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int
                         for (int k = 0; k < VPL; ++k) sink_dst[soff + k] = bf16_from_f32(y[k]);
                     }
                 }
-                quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, is_v, a.k_i4r, a.v_i4r, host, stage);
+                if constexpr (BITS == 5)
+                    quantize_store_k5v4_row<HD>(sg, lane, y, is_v, page, row, row_id, a.k_i4r, a.v_i4r, host, stage);
+                else
+                    quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, is_v, a.k_i4r, a.v_i4r, host,
+                                                     stage);
             }
         });
 }
@@ -443,14 +597,15 @@ template<int HD>
 sycl::event dispatch_fused(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int n_head, int kv_heads, int page_size,
                            int n_sink, const KvHostPools& host, const KvHostPools& stage) {
     if (a.i4r_bits == 6) return dispatch_fused_rot<HD, 6>(q, a, n_head, kv_heads, page_size, n_sink, host, stage);
+    if (a.i4r_bits == 5) return dispatch_fused_rot<HD, 5>(q, a, n_head, kv_heads, page_size, n_sink, host, stage);
     return dispatch_fused_rot<HD, 4>(q, a, n_head, kv_heads, page_size, n_sink, host, stage);
 }
 
 template<int HD>
 sycl::event dispatch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int page_size, int planes,
                             int64_t cur_stride, int n_sink, const KvHostPools& host, const KvHostPools& stage) {
-    if (p.i4r_bits == 6)
-        return launch_append<HD, 6>(q, p, kv_heads, page_size, planes, cur_stride, n_sink, host, stage);
+    if (p.i4r_bits == 6) return launch_append<HD, 6>(q, p, kv_heads, page_size, planes, cur_stride, n_sink, host, stage);
+    if (p.i4r_bits == 5) return launch_append<HD, 5>(q, p, kv_heads, page_size, planes, cur_stride, n_sink, host, stage);
     return launch_append<HD, 4>(q, p, kv_heads, page_size, planes, cur_stride, n_sink, host, stage);
 }
 
@@ -489,7 +644,7 @@ void kv_append_i4r(const KvAppend& a, const QsaShapes& s, void* stream) {
         throw core::DeviceError("kv_append_i4r: head_dim " + std::to_string(s.head_dim) +
                                 " must be 64, 128 or 256 with positive n_head_kv and page_size");
     if (!kv_i4r_bits_ok(a.i4r_bits))
-        throw core::DeviceError("kv_append_i4r: i4r_bits must be 4 (i4r) or 6 (i6r)");
+        throw core::DeviceError("kv_append_i4r: i4r_bits must be 4 (i4r), 5 (k5v4) or 6 (i6r)");
     if (a.k_i4r == nullptr || a.v_i4r == nullptr)
         throw core::DeviceError("kv_append_i4r: missing i4r/i6r pools");
     if (a.n_tok < 1) return;
@@ -500,13 +655,12 @@ void kv_append_i4r(const KvAppend& a, const QsaShapes& s, void* stream) {
     const int64_t cur_stride = a.cur_stride > 0 ? a.cur_stride : (int64_t) kv_heads * head_dim;
     const KvHostPools host = a.host ? *a.host : KvHostPools{};
     const KvHostPools stage = a.stage ? *a.stage : KvHostPools{};
-    sycl::queue& q = queue_for(stream);
-    sycl::event e;
     const int n_sink = (a.k_sink != nullptr || a.v_sink != nullptr)
                            ? (kv_sink_tokens() > 0 ? kv_sink_tokens() : kKvSinkTokens)
                            : 0;
-    if (head_dim == 256)
-        e = dispatch_append<256>(q, a, kv_heads, page_size, planes, cur_stride, n_sink, host, stage);
+    sycl::queue& q = queue_for(stream);
+    sycl::event e;
+    if (head_dim == 256) e = dispatch_append<256>(q, a, kv_heads, page_size, planes, cur_stride, n_sink, host, stage);
     else if (head_dim == 128)
         e = dispatch_append<128>(q, a, kv_heads, page_size, planes, cur_stride, n_sink, host, stage);
     else e = dispatch_append<64>(q, a, kv_heads, page_size, planes, cur_stride, n_sink, host, stage);
@@ -564,13 +718,14 @@ void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, co
     if (!kv_i4r_hd_ok(s.head_dim) || !kv_i4r_bits_ok(bits))
         throw core::DeviceError("kv_gather_i4r_step: unsupported head_dim or bits");
     if (max_ids <= 0) return;
-    const int n_sink = (k_sink != nullptr || v_sink != nullptr)
-                           ? (kv_sink_tokens() > 0 ? kv_sink_tokens() : kKvSinkTokens)
-                           : 0;
     const int kv_heads = (int) s.n_head_kv;
     const int head_dim = (int) s.head_dim;
     const int page_size = (int) s.page_size;
-    const int row_b = i4r::row_bytes(head_dim, bits);
+    const int row_k = i4r::row_bytes(head_dim, bits, false);
+    const int row_v = i4r::row_bytes(head_dim, bits, true);
+    const int n_sink = (k_sink != nullptr || v_sink != nullptr)
+                           ? (kv_sink_tokens() > 0 ? kv_sink_tokens() : kKvSinkTokens)
+                           : 0;
     const int64_t cap = max_ids * (int64_t) kv_heads * (int64_t) head_dim;
     constexpr int WG = 256;
     const size_t global = (size_t) ((cap + WG - 1) / WG) * WG;
@@ -593,8 +748,8 @@ void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, co
         } else {
             const long long page = (long long) page_table[cell / page_size];
             const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
-            kv = i4r::value(k_i4r + row * (long long) row_b, head_dim, bits, d);
-            vv = i4r::value(v_i4r + row * (long long) row_b, head_dim, bits, d);
+            kv = i4r::value(k_i4r + row * (long long) row_k, head_dim, bits, d, false);
+            vv = i4r::value(v_i4r + row * (long long) row_v, head_dim, bits, d, true);
         }
         k_scratch[i] = f16_gpu::f16_from_f32(kv);
         v_scratch[i] = f16_gpu::f16_from_f32(vv);
@@ -612,7 +767,8 @@ void kv_i4r_refresh_sink(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, c
     const int kv_heads = (int) s.n_head_kv;
     const int head_dim = (int) s.head_dim;
     const int page_size = (int) s.page_size;
-    const int row_b = i4r::row_bytes(head_dim, bits);
+    const int row_k = i4r::row_bytes(head_dim, bits, false);
+    const int row_v = i4r::row_bytes(head_dim, bits, true);
     const int64_t total = n_pos * (int64_t) kv_heads * (int64_t) head_dim;
     constexpr int WG = 256;
     const size_t global = (size_t) ((total + WG - 1) / WG) * WG;
@@ -631,8 +787,8 @@ void kv_i4r_refresh_sink(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, c
             return;
         }
         const int64_t row = (page * kv_heads + h) * page_size + (pos % page_size);
-        k_sink[soff] = bf16_from_f32(i4r::value(k_i4r + row * (int64_t) row_b, head_dim, bits, d));
-        v_sink[soff] = bf16_from_f32(i4r::value(v_i4r + row * (int64_t) row_b, head_dim, bits, d));
+        k_sink[soff] = bf16_from_f32(i4r::value(k_i4r + row * (int64_t) row_k, head_dim, bits, d, false));
+        v_sink[soff] = bf16_from_f32(i4r::value(v_i4r + row * (int64_t) row_v, head_dim, bits, d, true));
     });
     finish(stream, e, "kv_i4r_refresh_sink");
 }
@@ -667,14 +823,63 @@ sycl::event launch_unpack_i4r_int8_256(sycl::queue& q, const uint8_t* k_i4r, con
     });
 }
 
+// k5v4 rows (K 168 B 5-bit, V 136 B 4-bit, per-subgroup scales and codebooks) unpacked into 4 groups of 64 dims:
+// each group is decoded to FP32, takes its own amax and is requantized to int8 codes with scale = f16(amax / 127).
+sycl::event launch_unpack_k5v4_int8_256(sycl::queue& q, const uint8_t* k_i4r, const uint8_t* v_i4r, int64_t n_rows,
+                                        int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale) {
+    constexpr int HD = 256;
+    constexpr int RBK = (int) kv_i4r_plane_bytes_per_head(HD, 5, false);
+    constexpr int RBV = (int) kv_i4r_plane_bytes_per_head(HD, 5, true);
+    constexpr int WG = 256;
+    const int64_t total_rows = n_rows * 2;
+    const size_t n_groups = static_cast<size_t>((total_rows + 7) / 8);
+    return q.parallel_for(sycl::nd_range<1>(n_groups * WG, WG), [=](sycl::nd_item<1> it) {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int row_in_wg = lid >> 5;
+        const int lane = lid & 31;
+        const int64_t g_row = static_cast<int64_t>(it.get_group(0)) * 8 + row_in_wg;
+        if (g_row >= total_rows) return;
+        const bool is_v = g_row >= n_rows;
+        const int64_t row = is_v ? (g_row - n_rows) : g_row;
+        const uint8_t* src = (is_v ? v_i4r : k_i4r) + static_cast<size_t>(row) * static_cast<size_t>(is_v ? RBV : RBK);
+        float vals[8];
+        i4r::values<8>(src, HD, 5, lane * 8, vals, is_v);
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) amax = sycl::fmax(amax, sycl::fabs(vals[i]));
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, (size_t) o));
+        const uint16_t sh = f16_gpu::f16_from_f32(amax / 127.0f);
+        const float sc = f16_gpu::f32_from_f16(sh);
+        const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+        uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float q0 = sycl::fmin(sycl::fmax(sycl::rint(vals[i] * inv), -127.0f), 127.0f);
+            const float q1 = sycl::fmin(sycl::fmax(sycl::rint(vals[i + 4] * inv), -127.0f), 127.0f);
+            w0 |= (uint32_t) (uint8_t) (int8_t) (int) q0 << (8 * i);
+            w1 |= (uint32_t) (uint8_t) (int8_t) (int) q1 << (8 * i);
+        }
+        int8_t* dst_q = (is_v ? v_q : k_q) + static_cast<size_t>(row) * HD;
+        *reinterpret_cast<sycl::uint2*>(dst_q + static_cast<size_t>(lane) * 8u) = sycl::uint2(w0, w1);
+        if ((lane & 7) == 0) {
+            uint16_t* dst_s = (is_v ? v_scale : k_scale) + static_cast<size_t>(row) * 4u +
+                              static_cast<size_t>(lane >> 3);
+            *dst_s = sh;
+        }
+    });
+}
+
 void kv_i4r_unpack_int8(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, int64_t n_rows, int head_dim,
                         int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream) {
     if (n_rows <= 0) return;
     if (head_dim != 256 || !kv_i4r_bits_ok(bits) || !k_i4r || !v_i4r || !k_q || !v_q || !k_scale || !v_scale)
         throw core::DeviceError("kv_i4r_unpack_int8: invalid arguments");
     sycl::queue& q = queue_for(stream);
-    const sycl::event e = bits == 6 ? launch_unpack_i4r_int8_256<6>(q, k_i4r, v_i4r, n_rows, k_q, v_q, k_scale, v_scale)
-                                    : launch_unpack_i4r_int8_256<4>(q, k_i4r, v_i4r, n_rows, k_q, v_q, k_scale, v_scale);
+    const sycl::event e = bits == 6   ? launch_unpack_i4r_int8_256<6>(q, k_i4r, v_i4r, n_rows, k_q, v_q, k_scale, v_scale)
+                          : bits == 5 ? launch_unpack_k5v4_int8_256(q, k_i4r, v_i4r, n_rows, k_q, v_q, k_scale, v_scale)
+                                      : launch_unpack_i4r_int8_256<4>(q, k_i4r, v_i4r, n_rows, k_q, v_q, k_scale, v_scale);
     finish(stream, e, "kv_i4r_unpack_int8");
 }
 
@@ -723,7 +928,7 @@ void qk_norm_rope_fwht_kv_i4r(const QkNormRopeFwhtKvI4r& a, const QsaShapes& s, 
     if (!kv_i4r_hd_ok(s.head_dim) || s.n_head_kv <= 0 || s.page_size <= 0)
         throw core::DeviceError("qk_norm_rope_fwht_kv_i4r: head_dim must be 64, 128 or 256 with positive n_head_kv and page_size");
     if (!kv_i4r_bits_ok(a.i4r_bits))
-        throw core::DeviceError("qk_norm_rope_fwht_kv_i4r: i4r_bits must be 4 (i4r) or 6 (i6r)");
+        throw core::DeviceError("qk_norm_rope_fwht_kv_i4r: i4r_bits must be 4 (i4r), 5 (k5v4) or 6 (i6r)");
     if (a.n_rot != 0 && a.n_rot != 64 && a.n_rot != (int) s.head_dim)
         throw core::DeviceError("qk_norm_rope_fwht_kv_i4r: n_rot must be 0, 64 or head_dim");
     const KvHostPools host = a.host ? *a.host : KvHostPools{};
@@ -738,11 +943,11 @@ void qk_norm_rope_fwht_kv_i4r(const QkNormRopeFwhtKvI4r& a, const QsaShapes& s, 
     const int kv_heads = (int) s.n_head_kv;
     const int head_dim = (int) s.head_dim;
     const int page_size = (int) s.page_size;
-    sycl::queue& q = queue_for(stream);
-    sycl::event e;
     const int n_sink = (a.k_sink != nullptr || a.v_sink != nullptr)
                            ? (kv_sink_tokens() > 0 ? kv_sink_tokens() : kKvSinkTokens)
                            : 0;
+    sycl::queue& q = queue_for(stream);
+    sycl::event e;
     if (head_dim == 256) e = dispatch_fused<256>(q, a, n_head, kv_heads, page_size, n_sink, host, stage);
     else if (head_dim == 128) e = dispatch_fused<128>(q, a, n_head, kv_heads, page_size, n_sink, host, stage);
     else e = dispatch_fused<64>(q, a, n_head, kv_heads, page_size, n_sink, host, stage);
@@ -834,8 +1039,12 @@ sycl::event launch_qsa_kv_prep_append_256(sycl::queue& q, const float* kcur, con
                         const long long page = (long long) page_table[pos / page_size];
                         const long long row = (page * kv_heads + kh) * page_size + (pos % page_size);
                         const long long row_id = ((pos / page_size) * kv_heads + kh) * page_size + (pos % page_size);
-                        quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, false, k_i4r, v_i4r, host,
-                                                         KvHostPools{});
+                        if constexpr (BITS == 5)
+                            quantize_store_k5v4_row<HD>(sg, lane, y, false, page, row, row_id, k_i4r, v_i4r, host,
+                                                        KvHostPools{});
+                        else
+                            quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, false, k_i4r, v_i4r, host,
+                                                             KvHostPools{});
                     }
                     return;
                 }
@@ -862,8 +1071,12 @@ sycl::event launch_qsa_kv_prep_append_256(sycl::queue& q, const float* kcur, con
                     const long long page = (long long) page_table[pos / page_size];
                     const long long row = (page * kv_heads + vh) * page_size + (pos % page_size);
                     const long long row_id = ((pos / page_size) * kv_heads + vh) * page_size + (pos % page_size);
-                    quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, true, k_i4r, v_i4r, host,
-                                                     KvHostPools{});
+                    if constexpr (BITS == 5)
+                        quantize_store_k5v4_row<HD>(sg, lane, y, true, page, row, row_id, k_i4r, v_i4r, host,
+                                                    KvHostPools{});
+                    else
+                        quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, true, k_i4r, v_i4r, host,
+                                                         KvHostPools{});
                     return;
                 }
 
@@ -1016,6 +1229,10 @@ bool qsa_kv_prep_append_i4r(const float* kcur, const float* vcur, const float* k
     sycl::queue& q = queue_for(stream);
     if (bits == 6) {
         launch_qsa_kv_prep_append_256<6>(q, kcur, vcur, k_gamma, eps, mtab, tab, theta_scale, scaled, ka, n_rot, pos_k,
+                                         k_i4r, v_i4r, page_table, step, step_stride, n_tok, (int) s.n_head_kv,
+                                         (int) s.page_size, h, tail_dst, tail_src, tail_n);
+    } else if (bits == 5) {
+        launch_qsa_kv_prep_append_256<5>(q, kcur, vcur, k_gamma, eps, mtab, tab, theta_scale, scaled, ka, n_rot, pos_k,
                                          k_i4r, v_i4r, page_table, step, step_stride, n_tok, (int) s.n_head_kv,
                                          (int) s.page_size, h, tail_dst, tail_src, tail_n);
     } else {

@@ -59,9 +59,13 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         return false;
     }
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
-    const size_t per = st.kv_i4r != 0 ? (size_t) strata::kernels::kv_i4r_bytes_per_head((int) g.head_dim, st.kv_i4r)
+    const size_t per = st.kv_i4r != 0
+                           ? (size_t) strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, st.kv_i4r, false)
                      : st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                      : (size_t) g.head_dim * (int8_keys ? 1 : 2);
+    const size_t per_v = st.kv_i4r != 0
+                             ? (size_t) strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, st.kv_i4r, true)
+                             : per;
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
@@ -81,7 +85,12 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     }
     l.value_data = l.data;
     l.value_scales = l.scales;
-    if (st.kv_hybrid) {
+    if (st.kv_i4r != 0) {
+        if (!product(l.value_data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per_v})) {
+            error = "conversation snapshot: i4r V byte count overflow";
+            return false;
+        }
+    } else if (st.kv_hybrid) {
         if (!product(l.value_data, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                                    (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)})) {
             error = "conversation snapshot: hybrid V byte count overflow";

@@ -62,7 +62,10 @@ const float* fp16_lut() noexcept {
 }
 
 int host_kv_format(const strata::kernels::KvHostPools& h) noexcept {
-    if (h.k_i4r != nullptr) return h.i4r_bits == 6 ? strata::kernels::kKvI6r : strata::kernels::kKvI4r;
+    if (h.k_i4r != nullptr)
+        return h.i4r_bits == 6 ? strata::kernels::kKvI6r
+             : h.i4r_bits == 5 ? strata::kernels::kKvK5v4
+                               : strata::kernels::kKvI4r;
     if (h.k_q4 != nullptr) return strata::kernels::kKvQ4;
     if (h.k_q != nullptr && h.v_q4 != nullptr) return strata::kernels::kKvHybrid;
     if (h.k_q != nullptr) return strata::kernels::kKvInt8;
@@ -104,10 +107,25 @@ inline void decode_row_q4(const uint8_t* q4_pool, int64_t row, int64_t hd, const
     }
 }
 
-inline void decode_row_i4r(const uint8_t* pool, int bits, int64_t row, int64_t hd, const float* lut,
+inline void decode_row_i4r(const uint8_t* pool, int bits, bool is_v, int64_t row, int64_t hd, const float* lut,
                            float* dst) noexcept {
-    const int64_t row_bytes = static_cast<int64_t>(strata::kernels::kv_i4r_bytes_per_head(static_cast<int>(hd), bits));
+    const int64_t row_bytes =
+        static_cast<int64_t>(strata::kernels::kv_i4r_plane_bytes_per_head(static_cast<int>(hd), bits, is_v));
     const uint8_t* r = pool + row * row_bytes;
+    if (bits == 5) {
+        uint64_t hdr = 0;
+        std::memcpy(&hdr, r + (is_v ? hd / 2 : hd / 2 + hd / 8), sizeof(hdr));
+        const int mode = static_cast<int>((hdr >> 15) & 1u);
+        const float s_vec = lut[static_cast<uint16_t>(hdr & 0x7FFFu)];
+        for (int64_t d = 0; d < hd; ++d) {
+            const uint32_t rg = static_cast<uint32_t>((hdr >> (16 + 6 * (d >> 5))) & 63u);
+            const float s_g = s_vec * (static_cast<float>(rg) * (1.0f / 63.0f));
+            uint32_t u = (static_cast<uint32_t>(r[d >> 1]) >> ((d & 1) * 4)) & 15u;
+            if (!is_v) u |= ((static_cast<uint32_t>(r[hd / 2 + (d >> 3)]) >> (d & 7)) & 1u) << 4;
+            dst[d] = strata::kernels::k5v4_level(is_v ? 4 : 5, mode, static_cast<int>(u)) * s_g;
+        }
+        return;
+    }
     uint16_t sbits = 0;
     std::memcpy(&sbits, r + hd * bits / 8, sizeof(sbits));
     const float sc = lut[sbits];
@@ -128,8 +146,9 @@ inline void decode_row_i4r(const uint8_t* pool, int bits, int64_t row, int64_t h
 inline void decode_k_row(const strata::kernels::KvHostPools& h, int fmt, int64_t row, int64_t hd, const float* lut,
                          float* dst) noexcept {
     if (fmt == strata::kernels::kKvF16) decode_row_f16(h.k_pool, row, hd, lut, dst);
-    else if (fmt == strata::kernels::kKvI4r) decode_row_i4r(h.k_i4r, 4, row, hd, lut, dst);
-    else if (fmt == strata::kernels::kKvI6r) decode_row_i4r(h.k_i4r, 6, row, hd, lut, dst);
+    else if (fmt == strata::kernels::kKvI4r) decode_row_i4r(h.k_i4r, 4, false, row, hd, lut, dst);
+    else if (fmt == strata::kernels::kKvK5v4) decode_row_i4r(h.k_i4r, 5, false, row, hd, lut, dst);
+    else if (fmt == strata::kernels::kKvI6r) decode_row_i4r(h.k_i4r, 6, false, row, hd, lut, dst);
     else if (fmt == strata::kernels::kKvQ4) decode_row_q4(h.k_q4, row, hd, lut, dst);
     else decode_row_i8(h.k_q, h.k_scale, row, hd, lut, dst);
 }
@@ -137,8 +156,9 @@ inline void decode_k_row(const strata::kernels::KvHostPools& h, int fmt, int64_t
 inline void decode_v_row(const strata::kernels::KvHostPools& h, int fmt, int64_t row, int64_t hd, const float* lut,
                          float* dst) noexcept {
     if (fmt == strata::kernels::kKvF16) decode_row_f16(h.v_pool, row, hd, lut, dst);
-    else if (fmt == strata::kernels::kKvI4r) decode_row_i4r(h.v_i4r, 4, row, hd, lut, dst);
-    else if (fmt == strata::kernels::kKvI6r) decode_row_i4r(h.v_i4r, 6, row, hd, lut, dst);
+    else if (fmt == strata::kernels::kKvI4r) decode_row_i4r(h.v_i4r, 4, true, row, hd, lut, dst);
+    else if (fmt == strata::kernels::kKvK5v4) decode_row_i4r(h.v_i4r, 5, true, row, hd, lut, dst);
+    else if (fmt == strata::kernels::kKvI6r) decode_row_i4r(h.v_i4r, 6, true, row, hd, lut, dst);
     else if (fmt == strata::kernels::kKvInt8) decode_row_i8(h.v_q, h.v_scale, row, hd, lut, dst);
     else decode_row_q4(h.v_q4, row, hd, lut, dst);
 }

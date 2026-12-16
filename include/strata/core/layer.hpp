@@ -218,7 +218,8 @@ struct QsaState {
     bool kv_q4 = false;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
-    /// Rotated low-bit midrise K/V (`--kv i4r`, `--kv i6r`, kv_i4r.hpp): 4 or 6 bits per value, 132 / 196 B per head
+    /// Rotated low-bit K/V (`--kv i4r`, `--kv k5v4`, `--kv i6r`, kv_i4r.hpp): 4.75, 4 or 6 bits per value;
+    /// 132 / 304 (168 K + 136 V) / 196 B per head at head_dim 256
     int kv_i4r = 0;
     uint8_t* k_i4r = nullptr;
     uint8_t* v_i4r = nullptr;
@@ -344,12 +345,14 @@ bool qsa_kv_q4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// Rotated low-bit midrise K/V (`--kv i4r` = 4, `--kv i6r` = 6, kv_i4r.hpp): 132 / 196 B per cell and head.
+/// Rotated low-bit K/V (`--kv i4r` = 4, `--kv k5v4` = 5, `--kv i6r` = 6, kv_i4r.hpp): 132 / 304 / 196 B per cell and
+/// head at head_dim 256.
 void qsa_set_kv_i4r(int bits);
 int qsa_kv_i4r();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16..kKvI6r).
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16..kKvK5v4).
 inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_i4r == 4) return strata::kernels::kKvI4r;
+    if (st.kv_i4r == 5) return strata::kernels::kKvK5v4;
     if (st.kv_i4r == 6) return strata::kernels::kKvI6r;
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;

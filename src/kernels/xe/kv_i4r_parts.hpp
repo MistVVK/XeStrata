@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
 // src/kernels/xe/kv_i4r_parts.hpp - device/host helpers for the rotated low-bit K/V cache (kv_i4r.hpp), shared by
 // kv_i4r.cpp, qsa_decode_attn_parts.hpp, attn_parts.hpp, flash_attn.cpp, prompt_attn.cpp and kv_split_decode.cpp;
-// after radiance's abi/rad_kv_i4r.h.
+// after radiance's abi/rad_kv_i4r.h, with the k5v4 format from kusuriya-labs/shelf (MIT).
 #pragma once
 
 #include "strata/kernels/kv_i4r.hpp"
@@ -18,8 +19,10 @@ namespace strata::kernels::i4r {
 /// True when bit `d` of kI4rSigns is set (sign flip in D; masks word index to [0..7] for HD <= 256).
 inline bool flip(int d) { return ((kI4rSigns[(d >> 5) & 7] >> (d & 31)) & 1u) != 0u; }
 
-/// Row stride in bytes for one plane (K or V) of one head: HD * bits / 8 + 4 (always 4-byte aligned).
-inline int row_bytes(int head_dim, int bits) { return head_dim * bits / 8 + 4; }
+/// Row stride in bytes for one plane (K or V) of one head (4-byte aligned; k5v4's K and V differ).
+inline int row_bytes(int head_dim, int bits, bool is_v = false) {
+    return (int) kv_i4r_plane_bytes_per_head(head_dim, bits, is_v);
+}
 
 /// Two's complement code bounds: -8..7 (4-bit), -32..31 (6-bit).
 inline int cmin(int bits) { return -(1 << (bits - 1)); }
@@ -103,8 +106,21 @@ inline float row_half_scale(const uint8_t* r, int head_dim, int bits) {
     return 0.5f * row_scale(r, head_dim, bits);
 }
 
-/// Decode one element `d` of an i4r / i6r row `r` in the rotated basis: (c + 0.5) * scale.
-inline float value(const uint8_t* r, int head_dim, int bits, int d) {
+/// Decode one element `d` of an i4r / i6r / k5v4 row `r` in the rotated basis.
+/// i4r/i6r: (c + 0.5) * scale.  k5v4: codebook level(mode, u) * s_g, with s_g = f16(hdr[0..14]) * r_g / 63 for
+/// group g = d >> 5; `is_v` selects the 4-bit V plane (its own header offset and 4-bit codebooks).
+inline float value(const uint8_t* r, int head_dim, int bits, int d, bool is_v = false) {
+    if (bits == 5) {
+        const int hdr_off = kv_i4r_k5v4_hdr_offset(head_dim, is_v);
+        const uint64_t hdr = *reinterpret_cast<const uint64_t*>(r + hdr_off);
+        const int mode = (int) ((hdr >> 15) & 1u);
+        const float s_vec = f16_gpu::f32_from_f16((uint16_t) (hdr & 0x7FFFu));
+        const uint32_t r_g = (uint32_t) ((hdr >> (16 + 6 * (d >> 5))) & 63u);
+        const float s_g = s_vec * ((float) r_g * (1.0f / 63.0f));
+        uint32_t u = ((uint32_t) r[d >> 1] >> ((d & 1) * 4)) & 15u;
+        if (!is_v) u |= (((uint32_t) r[head_dim / 2 + (d >> 3)] >> (d & 7)) & 1u) << 4;
+        return k5v4_level(is_v ? 4 : 5, mode, (int) u) * s_g;
+    }
     const float sc = row_scale(r, head_dim, bits);
     uint32_t u = ((uint32_t) r[d >> 1] >> ((d & 1) * 4)) & 15u;
     if (bits == 6) {
@@ -118,8 +134,39 @@ inline float value(const uint8_t* r, int head_dim, int bits, int d) {
 /// Decode N consecutive elements [dd, dd + N) (N == 4 or N == 8, dd a multiple of N) from row `r`.
 /// Uses one aligned dword/halfword load for the low nibbles and (at 6 bits) one aligned dword load for the high pairs.
 template<int N>
-inline void values(const uint8_t* r, int head_dim, int bits, int dd, float* out) {
+inline void values(const uint8_t* r, int head_dim, int bits, int dd, float* out, bool is_v = false) {
     static_assert(N == 4 || N == 8, "values<N> expects N == 4 or N == 8");
+    if (bits == 5) {
+        const int hdr_off = kv_i4r_k5v4_hdr_offset(head_dim, is_v);
+        const uint64_t hdr = *reinterpret_cast<const uint64_t*>(r + hdr_off);
+        const int mode = (int) ((hdr >> 15) & 1u);
+        const float s_vec = f16_gpu::f32_from_f16((uint16_t) (hdr & 0x7FFFu));
+        const uint32_t r_g = (uint32_t) ((hdr >> (16 + 6 * (dd >> 5))) & 63u);
+        const float s_g = s_vec * ((float) r_g * (1.0f / 63.0f));
+        const int cb = is_v ? 4 : 5;
+        if constexpr (N == 8) {
+            const uint32_t lw = *reinterpret_cast<const uint32_t*>(r + (dd >> 1));
+            uint32_t msb = 0u;
+            if (!is_v) msb = (uint32_t) r[head_dim / 2 + (dd >> 3)];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                uint32_t u = (lw >> (4 * e)) & 15u;
+                if (!is_v) u |= ((msb >> e) & 1u) << 4;
+                out[e] = k5v4_level(cb, mode, (int) u) * s_g;
+            }
+        } else {
+            const uint32_t lw = (uint32_t) *reinterpret_cast<const uint16_t*>(r + (dd >> 1));
+            uint32_t msb = 0u;
+            if (!is_v) msb = ((uint32_t) r[head_dim / 2 + (dd >> 3)] >> (dd & 7)) & 15u;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                uint32_t u = (lw >> (4 * e)) & 15u;
+                if (!is_v) u |= ((msb >> e) & 1u) << 4;
+                out[e] = k5v4_level(cb, mode, (int) u) * s_g;
+            }
+        }
+        return;
+    }
     const float sc = row_scale(r, head_dim, bits);
     if constexpr (N == 8) {
         const uint32_t lw = *reinterpret_cast<const uint32_t*>(r + (dd >> 1));

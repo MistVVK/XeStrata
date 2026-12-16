@@ -252,8 +252,8 @@ void gather16(sycl::queue& queue, const QsaAttnPools& pools, int64_t page_size, 
     const uint8_t *k4 = pools.k_q4, *v4 = pools.v_q4, *ktc = pools.k_tc, *vtc = pools.v_tc;
     const uint8_t *ki4 = pools.k_i4r, *vi4 = pools.v_i4r;
     const uint16_t *ksink = pools.k_sink, *vsink = pools.v_sink;
-    const int n_sink = pools.kv_sink_tokens;
     const int tc_bits = pools.tc_bits, tc_kv = pools.tc_ring_kv, i4_bits = pools.i4r_bits;
+    const int n_sink = pools.kv_sink_tokens;
     const uint8_t* ring = pools.tc_ring;
     const int32_t* tbl = pools.page_table;
     const int64_t PS = page_size, CK = KH * HD;
@@ -263,8 +263,8 @@ void gather16(sycl::queue& queue, const QsaAttnPools& pools, int64_t page_size, 
         const int64_t row = ((int64_t) tbl[c / PS] * KH + g) * PS + c % PS;
         h8 kv, vv;
         if (fmt == kFmtI4r) {
-            kv = i4r_or_sink_row8<HD>(ki4, i4_bits, ksink, c, g, KH, row, dd, n_sink);
-            vv = i4r_or_sink_row8<HD>(vi4, i4_bits, vsink, c, g, KH, row, dd, n_sink);
+            kv = i4r_or_sink_row8<HD>(ki4, i4_bits, ksink, c, g, KH, row, dd, n_sink, false);
+            vv = i4r_or_sink_row8<HD>(vi4, i4_bits, vsink, c, g, KH, row, dd, n_sink, true);
         } else if (fmt == kFmtTcq && ring != nullptr && c >= tcq::ring_coded(ring, HD, tc_kv)) {   // not coded yet
             const int kr = tcq::ring_row(0, (int) (c % kTcqRing), (int) g, tc_kv), vr = kr + kTcqRing * tc_kv;
             kv = i8_row8<HD>(tcq::ring_codes(ring, 0, HD), tcq::ring_scales(ring, 0, HD, tc_kv), kr, dd);

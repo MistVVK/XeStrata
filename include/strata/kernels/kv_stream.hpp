@@ -35,10 +35,11 @@ namespace strata::kernels {
 
 /// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0,
 /// K8V4 (`--kv k8v4`: K as int8 codes + scales, V as rotated q4_0 - three runs, `k_q`, `k_scale`, `v_q4`),
-/// i4r (4-bit rotated midrise), and i6r (6-bit rotated midrise).
+/// i4r (4-bit rotated midrise), i6r (6-bit rotated midrise) and k5v4 (4.75-bit rotated: K 5-bit, V 4-bit, g=32 6-bit
+/// hierarchical scales and Adaptive 2-Mode MidRise/Gauss codebook).
 /// (A bool `int8` argument still reads as kKvF16 / kKvInt8.)  kKvHybrid is 3, the number conversation snapshots
 /// already give K8V4.
-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3, kKvI4r = 4, kKvI6r = 5 };
+enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3, kKvI4r = 4, kKvI6r = 5, kKvK5v4 = 6 };
 
 /// K8V4's halves as the single-format append kernels see them, so a hybrid layer's host copy (and the prompt path's
 /// staging pool) is written by the same calls that write its VRAM pools: K is "int8 whose V is K", V is "q4_0 whose

@@ -203,12 +203,21 @@ inline h8 tcq_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
     return r;
 }
 
-// 8 values of a rotated midrise 4/6-bit pool row (kv_i4r.hpp) from element dd on, as FP16 bits:
-// unpacks exact signed odd int8 codes q = 2c + 1, converts directly to FP16 without FP32 round-trip, and scales by
-// 0.5 * f16_scale (q * 0.5 = c + 0.5 is exact in FP16, avoiding subnormal underflow on tiny scales).
+// 8 values of a rotated low-bit pool row (kv_i4r.hpp: i4r/i6r 4/6-bit or k5v4 5-bit K / 4-bit V) from element dd on, as
+// FP16 bits.  i4r/i6r unpacks exact signed odd int8 codes q = 2c + 1, converts directly to FP16 without FP32
+// round-trip, and scales by 0.5 * f16_scale (exact in FP16, avoiding subnormal underflow on tiny scales); k5v4 decodes
+// the per-subgroup scale and MidRise/Gauss codebook value (is_v selects the 4-bit V plane).
 template<int HD>
-inline h8 i4r_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
-    const uint8_t* r = pool + row * (int64_t) i4r::row_bytes(HD, bits);
+inline h8 i4r_row8(const uint8_t* pool, int bits, int64_t row, int dd, bool is_v = false) {
+    const uint8_t* r = pool + row * (int64_t) i4r::row_bytes(HD, bits, is_v);
+    if (bits == 5) {
+        float v[8];
+        i4r::values<8>(r, HD, 5, dd, v, is_v);
+        h8 out;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) out[e] = sycl::bit_cast<uint16_t>(sycl::half(v[e]));
+        return out;
+    }
     const sycl::half sc = sycl::bit_cast<sycl::half>(*reinterpret_cast<const uint16_t*>(r + HD * bits / 8));
     uint32_t w0 = 0u, w1 = 0u;
     i4r::unpack_s8_8<HD>(r, bits, dd, w0, w1);
@@ -226,7 +235,7 @@ inline h8 i4r_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
 
 template<int HD>
 inline h8 i4r_or_sink_row8(const uint8_t* pool, int bits, const uint16_t* sink, int64_t pos, int64_t kv_head,
-                           int64_t n_kv, int64_t row, int dd, int n_sink = kKvSinkTokens) {
+                           int64_t n_kv, int64_t row, int dd, int n_sink = kKvSinkTokens, bool is_v = false) {
     if (kv_is_sink_pos(pos, n_sink) && sink != nullptr) {
         const uint16_t* sp = sink + kv_sink_row_offset(pos, kv_head, n_kv, HD) + dd;
         h8 r;
@@ -237,7 +246,7 @@ inline h8 i4r_or_sink_row8(const uint8_t* pool, int bits, const uint16_t* sink, 
         }
         return r;
     }
-    return i4r_row8<HD>(pool, bits, row, dd);
+    return i4r_row8<HD>(pool, bits, row, dd, is_v);
 }
 
 // ... a whole block of 32 of a Q4_0 row into dst (4 x 8 values): one scale and 16 bytes read for 32 values

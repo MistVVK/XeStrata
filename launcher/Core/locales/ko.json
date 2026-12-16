@@ -191,6 +191,7 @@
   "setup.kv.choice.fp16": "16비트: 8비트의 2배 메모리",
   "setup.kv.choice.i4r": "회전 4비트: VRAM 절약, 긴 문서에서 약간 덜 정확",
   "setup.kv.choice.i6r": "회전 6비트(권장, 기본값)",
+  "setup.kv.choice.k5v4": "회전 4.75비트(K 5비트 + V 4비트, 적응 코드북): i6r과 i4r 사이의 4.75 bpw",
   "setup.kv.choice.int8": "8비트",
   "setup.kv.choice.k8v4": "키 8비트, 값 4비트: 메모리 약 4분의 3",
   "setup.kv.choice.q4_0": "4비트: 메모리 절반, 긴 문서에서 정밀도가 조금 떨어짐",

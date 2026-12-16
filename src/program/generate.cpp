@@ -706,8 +706,10 @@ void usage() {
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
-                 "  --kv i6r|i4r         KV storage: rotated midrise 6/4-bit K/V with 16-candidate MSE clipping\n"
-                 "                       (196/132 B/head vs int8's 264); default i6r, tight VRAM picks i4r\n"
+                 "  --kv i6r|k5v4|i4r     KV storage: rotated low-bit K/V (i6r 6-bit midrise 196 B/head, k5v4\n"
+                 "                       asymmetric K 5-bit + V 4-bit with g=32 hierarchical scales and Adaptive\n"
+                 "                       2-Mode MidRise/Gauss codebook 304 B/head = 4.75 bpw, i4r 4-bit 132 B/head;\n"
+                 "                       vs int8's 264); default i6r, tight VRAM picks i4r\n"
                  "  --kv fp16|int8       16-bit, or int8 codes + fp16 scale per 64 values (264 B/head)\n"
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
                  "                       slightly lower precision (see Strata's bench/results/2026-09-27-kv-q4)\n"
@@ -3773,8 +3775,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "i4r" && o.kv != "i6r") {
-        std::fprintf(stderr, "xestrata generate: --kv must be fp16, int8, q4_0, k8v4, i4r or i6r\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "i4r" && o.kv != "k5v4" &&
+        o.kv != "i6r") {
+        std::fprintf(stderr, "xestrata generate: --kv must be fp16, int8, q4_0, k8v4, i4r, k5v4 or i6r\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
@@ -3785,7 +3788,7 @@ int main(int argc, char** argv) {
     const char* kv_rot = strata::env_get("KV_ROT");
     strata::core::qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V (upstream 2aa8f72)
-    strata::core::qsa_set_kv_i4r(o.kv == "i4r" ? 4 : o.kv == "i6r" ? 6 : 0);
+    strata::core::qsa_set_kv_i4r(o.kv == "i4r" ? 4 : o.kv == "k5v4" ? 5 : o.kv == "i6r" ? 6 : 0);
     if (o.kv_vram <= 0) {
         if (const char* e = strata::env_get("KV_VRAM")) {
             const long long v = std::strtoll(e, nullptr, 10);
@@ -5295,10 +5298,11 @@ int main(int argc, char** argv) {
                     } else {
                         const int64_t layers = g.n_qsa_layers() + (!o.mtp.empty() ? 1 : 0);
                         const uint64_t hd = (uint64_t) g.head_dim;
+                        const int i4_bits = o.kv == "i4r" ? 4 : o.kv == "k5v4" ? 5 : 6;
                         const uint64_t cell_per_head =
-                            (o.kv == "i4r" || o.kv == "i6r")
-                                ? 2 * (uint64_t) strata::kernels::kv_i4r_bytes_per_head((int) g.head_dim,
-                                                                                        o.kv == "i4r" ? 4 : 6)
+                            (o.kv == "i4r" || o.kv == "i6r" || o.kv == "k5v4")
+                                ? strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, false) +
+                                      strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, true)
                             : o.kv == "q4_0" ? 2 * (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                             : o.kv == "k8v4" ? hd + (hd / strata::kernels::KV_Q8_GROUP) * 2 +
                                                    (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
@@ -5736,9 +5740,11 @@ int main(int argc, char** argv) {
             } else {
                 const int64_t layers = g.n_qsa_layers() + (!o.mtp.empty() ? 1 : 0);
                 const uint64_t hd = (uint64_t) g.head_dim;
+                const int i4_bits = o.kv == "i4r" ? 4 : o.kv == "k5v4" ? 5 : 6;
                 const uint64_t cell_per_head =
-                    (o.kv == "i4r" || o.kv == "i6r")
-                        ? 2 * (uint64_t) strata::kernels::kv_i4r_bytes_per_head((int) g.head_dim, o.kv == "i4r" ? 4 : 6)
+                    (o.kv == "i4r" || o.kv == "i6r" || o.kv == "k5v4")
+                        ? strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, false) +
+                              strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, true)
                     : o.kv == "q4_0" ? 2 * (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                     : o.kv == "k8v4" ? hd + (hd / strata::kernels::KV_Q8_GROUP) * 2 +
                                            (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
@@ -18307,8 +18313,11 @@ int main(int argc, char** argv) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
                     if (st.kv_i4r != 0) {
-                        const int64_t i4b = (int64_t) strata::kernels::kv_i4r_bytes_per_head((int) qs.head_dim, st.kv_i4r);
-                        a = {{h ? st.host.k_i4r : st.k_i4r, i4b}, {h ? st.host.v_i4r : st.v_i4r, i4b}};
+                        const int64_t i4kb =
+                            (int64_t) strata::kernels::kv_i4r_plane_bytes_per_head((int) qs.head_dim, st.kv_i4r, false);
+                        const int64_t i4vb =
+                            (int64_t) strata::kernels::kv_i4r_plane_bytes_per_head((int) qs.head_dim, st.kv_i4r, true);
+                        a = {{h ? st.host.k_i4r : st.k_i4r, i4kb}, {h ? st.host.v_i4r : st.v_i4r, i4vb}};
                     } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};

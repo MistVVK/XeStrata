@@ -2589,7 +2589,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             k::fwht_i4r(P.qcur, T * NH, (int) HD, false, cs);
                         }
                         if (streamed) {
-                            const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                            const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r : opt_.kv_i4r == 5 ? k::kKvK5v4
                                           : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                           : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                             const int64_t old_pages = (pa + qs.page_size - 1) / qs.page_size;
@@ -2949,7 +2949,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         // --kv-resident: stage this layer's cells [0, pa) from the host copy into the staging pool
                         // (the identity layout), then the chunk's cells go to the host copy, the staging pool and the
                         // VRAM ring; the prompt attention reads the staging pool (Qwen3.8-Flash-Next's prompt path)
-                        const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                        const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r : opt_.kv_i4r == 5 ? k::kKvK5v4
                                       : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                       : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                         const int64_t old_pages = (pa + qs.page_size - 1) / qs.page_size;
@@ -3745,7 +3745,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 const int64_t mp0 = p0 + t0 + 1;
                 if (kv_streamed((size_t) mb.attn) && kv_stream_slots_ > 0 &&
                     (mp0 + mT - 1) / qs.page_size - mp0 / qs.page_size >= kv_stream_slots_) {
-                    const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                    const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r : opt_.kv_i4r == 5 ? k::kKvK5v4
                                   : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                   : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                     const int64_t b1 = (mp0 + mT + qs.page_size - 1) / qs.page_size;
@@ -4305,7 +4305,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             const int64_t mp0 = p0 + r0 + 1;
                             if (kv_streamed((size_t) mb.attn) && kv_stream_slots_ > 0 &&
                                 (mp0 + mT - 1) / qs.page_size - mp0 / qs.page_size >= kv_stream_slots_) {
-                                const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                                const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r : opt_.kv_i4r == 5 ? k::kKvK5v4
                                               : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                               : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                                 const int64_t b1 = (mp0 + mT + qs.page_size - 1) / qs.page_size;
@@ -4446,7 +4446,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             }
                         }
                         if (streamed) {
-                            const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                            const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r : opt_.kv_i4r == 5 ? k::kKvK5v4
                                           : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                           : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                             const int64_t old_pages = (pa + qs.page_size - 1) / qs.page_size;

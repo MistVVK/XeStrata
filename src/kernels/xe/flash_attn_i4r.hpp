@@ -1025,6 +1025,7 @@ bool run(sycl::queue& q, const FlashAttnArgs& a, int p, bool ptx_ok) {
         a.pools.k_sink != nullptr || a.pools.v_sink != nullptr || !kv_i4r_bits_ok(a.pools.i4r_bits))
         return false;
     const int bits = a.pools.i4r_bits;
+    if (bits != 4 && bits != 6) return false;   // k5v4's per-subgroup scales use the i4r_or_sink_row8 path
     if (p == 2 && ptx_ok) return bits == 6 ? launch_nv<D, 6>(q, a) : launch_nv<D, 4>(q, a);
     if (p == 3 && has_form(q.get_device(), MatrixForm::wmma))
         return bits == 6 ? launch_wmma<D, 6>(q, a) : launch_wmma<D, 4>(q, a);

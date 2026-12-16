@@ -108,10 +108,10 @@ private:
             bytes += (size_bytes + 255) & ~size_t{255};
         };
         auto& p = planes_[1];
-        if (fmt == kKvI4r || fmt == kKvI6r) {
-            p.i4r_bits = fmt == kKvI6r ? 6 : 4;
-            const size_t n = rows * kv_i4r_bytes_per_head((int) shape_.head_dim, p.i4r_bits);
-            take(p.k_i4r, n); take(p.v_i4r, n);
+        if (fmt == kKvI4r || fmt == kKvI6r || fmt == kKvK5v4) {
+            p.i4r_bits = fmt == kKvI6r ? 6 : fmt == kKvK5v4 ? 5 : 4;
+            take(p.k_i4r, rows * kv_i4r_plane_bytes_per_head((int) shape_.head_dim, p.i4r_bits, false));
+            take(p.v_i4r, rows * kv_i4r_plane_bytes_per_head((int) shape_.head_dim, p.i4r_bits, true));
         } else if (fmt == kKvQ4) {
             const size_t n = rows * kv_q4_bytes_per_head((int) shape_.head_dim);
             take(p.k_q4, n); take(p.v_q4, n);

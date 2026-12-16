@@ -51,11 +51,12 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
         r.src[1] = (const uint8_t*) host.k_scale; r.dst[1] = (uint8_t*) slots.k_scale; r.len[1] = scales;
         r.src[2] = (const uint8_t*) host.v_q4;    r.dst[2] = (uint8_t*) slots.v_q4;    r.len[2] = v;
         r.n = 3;
-    } else if (fmt == kKvI4r || fmt == kKvI6r) {
-        const int bits = fmt == kKvI6r ? 6 : 4;
-        const int bytes = rows * (int) kv_i4r_bytes_per_head((int) s.head_dim, bits);
-        r.src[0] = (const uint8_t*) host.k_i4r; r.dst[0] = (uint8_t*) slots.k_i4r; r.len[0] = bytes;
-        r.src[1] = (const uint8_t*) host.v_i4r; r.dst[1] = (uint8_t*) slots.v_i4r; r.len[1] = bytes;
+    } else if (fmt == kKvI4r || fmt == kKvI6r || fmt == kKvK5v4) {
+        const int bits = fmt == kKvI6r ? 6 : fmt == kKvK5v4 ? 5 : 4;
+        const int kbytes = rows * (int) kv_i4r_plane_bytes_per_head((int) s.head_dim, bits, false);
+        const int vbytes = rows * (int) kv_i4r_plane_bytes_per_head((int) s.head_dim, bits, true);
+        r.src[0] = (const uint8_t*) host.k_i4r; r.dst[0] = (uint8_t*) slots.k_i4r; r.len[0] = kbytes;
+        r.src[1] = (const uint8_t*) host.v_i4r; r.dst[1] = (uint8_t*) slots.v_i4r; r.len[1] = vbytes;
         r.n = 2;
     } else if (fmt == kKvQ4) {
         const int bytes = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
@@ -112,8 +113,11 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
     if (fmt == kKvHybrid)
         return rows * (uint64_t) s.head_dim + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 +
                rows * kv_q4_bytes_per_head((int) s.head_dim);
-    if (fmt == kKvI4r || fmt == kKvI6r)
-        return rows * kv_i4r_bytes_per_head((int) s.head_dim, fmt == kKvI6r ? 6 : 4) * 2;
+    if (fmt == kKvI4r || fmt == kKvI6r || fmt == kKvK5v4) {
+        const int bits = fmt == kKvI6r ? 6 : fmt == kKvK5v4 ? 5 : 4;
+        return rows * (kv_i4r_plane_bytes_per_head((int) s.head_dim, bits, false) +
+                       kv_i4r_plane_bytes_per_head((int) s.head_dim, bits, true));
+    }
     if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
     return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
                           : rows * (uint64_t) s.head_dim * 2 * 2;

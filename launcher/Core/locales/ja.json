@@ -191,6 +191,7 @@
   "setup.kv.choice.fp16": "16 ビット: 8 ビットの 2 倍のメモリ",
   "setup.kv.choice.i4r": "回転 4 ビット：VRAM 少なめ、長文ではやや精度低下",
   "setup.kv.choice.i6r": "回転 6 ビット（推奨・既定）",
+  "setup.kv.choice.k5v4": "回転 4.75 ビット（K 5 ビット + V 4 ビット、適応コードブック）：i6r と i4r の中間",
   "setup.kv.choice.int8": "8 ビット",
   "setup.kv.choice.k8v4": "キーは 8 ビット、値は 4 ビット: メモリは約 4 分の 3",
   "setup.kv.choice.q4_0": "4 ビット: メモリは半分、長い文書では精度が少し落ちます",

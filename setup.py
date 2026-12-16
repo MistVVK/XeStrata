@@ -901,9 +901,10 @@ def ms_meta(repo: str, path: str):
 
 
 HF = hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
-# KV bytes per context token and attention layer: rotated 6-bit 784 (the default), rotated 4-bit 528, 8-bit 1056,
+# KV bytes per context token and attention layer: rotated 6-bit 784 (the default), rotated 4.75-bit k5v4 608
+# (K 5-bit + V 4-bit, g=32 hierarchical scales, Adaptive 2-Mode codebook), rotated 4-bit 528, 8-bit 1056,
 # rotated Q4_0 576, hybrid K8V4 (8-bit K, 4-bit V) 816, 16-bit 2112 (8K and less, and --kv fp16)
-KV_CELL_BYTES = {"i6r": 784, "i4r": 528, "q4_0": 576, "k8v4": 816, "fp16": 2112}
+KV_CELL_BYTES = {"i6r": 784, "k5v4": 608, "i4r": 528, "q4_0": 576, "k8v4": 816, "fp16": 2112}
 PY_PACKAGES = ["numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "pillow", "psutil"]
 REQUIREMENTS = ROOT / "requirements.txt"   # the same packages and their dependencies, pinned (upstream #214)
 # the build helpers, installed into .venv only when an engine or image-encoder build finds none (upstream a24253783)
@@ -9805,7 +9806,8 @@ def choices_from_config(cfg_path: Path) -> dict:
     return {"family": family, "model": model if family == CUSTOM or model in FAMILIES[family].get("models", MODELS)
             else None,
             "context": (0 if ctx == "auto" else int(ctx)) if (ctx := val("--max-context")) else None,
-            "kv": (val("--kv") if val("--kv") in ("i6r", "i4r", "fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
+            "kv": (val("--kv") if val("--kv") in ("i6r", "k5v4", "i4r", "fp16", "int8", "q4_0", "k8v4",
+                                                  "tcq4", "tcq5")
                    else None),
             "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none",
             "vision_detail": (vis.get("detail") if isinstance(vis, dict) and vis.get("detail") in VISION_DETAIL_TIERS
@@ -11543,7 +11545,9 @@ def plain_kv_host_gb(fam: dict, ctx: int, kv: str) -> float:
     """The RAM a plain model's streamed KV host copy takes at a context of `ctx`: its K/V bytes a token (kv_bytes,
     FP16 across the attention layers), scaled by the --kv format.  An estimate (the engine's figure is per layer and
     head, and counts the MTP layer's)."""
-    factor = {"fp16": 1.0, "int8": 0.52, "q4_0": 0.28, "k8v4": 0.40, "i6r": 0.38, "i4r": 0.26}.get(kv, 1.0)
+    factor = {
+        "fp16": 1.0, "int8": 0.52, "q4_0": 0.28, "k8v4": 0.40, "i6r": 0.38, "k5v4": 0.30, "i4r": 0.26,
+    }.get(kv, 1.0)
     return ctx * fam.get("kv_bytes", 0) * factor / 1e9
 
 
@@ -11654,9 +11658,9 @@ def plain_kv_takes(family: str) -> tuple:
     native = (family.startswith("inkling") or fam.get("usuzumi") or fam.get("ernie55")
               or arch in ("inkling2_loop", "ernie5_5_moe"))
     if family == "llmjp" or arch == "qwen3moe":
-        return ("fp16", "int8") if native else ("i6r", "i4r", "fp16", "int8")
+        return ("fp16", "int8") if native else ("i6r", "i4r", "k5v4", "fp16", "int8")
     base = ("fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
-    return base if native else ("i6r", "i4r") + base
+    return base if native else ("i6r", "i4r", "k5v4") + base
 
 
 def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, found: list, gpu_chosen: bool,
@@ -12331,11 +12335,13 @@ OPTIONS = [
                      ["xhigh", "Extra high: very dense text and large diagrams (up to 8,192 on GPU, 1,024 on CPU)"]],
             default="", when=["vision", "vision!=no"]),
     _option("kv", "KV cache precision (the model's memory of the conversation)",
-            "KV cache precision: i6r (default, rotated 6-bit), i4r (rotated 4-bit, less VRAM), int8, q4_0 (half the "
-            "memory, a little less precise), k8v4 (8-bit keys and 4-bit values) or fp16 (16-bit). A model that cannot "
-            "take i6r/i4r falls back to int8 or its native format unless one is named",
+            "KV cache precision: i6r (default, rotated 6-bit), k5v4 (rotated 4.75-bit: K 5-bit + V 4-bit, adaptive "
+            "codebook, between i6r and i4r), i4r (rotated 4-bit, less VRAM), int8, q4_0 (half the memory, a little "
+            "less precise), k8v4 (8-bit keys and 4-bit values) or fp16 (16-bit). A model that cannot take i6r/i4r "
+            "falls back to int8 or its native format unless one is named",
             choices=[["i6r", "Rotated 6-bit (recommended, the default)"],
                      ["i4r", "Rotated 4-bit: less VRAM, a little less precise on long documents"],
+                     ["k5v4", "Rotated 4.75-bit (K 5-bit + V 4-bit, adaptive codebook): 4.75 bpw between i6r and i4r"],
                      ["int8", "8-bit"],
                      ["q4_0", "4-bit: half the memory, a little less precise on long documents"],
                      ["k8v4", "8-bit keys and 4-bit values: about three quarters of the memory"],
@@ -12951,7 +12957,7 @@ def describe() -> dict:
                          # the precisions --kv takes; a plain family's are not asked, i6r (or FP16) unless one is given
                          "kv_takes": ([] if fam.get("image_only")
                                       else list(plain_kv_takes(f)) if fam.get("plain")
-                                      else ["i6r", "i4r", "int8", "q4_0", "k8v4", "fp16"]),
+                                      else ["i6r", "i4r", "k5v4", "int8", "q4_0", "k8v4", "fp16"]),
                          # the options whose choices are the family's own: NAME -> its choices and its default
                          "options": ({"kv": {"choices": list(plain_kv_takes(f)),
                                              "default": "i6r" if "i6r" in plain_kv_takes(f) else "fp16"}}
@@ -14165,8 +14171,9 @@ def main() -> int:
     if kv_choice is None:
         ok("KV cache: automatic (normally rotated 6-bit)")
     else:
-        ok("KV cache: " + {"i6r": "rotated 6-bit", "i4r": "rotated 4-bit", "int8": "8-bit",
-                           "q4_0": "4-bit (Hadamard-rotated)", "k8v4": "8-bit keys, 4-bit values",
+        ok("KV cache: " + {"i6r": "rotated 6-bit", "i4r": "rotated 4-bit",
+                           "k5v4": "rotated 4.75-bit (K 5-bit, V 4-bit)",
+                           "int8": "8-bit", "q4_0": "4-bit (Hadamard-rotated)", "k8v4": "8-bit keys, 4-bit values",
                            "fp16": "16-bit"}.get(kv, kv))
     if mspec.get("vision", fam.get("vision")) is False:     # a size without images
         vision = "none"

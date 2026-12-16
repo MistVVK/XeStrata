@@ -191,6 +191,7 @@
   "setup.kv.choice.fp16": "16-bit: el doble de memoria que 8-bit",
   "setup.kv.choice.i4r": "4 bits rotado: menos VRAM, algo menos preciso en documentos largos",
   "setup.kv.choice.i6r": "6 bits rotado (recomendado, predeterminado)",
+  "setup.kv.choice.k5v4": "4,75 bits rotado (K 5 bits + V 4 bits, tabla adaptativa): 4,75 bpw entre i6r e i4r",
   "setup.kv.choice.int8": "8 bits",
   "setup.kv.choice.k8v4": "Claves de 8-bit y valores de 4-bit: unas tres cuartas partes de la memoria",
   "setup.kv.choice.q4_0": "4-bit: la mitad de memoria, algo menos preciso con documentos largos",

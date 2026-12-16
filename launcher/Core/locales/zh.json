@@ -191,6 +191,7 @@
   "setup.kv.choice.fp16": "16 位：内存是 8 位的两倍",
   "setup.kv.choice.i4r": "旋转 4 位：显存更省，长文档略欠精确",
   "setup.kv.choice.i6r": "旋转 6 位（推荐・默认）",
+  "setup.kv.choice.k5v4": "旋转 4.75 位（K 5 位 + V 4 位，自适应码本）：介于 i6r 与 i4r 之间的 4.75 bpw",
   "setup.kv.choice.int8": "8 位",
   "setup.kv.choice.k8v4": "8 位键和 4 位值：约四分之三的内存",
   "setup.kv.choice.q4_0": "4 位：内存减半，长文档上精度略低",

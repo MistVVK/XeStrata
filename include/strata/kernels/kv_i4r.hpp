@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
-// include/strata/kernels/kv_i4r.hpp - rotated low-bit K/V cache (--kv i4r, i6r), after radiance's abi/rad_kv_i4r.h,
-// adapted to XeStrata's separate paged K and V pools.
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// include/strata/kernels/kv_i4r.hpp - rotated low-bit K/V cache (--kv i4r, i6r, k5v4), after radiance's
+// abi/rad_kv_i4r.h, adapted to XeStrata's separate paged K and V pools, with the k5v4 format (asymmetric 4.75-bit
+// rotated K/V, g=32 6-bit hierarchical scale and Adaptive 2-Mode MidRise/Gauss codebook) from kusuriya-labs/shelf
+// (MIT).
 //
 // Each K or V head row (head_dim 64, 128 or 256) is rotated by the orthogonal signed Sylvester Hadamard matrix
 // R = H D / sqrt(HD), where D flips the sign of dimension i whenever bit i of kI4rSigns is set, and then quantized
@@ -44,17 +47,53 @@ inline constexpr bool kv_i4r_hd_ok(int64_t head_dim) {
     return head_dim == 64 || head_dim == 128 || head_dim == 256;
 }
 
-/// Code widths supported by the i4r / i6r format: 4 (i4r) or 6 (i6r).
-inline constexpr bool kv_i4r_bits_ok(int bits) { return bits == 4 || bits == 6; }
+/// Code widths supported by the rotated low-bit format: 4 (i4r), 5 (k5v4: K 5-bit, V 4-bit) or 6 (i6r).
+inline constexpr bool kv_i4r_bits_ok(int bits) { return bits == 4 || bits == 5 || bits == 6; }
 
-/// Bytes per cell and KV head (one plane, K or V): packed codes + f16 scale + 2 B padding for 4-byte alignment.
-inline constexpr uint64_t kv_i4r_bytes_per_head(int head_dim, int bits) {
+/// Bytes per cell and KV head for one plane (K or V): at 4/6 bits packed codes + f16 scale + 2 B padding; at 5 bits
+/// (k5v4) the K plane is HD/2 + HD/8 + 8 B (low nibbles, 1-bit MSB plane, 8 B header) and the V plane HD/2 + 8 B
+/// (4-bit codes and 8 B header).
+inline constexpr uint64_t kv_i4r_plane_bytes_per_head(int head_dim, int bits, bool is_v) {
+    if (bits == 5)
+        return (uint64_t) head_dim / 2 + (is_v ? 8u : (uint64_t) head_dim / 8 + 8u);
     return (uint64_t) head_dim * (uint64_t) bits / 8 + 4;
+}
+
+/// Bytes per cell and KV head of one plane (K's); 4/6-bit only (use kv_i4r_plane_bytes_per_head for k5v4).
+inline constexpr uint64_t kv_i4r_bytes_per_head(int head_dim, int bits) {
+    return kv_i4r_plane_bytes_per_head(head_dim, bits, false);
 }
 
 /// Bytes per cell (one token, one layer): K and V of every KV head.
 inline uint64_t kv_i4r_bytes_per_cell(const QsaShapes& s, int bits) {
-    return (uint64_t) s.n_head_kv * kv_i4r_bytes_per_head((int) s.head_dim, bits) * 2;
+    return (uint64_t) s.n_head_kv *
+           (kv_i4r_plane_bytes_per_head((int) s.head_dim, bits, false) +
+            kv_i4r_plane_bytes_per_head((int) s.head_dim, bits, true));
+}
+
+/// k5v4 Adaptive 2-Mode codebooks over [-1, +1], origin symmetric: Mode 0 MidRise, Mode 1 strict Lloyd-Max N(0,1)
+/// centroids (Gauss4: 16 levels, Gauss5: 32 levels; positive half ascending).
+inline constexpr float kK5v4Gauss4[8] = {
+    0.047238f, 0.142695f, 0.241299f, 0.345928f, 0.460781f, 0.593020f, 0.757745f, 1.000000f,
+};
+inline constexpr float kK5v4Gauss5[16] = {
+    0.020620f, 0.061919f, 0.103461f, 0.145485f, 0.188293f, 0.232246f, 0.277705f, 0.325144f,
+    0.375162f, 0.428574f, 0.486604f, 0.551019f, 0.624686f, 0.712790f, 0.826532f, 1.000000f,
+};
+
+/// k5v4 codebook level for code `u` in [0, 2^bits): bits 4 (V) or 5 (K), mode 0 MidRise or 1 Gauss.
+inline float k5v4_level(int bits, int mode, int u) {
+    if (mode == 0) {
+        if (bits == 5) return ((float) u - 15.5f) * (1.0f / 15.5f);
+        return ((float) u - 7.5f) * (1.0f / 7.5f);
+    }
+    if (bits == 5) return u < 16 ? -kK5v4Gauss5[15 - u] : kK5v4Gauss5[u - 16];
+    return u < 8 ? -kK5v4Gauss4[7 - u] : kK5v4Gauss4[u - 8];
+}
+
+/// Byte offset of the k5v4 8-byte hierarchical header inside a K (is_v false) or V (is_v true) row.
+inline constexpr int kv_i4r_k5v4_hdr_offset(int head_dim, bool is_v) {
+    return is_v ? head_dim / 2 : head_dim / 2 + head_dim / 8;
 }
 
 /// Signed orthogonal Sylvester Hadamard transform of rows of `head_dim` floats (64, 128 or 256), in place:

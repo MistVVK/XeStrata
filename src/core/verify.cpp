@@ -2003,7 +2003,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 }
                 const bool kv_steps = dec_batch && !batch_rec_;
                 bool kv_prep_appended = false;
-                if (qb && kv_steps && st.kv_i4r != 0 && st.k_sink == nullptr && native_norm_rope_usable((int) HD, (int) s.n_rot)) {
+                if (qb && kv_steps && st.kv_i4r != 0 && st.k_sink == nullptr &&
+                    native_norm_rope_usable((int) HD, (int) s.n_rot)) {
                     kv_prep_appended = qsa_kv_prep_append_i4r(
                         kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (const float*) wkn->data, EPS, rope_scaling(),
                         pos_k + tb * NKV, st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table,
@@ -4448,10 +4449,12 @@ bool Verifier::commit_tree(const strata::spec::SpecTree& tree, const strata::spe
                         ++np;
                     };
                     if (st.kv_i4r != 0) {
-                        const uint32_t i4_u16 =
-                            (uint32_t) (strata::kernels::kv_i4r_bytes_per_head((int) hd, st.kv_i4r) / 2);
-                        add(st.k_i4r, st.host.k_i4r, i4_u16);
-                        add(st.v_i4r, st.host.v_i4r, i4_u16);
+                        const uint32_t k_u16 = (uint32_t) (
+                            strata::kernels::kv_i4r_plane_bytes_per_head((int) hd, st.kv_i4r, false) / 2);
+                        const uint32_t v_u16 = (uint32_t) (
+                            strata::kernels::kv_i4r_plane_bytes_per_head((int) hd, st.kv_i4r, true) / 2);
+                        add(st.k_i4r, st.host.k_i4r, k_u16);
+                        add(st.v_i4r, st.host.v_i4r, v_u16);
                     } else if (st.kv_hybrid) {
                         add(st.k_q, st.host.k_q, q8_u16);
                         add(st.k_scale, st.host.k_scale, sc_u16);

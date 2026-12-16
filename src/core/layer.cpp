@@ -210,7 +210,7 @@ void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 bool qsa_kv_q4() { return g_kv_q4; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
-void qsa_set_kv_i4r(int bits) { g_kv_i4r = (bits == 4 || bits == 6) ? bits : 0; }
+void qsa_set_kv_i4r(int bits) { g_kv_i4r = (bits == 4 || bits == 5 || bits == 6) ? bits : 0; }
 int qsa_kv_i4r() { return g_kv_i4r; }
 uint64_t gdn_buffers_bytes(const ModelGeometry& g) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd),
 // x_q8k
@@ -878,14 +878,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-    const uint64_t i4_row = st.kv_i4r != 0 ? strata::kernels::kv_i4r_bytes_per_head((int) s.head_dim, st.kv_i4r) : 0;
+    const uint64_t i4_krow =
+        st.kv_i4r != 0 ? strata::kernels::kv_i4r_plane_bytes_per_head((int) s.head_dim, st.kv_i4r, false) : 0;
+    const uint64_t i4_vrow =
+        st.kv_i4r != 0 ? strata::kernels::kv_i4r_plane_bytes_per_head((int) s.head_dim, st.kv_i4r, true) : 0;
     st.kv_elastic = -1;
     if (g_kv_elastic && p.mode == 0 && !(g_kv_elastic_usm && ring_cells != 0)) {
         // the elastic K/V: each array at a chunk boundary of the state's own range (or USM buffer in Tier 3)
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
         std::vector<uint64_t> per;   // bytes per page slot of each array, in the order they are assigned below
-        if (st.kv_i4r != 0) per = {slot_rows * i4_row, slot_rows * i4_row};
+        if (st.kv_i4r != 0) per = {slot_rows * i4_krow, slot_rows * i4_vrow};
         else if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
         else if (st.kv_q4) per = {slot_rows * q4_row, slot_rows * q4_row};
         else if (st.kv_int8) per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
@@ -918,8 +921,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_elastic = (int32_t) pools().size();
         pools().push_back(std::move(pool));
     } else if (st.kv_i4r != 0) {
-        st.k_i4r = c.take<uint8_t>(rows * i4_row);
-        st.v_i4r = c.take<uint8_t>(rows * i4_row);
+        st.k_i4r = c.take<uint8_t>(rows * i4_krow);
+        st.v_i4r = c.take<uint8_t>(rows * i4_vrow);
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
@@ -1018,8 +1021,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         g_kv_host_bytes += bytes;
         Cursor hc{d};
         if (st.kv_i4r != 0) {
-            st.host.k_i4r = hc.take<uint8_t>(hrows * i4_row);
-            st.host.v_i4r = hc.take<uint8_t>(hrows * i4_row);
+            st.host.k_i4r = hc.take<uint8_t>(hrows * i4_krow);
+            st.host.v_i4r = hc.take<uint8_t>(hrows * i4_vrow);
             st.host.i4r_bits = st.kv_i4r;
         } else if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
@@ -1073,9 +1076,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*pools()[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
     if (st.kv_i4r != 0) {
-        const size_t i4b = (size_t) strata::kernels::kv_i4r_bytes_per_head((int) s.head_dim, st.kv_i4r);
-        strata::gpu::memset_async(st.k_i4r, 0, rows * i4b, cs);
-        strata::gpu::memset_async(st.v_i4r, 0, rows * i4b, cs);
+        const size_t i4kb = (size_t) strata::kernels::kv_i4r_plane_bytes_per_head((int) s.head_dim, st.kv_i4r, false);
+        const size_t i4vb = (size_t) strata::kernels::kv_i4r_plane_bytes_per_head((int) s.head_dim, st.kv_i4r, true);
+        strata::gpu::memset_async(st.k_i4r, 0, rows * i4kb, cs);
+        strata::gpu::memset_async(st.v_i4r, 0, rows * i4vb, cs);
         if (st.k_sink != nullptr && st.v_sink != nullptr) {
             const size_t sb =
                 (size_t) strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim, strata::kernels::kv_sink_tokens());

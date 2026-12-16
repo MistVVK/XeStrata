@@ -146,8 +146,10 @@ struct Kernel {
                         kk = *reinterpret_cast<const h8*>(p.k_pool + row * D + dd);
                         vv = *reinterpret_cast<const h8*>(p.v_pool + row * D + dd);
                     } else if constexpr (F == kFmtI4r) {
-                        kk = i4r_or_sink_row8<D>(p.k_i4r, p.i4r_bits, p.k_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens);
-                        vv = i4r_or_sink_row8<D>(p.v_i4r, p.i4r_bits, p.v_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens);
+                        kk = i4r_or_sink_row8<D>(p.k_i4r, p.i4r_bits, p.k_sink, c, g, a.n_kv, row, dd,
+                                                 p.kv_sink_tokens, false);
+                        vv = i4r_or_sink_row8<D>(p.v_i4r, p.i4r_bits, p.v_sink, c, g, a.n_kv, row, dd,
+                                                 p.kv_sink_tokens, true);
                     } else {
                         kk = i8_row8<D>(p.k_q, p.k_scale, row, dd);
                         vv = i8_row8<D>(p.v_q, p.v_scale, row, dd);
@@ -471,8 +473,10 @@ struct WmmaKernel {
                 k8 = i8_row8<D>(p.k_q, p.k_scale, row, dd);
                 v8 = i8_row8<D>(p.v_q, p.v_scale, row, dd);
             } else if constexpr (F == kFmtI4r) {
-                k8 = i4r_or_sink_row8<D>(p.k_i4r, p.i4r_bits, p.k_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens);
-                v8 = i4r_or_sink_row8<D>(p.v_i4r, p.i4r_bits, p.v_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens);
+                k8 = i4r_or_sink_row8<D>(p.k_i4r, p.i4r_bits, p.k_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens,
+                                         false);
+                v8 = i4r_or_sink_row8<D>(p.v_i4r, p.i4r_bits, p.v_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens,
+                                         true);
             } else if constexpr (F == kFmtTcq) {
                 if (p.tc_ring != nullptr && c >= tcq::ring_coded(p.tc_ring, D, p.tc_ring_kv)) {
                     const int kr = tcq::ring_row(0, (int) (c % kTcqRing), (int) g, p.tc_ring_kv),
@@ -1219,8 +1223,10 @@ struct DecodeSplitKernel {
                 if (c < end) {
                     const int64_t row = ((int64_t) p.page_table[c / ps_] * a.n_kv + g) * ps_ + c % ps_;
                     if constexpr (F == kFmtI4r) {
-                        kk = i4r_or_sink_row8<D>(p.k_i4r, p.i4r_bits, p.k_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens);
-                        vv = i4r_or_sink_row8<D>(p.v_i4r, p.i4r_bits, p.v_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens);
+                        kk = i4r_or_sink_row8<D>(p.k_i4r, p.i4r_bits, p.k_sink, c, g, a.n_kv, row, dd,
+                                                 p.kv_sink_tokens, false);
+                        vv = i4r_or_sink_row8<D>(p.v_i4r, p.i4r_bits, p.v_sink, c, g, a.n_kv, row, dd,
+                                                 p.kv_sink_tokens, true);
                     } else {
                         kk = i8_row8<D>(p.k_q, p.k_scale, row, dd);
                         vv = i8_row8<D>(p.v_q, p.v_scale, row, dd);
@@ -1564,8 +1570,10 @@ struct DecodeSplitWmmaKernel {
                 k8 = i8_row8<D>(p.k_q, p.k_scale, row, dd);
                 v8 = i8_row8<D>(p.v_q, p.v_scale, row, dd);
             } else if constexpr (F == kFmtI4r) {
-                k8 = i4r_or_sink_row8<D>(p.k_i4r, p.i4r_bits, p.k_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens);
-                v8 = i4r_or_sink_row8<D>(p.v_i4r, p.i4r_bits, p.v_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens);
+                k8 = i4r_or_sink_row8<D>(p.k_i4r, p.i4r_bits, p.k_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens,
+                                         false);
+                v8 = i4r_or_sink_row8<D>(p.v_i4r, p.i4r_bits, p.v_sink, c, g, a.n_kv, row, dd, p.kv_sink_tokens,
+                                         true);
             } else if constexpr (F == kFmtTcq) {
                 if (p.tc_ring != nullptr && c >= tcq::ring_coded(p.tc_ring, D, p.tc_ring_kv)) {
                     const int kr = tcq::ring_row(0, (int) (c % kTcqRing), (int) g, p.tc_ring_kv),
@@ -2049,10 +2057,10 @@ struct FmaKernel {
                     if constexpr (I4R) {
                         const int64_t row = ((int64_t) a.pools.page_table[c / a.page_size] * a.n_kv + h) * a.page_size +
                                             c % a.page_size;
-                        kv = i4r_or_sink_row8<HD>(a.pools.k_i4r, a.pools.i4r_bits, a.pools.k_sink, c, h, a.n_kv, row, dd,
-                                                  a.pools.kv_sink_tokens);
-                        vv = i4r_or_sink_row8<HD>(a.pools.v_i4r, a.pools.i4r_bits, a.pools.v_sink, c, h, a.n_kv, row, dd,
-                                                  a.pools.kv_sink_tokens);
+                        kv = i4r_or_sink_row8<HD>(a.pools.k_i4r, a.pools.i4r_bits, a.pools.k_sink, c, h, a.n_kv, row,
+                                                  dd, a.pools.kv_sink_tokens, false);
+                        vv = i4r_or_sink_row8<HD>(a.pools.v_i4r, a.pools.i4r_bits, a.pools.v_sink, c, h, a.n_kv, row,
+                                                  dd, a.pools.kv_sink_tokens, true);
                     } else {
                         const int64_t row = a.page_table == nullptr
                                                 ? c * a.kv_ld + h * HD
@@ -5775,6 +5783,7 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
                            void* scratch = nullptr, size_t scratch_bytes = 0,
                            const QsaAttnEpilogue* epilogue = nullptr) {
     if (n_q <= 0) return true;
+    if (pools.k_i4r != nullptr && pools.i4r_bits == 5) return false;
     // the matrix engines and the work-group's local memory (26 KiB, 34 KiB with Q4_0 K and V); without them the
     // caller keeps the FP32 kernel
     auto& queue = core::Runtime::get().stream(stream);
@@ -6036,6 +6045,9 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
                        size_t scratch_bytes, const QsaAttnEpilogue* epilogue) {
     if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
     if (n_q <= 0) return true;
+    // k5v4's per-subgroup scales and adaptive codebook are decoded by the values() path (qsa_decode_attn_batch), not
+    // by the single-row-scale matrix-engine selection kernels; the prompt path unpacks k5v4 to INT8 pools for n >= 256.
+    if (pools.k_i4r != nullptr && pools.i4r_bits == 5) return false;
     // STRATA_PROMPT_ATTN_SELECT=0: none of these kernels, the caller's FP32 one (qsa_decode_attn_batch; A/B and the
     // reference arm of the prompt attention's KL)
     static const bool select_on = [] {
