@@ -19,7 +19,8 @@ MAX_PARALLEL = 16
 # the engine's options (ink_main.cpp) with a value, and without
 TAKES_VALUE = (
     "--native", "--max-context", "--slots", "--parallel", "--chunk", "--draft", "--draft-model", "--draft-beam",
-    "--spec", "--vision", "--vision-reader", "--vram-reserve-mib", "--vram-experts-gb", "--ram-experts-gb",
+    "--spec", "--vision", "--vision-reader", "--vram-reserve-mib", "--vram-reserve-gib",
+    "--vram-reserve-later-mib", "--vram-reserve-later-gib", "--vram-experts-gb", "--ram-experts-gb",
     "--threads", "--tail-role-token", "--qsa-indexer", "--qsa", "--qsa-budget", "--qsa-local", "--qsa-sink", "--gpu",
     "--moe-top-k", "--moe-top-k-prefill", "--moe-top-k-core", "--moe-ced-theta", "--moe-ced-native-k", "--llkv-path",
     "--control-vector", "--control-vector-scaled", "--cvec-mode", "--cvec-dir",

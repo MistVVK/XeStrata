@@ -14,12 +14,14 @@
 #include "strata/program/phase_sampling.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -32,6 +34,40 @@ namespace strata::program {
 /// are auto; the tier is filled from this run's routing unless a profile is given as a head start.
 inline int64_t expert_cache_request(const std::string& value) {
     return value == "auto" || value.empty() ? -1 : (int64_t) std::strtoll(value.c_str(), nullptr, 10);
+}
+
+inline long long parse_vram_reserve_mib(const char* s, bool default_gib = false) {
+    if (s == nullptr || *s == '\0') return 0;
+    std::string raw(s);
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) raw.pop_back();
+    std::string low;
+    low.reserve(raw.size());
+    for (char ch : raw) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    bool use_gib = default_gib;
+    size_t num_len = low.size();
+    auto trim_suffix = [&](const char* suf, bool is_gib) {
+        const size_t slen = std::strlen(suf);
+        if (low.size() > slen && low.compare(low.size() - slen, slen, suf) == 0) {
+            num_len = low.size() - slen;
+            use_gib = is_gib;
+            return true;
+        }
+        return false;
+    };
+    if (!trim_suffix("gib", true) && !trim_suffix("mib", false) && !trim_suffix("gb", true) &&
+        !trim_suffix("mb", false) && !trim_suffix("g", true)) {
+        (void) trim_suffix("m", false);
+    }
+    const std::string num = raw.substr(0, num_len);
+    long long out = 0;
+    if (!use_gib && num.find_first_of(".eE") == std::string::npos) {
+        out = std::strtoll(num.c_str(), nullptr, 10);
+    } else {
+        const double val = std::strtod(num.c_str(), nullptr);
+        if (!std::isfinite(val)) return 0;
+        out = use_gib ? std::llround(val * 1024.0) : std::llround(val);
+    }
+    return (out < 0 && out > std::numeric_limits<long long>::min()) ? std::llabs(out) : std::max(0LL, out);
 }
 
 struct SharedOptionFields {
@@ -678,8 +714,8 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
         if (f.tail_role_token) { *f.tail_role_token = v; return 1; }
         if (f.tail_role_token_i32) { *f.tail_role_token_i32 = (int32_t) std::max(-1LL, v); return 1; }
     }
-    if (a == "--vram-reserve-mib") {
-        const long long v = std::strtoll(next(a.c_str()), nullptr, 10);
+    if (a == "--vram-reserve-mib" || a == "--vram-reserve-gib") {
+        const long long v = parse_vram_reserve_mib(next(a.c_str()), a == "--vram-reserve-gib");
         if (f.vram_reserve_mib) {
             *f.vram_reserve_mib = (int) v;
             if (f.vram_reserve_given) *f.vram_reserve_given = true;
@@ -687,8 +723,8 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
         }
         if (f.vram_reserve_mib_i64) { *f.vram_reserve_mib_i64 = std::max<int64_t>(0, v); return 1; }
     }
-    if (a == "--vram-reserve-later-mib") {
-        const long long v = std::strtoll(next(a.c_str()), nullptr, 10);
+    if (a == "--vram-reserve-later-mib" || a == "--vram-reserve-later-gib") {
+        const long long v = parse_vram_reserve_mib(next(a.c_str()), a == "--vram-reserve-later-gib");
         if (f.vram_reserve_later_mib) { *f.vram_reserve_later_mib = (int) v; return 1; }
         if (f.vram_reserve_later_mib_i64) { *f.vram_reserve_later_mib_i64 = std::max<int64_t>(0, v); return 1; }
     }

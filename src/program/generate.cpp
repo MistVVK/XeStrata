@@ -919,6 +919,8 @@ void usage() {
                  "  --vram-free-mib N    size the auto expert cache as if at most N MiB of VRAM were free at the\n"
                  "                       start (setup writes what its warm-up saw, less 32: the free VRAM moves a\n"
                  "                       few MiB between starts, the cache's slots with it, and the answers' bits)\n"
+                 "  --vram-reserve-mib N leave N MiB (also accepts G/GiB suffix) of VRAM free beside the tier\n"
+                 "  --vram-reserve-gib F / --vram-reserve-later-mib N  headroom in GiB, or later-GPU MiB on splits\n"
                  "  --remote-device D[,D2..]|auto  helper GPU(s) (engine numbers, PCI addresses, or auto) dedicated to a\n"
                  "                       secondary expert tier (auto-fits free VRAM unless --expert-cache-deviceN sets N)\n"
                  "  --expert-cache-device1 N  pre-fill N experts on CUDA1 (experimental)\n"
@@ -5329,6 +5331,13 @@ int main(int argc, char** argv) {
                             if (avail && *avail >= need) {
                                 // Pick the largest resident KV cache that leaves comfortable headroom for graphs; on
                                 // tight GPUs step down to qsa_kv_resident_min() (20480) so verify graphs fit cleanly.
+                                const uint64_t pf_kv_est =
+                                    ((prefill_auto_req || o.prefill_auto) && o.max_context >= 131072)
+                                        ? std::max(pf_est,
+                                                   strata::prefill::Prefill::bytes_needed_mix_est(g, mix_pf_ctx, 4096))
+                                        : pf_est;
+                                const uint64_t other_need_kv =
+                                    all_experts_bytes + base_res + pf_kv_est + draft_est + graph_headroom;
                                 const int min_rc = (int) strata::core::qsa_kv_resident_min();
                                 int chosen_rc = min_rc;
                                 for (int cand : {131072, 65536, 32768, min_rc}) {
@@ -5337,7 +5346,7 @@ int main(int argc, char** argv) {
                                     const uint64_t sess_c =
                                         strata::core::session_bytes(g, o.max_context, K, 0, hi0);
                                     chosen_rc = cand;
-                                    if (avail_vram_now >= other_need + sess_c) break;
+                                    if (avail_vram_now >= other_need_kv + sess_c) break;
                                 }
                                 o.kv_resident = chosen_rc;
                                 std::fprintf(stderr,

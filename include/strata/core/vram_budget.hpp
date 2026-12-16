@@ -97,6 +97,12 @@ private:
     PrefillVramBudget(const PrefillVramBudget&) = delete;
     PrefillVramBudget& operator=(const PrefillVramBudget&) = delete;
 
+    static constexpr size_t backing_index(BudgetSlot slot) noexcept {
+        // AuxPromptAttn (attention unpack) and AuxW8Fp8Scratch (GEMM/MoE) have strictly disjoint lifetimes
+        // on the same in-order compute stream; aliasing avoids duplicate 200-320 MiB reservations.
+        if (slot == BudgetSlot::AuxPromptAttn) return static_cast<size_t>(BudgetSlot::AuxW8Fp8Scratch);
+        return static_cast<size_t>(slot);
+    }
     void query_device_locked(uint64_t& free_eff, uint64_t& total_eff, uint64_t& max_alloc_eff,
                              bool& tight, bool& integrated) const;
     uint64_t reserved_sum_locked(int skip_idx = -1) const noexcept;

@@ -127,20 +127,23 @@ uint64_t PrefillVramBudget::slot_cap_locked(BudgetSlot slot, uint64_t pool_rem, 
             break;
         }
         case BudgetSlot::KvStageDoubleBuf: {
-            cap = std::min(cap, pool_rem / 2);
+            cap = std::min(cap, pool_rem);
             break;
         }
         case BudgetSlot::AuxIqrScratch: {
-            cap = std::min<uint64_t>({cap, uint64_t{256} * kMiB, pool_rem / 2});
+            cap = std::min<uint64_t>({cap, uint64_t{256} * kMiB, pool_rem});
             break;
         }
         case BudgetSlot::AuxW8Fp8Scratch: {
             cap = std::min(cap, pool_rem);
             break;
         }
-        case BudgetSlot::AuxGdnChunk:
-        case BudgetSlot::AuxPromptAttn: {
+        case BudgetSlot::AuxGdnChunk: {
             cap = std::min(cap, pool_rem / 2);
+            break;
+        }
+        case BudgetSlot::AuxPromptAttn: {
+            cap = std::min(cap, pool_rem);
             break;
         }
         case BudgetSlot::Count:
@@ -176,8 +179,8 @@ void PrefillVramBudget::configure(uint64_t pool_bytes, uint64_t reserve_eff, boo
 
 BudgetGrant PrefillVramBudget::acquire(BudgetSlot slot, uint64_t want_bytes, uint64_t min_bytes,
                                        uint64_t align_bytes, void* stream) {
-    const size_t idx = static_cast<size_t>(slot);
-    if (idx >= static_cast<size_t>(BudgetSlot::Count) || want_bytes == 0) return {};
+    if (static_cast<size_t>(slot) >= static_cast<size_t>(BudgetSlot::Count) || want_bytes == 0) return {};
+    const size_t idx = backing_index(slot);
 
     const uint64_t align = align_bytes > 0 ? align_bytes : 256;
     const uint64_t want = round_up(want_bytes, align);
@@ -215,11 +218,12 @@ BudgetGrant PrefillVramBudget::acquire(BudgetSlot slot, uint64_t want_bytes, uin
     query_device_locked(free_eff, total_eff, max_alloc_eff, tight, integrated);
 
     const uint64_t reserve = configured_ ? reserve_eff_ : vram_room(total_eff, 1, 192ull * kMiB);
-    // Small runtime workspaces (GDN chunk scan, Split-K, cublasLt) are bounded by slot_cap_locked and should not be
-    // starved when cache sizing already left 128+ MiB of real driver headroom inside the outer VRAM reserve.
+    // Small runtime workspaces (GDN chunk scan, Split-K, cublasLt) and aliased prompt-attention unpack buffers are
+    // bounded by slot_cap_locked and should not be starved when cache sizing already left 128+ MiB of headroom.
     const bool small_ws = slot == BudgetSlot::AuxGdnChunk || slot == BudgetSlot::SplitKWorkspace ||
                           slot == BudgetSlot::CublasLtWorkspace;
-    const uint64_t eff_reserve = small_ws ? std::min<uint64_t>(reserve, 128ull * kMiB) : reserve;
+    const bool light_reserve = small_ws || slot == BudgetSlot::AuxPromptAttn;
+    const uint64_t eff_reserve = light_reserve ? std::min<uint64_t>(reserve, 128ull * kMiB) : reserve;
     const uint64_t live_free_pool = free_eff > eff_reserve ? (free_eff - eff_reserve) : 0;
     const uint64_t other_reserved = reserved_sum_locked(static_cast<int>(idx));
 
@@ -270,8 +274,8 @@ BudgetGrant PrefillVramBudget::acquire(BudgetSlot slot, uint64_t want_bytes, uin
 }
 
 bool PrefillVramBudget::reserve_external(BudgetSlot slot, uint64_t bytes) {
-    const size_t idx = static_cast<size_t>(slot);
-    if (idx >= static_cast<size_t>(BudgetSlot::Count)) return false;
+    if (static_cast<size_t>(slot) >= static_cast<size_t>(BudgetSlot::Count)) return false;
+    const size_t idx = backing_index(slot);
 
     std::lock_guard<std::mutex> lock(mu_);
     SlotState& st = slots_[idx];
@@ -286,8 +290,8 @@ bool PrefillVramBudget::reserve_external(BudgetSlot slot, uint64_t bytes) {
 }
 
 void PrefillVramBudget::release(BudgetSlot slot, void* stream) {
-    const size_t idx = static_cast<size_t>(slot);
-    if (idx >= static_cast<size_t>(BudgetSlot::Count)) return;
+    if (static_cast<size_t>(slot) >= static_cast<size_t>(BudgetSlot::Count)) return;
+    const size_t idx = backing_index(slot);
 
     std::lock_guard<std::mutex> lock(mu_);
     SlotState& st = slots_[idx];
@@ -302,10 +306,10 @@ void PrefillVramBudget::release(BudgetSlot slot, void* stream) {
 
 uint64_t PrefillVramBudget::reclaim_optional(uint64_t need_bytes, void* stream) {
     // Reclaim order per W0-3 contract: Aux* -> KvStageDoubleBuf -> SplitKWorkspace -> CublasLtWorkspace -> GemmScratch.
-    static constexpr std::array<BudgetSlot, 8> kOrder = {
-        BudgetSlot::AuxPromptAttn,
-        BudgetSlot::AuxGdnChunk,
+    // AuxPromptAttn aliases AuxW8Fp8Scratch so only AuxW8Fp8Scratch is visited here.
+    static constexpr std::array<BudgetSlot, 7> kOrder = {
         BudgetSlot::AuxW8Fp8Scratch,
+        BudgetSlot::AuxGdnChunk,
         BudgetSlot::AuxIqrScratch,
         BudgetSlot::KvStageDoubleBuf,
         BudgetSlot::SplitKWorkspace,
@@ -318,7 +322,7 @@ uint64_t PrefillVramBudget::reclaim_optional(uint64_t need_bytes, void* stream) 
     for (BudgetSlot slot : kOrder) {
         if (need_bytes > 0 && freed >= need_bytes) break;
         if (slot == BudgetSlot::KvStageDoubleBuf) continue;  // active cross-stream lease
-        SlotState& st = slots_[static_cast<size_t>(slot)];
+        SlotState& st = slots_[backing_index(slot)];
         if (st.owned && st.ptr != nullptr) {
             const uint64_t b = st.bytes;
             free_owned_locked(st, stream);
