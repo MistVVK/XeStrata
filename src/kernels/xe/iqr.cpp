@@ -1311,8 +1311,8 @@ struct IqrGemvMadgKernel {
     int m_cnt;
     uint32_t n_rt_tot;
     bool add;
-    [[no_unique_address]] std::conditional_t<KW == 1, EmptyGemvPair, sycl::local_accessor<float, 1>> s_red;
-    [[no_unique_address]] std::conditional_t<Paired, PairGemvSide, EmptyGemvPair> pr;
+    std::conditional_t<KW == 1, EmptyGemvPair, sycl::local_accessor<float, 1>> s_red;
+    std::conditional_t<Paired, PairGemvSide, EmptyGemvPair> pr;
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
     void operator()(sycl::nd_item<1> it) const {

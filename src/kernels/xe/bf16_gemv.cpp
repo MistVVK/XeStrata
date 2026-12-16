@@ -1126,7 +1126,7 @@ namespace xmx = sycl::ext::intel::esimd::xmx;
 // (preserving ~1e-5 FP32 accuracy from a single weight read) and register-only 7-stage FWHT-128.
 struct MmvfMultiXmxHadQuantV2EsimdKernel {
     static constexpr int kThreads = 8;
-    static constexpr uint32_t kLocal = static_cast<uint32_t>(kThreads) * 512u;
+    [[maybe_unused]] static constexpr uint32_t kLocal = static_cast<uint32_t>(kThreads) * 512u;
 
     const float* x;
     const uint16_t* w;
