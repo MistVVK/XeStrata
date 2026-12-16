@@ -417,7 +417,7 @@
   },
   "CVEC_FUSE": {
    "reads": [
-    "src/prefill/prefill.cpp:6672"
+    "src/prefill/prefill.cpp:6700"
    ]
   },
   "DBG_GDN": {
@@ -429,12 +429,12 @@
   "DBG_NAN": {
    "reads": [
     "src/core/verify.cpp:3977",
-    "src/prefill/prefill.cpp:4970",
-    "src/prefill/prefill.cpp:5168",
-    "src/prefill/prefill.cpp:5180",
-    "src/prefill/prefill.cpp:6606",
-    "src/prefill/prefill.cpp:6621",
-    "src/prefill/prefill.cpp:6986"
+    "src/prefill/prefill.cpp:4998",
+    "src/prefill/prefill.cpp:5196",
+    "src/prefill/prefill.cpp:5208",
+    "src/prefill/prefill.cpp:6634",
+    "src/prefill/prefill.cpp:6649",
+    "src/prefill/prefill.cpp:7014"
    ]
   },
   "DEBUG": {
@@ -689,7 +689,7 @@
    "reads": [
     "src/prefill/plain_prompt.cpp:2275",
     "src/prefill/prefill.cpp:103",
-    "src/prefill/prefill.cpp:3560"
+    "src/prefill/prefill.cpp:3568"
    ]
   },
   "DYNAMIC_MMVQ_SCRATCH": {
@@ -1130,7 +1130,7 @@
   },
   "IDX_FP16_CHECK": {
    "reads": [
-    "src/prefill/prefill.cpp:4781"
+    "src/prefill/prefill.cpp:4801"
    ]
   },
   "IGNORE_HANG": {
@@ -1421,7 +1421,7 @@
   },
   "KVA_GDN_NORM": {
    "reads": [
-    "src/prefill/prefill.cpp:4424"
+    "src/prefill/prefill.cpp:4432"
    ]
   },
   "KVA_MODE": {
@@ -1676,7 +1676,7 @@
   },
   "LM_PREFETCH": {
    "reads": [
-    "src/prefill/prefill.cpp:7788"
+    "src/prefill/prefill.cpp:7816"
    ]
   },
   "LOGPOS": {
@@ -1783,7 +1783,7 @@
   },
   "MMQ_GROUP_SORT": {
    "reads": [
-    "src/prefill/prefill.cpp:5511"
+    "src/prefill/prefill.cpp:5539"
    ]
   },
   "MMQ_GROUP_SORT_MIXED": {
@@ -2307,8 +2307,8 @@
   },
   "PF_DQ_FUSED": {
    "reads": [
-    "src/prefill/prefill.cpp:6306",
-    "src/prefill/prefill.cpp:8081"
+    "src/prefill/prefill.cpp:6334",
+    "src/prefill/prefill.cpp:8109"
    ]
   },
   "PIN_BISECT": {
@@ -2427,8 +2427,8 @@
   "PLE_BATCH": {
    "reads": [
     "src/core/verify.cpp:1437",
-    "src/prefill/prefill.cpp:3641",
-    "src/prefill/prefill.cpp:7644"
+    "src/prefill/prefill.cpp:3649",
+    "src/prefill/prefill.cpp:7672"
    ]
   },
   "PLE_BATCH_BUFFERED": {
@@ -2546,14 +2546,14 @@
   },
   "PREFILL_DUMP_R": {
    "reads": [
-    "src/prefill/prefill.cpp:6933",
-    "src/prefill/prefill.cpp:8385"
+    "src/prefill/prefill.cpp:6961",
+    "src/prefill/prefill.cpp:8413"
    ]
   },
   "PREFILL_DUMP_R_ALL": {
    "reads": [
-    "src/prefill/prefill.cpp:6946",
-    "src/prefill/prefill.cpp:7248"
+    "src/prefill/prefill.cpp:6974",
+    "src/prefill/prefill.cpp:7276"
    ]
   },
   "PREFILL_EQUAL": {
@@ -2569,13 +2569,13 @@
   "PREFILL_FUSED": {
    "reads": [
     "src/prefill/plain_prompt.cpp:1433",
-    "src/prefill/prefill.cpp:5475"
+    "src/prefill/prefill.cpp:5503"
    ]
   },
   "PREFILL_GROUP_GATHER": {
    "reads": [
     "src/prefill/prefill.cpp:1775",
-    "src/prefill/prefill.cpp:6114"
+    "src/prefill/prefill.cpp:6142"
    ]
   },
   "PREFILL_HC_IN_REGION": {
@@ -2596,13 +2596,13 @@
   },
   "PREFILL_ISSUER": {
    "reads": [
-    "src/prefill/prefill.cpp:4004"
+    "src/prefill/prefill.cpp:4012"
    ]
   },
   "PREFILL_LAYER_MAJOR": {
    "reads": [
     "src/prefill/plain_prompt.cpp:135",
-    "src/prefill/prefill.cpp:7121",
+    "src/prefill/prefill.cpp:7149",
     "src/program/generate.cpp:10169",
     "src/program/generate.cpp:18799"
    ]
@@ -2615,25 +2615,25 @@
   "PREFILL_LM_EVEN": {
    "reads": [
     "src/prefill/plain_prompt.cpp:171",
-    "src/prefill/prefill.cpp:7130"
+    "src/prefill/prefill.cpp:7158"
    ]
   },
   "PREFILL_LM_MARGIN_MIB": {
    "reads": [
     "src/prefill/plain_prompt.cpp:163",
-    "src/prefill/prefill.cpp:7151"
+    "src/prefill/prefill.cpp:7179"
    ]
   },
   "PREFILL_LM_R": {
    "reads": [
     "src/prefill/plain_prompt.cpp:154",
-    "src/prefill/prefill.cpp:7142"
+    "src/prefill/prefill.cpp:7170"
    ]
   },
   "PREFILL_LM_TOKENS": {
    "reads": [
     "src/prefill/plain_prompt.cpp:146",
-    "src/prefill/prefill.cpp:7135"
+    "src/prefill/prefill.cpp:7163"
    ]
   },
   "PREFILL_MMQ": {
@@ -2653,7 +2653,7 @@
   },
   "PREFILL_R_F16": {
    "reads": [
-    "src/prefill/prefill.cpp:4140"
+    "src/prefill/prefill.cpp:4148"
    ]
   },
   "PREFILL_STAGED_3K": {
@@ -2668,8 +2668,8 @@
   },
   "PREFILL_TIMING": {
    "reads": [
-    "src/prefill/prefill.cpp:3387",
-    "src/prefill/prefill.cpp:3392"
+    "src/prefill/prefill.cpp:3395",
+    "src/prefill/prefill.cpp:3400"
    ]
   },
   "PREFILL_WARM": {
@@ -2793,13 +2793,13 @@
   },
   "QSA_DUMP": {
    "reads": [
-    "src/prefill/prefill.cpp:4827"
+    "src/prefill/prefill.cpp:4847"
    ]
   },
   "QSA_DUMP_LAST": {
    "reads": [
-    "src/prefill/prefill.cpp:4828",
-    "src/prefill/prefill.cpp:4829"
+    "src/prefill/prefill.cpp:4848",
+    "src/prefill/prefill.cpp:4849"
    ]
   },
   "QSA_EAGER": {
@@ -3126,7 +3126,7 @@
   },
   "SEL_OVERLAP": {
    "reads": [
-    "src/prefill/prefill.cpp:4759"
+    "src/prefill/prefill.cpp:4779"
    ]
   },
   "SENSENOVA_QSA_DENSE": {
@@ -3422,7 +3422,7 @@
   },
   "STATE_HASH_GDN": {
    "reads": [
-    "src/prefill/prefill.cpp:7079",
+    "src/prefill/prefill.cpp:7107",
     "src/program/generate.cpp:18295"
    ]
   },
@@ -3529,7 +3529,7 @@
     "src/core/device.cpp:1099",
     "src/prefill/gemm.cpp:377",
     "src/prefill/gemm.cpp:453",
-    "src/prefill/prefill.cpp:3695",
+    "src/prefill/prefill.cpp:3703",
     "src/program/generate.cpp:12210",
     "src/program/generate.cpp:1603"
    ]
