@@ -3281,17 +3281,17 @@ template <int N, int LR>
 struct FusedGrUpMixNvKernel {
     static constexpr int D = N * HC;
     static constexpr int BM = 64;
-    static constexpr int BN = 64;
+    static constexpr int BN = 32;
     static constexpr int BK = 32;
-    static constexpr int WG = 256;
+    static constexpr int WG = 128;
     static constexpr int kRowBytes = BK * 2;                     // 64 B (4 x 16B chunks)
     static constexpr int kSaBytes = BM * kRowBytes;              // 4096 B
-    static constexpr int kSbBytes = HC * BN * kRowBytes;         // 16384 B
-    static constexpr int kStageBytes = kSaBytes + kSbBytes;      // 20480 B
-    static constexpr size_t kSmemBytes = 2u * static_cast<size_t>(kStageBytes);  // 40960 B (<= 48 KiB)
+    static constexpr int kSbBytes = HC * BN * kRowBytes;         // 8192 B
+    static constexpr int kStageBytes = kSaBytes + kSbBytes;      // 12288 B
+    static constexpr size_t kSmemBytes = 2u * static_cast<size_t>(kStageBytes);  // 24576 B (<= 32 KiB, 2 CTAs/SM)
     static constexpr size_t kSmemV4 = kSmemBytes / 16u;
 
-    static_assert(LR % BK == 0 && N % BN == 0, "FusedGrUpMixNvKernel requires LR % 32 == 0 and N % 64 == 0");
+    static_assert(LR % BK == 0 && N % BN == 0, "FusedGrUpMixNvKernel requires LR % 32 == 0 and N % 32 == 0");
 
     const uint16_t* lo16;
     const uint16_t* w_up;
@@ -3312,8 +3312,8 @@ struct FusedGrUpMixNvKernel {
         const int lid = (int) it.get_local_id(1);
         const int warp = lid >> 5;
         const int lane = lid & 31;
-        const int wm = warp >> 2;   // 0..1 (32 tokens)
-        const int wn = warp & 3;    // 0..3 (16 cols)
+        const int wm = warp >> 1;   // 0..1 (32 tokens)
+        const int wn = warp & 1;    // 0..1 (16 cols)
         const int l_row = lane & 15;
         const int l_hi = lane >> 4;
         const int gi = lane >> 2;
@@ -3322,11 +3322,14 @@ struct FusedGrUpMixNvKernel {
         auto* base_u8 = reinterpret_cast<uint8_t*>(
             smem.template get_multi_ptr<sycl::access::decorated::no>().get());
 
-        const int ld_r = lid >> 2;
+        // 128 threads load 64x32 sA (2 cp.async/thr) and 4x32x32 sB (4 cp.async/thr).
+        const int ld_r = lid >> 2;  // 0..31
         const int ld_c16 = lid & 3;
-        const int ld_sw = ld_c16 ^ (ld_r & 3);
-        const int64_t ld_tok = t0 + ld_r;
-        const bool a_ok = ld_tok < T;
+        const int ld_sw = ld_c16 ^ ((ld_r >> 1) & 3);
+        const int64_t ld_tok0 = t0 + ld_r;
+        const int64_t ld_tok1 = t0 + ld_r + 32;
+        const bool a0_ok = ld_tok0 < T;
+        const bool a1_ok = ld_tok1 < T;
 
         auto issue_stage = [&](int step, int stage) {
             const int64_t k0 = (int64_t) step * BK + (int64_t) ld_c16 * 8;
@@ -3334,10 +3337,14 @@ struct FusedGrUpMixNvKernel {
             uint8_t* sA = st;
             uint8_t* sB = st + kSaBytes;
             xe::nv::cp_async_cg(sA + (size_t) (ld_r * kRowBytes + ld_sw * 16),
-                                a_ok ? (lo16 + ld_tok * LR + k0) : lo16, a_ok);
+                                a0_ok ? (lo16 + ld_tok0 * LR + k0) : lo16, a0_ok);
+            xe::nv::cp_async_cg(sA + (size_t) ((ld_r + 32) * kRowBytes + ld_sw * 16),
+                                a1_ok ? (lo16 + ld_tok1 * LR + k0) : lo16, a1_ok);
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
-                xe::nv::cp_async_cg(sB + (size_t) ((c * BN + ld_r) * kRowBytes + ld_sw * 16),
+                const int br = c * BN + ld_r;
+                const int b_sw = ld_c16 ^ ((br >> 1) & 3);
+                xe::nv::cp_async_cg(sB + (size_t) (br * kRowBytes + b_sw * 16),
                                     w_up + ((int64_t) c * N + d0 + ld_r) * LR + k0, true);
             }
             xe::nv::cp_async_commit();
@@ -3369,13 +3376,13 @@ struct FusedGrUpMixNvKernel {
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     const int ar = wm * 32 + mt * 16 + l_row;
-                    const int sw = col_c ^ (ar & 3);
+                    const int sw = col_c ^ ((ar >> 1) & 3);
                     xe::nv::ldsm4(af[mt], xe::nv::smem_addr(sA + (size_t) (ar * kRowBytes + sw * 16)));
                 }
 #pragma unroll
                 for (int c = 0; c < HC; ++c) {
                     const int br = c * BN + wn * 16 + l_row;
-                    const int sw = col_c ^ (br & 3);
+                    const int sw = col_c ^ ((br >> 1) & 3);
                     uint32_t bf[4];
                     xe::nv::ldsm4(bf, xe::nv::smem_addr(sB + (size_t) (br * kRowBytes + sw * 16)));
 #pragma unroll
@@ -3639,14 +3646,14 @@ void launch_fused_gr_up_mix(sycl::queue& q, const uint16_t* lo16, const uint16_t
 template <int N, int LR>
 struct FusedGrUpMixWmKernel {
     static constexpr int D = N * HC;
-    static constexpr int BM = 64, BN = 64, BK = 32;
-    static constexpr int WGM = 2, WGN = 4, SGM = 2;
-    static constexpr int NSG = WGM * WGN;  // 8 waves
-    static constexpr int WG = NSG * 32;    // 256 threads
+    static constexpr int BM = 64, BN = 32, BK = 32;
+    static constexpr int WGM = 2, WGN = 2, SGM = 2;
+    static constexpr int NSG = WGM * WGN;  // 4 waves
+    static constexpr int WG = NSG * 32;    // 128 threads
     static constexpr size_t kSaHalves = (size_t) BM * BK;            // 2048 halves (4 KiB)
-    static constexpr size_t kSbHalves = (size_t) HC * BN * BK;       // 8192 halves (16 KiB)
-    static constexpr size_t kStageHalves = kSaHalves + kSbHalves;    // 10240 halves (20 KiB)
-    static constexpr size_t kSmemBytes = 2u * kStageHalves * 2u;     // 40 KiB <= 64 KiB
+    static constexpr size_t kSbHalves = (size_t) HC * BN * BK;       // 4096 halves (8 KiB)
+    static constexpr size_t kStageHalves = kSaHalves + kSbHalves;    // 6144 halves (12 KiB)
+    static constexpr size_t kSmemBytes = 2u * kStageHalves * 2u;     // 24 KiB <= 32 KiB (2 WGs/CU)
     static constexpr size_t kSmemV4 = kSmemBytes / 16u;
     static_assert(LR % BK == 0 && N % BN == 0);
 
@@ -3670,8 +3677,8 @@ struct FusedGrUpMixWmKernel {
         const int tid = (int) it.get_local_id(1);
         const int sg_id = (int) sg.get_group_linear_id();
         const int lane = (int) sg.get_local_linear_id();
-        const int sg_m = sg_id >> 2;  // 0..1
-        const int sg_n = sg_id & 3;   // 0..3
+        const int sg_m = sg_id >> 1;  // 0..1
+        const int sg_n = sg_id & 1;   // 0..1
         const int lo = lane & 15;
         const int hi = lane >> 4;
 
@@ -3685,27 +3692,34 @@ struct FusedGrUpMixWmKernel {
             for (int mt = 0; mt < SGM; ++mt) xe::wmma::fill(sg, acc[c][mt], 0.0f);
         }
 
-        // 256 threads load 64x32 s_a (256 vec8 -> 1/thr) and 256x32 s_b (1024 vec8 -> 4/thr).
+        // 128 threads load 64x32 s_a (256 vec8 -> 2/thr) and 128x32 s_b (512 vec8 -> 4/thr).
         using V8 = sycl::vec<uint16_t, 8>;
-        const int a_r = tid >> 2;
+        const int a_r0 = tid >> 2;
+        const int a_r1 = a_r0 + 32;
         const int a_c8 = tid & 3;
-        const int a_sc = xe::wmma::swiz_chunk<BK>(a_r, a_c8);
+        const int a_sc0 = xe::wmma::swiz_chunk<BK>(a_r0, a_c8);
+        const int a_sc1 = xe::wmma::swiz_chunk<BK>(a_r1, a_c8);
         const int b_c8 = tid & 3;
-        const int b_r0 = tid >> 2;  // 0..63 (repeated across 4 streams)
+        const int b_r0 = tid >> 2;  // 0..31 (repeated across 4 streams)
 
-        auto load_regs = [&](int k0, V8& av, V8 (&bv)[4]) {
-            const int64_t t = t0 + a_r;
-            av = (t < T) ? *reinterpret_cast<const V8*>(lo16 + t * LR + (int64_t) (k0 + a_c8 * 8)) : V8((uint16_t) 0u);
+        auto load_regs = [&](int k0, V8 (&av)[2], V8 (&bv)[4]) {
+            const int64_t t_last = T - 1;
+            const int64_t tr0 = (t0 + a_r0 <= t_last) ? (t0 + a_r0) : t_last;
+            const int64_t tr1 = (t0 + a_r1 <= t_last) ? (t0 + a_r1) : t_last;
+            const int64_t ak = (int64_t) (k0 + a_c8 * 8);
+            av[0] = *reinterpret_cast<const V8*>(lo16 + tr0 * LR + ak);
+            av[1] = *reinterpret_cast<const V8*>(lo16 + tr1 * LR + ak);
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
                 bv[c] = *reinterpret_cast<const V8*>(w_up + ((int64_t) c * N + d0 + b_r0) * LR +
                                                      (int64_t) (k0 + b_c8 * 8));
             }
         };
-        auto store_lds = [&](int stage, const V8& av, const V8 (&bv)[4]) {
+        auto store_lds = [&](int stage, const V8 (&av)[2], const V8 (&bv)[4]) {
             uint16_t* s_a = sm_base + (size_t) stage * kStageHalves;
             uint16_t* s_b = s_a + kSaHalves;
-            *reinterpret_cast<V8*>(s_a + (size_t) a_r * BK + (size_t) a_sc * 8u) = av;
+            *reinterpret_cast<V8*>(s_a + (size_t) a_r0 * BK + (size_t) a_sc0 * 8u) = av[0];
+            *reinterpret_cast<V8*>(s_a + (size_t) a_r1 * BK + (size_t) a_sc1 * 8u) = av[1];
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
                 const int row = c * BN + b_r0;
@@ -3715,7 +3729,7 @@ struct FusedGrUpMixWmKernel {
         };
 
         constexpr int kSteps = LR / BK;
-        V8 av;
+        V8 av[2];
         V8 bv[4];
         load_regs(0, av, bv);
         store_lds(0, av, bv);
@@ -3804,8 +3818,9 @@ struct HcWriteWmKernel {
     static constexpr int Dt = Nt * HC;
     static constexpr int kMaxK = 16;
     static constexpr size_t kSlmRowOff = 0u;
-    static constexpr size_t kSlmRedOff = kSlmRowOff + sizeof(int64_t) * BM * kMaxK;         // 256
-    static constexpr size_t kSlmWOff   = kSlmRedOff + sizeof(float) * HC * BM * kWarps;     // <= 576
+    static constexpr size_t kSlmRedOff = kSlmRowOff + sizeof(int64_t) * BM * kMaxK;
+    static constexpr size_t kSlmInjOff = kSlmRedOff + sizeof(float) * HC * BM * kWarps;
+    static constexpr size_t kSlmWOff   = kSlmInjOff + sizeof(float) * BM * HC * kWarps;
     static constexpr size_t kSlmSgOff  = kSlmWOff + sizeof(float) * BM * kMaxK;
     static constexpr size_t kSlmScOff  = kSlmSgOff + sizeof(float) * BM;
     static constexpr size_t kSlmBytes  = (kSlmScOff + sizeof(float) * BM * HC + 63u) & ~size_t{63u};
@@ -3837,6 +3852,16 @@ struct HcWriteWmKernel {
                     sycl::bit_cast<float>(u.w() << 16), sycl::bit_cast<float>(u.w() & 0xFFFF0000u));
     }
 
+    static inline uint32_t pack_bf16x2(float f0, float f1) {
+#if STRATA_NV_MMA
+        uint32_t r;
+        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(f1), "f"(f0));
+        return r;
+#else
+        return (uint32_t) bf16_from_f32(f0) | ((uint32_t) bf16_from_f32(f1) << 16);
+#endif
+    }
+
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
         const auto grp = it.get_group();
@@ -3853,6 +3878,7 @@ struct HcWriteWmKernel {
         uint8_t* sm_ptr = sm.template get_multi_ptr<sycl::access::decorated::no>().get();
         auto* sh_row = reinterpret_cast<int64_t*>(sm_ptr + kSlmRowOff);
         auto* sh_red = reinterpret_cast<float*>(sm_ptr + kSlmRedOff);
+        auto* sh_inj = reinterpret_cast<float*>(sm_ptr + kSlmInjOff);
         auto* sh_w   = reinterpret_cast<float*>(sm_ptr + kSlmWOff);
         auto* sh_sg  = reinterpret_cast<float*>(sm_ptr + kSlmSgOff);
         auto* sh_sc  = reinterpret_cast<float*>(sm_ptr + kSlmScOff);
@@ -3923,7 +3949,7 @@ struct HcWriteWmKernel {
                     const sycl::uint4 u = *(reinterpret_cast<const sycl::uint4*>(Dm) + (size_t) row * kN8 + tid);
                     unpack_bf16x8(u, lo, hi);
                 } else {
-                    const float4* p = reinterpret_cast<const float4*>(Dm) + (size_t) row * kN4 + tid * 2;
+                    const float4* p = reinterpret_cast<const float4*>(Dm) + (size_t) row * kN4 + (size_t) tid * 2u;
                     lo = p[0];
                     hi = p[1];
                 }
@@ -3933,7 +3959,7 @@ struct HcWriteWmKernel {
                     const sycl::uint4 u = *(reinterpret_cast<const sycl::uint4*>(shared) + (size_t) row * kN8 + tid);
                     unpack_bf16x8(u, lo, hi);
                 } else {
-                    const float4* p = reinterpret_cast<const float4*>(shared) + (size_t) row * kN4 + tid * 2;
+                    const float4* p = reinterpret_cast<const float4*>(shared) + (size_t) row * kN4 + (size_t) tid * 2u;
                     lo = p[0];
                     hi = p[1];
                 }
@@ -4053,7 +4079,7 @@ struct HcWriteWmKernel {
                     ss[m] = 0.0f;
                 }
             }
-            float* sh_c = sh_red + (c * BM) * kWarps;
+            float* sh_c = sh_red + (ptrdiff_t) c * BM * kWarps;
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
                 const float ws = warp_sum(sg, ss[m]);
@@ -4083,18 +4109,8 @@ struct HcWriteWmKernel {
                     const int64_t row = (t0 + m) * HC + c;
                     const float4 vlo = vx_lo[m] * (rs[m] * w_lo);
                     const float4 vhi = vx_hi[m] * (rs[m] * w_hi);
-                    const uint16_t h0 = bf16_from_f32(vlo.x());
-                    const uint16_t h1 = bf16_from_f32(vlo.y());
-                    const uint16_t h2 = bf16_from_f32(vlo.z());
-                    const uint16_t h3 = bf16_from_f32(vlo.w());
-                    const uint16_t h4 = bf16_from_f32(vhi.x());
-                    const uint16_t h5 = bf16_from_f32(vhi.y());
-                    const uint16_t h6 = bf16_from_f32(vhi.z());
-                    const uint16_t h7 = bf16_from_f32(vhi.w());
-                    const sycl::uint4 pu((uint32_t) h0 | ((uint32_t) h1 << 16),
-                                         (uint32_t) h2 | ((uint32_t) h3 << 16),
-                                         (uint32_t) h4 | ((uint32_t) h5 << 16),
-                                         (uint32_t) h6 | ((uint32_t) h7 << 16));
+                    const sycl::uint4 pu(pack_bf16x2(vlo.x(), vlo.y()), pack_bf16x2(vlo.z(), vlo.w()),
+                                         pack_bf16x2(vhi.x(), vhi.y()), pack_bf16x2(vhi.z(), vhi.w()));
                     *reinterpret_cast<sycl::uint4*>(xn16 + (size_t) row * Nt + d) = pu;
                     xh_u[m] = pu;
                 } else {
@@ -4131,13 +4147,12 @@ struct HcWriteWmKernel {
         }
 
         if (do_inj) {
-            sycl::group_barrier(grp);
 #pragma unroll
             for (int m = 0; m < BM; ++m) {
 #pragma unroll
                 for (int co = 0; co < HC; ++co) {
                     const float wv = warp_sum(sg, inj_acc[m][co]);
-                    if (lane == 0) sh_red[(m * HC + co) * kWarps + warp] = wv;
+                    if (lane == 0) sh_inj[(m * HC + co) * kWarps + warp] = wv;
                 }
             }
             sycl::group_barrier(grp);
@@ -4147,7 +4162,7 @@ struct HcWriteWmKernel {
                 if (m < live) {
                     float tot = 0.0f;
 #pragma unroll
-                    for (int w = 0; w < kWarps; ++w) tot += sh_red[tid * kWarps + w];
+                    for (int w = 0; w < kWarps; ++w) tot += sh_inj[tid * kWarps + w];
                     inj_next[(size_t) (t0 + m) * HC + (size_t) co] = tot;
                 }
             }
@@ -4192,6 +4207,7 @@ template <int N, int LR>
 bool launch_fused_gr_up_mix_wm(sycl::queue& q, const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16,
                                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h,
                                uint16_t* mixed16_lo) {
+    if (T <= 0) return true;
     using K = FusedGrUpMixWmKernel<N, LR>;
     const sycl::device d = q.get_device();
     if (d.get_info<sycl::info::device::local_mem_size>() < K::kSmemBytes ||
@@ -4403,20 +4419,20 @@ void launch_fused_gr_down_silu_xe1(sycl::queue& q, const uint16_t* xn16, const u
     if (!stream) core::Runtime::get().wait(ev, "fused_gr_down_silu_xe1");
 }
 
-// Model-agnostic 2-stage XOR-swizzled RDNA3/4 WMMA BF16 fused HC down+silu kernel (BM=64, BN=64, BK=32, 4 waves = 128
-// threads, 16 KiB LDS, 0 bank conflicts, 1 barrier/step, zero-LDS / zero-barrier register epilogue).
+// Model-agnostic 2-stage XOR-swizzled RDNA3/4 WMMA BF16 fused HC down+silu kernel (BM=64, BN=64, BK=64, 4 waves = 128
+// threads, 32 KiB LDS -> 2 WGs/CU, 0 bank conflicts, 1 barrier/step, zero-LDS / zero-barrier register epilogue).
 struct FusedGrDownSiluWmKernel {
     static constexpr int BM = 64;
     static constexpr int BN = 64;
-    static constexpr int BK = 32;
+    static constexpr int BK = 64;
     static constexpr int WGM = 2, WGN = 2;
     [[maybe_unused]] static constexpr int SGM = 2, SGN = 2;
-    static constexpr int NSG = WGM * WGN;                            // 4 waves
-    static constexpr int WG = NSG * 32;                              // 128 threads
-    static constexpr size_t kSaHalves = (size_t) BM * BK;            // 2048 halves (4 KiB)
-    static constexpr size_t kSbHalves = (size_t) BN * BK;            // 2048 halves (4 KiB)
-    static constexpr size_t kStageHalves = kSaHalves + kSbHalves;    // 4096 halves (8 KiB)
-    static constexpr size_t kSmemBytes = 2u * kStageHalves * 2u;     // 16 KiB <= 64 KiB
+    static constexpr int NSG = WGM * WGN;                         // 4 waves
+    static constexpr int WG = NSG * 32;                           // 128 threads
+    static constexpr size_t kSaHalves = (size_t) BM * BK;         // 4096 halves (8 KiB)
+    static constexpr size_t kSbHalves = (size_t) BN * BK;         // 4096 halves (8 KiB)
+    static constexpr size_t kStageHalves = kSaHalves + kSbHalves; // 8192 halves (16 KiB)
+    static constexpr size_t kSmemBytes = 2u * kStageHalves * 2u;  // 32 KiB <= 64 KiB (2 WGs/CU)
     static constexpr size_t kSmemV4 = kSmemBytes / 16u;
 
     const uint16_t* xn16;
@@ -4437,8 +4453,8 @@ struct FusedGrDownSiluWmKernel {
         const int tid = (int) it.get_local_id(1);
         const int sg_id = (int) sg.get_group_linear_id();
         const int lane = (int) sg.get_local_linear_id();
-        const int sg_m = sg_id >> 1;  // 0..1
-        const int sg_n = sg_id & 1;   // 0..1
+        const int sg_m = sg_id / WGN;  // 0..1
+        const int sg_n = sg_id % WGN;  // 0..1
         const int lo = lane & 15;
         const int hi = lane >> 4;
 
@@ -4452,34 +4468,44 @@ struct FusedGrDownSiluWmKernel {
             for (int nt = 0; nt < SGN; ++nt) xe::wmma::fill(sg, acc[mt][nt], 0.0f);
         }
 
-        // 128 threads load 64x32 s_a (2 vec8/thr) and 64x32 s_b (2 vec8/thr).
+        // 128 threads load 64x64 s_a (4 vec8/thr) and 64x64 s_b (4 vec8/thr) with clamped unconditional loads.
         using V8 = sycl::vec<uint16_t, 8>;
-        const int r0 = tid >> 2;  // 0..31
-        const int c8 = tid & 3;
-        const int sc0 = xe::wmma::swiz_chunk<BK>(r0, c8);
-        const int sc1 = xe::wmma::swiz_chunk<BK>(r0 + 32, c8);
-        const int64_t tok0 = t0 + r0;
-        const int64_t tok1 = tok0 + 32;
+        const int r0 = tid >> 3;  // 0..15
+        const int c8 = tid & 7;   // 0..7
+        const int sc = xe::wmma::swiz_chunk<BK>(r0, c8);
+        const int64_t t_last = T - 1;
 
-        auto load_regs = [&](int64_t k0, V8 (&av)[2], V8 (&bv)[2]) {
+        auto load_a = [&](int64_t k0, V8 (&av)[4]) {
             const int64_t ko = k0 + (int64_t) (c8 * 8);
-            av[0] = (tok0 < T) ? *reinterpret_cast<const V8*>(xn16 + tok0 * D + ko) : V8((uint16_t) 0u);
-            av[1] = (tok1 < T) ? *reinterpret_cast<const V8*>(xn16 + tok1 * D + ko) : V8((uint16_t) 0u);
-            bv[0] = *reinterpret_cast<const V8*>(w_down + (n0 + r0) * D + ko);
-            bv[1] = *reinterpret_cast<const V8*>(w_down + (n0 + r0 + 32) * D + ko);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int64_t rt = t0 + r0 + m * 16;
+                const int64_t tr = (rt <= t_last) ? rt : t_last;
+                av[m] = *reinterpret_cast<const V8*>(xn16 + tr * D + ko);
+            }
         };
-        auto store_lds = [&](int stage, const V8 (&av)[2], const V8 (&bv)[2]) {
+        auto load_b = [&](int64_t k0, V8 (&bv)[4]) {
+            const int64_t ko = k0 + (int64_t) (c8 * 8);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                bv[m] = *reinterpret_cast<const V8*>(w_down + (n0 + r0 + m * 16) * D + ko);
+            }
+        };
+        auto store_lds = [&](int stage, const V8 (&av)[4], const V8 (&bv)[4]) {
             uint16_t* s_a = sm_base + (size_t) stage * kStageHalves;
             uint16_t* s_b = s_a + kSaHalves;
-            *reinterpret_cast<V8*>(s_a + (size_t) r0 * BK + (size_t) sc0 * 8u) = av[0];
-            *reinterpret_cast<V8*>(s_a + (size_t) (r0 + 32) * BK + (size_t) sc1 * 8u) = av[1];
-            *reinterpret_cast<V8*>(s_b + (size_t) r0 * BK + (size_t) sc0 * 8u) = bv[0];
-            *reinterpret_cast<V8*>(s_b + (size_t) (r0 + 32) * BK + (size_t) sc1 * 8u) = bv[1];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const size_t roff = (size_t) (r0 + m * 16) * BK + (size_t) sc * 8u;
+                *reinterpret_cast<V8*>(s_a + roff) = av[m];
+                *reinterpret_cast<V8*>(s_b + roff) = bv[m];
+            }
         };
 
         const int64_t n_steps = D / BK;
-        V8 av[2], bv[2];
-        load_regs(0, av, bv);
+        V8 av[4], bv[4];
+        load_a(0, av);
+        load_b(0, bv);
         store_lds(0, av, bv);
         sycl::group_barrier(grp);
 
@@ -4487,7 +4513,9 @@ struct FusedGrDownSiluWmKernel {
             const int cur = (int) (step & 1);
             const int nxt = cur ^ 1;
             const bool has_next = (step + 1 < n_steps);
-            if (has_next) load_regs((step + 1) * BK, av, bv);
+            // Keep only the activation tile prefetched across the WMMA: the cache-resident weight tile loads after
+            // the products (cutting the per-work-item spill 144 -> 80 B).
+            if (has_next) load_a((step + 1) * BK, av);
 
             const uint16_t* s_a = sm_base + (size_t) cur * kStageHalves;
             const uint16_t* s_b = s_a + kSaHalves;
@@ -4507,6 +4535,7 @@ struct FusedGrDownSiluWmKernel {
                 }
             }
             if (has_next) {
+                load_b((step + 1) * BK, bv);
                 store_lds(nxt, av, bv);
                 sycl::group_barrier(grp);
             }
@@ -4580,7 +4609,7 @@ struct FusedGrDownSiluNvKernel {
         // 128 threads load 64x32 sA (2 cp.async/thr) and 64x32 sB (2 cp.async/thr).
         const int ld_r = lid >> 2;  // 0..31
         const int ld_c16 = lid & 3;
-        const int ld_sw = ld_c16 ^ (ld_r & 3);
+        const int ld_sw = ld_c16 ^ ((ld_r >> 1) & 3);
         const int64_t ld_tok0 = t0 + ld_r;
         const int64_t ld_tok1 = t0 + ld_r + 32;
         const bool a0_ok = ld_tok0 < T;
@@ -4609,15 +4638,12 @@ struct FusedGrDownSiluNvKernel {
 
         for (int64_t step = 0; step < n_steps; ++step) {
             const int cur = (int) (step % kStages);
+            if (step + 1 < n_steps) xe::nv::cp_async_wait<1>();
+            else xe::nv::cp_async_wait<0>();
+            sycl::group_barrier(grp);
             if (step + (kStages - 1) < n_steps) {
                 issue_stage(step + (kStages - 1), (int) ((step + (kStages - 1)) % kStages));
-                xe::nv::cp_async_wait<kStages - 1>();
-            } else if (step + 1 < n_steps) {
-                xe::nv::cp_async_wait<1>();
-            } else {
-                xe::nv::cp_async_wait<0>();
             }
-            sycl::group_barrier(grp);
 
             const uint8_t* st = base_u8 + (size_t) cur * kStageBytes;
             const uint8_t* sA = st;
@@ -4627,26 +4653,28 @@ struct FusedGrDownSiluNvKernel {
             for (int kk = 0; kk < 2; ++kk) {
                 const int col_c = kk * 2 + l_hi;
                 uint32_t af[2][4];
+                uint32_t bf[2][4];
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     const int ar = wm * 32 + mt * 16 + l_row;
-                    const int sw = col_c ^ (ar & 3);
+                    const int sw = col_c ^ ((ar >> 1) & 3);
                     xe::nv::ldsm4(af[mt], xe::nv::smem_addr(sA + (size_t) (ar * kRowBytes + sw * 16)));
                 }
 #pragma unroll
                 for (int nb = 0; nb < 2; ++nb) {
                     const int br = wn * 32 + nb * 16 + l_row;
-                    const int sw = col_c ^ (br & 3);
-                    uint32_t bf[4];
-                    xe::nv::ldsm4(bf, xe::nv::smem_addr(sB + (size_t) (br * kRowBytes + sw * 16)));
+                    const int sw = col_c ^ ((br >> 1) & 3);
+                    xe::nv::ldsm4(bf[nb], xe::nv::smem_addr(sB + (size_t) (br * kRowBytes + sw * 16)));
+                }
+#pragma unroll
+                for (int nb = 0; nb < 2; ++nb) {
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt) {
-                        xe::nv::mma_f16<true>(acc[mt][nb * 2 + 0], af[mt], bf[0], bf[2]);
-                        xe::nv::mma_f16<true>(acc[mt][nb * 2 + 1], af[mt], bf[1], bf[3]);
+                        xe::nv::mma_f16<true>(acc[mt][nb * 2 + 0], af[mt], bf[nb][0], bf[nb][2]);
+                        xe::nv::mma_f16<true>(acc[mt][nb * 2 + 1], af[mt], bf[nb][1], bf[nb][3]);
                     }
                 }
             }
-            if (step + 1 < n_steps) sycl::group_barrier(grp);
         }
 
         constexpr float kInvHc = 1.0f / (float) HC;
@@ -5042,7 +5070,7 @@ bool fused_gr_down_silu_bf16(const uint16_t* xn16, const uint16_t* w_down, uint1
             if (!stream) core::Runtime::get().wait(ev_nv, "fused_gr_down_silu_nv");
             return true;
         }
-        if (p == 3 && d.get_info<sycl::info::device::local_mem_size>() >= FusedGrDownSiluWmKernel::kSmemBytes &&
+        if (p == 3 && (D % 64) == 0 && d.get_info<sycl::info::device::local_mem_size>() >= FusedGrDownSiluWmKernel::kSmemBytes &&
             d.get_info<sycl::info::device::max_work_group_size>() >= (size_t) FusedGrDownSiluWmKernel::WG) {
             using K = FusedGrDownSiluWmKernel;
             const size_t t_tiles = (size_t) ((T + K::BM - 1) / K::BM);
