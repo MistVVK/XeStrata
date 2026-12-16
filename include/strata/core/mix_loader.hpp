@@ -56,7 +56,9 @@ public:
                  const int8_t* pre_xq = nullptr, const float* pre_xs = nullptr, bool pre_xq_rotated = false,
                  bool pre_xq_g256 = false, strata::kernels::iqr::MoeDeferredCombine* deferred_out = nullptr,
                  bool add_to_out = false, bool pre_xq_is_v2 = false, int pre_xq_fwht_block = 0,
-                 uint64_t pre_xq_xform_id = 0, void* shared_join_stream = nullptr);
+                 uint64_t pre_xq_xform_id = 0, void* shared_join_stream = nullptr,
+                 const uint32_t* pre_dedup_n = nullptr, const void* pre_dedup_entries = nullptr,
+                 int pre_dedup_kcap = 0);
     /// Asynchronously prefetch `layer`'s CPU overflow experts into the dedicated PCIe stream slab on the copy stream
     /// so DMA overlaps with Attention / Shared Expert / GPU MoE computation during prefill.
     void prefetch_layer(int64_t layer, void* compute_stream) noexcept;
@@ -80,6 +82,7 @@ public:
         return ext_scratch_bytes >= need;
     }
     bool all_gpu_resident() const noexcept { return loaded_ && cpu_experts_ == 0; }
+    int small_batch_dedup_kcap(int64_t layer, int64_t T, int64_t top_k, void* stream) const noexcept;
     const ModelGeometry& geometry() const noexcept { return g_; }
     int64_t vocab_size() const noexcept { return n_vocab_; }
     uint64_t plain_vram_bytes() const noexcept { return plain_bytes_; }

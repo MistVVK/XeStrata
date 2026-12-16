@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 ruc1j
+// SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
 // src/kernels/xe/iqr_moe.cpp - model-agnostic grouped MoE SYCL kernels over IQR-V4 weights (written after radiance's
-// libr4d/r4d_moe_iqr.hip and libref/ref_moe.cpp):
+// libr4d/r4d_moe_iqr.hip and libref/ref_moe.cpp; small-batch routing/pack/CSR fusion after kusuriya-labs/shelf commit
+// 0a70273cc1c2a86bfe54079f9fde51d755da6916, MIT License, Copyright (c) 2026 kusuriya-labs):
 //   - On-device CSR scatter and two-bucket run-map builder (zero host sync, arbitrary n_expert / top_k)
 //   - Direct Split-K 0-LUT DP4a MoE GEMV for decode (T = 1..16) and small-run zero-SLM wave-per-tile DP4a dot_run
 //   - 3-GPU int8 matrix-engine grouped MoE prefill (Intel XMX16/XMX8, AMD RDNA3/4 WMMA, NVIDIA sm_80+ mma_s8, portable
@@ -12,6 +14,7 @@
 //   - Deterministic router-weighted combine with residency-aware skip/fallback support
 
 #include "strata/kernels/iqr_moe.hpp"
+#include "router_top10_token.hpp"
 #include "xe_shuffle.hpp"
 
 #include "amd_wmma.hpp"
@@ -834,6 +837,88 @@ struct MoeCsrScatterKernel {
     }
 };
 
+// 1-dispatch small-batch CSR builder (n_expert <= 512, n_slots <= 256): accumulates slot bitmasks in SLM, then
+// popcount-scans expert counts and scatters ascending slots per expert via ctz without global atomics or 4 barriers.
+template<int N_WORDS>
+struct MoeSmallBatchCsrKernel {
+    static constexpr int kWg = 256;
+    const int32_t* expert_ids;
+    int32_t* expert_off;
+    int32_t* sorted_slots;
+    int32_t* slot_map;
+    int32_t* row_expert;
+    int n_slots;
+    int n_expert;
+    sycl::local_accessor<uint32_t, 1> s_bm;
+
+    [[sycl::reqd_work_group_size(kWg)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const auto grp = it.get_group();
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int total_words = n_expert * N_WORDS;
+        for (int i = tid; i < total_words; i += kWg) s_bm[i] = 0u;
+        sycl::group_barrier(grp);
+
+        if (tid < n_slots) {
+            const int32_t e = expert_ids[tid];
+            if (e >= 0 && e < n_expert) {
+                const uint32_t utid = static_cast<uint32_t>(tid);
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>
+                    lref(s_bm[e * N_WORDS + static_cast<int>(utid >> 5u)]);
+                lref.fetch_or(1u << (utid & 31u));
+            } else {
+                slot_map[tid] = -1;
+            }
+        }
+        sycl::group_barrier(grp);
+
+        int32_t carry = 0;
+        for (int base = 0; base < n_expert; base += kWg) {
+            const int e = base + tid;
+            uint32_t m[N_WORDS]{};
+            int32_t cnt = 0;
+            if (e < n_expert) {
+                const int bm_base = e * N_WORDS;
+#pragma unroll
+                for (int w = 0; w < N_WORDS; ++w) {
+                    const uint32_t v = s_bm[bm_base + w];
+                    m[w] = v;
+                    cnt += static_cast<int32_t>(sycl::popcount(v));
+                }
+            }
+            const int32_t inc = sycl::inclusive_scan_over_group(grp, cnt, sycl::plus<int32_t>());
+            const int32_t end_off = carry + inc;
+            const int32_t start_off = end_off - cnt;
+            if (base == 0 && tid == 0) expert_off[0] = 0;
+            if (e < n_expert) {
+                expert_off[e + 1] = end_off;
+                if (cnt > 0) {
+                    int32_t pos = start_off;
+#pragma unroll
+                    for (int w = 0; w < N_WORDS; ++w) {
+                        uint32_t bits = m[w];
+                        while (bits != 0u) {
+                            const int bit = static_cast<int>(sycl::ctz(bits));
+                            bits &= (bits - 1u);
+                            const int32_t s = (w << 5) + bit;
+                            sorted_slots[pos] = s;
+                            slot_map[s] = pos;
+                            row_expert[pos] = e;
+                            ++pos;
+                        }
+                    }
+                }
+            }
+            carry = sycl::group_broadcast(grp, end_off, static_cast<size_t>(kWg - 1));
+        }
+        if (tid < n_slots && tid >= carry) {
+            sorted_slots[tid] = -1;
+            row_expert[tid] = -1;
+        }
+    }
+};
+
 struct MoeRunMapKernel {
     static constexpr int kWg = 256;
     MoeWeightsDev w;
@@ -1250,6 +1335,180 @@ struct MoeDirectPackUniqueKernel {
         }
         if (tid == 0u) {
             *d_n_entries = tot_hi + tot_lo;
+        }
+    }
+};
+
+// Shared O(n_slots) bitmask+popcount+scan+ctz emitter used by both standalone MoeDirectPackUniqueBitmaskKernel and
+// fused MoeRouteAndPackDedupKernel once s_bm[0..(n_expert+1)*N_WORDS) holds slot bitmasks per expert (+1 invalid bin).
+template<int K_CAP, int N_WORDS, int WG>
+inline void bitmask_pack_unique_from_slm(const sycl::group<1>& grp, uint32_t tid, uint32_t n_expert,
+                                         uint32_t* d_n_entries, MoeDedupEntry* entries,
+                                         const sycl::local_accessor<uint32_t, 1>& s_bm) {
+    const uint32_t n_buckets = n_expert + 1u;
+    constexpr int kPasses = 3;   // WG = 256 covers n_expert <= 512 (n_buckets <= 513)
+    uint32_t m[kPasses][N_WORDS]{};
+    uint32_t cnt_p[kPasses]{};
+    uint32_t my_hi = 0u;
+    uint32_t my_lo = 0u;
+#pragma unroll
+    for (int p = 0; p < kPasses; ++p) {
+        const uint32_t b = tid + static_cast<uint32_t>(p) * static_cast<uint32_t>(WG);
+        if (b < n_buckets) {
+            uint32_t c = 0u;
+            const uint32_t base = b * static_cast<uint32_t>(N_WORDS);
+#pragma unroll
+            for (int w = 0; w < N_WORDS; ++w) {
+                const uint32_t v = s_bm[base + static_cast<uint32_t>(w)];
+                m[p][w] = v;
+                c += static_cast<uint32_t>(sycl::popcount(v));
+            }
+            cnt_p[p] = c;
+            if (c > 0u) {
+                const uint32_t full = c / static_cast<uint32_t>(K_CAP);
+                const uint32_t rem = c % static_cast<uint32_t>(K_CAP);
+                my_hi += full + (rem >= 2u ? 1u : 0u);
+                my_lo += (rem == 1u ? 1u : 0u);
+            }
+        }
+    }
+    const uint32_t hl = (my_hi << 16u) | my_lo;
+    const uint32_t inc = sycl::inclusive_scan_over_group(grp, hl, sycl::plus<uint32_t>());
+    const uint32_t tot = sycl::group_broadcast(grp, inc, static_cast<size_t>(WG - 1));
+    const uint32_t tot_hi = tot >> 16u;
+    const uint32_t tot_lo = tot & 0xFFFFu;
+    uint32_t out_hi = (inc >> 16u) - my_hi;
+    uint32_t out_lo = tot_hi + (inc & 0xFFFFu) - my_lo;
+#pragma unroll
+    for (int p = 0; p < kPasses; ++p) {
+        if (cnt_p[p] > 0u) {
+            const uint32_t b = tid + static_cast<uint32_t>(p) * static_cast<uint32_t>(WG);
+            const int32_t eid = (b < n_expert) ? static_cast<int32_t>(b) : -1;
+            uint32_t chunk_cnt = 0u;
+            uint32_t packed = 0u;
+            uint32_t packed_hi = 0u;
+#pragma unroll
+            for (int w = 0; w < N_WORDS; ++w) {
+                uint32_t bits = m[p][w];
+                while (bits != 0u) {
+                    const uint32_t bit = static_cast<uint32_t>(sycl::ctz(bits));
+                    bits &= (bits - 1u);
+                    const uint32_t slot = (static_cast<uint32_t>(w) << 5u) + bit;
+                    if (chunk_cnt < 4u) {
+                        packed |= (slot & 0xFFu) << (chunk_cnt * 8u);
+                    } else {
+                        packed_hi |= (slot & 0xFFu) << ((chunk_cnt - 4u) * 8u);
+                    }
+                    ++chunk_cnt;
+                    if (chunk_cnt == static_cast<uint32_t>(K_CAP)) {
+                        const uint32_t idx = (K_CAP >= 2) ? out_hi++ : out_lo++;
+                        entries[idx] = MoeDedupEntry{eid, chunk_cnt, packed, packed_hi};
+                        chunk_cnt = 0u;
+                        packed = 0u;
+                        packed_hi = 0u;
+                    }
+                }
+            }
+            if (chunk_cnt > 0u) {
+                const uint32_t idx = (chunk_cnt >= 2u) ? out_hi++ : out_lo++;
+                entries[idx] = MoeDedupEntry{eid, chunk_cnt, packed, packed_hi};
+            }
+        }
+    }
+    if (tid == 0u) {
+        *d_n_entries = tot_hi + tot_lo;
+    }
+}
+
+template<int K_CAP, int N_WORDS>
+struct MoeDirectPackUniqueBitmaskKernel {
+    static constexpr int kWg = 256;
+    const int32_t* expert_ids;
+    uint32_t* d_n_entries;
+    MoeDedupEntry* entries;
+    uint32_t n_slots;
+    uint32_t n_expert;
+    sycl::local_accessor<uint32_t, 1> s_bm;
+
+    [[sycl::reqd_work_group_size(kWg)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const auto grp = it.get_group();
+        const uint32_t tid = static_cast<uint32_t>(it.get_local_id(0));
+        const uint32_t total_words = (n_expert + 1u) * static_cast<uint32_t>(N_WORDS);
+        for (uint32_t i = tid; i < total_words; i += static_cast<uint32_t>(kWg)) s_bm[i] = 0u;
+        sycl::group_barrier(grp);
+
+        if (tid < n_slots) {
+            const int32_t raw = expert_ids[tid];
+            const uint32_t b =
+                (raw >= 0 && static_cast<uint32_t>(raw) < n_expert) ? static_cast<uint32_t>(raw) : n_expert;
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                             sycl::access::address_space::local_space>
+                lref(s_bm[b * static_cast<uint32_t>(N_WORDS) + (tid >> 5u)]);
+            lref.fetch_or(1u << (tid & 31u));
+        }
+        sycl::group_barrier(grp);
+
+        bitmask_pack_unique_from_slm<K_CAP, N_WORDS, kWg>(grp, tid, n_expert, d_n_entries, entries, s_bm);
+    }
+};
+
+// 1-dispatch fused small-batch router top-k + bitmask/popcount dedup packing for T = 2..8, T * top_k <= 128,
+// n_expert <= 512. Runs top10_token across sub-groups 0..T-1, writes SLM bitmasks directly from winning expert IDs in
+// registers, and emits compacted MoeDedupEntry[] in one work-group without global round-trip.
+template<int NPL, int SG, int K_CAP, int N_WORDS>
+struct MoeRouteAndPackDedupKernel {
+    static constexpr int kWg = 256;
+    const float* logits;
+    int32_t* ids;
+    float* weights;
+    uint32_t* d_n_entries;
+    MoeDedupEntry* entries;
+    int T;
+    int n_expert;
+    int top_k;
+    bool norm;
+    float scale;
+    int ced_native_k;
+    float ced_theta;
+    sycl::local_accessor<uint32_t, 1> s_bm;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto grp = it.get_group();
+            const uint32_t tid = static_cast<uint32_t>(it.get_local_id(0));
+            const uint32_t ne = static_cast<uint32_t>(n_expert);
+            const uint32_t total_words = (ne + 1u) * static_cast<uint32_t>(N_WORDS);
+            for (uint32_t i = tid; i < total_words; i += static_cast<uint32_t>(kWg)) s_bm[i] = 0u;
+            sycl::group_barrier(grp);
+
+            const sycl::sub_group sg = it.get_sub_group();
+            const int tok = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            if (tok < T) {
+                int32_t picked_id = -1;
+                router_detail::top10_token<NPL, SG>(
+                    sg, logits + static_cast<size_t>(tok) * static_cast<size_t>(n_expert),
+                    ids + static_cast<size_t>(tok) * static_cast<size_t>(top_k),
+                    weights + static_cast<size_t>(tok) * static_cast<size_t>(top_k), nullptr, nullptr, n_expert,
+                    top_k, norm, scale, ced_native_k, ced_theta, &picked_id);
+                if (lane < top_k) {
+                    const uint32_t slot = static_cast<uint32_t>(tok * top_k + lane);
+                    const uint32_t b =
+                        (picked_id >= 0 && static_cast<uint32_t>(picked_id) < ne) ? static_cast<uint32_t>(picked_id)
+                                                                                  : ne;
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>
+                        lref(s_bm[b * static_cast<uint32_t>(N_WORDS) + (slot >> 5u)]);
+                    lref.fetch_or(1u << (slot & 31u));
+                }
+            }
+            sycl::group_barrier(grp);
+
+            bitmask_pack_unique_from_slm<K_CAP, N_WORDS, kWg>(grp, tid, ne, d_n_entries, entries, s_bm);
         }
     }
 };
@@ -3305,8 +3564,64 @@ inline void accum_direct_expert_mad(const sycl::sub_group& sg, const DevCtx& c, 
     const bool bf16_g128 = !ROW_F32 && (c.scale_kind == static_cast<uint32_t>(ScaleKind::Bf16Group128));
     const auto* s_bf16 = ROW_F32 ? nullptr : static_cast<const uint16_t*>(c.scale);
     const float rs_lane = (!ROW_F32 && apply_row_scale && !bf16_g128) ? eval_row_scale_dyn(c, row0 + lr) : 1.0f;
-    if constexpr (SG == 16 || B >= 4) {
-        // Single-buffered on Intel Xe (SG=16, 128-GRF) and wider B>=4 units (saves 16-24 VGPRs -> keeps multi-format
+    if constexpr (SG == 16) {
+        // On Intel Xe (SG=16, 128-GRF): single-buffered per-vlane decode one column e at a time into integer
+        // d_acc[16] to halve select_from_group + FMA and stay within 128-GRF without double-buffer spills.
+        for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+            const float as_rw = eval_act_scale(c, xs, static_cast<int>(tok), kb) * rw_scale;
+            float ws_lane = as_rw;
+            if constexpr (ROW_F32) {
+                ws_lane *= eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(c, row0, kb);
+            } else {
+                const float fold_s =
+                    bf16_g128 ? dev_f32_from_bf16(s_bf16[(static_cast<size_t>(rt) * c.nkb + kb) * 16u + lr])
+                              : eval_fold_scale_dyn(c, row0 + lr, kb);
+                ws_lane = fold_s * as_rw * rs_lane;
+            }
+            RawUnit<B, true> cur[kVlanesPerLane];
+#pragma unroll
+            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                cur[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
+            }
+            int d_acc[16];
+#pragma unroll
+            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                const RawUnit<B, true>& cur_vl = cur[vl];
+                const size_t xoff = static_cast<size_t>(tok) * static_cast<size_t>(c.K) +
+                                    static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
+                const uint32_t xv = *reinterpret_cast<const uint32_t*>(xq + xoff);
+                const int xsum = xe::dp4a(static_cast<int>(xv), 0x7E7E7E7E, 0);
+#pragma unroll
+                for (int r = 0; r < 16; ++r) d_acc[r] = (vl == 0) ? -xsum : (d_acc[r] - xsum);
+                auto run_col = [&](auto e_tag) {
+                    constexpr int E = decltype(e_tag)::value;
+                    uint32_t cw_e[RawUnit<B, true>::NW];
+                    uint32_t mw_e[RawUnit<B, true>::NW];
+                    build_trellis_col_and_mids_1<B, E>(cur_vl, cw_e, mw_e);
+                    const int xr = static_cast<int>(splat_byte(xv, static_cast<uint32_t>(E)));
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) {
+                        const int r_loc = 15 - q;
+                        const uint32_t h = mad_hash24(trellis_state_fast_1<B>(cw_e, mw_e, q, st_mask), a24, mb);
+                        d_acc[r_loc] = xe::dp4a(static_cast<int>(h), xr, d_acc[r_loc]);
+                    }
+                };
+                run_col(std::integral_constant<int, 0>{});
+                run_col(std::integral_constant<int, 1>{});
+                run_col(std::integral_constant<int, 2>{});
+                run_col(std::integral_constant<int, 3>{});
+            }
+#pragma unroll
+            for (int r_loc = 0; r_loc < 16; ++r_loc) {
+                const float sc =
+                    ROW_F32 ? ws_lane : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
+                acc[r_loc] = sycl::fma(static_cast<float>(d_acc[r_loc]), sc, acc[r_loc]);
+            }
+        }
+    } else if constexpr (B >= 4) {
+        // Single-buffered for wider B>=4 units on SG=32 (saves 16-24 VGPRs -> keeps multi-format
         // DirectMulti / FusedCombine occupancy high on RDNA4 and SM80+).
         for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
             const float as_rw = eval_act_scale(c, xs, static_cast<int>(tok), kb) * rw_scale;
@@ -3821,7 +4136,8 @@ struct IqrMoeDirectMultiKernel {
             }
         }
     }
-};
+
+    };
 
 template<int B, int KW, int SG, bool ROW_F32 = false>
 inline void accum_direct_expert_mad_pair(const sycl::sub_group& sg, const DevCtx& c, const int8_t* xq, const float* xs,
@@ -4997,7 +5313,7 @@ inline void accum_pshare_mad(const sycl::group<1>& grp, const DevCtx& c, const i
         const float ws1 = PAIR ? (eval_act_scale(c, xs, static_cast<int>(tok1), kb) * fold_kb) : 0.0f;
 
         RawUnit<B, true> u[kVl];
-        uint32_t my_p[kVl][4];
+        uint32_t my_p[kVl][4] = {};
 #pragma unroll
         for (int vl = 0; vl < kVl; ++vl) {
             const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
@@ -8046,6 +8362,8 @@ struct IqrMoeXmx128EsimdKernel {
 #if !IQR_MOE_ESIMD_BODY
         (void) ndi;
         (void) a;
+        (void) kSaOff;
+        (void) kLocal;
 #else
         using namespace moe_esimd;
         slm_init<kLocal>();
@@ -8499,9 +8817,7 @@ struct IqrMoeXmx128EsimdKernel {
                     }
                 }
             }
-            if constexpr (B != 8) {
-                barrier();
-            } else if (!direct_a_2d) {
+            if (B != 8 || !direct_a_2d) {
                 barrier();
             }
 
@@ -8838,6 +9154,8 @@ struct IqrMoeXmx128GuActEsimdKernel {
 #if !IQR_MOE_ESIMD_BODY
         (void) ndi;
         (void) a;
+        (void) kSaOff;
+        (void) kLocal;
 #else
         using namespace moe_esimd;
         slm_init<kLocal>();
@@ -9367,7 +9685,7 @@ struct IqrMoeXmx128GuActEsimdKernel {
                             simd<uint32_t, 64> sr = (su + ((su >> 16u) & 1u) + 0x7FFFu) >> 16u;
                             sr.merge((su >> 16u) | 64u, is_nan);
                             simd<uint16_t, 64> hb = sr;
-                            block_store<uint32_t, 32>(dst + static_cast<uint32_t>(half) * 32u,
+                            block_store<uint32_t, 32>(dst + static_cast<size_t>(half) * 32u,
                                                       hb.template bit_cast_view<uint32_t>(), properties{alignment<32>});
                         }
                     } else {
@@ -9470,6 +9788,8 @@ struct IqrMoeXmx8EsimdKernel {
 #if !IQR_MOE_ESIMD_BODY
         (void) ndi;
         (void) a;
+        (void) kSaOff;
+        (void) kLocal;
 #else
         using namespace moe_esimd;
         slm_init<kLocal>();
@@ -10098,10 +10418,11 @@ struct IqrMoeWmKernel {
                 const uint32_t rr = ch >> 3;
                 const uint32_t c16 = ch & 7u;
                 const int32_t tok = s_tok[rr];
-                const u32x4 v =
-                    (tok >= 0) ? *reinterpret_cast<const u32x4*>(a.xq + static_cast<size_t>(tok) * static_cast<size_t>(c.K) +
-                                                                 k0 + static_cast<size_t>(c16) * 16u)
-                               : u32x4{0u, 0u, 0u, 0u};
+                const u32x4 v = (tok >= 0)
+                                    ? *reinterpret_cast<const u32x4*>(a.xq + static_cast<size_t>(tok) *
+                                                                                 static_cast<size_t>(c.K) +
+                                                                         k0 + static_cast<size_t>(c16) * 16u)
+                                    : u32x4{0u, 0u, 0u, 0u};
                 auto* dst2 = reinterpret_cast<u32x2*>(sA + static_cast<size_t>(rr) * kSaLd + static_cast<size_t>(c16) * 16u);
                 dst2[0] = u32x2{v[0], v[1]};
                 dst2[1] = u32x2{v[2], v[3]};
@@ -10393,10 +10714,11 @@ struct IqrMoeWm128Kernel {
                 const uint32_t rr = ch >> 3;
                 const uint32_t c16 = ch & 7u;
                 const int32_t tok = s_tok[rr];
-                const u32x4 v =
-                    (tok >= 0) ? *reinterpret_cast<const u32x4*>(a.xq + static_cast<size_t>(tok) * static_cast<size_t>(c.K) +
-                                                                 k0 + static_cast<size_t>(c16) * 16u)
-                               : u32x4{0u, 0u, 0u, 0u};
+                const u32x4 v = (tok >= 0)
+                                    ? *reinterpret_cast<const u32x4*>(a.xq + static_cast<size_t>(tok) *
+                                                                                 static_cast<size_t>(c.K) +
+                                                                         k0 + static_cast<size_t>(c16) * 16u)
+                                    : u32x4{0u, 0u, 0u, 0u};
                 auto* dst2 = reinterpret_cast<u32x2*>(sA + static_cast<size_t>(rr) * kSaLd + static_cast<size_t>(c16) * 16u);
                 dst2[0] = u32x2{v[0], v[1]};
                 dst2[1] = u32x2{v[2], v[3]};
@@ -10460,19 +10782,19 @@ struct IqrMoeWm128Kernel {
                        : (g256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r1])
                                : eval_row_scale_dyn(c, r1)))
                 : 0.0f;
-        // Dead-LDS 128-bit coalesced BF16 epilogue for BM=64 (zero spill, 184 VGPRs); BM=128 keeps direct stores to
-        // stay within RDNA4's 256-VGPR zero-spill budget with 64-VGPR accumulators.
+        // Dead-LDS 128-bit coalesced BF16 epilogue for BM=64 (BM=128 stays on direct stores to avoid VGPR spills).
         if constexpr (BM == 64) {
             const bool fast_bf16 = (a.y_bf16 != nullptr) && ((a.ldy & 7) == 0) &&
                                    ((reinterpret_cast<uintptr_t>(a.y_bf16) & 15u) == 0u) &&
                                    (tn * 128u + 128u <= c.N);
             if (fast_bf16) {
-                static_assert(kXsBytes + kSaBytes + kTrBytes >= 64 * BN * 2,
+                static_assert(kXsBytes + kSaBytes + kTrBytes >= BM * BN * 2,
                               "dead LDS holds 64x128 BF16 coalesced epilogue tile");
                 auto* s_epi = reinterpret_cast<uint16_t*>(base_u8 + kTokBytes);
+                const uint32_t col0_loc = static_cast<uint32_t>(wn * 32 + lo);
+                const uint32_t col1_loc = col0_loc + 16u;
+                const size_t col_off = static_cast<size_t>(tn) * 128u;
                 if (m0_live) {
-                    const uint32_t col0_loc = static_cast<uint32_t>(wn * 32 + lo);
-                    const uint32_t col1_loc = col0_loc + 16u;
 #pragma unroll
                     for (int e8 = 0; e8 < 8; ++e8) {
                         const uint32_t rr0 = static_cast<uint32_t>(row_base + xe::wmma::row_of(hi, e8));
@@ -10496,7 +10818,6 @@ struct IqrMoeWm128Kernel {
                     }
                 }
                 sycl::group_barrier(grp);
-                const size_t col_off = static_cast<size_t>(tn) * 128u;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const uint32_t idx = static_cast<uint32_t>(i * kLanes + lid);
@@ -10505,8 +10826,9 @@ struct IqrMoeWm128Kernel {
                     if (rr < re.nrows) {
                         const u32x4 v = *reinterpret_cast<const u32x4*>(
                             s_epi + static_cast<size_t>(rr) * BN + static_cast<size_t>(c8) * 8u);
-                        *reinterpret_cast<u32x4*>(a.y_bf16 + static_cast<size_t>(re.rs + rr) * static_cast<size_t>(a.ldy) +
-                                                  col_off + static_cast<size_t>(c8) * 8u) = v;
+                        *reinterpret_cast<u32x4*>(
+                            a.y_bf16 + static_cast<size_t>(re.rs + rr) * static_cast<size_t>(a.ldy) + col_off +
+                            static_cast<size_t>(c8) * 8u) = v;
                     }
                 }
                 return;
@@ -11217,6 +11539,48 @@ struct IqrMoeNvKernel {
 // - 2-stage cp.async XOR-swizzled sA (2 x 64 x 128 = 16 KiB) overlaps global activation loads with weight decode;
 //   for BM = 128, stages 0 and 1 hold the lower/upper 64-row passes reusing the single decoded sB panel (33 KiB SMEM).
 // - Epilogue transposes C[N, M] -> Y[M, N] through SMEM for 100% coalesced 128-bit BF16 / FP32 global stores.
+template<int G, int KBITS>
+inline void decode_madg_raw_to_sb_nv(const MadgRawUnit<G, KBITS>& raw, const DevCtx& c, int warp, int dec_c16,
+                                     int dec_sub, uint32_t* sB_u32) noexcept {
+    constexpr int kS = MadgRawUnit<G, KBITS>::kS;
+    constexpr int kPrev = MadgRawUnit<G, KBITS>::kPrev;
+    constexpr uint32_t kCodeMask = (1u << static_cast<unsigned>(KBITS)) - 1u;
+    constexpr uint32_t kStMask = 0xFFFu;
+    uint32_t st[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int p = 0; p < kPrev; ++p) {
+        const uint32_t pk = raw.prev[p];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t code = (pk >> static_cast<unsigned>(e * KBITS)) & kCodeMask;
+            st[e] = ((st[e] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < kS; ++s) {
+        const uint32_t pk = raw.cur[s];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t code = (pk >> static_cast<unsigned>(e * KBITS)) & kCodeMask;
+            st[e] = ((st[e] << static_cast<unsigned>(KBITS)) | code) & kStMask;
+        }
+#pragma unroll
+        for (int j = 0; j < G; ++j) {
+            const uint32_t aj = c.mad_a_g[j];
+            const uint32_t bj = c.mad_b_g[j];
+            uint32_t v[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t h = mad_hash24(st[e], aj, bj);
+                v[e] = static_cast<uint32_t>(xe::dp4a(static_cast<int>(h), 0x01010101, -126));
+            }
+            const int br = warp * 16 + s * G + j;
+            const int sw = dec_c16 ^ (br & 7);
+            sB_u32[static_cast<size_t>(br * 32 + sw * 4 + dec_sub)] = pack4_i8(v[0], v[1], v[2], v[3]);
+        }
+    }
+}
+
 template<int B, int BM_ = 64>
 struct IqrMoeNv128Kernel {
     static_assert(BM_ == 64 || BM_ == 128, "IqrMoeNv128Kernel supports BM = 64 or 128");
@@ -11226,15 +11590,20 @@ struct IqrMoeNv128Kernel {
     static constexpr int kPasses = BM / 64;  // 1 or 2
     static constexpr int kTokBytes = BM * 4;
     static constexpr int kXsBytes = BM * 4;
+    static constexpr int kCtxBytes = (kPasses == 1) ? 256 : 0;
+    static_assert(kCtxBytes == 0 || sizeof(DevCtx) + sizeof(int32_t) <= static_cast<size_t>(kCtxBytes),
+                  "DevCtx fits in SMEM slice");
     static constexpr int kSaPassBytes = 64 * kBlockK;   // 8192 B
-    static constexpr int kSaBytes = 2 * kSaPassBytes;   // 16384 B (2-stage for BM=64; pass0/pass1 for BM=128)
+    static constexpr int kSaBytes = (kPasses == 1) ? kSaPassBytes : (2 * kSaPassBytes);
     static constexpr int kSbBytes = BN * kBlockK;       // 16384 B
-    static constexpr int kLocal = kTokBytes + kXsBytes + kSaBytes + kSbBytes;  // 33280 B / 33792 B (<= 48 KiB)
+    static constexpr int kLocal = kTokBytes + kXsBytes + kCtxBytes + kSaBytes + kSbBytes;  // 25344 B / 33792 B
     MoeMmaArgs a;
     sycl::local_accessor<uint8_t, 1> lm;
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
-    void operator()(sycl::nd_item<1> it) const {
+    void operator()(sycl::nd_item<1> it) const { body(it); }
+
+    [[clang::always_inline]] void body(sycl::nd_item<1> it) const {
 #if STRATA_NV_MMA
         const uint32_t n_runs = a.counts[a.count_idx];
         const uint32_t n_tn = (a.w.N + static_cast<uint32_t>(BN) - 1u) / static_cast<uint32_t>(BN);
@@ -11261,29 +11630,40 @@ struct IqrMoeNv128Kernel {
             zero_tail_tile<BM, BN, kLanes>(a, re, tn, lid);
             return;
         }
-        DevCtx c{};
-        if (!resolve_expert_dev(a.w, static_cast<int32_t>(re.expert), c)) return;
 
         auto* base_u8 = lm.template get_multi_ptr<sycl::access::decorated::no>().get();
         auto* s_tok = reinterpret_cast<int32_t*>(base_u8);
         auto* s_xs = reinterpret_cast<float*>(base_u8 + kTokBytes);
-        auto* sA_base = base_u8 + kTokBytes + kXsBytes;
+        [[maybe_unused]] auto* s_c = reinterpret_cast<DevCtx*>(base_u8 + kTokBytes + kXsBytes);
+        auto* sA_base = base_u8 + kTokBytes + kXsBytes + kCtxBytes;
         auto* sB = sA_base + kSaBytes;
         [[maybe_unused]] auto* sB_u32 = reinterpret_cast<uint32_t*>(sB);
 
-        load_run_tokens<BM, kLanes>(a, re, lid, s_tok);
-        sycl::group_barrier(grp);
+        DevCtx c_reg{};
+        if constexpr (kPasses == 1) {
+            if (lid == 0) {
+                DevCtx tmp{};
+                const bool ok = resolve_expert_dev(a.w, static_cast<int32_t>(re.expert), tmp);
+                *s_c = tmp;
+                *reinterpret_cast<int32_t*>(s_c + 1) = ok ? 1 : 0;
+            }
+            load_run_tokens<BM, kLanes>(a, re, lid, s_tok);
+            sycl::group_barrier(grp);
+            if (*reinterpret_cast<const int32_t*>(s_c + 1) == 0) return;
+        } else {
+            if (!resolve_expert_dev(a.w, static_cast<int32_t>(re.expert), c_reg)) return;
+            load_run_tokens<BM, kLanes>(a, re, lid, s_tok);
+            sycl::group_barrier(grp);
+        }
+        auto ctx = [&]() noexcept -> const DevCtx& {
+            if constexpr (kPasses == 1) return *s_c;
+            else return c_reg;
+        };
 
         const uint32_t n_base = tn * static_cast<uint32_t>(BN);
         [[maybe_unused]] const uint32_t rt_w = tn * 8u + static_cast<uint32_t>(warp);
-        [[maybe_unused]] const bool w_live = (rt_w * 16u < c.N);
         [[maybe_unused]] const int dec_c16 = lane >> 2;
         [[maybe_unused]] const int dec_sub = lane & 3;
-        [[maybe_unused]] const uint32_t st_mask = (1u << c.state_bits) - 1u;
-        [[maybe_unused]] const uint32_t a24 = c.mad_a24;
-        [[maybe_unused]] const uint32_t mb = c.mad_b;
-        const bool row_only_scale =
-            (c.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32) && c.scale2 == nullptr);
         [[maybe_unused]] const bool has_p1 = (kPasses == 2) && (re.nrows > 64u);
 
         const int ld_r0 = lid >> 3;        // 0..31
@@ -11293,6 +11673,7 @@ struct IqrMoeNv128Kernel {
         const int sw1 = ld_c16 ^ (ld_r1 & 7);
 
         auto issue_sA_pass = [&](uint32_t kb, int pass_row0, int stage) {
+            const DevCtx& c = ctx();
             const size_t k0 = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(ld_c16) * 16u;
             uint8_t* dst = sA_base + static_cast<size_t>(stage) * kSaPassBytes;
             const int32_t tok0 = s_tok[pass_row0 + ld_r0];
@@ -11307,6 +11688,8 @@ struct IqrMoeNv128Kernel {
         };
 
         auto decode_w_to_sB = [&](uint32_t kb, const auto& cur_r, const auto& cur_mg) {
+            const DevCtx& c = ctx();
+            const bool w_live = (rt_w * 16u < c.N);
             if constexpr (B == 8) {
                 (void) cur_r;
                 (void) cur_mg;
@@ -11332,14 +11715,7 @@ struct IqrMoeNv128Kernel {
                 (void) kb;
                 (void) cur_r;
                 if (w_live) {
-                    uint32_t wt[16];
-                    decode_madg_raw_i8<madg_g_of(B), madg_k_of(B)>(cur_mg, c, wt);
-#pragma unroll
-                    for (int r = 0; r < 16; ++r) {
-                        const int br = warp * 16 + r;
-                        const int sw = dec_c16 ^ (br & 7);
-                        sB_u32[static_cast<size_t>(br * 32 + sw * 4 + dec_sub)] = wt[r];
-                    }
+                    decode_madg_raw_to_sb_nv<madg_g_of(B), madg_k_of(B)>(cur_mg, c, warp, dec_c16, dec_sub, sB_u32);
                 } else {
 #pragma unroll
                     for (int r = 0; r < 16; ++r) {
@@ -11352,25 +11728,25 @@ struct IqrMoeNv128Kernel {
                 (void) kb;
                 (void) cur_mg;
                 if (w_live) {
+                    const uint32_t st_mask = (1u << c.state_bits) - 1u;
+                    const uint32_t a24 = c.mad_a24;
+                    const uint32_t mb = c.mad_b;
                     uint32_t cw[4][RawUnit<B, true>::NW];
                     uint32_t mw[4][RawUnit<B, true>::NW];
                     build_trellis_columns<B>(cur_r, cw);
                     build_trellis_mids<B>(cw, mw);
-                    dispatch_mad24(a24, [&](auto m24_tag) {
-                        constexpr bool kM24 = decltype(m24_tag)::value;
 #pragma unroll
-                        for (int q = 0; q < 16; ++q) {
-                            uint32_t v[4];
+                    for (int q = 0; q < 16; ++q) {
+                        uint32_t v[4];
 #pragma unroll
-                            for (int e = 0; e < 4; ++e) {
-                                const uint32_t h = mad_hash_t<kM24>(trellis_state_fast<B>(cw, mw, q, e, st_mask), a24, mb);
-                                v[e] = static_cast<uint32_t>(xe::dp4a(static_cast<int>(h), 0x01010101, -126));
-                            }
-                            const int br = warp * 16 + (15 - q);
-                            const int sw = dec_c16 ^ (br & 7);
-                            sB_u32[static_cast<size_t>(br * 32 + sw * 4 + dec_sub)] = pack4_i8(v[0], v[1], v[2], v[3]);
+                        for (int e = 0; e < 4; ++e) {
+                            const uint32_t h = mad_hash32(trellis_state_fast<B>(cw, mw, q, e, st_mask), a24, mb);
+                            v[e] = static_cast<uint32_t>(xe::dp4a(static_cast<int>(h), 0x01010101, -126));
                         }
-                    });
+                        const int br = warp * 16 + (15 - q);
+                        const int sw = dec_c16 ^ (br & 7);
+                        sB_u32[static_cast<size_t>(br * 32 + sw * 4 + dec_sub)] = pack4_i8(v[0], v[1], v[2], v[3]);
+                    }
                 } else {
 #pragma unroll
                     for (int q = 0; q < 16; ++q) {
@@ -11383,8 +11759,9 @@ struct IqrMoeNv128Kernel {
         };
 
         auto run_mma_pass = [&](const uint8_t* sA, int pass_row0, uint32_t kb, float (&acc_p)[2][4][4]) {
+            const DevCtx& c = ctx();
             int d[2][4][4] = {};
-#pragma unroll
+#pragma unroll 1
             for (int kk = 0; kk < 4; ++kk) {
                 const int col_c = kk * 2 + l_hi;
                 uint32_t af[2][4];
@@ -11407,6 +11784,8 @@ struct IqrMoeNv128Kernel {
                 }
             }
 
+            const bool row_only_scale =
+                (c.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32) && c.scale2 == nullptr);
             if (row_only_scale) {
 #pragma unroll
                 for (int mr = 0; mr < 4; ++mr) {
@@ -11461,63 +11840,57 @@ struct IqrMoeNv128Kernel {
         };
 
         float acc[kPasses][2][4][4] = {};
-        if (c.nkb > 0u) {
+        const uint32_t nkb = ctx().nkb;
+        if (nkb > 0u) {
             if constexpr (kPasses == 1) {
-                issue_sA_pass(0u, 0, 0);
-            } else {
-                issue_sA_pass(0u, 0, 0);
-                if (has_p1) issue_sA_pass(0u, 64, 1);
-            }
-            RawUnit<(B < 8 ? B : 2), true> cur_r{};
-            RawUnit<(B < 8 ? B : 2), true> nxt_r{};
-            MadgRawUnit<(is_madg_b(B) ? madg_g_of(B) : 4), (is_madg_b(B) ? madg_k_of(B) : 5)> cur_mg{};
-            MadgRawUnit<(is_madg_b(B) ? madg_g_of(B) : 4), (is_madg_b(B) ? madg_k_of(B) : 5)> nxt_mg{};
-            if constexpr (B < 8) {
-                cur_r = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt_w, 0u, static_cast<uint32_t>(lane), w_live);
-            } else if constexpr (is_madg_b(B) && kPasses > 1) {
-                cur_mg = fetch_madg_unit<madg_g_of(B), madg_k_of(B)>(c.w_u32, c.nkb, c.run_tiles, rt_w, 0u,
-                                                                     static_cast<uint32_t>(lane), w_live);
-            }
-            xe::nv::cp_async_wait<0>();
-
-            for (uint32_t kb = 0u; kb < c.nkb; ++kb) {
-                if constexpr (kPasses == 1) {
-                    const int stage = static_cast<int>(kb & 1u);
-                    if constexpr (B == 8) {
-                        decode_w_to_sB(kb, cur_r, cur_mg);
-                    }
-                    if (kb + 1u < c.nkb) {
-                        issue_sA_pass(kb + 1u, 0, stage ^ 1);
-                        if constexpr (B < 8) {
-                            nxt_r = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt_w, kb + 1u,
-                                                        static_cast<uint32_t>(lane), w_live);
-                        }
-                    }
+                for (uint32_t kb = 0u; kb < nkb; ++kb) {
+                    const DevCtx& c = ctx();
+                    const bool w_live = (rt_w * 16u < c.N);
+                    issue_sA_pass(kb, 0, 0);
                     if (lid < 64) {
                         const int32_t tok = s_tok[lid];
                         s_xs[lid] = (tok >= 0) ? eval_act_scale(c, a.xs, tok, kb) : 0.0f;
                     }
                     if constexpr (B == 8) {
-                        if (kb + 1u < c.nkb) xe::nv::cp_async_wait<1>();
-                        else xe::nv::cp_async_wait<0>();
+                        RawUnit<2, true> dummy_r{};
+                        MadgRawUnit<4, 5> dummy_mg{};
+                        decode_w_to_sB(kb, dummy_r, dummy_mg);
                     } else if constexpr (is_madg_b(B)) {
-                        // Single-buffer MadG raw codes so ~20 live uint32 regs do not stay live across run_mma_pass
-                        // (eliminates reg=214..255 local-memory spills and unlocks 2 WGs/SM on SM80+/SM89).
+                        RawUnit<2, true> dummy_r{};
                         const auto kb_mg = fetch_madg_unit<madg_g_of(B), madg_k_of(B)>(
                             c.w_u32, c.nkb, c.run_tiles, rt_w, kb, static_cast<uint32_t>(lane), w_live);
-                        decode_w_to_sB(kb, cur_r, kb_mg);
+                        decode_w_to_sB(kb, dummy_r, kb_mg);
                     } else {
-                        decode_w_to_sB(kb, cur_r, cur_mg);
-                        if constexpr (B < 8) cur_r = nxt_r;
+                        MadgRawUnit<4, 5> dummy_mg{};
+                        const auto kb_r = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt_w, kb,
+                                                              static_cast<uint32_t>(lane), w_live);
+                        decode_w_to_sB(kb, kb_r, dummy_mg);
                     }
+                    xe::nv::cp_async_wait<0>();
                     sycl::group_barrier(grp);
-                    run_mma_pass(sA_base + static_cast<size_t>(stage) * kSaPassBytes, 0, kb, acc[0]);
-                    if (kb + 1u < c.nkb) {
-                        xe::nv::cp_async_wait<0>();
-                        sycl::group_barrier(grp);
-                    }
-                } else {
-                    if (kb + 1u < c.nkb) {
+                    run_mma_pass(sA_base, 0, kb, acc[0]);
+                    if (kb + 1u < nkb) sycl::group_barrier(grp);
+                }
+            } else {
+                const DevCtx& c = ctx();
+                const bool w_live = (rt_w * 16u < c.N);
+                issue_sA_pass(0u, 0, 0);
+                if (has_p1) issue_sA_pass(0u, 64, 1);
+                RawUnit<(B < 8 ? B : 2), true> cur_r{};
+                RawUnit<(B < 8 ? B : 2), true> nxt_r{};
+                MadgRawUnit<(is_madg_b(B) ? madg_g_of(B) : 4), (is_madg_b(B) ? madg_k_of(B) : 5)> cur_mg{};
+                MadgRawUnit<(is_madg_b(B) ? madg_g_of(B) : 4), (is_madg_b(B) ? madg_k_of(B) : 5)> nxt_mg{};
+                if constexpr (B < 8) {
+                    cur_r = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt_w, 0u, static_cast<uint32_t>(lane),
+                                                w_live);
+                } else if constexpr (is_madg_b(B)) {
+                    cur_mg = fetch_madg_unit<madg_g_of(B), madg_k_of(B)>(c.w_u32, c.nkb, c.run_tiles, rt_w, 0u,
+                                                                         static_cast<uint32_t>(lane), w_live);
+                }
+                xe::nv::cp_async_wait<0>();
+
+                for (uint32_t kb = 0u; kb < nkb; ++kb) {
+                    if (kb + 1u < nkb) {
                         if constexpr (B < 8) {
                             nxt_r = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt_w, kb + 1u,
                                                         static_cast<uint32_t>(lane), w_live);
@@ -11538,7 +11911,7 @@ struct IqrMoeNv128Kernel {
                     sycl::group_barrier(grp);
                     run_mma_pass(sA_base, 0, kb, acc[0]);
                     if (has_p1) run_mma_pass(sA_base + kSaPassBytes, 64, kb, acc[1]);
-                    if (kb + 1u < c.nkb) {
+                    if (kb + 1u < nkb) {
                         sycl::group_barrier(grp);
                         issue_sA_pass(kb + 1u, 0, 0);
                         if (has_p1) issue_sA_pass(kb + 1u, 64, 1);
@@ -11548,8 +11921,9 @@ struct IqrMoeNv128Kernel {
             }
         }
 
-        // ---- Coalesced SMEM-transposed epilogue (reuses 32 KiB sA + sB) ----
+        // ---- Coalesced SMEM-transposed epilogue (reuses >= 24 KiB sA + sB) ----
         sycl::group_barrier(grp);
+        const DevCtx& c = ctx();
         float rsc0[2], rsc1[2];
 #pragma unroll
         for (int nr = 0; nr < 2; ++nr) {
@@ -13926,6 +14300,22 @@ sycl::event dispatch_direct_mad(sycl::queue& q, const MoeWeightsDev& w, const in
 template<int K_CAP>
 sycl::event submit_direct_pack_unique(sycl::queue& q, const int32_t* expert_ids, uint32_t* d_n_entries,
                                       MoeDedupEntry* entries, uint32_t n_slots, uint32_t n_expert) {
+    if (n_expert <= 512u && n_slots <= 128u) {
+        if (n_slots <= 64u) {
+            using K_t = MoeDirectPackUniqueBitmaskKernel<K_CAP, 2>;
+            return q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<uint32_t, 1> s_bm(sycl::range<1>(static_cast<size_t>(n_expert + 1u) * 2u), h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(K_t::kWg), static_cast<size_t>(K_t::kWg)),
+                               K_t{expert_ids, d_n_entries, entries, n_slots, n_expert, s_bm});
+            });
+        }
+        using K_t = MoeDirectPackUniqueBitmaskKernel<K_CAP, 4>;
+        return q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> s_bm(sycl::range<1>(static_cast<size_t>(n_expert + 1u) * 4u), h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(K_t::kWg), static_cast<size_t>(K_t::kWg)),
+                           K_t{expert_ids, d_n_entries, entries, n_slots, n_expert, s_bm});
+        });
+    }
     if (n_slots <= 64u) {
         using K_t = MoeDirectPackUniqueKernel<K_CAP, 64>;
         return q.submit([&](sycl::handler& h) {
@@ -15226,12 +15616,12 @@ void launch_moe_direct_multi_fused_combine_impl(const MoeExpertWeights* buckets,
         if (fmt_mode == 9) return submit_k(kw_tag, sg_tag, std::integral_constant<int, 9>{}, se_tag, std::false_type{});
         return submit_k(kw_tag, sg_tag, std::integral_constant<int, 3>{}, se_tag, std::false_type{});
     };
+    static const int w2_kw_env = [] {
+        const char* v = strata::env_get("MOE_W2_KW");
+        return v ? static_cast<int>(std::strtol(v, nullptr, 10)) : 0;
+    }();
     sycl::event ev;
     if (split_expert) {
-        static const int w2_kw_env = [] {
-            const char* v = strata::env_get("MOE_W2_KW");
-            return v ? static_cast<int>(std::strtol(v, nullptr, 10)) : 0;
-        }();
         const bool can_kw16 =
             (sg == 16 && top_k == 8 && tbl.nkb >= 4u &&
              q.get_device().get_info<sycl::info::device::max_work_group_size>() >= 16u * static_cast<size_t>(sg));
@@ -15379,7 +15769,7 @@ void launch_moe_gu_act_esimd_bucket(sycl::queue& q, const MoeExpertWeights& w, c
     }
     const uint32_t n_slots = static_cast<uint32_t>(route.n_slots);
     const uint32_t tok_div = static_cast<uint32_t>(route.tok_div > 0 ? route.tok_div : std::max(1, route.top_k));
-    constexpr uint32_t bm = 128u;
+    const uint32_t bm = 128u;
     const uint32_t bucket_exp = (w.n_active > 0 && w.n_active < w.n_expert) ? static_cast<uint32_t>(w.n_active)
                                                                             : static_cast<uint32_t>(w.n_expert);
     const uint32_t active = std::min(n_slots, bucket_exp);
@@ -15438,9 +15828,9 @@ bool try_unify_moe_buckets_i8(sycl::queue& q, void* stream, const MoeExpertWeigh
     const int N = buckets[0].mat.rows;
     const int K = buckets[0].mat.cols;
     if (n_expert <= 0 || N <= 0 || K <= 0 || (N % 16) != 0 || (K % kBlockK) != 0) return false;
-    const int backend = detect_moe_mma_backend(q);
+    (void) is_gu;
     const uint32_t mean_rows = static_cast<uint32_t>(n_slots) / static_cast<uint32_t>(n_expert);
-    const uint32_t min_rows = (moe_2stage_mode == 1) ? 48u : ((is_gu && backend == 1) ? 48u : 384u);
+    const uint32_t min_rows = (moe_2stage_mode == 1) ? 48u : 384u;
     if (mean_rows < min_rows) return false;
 
     int sum_active = 0;
@@ -15531,7 +15921,7 @@ sycl::event dispatch_moe_gu_act_wmma_b(sycl::queue& q, const MoeGuActMmaArgs& a,
 
 bool can_fuse_moe_gu_act_wmma(sycl::queue& q, const MoeExpertWeights* gu_buckets, int n_gu, int n_slots, int inter,
                               const MoeActParams& act, ActScaleMode h_sm, const int8_t* h_q) {
-    if (!iqr_moe_gu_fuse_enabled() || !iqr_moe_large_m_enabled()) return false;
+    if (strata::env_auto("MOE_GU_FUSE") != 1 || !iqr_moe_large_m_enabled()) return false;
     if (!act.has_gate || act.kind != MoeActKind::SwiGLU || h_sm != ActScaleMode::Group128) return false;
     if (inter < kBlockK || (inter & (kBlockK - 1)) != 0 || ((reinterpret_cast<uintptr_t>(h_q) & 3u) != 0u)) {
         return false;
@@ -15550,6 +15940,38 @@ bool can_fuse_moe_gu_act_wmma(sycl::queue& q, const MoeExpertWeights* gu_buckets
         if (!ok_mad && !ok_madg && !ok_i8) return false;
     }
     return true;
+}
+
+int maybe_prepare_moe_2stage_i8(sycl::queue& q, void* stream, const MoeExpertWeights& w, const int32_t* expert_off,
+                                uint32_t mean_rows, int backend, bool is_mad, bool is_madg, bool is_i8,
+                                MoeWeightsDev& wd_run) {
+    const int orig_b_code = is_i8 ? 8 : (is_madg ? madg_b_code(w.mat.form.g, w.mat.form.bits) : w.mat.form.bits);
+    // 2-stage batched MoE dequant -> pure INT8 (B=8) wide-tile GEMM gated by arithmetic intensity across all GPU
+    // backends: dequantizing all active experts to w8 pays off once chunk batching amortizes the w8 DRAM round-trip
+    // over >= 384 rows/expert (e.g. chunk=16384 on B70/R9700/24-32GB NVIDIA; XESTRATA_MOE_2STAGE_I8=1 lowers to >= 48,
+    // =0 disables).
+    static const int moe_2stage_mode = strata::env_auto("MOE_2STAGE_I8");
+    const uint32_t min_2stage_rows = (moe_2stage_mode == 1) ? 48u : 384u;
+    const bool moe_2stage_on = (moe_2stage_mode != 0);
+    const bool mode12_ok = (w.blob_base != nullptr && w.fallback_blobs == nullptr);
+    const bool mode3_ok = (w.blob_base == nullptr && w.codes_ptrs != nullptr && w.scale_ptrs != nullptr);
+    if (moe_2stage_on && !is_i8 && (is_mad || is_madg) && backend >= 1 && backend <= 4 &&
+        mean_rows >= min_2stage_rows && (mode12_ok || mode3_ok) && (wd_run.N % 16u) == 0u &&
+        (wd_run.K % kBlockK) == 0u && q.ext_oneapi_get_state() != syclex::queue_state::recording) {
+        const uint32_t n_slots_w8 =
+            (mode12_ok && w.res_slot != nullptr)
+                ? static_cast<uint32_t>((w.n_active > 0 && w.n_active <= w.n_expert) ? w.n_active : w.n_expert)
+                : static_cast<uint32_t>(w.n_expert);
+        const size_t w8_stride = align256(static_cast<size_t>(wd_run.N) * static_cast<size_t>(wd_run.K));
+        const size_t total_w8 = static_cast<size_t>(n_slots_w8) * w8_stride;
+        if (int8_t* w8_buf = acquire_moe_i8_scratch(q, stream, total_w8); w8_buf != nullptr) {
+            (void) dispatch_moe_dequant_i8(q, wd_run, expert_off, orig_b_code, w8_buf, w8_stride);
+            wd_run.w8_base = w8_buf;
+            wd_run.w8_stride = w8_stride;
+            return 8;
+        }
+    }
+    return orig_b_code;
 }
 
 void launch_moe_gu_act_wmma_bucket(sycl::queue& q, const MoeExpertWeights& w, const int8_t* xq, const float* xs,
@@ -15610,7 +16032,7 @@ void launch_moe_gu_act_wmma_bucket(sycl::queue& q, const MoeExpertWeights& w, co
 
 bool can_fuse_moe_gu_act_nv(sycl::queue& q, const MoeExpertWeights* gu_buckets, int n_gu, int n_slots, int inter,
                             const MoeActParams& act, ActScaleMode h_sm, const int8_t* h_q) {
-    if (!iqr_moe_gu_fuse_enabled() || !iqr_moe_large_m_enabled()) return false;
+    if (strata::env_auto("MOE_GU_FUSE") != 1 || !iqr_moe_large_m_enabled()) return false;
     if (!act.has_gate || act.kind != MoeActKind::SwiGLU || h_sm != ActScaleMode::Group128) return false;
     if (inter < kBlockK || (inter & (kBlockK - 1)) != 0 || ((reinterpret_cast<uintptr_t>(h_q) & 3u) != 0u)) {
         return false;
@@ -15832,34 +16254,10 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
     const uint32_t mean_rows = n_slots / static_cast<uint32_t>(std::max(1, w.n_expert));
     const sycl::device dev = q.get_device();
 
-    // 2-stage batched MoE dequant -> pure INT8 (B=8) wide-tile GEMM gated by arithmetic intensity across all GPU
-    // backends: dequantizing all active experts to w8 pays off once chunk batching amortizes the w8 DRAM round-trip
-    // over >= 384 rows/expert (e.g. chunk=16384 on B70/R9700/24-32GB NVIDIA; XESTRATA_MOE_2STAGE_I8=1 lowers to >= 48,
-    // =0 disables).
-    static const int moe_2stage_mode = strata::env_auto("MOE_2STAGE_I8");
-    const uint32_t min_2stage_rows = (moe_2stage_mode == 1) ? 48u : 384u;
-    const bool moe_2stage_on = (moe_2stage_mode != 0);
-    const int orig_b_code = is_i8 ? 8 : (is_madg ? madg_b_code(w.mat.form.g, w.mat.form.bits) : w.mat.form.bits);
     MoeWeightsDev wd_run = wd;
-    bool use_2stage_i8 = false;
-    const bool mode12_ok = (w.blob_base != nullptr && w.fallback_blobs == nullptr);
-    const bool mode3_ok = (w.blob_base == nullptr && w.codes_ptrs != nullptr && w.scale_ptrs != nullptr);
-    if (moe_2stage_on && !is_i8 && (is_mad || is_madg) && backend >= 1 && backend <= 4 &&
-        mean_rows >= min_2stage_rows && (mode12_ok || mode3_ok) && (wd.N % 16u) == 0u && (wd.K % kBlockK) == 0u &&
-        q.ext_oneapi_get_state() != syclex::queue_state::recording) {
-        const uint32_t n_slots_w8 =
-            (mode12_ok && w.res_slot != nullptr)
-                ? static_cast<uint32_t>((w.n_active > 0 && w.n_active <= w.n_expert) ? w.n_active : w.n_expert)
-                : static_cast<uint32_t>(w.n_expert);
-        const size_t w8_stride = align256(static_cast<size_t>(wd.N) * static_cast<size_t>(wd.K));
-        const size_t total_w8 = static_cast<size_t>(n_slots_w8) * w8_stride;
-        if (int8_t* w8_buf = acquire_moe_i8_scratch(q, stream, total_w8); w8_buf != nullptr) {
-            (void) dispatch_moe_dequant_i8(q, wd, route.expert_off, orig_b_code, w8_buf, w8_stride);
-            wd_run.w8_base = w8_buf;
-            wd_run.w8_stride = w8_stride;
-            use_2stage_i8 = true;
-        }
-    }
+    const int b_code =
+        maybe_prepare_moe_2stage_i8(q, stream, w, route.expert_off, mean_rows, backend, is_mad, is_madg, is_i8, wd_run);
+    const bool use_2stage_i8 = (wd_run.w8_base != nullptr);
     const bool eff_is_i8 = is_i8 || use_2stage_i8;
 
     // E2 capability- and row-count-gated large-M tile selection (XESTRATA_MOE_LARGE_M=0 reverts to legacy BM=32/64).
@@ -15922,8 +16320,8 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
                 bm = 128u;
             }
         } else if (backend == 4) {
-            // On 32-wide PTX GPUs with non-uniform MoE routing, keep BM=64 BN=128 (kPasses=1, single-buffered MadG ->
-            // 2 WGs/SM, 0 spill); BM=128 (kPasses=2) doubles accumulator regs to 255 and spills to local memory.
+            // Keep BM=64 (MoeNv128<B>) across both INT8 and native Trellis/MadG buckets: MoeNv128M128<8> spills
+            // 1112 B at 80 regs/768 threads, whereas MoeNv128<2..13> runs with 0 B register spill.
             if (mean_rows >= 48u && moe_mma_fits<MoeNv128<4>>(dev)) {
                 lg_tier = 3;
                 bm = 64u;
@@ -16075,7 +16473,6 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
     mma.tok_div = tok_div;
     mma.a_sorted = route.a_sorted;
 
-    const int b_code = eff_is_i8 ? 8 : orig_b_code;
     // Step 3a: medium runs (3..16 rows) through the right-sized M_VAL=16 tile, reading the shared small/mid map.
     if (mid_max > small_max) {
         MoeMmaArgs mid = mma;
@@ -16264,6 +16661,170 @@ void launch_moe_combine_impl(const void* down_out, int64_t ld_down, const int32_
     finish_launch(stream, ev, "iqr_moe_combine");
 }
 
+struct DirectGroupSplit {
+    MoeExpertWeights g[3][kMaxDirectMultiBuckets]{};
+    int cnt[3]{0, 0, 0};
+    int n_groups = 0;
+};
+
+inline bool is_dedup_mad(const MoeExpertWeights& bw) noexcept {
+    return bw.mat.form.kind == Kind::TrellisMad && bw.mat.form.bits >= 2 && bw.mat.form.bits <= 7;
+}
+
+inline bool is_dedup_madg(const MoeExpertWeights& bw) noexcept {
+    const auto& f = bw.mat.form;
+    return f.kind == Kind::TrellisMadG && madg_recipe_valid(f.g, f.bits, f.state_bits, f.run_rows);
+}
+
+inline bool is_dedup_bucket(const MoeExpertWeights& bw) noexcept {
+    return is_dedup_mad(bw) || is_dedup_madg(bw);
+}
+
+inline bool can_esimd_dedup_side(const MoeExpertWeights* bks, int nb) noexcept {
+    if (!direct_multi_all_row_f32(bks, nb)) return false;
+    const int fm = direct_multi_fmt_mode(bks, nb);
+    return fm == 7 || fm == 8 || fm == 9;
+}
+
+inline bool build_direct_group_split(const MoeExpertWeights* buckets, int n_b, int multi_mode, bool is_hip,
+                                     bool is_intel, DirectGroupSplit& out_sp) noexcept {
+    out_sp = DirectGroupSplit{};
+    if (multi_mode == 0 || n_b <= 0) return false;
+    const int64_t rows0 = buckets[0].mat.rows;
+    const int64_t cols0 = buckets[0].mat.cols;
+    const int n_exp0 = buckets[0].n_expert;
+    if (rows0 <= 0 || (rows0 % 16) != 0 || cols0 <= 0 || (cols0 % kBlockK) != 0 || n_exp0 <= 0) return false;
+    MoeExpertWeights raw_g[3][kMaxDirectMultiBuckets]{};
+    int raw_c[3]{0, 0, 0};
+    for (int i = 0; i < n_b; ++i) {
+        const auto& w = buckets[i];
+        if (w.mat.rows != rows0 || w.mat.cols != cols0 || w.n_expert != n_exp0) return false;
+        const auto& f = w.mat.form;
+        int fam = -1;
+        if (f.kind == Kind::TrellisMad && f.bits >= 2 && f.bits <= 7 && (f.mad_a & ~0xFFFFFFu) == 0u) fam = 0;
+        else if (f.kind == Kind::TrellisMadG && madg_recipe_valid(f.g, f.bits, f.state_bits, f.run_rows)) fam = 1;
+        else if (f.kind == Kind::SignedI8) fam = 2;
+        if (fam < 0 || raw_c[fam] >= kMaxDirectMultiBuckets) return false;
+        raw_g[fam][raw_c[fam]++] = w;
+    }
+    if (multi_mode < 0 && !is_hip && !is_intel && raw_c[1] > 0) return false;
+    for (int fam = 0; fam < 3; ++fam) {
+        if (raw_c[fam] > 0) {
+            const int gi = out_sp.n_groups++;
+            out_sp.cnt[gi] = raw_c[fam];
+            for (int k = 0; k < raw_c[fam]; ++k) out_sp.g[gi][k] = raw_g[fam][k];
+        }
+    }
+    return out_sp.n_groups >= 2;
+}
+
+struct DirectMultiDispatchPlan {
+    bool is_hip = false;
+    bool is_intel = false;
+    int multi_mode = -1;
+    int dedup_mode = -1;
+    int dedup_kcap_env = 0;
+    bool dedup_allowed = false;
+    bool gu_can_multi = false;
+    bool dn_multi_single = false;
+    bool dn_multi_split = false;
+    DirectGroupSplit dn_split{};
+    bool any_gu_dedup = false;
+    bool any_dn_dedup = false;
+    bool want_multi_dedup = false;
+    bool want_per_bucket_dedup = false;
+    bool fuse_w2_single = false;
+    bool fuse_w2_multi = false;
+    bool fuse_w2 = false;
+    bool want_multi_dedup_gu = false;
+    bool want_multi_dedup_dn = false;
+    int multi_dedup_kcap = 2;
+    int bucket_dedup_kcap = 2;
+};
+
+inline DirectMultiDispatchPlan compute_direct_multi_dispatch_plan(const sycl::device& dev,
+                                                                  const MoeExpertWeights* gu_buckets, int n_gu,
+                                                                  const MoeExpertWeights* dn_buckets, int n_dn,
+                                                                  int T, int top_k, bool has_live_res_slot) {
+    DirectMultiDispatchPlan p{};
+    const MoeExpertWeights& dn = dn_buckets[0];
+    const int hidden = dn.mat.rows;
+    const int inter = dn.mat.cols;
+    const int n_slots = T * top_k;
+    const uint32_t cu = device_compute_units(dev);
+    const int gemv_sg = pick_gemv_sg(dev);
+    // Devices reporting per-EU/XVE counts (SG=16, e.g. 320 XVEs = 40 Xe-cores) pack 8 sub-group engines per core;
+    // normalize to core-equivalent units so fused W2 triggers consistently when T*N/16 saturates the GPU.
+    const uint32_t cu_eff = (gemv_sg == 16 && cu >= 128u) ? (cu / 8u) : cu;
+    const uint32_t fused_groups = static_cast<uint32_t>(T) * static_cast<uint32_t>(hidden / 16);
+    p.is_hip = (dev.get_backend() == sycl::backend::ext_oneapi_hip);
+    p.is_intel =
+        (dev.get_backend() == sycl::backend::ext_oneapi_level_zero || dev.get_backend() == sycl::backend::opencl);
+    p.multi_mode = iqr_moe_direct_multi_mode();
+    static const int fuse_w2_env = strata::env_auto("MOE_FUSE_W2");
+    p.dedup_mode = iqr_moe_dedup_mode();
+    p.dedup_allowed = (p.dedup_mode != 0) && (T >= 2) && (n_slots <= 128);
+    p.gu_can_multi =
+        (n_gu >= 2) && can_direct_multi_buckets(gu_buckets, n_gu, p.is_hip, p.is_intel, p.dedup_mode == 3, T);
+    p.dn_multi_single = can_direct_multi_buckets(
+        dn_buckets, n_dn, p.is_hip, p.is_intel, fuse_w2_env == 1 || p.dedup_mode == 3, T);
+    p.dn_multi_split = !p.dn_multi_single &&
+                       build_direct_group_split(dn_buckets, n_dn, p.multi_mode, p.is_hip, p.is_intel, p.dn_split);
+    for (int b = 0; b < n_gu; ++b) p.any_gu_dedup = p.any_gu_dedup || is_dedup_bucket(gu_buckets[b]);
+    for (int b = 0; b < n_dn; ++b) p.any_dn_dedup = p.any_dn_dedup || is_dedup_bucket(dn_buckets[b]);
+
+    p.want_multi_dedup =
+        p.dedup_allowed &&
+        (p.dedup_mode == 3 || ((p.dedup_mode < 0 || p.dedup_mode == 1) && (p.is_hip || p.is_intel) && p.gu_can_multi));
+    p.want_per_bucket_dedup =
+        p.dedup_allowed && !p.want_multi_dedup &&
+        (p.dedup_mode == 2 || (p.dedup_mode < 0 && !p.is_hip && !p.is_intel && T >= 3)) &&
+        (p.any_gu_dedup || p.any_dn_dedup);
+
+    // At T >= 3 on MultiDedup (Intel/HIP) or T >= 2 on CUDA 4-way per-bucket Dedup, unfusing W2 so down_proj
+    // shares expert weights across duplicate token slots saves 25-50% of W2 DRAM reads (outweighing dn_out write).
+    const bool suppress_fuse_w2_for_dedup =
+        (fuse_w2_env != 1) &&
+        ((p.want_per_bucket_dedup && p.any_dn_dedup && T >= 2) ||
+         (p.want_multi_dedup && (n_dn >= 2) && p.dn_multi_single && T >= 3));
+
+    const bool split_exp_w2 = (top_k >= 4 && top_k <= 8 && inter <= 8 * kBlockK);
+    const bool fuse_w2_occ =
+        !suppress_fuse_w2_for_dedup &&
+        ((fuse_w2_env == 1) ||
+         (fuse_w2_env != 0 && (top_k == 1 || fused_groups >= 8u * cu_eff ||
+                               (split_exp_w2 && fused_groups >= 2u * cu_eff))));
+    p.fuse_w2_single = n_dn == 1 && !has_live_res_slot && dn.mat.form.kind == Kind::TrellisMad &&
+                       dn.mat.form.bits >= 2 && dn.mat.form.bits <= 7 && fuse_w2_occ;
+    p.fuse_w2_multi = !p.fuse_w2_single && !has_live_res_slot && (fuse_w2_env == 1 || p.multi_mode != 1) &&
+                      (p.dn_multi_single || p.dn_multi_split) && fuse_w2_occ;
+    p.fuse_w2 = p.fuse_w2_single || p.fuse_w2_multi;
+
+    p.want_multi_dedup_gu = p.want_multi_dedup && p.gu_can_multi;
+    p.want_multi_dedup_dn = p.want_multi_dedup && !p.fuse_w2 && (n_dn >= 2) && p.dn_multi_single;
+    const bool want_multi_any = p.want_multi_dedup_gu || p.want_multi_dedup_dn;
+
+    p.dedup_kcap_env = iqr_moe_dedup_kcap();
+    const bool use_esimd_dedup8 =
+        want_multi_any && iqr_moe_esimd_dedup_enabled(dev) && (p.dedup_kcap_env == 0 || p.dedup_kcap_env == 8) &&
+        (!p.want_multi_dedup_gu || can_esimd_dedup_side(gu_buckets, n_gu)) &&
+        (!p.want_multi_dedup_dn || can_esimd_dedup_side(dn_buckets, n_dn));
+    const bool prefer_pshare_kcap2 =
+        !use_esimd_dedup8 && (p.dedup_kcap_env == 0) && p.is_intel && want_multi_any &&
+        ((p.want_multi_dedup_gu && direct_multi_fmt_mode(gu_buckets, n_gu) == 9 &&
+          direct_multi_all_row_f32(gu_buckets, n_gu)) ||
+         (p.want_multi_dedup_dn && direct_multi_fmt_mode(dn_buckets, n_dn) == 9 &&
+          direct_multi_all_row_f32(dn_buckets, n_dn)));
+    p.multi_dedup_kcap =
+        use_esimd_dedup8
+            ? 8
+            : ((p.dedup_kcap_env > 0 && p.dedup_kcap_env <= 4)
+                   ? p.dedup_kcap_env
+                   : (prefer_pshare_kcap2 ? 2 : ((p.is_intel && T >= 4) ? 4 : 2)));
+    p.bucket_dedup_kcap = (p.dedup_kcap_env == 2 || p.dedup_kcap_env == 4) ? p.dedup_kcap_env : 2;
+    return p;
+}
+
 template<bool BF16_IO>
 void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets,
                                        int n_dn, const int8_t* xq, const float* xs, const int32_t* expert_ids,
@@ -16271,7 +16832,8 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                                        int64_t ld_out, void* scratch, void* stream, const void* shared,
                                        const float* shared_gate, bool add_out, const int32_t* live_res_slot,
                                        const uint64_t* live_fallback, MoeDeferredCombine* deferred_out = nullptr,
-                                       void* shared_join_stream = nullptr) {
+                                       void* shared_join_stream = nullptr, const uint32_t* pre_dedup_n = nullptr,
+                                       const void* pre_dedup_entries = nullptr, int pre_dedup_kcap = 0) {
     if (deferred_out != nullptr) *deferred_out = {};
     auto join_shared = [&] {
         if (shared_join_stream != nullptr) {
@@ -16372,104 +16934,21 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
         MoeDirectRoute r_dn{expert_ids, T, top_k, true, false};
         auto& dq = queue_for(stream);
         const sycl::device& dev = dq.get_device();
-        const uint32_t cu = device_compute_units(dev);
-        const int gemv_sg = pick_gemv_sg(dev);
-        // Devices reporting per-EU/XVE counts (SG=16, e.g. 320 XVEs = 40 Xe-cores) pack 8 sub-group engines per core;
-        // normalize to core-equivalent units so fused W2 triggers consistently when T*N/16 saturates the GPU.
-        const uint32_t cu_eff = (gemv_sg == 16 && cu >= 128u) ? (cu / 8u) : cu;
-        const uint32_t fused_groups = static_cast<uint32_t>(T) * static_cast<uint32_t>(hidden / 16);
-        const bool is_hip = (dev.get_backend() == sycl::backend::ext_oneapi_hip);
-        const bool is_intel =
-            (dev.get_backend() == sycl::backend::ext_oneapi_level_zero || dev.get_backend() == sycl::backend::opencl);
-        const int multi_mode = iqr_moe_direct_multi_mode();
-        struct DirectGroupSplit {
-            MoeExpertWeights g[3][kMaxDirectMultiBuckets]{};
-            int cnt[3]{0, 0, 0};
-            int n_groups = 0;
-        };
-        auto build_direct_split = [&](const MoeExpertWeights* buckets, int n_b, DirectGroupSplit& out_sp) -> bool {
-            out_sp = DirectGroupSplit{};
-            if (multi_mode == 0 || n_b <= 0) return false;
-            const int64_t rows0 = buckets[0].mat.rows;
-            const int64_t cols0 = buckets[0].mat.cols;
-            const int n_exp0 = buckets[0].n_expert;
-            if (rows0 <= 0 || (rows0 % 16) != 0 || cols0 <= 0 || (cols0 % kBlockK) != 0 || n_exp0 <= 0) return false;
-            MoeExpertWeights raw_g[3][kMaxDirectMultiBuckets]{};
-            int raw_c[3]{0, 0, 0};
-            for (int i = 0; i < n_b; ++i) {
-                const auto& w = buckets[i];
-                if (w.mat.rows != rows0 || w.mat.cols != cols0 || w.n_expert != n_exp0) return false;
-                const auto& f = w.mat.form;
-                int fam = -1;
-                if (f.kind == Kind::TrellisMad && f.bits >= 2 && f.bits <= 7 && (f.mad_a & ~0xFFFFFFu) == 0u) fam = 0;
-                else if (f.kind == Kind::TrellisMadG && madg_recipe_valid(f.g, f.bits, f.state_bits, f.run_rows)) fam = 1;
-                else if (f.kind == Kind::SignedI8) fam = 2;
-                if (fam < 0 || raw_c[fam] >= kMaxDirectMultiBuckets) return false;
-                raw_g[fam][raw_c[fam]++] = w;
-            }
-            if (multi_mode < 0 && !is_hip && !is_intel && raw_c[1] > 0) return false;
-            for (int fam = 0; fam < 3; ++fam) {
-                if (raw_c[fam] > 0) {
-                    const int gi = out_sp.n_groups++;
-                    out_sp.cnt[gi] = raw_c[fam];
-                    for (int k = 0; k < raw_c[fam]; ++k) out_sp.g[gi][k] = raw_g[fam][k];
-                }
-            }
-            return out_sp.n_groups >= 2;
-        };
-
-        auto is_dedup_mad = [](const MoeExpertWeights& bw) noexcept {
-            return bw.mat.form.kind == Kind::TrellisMad && bw.mat.form.bits >= 2 && bw.mat.form.bits <= 7;
-        };
-        auto is_dedup_madg = [](const MoeExpertWeights& bw) noexcept {
-            const auto& f = bw.mat.form;
-            return f.kind == Kind::TrellisMadG && madg_recipe_valid(f.g, f.bits, f.state_bits, f.run_rows);
-        };
-        auto is_dedup_bucket = [&](const MoeExpertWeights& bw) noexcept {
-            return is_dedup_mad(bw) || is_dedup_madg(bw);
-        };
-
-        static const int fuse_w2_env = strata::env_auto("MOE_FUSE_W2");
-        const int dedup_mode = iqr_moe_dedup_mode();
-        const bool dedup_allowed = (dedup_mode != 0) && (T >= 2) && (n_slots <= 128);
-        const bool gu_can_multi =
-            (n_gu >= 2) && can_direct_multi_buckets(gu_buckets, n_gu, is_hip, is_intel, dedup_mode == 3, T);
-        const bool dn_multi_single =
-            can_direct_multi_buckets(dn_buckets, n_dn, is_hip, is_intel, fuse_w2_env == 1 || dedup_mode == 3, T);
-        DirectGroupSplit dn_split{};
-        const bool dn_multi_split = !dn_multi_single && build_direct_split(dn_buckets, n_dn, dn_split);
-
-        bool any_gu_dedup = false;
-        for (int b = 0; b < n_gu; ++b) any_gu_dedup = any_gu_dedup || is_dedup_bucket(gu_buckets[b]);
-        bool any_dn_dedup = false;
-        for (int b = 0; b < n_dn; ++b) any_dn_dedup = any_dn_dedup || is_dedup_bucket(dn_buckets[b]);
-
-        const bool want_multi_dedup =
-            dedup_allowed &&
-            (dedup_mode == 3 || ((dedup_mode < 0 || dedup_mode == 1) && (is_hip || is_intel) && gu_can_multi));
-        const bool want_per_bucket_dedup =
-            dedup_allowed && !want_multi_dedup &&
-            (dedup_mode == 2 || (dedup_mode < 0 && !is_hip && !is_intel && T >= 3)) &&
-            (any_gu_dedup || any_dn_dedup);
-
-        // At T >= 3 on MultiDedup (Intel/HIP) or T >= 2 on CUDA 4-way per-bucket Dedup, unfusing W2 so down_proj
-        // shares expert weights across duplicate token slots saves 25-50% of W2 DRAM reads (outweighing dn_out write).
-        const bool suppress_fuse_w2_for_dedup =
-            (fuse_w2_env != 1) &&
-            ((want_per_bucket_dedup && any_dn_dedup && T >= 2) ||
-             (want_multi_dedup && (n_dn >= 2) && dn_multi_single && T >= 3));
-
-        const bool split_exp_w2 = (top_k >= 4 && top_k <= 8 && inter <= 8 * kBlockK);
-        const bool fuse_w2_occ =
-            !suppress_fuse_w2_for_dedup &&
-            ((fuse_w2_env == 1) ||
-             (fuse_w2_env != 0 && (top_k == 1 || fused_groups >= 8u * cu_eff ||
-                                   (split_exp_w2 && fused_groups >= 2u * cu_eff))));
-        const bool fuse_w2_single = n_dn == 1 && !live_res_slot && dn.mat.form.kind == Kind::TrellisMad &&
-                                    dn.mat.form.bits >= 2 && dn.mat.form.bits <= 7 && fuse_w2_occ;
-        const bool fuse_w2_multi = !fuse_w2_single && !live_res_slot && (fuse_w2_env == 1 || multi_mode != 1) &&
-                                   (dn_multi_single || dn_multi_split) && fuse_w2_occ;
-        const bool fuse_w2 = fuse_w2_single || fuse_w2_multi;
+        const DirectMultiDispatchPlan plan = compute_direct_multi_dispatch_plan(
+            dev, gu_buckets, n_gu, dn_buckets, n_dn, T, top_k, live_res_slot != nullptr);
+        const bool is_hip = plan.is_hip;
+        const bool is_intel = plan.is_intel;
+        const int multi_mode = plan.multi_mode;
+        const int dedup_mode = plan.dedup_mode;
+        const bool dedup_allowed = plan.dedup_allowed;
+        const bool gu_can_multi = plan.gu_can_multi;
+        const bool dn_multi_single = plan.dn_multi_single;
+        const DirectGroupSplit& dn_split = plan.dn_split;
+        const bool dn_multi_split = plan.dn_multi_split;
+        const bool want_per_bucket_dedup = plan.want_per_bucket_dedup;
+        const bool fuse_w2_single = plan.fuse_w2_single;
+        const bool fuse_w2_multi = plan.fuse_w2_multi;
+        const bool fuse_w2 = plan.fuse_w2;
 
         MoeBucketLiveDev pack_buckets[kMaxPackBuckets]{};
         int gu_pack_idx[kMaxPackBuckets];
@@ -16517,9 +16996,11 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
             dedup_hdr +
             align256(static_cast<size_t>(n_pack_buckets) * static_cast<size_t>(n_slots) * sizeof(MoeDedupEntry));
 
-        const bool use_multi_dedup_gu = want_multi_dedup && gu_can_multi && (dedup_need_1 <= dedup_avail);
-        const bool use_multi_dedup_dn =
-            want_multi_dedup && !fuse_w2 && (n_dn >= 2) && dn_multi_single && (dedup_need_1 <= dedup_avail);
+        const int multi_dedup_kcap = plan.multi_dedup_kcap;
+        const bool has_pre_dedup =
+            (pre_dedup_n != nullptr && pre_dedup_entries != nullptr && pre_dedup_kcap == multi_dedup_kcap);
+        const bool use_multi_dedup_gu = plan.want_multi_dedup_gu && (has_pre_dedup || dedup_need_1 <= dedup_avail);
+        const bool use_multi_dedup_dn = plan.want_multi_dedup_dn && (has_pre_dedup || dedup_need_1 <= dedup_avail);
         const bool use_multi_dedup = use_multi_dedup_gu || use_multi_dedup_dn;
 
         const bool all_gu_dedup = [&] {
@@ -16539,33 +17020,12 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
             (dedup_need_b <= dedup_avail);
         auto* d_n_entries = reinterpret_cast<uint32_t*>(dedup_scr);
         auto* dedup_entries = reinterpret_cast<MoeDedupEntry*>(dedup_scr + dedup_hdr);
-        const int dedup_kcap_env = iqr_moe_dedup_kcap();
-        // At T >= 4 on SG=16 (Intel Xe), 4-slot dedup packing halves duplicate-expert DRAM reloads on heavy experts
-        // while keeping register usage within budget; keep 2-slot packing for smaller T, warp-32 GPUs, and compact
-        // high-bit (FMT_MODE=9: B=5,6 + SignedI8) where 8-wave SLM P-sharing beats K_CAP=4.
-        auto can_esimd_dedup_side = [](const MoeExpertWeights* bks, int nb) noexcept {
-            if (!direct_multi_all_row_f32(bks, nb)) return false;
-            const int fm = direct_multi_fmt_mode(bks, nb);
-            return fm == 7 || fm == 8 || fm == 9;
-        };
-        const bool use_esimd_dedup8 =
-            use_multi_dedup && iqr_moe_esimd_dedup_enabled(dev) && (dedup_kcap_env == 0 || dedup_kcap_env == 8) &&
-            (!use_multi_dedup_gu || can_esimd_dedup_side(gu_buckets, n_gu)) &&
-            (!use_multi_dedup_dn || can_esimd_dedup_side(dn_buckets, n_dn));
-        const bool prefer_pshare_kcap2 =
-            !use_esimd_dedup8 && (dedup_kcap_env == 0) && is_intel && use_multi_dedup &&
-            ((use_multi_dedup_gu && direct_multi_fmt_mode(gu_buckets, n_gu) == 9 &&
-              direct_multi_all_row_f32(gu_buckets, n_gu)) ||
-             (use_multi_dedup_dn && direct_multi_fmt_mode(dn_buckets, n_dn) == 9 &&
-              direct_multi_all_row_f32(dn_buckets, n_dn)));
-        const int multi_dedup_kcap =
-            use_esimd_dedup8
-                ? 8
-                : ((dedup_kcap_env > 0 && dedup_kcap_env <= 4)
-                       ? dedup_kcap_env
-                       : (prefer_pshare_kcap2 ? 2 : ((is_intel && T >= 4) ? 4 : 2)));
-        const int bucket_dedup_kcap = (dedup_kcap_env == 2 || dedup_kcap_env == 4) ? dedup_kcap_env : 2;
-        if (use_multi_dedup) {
+        const int bucket_dedup_kcap = plan.bucket_dedup_kcap;
+        const uint32_t* multi_d_n_entries = (use_multi_dedup && has_pre_dedup) ? pre_dedup_n : d_n_entries;
+        const MoeDedupEntry* multi_dedup_entries =
+            (use_multi_dedup && has_pre_dedup) ? reinterpret_cast<const MoeDedupEntry*>(pre_dedup_entries)
+                                               : dedup_entries;
+        if (use_multi_dedup && !has_pre_dedup) {
             const sycl::event pev =
                 (multi_dedup_kcap == 8)
                     ? submit_direct_pack_unique<8>(dq, expert_ids, d_n_entries, dedup_entries,
@@ -16632,21 +17092,22 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
         auto run_multi_dedup = [&](const MoeExpertWeights* bks, int nb, const int8_t* bxq, const float* bxs,
                                    const MoeDirectRoute& rt_cfg, float* yf, uint16_t* yb, int64_t ldy) {
             if (multi_dedup_kcap == 8) {
-                launch_moe_esimd_dedup8_impl(bks, nb, bxq, bxs, rt_cfg, d_n_entries, dedup_entries, yf, yb, ldy,
-                                             stream);
+                launch_moe_esimd_dedup8_impl(bks, nb, bxq, bxs, rt_cfg, multi_d_n_entries, multi_dedup_entries, yf, yb,
+                                             ldy, stream);
             } else if (multi_dedup_kcap == 4) {
-                launch_moe_direct_multi_dedup_impl<4>(bks, nb, bxq, bxs, rt_cfg, d_n_entries, dedup_entries, yf, yb,
-                                                      ldy, stream);
+                launch_moe_direct_multi_dedup_impl<4>(bks, nb, bxq, bxs, rt_cfg, multi_d_n_entries,
+                                                      multi_dedup_entries, yf, yb, ldy, stream);
             } else {
-                launch_moe_direct_multi_dedup_impl<2>(bks, nb, bxq, bxs, rt_cfg, d_n_entries, dedup_entries, yf, yb,
-                                                      ldy, stream);
+                launch_moe_direct_multi_dedup_impl<2>(bks, nb, bxq, bxs, rt_cfg, multi_d_n_entries,
+                                                      multi_dedup_entries, yf, yb, ldy, stream);
             }
         };
 
         const bool use_direct_multi_gu = !use_multi_dedup_gu && !use_dedup && gu_can_multi;
         DirectGroupSplit gu_split{};
         const bool use_direct_split_gu =
-            !use_multi_dedup_gu && !use_dedup && !use_direct_multi_gu && build_direct_split(gu_buckets, n_gu, gu_split);
+            !use_multi_dedup_gu && !use_dedup && !use_direct_multi_gu &&
+            build_direct_group_split(gu_buckets, n_gu, multi_mode, is_hip, is_intel, gu_split);
         const bool use_direct_multi_dn =
             !use_multi_dedup_dn && !use_dedup && !fuse_w2 && (n_dn >= 2) && dn_multi_single;
         const bool use_direct_split_dn =
@@ -16793,41 +17254,58 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
 
     auto& q = queue_for(stream);
     {
-        const size_t z_g = (static_cast<size_t>(n_expert + 1) + 255u) / 256u;
-        q.parallel_for(sycl::nd_range<1>(z_g * 256u, 256u), MoeCsrZeroKernel{expert_off, cursor, n_expert});
-        const bool use_slm_csr = (n_expert > 0 && n_expert <= 1024 && n_slots >= 2048);
-        if (use_slm_csr) {
-            constexpr size_t kBlk =
-                static_cast<size_t>(MoeCsrCountSlmKernel::kWg) * static_cast<size_t>(MoeCsrCountSlmKernel::kStep);
-            const size_t n_wg = (static_cast<size_t>(n_slots) + kBlk - 1u) / kBlk;
-            q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<int32_t, 1> s_cnt(sycl::range<1>(static_cast<size_t>(n_expert)), h);
-                h.parallel_for(sycl::nd_range<1>(n_wg * MoeCsrCountSlmKernel::kWg, MoeCsrCountSlmKernel::kWg),
-                               MoeCsrCountSlmKernel{expert_ids, expert_off, n_slots, n_expert, s_cnt});
-            });
-            q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<int32_t, 1> s_buf(sycl::range<1>(1u), h);
-                h.parallel_for(sycl::nd_range<1>(MoeCsrScanKernel::kWg, MoeCsrScanKernel::kWg),
-                               MoeCsrScanKernel{expert_off, cursor, n_expert, s_buf});
-            });
-            q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<int32_t, 1> s_cnt(sycl::range<1>(static_cast<size_t>(n_expert)), h);
-                h.parallel_for(sycl::nd_range<1>(n_wg * MoeCsrScatterSlmKernel::kWg, MoeCsrScatterSlmKernel::kWg),
-                               MoeCsrScatterSlmKernel{expert_ids, expert_off, cursor, sorted_slots, slot_map,
-                                                      row_expert, n_slots, n_expert, s_cnt});
-            });
+        const bool use_small_csr = (n_expert > 0 && n_expert <= 512 && n_slots > 0 && n_slots <= 256);
+        if (use_small_csr) {
+            auto launch_small_csr = [&](auto nw_tag) {
+                constexpr int kNw = decltype(nw_tag)::value;
+                using K_t = MoeSmallBatchCsrKernel<kNw>;
+                q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<uint32_t, 1> s_bm(
+                        sycl::range<1>(static_cast<size_t>(n_expert) * static_cast<size_t>(kNw)), h);
+                    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(K_t::kWg), static_cast<size_t>(K_t::kWg)),
+                                   K_t{expert_ids, expert_off, sorted_slots, slot_map, row_expert, n_slots, n_expert,
+                                       s_bm});
+                });
+            };
+            if (n_slots <= 128) launch_small_csr(std::integral_constant<int, 4>{});
+            else launch_small_csr(std::integral_constant<int, 8>{});
         } else {
-            const size_t c_g = (static_cast<size_t>(n_slots) + 255u) / 256u;
-            q.parallel_for(sycl::nd_range<1>(c_g * 256u, 256u),
-                           MoeCsrCountKernel{expert_ids, expert_off, n_slots, n_expert});
-            q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<int32_t, 1> s_buf(sycl::range<1>(1u), h);
-                h.parallel_for(sycl::nd_range<1>(MoeCsrScanKernel::kWg, MoeCsrScanKernel::kWg),
-                               MoeCsrScanKernel{expert_off, cursor, n_expert, s_buf});
-            });
-            q.parallel_for(sycl::nd_range<1>(c_g * 256u, 256u),
-                           MoeCsrScatterKernel{expert_ids, expert_off, cursor, sorted_slots, slot_map, row_expert,
-                                               n_slots, n_expert});
+            const size_t z_g = (static_cast<size_t>(n_expert + 1) + 255u) / 256u;
+            q.parallel_for(sycl::nd_range<1>(z_g * 256u, 256u), MoeCsrZeroKernel{expert_off, cursor, n_expert});
+            const bool use_slm_csr = (n_expert > 0 && n_expert <= 1024 && n_slots >= 2048);
+            if (use_slm_csr) {
+                constexpr size_t kBlk =
+                    static_cast<size_t>(MoeCsrCountSlmKernel::kWg) * static_cast<size_t>(MoeCsrCountSlmKernel::kStep);
+                const size_t n_wg = (static_cast<size_t>(n_slots) + kBlk - 1u) / kBlk;
+                q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<int32_t, 1> s_cnt(sycl::range<1>(static_cast<size_t>(n_expert)), h);
+                    h.parallel_for(sycl::nd_range<1>(n_wg * MoeCsrCountSlmKernel::kWg, MoeCsrCountSlmKernel::kWg),
+                                   MoeCsrCountSlmKernel{expert_ids, expert_off, n_slots, n_expert, s_cnt});
+                });
+                q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<int32_t, 1> s_buf(sycl::range<1>(1u), h);
+                    h.parallel_for(sycl::nd_range<1>(MoeCsrScanKernel::kWg, MoeCsrScanKernel::kWg),
+                                   MoeCsrScanKernel{expert_off, cursor, n_expert, s_buf});
+                });
+                q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<int32_t, 1> s_cnt(sycl::range<1>(static_cast<size_t>(n_expert)), h);
+                    h.parallel_for(sycl::nd_range<1>(n_wg * MoeCsrScatterSlmKernel::kWg, MoeCsrScatterSlmKernel::kWg),
+                                   MoeCsrScatterSlmKernel{expert_ids, expert_off, cursor, sorted_slots, slot_map,
+                                                          row_expert, n_slots, n_expert, s_cnt});
+                });
+            } else {
+                const size_t c_g = (static_cast<size_t>(n_slots) + 255u) / 256u;
+                q.parallel_for(sycl::nd_range<1>(c_g * 256u, 256u),
+                               MoeCsrCountKernel{expert_ids, expert_off, n_slots, n_expert});
+                q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<int32_t, 1> s_buf(sycl::range<1>(1u), h);
+                    h.parallel_for(sycl::nd_range<1>(MoeCsrScanKernel::kWg, MoeCsrScanKernel::kWg),
+                                   MoeCsrScanKernel{expert_off, cursor, n_expert, s_buf});
+                });
+                q.parallel_for(sycl::nd_range<1>(c_g * 256u, 256u),
+                               MoeCsrScatterKernel{expert_ids, expert_off, cursor, sorted_slots, slot_map, row_expert,
+                                                   n_slots, n_expert});
+            }
         }
     }
 
@@ -16933,9 +17411,15 @@ void launch_moe_ffn_from_i8_multi_impl(const MoeExpertWeights* gu_buckets, int n
                                      dn.xform_sign, h_q, h_s, stream);
         }
     } else {
-        for (int b = 0; b < n_gu; ++b) {
-            launch_moe_sorted_impl(gu_buckets[b], gu_xq, gu_xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows,
+        MoeExpertWeights unified_gu{};
+        if (try_unify_moe_buckets_i8(q, stream, gu_buckets, n_gu, expert_off, n_slots, true, unified_gu)) {
+            launch_moe_sorted_impl(unified_gu, gu_xq, gu_xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out), gu_rows,
                                    run_map_scr, stream);
+        } else {
+            for (int b = 0; b < n_gu; ++b) {
+                launch_moe_sorted_impl(gu_buckets[b], gu_xq, gu_xs, r_gu, nullptr, static_cast<uint16_t*>(gu_out),
+                                       gu_rows, run_map_scr, stream);
+            }
         }
         if (dn.mat.form.is_mix_v2()) {
             launch_moe_act_had_quant_v2_impl<true>(gu_out, gu_rows, n_slots, inter, act, dn.mat.form.fwht_block,
@@ -16981,7 +17465,9 @@ void launch_moe_ffn_multi_impl(const MoeExpertWeights* gu_buckets, int n_gu, con
                                int T, int top_k, const MoeActParams& act, void* out, int64_t ld_out, void* scratch,
                                void* stream, const void* shared, const float* shared_gate, bool add_out,
                                const int32_t* live_res_slot, const uint64_t* live_fallback,
-                               MoeDeferredCombine* deferred_out = nullptr, void* shared_join_stream = nullptr) {
+                               MoeDeferredCombine* deferred_out = nullptr, void* shared_join_stream = nullptr,
+                               const uint32_t* pre_dedup_n = nullptr, const void* pre_dedup_entries = nullptr,
+                               int pre_dedup_kcap = 0) {
     if (!gu_buckets || n_gu <= 0) throw core::DeviceError("iqr::moe_ffn: missing GU buckets");
     const MoeExpertWeights& gu = gu_buckets[0];
     validate_weights(gu, "iqr::moe_ffn(gu)");
@@ -17028,7 +17514,8 @@ void launch_moe_ffn_multi_impl(const MoeExpertWeights* gu_buckets, int n_gu, con
     }
     launch_moe_ffn_from_i8_multi_impl<BF16_IO>(gu_buckets, n_gu, dn_buckets, n_dn, x_q, x_s, expert_ids, router_w, T,
                                                top_k, act, out, ld_out, scratch, stream, shared, shared_gate, add_out,
-                                               live_res_slot, live_fallback, deferred_out, shared_join_stream);
+                                               live_res_slot, live_fallback, deferred_out, shared_join_stream,
+                                               pre_dedup_n, pre_dedup_entries, pre_dedup_kcap);
 }
 
 template<bool BF16_IO>
@@ -17149,20 +17636,103 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
                            int top_k, const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                            const float* shared, const float* shared_gate, bool add_out, const int32_t* live_res_slot,
                            const uint64_t* live_fallback, MoeDeferredCombine* deferred_out,
-                           void* shared_join_stream) {
+                           void* shared_join_stream, const uint32_t* pre_dedup_n, const void* pre_dedup_entries,
+                           int pre_dedup_kcap) {
     launch_moe_ffn_from_i8_multi_impl<false>(gu_buckets, n_gu, dn_buckets, n_dn, xq, xs, expert_ids, router_w, T, top_k,
                                              act, out, ld_out, scratch, stream, shared, shared_gate, add_out,
-                                             live_res_slot, live_fallback, deferred_out, shared_join_stream);
+                                             live_res_slot, live_fallback, deferred_out, shared_join_stream,
+                                             pre_dedup_n, pre_dedup_entries, pre_dedup_kcap);
 }
 
 void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
                    const float* x, int64_t ldx, const int32_t* expert_ids, const float* router_w, int T, int top_k,
                    const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                    const float* shared, const float* shared_gate, bool add_out, const int32_t* live_res_slot,
-                   const uint64_t* live_fallback, MoeDeferredCombine* deferred_out, void* shared_join_stream) {
+                   const uint64_t* live_fallback, MoeDeferredCombine* deferred_out, void* shared_join_stream,
+                   const uint32_t* pre_dedup_n, const void* pre_dedup_entries, int pre_dedup_kcap) {
     launch_moe_ffn_multi_impl<false>(gu_buckets, n_gu, dn_buckets, n_dn, x, ldx, expert_ids, router_w, T, top_k, act,
                                      out, ld_out, scratch, stream, shared, shared_gate, add_out, live_res_slot,
-                                     live_fallback, deferred_out, shared_join_stream);
+                                     live_fallback, deferred_out, shared_join_stream, pre_dedup_n, pre_dedup_entries,
+                                     pre_dedup_kcap);
+}
+
+int moe_small_batch_dedup_kcap(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets,
+                               int n_dn, int T, int top_k, void* stream, const int32_t* live_res_slot) noexcept {
+    if (!gu_buckets || !dn_buckets || n_gu <= 0 || n_dn <= 0 || T < 2 || T > 8 || top_k <= 0) return 0;
+    const int n_expert = gu_buckets[0].n_expert;
+    const int n_slots = T * top_k;
+    if (n_expert <= top_k || n_expert > 512 || n_slots > 128) return 0;
+    try {
+        auto& dq = queue_for(stream);
+        const sycl::device& dev = dq.get_device();
+        const int sg = xe::native_sg_16_or_32(dev);
+        if ((sg != 16 && sg != 32) || top_k > sg) return 0;
+        const DirectMultiDispatchPlan plan = compute_direct_multi_dispatch_plan(
+            dev, gu_buckets, n_gu, dn_buckets, n_dn, T, top_k, live_res_slot != nullptr);
+        return (plan.want_multi_dedup_gu || plan.want_multi_dedup_dn) ? plan.multi_dedup_kcap : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+bool moe_route_and_pack_dedup(const float* logits, int32_t* ids, float* weights, uint32_t* d_n_entries,
+                              void* dedup_entries, int T, int n_expert, int top_k, int k_cap, void* stream, bool norm,
+                              float scale, int ced_native_k, float ced_theta) {
+    if (!logits || !ids || !weights || !d_n_entries || !dedup_entries) return false;
+    if (T < 2 || top_k < 1 || n_expert <= 0 || n_expert > 512) return false;
+    const int n_slots = T * top_k;
+    if (n_slots > 128 || (k_cap != 2 && k_cap != 4 && k_cap != 8)) return false;
+    const int k_sel = (ced_native_k > top_k) ? ced_native_k : top_k;
+    if (k_sel >= n_expert) return false;
+
+    auto& q = queue_for(stream);
+    const int sg = xe::native_sg_16_or_32(q.get_device());
+    if (sg != 16 && sg != 32) return false;
+    if (k_sel > sg || T > (256 / sg)) return false;
+
+    auto* out_entries = reinterpret_cast<MoeDedupEntry*>(dedup_entries);
+    auto launch_k = [&](auto npl_tag, auto sg_tag, auto kcap_tag, auto nw_tag) {
+        constexpr int kNpl = decltype(npl_tag)::value;
+        constexpr int kSg = decltype(sg_tag)::value;
+        constexpr int kCap = decltype(kcap_tag)::value;
+        constexpr int kNw = decltype(nw_tag)::value;
+        using K_t = MoeRouteAndPackDedupKernel<kNpl, kSg, kCap, kNw>;
+        const sycl::event ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> s_bm(
+                sycl::range<1>(static_cast<size_t>(n_expert + 1) * static_cast<size_t>(kNw)), h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(K_t::kWg), static_cast<size_t>(K_t::kWg)),
+                           K_t{logits, ids, weights, d_n_entries, out_entries, T, n_expert, top_k, norm, scale,
+                               ced_native_k, ced_theta, s_bm});
+        });
+        finish_launch(stream, ev, "iqr_moe_route_and_pack_dedup");
+    };
+    auto dispatch_kcap_nw = [&](auto npl_tag, auto sg_tag) {
+        auto with_nw = [&](auto kcap_tag) {
+            if (n_slots <= 64) launch_k(npl_tag, sg_tag, kcap_tag, std::integral_constant<int, 2>{});
+            else launch_k(npl_tag, sg_tag, kcap_tag, std::integral_constant<int, 4>{});
+        };
+        if (k_cap == 8) with_nw(std::integral_constant<int, 8>{});
+        else if (k_cap == 4) with_nw(std::integral_constant<int, 4>{});
+        else with_nw(std::integral_constant<int, 2>{});
+    };
+
+    if (sg == 16) {
+        auto sg16 = std::integral_constant<int, 16>{};
+        if (n_expert <= 16) dispatch_kcap_nw(std::integral_constant<int, 1>{}, sg16);
+        else if (n_expert <= 32) dispatch_kcap_nw(std::integral_constant<int, 2>{}, sg16);
+        else if (n_expert <= 64) dispatch_kcap_nw(std::integral_constant<int, 4>{}, sg16);
+        else if (n_expert <= 128) dispatch_kcap_nw(std::integral_constant<int, 8>{}, sg16);
+        else if (n_expert <= 256) dispatch_kcap_nw(std::integral_constant<int, 16>{}, sg16);
+        else dispatch_kcap_nw(std::integral_constant<int, 32>{}, sg16);
+    } else {
+        auto sg32 = std::integral_constant<int, 32>{};
+        if (n_expert <= 32) dispatch_kcap_nw(std::integral_constant<int, 1>{}, sg32);
+        else if (n_expert <= 64) dispatch_kcap_nw(std::integral_constant<int, 2>{}, sg32);
+        else if (n_expert <= 128) dispatch_kcap_nw(std::integral_constant<int, 4>{}, sg32);
+        else if (n_expert <= 256) dispatch_kcap_nw(std::integral_constant<int, 8>{}, sg32);
+        else dispatch_kcap_nw(std::integral_constant<int, 16>{}, sg32);
+    }
+    return true;
 }
 
 }  // namespace strata::kernels::iqr

@@ -993,6 +993,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
         iqr_moe_xq_ = b.take<int8_t>(T * N);
         iqr_moe_xs_ = b.take<float>(T * ((N + 127) / 128));
+        if (mix_loader_ != nullptr) {
+            pre_dedup_n_ = b.take<uint32_t>(4);
+            pre_dedup_entries_ = b.take<uint8_t>(T * K * 16);
+        }
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         if (head_ != nullptr && head_->sketch() != nullptr) {
             head_cand_cap_ = head_->sketch_max_cand();
@@ -1310,6 +1314,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     bool iqr_pre_v2_[2] = {false, false};
     int iqr_pre_fwht_[2] = {0, 0};
     uint64_t iqr_pre_xform_[2] = {0, 0};
+    int pre_dedup_kcap_[2] = {0, 0};
     if (!batch_rec_) groups_[T] = G;
     const int64_t nQall = g.n_qsa_layers();
     // a batch window: row t is slot t, whose state lives in its own session (upstream PR #559)
@@ -2388,7 +2393,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                  (sh_branch_forced &&
                                   (recording_res_ || strata::gpu::graph_branches_may_wait_for_host())));
         const bool sh_br_mix = G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
-                               mix_loader_ != nullptr && mix_loader_->all_gpu_resident() && n > 1 &&
+                               mix_loader_ != nullptr && mix_loader_->all_gpu_resident() && n >= 1 &&
                                df_side_[0] != nullptr &&
                                (!ple_late || strata::gpu::graph_branches_may_wait_for_host()) &&
                                ((res_branch_ && sh_branch_on) || sh_branch_forced);
@@ -2447,6 +2452,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }
         // the top-10 and the doorbell in one launch where nothing changes the routing between them (48 nodes fewer a
         // window; the plan's kernel runs after the doorbell, which the host does not read; MoeWindow::route_publish)
+        pre_dedup_kcap_[grp] = 0;
         bool published = false;
         const bool batch_router_ok =
             native_router_takes((int) NE, (int) K) || (K >= 1 && K <= 32 && K < NE && NE <= 1024);
@@ -2514,10 +2520,23 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (want_route_publish)
                     published = win_.route_publish(tb, n, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, xm, cs);
                 if (!published && !top10_in_plan) {
-                    if (native_router_takes((int) NE, (int) K))
-                        native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, (int) NE);
-                    else
-                        router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+                    bool routed_and_packed = false;
+                    if (mix_loader_ != nullptr && route_prior <= 0.0f && route_resident_cfg().margin <= 0.0f &&
+                        !rt_replay_ && pre_dedup_n_ != nullptr && pre_dedup_entries_ != nullptr) {
+                        const int dk = mix_loader_->small_batch_dedup_kcap(l, n, K, cs);
+                        if (dk > 0) {
+                            routed_and_packed = strata::kernels::iqr::moe_route_and_pack_dedup(
+                                logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, pre_dedup_n_ + grp,
+                                pre_dedup_entries_ + (size_t) tb * (size_t) K * 16u, n, (int) NE, (int) K, dk, cs);
+                            if (routed_and_packed) pre_dedup_kcap_[grp] = dk;
+                        }
+                    }
+                    if (!routed_and_packed) {
+                        if (native_router_takes((int) NE, (int) K))
+                            native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, (int) NE);
+                        else
+                            router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+                    }
                 }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else
@@ -2714,10 +2733,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
             void* const sh_join = sh_side_[grp] ? df_side_[0] : nullptr;
             sh_side_[grp] = false;
+            const uint32_t* pre_dn = pre_dedup_kcap_[grp] > 0 ? (pre_dedup_n_ + grp) : nullptr;
+            const void* pre_de =
+                pre_dedup_kcap_[grp] > 0 ? (pre_dedup_entries_ + (size_t) tb * (size_t) K * 16u) : nullptr;
             if (!mix_loader_->run_moe(l, mixed_ + (size_t) tb * N, ids_ + tb * K, w_ + tb * K, n, K, bo_ + tb * N,
                                       shared_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr, cs, err,
                                       /*ext_scratch=*/nullptr, /*ext_scratch_bytes=*/0, pre_xq, pre_xs, pre_rot,
-                                      pre_g256, nullptr, false, pre_v2, pre_fwht, pre_xform, sh_join))
+                                      pre_g256, nullptr, false, pre_v2, pre_fwht, pre_xform, sh_join, pre_dn, pre_de,
+                                      pre_dedup_kcap_[grp]))
                 return false;
         } else {
             if (eager_host && !recording_res_) {

@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
 // include/strata/kernels/iqr_moe.hpp - model-agnostic grouped MoE kernels and CPU offload/oracle over IQR-V4 weights
-// (written after radiance's libr4d/r4d_moe_iqr.hip and libref/ref_moe.cpp).
+// (written after radiance's libr4d/r4d_moe_iqr.hip and libref/ref_moe.cpp; small-batch routing/pack/CSR fusion after
+// kusuriya-labs/shelf commit 0a70273cc1c2a86bfe54079f9fde51d755da6916, MIT License, Copyright (c) 2026 kusuriya-labs).
 //
 // Shared across all MoE models (any expert count E, top_k, (hidden, inter), activation, and iqr::Form) and all
 // backends (Intel XMX16/XMX8, AMD RDNA3/4 WMMA, NVIDIA sm_80+ mma_s8, portable joint_matrix, DP4a fallback, and CPU).
@@ -225,13 +227,30 @@ void moe_ffn_from_i8_multi(const MoeExpertWeights* gu_buckets, int n_gu, const M
                            int top_k, const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                            const float* shared = nullptr, const float* shared_gate = nullptr, bool add_out = false,
                            const int32_t* live_res_slot = nullptr, const uint64_t* live_fallback = nullptr,
-                           MoeDeferredCombine* deferred_out = nullptr, void* shared_join_stream = nullptr);
+                           MoeDeferredCombine* deferred_out = nullptr, void* shared_join_stream = nullptr,
+                           const uint32_t* pre_dedup_n = nullptr, const void* pre_dedup_entries = nullptr,
+                           int pre_dedup_kcap = 0);
 void moe_ffn_multi(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets, int n_dn,
                    const float* x, int64_t ldx, const int32_t* expert_ids, const float* router_w, int T, int top_k,
                    const MoeActParams& act, float* out, int64_t ld_out, void* scratch, void* stream,
                    const float* shared = nullptr, const float* shared_gate = nullptr, bool add_out = false,
                    const int32_t* live_res_slot = nullptr, const uint64_t* live_fallback = nullptr,
-                   MoeDeferredCombine* deferred_out = nullptr, void* shared_join_stream = nullptr);
+                   MoeDeferredCombine* deferred_out = nullptr, void* shared_join_stream = nullptr,
+                   const uint32_t* pre_dedup_n = nullptr, const void* pre_dedup_entries = nullptr,
+                   int pre_dedup_kcap = 0);
+
+/// Return the `K_CAP` (2, 4, or 8) that `moe_ffn_from_i8_multi` uses for single-list `multi_dedup` on `stream`'s
+/// device for `(gu_buckets, dn_buckets, T, top_k)`, or 0 when pre-packed dedup is not applicable.
+int moe_small_batch_dedup_kcap(const MoeExpertWeights* gu_buckets, int n_gu, const MoeExpertWeights* dn_buckets,
+                               int n_dn, int T, int top_k, void* stream,
+                               const int32_t* live_res_slot = nullptr) noexcept;
+
+/// Fused 1-dispatch small-batch router top-k + bitmask/popcount dedup packing (`T = 2..8`, `T * top_k <= 128`,
+/// `n_expert <= 512`, `k_cap in {2, 4, 8}`). Writes `(ids, weights)` AND `(d_n_entries, dedup_entries)` in one
+/// work-group. Returns false without launching if shape/device is unsupported (caller falls back to `router_top10`).
+bool moe_route_and_pack_dedup(const float* logits, int32_t* ids, float* weights, uint32_t* d_n_entries,
+                              void* dedup_entries, int T, int n_expert, int top_k, int k_cap, void* stream,
+                              bool norm = true, float scale = 1.0f, int ced_native_k = 0, float ced_theta = 0.0f);
 
 // ---- CPU reference and small-VRAM offload (src/kernels/cpu/iqr_moe_cpu.cpp) ----
 

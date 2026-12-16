@@ -2244,12 +2244,24 @@ void MixLoader::reset_prefetch(void* compute_stream) noexcept {
     prefetched_layer_ = -1;
 }
 
+int MixLoader::small_batch_dedup_kcap(int64_t layer, int64_t T, int64_t top_k, void* stream) const noexcept {
+    if (!loaded_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return 0;
+    if (T < 2 || T > 8 || top_k <= 0 || T * top_k > 128 || g_.n_expert > 512) return 0;
+    const auto& lay = layers_[static_cast<size_t>(layer)];
+    if (!lay.has_gpu || lay.gpu_gu.empty() || lay.gpu_dn.empty()) return 0;
+    const int32_t* gpu_live = lay.has_cpu ? lay.gpu_live_res_slot : nullptr;
+    return strata::kernels::iqr::moe_small_batch_dedup_kcap(
+        lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
+        static_cast<int>(lay.gpu_dn.size()), static_cast<int>(T), static_cast<int>(top_k), stream, gpu_live);
+}
+
 bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_dev, const float* weights_dev, int64_t T,
                         int64_t top_k, float* out_f32, const float* shared_f32, const float* shared_gate_f32,
                         void* stream, std::string& err, void* ext_scratch, size_t ext_scratch_bytes,
                         const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256,
                         strata::kernels::iqr::MoeDeferredCombine* deferred_out, bool add_to_out, bool pre_xq_is_v2,
-                        int pre_xq_fwht_block, uint64_t pre_xq_xform_id, void* shared_join_stream) {
+                        int pre_xq_fwht_block, uint64_t pre_xq_xform_id, void* shared_join_stream,
+                        const uint32_t* pre_dedup_n, const void* pre_dedup_entries, int pre_dedup_kcap) {
     if (deferred_out != nullptr) *deferred_out = {};
     auto join_shared = [&]() -> bool {
         if (shared_join_stream != nullptr) {
@@ -2593,18 +2605,21 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                         lay.gpu_gu[0].mat.form.xform_id == pre_xq_xform_id)
                      : (lay.gpu_gu[0].mat.form.rotated == pre_xq_rotated &&
                         (lay.gpu_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) == pre_xq_g256));
+            const uint32_t* pd_n = (T <= 8) ? pre_dedup_n : nullptr;
+            const void* pd_entries = (T <= 8) ? pre_dedup_entries : nullptr;
+            const int pd_kcap = (T <= 8) ? pre_dedup_kcap : 0;
             if (use_pre_gpu) {
                 iqr::moe_ffn_from_i8_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
                                            static_cast<int>(lay.gpu_dn.size()), pre_xq, pre_xs, ids_dev, weights_dev,
                                            static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_,
                                            stream, shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live,
-                                           nullptr, nullptr, shared_join_stream);
+                                           nullptr, nullptr, shared_join_stream, pd_n, pd_entries, pd_kcap);
             } else {
                 iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
                                    static_cast<int>(lay.gpu_dn.size()), x_f32, N, ids_dev, weights_dev,
                                    static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_, stream,
                                    shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live, nullptr, nullptr,
-                                   shared_join_stream);
+                                   shared_join_stream, pd_n, pd_entries, pd_kcap);
             }
             shared_join_stream = nullptr;
         }
