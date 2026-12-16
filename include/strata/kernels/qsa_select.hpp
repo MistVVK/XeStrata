@@ -106,7 +106,8 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 /// largest n_bid + 1. The diagnostic bypass uses the same scorer and top-k dispatch as before.
 void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                         int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
-                        float* scores, int32_t* ids, void* stream, int64_t pooled_ready = 0);
+                        float* scores, int32_t* ids, void* stream, int64_t pooled_ready = 0,
+                        size_t scores_cap_bytes = 0);
 /// Same as `qsa_select_prefill`, ranking complete blocks up to `idx_top_k` and unioning the causal cells of each
 /// query's current block (`qsa_block_topk_with_current` semantics). Updates each step's width.
 void qsa_select_prefill_with_current(const float* pooled, const float* dead, const float* q_idx, int32_t* steps,

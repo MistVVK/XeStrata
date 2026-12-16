@@ -19,6 +19,7 @@
 #include "strata/core/timed_choice.hpp"
 #include "amd_wmma.hpp"
 #include "cuda_intrinsics.hpp"
+#include "nv_mma.hpp"
 #include "device_caps.hpp"
 #include "device_target.hpp"
 #include "qsa_prompt_attn_esimd.hpp"
@@ -473,155 +474,174 @@ sycl::event launch_topk_slm(sycl::queue& q, const std::conditional_t<Bf16Sc, uin
 // runs 16 sub-groups of 16 lanes (256 threads), tracks min/max keys during coalesced load to skip redundant top
 // radix passes, and avoids emulated SIMD-32 shuffles and 3-kernel sampling launches at 4K-16K contexts.
 template <int BlockSize, int MaxBlocks>
+struct TopkSlmSg16Body {
+    static constexpr int kSg = 16;
+    static constexpr int kT = 256;
+    static constexpr int kWarps = kT / kSg;
+    static constexpr int kHistBanks = 8;
+    const float* scores;
+    const int32_t* steps;
+    int64_t max_blocks;
+    int64_t cap;
+    int32_t* ids;
+    sycl::local_accessor<uint32_t, 1> s_keys;
+    sycl::local_accessor<int, 2> hist;
+    sycl::local_accessor<int, 1> s_gt;
+    sycl::local_accessor<int, 1> s_eq;
+    sycl::local_accessor<int, 1> s_sg;
+    sycl::local_accessor<int, 1> s_digit_above;
+
+    [[sycl::reqd_work_group_size(kT), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(kSg))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+        } else {
+            const auto grp = it.get_group();
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t qi = int64_t(it.get_group(0));
+            const int32_t* st = steps + qi * kStepCount;
+            const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+            int32_t* out = ids + qi * cap;
+            const int t = int(it.get_local_id(0));
+            const int lane = int(sg.get_local_linear_id());
+            const int warp = int(sg.get_group_linear_id());
+            if (n_kv <= width) {
+                for (int64_t j = t; j < n_kv; j += kT) out[j] = int32_t(j);
+                return;
+            }
+            const float* sc = scores + qi * max_blocks;
+            const int64_t nb = (n_bid + 1 <= MaxBlocks) ? (n_bid + 1) : MaxBlocks;
+            auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_kv - n_bid * BlockSize); };
+            uint32_t my_min = 0xFFFFFFFFu;
+            uint32_t my_max = 0u;
+            for (int64_t b = t; b < nb; b += kT) {
+                const uint32_t k = order_key(sc[b]);
+                s_keys[b] = k;
+                if (weight(b) > 0) {
+                    if (k < my_min) my_min = k;
+                    if (k > my_max) my_max = k;
+                }
+            }
+            const uint32_t min_k = sycl::reduce_over_group(grp, my_min, sycl::minimum<uint32_t>());
+            const uint32_t max_k = sycl::reduce_over_group(grp, my_max, sycl::maximum<uint32_t>());
+            sycl::group_barrier(grp);
+
+            const int hbank = warp & (kHistBanks - 1);
+            uint32_t prefix = 0;
+            int above = 0;
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                if (((min_k ^ max_k) >> shift) == 0u) {
+                    prefix |= (min_k & (0xFFu << shift));
+                    continue;
+                }
+                for (int i = t; i < kHistBanks * 256; i += kT) hist[i >> 8][i & 255] = 0;
+                sycl::group_barrier(grp);
+                const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+                for (int64_t b = t; b < nb; b += kT) {
+                    const int w = weight(b);
+                    if (w == 0) continue;
+                    const uint32_t k = s_keys[b];
+                    if ((k & hi_mask) == (prefix & hi_mask))
+                        local_atomic(hist[hbank][(k >> shift) & 255]).fetch_add(w);
+                }
+                sycl::group_barrier(grp);
+                int v = 0;
+                const int bin = 255 - t;
+#pragma unroll
+                for (int bk = 0; bk < kHistBanks; ++bk) v += hist[bk][bin];
+                const int sg_inc = sycl::inclusive_scan_over_group(sg, v, sycl::plus<int>());
+                if (lane == kSg - 1) s_sg[warp] = sg_inc;
+                sycl::group_barrier(grp);
+                if (warp == 0) {
+                    const int sv = s_sg[lane];
+                    s_sg[lane] = sycl::inclusive_scan_over_group(sg, sv, sycl::plus<int>());
+                }
+                sycl::group_barrier(grp);
+                const int incl = sg_inc + (warp > 0 ? s_sg[warp - 1] : 0);
+                const int excl = incl - v;
+                if (t < 255) {
+                    if (above + excl < width && above + incl >= width) {
+                        s_digit_above[0] = 255 - t;
+                        s_digit_above[1] = above + excl;
+                    }
+                } else if (above + excl < width) {
+                    s_digit_above[0] = 0;
+                    s_digit_above[1] = above + excl;
+                }
+                sycl::group_barrier(grp);
+                prefix |= uint32_t(s_digit_above[0]) << shift;
+                above = s_digit_above[1];
+                sycl::group_barrier(grp);
+            }
+
+            const uint32_t thr = prefix;
+            const int eq_budget = int(width - above);
+            const int64_t per = (nb + kT - 1) / kT;
+            const int64_t w0 = int64_t(warp) * kSg * per;
+            int gt = 0, eq = 0;
+            for (int64_t i = 0; i < per; ++i) {
+                const int64_t b = w0 + i * kSg + lane;
+                if (b >= nb) break;
+                const int w = weight(b);
+                if (!w) continue;
+                const uint32_t k = s_keys[b];
+                if (k > thr) gt += w;
+                else if (k == thr) eq += w;
+            }
+            gt = sycl::reduce_over_group(sg, gt, sycl::plus<int>());
+            eq = sycl::reduce_over_group(sg, eq, sycl::plus<int>());
+            if (lane == 0) {
+                s_gt[warp] = gt;
+                s_eq[warp] = eq;
+            }
+            sycl::group_barrier(grp);
+            if (t == 0) {
+                int eb = 0, sb = 0;
+                for (int w2 = 0; w2 < kWarps; ++w2) {
+                    const int g2 = s_gt[w2], e2 = s_eq[w2];
+                    const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+                    s_gt[w2] = sb;
+                    s_eq[w2] = eb;
+                    sb += g2 + take;
+                    eb += e2;
+                }
+            }
+            sycl::group_barrier(grp);
+            int run_sel = s_gt[warp], run_eq = s_eq[warp];
+            for (int64_t i = 0; i < per && w0 + i * kSg < nb; ++i) {
+                const int64_t b = w0 + i * kSg + lane;
+                const int w = b < nb ? weight(b) : 0;
+                const uint32_t k = w ? s_keys[b] : 0u;
+                const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+                if (!sycl::any_of_group(sg, (my_gt | my_eq) != 0)) continue;
+                const int pe = sycl::inclusive_scan_over_group(sg, my_eq, sycl::plus<int>());
+                const int left = eq_budget - (run_eq + pe - my_eq);
+                const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+                const int my_sel = my_gt + take;
+                const int ps = sycl::inclusive_scan_over_group(sg, my_sel, sycl::plus<int>());
+                int32_t* dst = out + run_sel + ps - my_sel;
+                for (int c = 0; c < my_sel; ++c) dst[c] = int32_t(b * BlockSize + c);
+                run_eq += sycl::group_broadcast(sg, pe, kSg - 1);
+                run_sel += sycl::group_broadcast(sg, ps, kSg - 1);
+            }
+        }
+    }
+};
+
+template <int BlockSize, int MaxBlocks>
 sycl::event launch_topk_slm_sg16(sycl::queue& q, const float* scores, const int32_t* steps, int64_t nq,
                                  int64_t max_blocks, int64_t cap, int32_t* ids) {
-    constexpr int kSg = 16;
-    constexpr int kT = 256;
-    constexpr int kWarps = kT / kSg;       // 16
-    constexpr int kHistBanks = 8;
+    using Body = TopkSlmSg16Body<BlockSize, MaxBlocks>;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> s_keys(sycl::range<1>(MaxBlocks), h);
-        sycl::local_accessor<int, 2> hist(sycl::range<2>(kHistBanks, 256), h);
-        sycl::local_accessor<int, 1> s_gt(sycl::range<1>(kWarps), h);
-        sycl::local_accessor<int, 1> s_eq(sycl::range<1>(kWarps), h);
-        sycl::local_accessor<int, 1> s_sg(sycl::range<1>(kWarps), h);
+        sycl::local_accessor<int, 2> hist(sycl::range<2>(Body::kHistBanks, 256), h);
+        sycl::local_accessor<int, 1> s_gt(sycl::range<1>(Body::kWarps), h);
+        sycl::local_accessor<int, 1> s_eq(sycl::range<1>(Body::kWarps), h);
+        sycl::local_accessor<int, 1> s_sg(sycl::range<1>(Body::kWarps), h);
         sycl::local_accessor<int, 1> s_digit_above(sycl::range<1>(2), h);
         h.parallel_for<TopkSlmSg16Kernel<BlockSize, MaxBlocks>>(
-            sycl::nd_range<1>(size_t(nq) * kT, kT),
-            [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(kT), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(kSg))]] {
-                if constexpr (STRATA_DEVICE_NOT_INTEL) {
-                    (void) it;
-                } else {
-                    const auto grp = it.get_group();
-                    const sycl::sub_group sg = it.get_sub_group();
-                    const int64_t qi = int64_t(it.get_group(0));
-                    const int32_t* st = steps + qi * kStepCount;
-                    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
-                    int32_t* out = ids + qi * cap;
-                    const int t = int(it.get_local_id(0));
-                    const int lane = int(sg.get_local_linear_id());
-                    const int warp = int(sg.get_group_linear_id());
-                    if (n_kv <= width) {
-                        for (int64_t j = t; j < n_kv; j += kT) out[j] = int32_t(j);
-                        return;
-                    }
-                    const float* sc = scores + qi * max_blocks;
-                    const int64_t nb = (n_bid + 1 <= MaxBlocks) ? (n_bid + 1) : MaxBlocks;
-                    auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_kv - n_bid * BlockSize); };
-                    uint32_t my_min = 0xFFFFFFFFu;
-                    uint32_t my_max = 0u;
-                    for (int64_t b = t; b < nb; b += kT) {
-                        const uint32_t k = order_key(sc[b]);
-                        s_keys[b] = k;
-                        if (weight(b) > 0) {
-                            if (k < my_min) my_min = k;
-                            if (k > my_max) my_max = k;
-                        }
-                    }
-                    const uint32_t min_k = sycl::reduce_over_group(grp, my_min, sycl::minimum<uint32_t>());
-                    const uint32_t max_k = sycl::reduce_over_group(grp, my_max, sycl::maximum<uint32_t>());
-                    sycl::group_barrier(grp);
-
-                    const int hbank = warp & (kHistBanks - 1);
-                    uint32_t prefix = 0;
-                    int above = 0;
-                    for (int shift = 24; shift >= 0; shift -= 8) {
-                        if (((min_k ^ max_k) >> shift) == 0u) {
-                            prefix |= (min_k & (0xFFu << shift));
-                            continue;
-                        }
-                        for (int i = t; i < kHistBanks * 256; i += kT) hist[i >> 8][i & 255] = 0;
-                        sycl::group_barrier(grp);
-                        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-                        for (int64_t b = t; b < nb; b += kT) {
-                            const int w = weight(b);
-                            if (w == 0) continue;
-                            const uint32_t k = s_keys[b];
-                            if ((k & hi_mask) == (prefix & hi_mask))
-                                local_atomic(hist[hbank][(k >> shift) & 255]).fetch_add(w);
-                        }
-                        sycl::group_barrier(grp);
-                        int v = 0;
-                        const int bin = 255 - t;
-#pragma unroll
-                        for (int bk = 0; bk < kHistBanks; ++bk) v += hist[bk][bin];
-                        const int sg_inc = sycl::inclusive_scan_over_group(sg, v, sycl::plus<int>());
-                        if (lane == kSg - 1) s_sg[warp] = sg_inc;
-                        sycl::group_barrier(grp);
-                        if (warp == 0) {
-                            const int sv = s_sg[lane];
-                            s_sg[lane] = sycl::inclusive_scan_over_group(sg, sv, sycl::plus<int>());
-                        }
-                        sycl::group_barrier(grp);
-                        const int incl = sg_inc + (warp > 0 ? s_sg[warp - 1] : 0);
-                        const int excl = incl - v;
-                        if (t < 255) {
-                            if (above + excl < width && above + incl >= width) {
-                                s_digit_above[0] = 255 - t;
-                                s_digit_above[1] = above + excl;
-                            }
-                        } else if (above + excl < width) {
-                            s_digit_above[0] = 0;
-                            s_digit_above[1] = above + excl;
-                        }
-                        sycl::group_barrier(grp);
-                        prefix |= uint32_t(s_digit_above[0]) << shift;
-                        above = s_digit_above[1];
-                        sycl::group_barrier(grp);
-                    }
-
-                    const uint32_t thr = prefix;
-                    const int eq_budget = int(width - above);
-                    const int64_t per = (nb + kT - 1) / kT;
-                    const int64_t w0 = int64_t(warp) * kSg * per;
-                    int gt = 0, eq = 0;
-                    for (int64_t i = 0; i < per; ++i) {
-                        const int64_t b = w0 + i * kSg + lane;
-                        if (b >= nb) break;
-                        const int w = weight(b);
-                        if (!w) continue;
-                        const uint32_t k = s_keys[b];
-                        if (k > thr) gt += w;
-                        else if (k == thr) eq += w;
-                    }
-                    gt = sycl::reduce_over_group(sg, gt, sycl::plus<int>());
-                    eq = sycl::reduce_over_group(sg, eq, sycl::plus<int>());
-                    if (lane == 0) {
-                        s_gt[warp] = gt;
-                        s_eq[warp] = eq;
-                    }
-                    sycl::group_barrier(grp);
-                    if (t == 0) {
-                        int eb = 0, sb = 0;
-                        for (int w2 = 0; w2 < kWarps; ++w2) {
-                            const int g2 = s_gt[w2], e2 = s_eq[w2];
-                            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
-                            s_gt[w2] = sb;
-                            s_eq[w2] = eb;
-                            sb += g2 + take;
-                            eb += e2;
-                        }
-                    }
-                    sycl::group_barrier(grp);
-                    int run_sel = s_gt[warp], run_eq = s_eq[warp];
-                    for (int64_t i = 0; i < per && w0 + i * kSg < nb; ++i) {
-                        const int64_t b = w0 + i * kSg + lane;
-                        const int w = b < nb ? weight(b) : 0;
-                        const uint32_t k = w ? s_keys[b] : 0u;
-                        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-                        if (!sycl::any_of_group(sg, (my_gt | my_eq) != 0)) continue;
-                        const int pe = sycl::inclusive_scan_over_group(sg, my_eq, sycl::plus<int>());
-                        const int left = eq_budget - (run_eq + pe - my_eq);
-                        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
-                        const int my_sel = my_gt + take;
-                        const int ps = sycl::inclusive_scan_over_group(sg, my_sel, sycl::plus<int>());
-                        int32_t* dst = out + run_sel + ps - my_sel;
-                        for (int c = 0; c < my_sel; ++c) dst[c] = int32_t(b * BlockSize + c);
-                        run_eq += sycl::group_broadcast(sg, pe, kSg - 1);
-                        run_sel += sycl::group_broadcast(sg, ps, kSg - 1);
-                    }
-                }
-            });
+            sycl::nd_range<1>(size_t(nq) * Body::kT, Body::kT),
+            Body{scores, steps, max_blocks, cap, ids, s_keys, hist, s_gt, s_eq, s_sg, s_digit_above});
     });
 }
 
@@ -790,7 +810,7 @@ sycl::event launch_topk_sample(sycl::queue& q, const std::conditional_t<Bf16Sc, 
                                     my_eq_cells += eq_c * BlockSize;
                                 }
                                 gt_mask[u] = gm;
-                                my_cnt += sycl::popcount(gm);
+                                my_cnt += static_cast<int>(sycl::popcount(gm));
                             }
                             const int off = sycl::exclusive_scan_over_group(grp, my_cnt, sycl::plus<int>());
                             const int step_tot = sycl::group_broadcast(grp, off + my_cnt, TS_T - 1);
@@ -1310,7 +1330,7 @@ sycl::event launch_topk_split(sycl::queue& q, const float* scores, const int32_t
 }
 
 static constexpr int kTopkFilterWgs = 64;
-static constexpr int kTopkWgCap = 512;
+static constexpr int kTopkWgCap = 1024;
 static constexpr int kTopkMultiMaxQ = 8;
 
 struct TopkT1Scratch {
@@ -1346,414 +1366,41 @@ TopkT1Scratch* topk_t1_scratch_buf(sycl::queue& q) {
 // - Kernel 2 (nq WGs x 512 threads): scans and resets wg_cnt[0..filter_wgs-1] to 0, coalesced-loads the pre-sorted WG
 //   slices into SLM (already strictly ascending in block index, eliminating compaction and bitonic sort), runs exact
 //   4-pass SLM radix threshold + direct ascending emit (or inline 512-thread global radix fallback) + optional tail.
+constexpr int kT1HistBanks = 8;
+constexpr int kT1HistSlots = 16;
+constexpr int kT1FilterT = 256;
+constexpr int kT1SampleCap = 2048;
+
 template <int BlockSize, bool WithCurrent>
-sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores_all,
-                                 std::conditional_t<WithCurrent, int32_t*, const int32_t*> steps_all,
-                                 int64_t max_blocks, int64_t cap, int budget, int32_t* ids_all,
-                                 TopkT1Scratch* scratch_all, int64_t nq = 1) {
-    constexpr int kHistBanks = 8;
-    constexpr int kFilterT = 256;
-    constexpr int kSampleCap = 2048;
-    const int filter_wgs = (nq <= 1) ? kTopkFilterWgs : (nq <= 2 ? 32 : 16);
+struct TopkT1SampleKernel {
+    const float* scores_all;
+    std::conditional_t<WithCurrent, int32_t*, const int32_t*> steps_all;
+    int64_t max_blocks;
+    int64_t cap;
+    int budget;
+    int32_t* ids_all;
+    TopkT1Scratch* scratch_all;
+    sycl::local_accessor<uint32_t, 1> s_key;
+    sycl::local_accessor<int, 2> hist;
+    sycl::local_accessor<int, 1> s_meta;
 
-    // Kernel 0: 1 WG per query computes sample lower bound lb (or identity emit when n_eff <= width)
-    q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint32_t, 1> s_key(sycl::range<1>(kSampleCap), h);
-        sycl::local_accessor<int, 2> hist(sycl::range<2>(kHistBanks, 256), h);
-        sycl::local_accessor<int, 1> s_meta(sycl::range<1>(2), h);   // [0]=digit, [1]=above
-        h.parallel_for(
-            sycl::nd_range<2>({(size_t) nq, (size_t) kFilterT}, {1, kFilterT}),
-            [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kFilterT), sycl::reqd_sub_group_size(WARP)]] {
-                const auto grp = it.get_group();
-                const int64_t qi = int64_t(it.get_group(0));
-                const int t = int(it.get_local_id(1));
-                const float* scores = scores_all + qi * max_blocks;
-                auto* steps = steps_all + qi * kStepCount;
-                int32_t* ids = ids_all + qi * cap;
-                TopkT1Scratch* scratch = scratch_all + qi;
-                const int hbank = (t >> 5) & (kHistBanks - 1);
-                const int n_orig = steps[kStepNKv];
-                const int64_t n_eff = WithCurrent ? (int64_t) (n_orig - (n_orig % BlockSize)) : (int64_t) n_orig;
-                const int64_t width =
-                    WithCurrent ? (int64_t) (n_eff < budget ? (int) n_eff : budget) : (int64_t) steps[kStepWidth];
-                if (n_eff <= width) {
-                    if (t == 0) scratch->sample_ok = 0;
-                    for (int64_t j = t; j < n_eff; j += kFilterT) ids[j] = int32_t(j);
-                    if constexpr (WithCurrent) {
-                        sycl::group_barrier(grp);
-                        if (t == 0) {
-                            const int n_all = steps[kStepPos] + 1;
-                            int w_out = (int) width;
-                            if (n_all != (int) n_eff) {
-                                for (int cell = (int) n_eff; cell < n_all; ++cell) ids[w_out++] = cell;
-                            } else if (n_all > w_out && w_out > 0 && ids[w_out - 1] != n_all - 1) {
-                                for (int cell = n_all - BlockSize; cell < n_all; ++cell) ids[w_out++] = cell;
-                            }
-                            steps[kStepNKv] = n_all;
-                            steps[kStepWidth] = w_out;
-                        }
-                    }
-                    return;
-                }
-                const int64_t n_bid = steps[kStepNBid];
-                const int64_t nb = n_bid + 1;
-                auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_eff - n_bid * BlockSize); };
-                int ts = TS_STRIDE;
-                while (ts < TS_STRIDE_MAX && nb > (int64_t) kSampleCap * ts) ts <<= 1;
-                const int ns = (int) ((nb + ts - 1) / ts);
-                if (ns > kSampleCap) {
-                    if (t == 0) scratch->sample_ok = 0;
-                    return;   // wg_cnt remains 0 -> Kernel 2 takes its inline global radix fallback
-                }
-                for (int i = t; i < ns; i += kFilterT) {
-                    const int64_t b = (int64_t) i * ts;
-                    s_key[i] = weight(b) ? (order_key(scores[b]) >> 16) : 0u;
-                }
-                const int64_t step_b = (int64_t) BlockSize * (int64_t) ts;
-                const int ks_want = (int) (2 * ((width + step_b - 1) / step_b) + 16);
-                const int need = ks_want < ns ? ks_want : ns;
-                uint32_t prefix = 0;
-                int above = 0;
-                sycl::group_barrier(grp);
-                for (int shift = 8; shift >= 0; shift -= 8) {
-                    for (int i = t; i < kHistBanks * 256; i += kFilterT) hist[i >> 8][i & 255] = 0;
-                    sycl::group_barrier(grp);
-                    const uint32_t hi_mask = shift == 8 ? 0u : 0xff00u;
-                    for (int i = t; i < ns; i += kFilterT) {
-                        const uint32_t k = s_key[i];
-                        if ((k & hi_mask) == (prefix & hi_mask))
-                            local_atomic(hist[hbank][(k >> shift) & 255]).fetch_add(1);
-                    }
-                    sycl::group_barrier(grp);
-                    const int bin = 255 - t;
-                    int v = 0;
-#pragma unroll
-                    for (int bk = 0; bk < kHistBanks; ++bk) v += hist[bk][bin];
-                    const int incl = sycl::inclusive_scan_over_group(grp, v, sycl::plus<int>());
-                    const int excl = incl - v;
-                    if (t < 255) {
-                        if (above + excl < need && above + incl >= need) {
-                            s_meta[0] = 255 - t;
-                            s_meta[1] = above + excl;
-                        }
-                    } else if (above + excl < need) {
-                        s_meta[0] = 0;
-                        s_meta[1] = above + excl;
-                    }
-                    sycl::group_barrier(grp);
-                    prefix |= uint32_t(s_meta[0]) << shift;
-                    above = s_meta[1];
-                    sycl::group_barrier(grp);
-                }
-                if (t == 0) {
-                    scratch->lb = prefix << 16;
-                    scratch->sample_ok = 1;
-                }
-            });
-    });
-
-    // Kernel 1: multi-WG zero-SLM atomic-free ascending score filter using scratch->lb
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>({(size_t) nq, (size_t) filter_wgs * kFilterT}, {1, kFilterT}),
-            [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kFilterT), sycl::reqd_sub_group_size(WARP)]] {
-                const auto grp = it.get_group();
-                const int64_t qi = int64_t(it.get_group(0));
-                const int wg = int(it.get_group(1));
-                const int t = int(it.get_local_id(1));
-                TopkT1Scratch* scratch = scratch_all + qi;
-                if (scratch->sample_ok == 0) return;
-                const uint32_t lb = scratch->lb;
-                const float* scores = scores_all + qi * max_blocks;
-                auto* steps = steps_all + qi * kStepCount;
-                const int n_orig = steps[kStepNKv];
-                const int64_t n_eff = WithCurrent ? (int64_t) (n_orig - (n_orig % BlockSize)) : (int64_t) n_orig;
-                const int64_t n_bid = steps[kStepNBid];
-                const int64_t nb = n_bid + 1;
-                auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_eff - n_bid * BlockSize); };
-                const int64_t chunk = (nb + filter_wgs - 1) / filter_wgs;
-                const int64_t b0 = (int64_t) wg * chunk;
-                const int64_t b1 = (b0 + chunk < nb) ? (b0 + chunk) : nb;
-                int local_cnt = 0;
-                int local_cells = 0;
-                bool local_ovf = false;
-                int64_t base_b = b0;
-                const bool f4_ok = ((reinterpret_cast<uintptr_t>(scores + b0) & 15u) == 0u);
-                if (f4_ok) {
-                    // All blocks strictly below n_bid have constant weight BlockSize: eliminate redundant
-                    // reduce_over_group barrier on every active 1024-block slice.
-                    const int64_t b1_full = (b1 < n_bid) ? b1 : n_bid;
-                    for (; base_b + 4 * kFilterT <= b1_full; base_b += 4 * kFilterT) {
-                        const int64_t tb = base_b + (int64_t) t * 4;
-                        const sycl::float4 sv = *reinterpret_cast<const sycl::float4*>(scores + tb);
-                        const uint32_t k0 = order_key(sv.x()), k1 = order_key(sv.y());
-                        const uint32_t k2 = order_key(sv.z()), k3 = order_key(sv.w());
-                        const int h0 = (k0 >= lb) ? 1 : 0;
-                        const int h1 = (k1 >= lb) ? 1 : 0;
-                        const int h2 = (k2 >= lb) ? 1 : 0;
-                        const int h3 = (k3 >= lb) ? 1 : 0;
-                        const int nh = h0 + h1 + h2 + h3;
-                        if (!sycl::any_of_group(grp, nh != 0)) continue;
-                        const int off = sycl::exclusive_scan_over_group(grp, nh, sycl::plus<int>());
-                        const int tot_hit = sycl::group_broadcast(grp, off + nh, kFilterT - 1);
-                        if (local_cnt + tot_hit <= kTopkWgCap) {
-                            int pos = local_cnt + off;
-                            if (h0) { scratch->wg_key[wg][pos] = k0; scratch->wg_idx[wg][pos++] = int32_t(tb + 0); }
-                            if (h1) { scratch->wg_key[wg][pos] = k1; scratch->wg_idx[wg][pos++] = int32_t(tb + 1); }
-                            if (h2) { scratch->wg_key[wg][pos] = k2; scratch->wg_idx[wg][pos++] = int32_t(tb + 2); }
-                            if (h3) { scratch->wg_key[wg][pos] = k3; scratch->wg_idx[wg][pos++] = int32_t(tb + 3); }
-                        } else {
-                            local_ovf = true;
-                        }
-                        local_cnt += tot_hit;
-                        local_cells += tot_hit * BlockSize;
-                    }
-                }
-                for (; base_b < b1; base_b += kFilterT) {
-                    const int64_t b = base_b + t;
-                    const int w = (b < b1) ? weight(b) : 0;
-                    const uint32_t k = (w > 0) ? order_key(scores[b]) : 0u;
-                    const int hit = (w > 0 && k >= lb) ? 1 : 0;
-                    if (!sycl::any_of_group(grp, hit != 0)) continue;
-                    const int off = sycl::exclusive_scan_over_group(grp, hit, sycl::plus<int>());
-                    const int tot_hit = sycl::group_broadcast(grp, off + hit, kFilterT - 1);
-                    const int tot_cells = sycl::reduce_over_group(grp, hit ? w : 0, sycl::plus<int>());
-                    if (local_cnt + tot_hit <= kTopkWgCap) {
-                        if (hit) {
-                            const int pos = local_cnt + off;
-                            scratch->wg_key[wg][pos] = k;
-                            scratch->wg_idx[wg][pos] = int32_t(b);
-                        }
-                    } else {
-                        local_ovf = true;
-                    }
-                    local_cnt += tot_hit;
-                    local_cells += tot_cells;
-                }
-                if (t == 0 && (local_cnt > 0 || local_ovf)) {
-                    scratch->wg_cnt[wg] = local_ovf ? (kTopkWgCap + 1) : local_cnt;
-                    scratch->wg_cells[wg] = local_cells;
-                }
-            });
-    });
-
-    // Kernel 2: pre-sorted WG-slice gather + exact SLM radix + direct ascending emit (zero bitonic sort!)
-    return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint32_t, 1> s_key(sycl::range<1>(TS_CAP), h);
-        sycl::local_accessor<int32_t, 1> s_idx(sycl::range<1>(TS_CAP), h);
-        sycl::local_accessor<int, 2> hist(sycl::range<2>(TS_T / WARP, 256), h);
-        sycl::local_accessor<int, 1> s_wg_off(sycl::range<1>(kTopkFilterWgs + 1), h);
-        sycl::local_accessor<int, 1> s_meta(sycl::range<1>(4), h);
-        h.parallel_for(
-            sycl::nd_range<2>({(size_t) nq, TS_T}, {1, TS_T}),
-            [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, TS_T), sycl::reqd_sub_group_size(WARP)]] {
-                const auto grp = it.get_group();
-                const sycl::sub_group sg = it.get_sub_group();
-                const int64_t qi = int64_t(it.get_group(0));
-                const int t = int(it.get_local_id(1));
-                const float* scores = scores_all + qi * max_blocks;
-                auto* steps = steps_all + qi * kStepCount;
-                int32_t* ids = ids_all + qi * cap;
-                TopkT1Scratch* scratch = scratch_all + qi;
-                const int lane = int(sg.get_local_linear_id());
-                const int warp = int(sg.get_group_linear_id());
-                const int hbank = warp & (kHistBanks - 1);
-                const int n_orig = steps[kStepNKv];
-                const int64_t n_eff = WithCurrent ? (int64_t) (n_orig - (n_orig % BlockSize)) : (int64_t) n_orig;
-                const int64_t width =
-                    WithCurrent ? (int64_t) (n_eff < budget ? (int) n_eff : budget) : (int64_t) steps[kStepWidth];
-                if (n_eff <= width) return;   // completed by WG 0 in Kernel 1 (scratch wg_cnt untouched at 0)
-
-                const int my_cnt = (t < filter_wgs) ? scratch->wg_cnt[t] : 0;
-                const int my_cells = (t < filter_wgs) ? scratch->wg_cells[t] : 0;
-                if (t < filter_wgs && my_cnt != 0) {
-                    scratch->wg_cnt[t] = 0;
-                    scratch->wg_cells[t] = 0;
-                }
-                const bool any_ovf = sycl::any_of_group(grp, my_cnt > kTopkWgCap);
-                const int my_off = sycl::exclusive_scan_over_group(grp, my_cnt, sycl::plus<int>());
-                const int n = sycl::reduce_over_group(grp, my_cnt, sycl::plus<int>());
-                const int cells = sycl::reduce_over_group(grp, my_cells, sycl::plus<int>());
-                if (t < filter_wgs) s_wg_off[t] = my_off;
-                if (t == filter_wgs) s_wg_off[filter_wgs] = n;
-                sycl::group_barrier(grp);
-
-                const int64_t n_bid = steps[kStepNBid];
-                const int64_t nb = n_bid + 1;
-                auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_eff - n_bid * BlockSize); };
-                auto s_da = [&](int idx) -> int& { return s_meta[2 + idx]; };
-
-                if (!any_ovf && n > 0 && n <= TS_CAP && cells >= width) {
-                    for (int w = warp; w < filter_wgs; w += (TS_T / WARP)) {
-                        const int dst0 = s_wg_off[w];
-                        const int cnt_w = s_wg_off[w + 1] - dst0;
-                        for (int j = lane; j < cnt_w; j += WARP) {
-                            s_key[dst0 + j] = scratch->wg_key[w][j];
-                            s_idx[dst0 + j] = scratch->wg_idx[w][j];
-                        }
-                    }
-                    sycl::group_barrier(grp);
-                    uint32_t prefix = 0;
-                    int above = 0;
-                    for (int shift = 24; shift >= 0; shift -= 8) {
-                        for (int i = t; i < kHistBanks * 256; i += TS_T) hist[i >> 8][i & 255] = 0;
-                        sycl::group_barrier(grp);
-                        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-                        for (int i = t; i < n; i += TS_T) {
-                            const uint32_t k = s_key[i];
-                            if ((k & hi_mask) == (prefix & hi_mask))
-                                local_atomic(hist[hbank][(k >> shift) & 255]).fetch_add(weight(s_idx[i]));
-                        }
-                        sycl::group_barrier(grp);
-                        int v = 0;
-                        if (t < 256) {
-                            const int bin = 255 - t;
-#pragma unroll
-                            for (int bk = 0; bk < kHistBanks; ++bk) v += hist[bk][bin];
-                        }
-                        const int incl = sycl::inclusive_scan_over_group(grp, v, sycl::plus<int>());
-                        const int excl = incl - v;
-                        if (t < 255) {
-                            if (above + excl < width && above + incl >= width) {
-                                s_da(0) = 255 - t;
-                                s_da(1) = above + excl;
-                            }
-                        } else if (t == 255 && above + excl < width) {
-                            s_da(0) = 0;
-                            s_da(1) = above + excl;
-                        }
-                        sycl::group_barrier(grp);
-                        prefix |= uint32_t(s_da(0)) << shift;
-                        above = s_da(1);
-                        sycl::group_barrier(grp);
-                    }
-                    const uint32_t thr = prefix;
-                    const int eq_budget = int(width - above);
-                    // s_idx[0..n-1] is already strictly ascending across WGs 0..63 and blocks within each WG.
-                    constexpr int PER = TS_CAP / TS_T;
-                    int eqc[PER], gtc[PER];
-                    int my_eq = 0;
-#pragma unroll
-                    for (int r = 0; r < PER; ++r) {
-                        const int i = t * PER + r;
-                        const bool valid_i = (i < n);
-                        const uint32_t k = valid_i ? s_key[i] : 0u;
-                        const int w = (valid_i && k >= thr) ? weight(s_idx[i]) : 0;
-                        gtc[r] = (valid_i && k > thr) ? w : 0;
-                        eqc[r] = (valid_i && k == thr) ? w : 0;
-                        my_eq += eqc[r];
-                    }
-                    int eq_before = sycl::exclusive_scan_over_group(grp, my_eq, sycl::plus<int>());
-                    int sel[PER], my_sel = 0;
-#pragma unroll
-                    for (int r = 0; r < PER; ++r) {
-                        const int left = eq_budget - eq_before;
-                        const int take = left < 0 ? 0 : (left > eqc[r] ? eqc[r] : left);
-                        sel[r] = gtc[r] + take;
-                        my_sel += sel[r];
-                        eq_before += eqc[r];
-                    }
-                    int pos = sycl::exclusive_scan_over_group(grp, my_sel, sycl::plus<int>());
-#pragma unroll
-                    for (int r = 0; r < PER; ++r) {
-                        const int i = t * PER + r;
-                        if (sel[r] > 0) {
-                            const int64_t b = s_idx[i];
-                            for (int c = 0; c < sel[r]; ++c) ids[pos + c] = int32_t(b * BlockSize + c);
-                        }
-                        pos += sel[r];
-                    }
-                } else {
-                    // Inline 512-thread global 4-pass radix fallback (0 extra kernel launches, bit-exact IDs).
-                    constexpr int kWarps = TS_T / WARP;
-                    uint32_t prefix = 0;
-                    int above = 0;
-                    for (int shift = 24; shift >= 0; shift -= 8) {
-                        for (int i = lane; i < 256; i += WARP) hist[warp][i] = 0;
-                        sycl::group_barrier(sg);
-                        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-                        for (int64_t b = t; b < nb; b += TS_T) {
-                            const int w = weight(b);
-                            if (w == 0) continue;
-                            const uint32_t k = order_key(scores[b]);
-                            if ((k & hi_mask) == (prefix & hi_mask))
-                                local_atomic(hist[warp][(k >> shift) & 255]).fetch_add(w);
-                        }
-                        sycl::group_barrier(grp);
-                        int v = 0;
-                        if (t < 256) {
-                            const int bin = 255 - t;
-#pragma unroll
-                            for (int w2 = 0; w2 < kWarps; ++w2) v += hist[w2][bin];
-                        }
-                        const int incl = sycl::inclusive_scan_over_group(grp, v, sycl::plus<int>());
-                        const int excl = incl - v;
-                        if (t < 255) {
-                            if (above + excl < width && above + incl >= width) {
-                                s_da(0) = 255 - t;
-                                s_da(1) = above + excl;
-                            }
-                        } else if (t == 255 && above + excl < width) {
-                            s_da(0) = 0;
-                            s_da(1) = above + excl;
-                        }
-                        sycl::group_barrier(grp);
-                        prefix |= uint32_t(s_da(0)) << shift;
-                        above = s_da(1);
-                        sycl::group_barrier(grp);
-                    }
-                    const uint32_t thr = prefix;
-                    const int eq_budget = int(width - above);
-                    const int64_t per = (nb + TS_T - 1) / TS_T;
-                    const int64_t w0 = int64_t(warp) * WARP * per;
-                    auto block_at = [&](int64_t row) { return w0 + row * WARP + lane; };
-                    int gt = 0, eq = 0;
-                    for (int64_t i = 0; i < per && block_at(i) < nb; ++i) {
-                        const int64_t b = block_at(i);
-                        const int w = weight(b);
-                        if (w) {
-                            const uint32_t k = order_key(scores[b]);
-                            if (k > thr) gt += w;
-                            else if (k == thr) eq += w;
-                        }
-                    }
-                    gt = sycl::reduce_over_group(sg, gt, sycl::plus<int>());
-                    eq = sycl::reduce_over_group(sg, eq, sycl::plus<int>());
-                    if (lane == 0) {
-                        s_idx[warp] = gt;
-                        s_idx[kWarps + warp] = eq;
-                    }
-                    sycl::group_barrier(grp);
-                    if (t == 0) {
-                        int eb = 0, sb = 0;
-                        for (int w2 = 0; w2 < kWarps; ++w2) {
-                            const int g2 = s_idx[w2], e2 = s_idx[kWarps + w2];
-                            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
-                            s_idx[w2] = sb;
-                            s_idx[kWarps + w2] = eb;
-                            sb += g2 + take;
-                            eb += e2;
-                        }
-                    }
-                    sycl::group_barrier(grp);
-                    int run_sel = s_idx[warp], run_eq = s_idx[kWarps + warp];
-                    for (int64_t i = 0; i < per && w0 + i * WARP < nb; ++i) {
-                        const int64_t b = block_at(i);
-                        const int w = b < nb ? weight(b) : 0;
-                        const uint32_t k = w ? order_key(scores[b]) : 0u;
-                        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-                        if (!sycl::any_of_group(sg, (my_gt | my_eq) != 0)) continue;
-                        const int pe = sycl::inclusive_scan_over_group(sg, my_eq, sycl::plus<int>());
-                        const int left = eq_budget - (run_eq + pe - my_eq);
-                        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
-                        const int my_sel = my_gt + take;
-                        const int ps = sycl::inclusive_scan_over_group(sg, my_sel, sycl::plus<int>());
-                        int32_t* dst = ids + run_sel + ps - my_sel;
-                        for (int c = 0; c < my_sel; ++c) dst[c] = int32_t(b * BlockSize + c);
-                        run_eq += sycl::group_broadcast(sg, pe, WARP - 1);
-                        run_sel += sycl::group_broadcast(sg, ps, WARP - 1);
-                    }
-                }
+    [[sycl::reqd_work_group_size(1, kT1FilterT), sycl::reqd_sub_group_size(WARP)]]
+    void operator()(sycl::nd_item<2> it) const {
+        const auto grp = it.get_group();
+            const int64_t qi = int64_t(it.get_group(0));
+            const int t = int(it.get_local_id(1));
+            const float* scores = scores_all + qi * max_blocks;
+            auto* steps = steps_all + qi * kStepCount;
+            int32_t* ids = ids_all + qi * cap;
+            TopkT1Scratch* scratch = scratch_all + qi;
+            const int hbank = (t >> 5) & (kT1HistBanks - 1);
+            const int n_orig = steps[kStepNKv];
+            const int64_t n_eff = WithCurrent ? (int64_t) (n_orig - (n_orig % BlockSize)) : (int64_t) n_orig;
+            const int64_t width =
+                WithCurrent ? (int64_t) (n_eff < budget ? (int) n_eff : budget) : (int64_t) steps[kStepWidth];
+            if (n_eff <= width) {
+                if (t == 0) scratch->sample_ok = 0;
+                for (int64_t j = t; j < n_eff; j += kT1FilterT) ids[j] = int32_t(j);
                 if constexpr (WithCurrent) {
                     sycl::group_barrier(grp);
                     if (t == 0) {
@@ -1768,7 +1415,443 @@ sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores_all,
                         steps[kStepWidth] = w_out;
                     }
                 }
-            });
+                return;
+            }
+            const int64_t n_bid = steps[kStepNBid];
+            const int64_t nb = n_bid + 1;
+            auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_eff - n_bid * BlockSize); };
+            int ts = TS_STRIDE;
+            while (ts < TS_STRIDE_MAX && nb > (int64_t) kT1SampleCap * ts) ts <<= 1;
+            const int ns = (int) ((nb + ts - 1) / ts);
+            if (ns > kT1SampleCap) {
+                if (t == 0) scratch->sample_ok = 0;
+                return;   // wg_cnt remains 0 -> Kernel 2 takes its inline global radix fallback
+            }
+            for (int i = t; i < ns; i += kT1FilterT) {
+                const int64_t b = (int64_t) i * ts;
+                s_key[i] = weight(b) ? (order_key(scores[b]) >> 16) : 0u;
+            }
+            const int64_t step_b = (int64_t) BlockSize * (int64_t) ts;
+            const int ks_want = (int) (2 * ((width + step_b - 1) / step_b) + 16);
+            const int need = ks_want < ns ? ks_want : ns;
+            uint32_t prefix = 0;
+            int above = 0;
+            sycl::group_barrier(grp);
+            for (int shift = 8; shift >= 0; shift -= 8) {
+                for (int i = t; i < kT1HistBanks * 256; i += kT1FilterT) hist[i >> 8][i & 255] = 0;
+                sycl::group_barrier(grp);
+                const uint32_t hi_mask = shift == 8 ? 0u : 0xff00u;
+                for (int i = t; i < ns; i += kT1FilterT) {
+                    const uint32_t k = s_key[i];
+                    if ((k & hi_mask) == (prefix & hi_mask))
+                        local_atomic(hist[hbank][(k >> shift) & 255]).fetch_add(1);
+                }
+                sycl::group_barrier(grp);
+                const int bin = 255 - t;
+                int v = 0;
+#pragma unroll
+                for (int bk = 0; bk < kT1HistBanks; ++bk) v += hist[bk][bin];
+                const int incl = sycl::inclusive_scan_over_group(grp, v, sycl::plus<int>());
+                const int excl = incl - v;
+                if (t < 255) {
+                    if (above + excl < need && above + incl >= need) {
+                        s_meta[0] = 255 - t;
+                        s_meta[1] = above + excl;
+                    }
+                } else if (above + excl < need) {
+                    s_meta[0] = 0;
+                    s_meta[1] = above + excl;
+                }
+                sycl::group_barrier(grp);
+                prefix |= uint32_t(s_meta[0]) << shift;
+                above = s_meta[1];
+                sycl::group_barrier(grp);
+            }
+            if (t == 0) {
+                scratch->lb = prefix << 16;
+                scratch->sample_ok = 1;
+            }
+    }
+};
+
+template <int BlockSize, bool WithCurrent>
+struct TopkT1FilterKernel {
+    const float* scores_all;
+    std::conditional_t<WithCurrent, int32_t*, const int32_t*> steps_all;
+    int64_t max_blocks;
+    TopkT1Scratch* scratch_all;
+    int filter_wgs;
+
+    [[sycl::reqd_work_group_size(1, kT1FilterT), sycl::reqd_sub_group_size(WARP)]]
+    void operator()(sycl::nd_item<2> it) const {
+        const auto grp = it.get_group();
+            const int64_t qi = int64_t(it.get_group(0));
+            const int wg = int(it.get_group(1));
+            const int t = int(it.get_local_id(1));
+            TopkT1Scratch* scratch = scratch_all + qi;
+            if (scratch->sample_ok == 0) return;
+            const uint32_t lb = scratch->lb;
+            const float* scores = scores_all + qi * max_blocks;
+            auto* steps = steps_all + qi * kStepCount;
+            const int n_orig = steps[kStepNKv];
+            const int64_t n_eff = WithCurrent ? (int64_t) (n_orig - (n_orig % BlockSize)) : (int64_t) n_orig;
+            const int64_t n_bid = steps[kStepNBid];
+            const int64_t nb = n_bid + 1;
+            auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_eff - n_bid * BlockSize); };
+            const int64_t chunk = (nb + filter_wgs - 1) / filter_wgs;
+            const int64_t b0 = (int64_t) wg * chunk;
+            const int64_t b1 = (b0 + chunk < nb) ? (b0 + chunk) : nb;
+            int local_cnt = 0;
+            int local_cells = 0;
+            bool local_ovf = false;
+            int64_t base_b = b0;
+            const bool f4_ok = ((reinterpret_cast<uintptr_t>(scores + b0) & 15u) == 0u);
+            if (f4_ok) {
+                // All blocks strictly below n_bid have constant weight BlockSize; allow the final
+                // 1024-block WG slice ending cleanly at n_bid + 1 (= b1) to take the fast float4 path too.
+                const int64_t b1_full = (b1 < n_bid) ? b1 : n_bid;
+                constexpr int64_t kT1FilterStep = static_cast<int64_t>(4) * kT1FilterT;
+                for (; base_b + kT1FilterStep <= b1; base_b += kT1FilterStep) {
+                    const bool has_tail_bid = (base_b + kT1FilterStep > b1_full);
+                    const int64_t tb = base_b + (int64_t) t * 4;
+                    const sycl::float4 sv = *reinterpret_cast<const sycl::float4*>(scores + tb);
+                    const uint32_t k0 = order_key(sv.x()), k1 = order_key(sv.y());
+                    const uint32_t k2 = order_key(sv.z()), k3 = order_key(sv.w());
+                    const int w3 = (has_tail_bid && tb + 3 == n_bid) ? weight(n_bid) : BlockSize;
+                    const int h0 = (k0 >= lb) ? 1 : 0;
+                    const int h1 = (k1 >= lb) ? 1 : 0;
+                    const int h2 = (k2 >= lb) ? 1 : 0;
+                    const int h3 = (w3 > 0 && k3 >= lb) ? 1 : 0;
+                    const int nh = h0 + h1 + h2 + h3;
+                    if (!sycl::any_of_group(grp, nh != 0)) continue;
+                    const int off = sycl::exclusive_scan_over_group(grp, nh, sycl::plus<int>());
+                    const int tot_hit = sycl::group_broadcast(grp, off + nh, kT1FilterT - 1);
+                    if (local_cnt + tot_hit <= kTopkWgCap) {
+                        int pos = local_cnt + off;
+                        if (h0) { scratch->wg_key[wg][pos] = k0; scratch->wg_idx[wg][pos++] = int32_t(tb + 0); }
+                        if (h1) { scratch->wg_key[wg][pos] = k1; scratch->wg_idx[wg][pos++] = int32_t(tb + 1); }
+                        if (h2) { scratch->wg_key[wg][pos] = k2; scratch->wg_idx[wg][pos++] = int32_t(tb + 2); }
+                        if (h3) { scratch->wg_key[wg][pos] = k3; scratch->wg_idx[wg][pos++] = int32_t(tb + 3); }
+                    } else {
+                        local_ovf = true;
+                    }
+                    local_cnt += tot_hit;
+                    int add_cells = tot_hit * BlockSize;
+                    if (has_tail_bid) {
+                        add_cells -= sycl::group_broadcast(
+                            grp, (tb + 3 == n_bid && h3) ? (BlockSize - w3) : 0, kT1FilterT - 1);
+                    }
+                    local_cells += add_cells;
+                }
+            }
+            for (; base_b < b1; base_b += kT1FilterT) {
+                const int64_t b = base_b + t;
+                const int w = (b < b1) ? weight(b) : 0;
+                const uint32_t k = (w > 0) ? order_key(scores[b]) : 0u;
+                const int hit = (w > 0 && k >= lb) ? 1 : 0;
+                if (!sycl::any_of_group(grp, hit != 0)) continue;
+                const int off = sycl::exclusive_scan_over_group(grp, hit, sycl::plus<int>());
+                const int tot_hit = sycl::group_broadcast(grp, off + hit, kT1FilterT - 1);
+                const int tot_cells = sycl::reduce_over_group(grp, hit ? w : 0, sycl::plus<int>());
+                if (local_cnt + tot_hit <= kTopkWgCap) {
+                    if (hit) {
+                        const int pos = local_cnt + off;
+                        scratch->wg_key[wg][pos] = k;
+                        scratch->wg_idx[wg][pos] = int32_t(b);
+                    }
+                } else {
+                    local_ovf = true;
+                }
+                local_cnt += tot_hit;
+                local_cells += tot_cells;
+            }
+            if (t == 0 && (local_cnt > 0 || local_ovf)) {
+                scratch->wg_cnt[wg] = local_ovf ? (kTopkWgCap + 1) : local_cnt;
+                scratch->wg_cells[wg] = local_cells;
+            }
+    }
+};
+
+template <int BlockSize, bool WithCurrent>
+struct TopkT1EmitKernel {
+    const float* scores_all;
+    std::conditional_t<WithCurrent, int32_t*, const int32_t*> steps_all;
+    int64_t max_blocks;
+    int64_t cap;
+    int budget;
+    int32_t* ids_all;
+    TopkT1Scratch* scratch_all;
+    int filter_wgs;
+    sycl::local_accessor<uint32_t, 1> s_key;
+    sycl::local_accessor<int32_t, 1> s_idx;
+    sycl::local_accessor<int, 2> hist;
+    sycl::local_accessor<int, 1> s_wg_off;
+    sycl::local_accessor<int, 1> s_meta;
+
+    [[sycl::reqd_work_group_size(1, TS_T), sycl::reqd_sub_group_size(WARP)]]
+    void operator()(sycl::nd_item<2> it) const {
+        constexpr int kWarps = TS_T / WARP;
+            const auto grp = it.get_group();
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t qi = int64_t(it.get_group(0));
+            const int t = int(it.get_local_id(1));
+            const float* scores = scores_all + qi * max_blocks;
+            auto* steps = steps_all + qi * kStepCount;
+            int32_t* ids = ids_all + qi * cap;
+            TopkT1Scratch* scratch = scratch_all + qi;
+            const int lane = int(sg.get_local_linear_id());
+            const int warp = int(sg.get_group_linear_id());
+            const int hbank = warp & (kT1HistBanks - 1);
+            const int n_orig = steps[kStepNKv];
+            const int64_t n_eff = WithCurrent ? (int64_t) (n_orig - (n_orig % BlockSize)) : (int64_t) n_orig;
+            const int64_t width =
+                WithCurrent ? (int64_t) (n_eff < budget ? (int) n_eff : budget) : (int64_t) steps[kStepWidth];
+            if (n_eff <= width) return;   // completed by WG 0 in Kernel 1 (scratch wg_cnt untouched at 0)
+
+            const int my_cnt = (t < filter_wgs) ? scratch->wg_cnt[t] : 0;
+            const int my_cells = (t < filter_wgs) ? scratch->wg_cells[t] : 0;
+            if (t < filter_wgs && my_cnt != 0) {
+                scratch->wg_cnt[t] = 0;
+                scratch->wg_cells[t] = 0;
+            }
+            const bool any_ovf = sycl::any_of_group(grp, my_cnt > kTopkWgCap);
+            const int my_off = sycl::exclusive_scan_over_group(grp, my_cnt, sycl::plus<int>());
+            const int n = sycl::reduce_over_group(grp, my_cnt, sycl::plus<int>());
+            const int cells = sycl::reduce_over_group(grp, my_cells, sycl::plus<int>());
+            if (t < filter_wgs) s_wg_off[t] = my_off;
+            if (t == filter_wgs) s_wg_off[filter_wgs] = n;
+            sycl::group_barrier(grp);
+
+            const int64_t n_bid = steps[kStepNBid];
+            const int64_t nb = n_bid + 1;
+            auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_eff - n_bid * BlockSize); };
+            auto s_da = [&](int idx) -> int& { return s_meta[2 + idx]; };
+
+            if (!any_ovf && n > 0 && n <= TS_CAP && cells >= width) {
+                for (int w = warp; w < filter_wgs; w += kWarps) {
+                    const int dst0 = s_wg_off[w];
+                    const int cnt_w = s_wg_off[w + 1] - dst0;
+                    for (int j = lane; j < cnt_w; j += WARP) {
+                        s_key[dst0 + j] = scratch->wg_key[w][j];
+                        s_idx[dst0 + j] = scratch->wg_idx[w][j];
+                    }
+                }
+                sycl::group_barrier(grp);
+                uint32_t prefix = 0;
+                int above = 0;
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    for (int i = t; i < kT1HistBanks * 256; i += TS_T) hist[i >> 8][i & 255] = 0;
+                    sycl::group_barrier(grp);
+                    const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+                    for (int i = t; i < n; i += TS_T) {
+                        const uint32_t k = s_key[i];
+                        if ((k & hi_mask) == (prefix & hi_mask))
+                            local_atomic(hist[hbank][(k >> shift) & 255]).fetch_add(weight(s_idx[i]));
+                    }
+                    sycl::group_barrier(grp);
+                    int v = 0;
+                    if (t < 256) {
+                        const int bin = 255 - t;
+#pragma unroll
+                        for (int bk = 0; bk < kT1HistBanks; ++bk) v += hist[bk][bin];
+                    }
+                    const int incl = sycl::inclusive_scan_over_group(grp, v, sycl::plus<int>());
+                    const int excl = incl - v;
+                    if (t < 255) {
+                        if (above + excl < width && above + incl >= width) {
+                            s_da(0) = 255 - t;
+                            s_da(1) = above + excl;
+                        }
+                    } else if (t == 255 && above + excl < width) {
+                        s_da(0) = 0;
+                        s_da(1) = above + excl;
+                    }
+                    sycl::group_barrier(grp);
+                    prefix |= uint32_t(s_da(0)) << shift;
+                    above = s_da(1);
+                    sycl::group_barrier(grp);
+                }
+                const uint32_t thr = prefix;
+                const int eq_budget = int(width - above);
+                // s_idx[0..n-1] is already strictly ascending across WGs 0..63 and blocks within each WG.
+                constexpr int PER = TS_CAP / TS_T;
+                int eqc[PER], gtc[PER];
+                int my_eq = 0;
+#pragma unroll
+                for (int r = 0; r < PER; ++r) {
+                    const int i = t * PER + r;
+                    const bool valid_i = (i < n);
+                    const uint32_t k = valid_i ? s_key[i] : 0u;
+                    const int w = (valid_i && k >= thr) ? weight(s_idx[i]) : 0;
+                    gtc[r] = (valid_i && k > thr) ? w : 0;
+                    eqc[r] = (valid_i && k == thr) ? w : 0;
+                    my_eq += eqc[r];
+                }
+                int eq_before = sycl::exclusive_scan_over_group(grp, my_eq, sycl::plus<int>());
+                int sel[PER], my_sel = 0;
+#pragma unroll
+                for (int r = 0; r < PER; ++r) {
+                    const int left = eq_budget - eq_before;
+                    const int take = left < 0 ? 0 : (left > eqc[r] ? eqc[r] : left);
+                    sel[r] = gtc[r] + take;
+                    my_sel += sel[r];
+                    eq_before += eqc[r];
+                }
+                int pos = sycl::exclusive_scan_over_group(grp, my_sel, sycl::plus<int>());
+#pragma unroll
+                for (int r = 0; r < PER; ++r) {
+                    const int i = t * PER + r;
+                    if (sel[r] > 0) {
+                        const int64_t b = s_idx[i];
+                        for (int c = 0; c < sel[r]; ++c) ids[pos + c] = int32_t(b * BlockSize + c);
+                    }
+                    pos += sel[r];
+                }
+            } else {
+                // Inline 512-thread global 4-pass radix fallback (0 extra kernel launches, bit-exact IDs).
+                const int hslot = warp & (kT1HistSlots - 1);
+                uint32_t prefix = 0;
+                int above = 0;
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    for (int i = t; i < kT1HistSlots * 256; i += TS_T) hist[i >> 8][i & 255] = 0;
+                    sycl::group_barrier(grp);
+                    const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+                    for (int64_t b = t; b < nb; b += TS_T) {
+                        const int w = weight(b);
+                        if (w == 0) continue;
+                        const uint32_t k = order_key(scores[b]);
+                        if ((k & hi_mask) == (prefix & hi_mask))
+                            local_atomic(hist[hslot][(k >> shift) & 255]).fetch_add(w);
+                    }
+                    sycl::group_barrier(grp);
+                    int v = 0;
+                    if (t < 256) {
+                        const int bin = 255 - t;
+#pragma unroll
+                        for (int w2 = 0; w2 < kT1HistSlots; ++w2) v += hist[w2][bin];
+                    }
+                    const int incl = sycl::inclusive_scan_over_group(grp, v, sycl::plus<int>());
+                    const int excl = incl - v;
+                    if (t < 255) {
+                        if (above + excl < width && above + incl >= width) {
+                            s_da(0) = 255 - t;
+                            s_da(1) = above + excl;
+                        }
+                    } else if (t == 255 && above + excl < width) {
+                        s_da(0) = 0;
+                        s_da(1) = above + excl;
+                    }
+                    sycl::group_barrier(grp);
+                    prefix |= uint32_t(s_da(0)) << shift;
+                    above = s_da(1);
+                    sycl::group_barrier(grp);
+                }
+                const uint32_t thr = prefix;
+                const int eq_budget = int(width - above);
+                const int64_t per = (nb + TS_T - 1) / TS_T;
+                const int64_t w0 = int64_t(warp) * WARP * per;
+                auto block_at = [&](int64_t row) { return w0 + row * WARP + lane; };
+                int gt = 0, eq = 0;
+                for (int64_t i = 0; i < per && block_at(i) < nb; ++i) {
+                    const int64_t b = block_at(i);
+                    const int w = weight(b);
+                    if (w) {
+                        const uint32_t k = order_key(scores[b]);
+                        if (k > thr) gt += w;
+                        else if (k == thr) eq += w;
+                    }
+                }
+                gt = sycl::reduce_over_group(sg, gt, sycl::plus<int>());
+                eq = sycl::reduce_over_group(sg, eq, sycl::plus<int>());
+                if (lane == 0) {
+                    s_idx[warp] = gt;
+                    s_idx[kWarps + warp] = eq;
+                }
+                sycl::group_barrier(grp);
+                if (t == 0) {
+                    int eb = 0, sb = 0;
+                    for (int w2 = 0; w2 < kWarps; ++w2) {
+                        const int g2 = s_idx[w2], e2 = s_idx[kWarps + w2];
+                        const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+                        s_idx[w2] = sb;
+                        s_idx[kWarps + w2] = eb;
+                        sb += g2 + take;
+                        eb += e2;
+                    }
+                }
+                sycl::group_barrier(grp);
+                int run_sel = s_idx[warp], run_eq = s_idx[kWarps + warp];
+                for (int64_t i = 0; i < per && w0 + i * WARP < nb; ++i) {
+                    const int64_t b = block_at(i);
+                    const int w = b < nb ? weight(b) : 0;
+                    const uint32_t k = w ? order_key(scores[b]) : 0u;
+                    const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+                    if (!sycl::any_of_group(sg, (my_gt | my_eq) != 0)) continue;
+                    const int pe = sycl::inclusive_scan_over_group(sg, my_eq, sycl::plus<int>());
+                    const int left = eq_budget - (run_eq + pe - my_eq);
+                    const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+                    const int my_sel = my_gt + take;
+                    const int ps = sycl::inclusive_scan_over_group(sg, my_sel, sycl::plus<int>());
+                    int32_t* dst = ids + run_sel + ps - my_sel;
+                    for (int c = 0; c < my_sel; ++c) dst[c] = int32_t(b * BlockSize + c);
+                    run_eq += sycl::group_broadcast(sg, pe, WARP - 1);
+                    run_sel += sycl::group_broadcast(sg, ps, WARP - 1);
+                }
+            }
+            if constexpr (WithCurrent) {
+                sycl::group_barrier(grp);
+                if (t == 0) {
+                    const int n_all = steps[kStepPos] + 1;
+                    int w_out = (int) width;
+                    if (n_all != (int) n_eff) {
+                        for (int cell = (int) n_eff; cell < n_all; ++cell) ids[w_out++] = cell;
+                    } else if (n_all > w_out && w_out > 0 && ids[w_out - 1] != n_all - 1) {
+                        for (int cell = n_all - BlockSize; cell < n_all; ++cell) ids[w_out++] = cell;
+                    }
+                    steps[kStepNKv] = n_all;
+                    steps[kStepWidth] = w_out;
+                }
+            }
+    }
+};
+
+template <int BlockSize, bool WithCurrent>
+sycl::event launch_topk_t1_multi(sycl::queue& q, const float* scores_all,
+                                 std::conditional_t<WithCurrent, int32_t*, const int32_t*> steps_all,
+                                 int64_t max_blocks, int64_t cap, int budget, int32_t* ids_all,
+                                 TopkT1Scratch* scratch_all, int64_t nq = 1) {
+    const int filter_wgs = (nq <= 1) ? kTopkFilterWgs : (nq <= 2 ? 32 : 16);
+
+    // Kernel 0: 1 WG per query computes sample lower bound lb (or identity emit when n_eff <= width)
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> s_key(sycl::range<1>(kT1SampleCap), h);
+        sycl::local_accessor<int, 2> hist(sycl::range<2>(kT1HistBanks, 256), h);
+        sycl::local_accessor<int, 1> s_meta(sycl::range<1>(2), h);   // [0]=digit, [1]=above
+        h.parallel_for(
+            sycl::nd_range<2>({(size_t) nq, (size_t) kT1FilterT}, {1, kT1FilterT}),
+            TopkT1SampleKernel<BlockSize, WithCurrent>{
+                scores_all, steps_all, max_blocks, cap, budget, ids_all, scratch_all, s_key, hist, s_meta});
+    });
+
+    // Kernel 1: multi-WG zero-SLM atomic-free ascending score filter using scratch->lb
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(
+            sycl::nd_range<2>({(size_t) nq, (size_t) filter_wgs * kT1FilterT}, {1, kT1FilterT}),
+            TopkT1FilterKernel<BlockSize, WithCurrent>{scores_all, steps_all, max_blocks, scratch_all, filter_wgs});
+    });
+
+    // Kernel 2: pre-sorted WG-slice gather + exact SLM radix + direct ascending emit (zero bitonic sort!)
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> s_key(sycl::range<1>(TS_CAP), h);
+        sycl::local_accessor<int32_t, 1> s_idx(sycl::range<1>(TS_CAP), h);
+        sycl::local_accessor<int, 2> hist(sycl::range<2>(kT1HistSlots, 256), h);
+        sycl::local_accessor<int, 1> s_wg_off(sycl::range<1>(kTopkFilterWgs + 1), h);
+        sycl::local_accessor<int, 1> s_meta(sycl::range<1>(4), h);
+        h.parallel_for(
+            sycl::nd_range<2>({(size_t) nq, TS_T}, {1, TS_T}),
+            TopkT1EmitKernel<BlockSize, WithCurrent>{
+                scores_all, steps_all, max_blocks, cap, budget, ids_all, scratch_all, filter_wgs, s_key, s_idx, hist,
+                s_wg_off, s_meta});
     });
 }
 
@@ -1866,9 +1949,9 @@ struct BlockScoresQ8Kernel {
     static constexpr int kWg = 128;
     static constexpr int kWarps = kWg / SG;
     static constexpr int kBlocksPerIter = SG / 8;   // 2 (SG=16) or 4 (SG=32)
-    static constexpr int kItersPerWarp = 8;
-    static constexpr int kBlocksPerWarp = kItersPerWarp * kBlocksPerIter;   // 16 (SG=16) or 32 (SG=32)
-    static constexpr int kBlocksPerWg = kWarps * kBlocksPerWarp;            // 128
+    static constexpr int kItersPerWarp = 16;
+    static constexpr int kBlocksPerWarp = kItersPerWarp * kBlocksPerIter;   // 32 (SG=16) or 64 (SG=32)
+    static constexpr int kBlocksPerWg = kWarps * kBlocksPerWarp;            // 256
 
     const int8_t* pooled_q8;
     const float* pooled_s;
@@ -1904,13 +1987,13 @@ struct BlockScoresQ8Kernel {
                 qv_i = qv_i < -127 ? -127 : (qv_i > 127 ? 127 : qv_i);
                 return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qv_i)));
             };
-            // Coalesced 128-float burst load of pooled_s for this WG's 128 blocks.
-            {
-                const int64_t bt = wg_b0 + tid;
+            // Coalesced burst loads of pooled_s for this WG's kBlocksPerWg blocks.
+            for (int i = tid; i < kBlocksPerWg; i += kWg) {
+                const int64_t bt = wg_b0 + i;
                 float ks = 0.0f;
                 if (bt < n_bid && bt < max_blocks) ks = pooled_s[bt];
                 else if (bt == n_bid && bt < max_blocks) ks = dead_s[0];
-                s_ks[tid] = ks;
+                s_ks[i] = ks;
             }
             // Quantize the 4 indexer query heads into SLM (528 B).
             if (warp < IDX_HEADS) {
@@ -1939,11 +2022,12 @@ struct BlockScoresQ8Kernel {
                     for (int o = 8; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
                     const float sc = am * (1.0f / 127.0f);
                     const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
-                    s_qv[warp][lane * 2] =
+                    const size_t qv_idx = static_cast<size_t>(lane) * 2u;
+                    s_qv[warp][qv_idx] =
                         sc > 0.0f ? (quant_byte(qf0.x(), inv) | (quant_byte(qf0.y(), inv) << 8) |
                                      (quant_byte(qf0.z(), inv) << 16) | (quant_byte(qf0.w(), inv) << 24))
                                   : 0u;
-                    s_qv[warp][lane * 2 + 1] =
+                    s_qv[warp][qv_idx + 1u] =
                         sc > 0.0f ? (quant_byte(qf1.x(), inv) | (quant_byte(qf1.y(), inv) << 8) |
                                      (quant_byte(qf1.z(), inv) << 16) | (quant_byte(qf1.w(), inv) << 24))
                                   : 0u;
@@ -1967,58 +2051,71 @@ struct BlockScoresQ8Kernel {
             }
 
             if (b0 <= n_bid && b0 < max_blocks) {
-#pragma unroll 4
-                for (int64_t it_b = 0; it_b < kItersPerWarp; ++it_b) {
-                    const int64_t b_base = b0 + it_b * kBlocksPerIter;
-                    if (b_base > n_bid || b_base >= max_blocks) break;
-                    const int64_t b = b_base + sub_b;
-                    const bool valid = (b <= n_bid && b < max_blocks);
-                    sycl::uint4 kv4(0u);
-                    if (valid) {
-                        const int8_t* key_q = (b == n_bid) ? dead_q8 : (pooled_q8 + b * IDX_DIM);
-                        const int byte_off = q_lane * 16;
-                        if constexpr (kAligned16) {
-                            kv4 = *reinterpret_cast<const sycl::uint4*>(key_q + byte_off);
+                for (int64_t it_b = 0; it_b < kItersPerWarp; it_b += 4) {
+                    const int64_t base0 = b0 + it_b * kBlocksPerIter;
+                    if (base0 > n_bid || base0 >= max_blocks) break;
+                    int64_t b[4];
+                    bool valid[4];
+                    sycl::uint4 kv4[4];
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const int64_t bb = base0 + int64_t(u) * kBlocksPerIter + sub_b;
+                        b[u] = bb;
+                        const bool ok = (bb <= n_bid && bb < max_blocks);
+                        valid[u] = ok;
+                        if (ok) {
+                            const int8_t* key_q = (bb == n_bid) ? dead_q8 : (pooled_q8 + bb * IDX_DIM);
+                            const int byte_off = q_lane * 16;
+                            if constexpr (kAligned16) {
+                                kv4[u] = *reinterpret_cast<const sycl::uint4*>(key_q + byte_off);
+                            } else {
+                                const auto* kw = reinterpret_cast<const uint32_t*>(key_q + byte_off);
+                                kv4[u] = sycl::uint4(kw[0], kw[1], kw[2], kw[3]);
+                            }
                         } else {
-                            const auto* kw = reinterpret_cast<const uint32_t*>(key_q + byte_off);
-                            kv4 = sycl::uint4(kw[0], kw[1], kw[2], kw[3]);
+                            kv4[u] = sycl::uint4(0u);
                         }
                     }
-                    int d[IDX_HEADS];
 #pragma unroll
-                    for (int hd = 0; hd < IDX_HEADS; ++hd) {
-                        int acc = xe::dp4a(static_cast<int>(kv4.x()), static_cast<int>(qv4[hd].x()), 0);
-                        acc = xe::dp4a(static_cast<int>(kv4.y()), static_cast<int>(qv4[hd].y()), acc);
-                        acc = xe::dp4a(static_cast<int>(kv4.z()), static_cast<int>(qv4[hd].z()), acc);
-                        d[hd] = xe::dp4a(static_cast<int>(kv4.w()), static_cast<int>(qv4[hd].w()), acc);
-                    }
-                    const int s0 = strata_shfl_xor(sg, hi4 ? d[0] : d[2], 4);
-                    const int s1 = strata_shfl_xor(sg, hi4 ? d[1] : d[3], 4);
-                    const int a0 = (hi4 ? d[2] : d[0]) + s0, a1 = (hi4 ? d[3] : d[1]) + s1;
-                    const int s2 = strata_shfl_xor(sg, hi2 ? a0 : a1, 2);
-                    int c = (hi2 ? a1 : a0) + s2;
-                    c += strata_shfl_xor(sg, c, 1);
-                    const int e1 = strata_shfl_xor(sg, c, 2);
-                    const int e2 = strata_shfl_xor(sg, c, 4);
-                    const int e3 = strata_shfl_xor(sg, c, 6);
-                    if (q_lane == 0 && valid) {
-                        const int loc_b = int(b - wg_b0);
-                        const float ks = s_ks[loc_b];
-                        const float h0 = static_cast<float>(c) * (ks * qs[0]);
-                        const float h1 = static_cast<float>(e1) * (ks * qs[1]);
-                        const float h2 = static_cast<float>(e2) * (ks * qs[2]);
-                        const float h3 = static_cast<float>(e3) * (ks * qs[3]);
-                        float score = (h0 > 0.0f ? h0 : 0.0f) + (h1 > 0.0f ? h1 : 0.0f) +
-                                      (h2 > 0.0f ? h2 : 0.0f) + (h3 > 0.0f ? h3 : 0.0f);
-                        if (b == n_bid && n_kv % R != 0) score += 1e9f;
-                        s_out[loc_b] = score;
+                    for (int u = 0; u < 4; ++u) {
+                        int d[IDX_HEADS];
+#pragma unroll
+                        for (int hd = 0; hd < IDX_HEADS; ++hd) {
+                            int acc = xe::dp4a(static_cast<int>(kv4[u].x()), static_cast<int>(qv4[hd].x()), 0);
+                            acc = xe::dp4a(static_cast<int>(kv4[u].y()), static_cast<int>(qv4[hd].y()), acc);
+                            acc = xe::dp4a(static_cast<int>(kv4[u].z()), static_cast<int>(qv4[hd].z()), acc);
+                            d[hd] = xe::dp4a(static_cast<int>(kv4[u].w()), static_cast<int>(qv4[hd].w()), acc);
+                        }
+                        const int s0 = strata_shfl_xor(sg, hi4 ? d[0] : d[2], 4);
+                        const int s1 = strata_shfl_xor(sg, hi4 ? d[1] : d[3], 4);
+                        const int a0 = (hi4 ? d[2] : d[0]) + s0, a1 = (hi4 ? d[3] : d[1]) + s1;
+                        const int s2 = strata_shfl_xor(sg, hi2 ? a0 : a1, 2);
+                        int c = (hi2 ? a1 : a0) + s2;
+                        c += strata_shfl_xor(sg, c, 1);
+                        const int e1 = strata_shfl_xor(sg, c, 2);
+                        const int e2 = strata_shfl_xor(sg, c, 4);
+                        const int e3 = strata_shfl_xor(sg, c, 6);
+                        if (q_lane == 0 && valid[u]) {
+                            const int loc_b = int(b[u] - wg_b0);
+                            const float ks = s_ks[loc_b];
+                            const float h0 = static_cast<float>(c) * (ks * qs[0]);
+                            const float h1 = static_cast<float>(e1) * (ks * qs[1]);
+                            const float h2 = static_cast<float>(e2) * (ks * qs[2]);
+                            const float h3 = static_cast<float>(e3) * (ks * qs[3]);
+                            float score = (h0 > 0.0f ? h0 : 0.0f) + (h1 > 0.0f ? h1 : 0.0f) +
+                                          (h2 > 0.0f ? h2 : 0.0f) + (h3 > 0.0f ? h3 : 0.0f);
+                            if (b[u] == n_bid && n_kv % R != 0) score += 1e9f;
+                            s_out[loc_b] = score;
+                        }
                     }
                 }
             }
             sycl::group_barrier(grp);
-            // Coalesced 128-float burst store of this WG's 128 block scores.
-            const int64_t b_out = wg_b0 + tid;
-            if (b_out <= n_bid && b_out < max_blocks) scores[qi * max_blocks + b_out] = s_out[tid];
+            // Coalesced burst stores of this WG's kBlocksPerWg block scores.
+            for (int i = tid; i < kBlocksPerWg; i += kWg) {
+                const int64_t b_out = wg_b0 + i;
+                if (b_out <= n_bid && b_out < max_blocks) scores[qi * max_blocks + b_out] = s_out[i];
+            }
         }
     }
 };
@@ -2029,7 +2126,7 @@ void qsa_block_scores_q8(const int8_t* pooled_q8, const float* pooled_s, const i
     if (nq <= 0) return;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535)
         throw core::DeviceError("qsa_block_scores_q8: unsupported indexer geometry");
-    constexpr int64_t kBlocksPerWg = 128;
+    constexpr int64_t kBlocksPerWg = 256;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const size_t gx = size_t((reach + kBlocksPerWg - 1) / kBlocksPerWg);
     const bool aligned16 =
@@ -2061,9 +2158,9 @@ struct BlockScoresRowsQ8Kernel {
     static constexpr int kWg = 128;
     static constexpr int kWarps = kWg / SG;
     static constexpr int kBlocksPerIter = SG / 8;   // 2 (SG=16) or 4 (SG=32)
-    static constexpr int kItersPerWarp = 8;
-    static constexpr int kBlocksPerWarp = kItersPerWarp * kBlocksPerIter;   // 16 (SG=16) or 32 (SG=32)
-    static constexpr int kBlocksPerWg = kWarps * kBlocksPerWarp;            // 128
+    static constexpr int kItersPerWarp = 16;
+    static constexpr int kBlocksPerWarp = kItersPerWarp * kBlocksPerIter;   // 32 (SG=16) or 64 (SG=32)
+    static constexpr int kBlocksPerWg = kWarps * kBlocksPerWarp;            // 256
 
     const int8_t* pooled_q8;
     const float* pooled_s;
@@ -2099,9 +2196,9 @@ struct BlockScoresRowsQ8Kernel {
                 qv_i = qv_i < -127 ? -127 : (qv_i > 127 ? 127 : qv_i);
                 return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qv_i)));
             };
-            {
-                const int64_t bt = wg_b0 + tid;
-                s_ks[tid] = (bt < top && bt < max_blocks) ? pooled_s[bt] : 0.0f;
+            for (int i = tid; i < kBlocksPerWg; i += kWg) {
+                const int64_t bt = wg_b0 + i;
+                s_ks[i] = (bt < top && bt < max_blocks) ? pooled_s[bt] : 0.0f;
             }
             if (warp < IDX_HEADS) {
                 for (int64_t qi = 0; qi < nq; ++qi) {
@@ -2136,11 +2233,12 @@ struct BlockScoresRowsQ8Kernel {
                         for (int o = 8; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
                         const float sc = am * (1.0f / 127.0f);
                         const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
-                        s_qv[size_t(qi)][warp][lane * 2] =
+                        const size_t qv_idx = static_cast<size_t>(lane) * 2u;
+                        s_qv[size_t(qi)][warp][qv_idx] =
                             sc > 0.0f ? (quant_byte(qf0.x(), inv) | (quant_byte(qf0.y(), inv) << 8) |
                                          (quant_byte(qf0.z(), inv) << 16) | (quant_byte(qf0.w(), inv) << 24))
                                       : 0u;
-                        s_qv[size_t(qi)][warp][lane * 2 + 1] =
+                        s_qv[size_t(qi)][warp][qv_idx + 1u] =
                             sc > 0.0f ? (quant_byte(qf1.x(), inv) | (quant_byte(qf1.y(), inv) << 8) |
                                          (quant_byte(qf1.z(), inv) << 16) | (quant_byte(qf1.w(), inv) << 24))
                                       : 0u;
@@ -2298,7 +2396,7 @@ void qsa_block_scores_rows_q8(const int8_t* pooled_q8, const float* pooled_s, co
     }
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R)
         throw core::DeviceError("qsa_block_scores_rows_q8: unsupported indexer geometry");
-    constexpr int64_t kBlocksPerWg = 128;
+    constexpr int64_t kBlocksPerWg = 256;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const size_t gx = size_t((reach + kBlocksPerWg - 1) / kBlocksPerWg);
     const bool aligned16 =
@@ -2960,6 +3058,345 @@ struct BlockScoresBf16Kernel {
     }
 };
 
+// Native SM80+ PTX BF16 block scorer (BM=128 = 32q x 4h, BN=64, BK=32, 8 warps, 2-stage cp.async + XOR-swizzled
+// ldsm4 + mma_f16<true> + zero-SMEM shuffle ReLU epilogue, 4 barriers total vs 9 in joint_matrix path).
+template <bool OutBf16 = false>
+struct BlockScoresBf16NvKernel {
+    static constexpr int BM = 128;
+    static constexpr int BN = 64;
+    static constexpr int BK = 32;
+    static constexpr int WG = 256;
+    static constexpr int kStages = 2;
+    static constexpr int QT = BM / IDX_HEADS;
+    static constexpr int kRowBytes = BK * 2;
+    static constexpr int kSaBytes = BM * kRowBytes;
+    static constexpr int kSbBytes = BN * kRowBytes;
+    static constexpr int kStageBytes = kSaBytes + kSbBytes;
+    static constexpr int kNbidBytes = QT * 4;
+    static constexpr size_t kSmemBytes = (size_t) kStages * (size_t) kStageBytes + (size_t) kNbidBytes;
+    static constexpr size_t kSmemV4 = (kSmemBytes + 15u) / 16u;
+
+    const uint16_t* pooled_bf;
+    const uint16_t* q_bf;
+    const int32_t* steps;
+    int64_t nq;
+    int64_t max_blocks;
+    int64_t reach;
+    std::conditional_t<OutBf16, uint16_t*, float*> out;
+    sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
+
+    [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<2> it) const {
+#if STRATA_NV_MMA
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int64_t b0 = (int64_t) it.get_group(0) * BN;
+        const int64_t q0 = (int64_t) it.get_group(1) * QT;
+        const int64_t qlast = (q0 + QT < nq ? q0 + QT : nq) - 1;
+        const int64_t last_block = steps[qlast * kStepCount + kStepNBid];
+        if (b0 >= last_block) return;
+
+        const int tid = (int) it.get_local_id(1);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int wm = warp >> 1;  // 0..3 (8 queries/warp)
+        const int wn = warp & 1;   // 0..1 (32 blocks/warp)
+        const int l_row = lane & 15;
+        const int l_hi = lane >> 4;
+        const int gi = lane >> 2;
+        const int tig = lane & 3;
+
+        auto* base_u8 = reinterpret_cast<uint8_t*>(
+            smem.template get_multi_ptr<sycl::access::decorated::no>().get());
+        auto* s_nbid = reinterpret_cast<int32_t*>(base_u8 + (size_t) kStages * (size_t) kStageBytes);
+        if (tid < QT) s_nbid[tid] = (q0 + tid < nq) ? steps[(q0 + tid) * kStepCount + kStepNBid] : 0;
+
+        const int ld_r = tid >> 2;  // 0..63
+        const int ld_c16 = tid & 3;
+        const int ld_sw = ld_c16 ^ (ld_r & 3);
+        const int64_t b_lim = reach < last_block ? reach : last_block;
+        const bool a0_ok = (q0 + (ld_r >> 2)) < nq;
+        const bool a1_ok = (q0 + ((ld_r + 64) >> 2)) < nq;
+        const bool b_ok = (b0 + ld_r) < b_lim;
+
+        auto issue_stage = [&](int step, int stage) {
+            const int64_t kc = (int64_t) step * BK + (int64_t) ld_c16 * 8;
+            uint8_t* st = base_u8 + (size_t) stage * (size_t) kStageBytes;
+            uint8_t* sA = st;
+            uint8_t* sB = st + kSaBytes;
+            xe::nv::cp_async_cg(sA + (size_t) (ld_r * kRowBytes + ld_sw * 16),
+                                a0_ok ? (q_bf + (q0 * IDX_HEADS + ld_r) * IDX_DIM + kc) : q_bf, a0_ok);
+            xe::nv::cp_async_cg(sA + (size_t) ((ld_r + 64) * kRowBytes + ld_sw * 16),
+                                a1_ok ? (q_bf + (q0 * IDX_HEADS + ld_r + 64) * IDX_DIM + kc) : q_bf, a1_ok);
+            xe::nv::cp_async_cg(sB + (size_t) (ld_r * kRowBytes + ld_sw * 16),
+                                b_ok ? (pooled_bf + (b0 + ld_r) * IDX_DIM + kc) : pooled_bf, b_ok);
+            xe::nv::cp_async_commit();
+        };
+
+        issue_stage(0, 0);
+        float acc[2][4][4] = {};
+        for (int step = 0; step < IDX_DIM / BK; ++step) {
+            const int cur = step & 1;
+            xe::nv::cp_async_wait<0>();
+            sycl::group_barrier(grp);
+            if (step + 1 < IDX_DIM / BK) issue_stage(step + 1, cur ^ 1);
+
+            const uint8_t* st = base_u8 + (size_t) cur * (size_t) kStageBytes;
+            const uint8_t* sA = st;
+            const uint8_t* sB = st + kSaBytes;
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const int col_c = kk * 2 + l_hi;
+                uint32_t af[2][4];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int ar = wm * 32 + mt * 16 + l_row;
+                    const int sw = col_c ^ (ar & 3);
+                    xe::nv::ldsm4(af[mt], xe::nv::smem_addr(sA + (size_t) (ar * kRowBytes + sw * 16)));
+                }
+#pragma unroll
+                for (int nb = 0; nb < 2; ++nb) {
+                    const int br = wn * 32 + nb * 16 + l_row;
+                    const int sw = col_c ^ (br & 3);
+                    uint32_t bf[4];
+                    xe::nv::ldsm4(bf, xe::nv::smem_addr(sB + (size_t) (br * kRowBytes + sw * 16)));
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        xe::nv::mma_f16<true>(acc[mt][nb * 2 + 0], af[mt], bf[0], bf[2]);
+                        xe::nv::mma_f16<true>(acc[mt][nb * 2 + 1], af[mt], bf[1], bf[3]);
+                    }
+                }
+            }
+        }
+
+        const bool vec_ok =
+            ((max_blocks & 1) == 0) && ((reinterpret_cast<uintptr_t>(out) & (OutBf16 ? 3u : 7u)) == 0u);
+        auto emit_pair = [&](int qi_loc, int64_t col0, float v0, float v1) {
+            const int64_t qq = q0 + (int64_t) qi_loc;
+            if (qq >= nq) return;
+            const int64_t nbid = (int64_t) s_nbid[qi_loc];
+            const int64_t lim = nbid < max_blocks ? nbid : max_blocks;
+            if (vec_ok && col0 + 1 < lim) {
+                if constexpr (OutBf16) {
+                    const uint32_t p = (uint32_t) bf16_from_f32(v0) | ((uint32_t) bf16_from_f32(v1) << 16);
+                    *reinterpret_cast<uint32_t*>(out + qq * max_blocks + col0) = p;
+                } else {
+                    *reinterpret_cast<sycl::float2*>(out + qq * max_blocks + col0) = sycl::float2(v0, v1);
+                }
+            } else {
+                if (col0 < lim) {
+                    if constexpr (OutBf16) out[qq * max_blocks + col0] = bf16_from_f32(v0);
+                    else out[qq * max_blocks + col0] = v0;
+                }
+                if (col0 + 1 < lim) {
+                    if constexpr (OutBf16) out[qq * max_blocks + col0 + 1] = bf16_from_f32(v1);
+                    else out[qq * max_blocks + col0 + 1] = v1;
+                }
+            }
+        };
+
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int qi0_loc = wm * 8 + mt * 4 + (gi >> 2);
+            const int qi1_loc = qi0_loc + 2;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int64_t col0 = b0 + (int64_t) (wn * 32 + nt * 8 + tig * 2);
+                float s00 = acc[mt][nt][0] > 0.0f ? acc[mt][nt][0] : 0.0f;
+                float s01 = acc[mt][nt][1] > 0.0f ? acc[mt][nt][1] : 0.0f;
+                float s10 = acc[mt][nt][2] > 0.0f ? acc[mt][nt][2] : 0.0f;
+                float s11 = acc[mt][nt][3] > 0.0f ? acc[mt][nt][3] : 0.0f;
+                s00 += strata_shfl_xor(sg, s00, 4);
+                s01 += strata_shfl_xor(sg, s01, 4);
+                s10 += strata_shfl_xor(sg, s10, 4);
+                s11 += strata_shfl_xor(sg, s11, 4);
+                s00 += strata_shfl_xor(sg, s00, 8);
+                s01 += strata_shfl_xor(sg, s01, 8);
+                s10 += strata_shfl_xor(sg, s10, 8);
+                s11 += strata_shfl_xor(sg, s11, 8);
+                if ((gi & 3) == 0) {
+                    emit_pair(qi0_loc, col0, s00, s01);
+                    emit_pair(qi1_loc, col0, s10, s11);
+                }
+            }
+        }
+#else
+        (void) it;
+#endif
+    }
+};
+
+// 2-stage XOR-swizzled RDNA3/4 WMMA BF16 block scorer (BM=128 = 32q x 4h, BN=64, BK=64, 8 waves = 256 threads,
+// 49 KiB LDS -> 2 barriers total for K=128 and zero-LDS / zero-shuffle register epilogue on RDNA4).
+template <bool OutBf16 = false>
+struct BlockScoresBf16WmKernel {
+    static constexpr int WGM = 4, WGN = 2, SGM = 2, SGN = 2;
+    static constexpr int NSG = WGM * WGN;
+    static constexpr int WG = NSG * 32;
+    static constexpr int BM = WGM * SGM * 16;  // 128 (= 32 queries x 4 heads)
+    static constexpr int BN = WGN * SGN * 16;  // 64 blocks
+    static constexpr int BK = 64;
+    static constexpr int QT = BM / IDX_HEADS;
+    static constexpr size_t kSaHalves = (size_t) BM * BK;          // 8192 halves (16 KiB)
+    static constexpr size_t kSbHalves = (size_t) BN * BK;          // 4096 halves (8 KiB)
+    static constexpr size_t kStageHalves = kSaHalves + kSbHalves;  // 12288 halves (24 KiB)
+    static constexpr size_t kSmemBytes = 2u * kStageHalves * 2u + (size_t) QT * 4u;  // 49280 B <= 64 KiB
+    static constexpr size_t kSmemV4 = (kSmemBytes + 15u) / 16u;
+
+    const uint16_t* pooled_bf;
+    const uint16_t* q_bf;
+    const int32_t* steps;
+    int64_t nq;
+    int64_t max_blocks;
+    int64_t reach;
+    std::conditional_t<OutBf16, uint16_t*, float*> out;
+    sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
+
+    [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<2> it) const {
+#if STRATA_AMD_WMMA
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int64_t b0 = (int64_t) it.get_group(0) * BN;
+        const int64_t q0 = (int64_t) it.get_group(1) * QT;
+        const int64_t qlast = (q0 + QT < nq ? q0 + QT : nq) - 1;
+        const int64_t last_block = steps[qlast * kStepCount + kStepNBid];
+        if (b0 >= last_block) return;
+
+        const int tid = (int) it.get_local_id(1);
+        const int sg_id = (int) sg.get_group_linear_id();
+        const int lane = (int) sg.get_local_linear_id();
+        const int sg_m = sg_id / WGN;
+        const int sg_n = sg_id - sg_m * WGN;
+        const int lo = lane & 15;
+        const int hi = lane >> 4;
+
+        auto* sm_base = reinterpret_cast<uint16_t*>(
+            smem.template get_multi_ptr<sycl::access::decorated::no>().get());
+        auto* s_nbid = reinterpret_cast<int32_t*>(sm_base + 2u * kStageHalves);
+        if (tid < QT) s_nbid[tid] = (q0 + tid < nq) ? steps[(q0 + tid) * kStepCount + kStepNBid] : 0;
+
+        xe::wmma::C acc[SGM][SGN];
+#pragma unroll
+        for (int mt = 0; mt < SGM; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < SGN; ++nt) xe::wmma::fill(sg, acc[mt][nt], 0.0f);
+        }
+
+        using V8 = sycl::vec<uint16_t, 8>;
+        const int64_t b_lim = reach < last_block ? reach : last_block;
+        const int r0 = tid >> 3;  // 0..31
+        const int c8 = tid & 7;   // 0..7
+        const int sc = xe::wmma::swiz_chunk<BK>(r0, c8);
+
+        auto load_regs = [&](int k0, V8 (&av)[4], V8 (&bv)[2]) {
+            const int64_t ko = (int64_t) k0 + (int64_t) c8 * 8;
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int r = r0 + m * 32;
+                av[m] = (q0 + (r >> 2) < nq)
+                            ? *reinterpret_cast<const V8*>(q_bf + (q0 * IDX_HEADS + r) * IDX_DIM + ko)
+                            : V8(0);
+            }
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const int c = r0 + m * 32;
+                bv[m] = (b0 + c < b_lim) ? *reinterpret_cast<const V8*>(pooled_bf + (b0 + c) * IDX_DIM + ko) : V8(0);
+            }
+        };
+        auto store_lds = [&](int stage, const V8 (&av)[4], const V8 (&bv)[2]) {
+            uint16_t* s_a = sm_base + (size_t) stage * kStageHalves;
+            uint16_t* s_b = s_a + kSaHalves;
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                *reinterpret_cast<V8*>(s_a + (size_t) (r0 + m * 32) * BK + (size_t) sc * 8u) = av[m];
+            }
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                *reinterpret_cast<V8*>(s_b + (size_t) (r0 + m * 32) * BK + (size_t) sc * 8u) = bv[m];
+            }
+        };
+        auto run_stage = [&](int stage) {
+            const uint16_t* s_a = sm_base + (size_t) stage * kStageHalves;
+            const uint16_t* s_b = s_a + kSaHalves;
+#pragma unroll
+            for (int kk = 0; kk < BK / 16; ++kk) {
+                xe::wmma::A<uint16_t> af[SGM];
+#pragma unroll
+                for (int mt = 0; mt < SGM; ++mt) {
+                    xe::wmma::load_swiz<uint16_t, BK>(sg, af[mt], s_a, (sg_m * SGM + mt) * 16, kk * 16);
+                }
+#pragma unroll
+                for (int nt = 0; nt < SGN; ++nt) {
+                    xe::wmma::Bc<uint16_t> bf;
+                    xe::wmma::load_swiz<uint16_t, BK>(sg, bf, s_b, (sg_n * SGN + nt) * 16, kk * 16);
+#pragma unroll
+                    for (int mt = 0; mt < SGM; ++mt) xe::wmma::mad(sg, acc[mt][nt], af[mt], bf, acc[mt][nt]);
+                }
+            }
+        };
+
+        V8 av[4], bv[2];
+        load_regs(0, av, bv);
+        store_lds(0, av, bv);
+        sycl::group_barrier(grp);
+
+        load_regs(BK, av, bv);
+        run_stage(0);
+        store_lds(1, av, bv);
+        sycl::group_barrier(grp);
+        run_stage(1);
+
+#pragma unroll
+        for (int mt = 0; mt < SGM; ++mt) {
+            const int q_tile = (sg_m * SGM + mt) * 4;
+#pragma unroll
+            for (int nt = 0; nt < SGN; ++nt) {
+                const int64_t b = b0 + (int64_t) ((sg_n * SGN + nt) * 16 + lo);
+                const bool b_ok = b < max_blocks;
+#if defined(__GFX12__)
+                if (b_ok) {
+#pragma unroll
+                    for (int qp = 0; qp < 2; ++qp) {
+                        const int qi_loc = q_tile + hi * 2 + qp;
+                        const int64_t qq = q0 + (int64_t) qi_loc;
+                        if (qq < nq && b < (int64_t) s_nbid[qi_loc]) {
+                            float sc_sum = 0.0f;
+#pragma unroll
+                            for (int hh = 0; hh < IDX_HEADS; ++hh) {
+                                const float d = acc[mt][nt].v[qp * IDX_HEADS + hh];
+                                sc_sum += d > 0.0f ? d : 0.0f;
+                            }
+                            if constexpr (OutBf16) out[qq * max_blocks + b] = bf16_from_f32(sc_sum);
+                            else out[qq * max_blocks + b] = sc_sum;
+                        }
+                    }
+                }
+#else
+#pragma unroll
+                for (int qp = 0; qp < 4; ++qp) {
+                    const int qi_loc = q_tile + qp;
+                    const float d0 = acc[mt][nt].v[qp * 2 + 0];
+                    const float d1 = acc[mt][nt].v[qp * 2 + 1];
+                    float sc_sum = (d0 > 0.0f ? d0 : 0.0f) + (d1 > 0.0f ? d1 : 0.0f);
+                    sc_sum += strata_shfl_xor(sg, sc_sum, 16);
+                    if (hi == 0 && b_ok) {
+                        const int64_t qq = q0 + (int64_t) qi_loc;
+                        if (qq < nq && b < (int64_t) s_nbid[qi_loc]) {
+                            if constexpr (OutBf16) out[qq * max_blocks + b] = bf16_from_f32(sc_sum);
+                            else out[qq * max_blocks + b] = sc_sum;
+                        }
+                    }
+                }
+#endif
+            }
+        }
+#else
+        (void) it;
+#endif
+    }
+};
+
 struct SelBf16Scratch {
     uint16_t* pooled_bf = nullptr;
     uint16_t* q_bf = nullptr;
@@ -3059,11 +3496,10 @@ bool convert_sel_inputs_bf16(sycl::queue& q, const float* pooled, const float* q
     return true;
 }
 
-template <int P, bool OutBf16 = false>
-bool launch_block_scores_bf16(sycl::queue& q, const float* pooled, const float* q_idx, const int32_t* steps, int64_t nq,
-                              int64_t max_blocks, int64_t reach, int64_t pooled_ready,
-                              std::conditional_t<OutBf16, uint16_t*, float*> out) {
-    using K = BlockScoresBf16Kernel<P, OutBf16>;
+template <class K, bool OutBf16 = false>
+bool launch_block_scores_bf16_k(sycl::queue& q, const float* pooled, const float* q_idx, const int32_t* steps,
+                                int64_t nq, int64_t max_blocks, int64_t reach, int64_t pooled_ready,
+                                std::conditional_t<OutBf16, uint16_t*, float*> out) {
     const sycl::device d = q.get_device();
     if (d.get_info<sycl::info::device::local_mem_size>() < K::kSmemBytes ||
         d.get_info<sycl::info::device::max_work_group_size>() < (size_t) K::WG ||
@@ -3083,6 +3519,14 @@ bool launch_block_scores_bf16(sycl::queue& q, const float* pooled, const float* 
                        K{pooled_bf, q_bf, steps, nq, max_blocks, reach, out, smem});
     });
     return true;
+}
+
+template <int P, bool OutBf16 = false>
+bool launch_block_scores_bf16(sycl::queue& q, const float* pooled, const float* q_idx, const int32_t* steps, int64_t nq,
+                              int64_t max_blocks, int64_t reach, int64_t pooled_ready,
+                              std::conditional_t<OutBf16, uint16_t*, float*> out) {
+    return launch_block_scores_bf16_k<BlockScoresBf16Kernel<P, OutBf16>, OutBf16>(
+        q, pooled, q_idx, steps, nq, max_blocks, reach, pooled_ready, out);
 }
 
 template <bool OutBf16 = false>
@@ -3111,8 +3555,21 @@ bool try_block_scores_bf16(sycl::queue& q, const float* pooled, const float* q_i
     const int p = detect_sel_bf16_path(q.get_device());
     if (p == 0) return launch_block_scores_bf16<0, OutBf16>(q, pooled, q_idx, steps, nq, max_blocks, reach, pooled_ready, out);
     if (p == 1) return launch_block_scores_bf16<1, OutBf16>(q, pooled, q_idx, steps, nq, max_blocks, reach, pooled_ready, out);
-    if (p == 2) return launch_block_scores_bf16<2, OutBf16>(q, pooled, q_idx, steps, nq, max_blocks, reach, pooled_ready, out);
-    if (p == 3) return launch_block_scores_bf16<3, OutBf16>(q, pooled, q_idx, steps, nq, max_blocks, reach, pooled_ready, out);
+    if (p == 2) {
+        if (has_form(q.get_device(), MatrixForm::mma_s8) &&
+            launch_block_scores_bf16_k<BlockScoresBf16NvKernel<OutBf16>, OutBf16>(q, pooled, q_idx, steps, nq,
+                                                                                 max_blocks, reach, pooled_ready, out)) {
+            return true;
+        }
+        return launch_block_scores_bf16<2, OutBf16>(q, pooled, q_idx, steps, nq, max_blocks, reach, pooled_ready, out);
+    }
+    if (p == 3) {
+        if (launch_block_scores_bf16_k<BlockScoresBf16WmKernel<OutBf16>, OutBf16>(q, pooled, q_idx, steps, nq,
+                                                                                 max_blocks, reach, pooled_ready, out)) {
+            return true;
+        }
+        return launch_block_scores_bf16<3, OutBf16>(q, pooled, q_idx, steps, nq, max_blocks, reach, pooled_ready, out);
+    }
     return false;
 }
 
@@ -3165,7 +3622,8 @@ static bool scores_tc_bf16(sycl::queue& q, const float* pooled, const float* dea
 
 static bool scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
-                         bool fast, int64_t pooled_ready = 0) {
+                         bool fast, int64_t pooled_ready = 0, bool* used_bf16_out = nullptr) {
+    if (used_bf16_out != nullptr) *used_bf16_out = false;
     if (nq <= 0) return true;
     // no TF32 matrix scorer here (CUDA's mma.sync): the FP32 tiled one (or 3-split BF16 WMMA on RDNA3/4);
     // STRATA_SELECT_SIMT=0: refused, and the caller runs qsa_block_scores.
@@ -3186,6 +3644,7 @@ static bool scores_tc(const float* pooled, const float* dead, const float* q_idx
     // (0.34 vs 0.26 ms; 6.24 vs 5.13 ms); keep <false> (SM_QS=132, SM_KS=68 already pad against bank conflicts).
     (void) fast;
     if (try_block_scores_bf16(q, pooled, q_idx, steps, nq, max_blocks, reach, pooled_ready, scores)) {
+        if (used_bf16_out != nullptr) *used_bf16_out = true;
     } else if (use_wmma) {
         block_scores_wmma(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
     } else {
@@ -3361,8 +3820,8 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         max_blocks > static_cast<int64_t>(TK_CACHED_T) * TK_CACHED_ROUNDS && topk_sample_fits<R>(q)) {
         if (nq <= kTopkMultiMaxQ && multi_on) {
             if (TopkT1Scratch* scratch = topk_t1_scratch_buf(q); scratch != nullptr) {
-                finish(stream, launch_topk_t1_multi<R, false>(q, scores, steps, max_blocks, cap, 0, ids, scratch, nq),
-                       "qsa_block_topk t1_multi");
+                const auto e_t1 = launch_topk_t1_multi<R, false>(q, scores, steps, max_blocks, cap, 0, ids, scratch, nq);
+                finish(stream, e_t1, "qsa_block_topk t1_multi");
                 return;
             }
         }
@@ -3430,31 +3889,68 @@ static void select_topk_prefill_bf16(sycl::queue& q, const uint16_t* scores, con
     }
 }
 
+static int64_t prefill_q_tile_plan(sycl::queue& q, int64_t nq, int64_t max_blocks, int64_t active_blocks,
+                                   int64_t cap, const QsaShapes& s, bool enabled, bool old, bool sample_on,
+                                   int64_t& scores_ld) {
+    static const int l2_tile_env = strata::env_auto("QSA_L2_TILE");
+    static const int bf16_env = strata::env_auto("SELECT_BF16");
+    static const bool simt = [] {
+        const char* v = strata::env_get("SELECT_SIMT");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    scores_ld = (active_blocks > 0 && active_blocks < max_blocks)
+                    ? std::min<int64_t>(max_blocks, ((active_blocks + 63) / 64) * 64)
+                    : max_blocks;
+    const bool fast_all = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
+                          q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+                              sizeof(float) * (SM_QS + SM_KS) * SM_KC;
+    // Full-chunk launch in BF16 prefill mode outperforms L2 sub-tiling (1 launch vs up to 43x repeated
+    // topk/scorer launches and avoids small-remainder qt<16 FP32 fallbacks).
+    const bool bf16_prefill_auto =
+        (l2_tile_env < 0) && simt && (bf16_env != 0) &&
+        can_topk_prefill_bf16(q, fast_all, old, sample_on, active_blocks, cap, s);
+    return (l2_tile_env == 0 || bf16_prefill_auto) ? nq : qsa_idx_q_tile(nq, true, scores_ld);
+}
+
 void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                         int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
-                        float* scores, int32_t* ids, void* stream, int64_t pooled_ready) {
+                        float* scores, int32_t* ids, void* stream, int64_t pooled_ready, size_t scores_cap_bytes) {
     if (nq <= 0) return;
     static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
     static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
     static const bool old = strata::env_get("TOPK_OLD") != nullptr;
-    static const bool l2_tile_on = strata::env_auto("QSA_L2_TILE") != 0;
     static const bool prof = strata::env_get("QSA_SEL_PROFILE") != nullptr;
+    static const int bf16_env = strata::env_auto("SELECT_BF16");
+    static const bool simt = [] {
+        const char* v = strata::env_get("SELECT_SIMT");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
     auto& q = queue_for(stream);
     // Compact internal scratch row stride to active_blocks (rounded up to 64 for 256B coalescing) since scores is
     // strictly private to this call: cuts DRAM footprint/TLB pressure 2x-4x across prefill chunks.
-    const int64_t scores_ld =
-        (active_blocks > 0 && active_blocks < max_blocks)
-            ? std::min<int64_t>(max_blocks, ((active_blocks + 63) / 64) * 64)
-            : max_blocks;
-    const int64_t q_tile = l2_tile_on ? qsa_idx_q_tile(nq, true, scores_ld) : nq;
+    int64_t scores_ld = max_blocks;
+    int64_t q_tile = prefill_q_tile_plan(q, nq, max_blocks, active_blocks, cap, s, enabled, old, sample_on, scores_ld);
+    if (scores_cap_bytes > 0 && scores_ld > 0) {
+        const bool fast_all = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
+                              q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+                                  sizeof(float) * (SM_QS + SM_KS) * SM_KC;
+        const bool bf16_ok = (bf16_env != 0) && simt &&
+                             can_topk_prefill_bf16(q, fast_all, old, sample_on, active_blocks, cap, s);
+        const size_t elem_b = bf16_ok ? sizeof(uint16_t) : sizeof(float);
+        int64_t cap_q = static_cast<int64_t>(scores_cap_bytes / (static_cast<size_t>(scores_ld) * elem_b));
+        if (cap_q >= 32) cap_q &= ~int64_t{31};
+        else if (cap_q < 1) cap_q = 1;
+        q_tile = std::min<int64_t>(q_tile, cap_q);
+    }
     using Clk = std::chrono::steady_clock;
     double ms_s_tot = 0.0, ms_t_tot = 0.0;
     bool any_bf16 = false;
+    int64_t tile_pooled_ready = pooled_ready;
     for (int64_t q0 = 0; q0 < nq; q0 += q_tile) {
         const int64_t qt = std::min<int64_t>(q_tile, nq - q0);
         const float* qi_ptr = q_idx + q0 * IDX_HEADS * IDX_DIM;
         const int32_t* st_ptr = steps + q0 * kStepCount;
-        float* sc_ptr = scores + q0 * scores_ld;
+        float* sc_ptr = (scores_cap_bytes > 0) ? scores : (scores + q0 * scores_ld);
         int32_t* id_ptr = ids + q0 * cap;
         const bool fast = enabled && qt >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
                           q.get_device().get_info<sycl::info::device::local_mem_size>() >=
@@ -3466,26 +3962,62 @@ void qsa_select_prefill(const float* pooled, const float* dead, const float* q_i
         const bool use_bf16_sc =
             can_topk_prefill_bf16(q, fast, old, sample_on, active_blocks, cap, s) &&
             scores_tc_bf16(q, pooled, dead, qi_ptr, st_ptr, qt, scores_ld, s, reinterpret_cast<uint16_t*>(sc_ptr),
-                           stream, active_blocks, pooled_ready);
+                           stream, active_blocks, tile_pooled_ready);
         any_bf16 = any_bf16 || use_bf16_sc;
-        if (!use_bf16_sc) {
-            if (!scores_tc(pooled, dead, qi_ptr, st_ptr, qt, scores_ld, s, sc_ptr, stream, active_blocks, fast,
-                           pooled_ready))
-                qsa_block_scores(pooled, dead, qi_ptr, st_ptr, qt, scores_ld, s, sc_ptr, stream, active_blocks);
-        }
-        if (prof) { q.wait(); t1 = Clk::now(); }
         if (use_bf16_sc) {
+            tile_pooled_ready = std::max(tile_pooled_ready, active_blocks);
+            if (prof) { q.wait(); t1 = Clk::now(); }
             select_topk_prefill_bf16(q, reinterpret_cast<const uint16_t*>(sc_ptr), st_ptr, qt, scores_ld,
                                      active_blocks, cap, id_ptr, stream);
+            if (prof) {
+                q.wait();
+                t2 = Clk::now();
+                ms_s_tot += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ms_t_tot += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            }
+        } else if (scores_cap_bytes > 0 && scores_ld > 0 &&
+                   static_cast<size_t>(qt) * static_cast<size_t>(scores_ld) * sizeof(float) > scores_cap_bytes) {
+            const int64_t fp32_cap_q = std::max<int64_t>(
+                1, static_cast<int64_t>(scores_cap_bytes / (static_cast<size_t>(scores_ld) * sizeof(float))));
+            for (int64_t sq0 = 0; sq0 < qt; sq0 += fp32_cap_q) {
+                const int64_t sqt = std::min<int64_t>(fp32_cap_q, qt - sq0);
+                const float* sqi = qi_ptr + sq0 * IDX_HEADS * IDX_DIM;
+                const int32_t* sst = st_ptr + sq0 * kStepCount;
+                int32_t* sid = id_ptr + sq0 * cap;
+                const bool sfast = enabled && sqt >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
+                                   q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+                                       sizeof(float) * (SM_QS + SM_KS) * SM_KC;
+                if (prof && sq0 > 0) { q.wait(); t0 = Clk::now(); }
+                bool used_bf16_sub = false;
+                if (!scores_tc(pooled, dead, sqi, sst, sqt, scores_ld, s, scores, stream, active_blocks, sfast,
+                               tile_pooled_ready, &used_bf16_sub))
+                    qsa_block_scores(pooled, dead, sqi, sst, sqt, scores_ld, s, scores, stream, active_blocks);
+                if (used_bf16_sub) tile_pooled_ready = std::max(tile_pooled_ready, active_blocks);
+                if (prof) { q.wait(); t1 = Clk::now(); }
+                select_topk_prefill(q, sfast, old, sample_on, scores, sst, sqt, scores_ld, active_blocks, cap, s, sid,
+                                    stream);
+                if (prof) {
+                    q.wait();
+                    t2 = Clk::now();
+                    ms_s_tot += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    ms_t_tot += std::chrono::duration<double, std::milli>(t2 - t1).count();
+                }
+            }
         } else {
+            bool used_bf16 = false;
+            if (!scores_tc(pooled, dead, qi_ptr, st_ptr, qt, scores_ld, s, sc_ptr, stream, active_blocks, fast,
+                           tile_pooled_ready, &used_bf16))
+                qsa_block_scores(pooled, dead, qi_ptr, st_ptr, qt, scores_ld, s, sc_ptr, stream, active_blocks);
+            if (used_bf16) tile_pooled_ready = std::max(tile_pooled_ready, active_blocks);
+            if (prof) { q.wait(); t1 = Clk::now(); }
             select_topk_prefill(q, fast, old, sample_on, sc_ptr, st_ptr, qt, scores_ld, active_blocks, cap, s, id_ptr,
                                 stream);
-        }
-        if (prof) {
-            q.wait();
-            t2 = Clk::now();
-            ms_s_tot += std::chrono::duration<double, std::milli>(t1 - t0).count();
-            ms_t_tot += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            if (prof) {
+                q.wait();
+                t2 = Clk::now();
+                ms_s_tot += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ms_t_tot += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            }
         }
     }
     if (prof) {
@@ -3519,14 +4051,11 @@ void qsa_select_prefill_with_current(const float* pooled, const float* dead, con
     static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
     static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
     static const bool old = strata::env_get("TOPK_OLD") != nullptr;
-    static const bool l2_tile_on = strata::env_auto("QSA_L2_TILE") != 0;
     auto& q = queue_for(stream);
     const int budget = (int) s.idx_top_k;
-    const int64_t scores_ld =
-        (active_blocks > 0 && active_blocks < max_blocks)
-            ? std::min<int64_t>(max_blocks, ((active_blocks + 63) / 64) * 64)
-            : max_blocks;
-    const int64_t q_tile = l2_tile_on ? qsa_idx_q_tile(nq, true, scores_ld) : nq;
+    int64_t scores_ld = max_blocks;
+    const int64_t q_tile = prefill_q_tile_plan(q, nq, max_blocks, active_blocks, cap, s, enabled, old, sample_on, scores_ld);
+    int64_t tile_pooled_ready = 0;
     for (int64_t q0 = 0; q0 < nq; q0 += q_tile) {
         const int64_t qt = std::min<int64_t>(q_tile, nq - q0);
         const float* qi_ptr = q_idx + q0 * IDX_HEADS * IDX_DIM;
@@ -3539,11 +4068,14 @@ void qsa_select_prefill_with_current(const float* pooled, const float* dead, con
         const bool use_bf16_sc =
             can_topk_prefill_bf16(q, fast, old, sample_on, active_blocks, cap, s) &&
             scores_tc_bf16(q, pooled, dead, qi_ptr, st_ptr, qt, scores_ld, s, reinterpret_cast<uint16_t*>(sc_ptr),
-                           stream, active_blocks);
+                           stream, active_blocks, tile_pooled_ready);
+        bool used_bf16 = use_bf16_sc;
         if (!use_bf16_sc) {
-            if (!scores_tc(pooled, dead, qi_ptr, st_ptr, qt, scores_ld, s, sc_ptr, stream, active_blocks, fast))
+            if (!scores_tc(pooled, dead, qi_ptr, st_ptr, qt, scores_ld, s, sc_ptr, stream, active_blocks, fast,
+                           tile_pooled_ready, &used_bf16))
                 qsa_block_scores(pooled, dead, qi_ptr, st_ptr, qt, scores_ld, s, sc_ptr, stream, active_blocks);
         }
+        if (used_bf16) tile_pooled_ready = std::max(tile_pooled_ready, active_blocks);
         q.parallel_for(sycl::range<1>((size_t) qt), [=](sycl::id<1> id) {
             int32_t* st = st_ptr + id[0] * kStepCount;
             const int n = st[kStepNKv];

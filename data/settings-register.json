@@ -417,7 +417,7 @@
   },
   "CVEC_FUSE": {
    "reads": [
-    "src/prefill/prefill.cpp:6700"
+    "src/prefill/prefill.cpp:6725"
    ]
   },
   "DBG_GDN": {
@@ -429,12 +429,12 @@
   "DBG_NAN": {
    "reads": [
     "src/core/verify.cpp:3977",
-    "src/prefill/prefill.cpp:4998",
-    "src/prefill/prefill.cpp:5196",
-    "src/prefill/prefill.cpp:5208",
-    "src/prefill/prefill.cpp:6634",
-    "src/prefill/prefill.cpp:6649",
-    "src/prefill/prefill.cpp:7014"
+    "src/prefill/prefill.cpp:5023",
+    "src/prefill/prefill.cpp:5221",
+    "src/prefill/prefill.cpp:5233",
+    "src/prefill/prefill.cpp:6659",
+    "src/prefill/prefill.cpp:6674",
+    "src/prefill/prefill.cpp:7039"
    ]
   },
   "DEBUG": {
@@ -1130,7 +1130,7 @@
   },
   "IDX_FP16_CHECK": {
    "reads": [
-    "src/prefill/prefill.cpp:4801"
+    "src/prefill/prefill.cpp:4826"
    ]
   },
   "IGNORE_HANG": {
@@ -1676,7 +1676,7 @@
   },
   "LM_PREFETCH": {
    "reads": [
-    "src/prefill/prefill.cpp:7816"
+    "src/prefill/prefill.cpp:7841"
    ]
   },
   "LOGPOS": {
@@ -1783,7 +1783,7 @@
   },
   "MMQ_GROUP_SORT": {
    "reads": [
-    "src/prefill/prefill.cpp:5539"
+    "src/prefill/prefill.cpp:5564"
    ]
   },
   "MMQ_GROUP_SORT_MIXED": {
@@ -2307,8 +2307,8 @@
   },
   "PF_DQ_FUSED": {
    "reads": [
-    "src/prefill/prefill.cpp:6334",
-    "src/prefill/prefill.cpp:8109"
+    "src/prefill/prefill.cpp:6359",
+    "src/prefill/prefill.cpp:8134"
    ]
   },
   "PIN_BISECT": {
@@ -2428,7 +2428,7 @@
    "reads": [
     "src/core/verify.cpp:1437",
     "src/prefill/prefill.cpp:3649",
-    "src/prefill/prefill.cpp:7672"
+    "src/prefill/prefill.cpp:7697"
    ]
   },
   "PLE_BATCH_BUFFERED": {
@@ -2546,14 +2546,14 @@
   },
   "PREFILL_DUMP_R": {
    "reads": [
-    "src/prefill/prefill.cpp:6961",
-    "src/prefill/prefill.cpp:8413"
+    "src/prefill/prefill.cpp:6986",
+    "src/prefill/prefill.cpp:8438"
    ]
   },
   "PREFILL_DUMP_R_ALL": {
    "reads": [
-    "src/prefill/prefill.cpp:6974",
-    "src/prefill/prefill.cpp:7276"
+    "src/prefill/prefill.cpp:6999",
+    "src/prefill/prefill.cpp:7301"
    ]
   },
   "PREFILL_EQUAL": {
@@ -2569,13 +2569,13 @@
   "PREFILL_FUSED": {
    "reads": [
     "src/prefill/plain_prompt.cpp:1433",
-    "src/prefill/prefill.cpp:5503"
+    "src/prefill/prefill.cpp:5528"
    ]
   },
   "PREFILL_GROUP_GATHER": {
    "reads": [
     "src/prefill/prefill.cpp:1775",
-    "src/prefill/prefill.cpp:6142"
+    "src/prefill/prefill.cpp:6167"
    ]
   },
   "PREFILL_HC_IN_REGION": {
@@ -2602,7 +2602,7 @@
   "PREFILL_LAYER_MAJOR": {
    "reads": [
     "src/prefill/plain_prompt.cpp:135",
-    "src/prefill/prefill.cpp:7149",
+    "src/prefill/prefill.cpp:7174",
     "src/program/generate.cpp:10169",
     "src/program/generate.cpp:18799"
    ]
@@ -2615,25 +2615,25 @@
   "PREFILL_LM_EVEN": {
    "reads": [
     "src/prefill/plain_prompt.cpp:171",
-    "src/prefill/prefill.cpp:7158"
+    "src/prefill/prefill.cpp:7183"
    ]
   },
   "PREFILL_LM_MARGIN_MIB": {
    "reads": [
     "src/prefill/plain_prompt.cpp:163",
-    "src/prefill/prefill.cpp:7179"
+    "src/prefill/prefill.cpp:7204"
    ]
   },
   "PREFILL_LM_R": {
    "reads": [
     "src/prefill/plain_prompt.cpp:154",
-    "src/prefill/prefill.cpp:7170"
+    "src/prefill/prefill.cpp:7195"
    ]
   },
   "PREFILL_LM_TOKENS": {
    "reads": [
     "src/prefill/plain_prompt.cpp:146",
-    "src/prefill/prefill.cpp:7163"
+    "src/prefill/prefill.cpp:7188"
    ]
   },
   "PREFILL_MMQ": {
@@ -2793,18 +2793,18 @@
   },
   "QSA_DUMP": {
    "reads": [
-    "src/prefill/prefill.cpp:4847"
+    "src/prefill/prefill.cpp:4872"
    ]
   },
   "QSA_DUMP_LAST": {
    "reads": [
-    "src/prefill/prefill.cpp:4848",
-    "src/prefill/prefill.cpp:4849"
+    "src/prefill/prefill.cpp:4873",
+    "src/prefill/prefill.cpp:4874"
    ]
   },
   "QSA_EAGER": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1779"
+    "src/kernels/xe/qsa_select.cpp:1862"
    ]
   },
   "QSA_GQA_PL": {
@@ -2826,8 +2826,7 @@
   },
   "QSA_L2_TILE": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3440",
-    "src/kernels/xe/qsa_select.cpp:3522"
+    "src/kernels/xe/qsa_select.cpp:3895"
    ]
   },
   "QSA_MERGE_FUSE": {
@@ -2876,14 +2875,14 @@
   },
   "QSA_SELECT_FAST": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3437",
-    "src/kernels/xe/qsa_select.cpp:3519",
-    "src/kernels/xe/qsa_select.cpp:3606"
+    "src/kernels/xe/qsa_select.cpp:3919",
+    "src/kernels/xe/qsa_select.cpp:4051",
+    "src/kernels/xe/qsa_select.cpp:4138"
    ]
   },
   "QSA_SEL_PROFILE": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3441"
+    "src/kernels/xe/qsa_select.cpp:3922"
    ]
   },
   "QSA_SKIP_IDENTITY": {
@@ -3105,18 +3104,22 @@
   },
   "SELECT_BF16": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3092"
+    "src/kernels/xe/qsa_select.cpp:3536",
+    "src/kernels/xe/qsa_select.cpp:3896",
+    "src/kernels/xe/qsa_select.cpp:3923"
    ]
   },
   "SELECT_SIMT": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3154",
-    "src/kernels/xe/qsa_select.cpp:3173"
+    "src/kernels/xe/qsa_select.cpp:3611",
+    "src/kernels/xe/qsa_select.cpp:3631",
+    "src/kernels/xe/qsa_select.cpp:3898",
+    "src/kernels/xe/qsa_select.cpp:3925"
    ]
   },
   "SELECT_WMMA": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3176"
+    "src/kernels/xe/qsa_select.cpp:3634"
    ]
   },
   "SELF_MMAP_RECLAIM_CREDIT": {
@@ -3126,7 +3129,7 @@
   },
   "SEL_OVERLAP": {
    "reads": [
-    "src/prefill/prefill.cpp:4779"
+    "src/prefill/prefill.cpp:4804"
    ]
   },
   "SENSENOVA_QSA_DENSE": {
@@ -3422,7 +3425,7 @@
   },
   "STATE_HASH_GDN": {
    "reads": [
-    "src/prefill/prefill.cpp:7107",
+    "src/prefill/prefill.cpp:7132",
     "src/program/generate.cpp:18295"
    ]
   },
@@ -3481,31 +3484,31 @@
   },
   "TOPK_MULTI": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3329",
-    "src/kernels/xe/qsa_select.cpp:3585"
+    "src/kernels/xe/qsa_select.cpp:3788",
+    "src/kernels/xe/qsa_select.cpp:4117"
    ]
   },
   "TOPK_OLD": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3323",
-    "src/kernels/xe/qsa_select.cpp:3439",
-    "src/kernels/xe/qsa_select.cpp:3521",
-    "src/kernels/xe/qsa_select.cpp:3587",
-    "src/kernels/xe/qsa_select.cpp:3608"
+    "src/kernels/xe/qsa_select.cpp:3782",
+    "src/kernels/xe/qsa_select.cpp:3921",
+    "src/kernels/xe/qsa_select.cpp:4053",
+    "src/kernels/xe/qsa_select.cpp:4119",
+    "src/kernels/xe/qsa_select.cpp:4140"
    ]
   },
   "TOPK_SAMPLE": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3324",
-    "src/kernels/xe/qsa_select.cpp:3438",
-    "src/kernels/xe/qsa_select.cpp:3520",
-    "src/kernels/xe/qsa_select.cpp:3586",
-    "src/kernels/xe/qsa_select.cpp:3607"
+    "src/kernels/xe/qsa_select.cpp:3783",
+    "src/kernels/xe/qsa_select.cpp:3920",
+    "src/kernels/xe/qsa_select.cpp:4052",
+    "src/kernels/xe/qsa_select.cpp:4118",
+    "src/kernels/xe/qsa_select.cpp:4139"
    ]
   },
   "TOPK_SPLIT": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:3326"
+    "src/kernels/xe/qsa_select.cpp:3785"
    ]
   },
   "TOP_PROB_SPLIT": {

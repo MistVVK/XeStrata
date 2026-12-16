@@ -4756,9 +4756,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 std::min<int64_t>((pos0 + n) / 4 + 1, m.max_blocks), m.cs)
                                : nullptr;
                     const float* score_pooled = use_tw ? tw_pooled : st.idx_pooled;
+                    const size_t sel_cap_bytes = (size_t) m.sel_batch * (size_t) m.max_blocks * sizeof(float);
                     int64_t pooled_bf_ready = 0;
-                    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-                        const int64_t nb = std::min(m.sel_batch, T - t0);
+                    for (int64_t t0 = 0; t0 < T; ) {
+                        int64_t nb = std::min(m.sel_batch, T - t0);
+                        if (!(use_tw && score_pooled == nullptr) && m.max_blocks > 0 && T - t0 > m.sel_batch) {
+                            const int64_t a0 = std::min<int64_t>(
+                                (int64_t) m.steps_host[(size_t) (t0 * strata::kernels::kStepCount +
+                                                                 strata::kernels::kStepNBid)] + 1,
+                                m.max_blocks);
+                            const int64_t ld_est = std::min<int64_t>(m.max_blocks, ((a0 + 512 + 63) / 64) * 64);
+                            const int64_t fit_q =
+                                ld_est > 0 ? ((int64_t) (sel_cap_bytes / ((size_t) ld_est * sizeof(uint16_t))) &
+                                              ~int64_t{31})
+                                           : m.sel_batch;
+                            const int64_t want =
+                                std::min<int64_t>({T - t0, int64_t{2048}, std::max<int64_t>(m.sel_batch, fit_q)});
+                            const int64_t a_hi = std::min<int64_t>(
+                                (int64_t) m.steps_host[(size_t) ((t0 + want - 1) * strata::kernels::kStepCount +
+                                                                 strata::kernels::kStepNBid)] + 1,
+                                m.max_blocks);
+                            const int64_t ld_hi = std::min<int64_t>(m.max_blocks, ((a_hi + 63) / 64) * 64);
+                            const int64_t exact_fit =
+                                ld_hi > 0 ? ((int64_t) (sel_cap_bytes / ((size_t) ld_hi * sizeof(uint16_t))) &
+                                             ~int64_t{31})
+                                          : m.sel_batch;
+                            nb = std::min<int64_t>(want, std::max<int64_t>(m.sel_batch, exact_fit));
+                        }
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
@@ -4769,7 +4793,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else {
                             strata::kernels::qsa_select_prefill(score_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                                 m.max_blocks, active, m.cap, s, m.sel_scores,
-                                                                m.sel_ids + t0 * m.cap, m.cs, pooled_bf_ready);
+                                                                m.sel_ids + t0 * m.cap, m.cs, pooled_bf_ready,
+                                                                sel_cap_bytes);
                             pooled_bf_ready = active;
                         }
                         t0 += nb;
@@ -8835,9 +8860,33 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                                     std::min<int64_t>((pos0 + n) / 4 + 1, m.max_blocks), cs)
                                    : nullptr;
                         const float* score_pooled = use_tw ? tw_pooled : st.idx_pooled;
+                        const size_t sel_cap_bytes = (size_t) m.sel_batch * (size_t) m.max_blocks * sizeof(float);
                         int64_t pooled_bf_ready = 0;
-                        for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
-                            const int64_t nb = std::min(m.sel_batch, T - q0);
+                        for (int64_t q0 = 0; q0 < T; ) {
+                            int64_t nb = std::min(m.sel_batch, T - q0);
+                            if (!(use_tw && score_pooled == nullptr) && m.max_blocks > 0 && T - q0 > m.sel_batch) {
+                                const int64_t a0 = std::min<int64_t>(
+                                    (int64_t) steps_h[(size_t) (q0 * strata::kernels::kStepCount +
+                                                                strata::kernels::kStepNBid)] + 1,
+                                    m.max_blocks);
+                                const int64_t ld_est = std::min<int64_t>(m.max_blocks, ((a0 + 512 + 63) / 64) * 64);
+                                const int64_t fit_q =
+                                    ld_est > 0 ? ((int64_t) (sel_cap_bytes / ((size_t) ld_est * sizeof(uint16_t))) &
+                                                  ~int64_t{31})
+                                               : m.sel_batch;
+                                const int64_t want =
+                                    std::min<int64_t>({T - q0, int64_t{2048}, std::max<int64_t>(m.sel_batch, fit_q)});
+                                const int64_t a_hi = std::min<int64_t>(
+                                    (int64_t) steps_h[(size_t) ((q0 + want - 1) * strata::kernels::kStepCount +
+                                                                strata::kernels::kStepNBid)] + 1,
+                                    m.max_blocks);
+                                const int64_t ld_hi = std::min<int64_t>(m.max_blocks, ((a_hi + 63) / 64) * 64);
+                                const int64_t exact_fit =
+                                    ld_hi > 0 ? ((int64_t) (sel_cap_bytes / ((size_t) ld_hi * sizeof(uint16_t))) &
+                                                 ~int64_t{31})
+                                              : m.sel_batch;
+                                nb = std::min<int64_t>(want, std::max<int64_t>(m.sel_batch, exact_fit));
+                            }
                             const int32_t* steps0 = steps_d + q0 * strata::kernels::kStepCount;
                             const int64_t active = (int64_t) steps_h[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                strata::kernels::kStepNBid)] + 1;
@@ -8847,7 +8896,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             } else {
                                 strata::kernels::qsa_select_prefill(score_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
                                                                     m.max_blocks, active, m.cap, s, m.sel_scores,
-                                                                    m.sel_ids + q0 * m.cap, cs, pooled_bf_ready);
+                                                                    m.sel_ids + q0 * m.cap, cs, pooled_bf_ready,
+                                                                    sel_cap_bytes);
                                 pooled_bf_ready = active;
                             }
                             q0 += nb;
