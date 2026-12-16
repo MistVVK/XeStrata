@@ -1,5 +1,9 @@
+# SPDX-FileCopyrightText: 2026 kusuriya-labs
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-# SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+#
+# Streaming 300 ms max inter-token gap tracking (STALL_GAP_MS) derived from kusuriya-labs/shelf
+# (0a70273cc1c2a86bfe54079f9fde51d755da6916, docs/perf/engine-compare-qwen38-27b-r9700.md, MIT).
 """The speed measurements of the upstream merges (.claude/skills/upstream-sync/scripts) and of setup's --bench, in one
 place: what is measured and how the runs are made, alternated and read.
 
@@ -43,6 +47,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 WIN = os.name == "nt"
+STALL_GAP_MS = 300.0
 
 # ---- Windows: the tree a run starts ends through a job object (upstream 8431dde5d, #4260)
 # Windows has no process group to signal: the run's tree used to be ended with `taskkill /T`, which Windows refused
@@ -321,7 +326,8 @@ def model_args(pack: str, native: str | None, ple: str | None, extra: list[str])
 
 # what both engines take from a model config besides its files: what setup or the calibration measured on the
 # machine (its RAM budget, its share of PCIe), as the merges' EXTRA
-CARRY = ("--vram-reserve-mib", "--resident-budget-gib", "--pcie-frac", "--pool-workers", "--adapt-every",
+CARRY = ("--vram-reserve-mib", "--vram-reserve-gib", "--vram-reserve-later-mib", "--vram-reserve-later-gib",
+         "--resident-budget-gib", "--pcie-frac", "--pool-workers", "--adapt-every",
          "--adapt-swaps", "--adapt-decay")
 
 
@@ -580,8 +586,19 @@ def run_serve(e: Engine, args: list[str], ids: dict, tier: str, mode: str, rnd: 
             stdin.write(f"GEN {MAX_NEW} {sampling(mode, rnd)}{','.join(map(str, prompt))}\n")
             stdin.flush()
             gen = []
+            prev_t: float | None = None
+            max_gap_ms = 0.0
+            stall_300ms = 0
             while (x := line()) is not None:
                 if x.startswith("T "):
+                    now = time.monotonic()
+                    if prev_t is not None:
+                        gap_ms = (now - prev_t) * 1000.0
+                        if gap_ms > max_gap_ms:
+                            max_gap_ms = gap_ms
+                        if gap_ms >= STALL_GAP_MS:
+                            stall_300ms += 1
+                    prev_t = now
                     gen.append(int(x.split()[1]))
                 elif x.startswith(("DONE ", "ERR")):
                     break
@@ -592,7 +609,8 @@ def run_serve(e: Engine, args: list[str], ids: dict, tier: str, mode: str, rnd: 
             # DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <accepted> <offered> <reused> ... [read]
             done = {"generated": int(d[1]), "prompt": int(d[2]), "prompt_ms": float(d[3]), "decode_ms": float(d[4]),
                     "finish": d[5], "accepted": int(d[6]), "offered": int(d[7]), "reused": int(d[8]),
-                    "read": int(d[14]) if len(d) > 14 else int(d[2]) - int(d[8])}
+                    "read": int(d[14]) if len(d) > 14 else int(d[2]) - int(d[8]),
+                    "max_gap_ms": round(max_gap_ms, 2), "stall_300ms": stall_300ms}
             turns.append(done)
             if turn == 0 and slow > 0:
                 if done["read"] / max(done["prompt_ms"], 1e-3) * 1e3 <= slow:
@@ -644,7 +662,7 @@ def usage_post(port: int, body: dict, timeout: float = 1200, temperature: float 
                                                   **usage_sampling(temperature),
                                                   **body}).encode(),
                                  headers={"Content-Type": "application/json"})
-    t0, first, text, timings = time.monotonic(), None, "", None
+    t0, first, prev_t, max_gap_ms, stall_300ms, text, timings = time.monotonic(), None, None, 0.0, 0, "", None
     calls: dict[int, dict] = {}
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
@@ -653,10 +671,11 @@ def usage_post(port: int, body: dict, timeout: float = 1200, temperature: float 
                 continue
             x = json.loads(line[6:])
             timings = x.get("timings") or timings
+            has_delta = False
             for c in x.get("choices") or []:
                 d = c.get("delta") or {}
-                if first is None and (d.get("content") or d.get("reasoning_content") or d.get("tool_calls")):
-                    first = time.monotonic() - t0
+                if d.get("content") or d.get("reasoning_content") or d.get("tool_calls"):
+                    has_delta = True
                 text += d.get("content") or ""
                 for tc in d.get("tool_calls") or []:
                     k = calls.setdefault(tc.get("index", 0), {"id": tc.get("id"), "type": "function",
@@ -664,10 +683,24 @@ def usage_post(port: int, body: dict, timeout: float = 1200, temperature: float 
                     k["id"] = tc.get("id") or k["id"]
                     k["function"]["name"] += (tc.get("function") or {}).get("name") or ""
                     k["function"]["arguments"] += (tc.get("function") or {}).get("arguments") or ""
+            if has_delta:
+                now = time.monotonic()
+                if first is None:
+                    first = now - t0
+                if prev_t is not None:
+                    gap_ms = (now - prev_t) * 1000.0
+                    if gap_ms > max_gap_ms:
+                        max_gap_ms = gap_ms
+                    if gap_ms >= STALL_GAP_MS:
+                        stall_300ms += 1
+                prev_t = now
     msg: dict = {"role": "assistant", "content": text}
     if calls:
         msg["tool_calls"] = [calls[i] for i in sorted(calls)]
-    return msg, first, timings
+    timings_out = dict(timings) if timings is not None else {}
+    timings_out["max_gap_ms"] = round(max_gap_ms, 2)
+    timings_out["stall_300ms"] = stall_300ms
+    return msg, first, timings_out
 
 
 def usage_turns(port: int, seed: int, agent_files: list[str], temperature: float = TEMPERATURE,
@@ -743,7 +776,8 @@ def run_usage(e: Engine, cfg: dict, seed: int, agent_files: list[str], stem: Pat
             time.sleep(2)
         for name, i, ttft, tm in usage_turns(port, seed, agent_files, temperature, convs):
             turns.append({"conv": name, "turn": i, "ttft_s": ttft, **{k: (tm or {}).get(k) for k in (
-                "prompt_n", "cache_n", "prompt_ms", "predicted_n", "predicted_ms", "draft_n", "draft_n_accepted")}})
+                "prompt_n", "cache_n", "prompt_ms", "predicted_n", "predicted_ms", "draft_n", "draft_n_accepted",
+                "max_gap_ms", "stall_300ms")}})
             t = turns[-1]
             if warmup:                         # the JIT and the first loads: one answer is enough
                 break
@@ -752,7 +786,8 @@ def run_usage(e: Engine, cfg: dict, seed: int, agent_files: list[str], stem: Pat
                 why = "stopped: output"
                 break
             print(f"{label} {name} {i}: ttft {ttft or 0:.2f} s, read {t['prompt_n']} in {t['prompt_ms']} ms, out "
-                  f"{t['predicted_n']} in {t['predicted_ms']} ms", flush=True)
+                  f"{t['predicted_n']} in {t['predicted_ms']} ms, max_gap {t['max_gap_ms'] or 0:.1f} ms "
+                  f"(stalls>={STALL_GAP_MS:.0f}ms: {t['stall_300ms'] or 0})", flush=True)
     except (OSError, RuntimeError, ValueError) as err:
         why = str(err)
     finally:
@@ -1162,6 +1197,8 @@ def collect(out: Path, names: dict[str, str], say: Callable = print) -> None:
         t = r["turns"]
         whole = len(t) > 1 and not r["why"]
         rate = lambda n, ms: n / ms * 1e3 if ms > 0 else None   # noqa: E731
+        gaps = [x["max_gap_ms"] for x in t if x.get("max_gap_ms") is not None]
+        stalls = [x["stall_300ms"] for x in t if x.get("stall_300ms") is not None]
         serve.append({
             "gpu": r["gpu"], "arm": r["arm"], "engine": names.get(r["arm"], r["arm"]), "tier": r["tier"],
             "mode": r["mode"], "round": r["round"],
@@ -1171,6 +1208,8 @@ def collect(out: Path, names: dict[str, str], say: Callable = print) -> None:
             "cont_ms": statistics.median(x["prompt_ms"] for x in t[1:]) if whole else None,
             "decode_tok_s": rate(sum(x["generated"] for x in t), sum(x["decode_ms"] for x in t)) if whole else None,
             "spec_accept": (sum(x["accepted"] for x in t) / max(sum(x["offered"] for x in t), 1)) if whole else None,
+            "max_gap_ms": max(gaps) if (whole and gaps) else None,
+            "stall_300ms": sum(stalls) if (whole and stalls) else None,
             "stopped": (r["why"] or "").removeprefix("stopped: ") if (r["why"] or "").startswith("stopped") else None,
         })
     if serve:
@@ -1178,9 +1217,12 @@ def collect(out: Path, names: dict[str, str], say: Callable = print) -> None:
         tiers = [t for t in COLLECT_TIERS if any(r["tier"] == t for r in serve)]
         for gpu in sorted({r["gpu"] for r in serve}):
             for mode in sorted({r["mode"] for r in serve}):
-                for key, title, fmt in (("prefill_tok_s", "Prefill (tokens/s)", "{:,.0f}"),
-                                        ("cont_ms", "Follow-ups (ms)", "{:,.0f}"),
-                                        ("decode_tok_s", "Decode (tokens/s)", "{:.1f}")):
+                serve_cols = [("prefill_tok_s", "Prefill (tokens/s)", "{:,.0f}"),
+                              ("cont_ms", "Follow-ups (ms)", "{:,.0f}"),
+                              ("decode_tok_s", "Decode (tokens/s)", "{:.1f}")]
+                if any(r.get("max_gap_ms") is not None for r in serve if (r["gpu"], r["mode"]) == (gpu, mode)):
+                    serve_cols.append(("max_gap_ms", "Max gap (ms)", "{:.1f}"))
+                for key, title, fmt in serve_cols:
                     say(f"\n### {gpu} serve {mode}: {title}\n\n| Engine | " + " | ".join(t.upper() for t in tiers)
                         + " |")
                     say("| --- |" + " ---: |" * len(tiers))
@@ -1246,17 +1288,21 @@ def collect(out: Path, names: dict[str, str], say: Callable = print) -> None:
             if not ct:
                 continue
             tot = lambda k: sum(x[k] or 0 for x in ct)   # noqa: E731
+            u_gaps = [x["max_gap_ms"] for x in ct if x.get("max_gap_ms") is not None]
+            u_stalls = [x["stall_300ms"] for x in ct if x.get("stall_300ms") is not None]
             usage.append({
                 "gpu": r["gpu"], "arm": r["arm"], "engine": names.get(r["arm"], r["arm"]), "conv": conv,
                 "round": r["round"], "turns": len(ct), "context": r["context"],
                 "ttft_s": statistics.median([x["ttft_s"] for x in ct if x["ttft_s"] is not None] or [0]) or None,
                 "prefill_tok_s": tot("prompt_n") / tot("prompt_ms") * 1e3 if tot("prompt_ms") else None,
                 "decode_tok_s": tot("predicted_n") / tot("predicted_ms") * 1e3 if tot("predicted_ms") else None,
+                "max_gap_ms": max(u_gaps) if u_gaps else None,
+                "stall_300ms": sum(u_stalls) if u_stalls else None,
                 "read": tot("prompt_n"), "reused": tot("cache_n"), "generated": tot("predicted_n"),
                 "stopped": (r["why"] or "").removeprefix("stopped: ") or None,
             })
             if r["why"]:                          # stopped as too slow: its one answer is no conversation's speed
-                usage[-1].update(ttft_s=None, prefill_tok_s=None, decode_tok_s=None)
+                usage[-1].update(ttft_s=None, prefill_tok_s=None, decode_tok_s=None, max_gap_ms=None, stall_300ms=None)
     if usage:
         (out / "matrix-usage.json").write_text(json.dumps(usage, indent=1) + "\n")
         convs = list(dict.fromkeys(r["conv"] for r in usage))
@@ -1271,6 +1317,24 @@ def collect(out: Path, names: dict[str, str], say: Callable = print) -> None:
                         v = [r[key] for r in usage if (r["gpu"], r["engine"], r["conv"]) == (gpu, name, c) and r[key]]
                         cells.append(fmt.format(statistics.median(v)) if v else "-")
                 say(f"| {name} | " + " | ".join(cells) + " |")
+            if any(r.get("max_gap_ms") is not None for r in usage if r["gpu"] == gpu):
+                say(f"\n#### {gpu} streaming stall gate (< {STALL_GAP_MS:.0f} ms inter-token gap)\n\n| Engine | " +
+                    " | ".join(f"{c} {m}" for c in convs for m in ("max gap (ms)", ">=300ms stalls")) + " | Gate |")
+                say("| --- |" + " ---: |" * (2 * len(convs)) + " --- |")
+                for name in names.values():
+                    cells, total_stalls, has_any = [], 0, False
+                    for c in convs:
+                        g_v = [r["max_gap_ms"] for r in usage if (r["gpu"], r["engine"], r["conv"]) == (gpu, name, c)
+                               and r.get("max_gap_ms") is not None]
+                        s_v = [r["stall_300ms"] for r in usage if (r["gpu"], r["engine"], r["conv"]) == (gpu, name, c)
+                               and r.get("stall_300ms") is not None]
+                        if g_v:
+                            has_any = True
+                        total_stalls += sum(s_v)
+                        cells.append(f"{max(g_v):.1f}" if g_v else "-")
+                        cells.append(str(sum(s_v)) if s_v else "-")
+                    gate = ("PASS" if total_stalls == 0 else f"FAIL ({total_stalls})") if has_any else "-"
+                    say(f"| {name} | " + " | ".join(cells) + f" | {gate} |")
 
 
 def main(argv: list[str]) -> int:
