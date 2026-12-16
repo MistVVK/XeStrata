@@ -1208,6 +1208,166 @@ struct IqrGemvMadKernel {
     }
 };
 
+// Fused GatedHadQuantV2 (M=1, SiLU, fwht_block=128) + TrellisMad GEMM: computes FWHT128+INT8 per k-block inside each
+// sub-group, transposes strided lanes into contiguous bytes via per-wave SLM, and runs the 1-vlane TrellisMad dot.
+template<int B, int SC, int KW, int SG, bool M24>
+struct IqrGemvMadFromGatedV2Kernel {
+    static constexpr int kWg = KW * SG;
+    static constexpr int kVlanesPerLane = 32 / SG;
+    static constexpr int kNv = kBlockK / SG;
+    using LocalRed = std::conditional_t<(KW > 1), sycl::local_accessor<float, 1>, EmptyGemvPair>;
+    DevCtx c;
+    const float* gate;
+    const float* up;
+    const float* smooth_inv;
+    const uint8_t* sign_u8;
+    float* y;
+    int64_t ldy;
+    float inv_sqrt_128;
+    sycl::local_accessor<uint32_t, 1> s_xq;
+    LocalRed s_red;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            constexpr float kInv127 = 1.0f / 127.0f;
+            const auto sg = it.get_sub_group();
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int wave = static_cast<int>(sg.get_group_linear_id());
+            const uint32_t rt = static_cast<uint32_t>(it.get_group(0));
+            const uint32_t row0 = rt * 16u;
+            const uint32_t st_mask = (1u << c.state_bits) - 1u;
+            const uint32_t a24 = c.mad_a24;
+            const uint32_t mb = c.mad_b;
+            uint32_t* wave_u32 =
+                s_xq.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(wave) * 32u;
+            int8_t* wave_i8 = reinterpret_cast<int8_t*>(wave_u32);
+            (void) ldy;
+
+            float acc[16];
+#pragma unroll
+            for (int q = 0; q < 16; ++q) acc[q] = 0.0f;
+
+            for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+                const int bbase = static_cast<int>(kb * kBlockK);
+                float v[kNv];
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    const int col = bbase + j * SG + lane;
+                    const float gv = gate[col];
+                    const float uv = up[col];
+                    float val = gv / (1.0f + sycl::exp(-gv)) * uv;
+                    if (smooth_inv != nullptr) val = val * smooth_inv[col];
+                    if (sign_u8 != nullptr) {
+                        const bool neg = ((sign_u8[col >> 3] >> (col & 7)) & 1u) != 0u;
+                        if (neg) val = -val;
+                    }
+                    v[j] = val;
+                }
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    const float val = v[j] * inv_sqrt_128;
+                    v[j] = val;
+                    amax = sycl::fmax(amax, sycl::fabs(val));
+                }
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                const float sx = amax * kInv127;
+                const float inv = (sx == 0.0f) ? 0.0f : (1.0f / sx);
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    wave_i8[j * SG + lane] = (sx == 0.0f) ? int8_t{0} : dev_quant_i8(v[j] * inv);
+                }
+                sycl::group_barrier(sg);
+
+                const float cf_val =
+                    (SC == static_cast<int>(ScaleKind::RowF32)) ? eval_fold_scale<SC>(c, row0, kb) : 1.0f;
+                const float sc_uniform = cf_val * sx;
+                const float ws_lane =
+                    (SC == static_cast<int>(ScaleKind::RowF32))
+                        ? sc_uniform
+                        : (eval_fold_scale<SC>(c, row0 + static_cast<uint32_t>(lane & 15), kb) * sx);
+
+                int d_acc[16];
+#pragma unroll
+                for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                    const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                    const auto cur_vl = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb, vlane, true);
+                    const uint32_t xv = wave_u32[vlane];
+                    const int xsum = xe::dp4a(static_cast<int>(xv), 0x7E7E7E7E, 0);
+#pragma unroll
+                    for (int r = 0; r < 16; ++r) d_acc[r] = (vl == 0) ? -xsum : (d_acc[r] - xsum);
+                    auto run_col = [&](auto e_tag) {
+                        constexpr int E = decltype(e_tag)::value;
+                        uint32_t cw_e[RawUnit<B, true>::NW];
+                        uint32_t mw_e[RawUnit<B, true>::NW];
+                        build_trellis_col_and_mids_1<B, E>(cur_vl, cw_e, mw_e);
+                        const int xr = static_cast<int>(splat_byte(xv, static_cast<uint32_t>(E)));
+#pragma unroll
+                        for (int q = 0; q < 16; ++q) {
+                            const int r_loc = 15 - q;
+                            const uint32_t h =
+                                mad_hash_t<M24>(trellis_state_fast_1<B>(cw_e, mw_e, q, st_mask), a24, mb);
+                            d_acc[r_loc] = xe::dp4a(static_cast<int>(h), xr, d_acc[r_loc]);
+                        }
+                    };
+                    run_col(std::integral_constant<int, 0>{});
+                    run_col(std::integral_constant<int, 1>{});
+                    run_col(std::integral_constant<int, 2>{});
+                    run_col(std::integral_constant<int, 3>{});
+                }
+#pragma unroll
+                for (int r_loc = 0; r_loc < 16; ++r_loc) {
+                    const float scale_q =
+                        (SC == static_cast<int>(ScaleKind::RowF32))
+                            ? sc_uniform
+                            : sycl::select_from_group(sg, ws_lane, static_cast<uint32_t>(r_loc));
+                    acc[r_loc] = sycl::fma(static_cast<float>(d_acc[r_loc]), scale_q, acc[r_loc]);
+                }
+            }
+
+            const float rv = reduce16_rows<SG>(sg, lane, acc);
+            if constexpr (KW == 1) {
+                (void) tid;
+                if constexpr (SG == 32) {
+                    if ((lane & 1) == 0) {
+                        const int r_loc = lane >> 1;
+                        y[row0 + static_cast<uint32_t>(r_loc)] =
+                            rv * eval_row_scale<SC>(c, row0 + static_cast<uint32_t>(r_loc));
+                    }
+                } else {
+                    const int r_loc = lane;
+                    y[row0 + static_cast<uint32_t>(r_loc)] =
+                        rv * eval_row_scale<SC>(c, row0 + static_cast<uint32_t>(r_loc));
+                }
+            } else {
+                if constexpr (SG == 32) {
+                    if ((lane & 1) == 0) {
+                        const int r_loc = lane >> 1;
+                        s_red[static_cast<size_t>(wave) * 16u + static_cast<size_t>(r_loc)] = rv;
+                    }
+                } else {
+                    s_red[static_cast<size_t>(wave) * 16u + static_cast<size_t>(lane)] = rv;
+                }
+                sycl::group_barrier(it.get_group());
+                if (tid < 16) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < KW; ++w) {
+                        sum += s_red[static_cast<size_t>(w) * 16u + static_cast<size_t>(tid)];
+                    }
+                    const uint32_t r = row0 + static_cast<uint32_t>(tid);
+                    y[r] = sum * eval_row_scale<SC>(c, r);
+                }
+            }
+        }
+    }
+};
+
 // ============================================================================
 // 4. Split-K DP4a GEMV for TrellisLut / ScalarTable / Zero
 // ============================================================================
@@ -2270,68 +2430,119 @@ inline void vhead_dp4a_class(const sycl::nd_item<1>& it, const VheadArg& h, cons
 #pragma unroll
         for (int q = 0; q < 16; ++q) acc[q] = 0.0f;
 
-        RawUnit<B, true> cur[kVlanesPerLane];
-        RawUnit<B, true> nxt[kVlanesPerLane];
-#pragma unroll
-        for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-            const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-            cur[vl] = fetch_unit<B, true>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt, static_cast<uint32_t>(wave), vlane,
-                                          static_cast<uint32_t>(wave) < cl.c.nkb);
-        }
-
-        for (uint32_t kb = static_cast<uint32_t>(wave); kb < cl.c.nkb; kb += static_cast<uint32_t>(KW)) {
-            if (kb + static_cast<uint32_t>(KW) < cl.c.nkb) {
-#pragma unroll
-                for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                    const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                    nxt[vl] = fetch_unit<B, true>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt,
-                                                  kb + static_cast<uint32_t>(KW), vlane, true);
-                }
-            }
-            const float cf = eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(cl.c, row0, kb);
-            const float as = xs[static_cast<size_t>(m) * static_cast<size_t>(h.nkb) + static_cast<size_t>(kb)];
-            const float s_comb = cf * as;
-
-#pragma unroll
-            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
-                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
-                uint32_t cw[4][RawUnit<B, true>::NW];
-                uint32_t mw[4][RawUnit<B, true>::NW];
-                build_trellis_columns<B>(cur[vl], cw);
-                build_trellis_mids<B>(cw, mw);
-
-                const size_t xoff = static_cast<size_t>(m) * static_cast<size_t>(h.K) +
-                                    static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
-                const uint32_t xhv = *reinterpret_cast<const uint32_t*>(xh + xoff);
-                const uint32_t xlv = *reinterpret_cast<const uint32_t*>(xl + xoff);
-                const int xh_sum = xe::dp4a(static_cast<int>(xhv), 0x7E7E7E7E, 0);
-                const int xl_sum = xe::dp4a(static_cast<int>(xlv), 0x7E7E7E7E, 0);
-                uint32_t xh_rep[4], xl_rep[4];
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    xh_rep[e] = splat_byte(xhv, static_cast<uint32_t>(e));
-                    xl_rep[e] = splat_byte(xlv, static_cast<uint32_t>(e));
-                }
-
+        if constexpr (SG == 16) {
+            // Single-vlane column-at-a-time decode on Intel Xe2 (SG=16) eliminates cur[2]+nxt[2]+cw[4]+mw[4] 128-GRF spills.
+            for (uint32_t kb = static_cast<uint32_t>(wave); kb < cl.c.nkb; kb += static_cast<uint32_t>(KW)) {
+                const float cf = eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(cl.c, row0, kb);
+                const float as = xs[static_cast<size_t>(m) * static_cast<size_t>(h.nkb) + static_cast<size_t>(kb)];
+                const float s_comb = cf * as;
                 dispatch_mad24(a24, [&](auto mad24_tag) {
                     constexpr bool kM24 = decltype(mad24_tag)::value;
 #pragma unroll
-                    for (int q = 0; q < 16; ++q) {
-                        const int r_loc = 15 - q;
-                        int dhi = -xh_sum;
-                        int dlo = -xl_sum;
+                    for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                        const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                        const RawUnit<B, true> cur_vl =
+                            fetch_unit<B, true>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt, kb, vlane, true);
+                        const size_t xoff = static_cast<size_t>(m) * static_cast<size_t>(h.K) +
+                                            static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
+                        const uint32_t xhv = *reinterpret_cast<const uint32_t*>(xh + xoff);
+                        const uint32_t xlv = *reinterpret_cast<const uint32_t*>(xl + xoff);
+                        const int xsum = (xe::dp4a(static_cast<int>(xhv), 0x7E7E7E7E, 0) << 7) +
+                                         xe::dp4a(static_cast<int>(xlv), 0x7E7E7E7E, 0);
+                        int d_acc[16];
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            const uint32_t hv =
-                                mad_hash_t<kM24>(trellis_state_fast<B>(cw, mw, q, e, st_mask), a24, mb);
-                            dhi = xe::dp4a(static_cast<int>(hv), static_cast<int>(xh_rep[e]), dhi);
-                            dlo = xe::dp4a(static_cast<int>(hv), static_cast<int>(xl_rep[e]), dlo);
+                        for (int r = 0; r < 16; ++r) d_acc[r] = -xsum;
+                        auto run_col = [&](auto e_tag) {
+                            constexpr int E = decltype(e_tag)::value;
+                            uint32_t cw_e[RawUnit<B, true>::NW];
+                            uint32_t mw_e[RawUnit<B, true>::NW];
+                            build_trellis_col_and_mids_1<B, E>(cur_vl, cw_e, mw_e);
+                            const int xh_r = static_cast<int>(splat_byte(xhv, static_cast<uint32_t>(E)));
+                            const int xl_r = static_cast<int>(splat_byte(xlv, static_cast<uint32_t>(E)));
+#pragma unroll
+                            for (int q = 0; q < 16; ++q) {
+                                const int r_loc = 15 - q;
+                                const uint32_t hv =
+                                    mad_hash_t<kM24>(trellis_state_fast_1<B>(cw_e, mw_e, q, st_mask), a24, mb);
+                                const int dhi_e = xe::dp4a(static_cast<int>(hv), xh_r, 0);
+                                d_acc[r_loc] = xe::dp4a(static_cast<int>(hv), xl_r, d_acc[r_loc] + (dhi_e << 7));
+                            }
+                        };
+                        run_col(std::integral_constant<int, 0>{});
+                        run_col(std::integral_constant<int, 1>{});
+                        run_col(std::integral_constant<int, 2>{});
+                        run_col(std::integral_constant<int, 3>{});
+#pragma unroll
+                        for (int r_loc = 0; r_loc < 16; ++r_loc) {
+                            acc[r_loc] = sycl::fma(static_cast<float>(d_acc[r_loc]), s_comb, acc[r_loc]);
                         }
-                        const int d = (dhi << 7) + dlo;
-                        acc[r_loc] = sycl::fma(static_cast<float>(d), s_comb, acc[r_loc]);
                     }
                 });
-                cur[vl] = nxt[vl];
+            }
+        } else {
+            RawUnit<B, true> cur[kVlanesPerLane];
+            RawUnit<B, true> nxt[kVlanesPerLane];
+#pragma unroll
+            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                cur[vl] = fetch_unit<B, true>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt, static_cast<uint32_t>(wave),
+                                              vlane, static_cast<uint32_t>(wave) < cl.c.nkb);
+            }
+
+            for (uint32_t kb = static_cast<uint32_t>(wave); kb < cl.c.nkb; kb += static_cast<uint32_t>(KW)) {
+                if (kb + static_cast<uint32_t>(KW) < cl.c.nkb) {
+#pragma unroll
+                    for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                        const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                        nxt[vl] = fetch_unit<B, true>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt,
+                                                      kb + static_cast<uint32_t>(KW), vlane, true);
+                    }
+                }
+                const float cf = eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(cl.c, row0, kb);
+                const float as = xs[static_cast<size_t>(m) * static_cast<size_t>(h.nkb) + static_cast<size_t>(kb)];
+                const float s_comb = cf * as;
+
+#pragma unroll
+                for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                    const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                    uint32_t cw[4][RawUnit<B, true>::NW];
+                    uint32_t mw[4][RawUnit<B, true>::NW];
+                    build_trellis_columns<B>(cur[vl], cw);
+                    build_trellis_mids<B>(cw, mw);
+
+                    const size_t xoff = static_cast<size_t>(m) * static_cast<size_t>(h.K) +
+                                        static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
+                    const uint32_t xhv = *reinterpret_cast<const uint32_t*>(xh + xoff);
+                    const uint32_t xlv = *reinterpret_cast<const uint32_t*>(xl + xoff);
+                    const int xh_sum = xe::dp4a(static_cast<int>(xhv), 0x7E7E7E7E, 0);
+                    const int xl_sum = xe::dp4a(static_cast<int>(xlv), 0x7E7E7E7E, 0);
+                    uint32_t xh_rep[4], xl_rep[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        xh_rep[e] = splat_byte(xhv, static_cast<uint32_t>(e));
+                        xl_rep[e] = splat_byte(xlv, static_cast<uint32_t>(e));
+                    }
+
+                    dispatch_mad24(a24, [&](auto mad24_tag) {
+                        constexpr bool kM24 = decltype(mad24_tag)::value;
+#pragma unroll
+                        for (int q = 0; q < 16; ++q) {
+                            const int r_loc = 15 - q;
+                            int dhi = -xh_sum;
+                            int dlo = -xl_sum;
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                const uint32_t hv =
+                                    mad_hash_t<kM24>(trellis_state_fast<B>(cw, mw, q, e, st_mask), a24, mb);
+                                dhi = xe::dp4a(static_cast<int>(hv), static_cast<int>(xh_rep[e]), dhi);
+                                dlo = xe::dp4a(static_cast<int>(hv), static_cast<int>(xl_rep[e]), dlo);
+                            }
+                            const int d = (dhi << 7) + dlo;
+                            acc[r_loc] = sycl::fma(static_cast<float>(d), s_comb, acc[r_loc]);
+                        }
+                    });
+                    cur[vl] = nxt[vl];
+                }
             }
         }
 
@@ -3739,6 +3950,71 @@ void gated_had_quant_v2_i8(const float* gate_up, const float* up_opt, int M, int
                            const float* smooth_inv, const uint8_t* sign_u8, int8_t* q, float* s,
                            float* out_gated_opt, void* stream) {
     launch_gated_had_quant_v2(gate_up, up_opt, M, K, act, fwht_block, smooth_inv, sign_u8, q, s, out_gated_opt, stream);
+}
+
+bool gemm_from_gated_had_quant_v2(const WeightDev& w, const float* gate, const float* up, int M, ActMode act,
+                                   int fwht_block, const float* smooth_inv, const uint8_t* sign_u8, float* y,
+                                   int64_t ldy, void* stream) {
+    if (!gate || !up || !y || !w.codes || !w.scale) return false;
+    if (M != 1 || act != ActMode::SiLU || fwht_block != kBlockK) return false;
+    if (w.form.kind != Kind::TrellisMad || w.form.bits < 2 || w.form.bits > 7) return false;
+    if (w.form.scale != ScaleKind::Bf16Group128 && w.form.scale != ScaleKind::RowF32) return false;
+    if (w.rows <= 0 || w.cols <= 0 || (w.rows % 16) != 0 || (w.cols % kBlockK) != 0) return false;
+    const DevCtx c = make_dev_ctx(w);
+    auto& q = queue_for(stream);
+    const int sg = pick_gemv_sg(q.get_device());
+    if (sg != 16 && sg != 32) return false;
+    if (sg == 32 && (c.mad_a24 >> 24) != 0u) return false;
+
+    const float inv_sqrt_128 = 1.0f / std::sqrt(static_cast<float>(kBlockK));
+    const int64_t eff_ldy = ldy > 0 ? ldy : w.rows;
+    const size_t groups = static_cast<size_t>(c.N / 16u);
+    const int kw = (c.nkb >= 4u && (c.N / 16u) <= 128u) ? 4 : ((c.nkb >= 8u) ? 8 : ((c.nkb >= 4u) ? 4 : 1));
+
+    auto submit_k = [&](auto b_tag, auto sc_tag, auto kw_tag, auto sg_tag) -> sycl::event {
+        constexpr int kB = decltype(b_tag)::value;
+        constexpr int kSc = decltype(sc_tag)::value;
+        constexpr int kKw = decltype(kw_tag)::value;
+        constexpr int kSg = decltype(sg_tag)::value;
+        using K_t = IqrGemvMadFromGatedV2Kernel<kB, kSc, kKw, kSg, true>;
+        return q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> s_xq(sycl::range<1>(static_cast<size_t>(kKw) * 32u), h);
+            if constexpr (kKw > 1) {
+                sycl::local_accessor<float, 1> s_red(sycl::range<1>(static_cast<size_t>(kKw) * 16u), h);
+                h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                               K_t{c, gate, up, smooth_inv, sign_u8, y, eff_ldy, inv_sqrt_128, s_xq, s_red});
+            } else {
+                h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                               K_t{c, gate, up, smooth_inv, sign_u8, y, eff_ldy, inv_sqrt_128, s_xq, EmptyGemvPair{}});
+            }
+        });
+    };
+    auto pick_sg = [&](auto b_tag, auto sc_tag, auto kw_tag) -> sycl::event {
+        if (sg == 16) return submit_k(b_tag, sc_tag, kw_tag, std::integral_constant<int, 16>{});
+        return submit_k(b_tag, sc_tag, kw_tag, std::integral_constant<int, 32>{});
+    };
+    auto pick_kw = [&](auto b_tag, auto sc_tag) -> sycl::event {
+        if (kw == 8) return pick_sg(b_tag, sc_tag, std::integral_constant<int, 8>{});
+        if (kw == 4) return pick_sg(b_tag, sc_tag, std::integral_constant<int, 4>{});
+        return pick_sg(b_tag, sc_tag, std::integral_constant<int, 1>{});
+    };
+    auto pick_sc = [&](auto b_tag) -> sycl::event {
+        if (c.scale_kind == static_cast<uint32_t>(ScaleKind::RowF32)) {
+            return pick_kw(b_tag, std::integral_constant<int, static_cast<int>(ScaleKind::RowF32)>{});
+        }
+        return pick_kw(b_tag, std::integral_constant<int, static_cast<int>(ScaleKind::Bf16Group128)>{});
+    };
+    sycl::event ev;
+    switch (w.form.bits) {
+        case 2: ev = pick_sc(std::integral_constant<int, 2>{}); break;
+        case 3: ev = pick_sc(std::integral_constant<int, 3>{}); break;
+        case 4: ev = pick_sc(std::integral_constant<int, 4>{}); break;
+        case 5: ev = pick_sc(std::integral_constant<int, 5>{}); break;
+        case 6: ev = pick_sc(std::integral_constant<int, 6>{}); break;
+        default: ev = pick_sc(std::integral_constant<int, 7>{}); break;
+    }
+    finish_launch(stream, ev, "iqr_gemv_mad_from_gated_v2");
+    return true;
 }
 
 void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, void* stream, bool add,

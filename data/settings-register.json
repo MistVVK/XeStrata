@@ -453,7 +453,7 @@
    "reads": [
     "src/core/expert_source.cpp:5163",
     "src/core/verify.cpp:1290",
-    "src/kernels/xe/shared_expert.cpp:232"
+    "src/kernels/xe/shared_expert.cpp:236"
    ]
   },
   "DEEP_SLEEP_AUTO_WAKE": {
@@ -1330,7 +1330,7 @@
   },
   "IQR_GEMV_KW": {
    "reads": [
-    "src/kernels/xe/iqr.cpp:3228"
+    "src/kernels/xe/iqr.cpp:3439"
    ]
   },
   "IQR_XMX_SMALL_KW": {
@@ -1643,7 +1643,7 @@
     "src/core/plain_model.cpp:8610",
     "src/core/verify.cpp:430",
     "src/kernels/xe/shared_expert.cpp:137",
-    "src/kernels/xe/shared_expert.cpp:203"
+    "src/kernels/xe/shared_expert.cpp:207"
    ]
   },
   "LLKV_MIN_TOKENS": {
@@ -3718,7 +3718,7 @@
   "VERIFY_QDEDUP": {
    "reads": [
     "src/core/verify.cpp:2374",
-    "src/kernels/xe/shared_expert.cpp:219"
+    "src/kernels/xe/shared_expert.cpp:223"
    ]
   },
   "VERIFY_RESIDENT_GRAPH": {
