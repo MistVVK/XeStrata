@@ -2902,8 +2902,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         // the 65535-row sliced native kernel for short-prefill graph capture, M-RoPE, or no gamma.
                         auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* out,
                                              int64_t heads, const int32_t* pos) {
-                            const bool can_fused = !fp32_ref && !for_graph && mrope_ == nullptr && gamma != nullptr &&
-                                                   (HD == 128 || HD == 256) &&
+                            const bool can_fused = !fp32_ref && !for_graph &&
+                                                   (mrope_ == nullptr || mrope_non_identity_end_ == 0) &&
+                                                   gamma != nullptr && (HD == 128 || HD == 256) &&
                                                    (s.rope_dims == 64 || s.rope_dims == 128 || s.rope_dims == 256) &&
                                                    s.rope_dims <= HD && in_row >= HD;
                             if (can_fused) {
@@ -4410,8 +4411,9 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         if (!fused_i4r) {
                             auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* dst,
                                                  int64_t heads, const int32_t* pos_d) {
-                                const bool can_fused = !fp32_ref && mrope_ == nullptr && gamma != nullptr &&
-                                                       (HD == 128 || HD == 256) &&
+                                const bool can_fused = !fp32_ref &&
+                                                       (mrope_ == nullptr || mrope_non_identity_end_ == 0) &&
+                                                       gamma != nullptr && (HD == 128 || HD == 256) &&
                                                        (s.rope_dims == 64 || s.rope_dims == 128 || s.rope_dims == 256) &&
                                                        s.rope_dims <= HD && in_row >= HD;
                                 if (can_fused) {

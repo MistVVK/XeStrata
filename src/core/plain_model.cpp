@@ -6599,6 +6599,13 @@ bool PlainModel::set_positions(const int32_t* pos3, int64_t n, std::string& err)
     if (n < 0 || n > opt_.max_cells) { err = "plain model: positions past the context"; return false; }
     if (ernie_) return true;
     if (loop_) return true;   // Inkling2Loop uses 1D relative positions, not 3D M-RoPE
+    int64_t last_non_id = 0;
+    for (int64_t c = 0; c < n; ++c) {
+        const int32_t ci = (int32_t) c;
+        if (pos3[(size_t) c * 3] != ci || pos3[(size_t) c * 3 + 1] != ci || pos3[(size_t) c * 3 + 2] != ci) {
+            last_non_id = c + 1;
+        }
+    }
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
         if (st->mrope_ == nullptr) { err = "plain model: the engine was started without --vision"; return false; }
@@ -6606,6 +6613,8 @@ bool PlainModel::set_positions(const int32_t* pos3, int64_t n, std::string& err)
             err = std::string("plain model: the rotary positions: ") + strata::gpu::last_error();
             return false;
         }
+        st->mrope_non_identity_end_ =
+            (n >= st->mrope_non_identity_end_) ? last_non_id : std::max(st->mrope_non_identity_end_, last_non_id);
     }
     return true;
 }

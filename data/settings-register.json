@@ -105,7 +105,7 @@
   "ASYNC_CKPT": {
    "reads": [
     "src/core/conversation_state.cpp:253",
-    "src/core/plain_model.cpp:7728",
+    "src/core/plain_model.cpp:7737",
     "src/core/state_freeze.cpp:231",
     "src/program/generate.cpp:11234"
    ]
@@ -627,7 +627,7 @@
     "src/core/mtp.cpp:655",
     "src/core/mtp.cpp:709",
     "src/core/mtp.cpp:965",
-    "src/core/plain_model.cpp:9606"
+    "src/core/plain_model.cpp:9615"
    ]
   },
   "DRAFT_INT2_K": {
@@ -1644,8 +1644,8 @@
   },
   "LFUSE_PAIR": {
    "reads": [
-    "src/core/plain_model.cpp:7962",
-    "src/core/plain_model.cpp:8610",
+    "src/core/plain_model.cpp:7971",
+    "src/core/plain_model.cpp:8619",
     "src/core/verify.cpp:430",
     "src/kernels/xe/shared_expert.cpp:137",
     "src/kernels/xe/shared_expert.cpp:207"
@@ -2004,7 +2004,7 @@
   },
   "MTP_KV_CATCHUP": {
    "reads": [
-    "src/core/plain_model.cpp:9487"
+    "src/core/plain_model.cpp:9496"
    ]
   },
   "MTP_KV_SNAP": {
@@ -2343,7 +2343,7 @@
   },
   "PIPELINE_DEBUG": {
    "reads": [
-    "src/core/plain_model.cpp:11582",
+    "src/core/plain_model.cpp:11591",
     "src/program/generate.cpp:234"
    ]
   },
@@ -2359,7 +2359,7 @@
   },
   "PIPELINE_THETA": {
    "reads": [
-    "src/core/plain_model.cpp:11583"
+    "src/core/plain_model.cpp:11592"
    ]
   },
   "PIPE_ADAPT_EVERY": {
@@ -2406,7 +2406,7 @@
   "PLAIN_PROMPT_ATTN": {
    "reads": [
     "src/prefill/plain_prompt.cpp:2204",
-    "src/prefill/plain_prompt.cpp:4073"
+    "src/prefill/plain_prompt.cpp:4074"
    ]
   },
   "PLAIN_RING": {
@@ -2846,7 +2846,7 @@
   },
   "QSA_MODE": {
    "reads": [
-    "src/core/plain_model.cpp:12161",
+    "src/core/plain_model.cpp:12170",
     "src/core/plain_model.cpp:2395"
    ]
   },
@@ -2921,7 +2921,7 @@
   },
   "RAM_ADAPT": {
    "reads": [
-    "src/core/plain_model.cpp:10711",
+    "src/core/plain_model.cpp:10720",
     "src/program/generate.cpp:17351"
    ]
   },
@@ -3139,7 +3139,7 @@
   },
   "SENSENOVA_QSA_DENSE": {
    "reads": [
-    "src/core/plain_model.cpp:12172",
+    "src/core/plain_model.cpp:12181",
     "src/core/plain_model.cpp:2399"
    ]
   },
@@ -3587,7 +3587,7 @@
   },
   "TUNE_CACHE": {
    "reads": [
-    "src/core/plain_model.cpp:11548",
+    "src/core/plain_model.cpp:11557",
     "src/core/tune_cache.cpp:510",
     "src/program/generate.cpp:12423"
    ]

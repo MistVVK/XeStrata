@@ -1763,6 +1763,7 @@ private:
     /// token_embd.weight's place in the mapping and its row format, for `embed` (every model's load)
     bool load_embedding(std::string& err);
     int32_t* mrope_ = nullptr;       ///< --vision: the cells' (t, h, w), device [max_cells][3]
+    int64_t mrope_non_identity_end_ = 0;   ///< cells past this index hold identity (c, c, c) positions
     size_t emb_row_ = 0;
     std::unique_ptr<strata::yskn::Container> yskn_;
     std::vector<std::unique_ptr<strata::kernels::YsknDev>> yskn_devs_;
