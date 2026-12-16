@@ -1,5 +1,6 @@
+// SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/kernel_spill.cpp - see include/strata/core/kernel_spill.hpp.
 #include "strata/core/kernel_spill.hpp"
 #include "strata/core/device.hpp"
@@ -41,6 +42,8 @@
 
 namespace strata::core {
 namespace {
+
+bool is_rdna4_arch(const std::string& arch) noexcept { return arch.rfind("gfx120", 0) == 0; }
 
 std::string backend_name(sycl::backend b) {
     switch (b) {
@@ -351,6 +354,11 @@ SpillScanSummary scan_all_kernels_spill(int ordinal, int64_t budget_bytes, const
             if (info.spill_bytes > 0) ++out.spilling;
             if (info.spill_bytes > out.max_spill_bytes) out.max_spill_bytes = info.spill_bytes;
             if (budget_bytes >= 0 && info.spill_bytes > budget_bytes) ++out.over_budget;
+            if (is_rdna4_arch(out.arch) && info.num_regs > 0) {
+                info.est_waves_per_simd = rdna4_vgpr_waves_per_simd(info.num_regs);
+                const int32_t trim = rdna4_vgpr_cliff_trim(info.num_regs);
+                if (trim >= 1 && trim <= 8) ++out.near_vgpr_cliff;
+            }
             out.entries.push_back(std::move(info));
         } catch (const std::exception&) {
             // Kernel compiled for another target or unsupported device feature (e.g. XMX/ESIMD on non-Intel).
@@ -382,6 +390,13 @@ void print_spill_scan_report(const SpillScanSummary& s, std::FILE* out, bool all
     } else {
         std::fprintf(out, "\n");
     }
+    const bool rdna4 = is_rdna4_arch(s.arch);
+    if (rdna4) {
+        std::fprintf(out,
+                     "xestrata spill-scan: rdna4 vgpr audit (47104 dw/SIMD, granule 24: <=96->16w, 97-120->12w, "
+                     "121-144->10w): near_cliff(<=8 VGPR)=%d\n",
+                     s.near_vgpr_cliff);
+    }
 
     const size_t limit = all_entries ? s.entries.size()
                                      : std::min<size_t>(s.entries.size(),
@@ -396,15 +411,25 @@ void print_spill_scan_report(const SpillScanSummary& s, std::FILE* out, bool all
         const KernelSpillInfo& e = s.entries[i];
         char slm[16];
         char regs[16];
+        char extra[64] = "";
         if (e.local_mem_bytes >= 0) std::snprintf(slm, sizeof slm, "%lld", static_cast<long long>(e.local_mem_bytes));
         else std::snprintf(slm, sizeof slm, "-");
         if (e.num_regs >= 0) std::snprintf(regs, sizeof regs, "%d", e.num_regs);
         else std::snprintf(regs, sizeof regs, "-");
+        if (rdna4 && e.est_waves_per_simd > 0) {
+            const int32_t trim = rdna4_vgpr_cliff_trim(e.num_regs);
+            const int32_t target_w = trim >= 1 ? rdna4_vgpr_waves_per_simd(e.num_regs - trim) : e.est_waves_per_simd;
+            if (trim >= 1 && trim <= 8 && target_w > e.est_waves_per_simd) {
+                std::snprintf(extra, sizeof extra, " [w/SIMD=%d] [trim %d->%dw]", e.est_waves_per_simd, trim, target_w);
+            } else {
+                std::snprintf(extra, sizeof extra, " [w/SIMD=%d]", e.est_waves_per_simd);
+            }
+        }
         const char* mark = (s.budget_bytes >= 0 && e.spill_bytes > s.budget_bytes) ? " [OVER]" : "";
-        std::fprintf(out, "  %-10lld %-10lld %-8s %-6s %-6llu %s%s\n",
+        std::fprintf(out, "  %-10lld %-10lld %-8s %-6s %-6llu %s%s%s\n",
                      static_cast<long long>(e.spill_bytes), static_cast<long long>(e.private_bytes),
                      slm, regs, static_cast<unsigned long long>(e.max_wg_size),
-                     e.name.c_str(), mark);
+                     e.name.c_str(), mark, extra);
     }
     if (limit < s.entries.size()) {
         std::fprintf(out, "  ... (%zu more zero-spill kernels omitted)\n", s.entries.size() - limit);
