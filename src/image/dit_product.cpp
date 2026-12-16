@@ -207,6 +207,10 @@ DitOut DitProducts::run(const uint16_t* x16, const float* rs, const DitW& w, con
     if (w.type == kDitW8 && T > 0) {
         p.x8 = in.q;
         p.sx = in.take(x16, rs, T, w.k, same_input, *s_);
+        p.same_input = same_input && in.tiled_valid;
+        const DitOut out = run(p);
+        if (defer) in.tiled_valid = true;
+        return out;
     }
     return run(p);
 }

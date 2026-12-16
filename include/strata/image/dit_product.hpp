@@ -203,6 +203,9 @@ struct DitI8Input {
     int64_t rows = 0, cols = 0;
     int next = 0;
     bool regular = false;      // false: Sylvester Hadamard, true: regular Hadamard (convrot)
+    /// True only after a deferred W8A8 product prepared tiled-X from the current contents of `q`.
+    /// Cleared whenever `slot()` begins a new activation write (including direct `rows_i8` writes).
+    bool tiled_valid = false;
     /// The int8 rows of x16 (rows scaled down by rs: their scales carry rs) for a product of K columns, and their
     /// scales; same_input: the previous product's (its int8 rows taken again)
     float* take(const uint16_t* x16, const float* rs, int64_t T, int64_t K, bool same_input, void* stream);
@@ -210,6 +213,7 @@ struct DitI8Input {
     /// a DiT's own kernel writes into q
     float* slot() {
         next ^= 1;
+        tiled_valid = false;
         return reinterpret_cast<float*>(q + rows * cols) + next * rows;
     }
 };
