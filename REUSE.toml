@@ -8,7 +8,7 @@ version = 1
 # License overview and upstream notices
 [[annotations]]
 path = ["NOTICE"]
-SPDX-FileCopyrightText = ["2026 MistVVK and the XeStrata contributors", "2026 Niko1221 and the Strata contributors", "2023-2026 The ggml authors"]
+SPDX-FileCopyrightText = ["2026 MistVVK and the XeStrata contributors", "2026 Niko1221 and the Strata contributors", "2023-2026 The ggml authors", "2026 kusuriya-labs"]
 SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
 
 # upstream Strata's files without a comment of their own, unchanged (AGENTS.md, Licenses)

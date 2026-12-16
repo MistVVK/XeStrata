@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 ruc1j
+// SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/prefill/gdn_chunk.cpp - the prompt path's DeltaNet recurrence as a chunked scan on the matrix engines
 // (gdn_chunk.hpp): upstream's scheme for RDNA's WMMA (src/prefill/gdn_wmma12.inc: chunks of 16 tokens, FP16 operands,
 // the state kept in the accumulators, a work-group a value head, the output norm inside the scan), written on
 // joint_matrix and RDNA's WMMA (attn_parts.hpp) for every GPU that reports FP16 matrix engines.
+// Clamped unconditional loads and VPK Gram-product LDS sharing in RDNA4 GDN kernels adopt the optimization
+// technique from kusuriya-labs/shelf (MIT, commit 0a70273cc1c2a86bfe54079f9fde51d755da6916).
 //
 // A chunk of CK tokens of one value head, S0 its state (rows r: the key dimension, columns c: the value dimension) at
 // the chunk's start, gamma_t the running sum of the gates in the chunk (log decay), e_t = exp(gamma_t),
@@ -337,14 +340,16 @@ struct GdnChunkPrep {
     }
 };
 
-// RDNA4 WMMA prep: one 32-lane sub-group per value head of the key head (NT = 32 * VPK), no work-group barriers and
-// no LDS staging of k/q.  k.k uses an FP16 hi/lo pair (hi.hi + hi.lo + lo.hi) to keep the state-feeding T matrix at
-// ~22-bit precision (contract (b)); q.k only feeds output P and takes single FP16.
+// RDNA4 WMMA prep: VPK waves per key head (NT = 32 * VPK). For VPK > 1, wave 0 computes the shared Gram products
+// k.k (FP16 hi/lo pair keeping ~22-bit state precision) and q.k once and publishes them through LDS to the VPK value
+// heads; clamped unconditional global loads avoid lane divergence and register pressure in tail chunks.
 template<int HK, int HV>
 struct GdnChunkPrepWmma {
     static constexpr int C = 2 * HK * S + HV * S, VPK = HV / HK, NT = 32 * VPK;
     static constexpr size_t O_A = 0, O_G = (size_t) VPK * CK * CK, O_B = O_G + (size_t) VPK * CK,
-                            LOCAL = O_B + (size_t) VPK * CK;   // floats (3.4 KiB for VPK = 3)
+                            O_KK = O_B + (size_t) VPK * CK,
+                            O_QK = O_KK + (VPK > 1 ? (size_t) CK * CK : 0),
+                            LOCAL = O_QK + (VPK > 1 ? (size_t) CK * CK : 0);   // floats (~5.4 KiB for VPK = 3)
     const float* h;
     const float* gate;
     const float* beta;
@@ -364,11 +369,12 @@ struct GdnChunkPrepWmma {
         const int c = l & 15, hi = l >> 4, vh = grouped ? qh * VPK + w : qh + w * HK;
         const int64_t tb = t0 + (int64_t) ch * CK;
         kernels::xe::wmma::C kk, qk;
-        kernels::xe::wmma::fill(sg, kk, 0.0f);
-        kernels::xe::wmma::fill(sg, qk, 0.0f);
-        {
+        if (VPK == 1 || w == 0) {
+            kernels::xe::wmma::fill(sg, kk, 0.0f);
+            kernels::xe::wmma::fill(sg, qk, 0.0f);
             const bool ok = tb + c < T;
-            const float* ht = h + (ok ? tb + c : 0) * C;
+            const int64_t tok_c = sycl::min(tb + c, T - 1);
+            const float* ht = h + tok_c * C;
 #pragma unroll
             for (int j = 0; j < S / 16; ++j) {
                 kernels::xe::wmma::A<half> kah, kal, qah;
@@ -376,10 +382,12 @@ struct GdnChunkPrepWmma {
                 const int roff = 16 * j + 8 * hi;
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
-                    const sycl::float4 k4 = ok ? *reinterpret_cast<const sycl::float4*>(ht + HK * S + qh * S + roff + 4 * i)
-                                               : sycl::float4(0.0f);
-                    const sycl::float4 q4 = ok ? *reinterpret_cast<const sycl::float4*>(ht + qh * S + roff + 4 * i)
-                                               : sycl::float4(0.0f);
+                    const sycl::float4 k_raw =
+                        *reinterpret_cast<const sycl::float4*>(ht + HK * S + qh * S + roff + 4 * i);
+                    const sycl::float4 q_raw =
+                        *reinterpret_cast<const sycl::float4*>(ht + qh * S + roff + 4 * i);
+                    const sycl::float4 k4 = ok ? k_raw : sycl::float4(0.0f);
+                    const sycl::float4 q4 = ok ? q_raw : sycl::float4(0.0f);
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
                         const _Float16 kh = (_Float16) k4[e];
@@ -395,6 +403,14 @@ struct GdnChunkPrepWmma {
                 kernels::xe::wmma::mad(sg, kk, kah, kbl, kk);
                 kernels::xe::wmma::mad(sg, kk, kal, kbh, kk);
                 kernels::xe::wmma::mad(sg, qk, qah, kbh, qk);
+            }
+            if constexpr (VPK > 1) {
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const int t = 8 * hi + v;
+                    lm[O_KK + (size_t) (t * CK + c)] = kk.v[v];
+                    lm[O_QK + (size_t) (t * CK + c)] = qk.v[v];
+                }
             }
         }
         {
@@ -416,7 +432,8 @@ struct GdnChunkPrepWmma {
                 s[2 * CK + l] = bv;
             }
         }
-        sycl::group_barrier(sg);
+        if constexpr (VPK > 1) sycl::group_barrier(it.get_group());
+        else sycl::group_barrier(sg);
         half* tv = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK * CK);
         half* pv = tv + size_t{2} * CK * CK;
         const float gc = lm[O_G + (size_t) (w * CK + c)];
@@ -424,8 +441,10 @@ struct GdnChunkPrepWmma {
         for (int v = 0; v < 8; ++v) {
             const int t = 8 * hi + v;
             const float egt = c <= t ? sycl::exp(lm[O_G + (size_t) (w * CK + t)] - gc) : 0.0f;
-            lm[O_A + (size_t) ((w * CK + t) * CK + c)] = c < t ? lm[O_B + (size_t) (w * CK + t)] * egt * kk.v[v] : 0.0f;
-            pv[t * CK + c] = half(c <= t ? egt * qk.v[v] : 0.0f);
+            const float kk_v = (VPK == 1 || w == 0) ? kk.v[v] : lm[O_KK + (size_t) (t * CK + c)];
+            const float qk_v = (VPK == 1 || w == 0) ? qk.v[v] : lm[O_QK + (size_t) (t * CK + c)];
+            lm[O_A + (size_t) ((w * CK + t) * CK + c)] = c < t ? lm[O_B + (size_t) (w * CK + t)] * egt * kk_v : 0.0f;
+            pv[t * CK + c] = half(c <= t ? egt * qk_v : 0.0f);
         }
         sycl::group_barrier(sg);
         if (l < CK) {
@@ -538,12 +557,12 @@ struct GdnChunkScan {
             if (p >= K4) break;
             const int t = p / (S / 4), r = (p % (S / 4)) * 4;
             const int64_t tok = tb + t;
-            sycl::float4 xq(0.0f), xk(0.0f);
-            if (tok < T) {
-                const float* ht = h + tok * C + (int64_t) (qh * S + r);
-                xq = *reinterpret_cast<const sycl::float4*>(ht);
-                xk = *reinterpret_cast<const sycl::float4*>(ht + (size_t) HK * S);
-            }
+            const int64_t tok_c = sycl::min(tok, T - 1);
+            const float* ht = h + tok_c * C + (int64_t) (qh * S + r);
+            const sycl::float4 xq_raw = *reinterpret_cast<const sycl::float4*>(ht);
+            const sycl::float4 xk_raw = *reinterpret_cast<const sycl::float4*>(ht + (size_t) HK * S);
+            const sycl::float4 xq = (tok < T) ? xq_raw : sycl::float4(0.0f);
+            const sycl::float4 xk = (tok < T) ? xk_raw : sycl::float4(0.0f);
             pre.q[n] = xq.template convert<half>();
             pre.k[n] = xk.template convert<half>();
 #pragma unroll
@@ -556,11 +575,10 @@ struct GdnChunkScan {
             if (p >= V4) break;
             const int t = p / (CPW / 4), c = (p % (CPW / 4)) * 4;
             const int64_t tok = tb + t;
-            sycl::float4 x(0.0f);
-            if (tok < T)
-                x = *reinterpret_cast<const sycl::float4*>(h + tok * C +
-                                                            (int64_t) (2 * HK * S + vh * S + cg * CPW + c));
-            pre.v[n] = x;
+            const int64_t tok_c = sycl::min(tok, T - 1);
+            const sycl::float4 x_raw = *reinterpret_cast<const sycl::float4*>(
+                h + tok_c * C + (int64_t) (2 * HK * S + vh * S + cg * CPW + c));
+            pre.v[n] = (tok < T) ? x_raw : sycl::float4(0.0f);
         }
         const half* tpc = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK * CK);
 #pragma unroll
@@ -618,12 +636,12 @@ struct GdnChunkScan {
         for (int p = tid; p < K4; p += NT) {
             const int t = p / (S / 4), r = (p % (S / 4)) * 4;
             const int64_t tok = tb + t;
-            sycl::float4 xq(0.0f), xk(0.0f);
-            if (tok < T) {
-                const float* ht = h + tok * C + (int64_t) (qh * S + r);
-                xq = *reinterpret_cast<const sycl::float4*>(ht);
-                xk = *reinterpret_cast<const sycl::float4*>(ht + (size_t) HK * S);
-            }
+            const int64_t tok_c = sycl::min(tok, T - 1);
+            const float* ht = h + tok_c * C + (int64_t) (qh * S + r);
+            const sycl::float4 xq_raw = *reinterpret_cast<const sycl::float4*>(ht);
+            const sycl::float4 xk_raw = *reinterpret_cast<const sycl::float4*>(ht + (size_t) HK * S);
+            const sycl::float4 xq = (tok < T) ? xq_raw : sycl::float4(0.0f);
+            const sycl::float4 xk = (tok < T) ? xk_raw : sycl::float4(0.0f);
             const auto qh4 = xq.template convert<half>();
             const auto kh4 = xk.template convert<half>();
             sycl::vec<half, 4> kl4;
@@ -641,10 +659,10 @@ struct GdnChunkScan {
         for (int p = tid; p < V4; p += NT) {
             const int t = p / (CPW / 4), c = (p % (CPW / 4)) * 4;
             const int64_t tok = tb + t;
-            sycl::float4 x(0.0f);
-            if (tok < T)
-                x = *reinterpret_cast<const sycl::float4*>(h + tok * C +
-                                                            (int64_t) (2 * HK * S + vh * S + cg * CPW + c));
+            const int64_t tok_c = sycl::min(tok, T - 1);
+            const sycl::float4 x_raw = *reinterpret_cast<const sycl::float4*>(
+                h + tok_c * C + (int64_t) (2 * HK * S + vh * S + cg * CPW + c));
+            const sycl::float4 x = (tok < T) ? x_raw : sycl::float4(0.0f);
             x.store(0, at(lf, O_SV + (size_t) (t * VP + c)));
         }
         const half* tpc = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK * CK);
@@ -701,9 +719,11 @@ struct GdnChunkScan {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int t = 8 * hi + e;
-                    const size_t zidx = (size_t) (tb + t) * z_ld_elems + (size_t) vh * S + (size_t) col;
-                    zv[e] = t < n ? (z_bf16 != nullptr ? sycl::bit_cast<float>((uint32_t) z_bf16[zidx] << 16) : z[zidx])
-                                  : 0.0f;
+                    const int64_t ztok = sycl::min(tb + t, T - 1);
+                    const size_t zidx = (size_t) ztok * z_ld_elems + (size_t) vh * S + (size_t) col;
+                    const float z_raw =
+                        (z_bf16 != nullptr) ? sycl::bit_cast<float>((uint32_t) z_bf16[zidx] << 16) : z[zidx];
+                    zv[e] = (t < n) ? z_raw : 0.0f;
                 }
             }
             // (a) X = K S0 and Q S0, the state as FP16 hi/lo B tiles

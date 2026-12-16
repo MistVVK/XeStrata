@@ -239,6 +239,22 @@ Every copyright holder whose work is in this repository, its license and where t
   src/image/birefnet.cpp: the blur fusion's two passes, their radii and constants), written after
   https://github.com/ZhengPeng7/BiRefNet (image_proc.py); that code stays under MIT, the files as a whole are under the
   LGPL (LGPL-3.0-or-later AND MIT) - text below
+- Copyright (c) 2026 kusuriya-labs
+  MIT - small-batch MoE routing/pack/CSR fusion (include/strata/kernels/iqr_moe.hpp, src/kernels/xe/iqr_moe.cpp:
+  bitmask+popcount dedup packing, small-batch 1-dispatch CSR, and fused router-topK+dedup packing), RDNA4 GDN
+  optimizations (src/prefill/gdn_chunk.cpp: clamped unconditional loads and VPK Gram-product LDS sharing), Online
+  N-gram hybrid control (include/strata/spec/draft_policy.hpp, src/spec/draft_policy.cpp,
+  include/strata/spec/ngram_chain.hpp, src/spec/ngram_chain.cpp: docs/developer/online_ngram.md strong-match drafter
+  preemption, 2-consecutive-0-accept pause with CPU shadow-match resume, candidate length discretization, and
+  cross-request 8-gram shared suffix cache), configurable Sink-16 attention-sink bounds
+  (include/strata/kernels/kv_sink.hpp, src/kernels/xe/kv_i4r.cpp), the k5v4 asymmetric 4.75-bit rotated K/V
+  format (K 5-bit / V 4-bit, g=32 6-bit hierarchical scales, Adaptive 2-Mode MidRise/Gauss codebook;
+  include/strata/kernels/kv_i4r.hpp, src/kernels/xe/kv_i4r_parts.hpp, src/kernels/xe/kv_i4r.cpp),
+  empirical RDNA4 VGPR occupancy bounds
+  (include/strata/core/kernel_spill.hpp, src/core/kernel_spill.cpp: 47104 dwords/SIMD, granule 24 boundaries), and
+  streaming 300 ms max inter-token gap measurement (tools/bench_core.py), written after
+  https://github.com/kusuriya-labs/shelf (commit 0a70273cc1c2a86bfe54079f9fde51d755da6916); that code stays under MIT,
+  the files as a whole are under the LGPL (with Apache-2.0 where already present) - text below
 - Copyright (c) 2017 Sean Barrett
   MIT or public domain (the Unlicense), at your option - third_party/main/stb/stb_image.h (stb_image v2.30, an
   unmodified copy), which the image engine (strata-image) is compiled with - third_party/main/stb/LICENSE,
@@ -610,3 +626,27 @@ DFlash 2 drafter kernels contributed by tjm8874 are under the MIT License
 Inkling-2-Mini-DFlash2 drafter weights are derived from incoai/Inkling-2-Mini-DFlash2
 by Inco AI and z-lab under the Apache License 2.0; see
 notices/INKLING-2-MINI-DFLASH2-APACHE-2.0.txt.
+
+
+kusuriya-labs/shelf (MIT License)
+---------------------------------
+
+Copyright (c) 2026 kusuriya-labs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
