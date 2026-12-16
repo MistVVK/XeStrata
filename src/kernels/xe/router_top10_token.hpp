@@ -26,33 +26,38 @@ inline void better(float& bv, int& bi, float ov, int oi) {
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
-// One token's top k (k <= 32) by one sub-group (the pinned kernel's 32 x 8 block has only its first warp active), NPL
-// values a lane, the experts past n_expert (<= NPL x 32) never picked: `ids2` and `weights2`, when given, get the same
-// values (the doorbell's mapped copies, written here instead of copied after).
-template <int NPL>
+// One token's top k (k <= 32) by one sub-group of width SG (16 or 32; the pinned kernel's 32 x 8 block has only its
+// first warp active), NPL values a lane (<= 32, constrained by `picked` bitmask), the experts past n_expert (<= NPL x SG)
+// never picked: `ids2` and `weights2`, when given, get the same values (the doorbell's mapped copies, written here
+// instead of copied after). When `lane_id_out` is non-null, lanes `< k` also receive their winning expert ID directly
+// in registers/private memory for fused small-batch MoE routing+packing.
+template <int NPL, int SG = 32>
 inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t* ids, float* weights, int32_t* ids2,
-                        float* weights2, int n_expert = NPL * 32, int k = 10, bool norm = true, float scale = 1.0f,
-                        int ced_native_k = 0, float ced_theta = 0.0f) {
+                        float* weights2, int n_expert = NPL * SG, int k = 10, bool norm = true, float scale = 1.0f,
+                        int ced_native_k = 0, float ced_theta = 0.0f, int32_t* lane_id_out = nullptr) {
+    static_assert(SG == 16 || SG == 32, "top10_token requires SG=16 or SG=32");
+    static_assert(NPL >= 1 && NPL <= 32, "top10_token picked bitmask requires NPL <= 32");
     const int lane = (int) sg.get_local_linear_id();
-    const bool full = n_expert == NPL * 32;
+    const bool full = n_expert == NPL * SG;
     const int k_sel = (ced_native_k > k) ? ced_native_k : k;
     const bool ced_dyn = (ced_theta > 0.0f && ced_theta < 0.99f);
     float values[NPL];
-    for (int i = 0; i < NPL; ++i) values[i] = full || lane + i * 32 < n_expert ? logits[lane + i * 32] : -INFINITY;
+    for (int i = 0; i < NPL; ++i) values[i] = full || lane + i * SG < n_expert ? logits[lane + i * SG] : -INFINITY;
     float maximum = -INFINITY;
     for (int i = 0; i < NPL; ++i) maximum = sycl::max(maximum, values[i]);
-    for (unsigned mask = 16; mask; mask >>= 1u) maximum = sycl::fmax(maximum, strata_shfl_xor(sg, maximum, mask));
+    for (unsigned mask = static_cast<unsigned>(SG / 2); mask; mask >>= 1u)
+        maximum = sycl::fmax(maximum, strata_shfl_xor(sg, maximum, mask));
     float sum = 0.0f;
     for (int i = 0; i < NPL; ++i) {
-        values[i] = (full || lane + i * 32 < n_expert) ? sycl::native::exp(values[i] - maximum) : 0.0f;
+        values[i] = (full || lane + i * SG < n_expert) ? sycl::native::exp(values[i] - maximum) : 0.0f;
         sum += values[i];
     }
-    for (unsigned mask = 16; mask; mask >>= 1u) sum += strata_shfl_xor(sg, sum, mask);
+    for (unsigned mask = static_cast<unsigned>(SG / 2); mask; mask >>= 1u) sum += strata_shfl_xor(sg, sum, mask);
     const float reciprocal = 1.0f / sum;
     for (int i = 0; i < NPL; ++i) {
         values[i] *= reciprocal;
         if (sycl::isnan(values[i])) values[i] = -FLT_MAX;
-        if (!full && lane + i * 32 >= n_expert) values[i] = -INFINITY;
+        if (!full && lane + i * SG >= n_expert) values[i] = -INFINITY;
     }
     // The rows already picked are a bit mask, not -INFINITY stored back into `values`: IGC 2.38.2 drops every store
     // of this kernel when it stores at a run-time index into the private array the butterfly just read (#45, Arc
@@ -64,12 +69,12 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
         float best = -INFINITY;
         int expert = lane;
         for (int i = 0; i < NPL; ++i) {
-            if (((picked >> i) & 1u) == 0 && values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            if (((picked >> i) & 1u) == 0 && values[i] > best) { best = values[i]; expert = lane + i * SG; }
         }
-        for (unsigned mask = 16; mask; mask >>= 1u)
+        for (unsigned mask = static_cast<unsigned>(SG / 2); mask; mask >>= 1u)
             better(best, expert, strata_shfl_xor(sg, best, mask), strata_shfl_xor(sg, expert, mask));
-        if ((expert % 32) == lane) {
-            picked |= 1u << (unsigned) (expert / 32);
+        if ((expert % SG) == lane) {
+            picked |= 1u << (unsigned) (expert / SG);
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
             // Multiple selected experts in one lane add in selection order.
             selected_sum += best;
@@ -79,7 +84,8 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
             my_id = expert;
         }
     }
-    for (unsigned mask = 16; mask; mask >>= 1u) selected_sum += strata_shfl_xor(sg, selected_sum, mask);
+    for (unsigned mask = static_cast<unsigned>(SG / 2); mask; mask >>= 1u)
+        selected_sum += strata_shfl_xor(sg, selected_sum, mask);
     selected_sum = sycl::max(selected_sum, 6.103515625e-5f);
     const float mult = norm ? (scale / selected_sum) : scale;
     if (ced_dyn) {
@@ -95,12 +101,14 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
             weights[lane] = out_w;
             if (ids2 != nullptr) ids2[lane] = out_id;
             if (weights2 != nullptr) weights2[lane] = out_w;
+            if (lane_id_out != nullptr) *lane_id_out = out_id;
         }
     } else if (lane < k) {
         ids[lane] = my_id;
         weights[lane] = selected * mult;
         if (ids2 != nullptr) ids2[lane] = my_id;
         if (weights2 != nullptr) weights2[lane] = selected * mult;
+        if (lane_id_out != nullptr) *lane_id_out = my_id;
     }
 }
 

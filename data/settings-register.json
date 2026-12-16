@@ -3066,7 +3066,7 @@
   },
   "ROUTE_RESIDENT_SERIAL": {
    "reads": [
-    "src/kernels/xe/router.cpp:313"
+    "src/kernels/xe/router.cpp:359"
    ]
   },
   "ROUTE_TAIL_SKIP": {

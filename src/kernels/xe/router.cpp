@@ -14,6 +14,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/runtime.hpp"
 #include "device_caps.hpp"
+#include "hadamard_device.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_router
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
@@ -55,36 +56,81 @@ sycl::queue& queue_for(void* stream, bool required) {
 // a token a sub-group, 8 tokens a work-group from 8 tokens on (the prompt's rows; each token's arithmetic as alone): a
 // work-group of one sub-group a token ran 2,048 tokens of 512 experts 3% slower on the RTX 4070 (0.0132 ms against
 // the prompt's former kernel's 0.0128)
-template <int NPL, int PER>
+template <int NPL, int PER, int SG>
+struct NativeRouterPerKernel {
+    const float* logits_all;
+    int32_t* ids_all;
+    float* weights_all;
+    int n_tok;
+    int n_expert;
+    int k;
+    bool norm;
+    float scale;
+    int ced_native_k;
+    float ced_theta;
+
+    [[sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const sycl::sub_group sg = it.get_sub_group();
+            const size_t tok = it.get_group(0) * PER + sg.get_group_linear_id();
+            if (tok >= (size_t) n_tok) return;   // uniform over the sub-group
+            top10_token<NPL, SG>(sg, logits_all + tok * n_expert, ids_all + tok * k, weights_all + tok * k, nullptr,
+                                 nullptr, n_expert, k, norm, scale, ced_native_k, ced_theta);
+        }
+    }
+};
+
+template <int NPL, int PER, int SG = 32>
 sycl::event launch_native_router_per(sycl::queue& q, const float* logits_all, int32_t* ids_all, float* weights_all,
                                      int n_tok, int n_expert, int k, bool norm, float scale, int ced_native_k,
                                      float ced_theta) {
     return q.parallel_for(
-        sycl::nd_range<1>((size_t) ((n_tok + PER - 1) / PER) * PER * WARP, (size_t) PER * WARP),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(PER * WARP), sycl::reqd_sub_group_size(WARP)]] {
-            const sycl::sub_group sg = it.get_sub_group();
-            const size_t tok = it.get_group(0) * PER + sg.get_group_linear_id();
-            if (tok >= (size_t) n_tok) return;   // uniform over the sub-group
-            top10_token<NPL>(sg, logits_all + tok * n_expert, ids_all + tok * k, weights_all + tok * k, nullptr,
-                             nullptr, n_expert, k, norm, scale, ced_native_k, ced_theta);
-        });
+        sycl::nd_range<1>((size_t) ((n_tok + PER - 1) / PER) * PER * SG, (size_t) PER * SG),
+        NativeRouterPerKernel<NPL, PER, SG>{logits_all, ids_all, weights_all, n_tok, n_expert, k, norm, scale,
+                                            ced_native_k, ced_theta});
 }
 
-template <int NPL>
+template <int NPL, int SG = 32>
 sycl::event launch_native_router(sycl::queue& q, const float* logits_all, int32_t* ids_all, float* weights_all, int n_tok,
                                  int n_expert, int k, bool norm = true, float scale = 1.0f, int ced_native_k = 0,
                                  float ced_theta = 0.0f) {
     if (n_tok >= 64)
-        return launch_native_router_per<NPL, 8>(q, logits_all, ids_all, weights_all, n_tok, n_expert, k, norm, scale,
+        return launch_native_router_per<NPL, 8, SG>(q, logits_all, ids_all, weights_all, n_tok, n_expert, k, norm,
+                                                    scale, ced_native_k, ced_theta);
+    return launch_native_router_per<NPL, 1, SG>(q, logits_all, ids_all, weights_all, n_tok, n_expert, k, norm, scale,
                                                 ced_native_k, ced_theta);
-    return launch_native_router_per<NPL, 1>(q, logits_all, ids_all, weights_all, n_tok, n_expert, k, norm, scale,
-                                            ced_native_k, ced_theta);
 }
 
-// NPL: the fewest values a lane that hold n_expert (<= 1,024)
+// NPL: the fewest values a lane that hold n_expert (<= 1,024); uses native SG=16 on Intel Xe when k_sel <= 16 and
+// n_expert <= 512 so 16-lane sub-group shuffles keep GRF pressure and dispatch overhead minimal.
 sycl::event router_top_k_launch(sycl::queue& q, const float* logits, int32_t* ids, float* weights, int n_tok,
                                 int n_expert, int k, bool norm = true, float scale = 1.0f, int ced_native_k = 0,
                                 float ced_theta = 0.0f) {
+    const int k_sel = (ced_native_k > k) ? ced_native_k : k;
+    // resident_plan_parity checks bitwise float equality against SG=32 resident_plan_top10 for k=10, E in {256,512}.
+    if (xe::native_sg_16_or_32(q.get_device()) == 16 && k_sel <= 16 && n_expert <= 512 &&
+        !native_router_takes(n_expert, k_sel)) {
+        if (n_expert <= 16)
+            return launch_native_router<1, 16>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k,
+                                               ced_theta);
+        if (n_expert <= 32)
+            return launch_native_router<2, 16>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k,
+                                               ced_theta);
+        if (n_expert <= 64)
+            return launch_native_router<4, 16>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k,
+                                               ced_theta);
+        if (n_expert <= 128)
+            return launch_native_router<8, 16>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k,
+                                               ced_theta);
+        if (n_expert <= 256)
+            return launch_native_router<16, 16>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k,
+                                                ced_theta);
+        return launch_native_router<32, 16>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k,
+                                            ced_theta);
+    }
     if (n_expert <= 32)
         return launch_native_router<1>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k, ced_theta);
     if (n_expert <= 64)
