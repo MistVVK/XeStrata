@@ -650,13 +650,13 @@ inline void gdn_hq_warp0_store(const sycl::sub_group& sg, int lane, const SlmBuf
     gdn_hq_warp0_store_sg<WARP>(sg, lane, s_buf, out_row, head, h_v, hq, inv_sqrt_b);
 }
 
-// High-occupancy T=1 SG=16 split-K GDN recurrence (RG=8, RPG=16, GS_COLS=32 -> 256 threads/WG = 16 SG-16 waves/WG):
-// doubles hardware wave occupancy (1024 -> 2048 waves on 256-XVE Intel Xe2) and halves per-thread state registers
-// (32 -> 16 FP32 regs) for the hot V(1) decode path without touching multi-token or CUDA/ROCm paths.
+// High-occupancy T=1 SG=16 split-K GDN recurrence (RG=4, RPG=32, GS_COLS=32 -> 128 threads/WG = 8 SG-16 waves/WG):
+// preserves exact RG=4 left-associative reduction order (bit-exact with T>1 split, form 0, and form 2) while cutting
+// per-lane GRF footprint in half via SG=16 on Intel Xe2 without touching multi-token or CUDA/ROCm paths.
 template <bool BF16_STATE>
 struct GdnStepSplitT1Sg16Kernel {
-    static constexpr int kRg = 8;
-    static constexpr int kRpg = S / kRg;   // 16 rows/thread
+    static constexpr int kRg = RG;         // 4
+    static constexpr int kRpg = S / kRg;   // 32 rows/thread
     const float* state;
     float* state_wb;
     const float* hbuf;
@@ -689,13 +689,9 @@ struct GdnStepSplitT1Sg16Kernel {
             const int qk = S * h_k;
             float* const skf = reinterpret_cast<float*>(&sk[0]);
             float* const sqf = reinterpret_cast<float*>(&sq[0]);
-            if (tid < S) {
-                skf[tid] = hbuf[(size_t) (qk + qh * S + tid)];
-                sqf[tid] = hbuf[(size_t) (qh * S + tid)];
-            } else if (tid < S + GS_COLS) {
-                const int l = tid - S;
-                sv[l] = hbuf[(size_t) (2 * qk + head * S + c0 + l)];
-            }
+            skf[tid] = hbuf[(size_t) (qk + qh * S + tid)];
+            sqf[tid] = hbuf[(size_t) (qh * S + tid)];
+            if (tid < GS_COLS) sv[tid] = hbuf[(size_t) (2 * qk + head * S + c0 + tid)];
             float s[kRpg];
             const size_t st_off =
                 ((size_t) (rg * kRpg) * (size_t) h_v + (size_t) head) * (size_t) S + (size_t) col;
@@ -728,10 +724,7 @@ struct GdnStepSplitT1Sg16Kernel {
             }
             redk[rg * GS_COLS + lc] = kv;
             sycl::group_barrier(it.get_group());
-            const float kv_col =
-                ((redk[lc] + redk[GS_COLS + lc]) + (redk[2 * GS_COLS + lc] + redk[3 * GS_COLS + lc])) +
-                ((redk[4 * GS_COLS + lc] + redk[5 * GS_COLS + lc]) +
-                 (redk[6 * GS_COLS + lc] + redk[7 * GS_COLS + lc]));
+            const float kv_col = redk[lc] + redk[GS_COLS + lc] + redk[2 * GS_COLS + lc] + redk[3 * GS_COLS + lc];
             const float delta = (sv[lc] - g * kv_col) * bt;
             float o = 0.0f;
 #pragma unroll
@@ -749,10 +742,7 @@ struct GdnStepSplitT1Sg16Kernel {
             redo[rg * GS_COLS + lc] = o;
             sycl::group_barrier(it.get_group());
             if (rg == 0 && t_out_begin == 0) {
-                const float o_col =
-                    ((redo[lc] + redo[GS_COLS + lc]) + (redo[2 * GS_COLS + lc] + redo[3 * GS_COLS + lc])) +
-                    ((redo[4 * GS_COLS + lc] + redo[5 * GS_COLS + lc]) +
-                     (redo[6 * GS_COLS + lc] + redo[7 * GS_COLS + lc]));
+                const float o_col = redo[lc] + redo[GS_COLS + lc] + redo[2 * GS_COLS + lc] + redo[3 * GS_COLS + lc];
                 y[(size_t) (head * S + col)] = o_col * sycl::rsqrt((float) S);
             }
             if (n_keep != nullptr) {
@@ -783,6 +773,7 @@ struct GdnStepSplitNormSg16Kernel {
     bool silu;
     GdnStepHadQuantV2 hq;
     float hq_inv_sqrt;
+    sycl::local_accessor<float, 1> s_sq;
     sycl::local_accessor<float, 1> wsum;
     sycl::local_accessor<float, 1> s_hq;
 
@@ -800,13 +791,19 @@ struct GdnStepSplitNormSg16Kernel {
             const int col_global = head * S + col;
             const size_t at = (size_t) t * value_dim + (size_t) col_global;
             const float oc = y[at];
-            float sq_part = oc * oc;
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) sq_part += strata_shfl_xor(sg, sq_part, o);
-            if ((col & 15) == 0) wsum[col >> 4] = sq_part;
+            // Reproduce SG=32 warp_sum (o=16 then o=8,4,2,1) and left-associative wsum[0..3] bit-for-bit on SG=16.
+            s_sq[col] = oc * oc;
             sycl::group_barrier(it.get_group());
-            const float ss = ((wsum[0] + wsum[1]) + (wsum[2] + wsum[3])) +
-                             ((wsum[4] + wsum[5]) + (wsum[6] + wsum[7]));
+            const int w32 = col >> 5;
+            const int l32 = col & 31;
+            if (l32 < 16) {
+                float sq_part = s_sq[w32 * 32 + l32] + s_sq[w32 * 32 + l32 + 16];
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) sq_part += strata_shfl_xor(sg, sq_part, o);
+                if (l32 == 0) wsum[w32] = sq_part;
+            }
+            sycl::group_barrier(it.get_group());
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = sycl::rsqrt(ss / (float) S + eps);
             const float zz = z[at];
             const float gz = 1.0f / (1.0f + sycl::exp(-zz));
@@ -1037,12 +1034,13 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
         if (use_sg16) {
             return q.submit([&](sycl::handler& hd) {
                 const bool silu = gdn_silu_gate();
-                sycl::local_accessor<float, 1> wsum(sycl::range<1>(S / 16), hd);
+                sycl::local_accessor<float, 1> s_sq(sycl::range<1>(S), hd);
+                sycl::local_accessor<float, 1> wsum(sycl::range<1>(S / WARP), hd);
                 sycl::local_accessor<float, 1> s_hq(sycl::range<1>(HQ ? S : 1), hd);
                 hd.parallel_for(
                     sycl::nd_range<1>((size_t) h_v * rows * S, S),
                     GdnStepSplitNormSg16Kernel<HQ>{y, z, gamma, eps, h_v, T, n_keep, t_out_begin, silu, hq, hq_inv_sqrt,
-                                                   wsum, s_hq});
+                                                   s_sq, wsum, s_hq});
             });
         }
     }

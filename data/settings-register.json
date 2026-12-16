@@ -422,8 +422,8 @@
   },
   "DBG_GDN": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:1585",
-    "src/kernels/xe/verify_kernels.cpp:1664"
+    "src/kernels/xe/verify_kernels.cpp:1583",
+    "src/kernels/xe/verify_kernels.cpp:1662"
    ]
   },
   "DBG_NAN": {
@@ -798,7 +798,7 @@
   },
   "FETCH_GROUPS": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:2200"
+    "src/kernels/xe/verify_kernels.cpp:2198"
    ]
   },
   "FETCH_THREADS": {
@@ -887,8 +887,8 @@
   },
   "GDN_COMMIT_SPLIT": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:1625",
-    "src/kernels/xe/verify_kernels.cpp:1663"
+    "src/kernels/xe/verify_kernels.cpp:1623",
+    "src/kernels/xe/verify_kernels.cpp:1661"
    ]
   },
   "GDN_CONVL2": {
@@ -918,12 +918,12 @@
   },
   "GDN_STATE_BF16": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:1462"
+    "src/kernels/xe/verify_kernels.cpp:1460"
    ]
   },
   "GDN_STEP": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:1389"
+    "src/kernels/xe/verify_kernels.cpp:1387"
    ]
   },
   "GPU_FAULT_TEST": {
@@ -3518,7 +3518,7 @@
   },
   "TOP_PROB_SPLIT": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:2518"
+    "src/kernels/xe/verify_kernels.cpp:2516"
    ]
   },
   "TP2_PEER": {
