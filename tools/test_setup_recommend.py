@@ -57,9 +57,9 @@ class SizeByQuality(unittest.TestCase):
         self.assertTrue(setup.size_fits("sync", "Sync-XS", room(24, 16)))
         self.assertFalse(setup.size_fits("sync", "Sync-S", room(32, 11.99)))
         self.assertTrue(setup.size_fits("sync", "Sync-S", room(48, 0)))
-        self.assertEqual(setup.recommend_family(FirstModel.fams, room(64, 32)), "qwen4-35b-a3b-mix1")
+        self.assertEqual(setup.recommend_family(FirstModel.fams, room(64, 32)), "qwen4-35b-a3b-mix2")
         two = setup.room_of(64, [{"vram_gb": 32.0, "integrated": False}] * 2)
-        self.assertEqual(setup.recommend_family(FirstModel.fams, two), "qwen4-35b-a3b-mix1")
+        self.assertEqual(setup.recommend_family(FirstModel.fams, two), "qwen4-35b-a3b-mix2")
 
     def test_a_plain_moe_takes_the_best_that_ram_and_vram_hold_tested_or_not(self):
         self.assertEqual(setup.recommend_size("ornith", room(36, 4)), "Q5_K_M")    # untested, as the user chose
@@ -123,18 +123,18 @@ class FirstModel(unittest.TestCase):
 
     def test_the_first_this_pc_runs_in_the_users_order(self):
         # First-install recommendation ladder:
-        # 1) Qwen4-35B-A3B (MIX1), 2) SenseNova-Loop-9B (QSA), 3) Qwen3.5-2B.
-        cases = [((123.2, 32), ("qwen4-35b-a3b-mix1", "mix-xl")),
-                 ((123.2, 31.89), ("qwen4-35b-a3b-mix1", "mix-xl")),   # Arc Pro B70 reported VRAM
-                 ((16, 31.89), ("qwen4-35b-a3b-mix1", "mix-xl")),      # GPU-resident, no DRAM gate
-                 ((123.2, 24), ("qwen4-35b-a3b-mix1", "mix-l")),
-                 ((40, 16), ("qwen4-35b-a3b-mix1", "mix-l")),          # hybrid mix-l
-                 ((16, 20), ("qwen4-35b-a3b-mix1", "mix-m")),          # GPU-resident mix-m
-                 ((32, 11.99), ("qwen4-35b-a3b-mix1", "mix-m")),       # RTX 4070 + 32 GB RAM hybrid mix-m
-                 ((28, 8), ("qwen4-35b-a3b-mix1", "mix-s")),           # hybrid mix-s
-                 ((16, 16), ("qwen4-35b-a3b-mix1", "mix-s")),          # GPU-resident mix-s
-                 ((24, 4), ("qwen4-35b-a3b-mix1", "mix-xs")),          # hybrid mix-xs
-                 ((16, 11.99), ("qwen4-35b-a3b-mix1", "mix-xs")),      # RTX 4070 GPU-resident mix-xs
+        # 1) Qwen4-35B-A3B (MIX2), 2) SenseNova-Loop-9B (QSA), 3) Qwen3.5-2B.
+        cases = [((123.2, 32), ("qwen4-35b-a3b-mix2", "mix-xl")),
+                 ((123.2, 31.89), ("qwen4-35b-a3b-mix2", "mix-xl")),   # Arc Pro B70 reported VRAM
+                 ((16, 31.89), ("qwen4-35b-a3b-mix2", "mix-xl")),      # GPU-resident, no DRAM gate
+                 ((123.2, 24), ("qwen4-35b-a3b-mix2", "mix-l")),
+                 ((40, 16), ("qwen4-35b-a3b-mix2", "mix-l")),          # hybrid mix-l
+                 ((16, 20), ("qwen4-35b-a3b-mix2", "mix-m")),          # GPU-resident mix-m
+                 ((32, 11.99), ("qwen4-35b-a3b-mix2", "mix-m")),       # RTX 4070 + 32 GB RAM hybrid mix-m
+                 ((28, 8), ("qwen4-35b-a3b-mix2", "mix-s")),           # hybrid mix-s
+                 ((16, 16), ("qwen4-35b-a3b-mix2", "mix-s")),          # GPU-resident mix-s
+                 ((24, 4), ("qwen4-35b-a3b-mix2", "mix-xs")),          # hybrid mix-xs
+                 ((16, 11.99), ("qwen4-35b-a3b-mix2", "mix-xs")),      # RTX 4070 GPU-resident mix-xs
                  ((16, 10), ("sensenova-loop-qsa", "Q5_K_M")),
                  ((16, 8), ("sensenova-loop-qsa", "Q4_K_M")),          # 8 GB GPU with default --kv i6r
                  ((16, 6), ("qwen35-2b", "Q8_0")),
@@ -147,11 +147,11 @@ class FirstModel(unittest.TestCase):
             # Strix Halo (UMA APU with small carve-out): uma_gb selects mix-xl
             halo = setup.room_of(120, [{"vram_gb": 0.0, "carve_gb": 2.0, "uma_gb": 116.0, "integrated": True}])
             f, s = setup.first_choice(self.fams, halo)
-            self.assertEqual((f, s or setup.recommend_size(f, halo)), ("qwen4-35b-a3b-mix1", "mix-xl"))
+            self.assertEqual((f, s or setup.recommend_size(f, halo)), ("qwen4-35b-a3b-mix2", "mix-xl"))
 
     def test_sensenova_where_inkling_does_not_run(self):
-        # the ladder's step after Qwen4-35B-A3B (MIX1): SenseNova-Loop-9B (QSA), then Qwen3.5-2B
-        fams = [f for f in self.fams if f != "qwen4-35b-a3b-mix1"] + list(OTHER_BRANCHES["FAMILIES"])
+        # the ladder's step after Qwen4-35B-A3B (MIX2): SenseNova-Loop-9B (QSA), then Qwen3.5-2B
+        fams = [f for f in self.fams if f != "qwen4-35b-a3b-mix2"] + list(OTHER_BRANCHES["FAMILIES"])
         with with_other_branches():
             for (ram, vram), expected in [((20, 16), ("sensenova-loop-qsa", "Q8_0")),
                                           ((20, 10), ("sensenova-loop-qsa", "Q5_K_M")),
@@ -162,7 +162,7 @@ class FirstModel(unittest.TestCase):
 
     def test_inkling_ablit_qsa_is_the_ladders_and_plain_inkling_is_not(self):
         steps = [f for f, *_ in setup.FIRST_CHOICE]
-        self.assertEqual(steps, ["qwen4-35b-a3b-mix1", "sensenova-loop-qsa", "qwen35-2b"])
+        self.assertEqual(steps, ["qwen4-35b-a3b-mix2", "sensenova-loop-qsa", "qwen35-2b"])
         for manual in ("sync", "sc117-swift", "qwen38-yasakani-loop-qsa", "signal2", "edge0",
                        "usuzumi", "gigachat4", "ernie55-maya", "inkling", "inkling-qsa", "image-only"):
             self.assertNotIn(manual, steps)
@@ -177,18 +177,18 @@ class FirstModel(unittest.TestCase):
         self.assertFalse(setup.gpu_holds_most("IQ3_XXS", two))
 
     def test_signal2_where_the_ram_is_plenty_else_sync(self):
-        # Signal-2, Sync, and SC117 Swift are manual-select only; both single-GPU and multi-GPU select MIX1.
+        # Signal-2, Sync, and SC117 Swift are manual-select only; both single-GPU and multi-GPU select MIX2.
         fams = [f for f in self.fams] + list(OTHER_BRANCHES["FAMILIES"])
         with with_other_branches():
-            self.assertEqual(self.first(123.2, 32, fams), ("qwen4-35b-a3b-mix1", "mix-xl"))
-            self.assertEqual(self.first(92, 16, fams), ("qwen4-35b-a3b-mix1", "mix-l"))
-            self.assertEqual(self.first(62.7, 16, fams), ("qwen4-35b-a3b-mix1", "mix-l"))
+            self.assertEqual(self.first(123.2, 32, fams), ("qwen4-35b-a3b-mix2", "mix-xl"))
+            self.assertEqual(self.first(92, 16, fams), ("qwen4-35b-a3b-mix2", "mix-l"))
+            self.assertEqual(self.first(62.7, 16, fams), ("qwen4-35b-a3b-mix2", "mix-l"))
             two = setup.room_of(123.2, [{"vram_gb": 24.0, "integrated": False}] * 2)
             f, s = setup.first_choice(fams, two)
-            self.assertEqual((f, s or setup.recommend_size(f, two)), ("qwen4-35b-a3b-mix1", "mix-xl"))
+            self.assertEqual((f, s or setup.recommend_size(f, two)), ("qwen4-35b-a3b-mix2", "mix-xl"))
 
     def test_a_family_not_registered_is_passed_over(self):
-        gone = ("qwen4-35b-a3b-mix1", "sensenova-loop-qsa")
+        gone = ("qwen4-35b-a3b-mix2", "sensenova-loop-qsa")
         self.assertTrue(set(gone) <= {f for f, *_ in setup.FIRST_CHOICE})
         with without_families(*gone):
             fams = [f for f in setup.FAMILIES if f not in (setup.CUSTOM, "edge0", "image-only")]
@@ -239,7 +239,7 @@ class Levels(unittest.TestCase):
         with mock.patch.object(setup, "say"), \
                 mock.patch.object(setup, "ask", side_effect=lambda q, choices, default, yes: default) as ask:
             family, quant = setup.ask_tiers(fams, setup.recommend_family(fams, r), r, None, True)
-        self.assertEqual((family, quant), ("qwen4-35b-a3b-mix1", None))
+        self.assertEqual((family, quant), ("qwen4-35b-a3b-mix2", None))
         self.assertEqual([c.args[0] for c in ask.call_args_list], ["Which model?", "Which quantization?"])
 
     def test_a_level_of_one_choice_is_not_asked(self):

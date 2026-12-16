@@ -207,7 +207,7 @@ HF_REVISIONS = {
     "summerAIO/Suzume-1Bv0": "7c57e6ba9e2d3dd16ef9a9f989b9c84752bbf11a",                            # 2026-12-06
     "summerAIO/Suzume-1Bv0-SFT": "fd2efce89483aaa1b6a5383278bc2bdfe049e73e",                        # 2026-12-08
     "strata-engine/Qwen4-35B-A3B-Strata": "e41f3637798568c4e0f7844bf14c217bbbe0f69e",              # 2026-12-05
-    "MistVVK/Qwen4-35B-A3B-MIX1": "486b94a74e86282398d43dc2993b25777941d6ae",                      # 2026-12-06
+    "MistVVK/Qwen4-35B-A3B-MIX1": "86edaccaca3de40f1d930c2a7cc56a56f0a41382",                      # 2026-12-16 MIX2
     "StillDeadcode/inkling-2-mini-iq4r-v4": "e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e",            # 2026-12-02
 }
 
@@ -2011,61 +2011,67 @@ FAMILIES["qwen4-35b-a3b-atomicchat"] = {
     "loop_spec": FAMILIES["qwen4-35b-a3b"]["loop_spec"],
     "license": "Apache-2.0: https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF",
 }
-# Qwen4-35B-A3B MIX1 (IQR-V4 mixed-bit .mix v1 containers by MistVVK, Apache-2.0): 5 VRAM tiers paired automatically
-# with external PLE tables (Q8_0 for mix-xl/mix-l; IQ4_NL for mix-m/mix-s/mix-xs, reusing Q8_0 if already present).
-# Vision encoder, MTP draft layer, DFly2-KV drafter, Twindex, refusal cvec, and Loop adapter
+# Qwen4-35B-A3B MIX2 (W×A8 mixed-bit .mix v2 containers by MistVVK, Apache-2.0): 6 VRAM tiers calibrated for 256K
+# context and paired automatically with external PLE tables (Q8_0 for mix-xl/mix-l; IQ4_NL for mix-m/s/xs/xxs,
+# reusing Q8_0 if already present).
+# Vision encoder, MTP draft layer, DFlash2/DFly2 drafters, Twindex, refusal cvec, and Loop adapter
 # are shared with qwen4-35b-a3b.
-_QWEN4_35B_MIX1 = "MistVVK/Qwen4-35B-A3B-MIX1"
-_QWEN4_35B_MIX1_PLE_Q8 = "Qwen4-35B-A3B-PLE-Q8_0.gguf"
-_QWEN4_35B_MIX1_PLE_IQ4 = "Qwen4-35B-A3B-PLE-IQ4_NL.gguf"
-QWEN4_35B_MIX1_SHARDS: dict[str, tuple[int, str]] = {
+_QWEN4_35B_MIX2 = "MistVVK/Qwen4-35B-A3B-MIX1"
+_QWEN4_35B_MIX2_PLE_Q8 = "Qwen4-35B-A3B-PLE-Q8_0.gguf"
+_QWEN4_35B_MIX2_PLE_IQ4 = "Qwen4-35B-A3B-PLE-IQ4_NL.gguf"
+QWEN4_35B_MIX2_SHARDS: dict[str, tuple[int, str]] = {
     "Qwen4-35B-A3B-mix-xl.mix": (
-        28943660032, "4dbdac45e90e96c07f0126c3c8adf510e965950ddeea85c649e3f8f76274b55e"),
+        26835005184, "c8302f36c346d1818e7fa7df43511cc6932d82044467b7837dcbf49e1269f245"),
     "Qwen4-35B-A3B-mix-l.mix": (
-        20323665408, "e4b60ea191fad175a2d4053e50d7ce0ff14d8395d1f9e041ee544f29682c2582"),
+        19855766784, "ac9b5c37871e00055349530f3374e3c73c046a6f97a920c99834fbbd932dc175"),
     "Qwen4-35B-A3B-mix-m.mix": (
-        16348515584, "fc149815380809c323b2f24972ebbba42d6fda3ff0b4408bddd7428c1571d33f"),
+        16097737472, "1ab7506aa694161dd26c5c9bd9a5149859f6d3540af048e335cb6fea38c4bf53"),
     "Qwen4-35B-A3B-mix-s.mix": (
-        13354306816, "ebb94d5f329322201cc0409dde0ccbc44f775b779cfee9f497d94b1f43ffd5e3"),
+        12339579648, "217d3910157490c9c959d93a2aadf12ac8cf60503995d572ce3a2a9973bd77c1"),
     "Qwen4-35B-A3B-mix-xs.mix": (
-        11165404416, "d0480252f24b9048df1cd7c1785e554ba8a153591e247281d8595ed92ec45bf5"),
-    _QWEN4_35B_MIX1_PLE_Q8: (
+        10460531456, "3fc955868e4d4261f16de8206badb977758c0cb6fa03065cd9bea549c5f6988a"),
+    "Qwen4-35B-A3B-mix-xxs.mix": (
+        8313080576, "f0ec295fd64ce77a6c3b74b5e46aa2950f4faa988dfa263a34bef3ae72345e16"),
+    _QWEN4_35B_MIX2_PLE_Q8: (
         21760488352, "4123e1f2fbab2d0d6c820e1c83043209a2dabfa642841c243c4a97123b869422"),
-    _QWEN4_35B_MIX1_PLE_IQ4: (
+    _QWEN4_35B_MIX2_PLE_IQ4: (
         11520258976, "7c3b736cbf47d66cf5cf8ed5b10628ffe0633fc5f3bd2e49280856d9a4da180c"),
 }
-QWEN4_35B_MIX1_MODELS: dict[str, dict[str, Any]] = {
-    "mix-xs": {"about": "MIX1 XS (~10.4 GiB body, IQ4_NL PLE; 4 GB+ VRAM hybrid or 12 GB GPU all-resident)",
-               "download_gb": 22.7, "ram_gb": 24, "arena_gb": 10.4, "vision": True, "tested": True},
-    "mix-s": {"about": "MIX1 S (~12.4 GiB body, IQ4_NL PLE; 8 GB+ VRAM hybrid or 16 GB GPU all-resident)",
-              "download_gb": 24.9, "ram_gb": 28, "arena_gb": 12.4, "vision": True},
-    "mix-m": {"about": "MIX1 M (~15.2 GiB body, IQ4_NL PLE; 12 GB+ VRAM hybrid or 24 GB GPU all-resident)",
-              "download_gb": 27.9, "ram_gb": 32, "arena_gb": 15.2, "vision": True},
-    "mix-l": {"about": "MIX1 L (~18.9 GiB body, Q8_0 PLE; 16 GB+ VRAM hybrid or 24-32 GB GPU all-resident)",
-              "download_gb": 42.1, "ram_gb": 40, "arena_gb": 18.9, "vision": True, "tested": True},
-    "mix-xl": {"about": "MIX1 XL (~27.0 GiB body, Q8_0 PLE; 32 GB GPU all-resident)",
-               "download_gb": 50.7, "ram_gb": 48, "arena_gb": 27.0, "vision": True, "tested": True},
+QWEN4_35B_MIX2_MODELS: dict[str, dict[str, Any]] = {
+    "mix-xxs": {"about": "MIX2 XXS (~7.7 GiB body, IQ4_NL PLE; 4 GB+ VRAM hybrid or 12 GB GPU 256K resident)",
+                "download_gb": 19.8, "ram_gb": 20, "arena_gb": 7.7, "vision": True},
+    "mix-xs": {"about": "MIX2 XS (~9.7 GiB body, IQ4_NL PLE; 4 GB+ VRAM hybrid or 12 GB GPU all-resident)",
+               "download_gb": 22.0, "ram_gb": 24, "arena_gb": 9.7, "vision": True, "tested": True},
+    "mix-s": {"about": "MIX2 S (~11.5 GiB body, IQ4_NL PLE; 8 GB+ VRAM hybrid or 16 GB GPU all-resident)",
+              "download_gb": 23.9, "ram_gb": 28, "arena_gb": 11.5, "vision": True, "tested": True},
+    "mix-m": {"about": "MIX2 M (~15.0 GiB body, IQ4_NL PLE; 12 GB+ VRAM hybrid or 20-24 GB GPU all-resident)",
+              "download_gb": 27.6, "ram_gb": 32, "arena_gb": 15.0, "vision": True, "tested": True},
+    "mix-l": {"about": "MIX2 L (~18.5 GiB body, Q8_0 PLE; 16 GB+ VRAM hybrid or 24-32 GB GPU all-resident)",
+              "download_gb": 41.6, "ram_gb": 40, "arena_gb": 18.5, "vision": True, "tested": True},
+    "mix-xl": {"about": "MIX2 XL (~25.0 GiB body, Q8_0 PLE; 32 GB GPU all-resident)",
+               "download_gb": 48.6, "ram_gb": 48, "arena_gb": 25.0, "vision": True, "tested": True},
 }
-FAMILIES["qwen4-35b-a3b-mix1"] = {
-    "title": "Qwen4-35B-A3B (MIX1)",
-    "by": "Qwen (Apache-2.0), MIX1 (.mix IQR-V4) by MistVVK",
-    "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); mixed-bit IQR-V4 (.mix) with "
+FAMILIES["qwen4-35b-a3b-mix2"] = {
+    "title": "Qwen4-35B-A3B (MIX2)",
+    "by": "Qwen (Apache-2.0), MIX2 (.mix v2 W×A8) by MistVVK",
+    "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); mixed-bit W×A8 (.mix v2) with "
              "automatic PLE pairing, vision, MTP, DFlash2 and Twindex",
-    "hf": hf(_QWEN4_35B_MIX1),
+    "hf": hf(_QWEN4_35B_MIX2),
     "file": "Qwen4-35B-A3B-{q}.mix",
     "shards": 1,
-    "mix1": True,
+    "mix2": True,
     "ple_auto": {
-        "mix-xl": _QWEN4_35B_MIX1_PLE_Q8,
-        "mix-l": _QWEN4_35B_MIX1_PLE_Q8,
-        "mix-m": _QWEN4_35B_MIX1_PLE_IQ4,
-        "mix-s": _QWEN4_35B_MIX1_PLE_IQ4,
-        "mix-xs": _QWEN4_35B_MIX1_PLE_IQ4,
+        "mix-xl": _QWEN4_35B_MIX2_PLE_Q8,
+        "mix-l": _QWEN4_35B_MIX2_PLE_Q8,
+        "mix-m": _QWEN4_35B_MIX2_PLE_IQ4,
+        "mix-s": _QWEN4_35B_MIX2_PLE_IQ4,
+        "mix-xs": _QWEN4_35B_MIX2_PLE_IQ4,
+        "mix-xxs": _QWEN4_35B_MIX2_PLE_IQ4,
     },
-    "ple_upgrade": _QWEN4_35B_MIX1_PLE_Q8,
-    "tag": "qwen4-35b-a3b-mix1-",
-    "name": "qwen4-35b-a3b-mix1",
-    "models": QWEN4_35B_MIX1_MODELS,
+    "ple_upgrade": _QWEN4_35B_MIX2_PLE_Q8,
+    "tag": "qwen4-35b-a3b-mix2-",
+    "name": "qwen4-35b-a3b-mix2",
+    "models": QWEN4_35B_MIX2_MODELS,
     "vision": True,
     "mmproj_hf": hf(_QWEN4_35B),
     "mmproj": "mmproj-BF16.gguf",
@@ -2074,7 +2080,7 @@ FAMILIES["qwen4-35b-a3b-mix1"] = {
     "mtp_dir": "mtp/rt-qwen4-35b-a3b",
     "dflash2": "qwen4-35b-a3b",
     "dfly2": "qwen4-35b-a3b",
-    "sha256": QWEN4_35B_MIX1_SHARDS,
+    "sha256": QWEN4_35B_MIX2_SHARDS,
     "refusal_cvec": "qwen4-35b-a3b",
     "twindex": "qwen4-35b-a3b",
     "loop_spec": FAMILIES["qwen4-35b-a3b"]["loop_spec"],
@@ -3297,7 +3303,7 @@ VARIANTS = {"original": "the original", "swift": "Swift 1.5 (UkisAI's fine-tune)
 QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
               "yasakani": "YASAKANI (trellis-coded .yskn)",
               "iqr-v4": "IQR-V4 (.rad by StillDeadcode)",
-              "mix1": "MIX1 (IQR-V4 mixed-bit .mix by MistVVK)",
+              "mix2": "MIX2 (W×A8 mixed-bit .mix v2 by MistVVK)",
               "gyro": "Gyro by agentionai", "sync": "Sync by hiruhiru2005",
               "ad": "AD by AtomicChat", "ornith-ai": "GGUFs by Ornith AI", "gsq-rco-pfeifferj": "GSQ-RCO by pfeifferj",
               "dealignai": "GGUFs by dealignai", "llm-jp": "GGUFs by LLM-jp", "apex": "APEX by SC117",
@@ -3327,7 +3333,7 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "sc117-swift": ("qwen3.8-flash-next", "swift-sc117", "gsq-rco"),
     "huihui-unsloth": ("qwen3.8-flash-next", "huihui-ai", "unsloth"),
     "huihui-swift": ("qwen3.8-flash-next", "swift-huihui-ai", "gsq-rco"),
-    "qwen4-35b-a3b-mix1": ("qwen4-35b-a3b", "original", "mix1"),
+    "qwen4-35b-a3b-mix2": ("qwen4-35b-a3b", "original", "mix2"),
     "qwen4-35b-a3b": ("qwen4-35b-a3b", "original", "unsloth"),
     "qwen4-35b-a3b-atomicchat": ("qwen4-35b-a3b", "original", "ad"),
     # Qwen3.8-27B: Loop + QSA first (default ON for external add-ons), YASAKANI and IQR-V4 first among quantizers.
@@ -3390,7 +3396,7 @@ ADDON_QSA_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen3
 ADDON_LOOP_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen38-iqr-v4",
                     "qwen", "unsloth", "gyro", "sync", "atomicchat", "swift", "sc117", "sc117-swift",
                     "huihui-unsloth", "huihui-swift", "signal2", "qwen4-35b-a3b", "qwen4-35b-a3b-atomicchat",
-                    "qwen4-35b-a3b-mix1"}
+                    "qwen4-35b-a3b-mix2"}
 for _f, _d in FAMILIES.items():
     if _f in ADDON_QSA_BASES:
         _d["qsa_addon"] = True
@@ -3454,17 +3460,18 @@ BASE_ABOUT = {"qwen3.8-flash-next": "Qwen's model, the one XeStrata is made for"
 # Signal-2's RAM at its peak (GiB, the engine's resident set): 58.6 to 64.4 in the runs of 2026-11-22 (Arc Pro B70,
 # its n-gram table in RAM: --ple-io ram, 1K and 4K prompts, 512 tokens of decode), the largest kept
 SIGNAL2_PEAK_RAM_GB = 64.4
-# Qwen4-35B-A3B MIX1 fit thresholds: (resident_vram_gb, hybrid_ram_gb, hybrid_vram_gb).
+# Qwen4-35B-A3B MIX2 fit thresholds: (resident_vram_gb, hybrid_ram_gb, hybrid_vram_gb).
 # Nominal GPU/RAM classes use -0.5 GB VRAM / -1.0 GB RAM tolerance so real hardware (e.g. Arc Pro B70 at
 # 31.89 GB, RTX 4070 at 11.99 GB, 32 GB RAM at ~31.2 GB) lands in its intended tier.
-MIX1_VRAM_MARGIN_GB = 0.5
-MIX1_RAM_MARGIN_GB = 1.0
-QWEN4_35B_MIX1_FIT: dict[str, tuple[float, float | None, float | None]] = {
+MIX2_VRAM_MARGIN_GB = 0.5
+MIX2_RAM_MARGIN_GB = 1.0
+QWEN4_35B_MIX2_FIT: dict[str, tuple[float, float | None, float | None]] = {
     "mix-xl": (32.0, None, None),
     "mix-l": (24.0, 40.0, 16.0),
     "mix-m": (20.0, 32.0, 12.0),
     "mix-s": (16.0, 28.0, 8.0),
     "mix-xs": (12.0, 24.0, 4.0),
+    "mix-xxs": (12.0, 20.0, 4.0),
 }
 # SenseNova-Loop-9B (QSA) defaults to --kv i6r (~0.71 GB at 32K vs ~1.88 GB FP16), so Q4_K_M (~7.68 GB) fits 8 GB GPUs.
 SENSENOVA_QSA_VRAM_GB: dict[str, float] = {
@@ -3474,11 +3481,11 @@ SENSENOVA_QSA_VRAM_GB: dict[str, float] = {
 }
 # First-install recommendation ladder (first_choice).
 # Each entry: (family, sizes_best_first_or_None, peak_ram_gb_or_None, gpu_holds_most, min_gpus).
-# 1) Qwen4-35B-A3B (MIX1), 2) SenseNova-Loop-9B (QSA), 3) Qwen3.5-2B.
+# 1) Qwen4-35B-A3B (MIX2), 2) SenseNova-Loop-9B (QSA), 3) Qwen3.5-2B.
 # Manual-select only (never in FIRST_CHOICE): sync, sc117-swift, signal2, qwen38-yasakani-loop-qsa, ERNIE-5.5,
 # GigaChat 4 37B-A4B, Edge0, Usuzumi v2, image-only.
 FIRST_CHOICE = (
-    ("qwen4-35b-a3b-mix1", None, None, False, 1),
+    ("qwen4-35b-a3b-mix2", None, None, False, 1),
     ("sensenova-loop-qsa", None, None, False, 1),
     ("qwen35-2b", None, None, False, 1),
 )
@@ -3508,7 +3515,7 @@ REPO_PINS: dict[str, dict[str, tuple[int, str]]] = {
     "AtomicChat/Qwen3.8-Flash-Next-GGUF": ATOMICCHAT_FILES,
     _QWEN4_35B: QWEN4_35B_SHARDS,
     _QWEN4_35B_AD: QWEN4_35B_AD_SHARDS,
-    _QWEN4_35B_MIX1: QWEN4_35B_MIX1_SHARDS,
+    _QWEN4_35B_MIX2: QWEN4_35B_MIX2_SHARDS,
 }
 for _fam in PLAIN_FAMILIES.values():                 # the other models' files, from their own tables
     for _d in _fam["models"].values():
@@ -6840,10 +6847,10 @@ def gguf_dir_problem(folder: Path, first: Path, fam: dict, model: str) -> tuple 
     return f"{folder} has no {fam['title']} {model} file", hint
 
 
-def mix1_auto_ple(fam: dict[str, Any], model: str, ple_dir: Path) -> Path:
-    """Resolve the automatic PLE table path for a MIX1 model without prompting the user.
+def mix2_auto_ple(fam: dict[str, Any], model: str, ple_dir: Path) -> Path:
+    """Resolve the automatic PLE table path for a MIX2 model without prompting the user.
 
-    High-precision lines (mix-xl, mix-l) always select Q8_0 PLE; compact lines (mix-m, mix-s, mix-xs)
+    High-precision lines (mix-xl, mix-l) always select Q8_0 PLE; compact lines (mix-m, mix-s, mix-xs, mix-xxs)
     select IQ4_NL PLE unless Q8_0 PLE is already downloaded in `ple_dir` (reused automatically).
     """
     ple_map = fam.get("ple_auto", {})
@@ -6871,7 +6878,7 @@ def check_shards(shards):
             fail(f"missing {s}")
         if s.suffix.lower() in (".mix", ".rad"):
             if not ST.is_rad_file(s):
-                fail(f"{s.name} is not a valid MIX1 / .rad container", "delete it and run setup again")
+                fail(f"{s.name} is not a valid MIX2 / .rad container", "delete it and run setup again")
             continue
         try:
             g = GGUFFile(s)
@@ -9073,22 +9080,22 @@ def size_fits(family: str, size: str, room: Room) -> bool:
             return bool(fam.get("cpu")) and cpu_ram_gb(fam, cpu_ctx(fam, room.ram)) <= room.ram
         if fam.get("dense"):
             if family == "sensenova-loop-qsa" and size in SENSENOVA_QSA_VRAM_GB:
-                return max(room.gpu_gb, room.uma_gb) >= SENSENOVA_QSA_VRAM_GB[size] - MIX1_VRAM_MARGIN_GB
+                return max(room.gpu_gb, room.uma_gb) >= SENSENOVA_QSA_VRAM_GB[size] - MIX2_VRAM_MARGIN_GB
             return room.gpu_gb >= dense_vram_gb(fam, d, min(DENSE_MIN_CTX, fam["max_context"]))
         if d.get("card_gb"):    # Inkling-2-Mini: every expert on one card (INKLING_CARD_GB; plain_vram is its less 5)
             return room.plain_vram + 5 >= d["card_gb"] and room.ram >= 8
         return room.ram + room.plain_vram >= d["size"] / 1e9 + 8
     d = model_spec(size, family)
-    if family == "qwen4-35b-a3b-mix1" and size in QWEN4_35B_MIX1_FIT:
+    if family == "qwen4-35b-a3b-mix2" and size in QWEN4_35B_MIX2_FIT:
         if room.on_cpu:
             return False
-        res_vram, hyb_ram, hyb_vram = QWEN4_35B_MIX1_FIT[size]
+        res_vram, hyb_ram, hyb_vram = QWEN4_35B_MIX2_FIT[size]
         eff_vram = max(room.vram, room.uma_gb)
-        if eff_vram >= res_vram - MIX1_VRAM_MARGIN_GB:
+        if eff_vram >= res_vram - MIX2_VRAM_MARGIN_GB:
             return True
         return (hyb_ram is not None and hyb_vram is not None
-                and room.ram >= hyb_ram - MIX1_RAM_MARGIN_GB
-                and eff_vram >= hyb_vram - MIX1_VRAM_MARGIN_GB)
+                and room.ram >= hyb_ram - MIX2_RAM_MARGIN_GB
+                and eff_vram >= hyb_vram - MIX2_VRAM_MARGIN_GB)
     if family == "sync":
         return room.ram >= d["ram_gb"] and (size != "Sync-S" or room.vram >= 12 or room.ram >= 48)
     if d.get("budget"):
@@ -9266,7 +9273,7 @@ def files_gb(family: str, model: str) -> float:
         return sum(n for files in (sync_models.PACK_FILES[model], sync_models.SHARED_FILES)
                    for n, _ in files.values()) / 1e9
     pins = [published_pin(model_file(fam, model, i), fam, model) for i in range(1, model_shards(fam, model) + 1)]
-    if fam.get("mix1") and model in fam.get("ple_auto", {}):
+    if fam.get("mix2") and model in fam.get("ple_auto", {}):
         pins.append(published_pin(fam["ple_auto"][model], fam, model))
     if None in pins:
         raise KeyError(f"{family} {model}: a model file without a pinned size")
@@ -12924,7 +12931,7 @@ def describe() -> dict:
             for m in names:
                 d = model_spec(m, f)
                 low = not d.get("budget") and low_ram_needed(m, ram, f) and low_ram_fits(m, ram, vram, f)
-                fits = (("yes" if size_fits(f, m, room) else "no") if f in ("sync", "qwen4-35b-a3b-mix1") else
+                fits = (("yes" if size_fits(f, m, room) else "no") if f in ("sync", "qwen4-35b-a3b-mix2") else
                         "budget" if d.get("budget") else "yes" if ram >= d["ram_gb"] else "low-ram" if low else
                         "no")
                 models.append({"id": m, "about": d["about"], "download_gb": round(files_gb(f, m), 1),
@@ -13892,11 +13899,11 @@ def main() -> int:
                            for f in ([a.family] if a.family else PLAIN_FAMILIES) if f in PLAIN_FAMILIES))
         image_only_ok = (not a.family and not a.check and "image-only" in FAMILIES
                          and runs_here("image-only", step1_room))
-        mix1_ok = (a.family == "qwen4-35b-a3b-mix1" and runs_here("qwen4-35b-a3b-mix1", step1_room))
+        mix2_ok = (a.family == "qwen4-35b-a3b-mix2" and runs_here("qwen4-35b-a3b-mix2", step1_room))
         flash_next_ssd_ok = (ram >= 8 and bool(a.family) and not image_only_req
                              and a.family not in PLAIN_FAMILIES and not FAMILIES.get(a.family, {}).get("edge0"))
         if (not image_only_req and ram < need - 4 and not a.check and not low_ok
-                and not plain_ok and not image_only_ok and not mix1_ok and not flash_next_ssd_ok):
+                and not plain_ok and not image_only_ok and not mix2_ok and not flash_next_ssd_ok):
             setup_ram_stop(a.family, ram, need)
         if image_only_req:
             ok(f"RAM: {ram:.0f} GB")
@@ -14006,9 +14013,9 @@ def main() -> int:
     if fam.get("image_only"):
         ok(f"model: {fam['title']}")
         return setup_image_only(a, gpu, found, gpu_chosen, port, adopted)
-    mix1_gpu_ok = family == "qwen4-35b-a3b-mix1" and runs_here(family, step2_room)
+    mix2_gpu_ok = family == "qwen4-35b-a3b-mix2" and runs_here(family, step2_room)
     if not on_cpu and family not in PLAIN_FAMILIES and not fam.get("edge0") and not fam.get("image_only") \
-            and not mix1_gpu_ok and ram < minimum_setup_ram(family) - 4 and not low_ok:
+            and not mix2_gpu_ok and ram < minimum_setup_ram(family) - 4 and not low_ok:
         need_fam = minimum_setup_ram(family)
         if ram < 8:
             setup_ram_stop(family, ram, need_fam)
@@ -14241,15 +14248,15 @@ def main() -> int:
                           vision, low_ram, resident, scaling, rope_scale, vis_budget=vis_budget,
                           cvec_path=cvec_path, cvec_key=cvec_key)
     own = bool(a.gguf_dir or a.custom)                 # the person's own files: never downloaded, deleted or marked
-    is_mix1 = bool(fam.get("mix1"))
+    is_mix2 = bool(fam.get("mix2"))
     models_dir = (Path(a.gguf_dir) if a.gguf_dir else
-                  (Path(a.models_dir) / fam["name"] if is_mix1 else Path(a.models_dir) / tag))
+                  (Path(a.models_dir) / fam["name"] if is_mix2 else Path(a.models_dir) / tag))
     shards = gguf_dir_shards(models_dir, fam, model) if a.gguf_dir else \
         [models_dir / model_file(fam, model, i) for i in range(1, model_shards(fam, model) + 1)]
-    mix1_ple: Path | None = None
-    if is_mix1 and not a.custom:
-        mix1_ple = mix1_auto_ple(fam, model, models_dir)
-        shards.append(mix1_ple)
+    mix2_ple: Path | None = None
+    if is_mix2 and not a.custom:
+        mix2_ple = mix2_auto_ple(fam, model, models_dir)
+        shards.append(mix2_ple)
     if a.custom:
         shards = [Path(f["path"]) for f in a.custom["files"]]
         models_dir = shards[0].parent
@@ -14377,8 +14384,8 @@ def main() -> int:
     step(6, "preparing the model for XeStrata")
     pack = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     env = dict(os.environ)
-    if is_mix1:
-        ok(f"MIX1 container ready (no pack conversion needed; PLE: {mix1_ple.name if mix1_ple else 'auto'})")
+    if is_mix2:
+        ok(f"MIX2 container ready (no pack conversion needed; PLE: {mix2_ple.name if mix2_ple else 'auto'})")
     elif model == "Q2_0" and avx512 and family == "qwen":
         # the Q2_0 experts repacked for the AVX-512 kernel (the measured speed): a one-time ~40 GB conversion
         if not (pack / "index.txt").exists() or not (pack / "experts.bin").exists():   # index.txt is written last
@@ -14497,10 +14504,10 @@ def main() -> int:
     step(7, "writing the model's settings" if PACKAGED else "writing the start script")
     sys.path.insert(0, str(ROOT / "tools"))
     from gguf_reader import GGUFFile                   # the PLE table's shard: shard 2 (original) or 1 (Swift)
-    if is_mix1:
-        ple = mix1_ple
+    if is_mix2:
+        ple = mix2_ple
         if ple is None or not ple.exists():
-            fail("MIX1 model is missing its external PLE table GGUF")
+            fail("MIX2 model is missing its external PLE table GGUF")
         args = ["--native", str(shards[0]), "--ple-gguf", str(ple),
                 "--prefill", "auto", "--spec", "auto", "--spec-min-p", "0.5", "--mtp", str(rt),
                 "--max-context", "auto" if ctx == 0 else str(ctx)]
@@ -14628,7 +14635,7 @@ def main() -> int:
         append_refusal_cvec_args(args, cvec_path, cvec_key)
     fetch_twindex(data, fam.get("twindex"))
     cfg: dict[str, Any] = {"exe": str(eng / EXE), "args": args, "cwd": str(STATE),
-                           "tokenizer": str(shards[0]) if is_mix1 else str(pack / "tokenizer"),
+                           "tokenizer": str(shards[0]) if is_mix2 else str(pack / "tokenizer"),
                            "model_name": served_name(family, model), "family": family,
                            "log": str(STATE / f"xestrata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
     if gpu_chosen or sum(1 for x in found if gpu_problem(x) is None) > 1:

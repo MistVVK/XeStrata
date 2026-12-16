@@ -262,13 +262,13 @@ python $u/sync_collect.py $o/serve xe<VERSION> <upstream tag>                 # 
 
 `XE` and `UP` are as above, and so are `XE_ROOT` and `UP_ROOT` (their `serve/server.py`); everyday use runs at a 262144 context with what setup writes for it.
 
-### Qwen4-35B-A3B (MIX1)
+### Qwen4-35B-A3B (MIX2)
 
-And one more on the same three GPUs (replacing Sync-M and Qwen3.8-27B YASAKANI, the user's decision of 2026-12-10; XeStrata alone, no comparison engine): **Qwen4-35B-A3B MIX1** (`mix-m`, `<data>/models/qwen4-35b-a3b-mix1/Qwen4-35B-A3B-mix-m.mix` paired with `Qwen4-35B-A3B-PLE-IQ4_NL.gguf`, kept on both the development machine and the AMD machine).
+And one more on the same three GPUs (replacing Sync-M and Qwen3.8-27B YASAKANI, the user's decision of 2026-12-10; XeStrata alone, no comparison engine): **Qwen4-35B-A3B MIX2** (`mix-m`, `<data>/models/qwen4-35b-a3b-mix2/Qwen4-35B-A3B-mix-m.mix` paired with `Qwen4-35B-A3B-PLE-IQ4_NL.gguf`, kept on both the development machine and the AMD machine).
 
 - **Options (setup defaults)**: `--native <mix-m> --ple-gguf <PLE-IQ4_NL> --prefill auto --spec auto --spec-min-p 0.5 --mtp <data>/mtp/rt-qwen4-35b-a3b --draft auto --draft-model <data>/models/Qwen4-35B-A3B/qwen4-35b-a3b-dfly2.q8_0.pack` (Twindex auto-loaded from `<data>/models/twindex/`; `--loop` off).
 - **Context and tiers**: `1K`, `4K`, `32K`, `262K` with what setup writes for each context (`1K`/`4K`: `--max-context 8192`; `32K`: `--max-context 32768 --kv int8`; `262K`: `--max-context 262144 --kv int8` plus `--kv-resident` where RAM holds it), using fixed Qwen4 prompt IDs under `<data>/ids/release-qwen4/` (generated once with Qwen4's tokenizer and kept across releases; no `--spec-follow` since there is no comparison arm).
-- **Runs**: 256 greedy tokens (temperature 0), one discarded warm-up then two measured rounds (median; any tier that does not fit stays `-` with the reason in the record), written into `$o/qwen4-35b-a3b-mix1/`.
+- **Runs**: 256 greedy tokens (temperature 0), one discarded warm-up then two measured rounds (median; any tier that does not fit stays `-` with the reason in the record), written into `$o/qwen4-35b-a3b-mix2/`.
 
 ### image generation (vs ComfyUI)
 
@@ -279,12 +279,12 @@ And one more on the same GPUs (the user's decision of 2026-12-03): two 1024x1024
 
 Each engine runs warm (one warm-up image, then two measured images; median). Because Fedora 45's Python 3.15 lacks prebuilt wheels for several ComfyUI dependencies, run the ComfyUI arm on the host (`~/ComfyUI` with `.venv-intel` / `.venv-cuda`, without XeStrata's `LD_LIBRARY_PATH`); on a machine without ComfyUI installed, record XeStrata alone and mark ComfyUI `-`.
 
-The record goes into `$o/`, in the data folder and never into git (XeStrata's own measurements are not shared, the user's decision of 2026-10-11): a README (the machines, the container (its Fedora 45 and the versions of the GPU libraries in it: the IGC, the compute-runtime, ROCm, the CUDA toolkit), all measured engines' tags, commits and builds (XeStrata, upstream Strata, ComfyUI), the method, the tables and what the numbers say), `matrix.json`, `serve/` (its `matrix-serve.json`, `matrix-usage.json` and runs), `qwen4-35b-a3b-mix1/` (its summary and runs), `image/` and `image-ph3/` (their `matrix-image.json`, runs and images, ComfyUI's commit), and the logs in `runs/` with this PC's paths written as `<repo>` and `<data>` (as the speed-matrix record does).
+The record goes into `$o/`, in the data folder and never into git (XeStrata's own measurements are not shared, the user's decision of 2026-10-11): a README (the machines, the container (its Fedora 45 and the versions of the GPU libraries in it: the IGC, the compute-runtime, ROCm, the CUDA toolkit), all measured engines' tags, commits and builds (XeStrata, upstream Strata, ComfyUI), the method, the tables and what the numbers say), `matrix.json`, `serve/` (its `matrix-serve.json`, `matrix-usage.json` and runs), `qwen4-35b-a3b-mix2/` (its summary and runs), `image/` and `image-ph3/` (their `matrix-image.json`, runs and images, ComfyUI's commit), and the logs in `runs/` with this PC's paths written as `<repo>` and `<data>` (as the speed-matrix record does).
 It is not committed; the release notes carry the tables.
 
 ## 10. The final release (確定報)
 
-The final release is reached a GPU at a time (the user's decision, 2026-10-11): as soon as one GPU's tables are complete (its `IQ3_XXS` generate table, its serve and everyday table, its Qwen4-35B-A3B MIX1 table, and its image table against ComfyUI), add them to the notes (English and Japanese sections) and update the release (`gh release edit`, below), without waiting for the other GPUs.
+The final release is reached a GPU at a time (the user's decision, 2026-10-11): as soon as one GPU's tables are complete (its `IQ3_XXS` generate table, its serve and everyday table, its Qwen4-35B-A3B MIX2 table, and its image table against ComfyUI), add them to the notes (English and Japanese sections) and update the release (`gh release edit`, below), without waiting for the other GPUs.
 
 - The comparison section comes after the notes' other sections: its opening lines (the engines' versions, the model, the method), then the note on temperatures and what counts as equal (below) right after them, once, then the GPUs in a fixed order, the B70, the RTX 4070, the RX 9060 XT, each as its tables are done.
 - While some are missing, one line under the done ones names them: B70・RTX 4070: 計測中（後で足す） / B70, RTX 4070: being measured (added later).
@@ -302,7 +302,7 @@ Each table has a heading line with its temperature and comparison target:
 
 - **generate**（IQ3_XXS、温度 0、トークン/秒、対 upstream） / **generate** (IQ3_XXS, temperature 0, tokens/s, vs upstream)
 - **serve と通常使用**（IQ3_XXS、温度 0.7） / **serve and everyday use** (IQ3_XXS, temperature 0.7)
-- **Qwen4-35B-A3B (MIX1)**（mix-m、温度 0、トークン/秒、XeStrata 単独） / **Qwen4-35B-A3B (MIX1)** (mix-m, temperature 0, tokens/s, XeStrata only)
+- **Qwen4-35B-A3B (MIX2)**（mix-m、温度 0、トークン/秒、XeStrata 単独） / **Qwen4-35B-A3B (MIX2)** (mix-m, temperature 0, tokens/s, XeStrata only)
 
 ```markdown
 **AMD Radeon RX 9060 XT (16 GB)**: upstream v0.2.24 は HIP 版
@@ -332,10 +332,10 @@ Equal there is the upstream merge's check (`judge.py`): prefill within ±1%, the
 | agent decode (tok/s) | 46.2 | 45.0 | ≒ 同等（+3%） |
 ```
 
-Below that, its Qwen4-35B-A3B (MIX1) table from `qwen4-35b-a3b-mix1/`'s medians (`1K`, `4K`, `32K`, `262K`), as a 3-column XeStrata-only table on all three GPUs:
+Below that, its Qwen4-35B-A3B (MIX2) table from `qwen4-35b-a3b-mix2/`'s medians (`1K`, `4K`, `32K`, `262K`), as a 3-column XeStrata-only table on all three GPUs:
 
 ```markdown
-**Qwen4-35B-A3B (MIX1)**（mix-m、温度 0、トークン/秒、XeStrata 単独）
+**Qwen4-35B-A3B (MIX2)**（mix-m、温度 0、トークン/秒、XeStrata 単独）
 
 | 形式・長さ | prefill (tok/s) | decode (tok/s) |
 | --- | ---: | ---: |

@@ -61,7 +61,7 @@
     "serve/agent_launcher.py:174",
     "serve/server.py:16084",
     "serve/server.py:16571",
-    "setup.py:11087",
+    "setup.py:11094",
     "tools/diagnose.py:170",
     "tools/image/lora_caption.py:103",
     "tools/served_ppl_check.py:67"
@@ -607,7 +607,7 @@
   },
   "DL_CONNECTIONS": {
    "reads": [
-    "setup.py:5884",
+    "setup.py:5891",
     "tools/mtp_fetch.py:254"
    ]
   },
@@ -3749,7 +3749,7 @@
   },
   "VISION_IGPU": {
    "reads": [
-    "setup.py:10518"
+    "setup.py:10525"
    ]
   },
   "VISION_SYNC_STARTUP": {
