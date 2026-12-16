@@ -486,7 +486,8 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (st.kv_i4r != 0 && st.k_sink != nullptr && st.v_sink != nullptr) {
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
-        const size_t sb = (size_t) strata::kernels::kv_sink_plane_bytes(g.n_head_kv, g.head_dim);
+        const size_t sb =
+            (size_t) strata::kernels::kv_sink_plane_bytes(g.n_head_kv, g.head_dim, strata::kernels::kv_sink_tokens());
         strata::gpu::memset_async(st.k_sink, 0, sb, nullptr);
         strata::gpu::memset_async(st.v_sink, 0, sb, nullptr);
         if (upto > 0) {

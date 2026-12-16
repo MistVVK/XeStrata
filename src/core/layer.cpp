@@ -836,7 +836,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + (uint64_t) 4 * 16;   // K/V pools (the VRAM slots)
     if (g_kv_i4r != 0 && strata::kernels::kv_sink_enabled())
-        n += 2 * strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim) + 32;
+        n += 2 * strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim, strata::kernels::kv_sink_tokens()) + 32;
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + (uint64_t) 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
@@ -939,7 +939,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.k_sink = nullptr;
     st.v_sink = nullptr;
     if (st.kv_i4r != 0 && strata::kernels::kv_sink_enabled()) {
-        const uint64_t sink_elems = strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim) / sizeof(uint16_t);
+        const uint64_t sink_elems =
+            strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim, strata::kernels::kv_sink_tokens()) /
+            sizeof(uint16_t);
         st.k_sink = c.take<uint16_t>(sink_elems);
         st.v_sink = c.take<uint16_t>(sink_elems);
     }
@@ -1075,7 +1077,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         strata::gpu::memset_async(st.k_i4r, 0, rows * i4b, cs);
         strata::gpu::memset_async(st.v_i4r, 0, rows * i4b, cs);
         if (st.k_sink != nullptr && st.v_sink != nullptr) {
-            const size_t sb = (size_t) strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim);
+            const size_t sb =
+                (size_t) strata::kernels::kv_sink_plane_bytes(s.n_head_kv, s.head_dim, strata::kernels::kv_sink_tokens());
             strata::gpu::memset_async(st.k_sink, 0, sb, cs);
             strata::gpu::memset_async(st.v_sink, 0, sb, cs);
         }
@@ -1123,6 +1126,8 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     if (st.kv_i4r != 0) {
         pools.k_i4r = st.k_i4r; pools.v_i4r = st.v_i4r; pools.i4r_bits = st.kv_i4r;
         pools.k_sink = st.k_sink; pools.v_sink = st.v_sink;
+        pools.kv_sink_tokens =
+            (pools.k_sink != nullptr && pools.v_sink != nullptr) ? strata::kernels::kv_sink_tokens() : 0;
     }
     else if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }

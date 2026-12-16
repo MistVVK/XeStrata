@@ -226,8 +226,8 @@ inline h8 i4r_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
 
 template<int HD>
 inline h8 i4r_or_sink_row8(const uint8_t* pool, int bits, const uint16_t* sink, int64_t pos, int64_t kv_head,
-                           int64_t n_kv, int64_t row, int dd) {
-    if (kv_is_sink_pos(pos) && sink != nullptr) {
+                           int64_t n_kv, int64_t row, int dd, int n_sink = kKvSinkTokens) {
+    if (kv_is_sink_pos(pos, n_sink) && sink != nullptr) {
         const uint16_t* sp = sink + kv_sink_row_offset(pos, kv_head, n_kv, HD) + dd;
         h8 r;
 #pragma unroll

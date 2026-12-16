@@ -5870,6 +5870,7 @@ k::QsaAttnPools PlainModel::kv_pools(size_t a, int slot) const {
     pools.i4r_bits = opt_.kv_i4r;
     pools.k_sink = p.k_sink;
     pools.v_sink = p.v_sink;
+    pools.kv_sink_tokens = (pools.k_sink != nullptr && pools.v_sink != nullptr) ? k::kv_sink_tokens() : 0;
     pools.page_table = table_of(a);   // the identity (a ring's for a sliding-window layer): a slot's pools have the
                                       // live session's shape
     if (slot < 0 && kv_streamed(a)) {   // the streamed layer: the host copy and the trailing cells the ring holds
@@ -5895,7 +5896,8 @@ std::vector<PlainModel::StatePart> PlainModel::kv_planes(size_t a, int slot, siz
     if (p.k_i4r != nullptr) {
         v = {{p.k_i4r, i4}, {p.v_i4r, i4}};
         if (p.k_sink != nullptr && p.v_sink != nullptr) {
-            const size_t sb = (size_t) k::kv_sink_plane_bytes(attn_shapes().n_head_kv, (int64_t) HD);
+            const size_t sb =
+                (size_t) k::kv_sink_plane_bytes(attn_shapes().n_head_kv, (int64_t) HD, k::kv_sink_tokens());
             v.push_back({p.k_sink, sb});
             v.push_back({p.v_sink, sb});
         }
@@ -6106,9 +6108,10 @@ bool PlainModel::alloc_kv(KvPtrs& p, size_t cells, bool vmm) {
         const size_t i4 = cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r);
         take(p.k_i4r, i4);
         take(p.v_i4r, i4);
-        // Fixed 4-token BF16 attention-sink planes live outside --kv-grow VMM mapping (like tc_ring).
+        // Configurable BF16 attention-sink planes (default 4, up to Sink-16) live outside --kv-grow VMM mapping.
         if (ok && k::kv_sink_enabled()) {
-            const size_t sb = (size_t) k::kv_sink_plane_bytes(attn_shapes().n_head_kv, (int64_t) HD);
+            const size_t sb =
+                (size_t) k::kv_sink_plane_bytes(attn_shapes().n_head_kv, (int64_t) HD, k::kv_sink_tokens());
             if (!strata::gpu::alloc_device(&p.k_sink, sb) || !strata::gpu::memset(p.k_sink, 0, sb) ||
                 !strata::gpu::alloc_device(&p.v_sink, sb) || !strata::gpu::memset(p.v_sink, 0, sb))
                 return false;
@@ -7356,7 +7359,7 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens, bool 
             }
             const KvPtrs kv = kv_ptrs(a, -1);
             if (kv.k_sink != nullptr && kv.v_sink != nullptr) {
-                const size_t sb = (size_t) k::kv_sink_plane_bytes(qs.n_head_kv, qs.head_dim);
+                const size_t sb = (size_t) k::kv_sink_plane_bytes(qs.n_head_kv, qs.head_dim, k::kv_sink_tokens());
                 parts.push_back({kv.k_sink, sb});
                 parts.push_back({kv.v_sink, sb});
             }

@@ -18,6 +18,7 @@
 // the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
 #pragma once
 
+#include "strata/kernels/kv_sink.hpp"
 #include "strata/kernels/qsa.hpp"
 
 #include <cstdint>
@@ -41,8 +42,9 @@ struct QsaAttnPools {
     const uint8_t* k_i4r = nullptr;     ///< rotated midrise 4/6-bit rows (kv_i4r.hpp), head_dim * bits / 8 + 4 B
     const uint8_t* v_i4r = nullptr;
     int i4r_bits = 0;                   ///< 4 (i4r) or 6 (i6r) with k_i4r
-    const uint16_t* k_sink = nullptr;   ///< optional exact BF16 attention sinks [4, n_head_kv, head_dim] (kv_sink.hpp)
+    const uint16_t* k_sink = nullptr;   ///< optional exact BF16 attention sinks [kv_sink_tokens, n_head_kv, head_dim]
     const uint16_t* v_sink = nullptr;
+    int kv_sink_tokens = kKvSinkTokens; ///< active leading sink token count (default 4, up to kKvSinkMaxTokens)
     bool kv_1plane = false;             ///< unpacked low-bit KV in k_q/v_q: allow 1-plane INT8 Q/P MMA as i4r/i6r does
     bool kv_s4 = false;                 ///< pre-repacked 4-bit s4 K [n_rows,128] + blk4-VNNI V [n_rows/4,256] u16 + 1-per-row f16 scales
     const int32_t* page_table = nullptr;

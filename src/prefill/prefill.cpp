@@ -1233,7 +1233,8 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
     // unlocks 2D/cp.async contiguous INT8 loads across Intel, NVIDIA, and AMD GPUs (exact 2*c+1 representation).
     strata::kernels::QsaAttnPools run_pools = pools;
     static const bool i4r_unpack_on = strata::env_auto("KV_I4R_PREFILL_UNPACK") != 0;
-    if (i4r_unpack_on && was_i4r && pools.v_i4r != nullptr && !pools.sparse_host && !pools.vram_only &&
+    if (i4r_unpack_on && was_i4r && pools.v_i4r != nullptr && pools.k_sink == nullptr && pools.v_sink == nullptr &&
+        !pools.sparse_host && !pools.vram_only &&
         (pools.i4r_bits == 4 || pools.i4r_bits == 6) && shapes.head_dim == 256 && i4r_phys_pages > 0 && n >= 256) {
         const int64_t n_rows = i4r_phys_pages * shapes.n_head_kv * shapes.page_size;
         const auto up256 = [](uint64_t v) noexcept -> uint64_t { return (v + 255ull) & ~255ull; };

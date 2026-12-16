@@ -231,6 +231,7 @@ struct CompactPools {
     int32_t tc_ring_kv = 0;
     int32_t resident = 0;
     int32_t tree_pos0 = 0;
+    int32_t kv_sink_tokens = kKvSinkTokens;
     uint32_t flags = 0;   // bit 0: sparse_host, bit 1: vram_only
 };
 
@@ -259,8 +260,9 @@ inline CompactPools pack_compact_pools(const QsaAttnPools& p) {
     } else if constexpr (KV_MODE == 5) {
         c.k = p.k_i4r; c.v = p.v_i4r; c.bits = p.i4r_bits;
         c.hk = p.host.k_i4r; c.hv = p.host.v_i4r;
-        // Reuse unused scale pointer slots for optional exact BF16 attention sinks (pos 0..3).
+        // Reuse unused scale pointer slots for optional exact BF16 attention sinks (pos 0..kv_sink_tokens-1).
         c.k_scale = p.k_sink; c.v_scale = p.v_sink;
+        c.kv_sink_tokens = p.kv_sink_tokens;
     }
     c.page_table = p.page_table;
     c.tree_mask = p.tree_mask;
@@ -558,7 +560,8 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                         if constexpr (KV_MODE == 4) {
                             if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kv_real, cp.tc_ring_kv);
                         } else if constexpr (KV_MODE == 5) {
-                            if (r >= 0 && kv_is_sink_pos(cell) && cp.k_scale != nullptr && cp.v_scale != nullptr)
+                            if (r >= 0 && kv_is_sink_pos(cell, cp.kv_sink_tokens) && cp.k_scale != nullptr &&
+                                cp.v_scale != nullptr)
                                 rr = cell * n_kv_real + kv_real;
                         }
                     }
@@ -959,7 +962,8 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                             if constexpr (KV_MODE == 4) {
                                 if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kvh, cp.tc_ring_kv);
                             } else if constexpr (KV_MODE == 5) {
-                                if (r >= 0 && kv_is_sink_pos(cell) && cp.k_scale != nullptr && cp.v_scale != nullptr)
+                                if (r >= 0 && kv_is_sink_pos(cell, cp.kv_sink_tokens) && cp.k_scale != nullptr &&
+                                    cp.v_scale != nullptr)
                                     rr = cell * n_kv_heads + kvh;
                             }
                         }
@@ -1951,7 +1955,8 @@ struct ChunkMqNvKernel {
                     if constexpr (KV_MODE == 4) {
                         if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kvh, pools.tc_ring_kv);
                     } else if constexpr (KV_MODE == 5) {
-                        if (r >= 0 && kv_is_sink_pos(cell) && pools.k_sink != nullptr && pools.v_sink != nullptr)
+                        if (r >= 0 && kv_is_sink_pos(cell, pools.kv_sink_tokens) && pools.k_sink != nullptr &&
+                            pools.v_sink != nullptr)
                             rr = cell * n_kv_heads + kvh;
                     }
                 }
