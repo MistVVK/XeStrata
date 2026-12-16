@@ -1,9 +1,14 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 kusuriya-labs
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// Cross-request 8-gram shared suffix cache adapted from kusuriya-labs/shelf
+// (commit 0a70273cc1c2a86bfe54079f9fde51d755da6916, SHELF_NGRAM_SHARED_CACHE, docs/developer/online_ngram.md, MIT).
 // src/spec/ngram_chain.cpp - see include/strata/spec/ngram_chain.hpp.
 #include "strata/spec/ngram_chain.hpp"
+#include "strata/platform/env.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::spec {
@@ -132,6 +137,97 @@ int NgramChain::propose_after(const int32_t* base, int n_base, int max_ext, int3
         }
     }
     return 0;
+}
+
+SharedNgram8Cache::SharedNgram8Cache() : table_(kTableSize) {}
+
+SharedNgram8Cache& SharedNgram8Cache::global() {
+    static SharedNgram8Cache cache;
+    return cache;
+}
+
+bool SharedNgram8Cache::enabled() noexcept {
+    static const bool on = [] {
+        const char* v = strata::env_get("NGRAM_SHARED_CACHE");
+        return v == nullptr || v[0] == '\0' || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+void SharedNgram8Cache::clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::memset(table_.data(), 0, table_.size() * sizeof(Slot));
+    seq_ = 0;
+}
+
+void SharedNgram8Cache::ingest(const int32_t* tokens, size_t n) {
+    if (!enabled() || tokens == nullptr || n <= static_cast<size_t>(kOrder)) return;
+    static constexpr size_t kMask = kTableSize - 1;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (size_t pos = static_cast<size_t>(kOrder); pos < n; ++pos) {
+        const int32_t* key = tokens + (pos - static_cast<size_t>(kOrder));
+        const uint64_t h = NgramChain::hash_ngram(key, kOrder);
+        const size_t base = static_cast<size_t>(h) & kMask;
+        size_t target = base;
+        uint64_t min_seq = table_[base].seq;
+        for (size_t p = 0; p < kMaxProbes; ++p) {
+            const size_t idx = (base + p) & kMask;
+            const Slot& s = table_[idx];
+            if (!s.used || (s.hash == h && std::memcmp(s.key, key, sizeof(s.key)) == 0)) {
+                target = idx;
+                break;
+            }
+            if (s.seq < min_seq) {
+                min_seq = s.seq;
+                target = idx;
+            }
+        }
+        Slot& dst = table_[target];
+        const size_t rem = n - pos;
+        const uint8_t len = static_cast<uint8_t>(std::min<size_t>(static_cast<size_t>(kMaxCont), rem));
+        dst.hash = h;
+        dst.seq = ++seq_;
+        std::memcpy(dst.key, key, sizeof(dst.key));
+        std::memcpy(dst.cont, tokens + pos, static_cast<size_t>(len) * sizeof(int32_t));
+        dst.cont_len = len;
+        dst.used = 1;
+    }
+}
+
+int SharedNgram8Cache::propose(const int32_t* tail, size_t n_tail, int max_k, int32_t* out) const {
+    if (!enabled() || tail == nullptr || out == nullptr || max_k <= 0 || n_tail < static_cast<size_t>(kOrder)) {
+        return 0;
+    }
+    static constexpr size_t kMask = kTableSize - 1;
+    const int32_t* key = tail + (n_tail - static_cast<size_t>(kOrder));
+    const uint64_t h = NgramChain::hash_ngram(key, kOrder);
+    const size_t base = static_cast<size_t>(h) & kMask;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (size_t p = 0; p < kMaxProbes; ++p) {
+        const Slot& s = table_[(base + p) & kMask];
+        if (!s.used) break;
+        if (s.hash == h && std::memcmp(s.key, key, sizeof(s.key)) == 0) {
+            const int k = std::min<int>(max_k, static_cast<int>(s.cont_len));
+            if (k <= 0) return 0;
+            std::memcpy(out, s.cont, static_cast<size_t>(k) * sizeof(int32_t));
+            return k;
+        }
+    }
+    return 0;
+}
+
+bool SharedNgram8Cache::fallback_propose(const std::vector<int32_t>& history, int max_k, int32_t* copy_buf,
+                                         int& copy_k, int& match_len, bool& contiguous) const {
+    if (!enabled() || copy_buf == nullptr || match_len >= kOrder ||
+        history.size() < static_cast<size_t>(kOrder)) {
+        return false;
+    }
+    const int n = propose(history.data(), history.size(), max_k, copy_buf);
+    if (n <= 0) return false;
+    copy_k = n;
+    match_len = kOrder;
+    contiguous = false;
+    return true;
 }
 
 }  // namespace strata::spec

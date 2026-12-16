@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// Hybrid N-gram pause/resume, strong-match preemption, and candidate length discretization rules adapted from
+// kusuriya-labs/shelf (commit 0a70273cc1c2a86bfe54079f9fde51d755da6916, docs/developer/online_ngram.md, MIT).
 // src/spec/draft_policy.cpp - see include/strata/spec/draft_policy.hpp.
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/window_rule.hpp"
@@ -1340,16 +1343,83 @@ bool HybridDraftController::enabled() noexcept {
     return on;
 }
 
+bool HybridDraftController::discretize_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = strata::env_get("NGRAM_DISCRETIZE");
+        return v == nullptr || v[0] == '\0' || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+int HybridDraftController::discretize_copy_rows(int raw_rows, int base_rows, int max_rows) noexcept {
+    if (max_rows <= 1) return 1;
+    const int raw = std::min(raw_rows, max_rows);
+    if (!discretize_enabled() || raw <= 2) return std::max(1, raw);
+    const int base = std::clamp(base_rows, 2, std::min(DraftPolicy::kMaxT, max_rows));
+    if (raw <= base) return raw;
+    if (raw <= DraftPolicy::kMaxT) {
+        static constexpr int kBuckets[4] = {0, 4, 8, 16};
+        int picked = base;
+        for (int b : kBuckets) {
+            const int cand = (b == 0) ? base : b;
+            if (cand <= raw && cand > picked) picked = cand;
+        }
+        return std::min(picked, max_rows);
+    }
+    static constexpr int kWideBuckets[4] = {16, 32, 48, 64};
+    int picked = 16;
+    for (int b : kWideBuckets) {
+        if (b <= raw && b > picked) picked = b;
+    }
+    return std::min(picked, max_rows);
+}
+
+void HybridDraftController::record_shadow(const int32_t* cand, int n) noexcept {
+    if (cooldown_ <= 0 || cand == nullptr || n <= 0) {
+        shadow_len_ = 0;
+        return;
+    }
+    shadow_len_ = std::min(n, 2);
+    for (int i = 0; i < shadow_len_; ++i) shadow_cand_[i] = cand[i];
+}
+
+bool HybridDraftController::check_shadow_resume(const int32_t* emitted, int n_emitted) noexcept {
+    if (cooldown_ <= 0 || shadow_len_ <= 0 || emitted == nullptr || n_emitted <= 0) {
+        shadow_len_ = 0;
+        return false;
+    }
+    bool resume = false;
+    if (shadow_len_ >= 2 && n_emitted >= 2 && emitted[0] == shadow_cand_[0] && emitted[1] == shadow_cand_[1]) {
+        resume = true;
+    } else if (emitted[0] == shadow_cand_[0]) {
+        ++shadow_hit_streak_;
+        if (shadow_hit_streak_ >= 2) resume = true;
+    } else {
+        shadow_hit_streak_ = 0;
+    }
+    shadow_len_ = 0;
+    if (!resume) return false;
+    cooldown_ = 0;
+    miss_streak_ = 0;
+    shadow_hit_streak_ = 0;
+    ++stats_.shadow_resumes;
+    return true;
+}
+
 void HybridDraftController::reset_request() noexcept {
     copy_streak_ = 0;
     miss_streak_ = 0;
     cooldown_ = 0;
     row_cap_ = DraftPolicy::kMaxT;
+    shadow_cand_[0] = -1;
+    shadow_cand_[1] = -1;
+    shadow_len_ = 0;
+    shadow_hit_streak_ = 0;
 }
 
 bool HybridDraftController::should_probe_copy(int copy_match, bool copy_contiguous) const noexcept {
+    (void) copy_contiguous;
     if (copy_match <= 0) return false;
-    if (copy_contiguous || copy_match >= 8) return true;
     return cooldown_ <= 0;
 }
 
@@ -1406,11 +1476,13 @@ HybridDraftController::Decision HybridDraftController::decide(const DraftPolicy&
                             policy.wide_needs_probe(eff_max);
     if (!wins && !probe_wide) return dec;
 
+    const int raw_rows = wins ? best_t : eff_max;
+    const int strong_thr = strong_match_threshold(req.is_greedy);
     dec.use_copy = true;
-    dec.window_rows = wins ? best_t : eff_max;
+    dec.window_rows = discretize_copy_rows(raw_rows, std::max(2, nt), eff_max);
     dec.expected_tok_per_ms = wins ? best_r : (e / std::max(1e-6, policy.wide_cost_ms(eff_max)));
     dec.skip_neural = !req.neural_already_ran && req.neural_kind != DrafterKind::None &&
-                      (copy_streak_ >= 1 || req.copy_contiguous || req.copy_match >= 8 ||
+                      (copy_streak_ >= 1 || req.copy_contiguous || req.copy_match >= strong_thr ||
                        best_r > r_neural * (1.0 + 2.0 * margin_));
     return dec;
 }
@@ -1436,14 +1508,23 @@ void HybridDraftController::observe(DraftPolicy& policy, const Decision& dec, in
             ++copy_streak_;
             miss_streak_ = 0;
             cooldown_ = 0;
+            shadow_len_ = 0;
+            shadow_hit_streak_ = 0;
             row_cap_ = copy_streak_ >= 2 ? DraftPolicy::kCopyMaxRows : 32;
         } else if (accepted <= 0) {
             copy_streak_ = 0;
-            miss_streak_ = std::min(miss_streak_ + 1, 4);
-            cooldown_ = 1 << miss_streak_;  // exponential backoff: 2, 4, 8, 16 rounds
+            ++miss_streak_;
             row_cap_ = DraftPolicy::kMaxT;
+            if (miss_streak_ >= 2) {
+                cooldown_ = 16;  // pause up to 16 rounds after 2 consecutive 0-accept copy rounds
+                shadow_len_ = 0;
+                shadow_hit_streak_ = 0;
+            }
         } else {
             copy_streak_ = std::max(0, copy_streak_ - 1);
+            miss_streak_ = 0;
+            cooldown_ = 0;
+            shadow_hit_streak_ = 0;
             row_cap_ = std::max(DraftPolicy::kMaxT, row_cap_ / 2);
         }
     } else {
@@ -1451,6 +1532,11 @@ void HybridDraftController::observe(DraftPolicy& policy, const Decision& dec, in
         if (cooldown_ > 0) {
             --cooldown_;
             ++stats_.cooldown_skips;
+            if (cooldown_ == 0) {
+                miss_streak_ = 0;
+                shadow_len_ = 0;
+                shadow_hit_streak_ = 0;
+            }
         }
         copy_streak_ = 0;
         row_cap_ = DraftPolicy::kMaxT;

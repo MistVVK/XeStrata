@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// Hybrid N-gram pause/resume, strong-match preemption, and candidate length discretization rules adapted from
+// kusuriya-labs/shelf (commit 0a70273cc1c2a86bfe54079f9fde51d755da6916, docs/developer/online_ngram.md, MIT).
 // include/strata/spec/draft_policy.hpp - per verify round: the MTP's window, or a lookup (suffix) window?
 //
 // The suffix drafter (prompt lookup) proposes the tokens that followed an earlier repeat of the context. Taken
@@ -382,6 +385,7 @@ public:
         bool copy_contiguous = false;    ///< true when aligned with the prior accepted copy cursor
         int max_verify_rows = 64;        ///< maximum rows the verifier supports this round (e.g. 8, 16, 32, 48, 64)
         bool neural_already_ran = false; ///< true when neural draft latency is already sunk for this round
+        bool is_greedy = true;           ///< true for greedy decoding (controls strong-match drafter preemption)
     };
 
     struct Decision {
@@ -398,6 +402,7 @@ public:
         int64_t copy_tokens_accepted = 0;
         int64_t neural_skips = 0;
         int64_t cooldown_skips = 0;
+        int64_t shadow_resumes = 0;
     };
 
     explicit HybridDraftController(double margin = 0.03);
@@ -405,16 +410,34 @@ public:
     /// Runtime switch: XESTRATA_COPY_HYBRID=0 disables wide hybrid arbitration (default: on).
     static bool enabled() noexcept;
 
+    /// Runtime switch: XESTRATA_NGRAM_DISCRETIZE=0 disables copy candidate length discretization (default: on).
+    static bool discretize_enabled() noexcept;
+
+    /// Minimum suffix match length for Copy (D0) to preempt neural drafting (8 greedy, 10 stochastic).
+    static constexpr int strong_match_threshold(bool is_greedy) noexcept { return is_greedy ? 8 : 10; }
+
+    /// Quantize Copy verify rows into {base_rows, 4, 8, 16} (or {16, 32, 48, 64} for wide copy) to keep graph shapes bounded.
+    static int discretize_copy_rows(int raw_rows, int base_rows, int max_rows) noexcept;
+
+    /// True while Copy (D0) is paused after consecutive 0-accept rounds.
+    bool paused() const noexcept { return cooldown_ > 0; }
+
+    /// Record up to 2 shadow candidate tokens while paused for CPU-side early-resume matching.
+    void record_shadow(const int32_t* cand, int n) noexcept;
+
+    /// Resume early from pause when emitted tokens match the recorded shadow candidate (2-token match or 2 consecutive single matches).
+    bool check_shadow_resume(const int32_t* emitted, int n_emitted) noexcept;
+
     /// Reset per-request streak and cooldown state (keeps cross-request neural draft latency EMA).
     void reset_request() noexcept;
 
-    /// Fast O(1) free-generation guard: returns false during miss cooldown for weak non-contiguous matches.
+    /// Fast O(1) free-generation guard: returns false while paused during miss cooldown.
     bool should_probe_copy(int copy_match, bool copy_contiguous) const noexcept;
 
     /// Arbitrate Copy (D0, up to 64 rows) vs the neural drafter using expected tokens/ms on the active device.
     Decision decide(const DraftPolicy& policy, const Request& req) const;
 
-    /// Update streak, free-gen cooldown, neural draft latency EMA, and DraftPolicy wide verify cost/acceptance tables.
+    /// Update streak, pause cooldown, neural draft latency EMA, and DraftPolicy wide verify cost/acceptance tables.
     void observe(DraftPolicy& policy, const Decision& dec, int accepted, int match, double round_ms,
                  double neural_draft_ms = 0.0, int neural_draft_steps = -1);
 
@@ -429,6 +452,9 @@ private:
     int miss_streak_ = 0;
     int cooldown_ = 0;
     int row_cap_ = DraftPolicy::kMaxT;
+    int32_t shadow_cand_[2] = {-1, -1};
+    int shadow_len_ = 0;
+    int shadow_hit_streak_ = 0;
     double neural_draft_ema_ms_ = 0.0;
     int neural_draft_n_ = 0;
     Stats stats_{};

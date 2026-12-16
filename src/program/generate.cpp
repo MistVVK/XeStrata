@@ -16277,6 +16277,10 @@ int main(int argc, char** argv) {
             if (sfx_on) {
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
+                if (strata::spec::SharedNgram8Cache::enabled() &&
+                    sfx.size() > (size_t) strata::spec::SharedNgram8Cache::kOrder) {
+                    strata::spec::SharedNgram8Cache::global().ingest(sfx.history().data(), sfx.history().size());
+                }
             }
             if (ngram_on) {
                 ngram_chain.reset();
@@ -17165,6 +17169,12 @@ int main(int argc, char** argv) {
                 }
                 if (o.suffix_draft > 0 && !first_window) {
                     copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                    strata::spec::SharedNgram8Cache::global().fallback_propose(
+                        sfx.history(), strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data(), copy_prop.n,
+                        copy_prop.match_len, copy_prop.contiguous);
+                    if (req_copy_hybrid && hybrid_ctrl.paused()) {
+                        hybrid_ctrl.record_shadow(copy64_buf.data(), copy_prop.n);
+                    }
                     const int k = std::min(copy_prop.n, S - 1);
                     for (int i = 0; i < k; ++i) sbuf[(size_t) i] = copy64_buf[(size_t) i];
                     sfx_match = copy_prop.match_len;
@@ -17186,6 +17196,7 @@ int main(int argc, char** argv) {
                             o.max_context - p,
                         });
                         hreq.neural_already_ran = neural_ran_this_round && (cur_mtp || cur_df2);
+                        hreq.is_greedy = req_sp.greedy || req_sp.temperature <= 0.0f;
                         if (hreq.neural_already_ran && T > 1) {
                             double en = 1.0, pc = 1.0;
                             for (int i = 0; i < T - 1; ++i) {
@@ -17202,7 +17213,9 @@ int main(int argc, char** argv) {
                         const bool agree_ok = !hreq.neural_already_ran || copy64_buf[0] == drafts[0];
                         if ((hdec.use_copy && agree_ok) || copy_preempted_this_round) {
                             const int copy_full = std::min(S, copy_prop.n + 1);
-                            T = std::min(S, std::max(hdec.window_rows, copy_full));
+                            const int raw_T = std::min(S, std::max(hdec.window_rows, copy_full));
+                            T = strata::spec::HybridDraftController::discretize_copy_rows(
+                                raw_T, std::max(2, hreq.neural_t), S);
                             hdec.use_copy = true;
                             from_sfx = true;
                             used_hybrid_copy = true;
@@ -17880,6 +17893,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (sfx_on) sfx.note_accepted(from_sfx ? hybrid_total_accepted : 0);
+                if (req_copy_hybrid && !from_sfx && hybrid_ctrl.paused()) {
+                    hybrid_ctrl.check_shadow_resume(outv.data(), a + 1);
+                }
                 if (intra_hybrid_on && !first_window && !from_sfx && neural_ran_this_round) {
                     if (cur_df2) intra_switch.observe_df2(a);
                     else if (cur_mtp) intra_switch.observe_mtp();
@@ -17895,9 +17911,14 @@ int main(int argc, char** argv) {
                     req_logprobs < 0 && fol == nullptr && hist_n == 0 && (cur_df2 || cur_mtp)) {
                     const int64_t next_p = strata::core::coupled_window_next_pos(p, a);
                     if (next_p + 1 < o.max_context) {
-                        const auto next_cp =
+                        auto next_cp =
                             sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
-                        if (next_cp.n >= S - 1 && next_cp.contiguous && next_cp.match_len >= 12) {
+                        strata::spec::SharedNgram8Cache::global().fallback_propose(
+                            sfx.history(), strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data(), next_cp.n,
+                            next_cp.match_len, next_cp.contiguous);
+                        const bool next_greedy = req_sp.greedy || req_sp.temperature <= 0.0f;
+                        const int strong_thr = strata::spec::HybridDraftController::strong_match_threshold(next_greedy);
+                        if (next_cp.n >= 3 && (next_cp.contiguous || next_cp.match_len >= strong_thr)) {
                             strata::spec::HybridDraftController::Request nreq;
                             nreq.neural_kind = cur_df2 ? strata::spec::DrafterKind::DFlash2 : strata::spec::DrafterKind::Mtp;
                             nreq.neural_t = cur_df2 ? std::min(S_r, df2_width) : S_mtp_r;
@@ -17911,6 +17932,7 @@ int main(int argc, char** argv) {
                                 o.max_context - next_p,
                             });
                             nreq.neural_already_ran = false;
+                            nreq.is_greedy = next_greedy;
                             const auto ndec = hybrid_ctrl.decide(policy, nreq);
                             if (ndec.use_copy && ndec.skip_neural) {
                                 skip_neural_next = true;
@@ -18343,6 +18365,10 @@ int main(int argc, char** argv) {
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
+            if (sfx_on && !cancelled && strata::spec::SharedNgram8Cache::enabled() &&
+                sfx.size() > (size_t) strata::spec::SharedNgram8Cache::kOrder) {
+                strata::spec::SharedNgram8Cache::global().ingest(sfx.history().data(), sfx.history().size());
+            }
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             strata::program::print_done({produced_n, n, prompt_ms, decode_ms, finish, draft_accepted, draft_offered,
                                          resume, req_hits, req_look, (int64_t) (src.ram_reads() - ram0),
@@ -19828,6 +19854,10 @@ int main(int argc, char** argv) {
         if (sfx_on) {
             for (int64_t t : o.tokens) sfx.append((int32_t) t);
             for (int64_t t : produced) sfx.append((int32_t) t);
+            if (strata::spec::SharedNgram8Cache::enabled() &&
+                sfx.size() > (size_t) strata::spec::SharedNgram8Cache::kOrder) {
+                strata::spec::SharedNgram8Cache::global().ingest(sfx.history().data(), sfx.history().size());
+            }
         }
         if (ngram_on) {
             for (int64_t t : o.tokens) ngram_chain.append((int32_t) t);
@@ -19977,6 +20007,12 @@ int main(int argc, char** argv) {
             }
             if (o.suffix_draft > 0 && !first_window) {
                 copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                strata::spec::SharedNgram8Cache::global().fallback_propose(
+                    sfx.history(), strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data(), copy_prop.n,
+                    copy_prop.match_len, copy_prop.contiguous);
+                if (copy_hybrid_on && hybrid_ctrl.paused()) {
+                    hybrid_ctrl.record_shadow(copy64_buf.data(), copy_prop.n);
+                }
                 const int k = std::min(copy_prop.n, o.spec - 1);
                 for (int i = 0; i < k; ++i) sbuf[(size_t) i] = copy64_buf[(size_t) i];
                 sfx_match = copy_prop.match_len;
@@ -19998,6 +20034,7 @@ int main(int argc, char** argv) {
                         o.max_context - p,
                     });
                     hreq.neural_already_ran = neural_ran_this_round && (cur_mtp || cur_df2);
+                    hreq.is_greedy = sp.greedy || sp.temperature <= 0.0f;
                     if (hreq.neural_already_ran && T > 1) {
                         double en = 1.0, pc = 1.0;
                         for (int i = 0; i < T - 1; ++i) {
@@ -20010,7 +20047,9 @@ int main(int argc, char** argv) {
                     const bool agree_ok = !hreq.neural_already_ran || copy64_buf[0] == drafts[0];
                     if ((hdec.use_copy && agree_ok) || copy_preempted_this_round) {
                         const int copy_full = std::min(o.spec, copy_prop.n + 1);
-                        T = std::min(o.spec, std::max(hdec.window_rows, copy_full));
+                        const int raw_T = std::min(o.spec, std::max(hdec.window_rows, copy_full));
+                        T = strata::spec::HybridDraftController::discretize_copy_rows(
+                            raw_T, std::max(2, hreq.neural_t), o.spec);
                         hdec.use_copy = true;
                         from_sfx = true;
                         used_hybrid_copy = true;
@@ -20467,6 +20506,9 @@ int main(int argc, char** argv) {
                 }
             }
             if (sfx_on) sfx.note_accepted(from_sfx ? hybrid_total_accepted : 0);
+            if (copy_hybrid_on && !from_sfx && hybrid_ctrl.paused()) {
+                hybrid_ctrl.check_shadow_resume(outv.data(), std::max(1, emitted));
+            }
             if (intra_hybrid_on && !first_window && !from_sfx && neural_ran_this_round) {
                 if (cur_df2) intra_switch.observe_df2(a);
                 else if (cur_mtp) intra_switch.observe_mtp();
@@ -20508,8 +20550,13 @@ int main(int argc, char** argv) {
             if (copy_hybrid_on && (int64_t) produced.size() < max_new && (cur_df2 || cur_mtp)) {
                 const int64_t next_p = strata::core::coupled_window_next_pos(p, a);
                 if (next_p + 1 < o.max_context) {
-                    const auto next_cp = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
-                    if (next_cp.n >= o.spec - 1 && next_cp.contiguous && next_cp.match_len >= 12) {
+                    auto next_cp = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                    strata::spec::SharedNgram8Cache::global().fallback_propose(
+                        sfx.history(), strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data(), next_cp.n,
+                        next_cp.match_len, next_cp.contiguous);
+                    const bool next_greedy = sp.greedy || sp.temperature <= 0.0f;
+                    const int strong_thr = strata::spec::HybridDraftController::strong_match_threshold(next_greedy);
+                    if (next_cp.n >= 3 && (next_cp.contiguous || next_cp.match_len >= strong_thr)) {
                         strata::spec::HybridDraftController::Request nreq;
                         nreq.neural_kind = cur_df2 ? strata::spec::DrafterKind::DFlash2 : strata::spec::DrafterKind::Mtp;
                         nreq.neural_t = cur_df2 ? std::min(o.spec, df2_width) : S_mtp;
@@ -20523,6 +20570,7 @@ int main(int argc, char** argv) {
                             o.max_context - next_p,
                         });
                         nreq.neural_already_ran = false;
+                        nreq.is_greedy = next_greedy;
                         const auto ndec = hybrid_ctrl.decide(policy, nreq);
                         if (ndec.use_copy && ndec.skip_neural) {
                             skip_neural_next = true;
@@ -20698,6 +20746,10 @@ int main(int argc, char** argv) {
         if (!ver.set_gdn_defer(false, err) || !ver.wait_commit(err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (sfx_on && strata::spec::SharedNgram8Cache::enabled() &&
+            sfx.size() > (size_t) strata::spec::SharedNgram8Cache::kOrder) {
+            strata::spec::SharedNgram8Cache::global().ingest(sfx.history().data(), sfx.history().size());
         }
         pcie_auto.flush();
         if (hashes != nullptr) std::fclose(hashes);

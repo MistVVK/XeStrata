@@ -3433,6 +3433,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             sfx.reset();
             sfx.append(ids.data(), ids.size());
             sfx.append(next);
+            if (strata::spec::SharedNgram8Cache::enabled() &&
+                sfx.size() > (size_t) strata::spec::SharedNgram8Cache::kOrder) {
+                strata::spec::SharedNgram8Cache::global().ingest(sfx.history().data(), sfx.history().size());
+            }
         }
         if (spec && !done_after_first && ngram_on) {
             ngram_chain.reset();
@@ -3555,6 +3559,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 if (!used_ce && req_copy_hybrid && df2_cap > 1 && room_rows > 1) {
                     copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                    strata::spec::SharedNgram8Cache::global().fallback_propose(
+                        sfx.history(), strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data(), copy_prop.n,
+                        copy_prop.match_len, copy_prop.contiguous);
+                    if (hybrid_ctrl.paused()) hybrid_ctrl.record_shadow(copy64_buf.data(), copy_prop.n);
                     const bool ce_stronger =
                         !ce.tokens.empty() && (ce.is_edit || ce.match_len > copy_prop.match_len);
                     if (copy_prop.n > 0 && !ce_stronger) {
@@ -3568,6 +3576,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         hreq.copy_contiguous = copy_prop.contiguous;
                         hreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
                         hreq.neural_already_ran = d2_have;
+                        hreq.is_greedy = model.sampler().greedy || model.sampler().temperature <= 0.0f;
                         if (d2_have && n_ext > 0) {
                             double en = 1.0, pc = 1.0;
                             for (int i = 0; i < n_ext; ++i) {
@@ -3582,8 +3591,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         // preempted (`!d2_have`), always commit the copy continuation instead of dropping to T=1.
                         const bool agree_ok = !d2_have || (n_ext > 0 && copy64_buf[0] == d2[0]);
                         if ((hdec.use_copy && agree_ok) || !d2_have) {
+                            const int raw_T = std::min(df2_cap, std::max(1, copy_prop.n + 1));
+                            const int disc_T = strata::spec::HybridDraftController::discretize_copy_rows(
+                                raw_T, std::max(2, hreq.neural_t), df2_cap);
                             candidate = copy64_buf.data();
-                            n_ext = std::min(copy_prop.n, df2_cap - 1);
+                            n_ext = std::min(copy_prop.n, disc_T - 1);
                             hdec.use_copy = true;
                             used_hybrid_copy = true;
                             static_window = true;
@@ -3733,6 +3745,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     sfx.append(out.data(), (size_t) n_emit);
                     sfx.note_accepted(used_hybrid_copy ? std::max(0, n_emit - 1) : 0);
                 }
+                if (req_copy_hybrid && !used_hybrid_copy && hybrid_ctrl.paused()) {
+                    hybrid_ctrl.check_shadow_resume(out.data(), n_emit);
+                }
                 if (copy_edit_on) {
                     copy_edit.append(out.data(), (size_t) n_emit);
                     if (used_ce) copy_edit.observe(std::max(0, n_emit - 1), n_ext, ce);
@@ -3764,10 +3779,15 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 const bool ends = produced + n_emit >= max_new ||
                                   std::find(eos.begin(), eos.end(), out[(size_t) n_emit - 1]) != eos.end();
                 bool skip_neural_next = false;
-                if (!ends && req_copy_hybrid && !script.active() && !grammar.active() && d2_copy_full_streak >= 3) {
-                    const auto next_cp =
+                if (!ends && req_copy_hybrid && !script.active() && !grammar.active()) {
+                    auto next_cp =
                         sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
-                    if (next_cp.n >= df2_cap - 1 && next_cp.contiguous && next_cp.match_len >= 24) {
+                    strata::spec::SharedNgram8Cache::global().fallback_propose(
+                        sfx.history(), strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data(), next_cp.n,
+                        next_cp.match_len, next_cp.contiguous);
+                    const bool next_greedy = model.sampler().greedy || model.sampler().temperature <= 0.0f;
+                    const int strong_thr = strata::spec::HybridDraftController::strong_match_threshold(next_greedy);
+                    if (next_cp.n >= 3 && (next_cp.contiguous || next_cp.match_len >= strong_thr)) {
                         strata::spec::HybridDraftController::Request nreq;
                         nreq.neural_kind = dr.is_block_drafter() ? strata::spec::DrafterKind::BDraft2
                                                                  : strata::spec::DrafterKind::DFlash2;
@@ -3777,16 +3797,14 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         nreq.copy_k = next_cp.n;
                         nreq.copy_match = next_cp.match_len;
                         nreq.copy_contiguous = next_cp.contiguous;
-                        nreq.max_verify_rows = (int) std::min<int64_t>({
-                            (int64_t) strata::spec::SuffixDrafter::kMaxCopyRows,
-                            max_new - produced - n_emit,
-                            opt.max_cells - model.pending_pos(),
-                        });
+                        nreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
                         nreq.neural_already_ran = false;
+                        nreq.is_greedy = next_greedy;
                         const auto ndec = hybrid_ctrl.decide(model.draft_policy(), nreq);
                         if (ndec.use_copy && ndec.skip_neural) skip_neural_next = true;
                     }
                 }
+                (void) d2_copy_full_streak;
                 d2_have = false;
                 if (!ends && intra_hybrid_on && !skip_neural_next && !intra_switch.pick_df2()) {
                     // T1-7: DFlash2 acceptance EMA fell below threshold -> switch mid-request to MTP.
@@ -3857,6 +3875,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 if (sfx_active) {
                     if (req_copy_hybrid && wd > 0 && room_rows > 1) {
                         copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                        strata::spec::SharedNgram8Cache::global().fallback_propose(
+                            sfx.history(), strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data(), copy_prop.n,
+                            copy_prop.match_len, copy_prop.contiguous);
+                        if (hybrid_ctrl.paused()) hybrid_ctrl.record_shadow(copy64_buf.data(), copy_prop.n);
                         const bool ce_stronger =
                             !ce.tokens.empty() && (ce.is_edit || ce.match_len > copy_prop.match_len);
                         if (copy_prop.n > 0 && !ce_stronger) {
@@ -3870,6 +3892,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                             hreq.copy_contiguous = copy_prop.contiguous;
                             hreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
                             hreq.neural_already_ran = !mtp_d.empty();
+                            hreq.is_greedy = model.sampler().greedy || model.sampler().temperature <= 0.0f;
                             hdec = hybrid_ctrl.decide(model.draft_policy(), hreq);
                             const bool agree_ok = mtp_d.empty() || copy64_buf[0] == mtp_d[0];
                             if (hdec.use_copy && agree_ok) {
@@ -3989,6 +4012,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     sfx.append(out.data(), (size_t) n_emit);
                     sfx.note_accepted(used_hybrid_copy ? std::max(0, n_emit - 1) : 0);
                 }
+                if (req_copy_hybrid && !used_hybrid_copy && hybrid_ctrl.paused()) {
+                    hybrid_ctrl.check_shadow_resume(out.data(), n_emit);
+                }
                 if (req_copy_hybrid) {
                     hdec.use_copy = used_hybrid_copy;
                     hdec.window_rows = ran_wide ? (drafted_rows + 1) : std::min(opt.max_t, drafted_rows + 1);
@@ -4099,6 +4125,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                      (double) (model.file_read_bytes() - file_bytes0) / 1e6, (int64_t) (n_end - resume),
                                      (int64_t) (model.offloaded() - offload0), ""});
         std::fflush(stdout);
+        if (sfx_active && std::strcmp(finish, "cancel") != 0 && strata::spec::SharedNgram8Cache::enabled() &&
+            sfx.size() > (size_t) strata::spec::SharedNgram8Cache::kOrder) {
+            strata::spec::SharedNgram8Cache::global().ingest(sfx.history().data(), sfx.history().size());
+        }
         if (req_df2 && !dr.is_block_drafter() && strata::env_auto("DF2_BLOCK_LOG") == 1)
             std::fprintf(stderr, "xestrata dflash2: block rounds 8=%lld 16=%lld static=%d\n",
                          (long long) (dr.df2.rounds_short - df2_short0), (long long) (dr.df2.rounds_wide - df2_wide0),
@@ -5474,6 +5504,10 @@ int plain_main(int argc, char** argv) {
         sfx.reset();
         sfx.append(prompt.data(), prompt.size());
         sfx.append(produced.back());
+        if (strata::spec::SharedNgram8Cache::enabled() &&
+            sfx.size() > (size_t) strata::spec::SharedNgram8Cache::kOrder) {
+            strata::spec::SharedNgram8Cache::global().ingest(sfx.history().data(), sfx.history().size());
+        }
     }
     if (spec && ngram_on) {
         ngram_chain.reset();
@@ -5514,6 +5548,10 @@ int plain_main(int argc, char** argv) {
             bool used_hybrid_copy = false;
             if (copy_hybrid_on && !forced && wd > 0 && room_rows > 1) {
                 copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                strata::spec::SharedNgram8Cache::global().fallback_propose(
+                    sfx.history(), strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data(), copy_prop.n,
+                    copy_prop.match_len, copy_prop.contiguous);
+                if (hybrid_ctrl.paused()) hybrid_ctrl.record_shadow(copy64_buf.data(), copy_prop.n);
                 if (copy_prop.n > 0 && !(ce.is_edit && !ce.tokens.empty())) {
                     const std::vector<int32_t>& mtp_d = model.pending_drafts();
                     strata::spec::HybridDraftController::Request hreq;
@@ -5525,6 +5563,7 @@ int plain_main(int argc, char** argv) {
                     hreq.copy_contiguous = copy_prop.contiguous;
                     hreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
                     hreq.neural_already_ran = !mtp_d.empty();
+                    hreq.is_greedy = sp.greedy || sp.temperature <= 0.0f;
                     hdec = hybrid_ctrl.decide(model.draft_policy(), hreq);
                     const bool agree_ok = mtp_d.empty() || copy64_buf[0] == mtp_d[0];
                     if (hdec.use_copy && agree_ok) {
@@ -5617,6 +5656,9 @@ int plain_main(int argc, char** argv) {
             if (copy_hybrid_on) {
                 sfx.append(out.data(), (size_t) n_emit);
                 sfx.note_accepted(used_hybrid_copy ? std::max(0, n_emit - 1) : 0);
+                if (!used_hybrid_copy && hybrid_ctrl.paused()) {
+                    hybrid_ctrl.check_shadow_resume(out.data(), n_emit);
+                }
                 hdec.use_copy = used_hybrid_copy;
                 hdec.window_rows = ran_wide ? (drafted_rows + 1) : std::min(opt.max_t, drafted_rows + 1);
                 hybrid_ctrl.observe(model.draft_policy(), hdec, std::max(0, n_emit - 1),
@@ -5656,6 +5698,10 @@ int plain_main(int argc, char** argv) {
         if (!emit(0)) return 1;
     }
     const Clock::time_point t3 = Clock::now();
+    if (spec && copy_hybrid_on && strata::spec::SharedNgram8Cache::enabled() &&
+        sfx.size() > (size_t) strata::spec::SharedNgram8Cache::kOrder) {
+        strata::spec::SharedNgram8Cache::global().ingest(sfx.history().data(), sfx.history().size());
+    }
     model.flush_pcie_auto();
     if (const std::string ca = model.idle_arena_report(); !ca.empty())
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
