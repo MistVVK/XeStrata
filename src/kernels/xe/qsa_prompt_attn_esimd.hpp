@@ -4,6 +4,7 @@
 #pragma once
 
 #include "strata/kernels/flash_attn.hpp"
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <sycl/sycl.hpp>
@@ -115,5 +116,17 @@ bool hc_moe_combine_write_norm_rs_inj_esimd(sycl::queue& q, const void* Dm, cons
 bool qsa_block_scores_bf16_esimd(sycl::queue& q, const uint16_t* pooled_bf, const uint16_t* q_bf, const int32_t* steps,
                                  int step_count, int step_nbid, int64_t nq, int64_t max_blocks, int64_t reach,
                                  float* out, uint16_t* out_bf16 = nullptr);
+
+/// Xe2 ESIMD single-token hyper-connection read of Q6_0 / Q5_0 / Q8_0 projections (fused_gr.cpp's STRATA_HC_Q8
+/// path).  The down kernel writes the partial dots `part[kc][hc_lr + 4]` (`kc < 16`) and the chunk sums of squares
+/// after them; the up kernel adds SiLU(lo), the stream mix, `rs` and `inject_out`.  Both return false, nothing
+/// launched, for other geometries, formats or devices (the caller then uses its SYCL kernels).
+bool gr_read_q8_down_t1_esimd(sycl::queue& q, const float* R, const float* bo_prev, const float* inj_prev,
+                              const float* w_norm, const uint16_t* w_inject, const uint8_t* q8_down, float* part,
+                              bool apply, int n_embd, int hc_lr, HcQuantFmt hc_fmt, sycl::event& e);
+bool gr_up_q8_t1_esimd(sycl::queue& q, const uint8_t* q8_up, const float* part, const float* R, float* R_out,
+                       const float* bo_prev, const float* inj_prev, const float* w_norm, float eps, float* rs,
+                       float* inject_out, float* mixed, bool apply, bool has_inject, int n_embd, int hc_lr,
+                       HcQuantFmt hc_fmt, sycl::event& e);
 
 }  // namespace strata::kernels::xe

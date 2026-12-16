@@ -25,6 +25,7 @@
 #include "qsa_prompt_attn_esimd.hpp"
 
 #include "device_caps.hpp"
+#include "strata/core/gpu.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/matrix_report.hpp"
@@ -51,7 +52,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace strata::kernels::xe {
 namespace {
@@ -5361,6 +5366,963 @@ struct HcWriteEsimd {
         return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
     }
 };
+#if STRATA_ESIMD_BODY
+template <int N>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<uint32_t, N> gr_ld_u32(const uint8_t* p) {
+    return esimd_exp::lsc_block_load<uint32_t, N>(reinterpret_cast<const uint32_t*>(p));
+}
+
+// Load BYTES contiguous bytes (4-byte aligned) into one byte vector (lsc block loads are at most 256 B each).
+template <int BYTES>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<uint8_t, BYTES> gr_ld_bytes(const uint8_t* p) {
+    if constexpr (BYTES == 32) {
+        simd<uint32_t, 8> v = gr_ld_u32<8>(p);
+        return v.template bit_cast_view<uint8_t>();
+    } else if constexpr (BYTES == 40) {
+        simd<uint32_t, 10> v;
+        v.template select<8, 1>(0) = gr_ld_u32<8>(p);
+        v.template select<2, 1>(8) = gr_ld_u32<2>(p + 32);
+        return v.template bit_cast_view<uint8_t>();
+    } else if constexpr (BYTES == 64) {
+        simd<uint32_t, 16> v = gr_ld_u32<16>(p);
+        return v.template bit_cast_view<uint8_t>();
+    } else if constexpr (BYTES == 80) {
+        simd<uint32_t, 20> v;
+        v.template select<16, 1>(0) = gr_ld_u32<16>(p);
+        v.template select<4, 1>(16) = gr_ld_u32<4>(p + 64);
+        return v.template bit_cast_view<uint8_t>();
+    } else if constexpr (BYTES == 128) {
+        simd<uint32_t, 32> v = gr_ld_u32<32>(p);
+        return v.template bit_cast_view<uint8_t>();
+    } else if constexpr (BYTES == 160) {
+        simd<uint32_t, 40> v;
+        v.template select<32, 1>(0) = gr_ld_u32<32>(p);
+        v.template select<8, 1>(32) = gr_ld_u32<8>(p + 128);
+        return v.template bit_cast_view<uint8_t>();
+    } else if constexpr (BYTES == 256) {
+        simd<uint32_t, 64> v = gr_ld_u32<64>(p);
+        return v.template bit_cast_view<uint8_t>();
+    } else if constexpr (BYTES == 320) {
+        simd<uint32_t, 80> v;
+        v.template select<64, 1>(0) = gr_ld_u32<64>(p);
+        v.template select<16, 1>(64) = gr_ld_u32<16>(p + 256);
+        return v.template bit_cast_view<uint8_t>();
+    } else if constexpr (BYTES == 512) {
+        simd<uint32_t, 128> v;
+        v.template select<64, 1>(0) = gr_ld_u32<64>(p);
+        v.template select<64, 1>(64) = gr_ld_u32<64>(p + 256);
+        return v.template bit_cast_view<uint8_t>();
+    } else if constexpr (BYTES == 640) {
+        simd<uint32_t, 160> v;
+        v.template select<64, 1>(0) = gr_ld_u32<64>(p);
+        v.template select<64, 1>(64) = gr_ld_u32<64>(p + 256);
+        v.template select<32, 1>(128) = gr_ld_u32<32>(p + 512);
+        return v.template bit_cast_view<uint8_t>();
+    } else {
+        static_assert(BYTES == -1, "gr_ld_bytes: unsupported size");
+        return simd<uint8_t, BYTES>(0u);
+    }
+}
+
+// NB fp16 scales (NB = 8, 10, 16 or 20) converted to FP32; padded to 16/32 lanes for constant-index reads.
+template <int NB>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, (NB <= 16 ? 16 : 32)> gr_ld_scales(const uint8_t* p) {
+    constexpr int PAD = NB <= 16 ? 16 : 32;
+    simd<uint32_t, PAD / 2> raw = 0u;
+    if constexpr (NB == 8) {
+        raw.template select<4, 1>(0) = gr_ld_u32<4>(p);
+    } else if constexpr (NB == 10) {
+        raw.template select<4, 1>(0) = gr_ld_u32<4>(p);
+        raw.template select<1, 1>(4) = gr_ld_u32<1>(p + 16);
+    } else if constexpr (NB == 16) {
+        raw = gr_ld_u32<8>(p);
+    } else {
+        static_assert(NB == 20);
+        raw.template select<8, 1>(0) = gr_ld_u32<8>(p);
+        raw.template select<2, 1>(8) = gr_ld_u32<2>(p + 32);
+    }
+    simd<uint16_t, PAD> h = raw.template bit_cast_view<uint16_t>();
+    simd<sycl::half, PAD> hf = h.template bit_cast_view<sycl::half>();
+    return hf;
+}
+
+template <int VL>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, VL> gr_fma(const simd<float, VL>& x,
+                                                                   const simd<float, VL>& y,
+                                                                   const simd<float, VL>& z) {
+#pragma clang fp contract(fast)
+    return x * y + z;
+}
+
+template <int VL>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, VL> gr_fma_s(const simd<float, VL>& x, float s,
+                                                                     const simd<float, VL>& z) {
+#pragma clang fp contract(fast)
+    return x * s + z;
+}
+
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline float gr_fma1(float x, float y, float z) {
+#pragma clang fp contract(fast)
+    return x * y + z;
+}
+
+// 32 Q6_0 values (16 B low nibbles interleaved even/odd, 8 B of 2-bit highs) times the block's FP32 scale.
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, 32> gr_q6_block32(const simd<uint8_t, 16>& ql,
+                                                                          const simd<uint8_t, 8>& qh,
+                                                                          float sc) {
+    const simd<uint8_t, 16> l0 = ql & (uint8_t) 15u;
+    const simd<uint8_t, 16> l1 = ql >> (uint8_t) 4u;
+    simd<uint8_t, 32> lo;
+    lo.template select<16, 2>(0) = l0;
+    lo.template select<16, 2>(1) = l1;
+    const simd<uint8_t, 8> h0 = qh & (uint8_t) 3u;
+    const simd<uint8_t, 8> h1 = (qh >> (uint8_t) 2u) & (uint8_t) 3u;
+    const simd<uint8_t, 8> h2 = (qh >> (uint8_t) 4u) & (uint8_t) 3u;
+    const simd<uint8_t, 8> h3 = (qh >> (uint8_t) 6u) & (uint8_t) 3u;
+    simd<uint8_t, 32> hi;
+    hi.template select<8, 4>(0) = h0;
+    hi.template select<8, 4>(1) = h1;
+    hi.template select<8, 4>(2) = h2;
+    hi.template select<8, 4>(3) = h3;
+    const simd<uint8_t, 32> u = simd<uint8_t, 32>(lo | (hi << (uint8_t) 4u));
+    const simd<int, 32> qi = simd<int, 32>(u) - 32;
+    return simd<float, 32>(qi) * sc;
+}
+
+// 32 Q5_0 values (16 B low nibbles interleaved, 4 B of 1-bit highs) times the block's FP32 scale.
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, 32> gr_q5_block32(const simd<uint8_t, 16>& ql,
+                                                                          const simd<uint8_t, 4>& qh,
+                                                                          float sc) {
+    const simd<uint8_t, 16> l0 = ql & (uint8_t) 15u;
+    const simd<uint8_t, 16> l1 = ql >> (uint8_t) 4u;
+    simd<uint8_t, 32> lo;
+    lo.template select<16, 2>(0) = l0;
+    lo.template select<16, 2>(1) = l1;
+    const simd<uint8_t, 4> b0 = qh & (uint8_t) 1u;
+    const simd<uint8_t, 4> b1 = (qh >> (uint8_t) 1u) & (uint8_t) 1u;
+    const simd<uint8_t, 4> b2 = (qh >> (uint8_t) 2u) & (uint8_t) 1u;
+    const simd<uint8_t, 4> b3 = (qh >> (uint8_t) 3u) & (uint8_t) 1u;
+    const simd<uint8_t, 4> b4 = (qh >> (uint8_t) 4u) & (uint8_t) 1u;
+    const simd<uint8_t, 4> b5 = (qh >> (uint8_t) 5u) & (uint8_t) 1u;
+    const simd<uint8_t, 4> b6 = (qh >> (uint8_t) 6u) & (uint8_t) 1u;
+    const simd<uint8_t, 4> b7 = (qh >> (uint8_t) 7u) & (uint8_t) 1u;
+    simd<uint8_t, 32> hi;
+    hi.template select<4, 8>(0) = b0;
+    hi.template select<4, 8>(1) = b1;
+    hi.template select<4, 8>(2) = b2;
+    hi.template select<4, 8>(3) = b3;
+    hi.template select<4, 8>(4) = b4;
+    hi.template select<4, 8>(5) = b5;
+    hi.template select<4, 8>(6) = b6;
+    hi.template select<4, 8>(7) = b7;
+    const simd<uint8_t, 32> u = simd<uint8_t, 32>(lo | (hi << (uint8_t) 4u));
+    const simd<int, 32> qi = simd<int, 32>(u) - 16;
+    return simd<float, 32>(qi) * sc;
+}
+
+// 32 Q8_0 int8 values times the block's FP32 scale.
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<float, 32> gr_q8_block32(simd<uint8_t, 32> qb, float sc) {
+    const simd<int8_t, 32> q8 = qb.template bit_cast_view<int8_t>();
+    return simd<float, 32>(simd<int, 32>(q8)) * sc;
+}
+
+// One weight row's K-element chunk in Q6_0 / Q5_0 / Q8_0 layout; loaded once, then dotted against SLM activations.
+template <int K>
+struct GrRowRawQ6 {
+    static constexpr int NB = K / 32;
+    simd<uint8_t, K / 2> lo;
+    simd<uint8_t, K / 4> hi;
+    simd<float, (NB <= 16 ? 16 : 32)> sc;
+    SYCL_ESIMD_FUNCTION void load(const uint8_t* p0, const uint8_t* p1, const uint8_t* psc) {
+        lo = gr_ld_bytes<K / 2>(p0);
+        hi = gr_ld_bytes<K / 4>(p1);
+        sc = gr_ld_scales<NB>(psc);
+    }
+    SYCL_ESIMD_FUNCTION void dot2_slm(GrRowRawQ6<K>& o, uint32_t x_off, float& d0, float& d1) {
+        simd<float, 32> a0 = 0.0f;
+        simd<float, 32> a1 = 0.0f;
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const simd<float, 32> xv = slm_block_load<float, 32>(x_off + (uint32_t) b * 128u);
+            a0 = gr_fma(gr_q6_block32(lo.template select<16, 1>(16 * b), hi.template select<8, 1>(8 * b), sc[b]), xv,
+                        a0);
+            a1 = gr_fma(gr_q6_block32(o.lo.template select<16, 1>(16 * b), o.hi.template select<8, 1>(8 * b), o.sc[b]),
+                        xv, a1);
+        }
+        d0 = reduce<float>(a0, std::plus<>{});
+        d1 = reduce<float>(a1, std::plus<>{});
+    }
+};
+
+template <int K>
+struct GrRowRawQ5 {
+    static constexpr int NB = K / 32;
+    simd<uint8_t, K / 2> lo;
+    simd<uint8_t, K / 8> hi;
+    simd<float, (NB <= 16 ? 16 : 32)> sc;
+    SYCL_ESIMD_FUNCTION void load(const uint8_t* p0, const uint8_t* p1, const uint8_t* psc) {
+        lo = gr_ld_bytes<K / 2>(p0);
+        hi = gr_ld_bytes<K / 8>(p1);
+        sc = gr_ld_scales<NB>(psc);
+    }
+    SYCL_ESIMD_FUNCTION void dot2_slm(GrRowRawQ5<K>& o, uint32_t x_off, float& d0, float& d1) {
+        simd<float, 32> a0 = 0.0f;
+        simd<float, 32> a1 = 0.0f;
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const simd<float, 32> xv = slm_block_load<float, 32>(x_off + (uint32_t) b * 128u);
+            a0 = gr_fma(gr_q5_block32(lo.template select<16, 1>(16 * b), hi.template select<4, 1>(4 * b), sc[b]), xv,
+                        a0);
+            a1 = gr_fma(gr_q5_block32(o.lo.template select<16, 1>(16 * b), o.hi.template select<4, 1>(4 * b), o.sc[b]),
+                        xv, a1);
+        }
+        d0 = reduce<float>(a0, std::plus<>{});
+        d1 = reduce<float>(a1, std::plus<>{});
+    }
+};
+
+template <int K>
+struct GrRowRawQ8 {
+    static constexpr int NB = K / 32;
+    simd<uint8_t, K> data;
+    simd<float, (NB <= 16 ? 16 : 32)> sc;
+    SYCL_ESIMD_FUNCTION void load(const uint8_t* p0, const uint8_t* p1, const uint8_t* psc) {
+        (void) p1;
+        data = gr_ld_bytes<K>(p0);
+        sc = gr_ld_scales<NB>(psc);
+    }
+    SYCL_ESIMD_FUNCTION void dot2_slm(GrRowRawQ8<K>& o, uint32_t x_off, float& d0, float& d1) {
+        simd<float, 32> a0 = 0.0f;
+        simd<float, 32> a1 = 0.0f;
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const simd<float, 32> xv = slm_block_load<float, 32>(x_off + (uint32_t) b * 128u);
+            a0 = gr_fma(gr_q8_block32(data.template select<32, 1>(32 * b), sc[b]), xv, a0);
+            a1 = gr_fma(gr_q8_block32(o.data.template select<32, 1>(32 * b), o.sc[b]), xv, a1);
+        }
+        d0 = reduce<float>(a0, std::plus<>{});
+        d1 = reduce<float>(a1, std::plus<>{});
+    }
+};
+
+template <HcQuantFmt FMT, int K>
+struct GrRowRawSel;
+template <int K>
+struct GrRowRawSel<HcQuantFmt::Q6_0, K> {
+    using type = GrRowRawQ6<K>;
+};
+template <int K>
+struct GrRowRawSel<HcQuantFmt::Q5_0, K> {
+    using type = GrRowRawQ5<K>;
+};
+template <int K>
+struct GrRowRawSel<HcQuantFmt::Q8_0, K> {
+    using type = GrRowRawQ8<K>;
+};
+
+// One up-projection row of a Q8_0-layout matrix (LR int8 values, then LR/32 fp16 scales).
+template <int LR>
+struct GrUpRowQ8 {
+    static constexpr int NB = LR / 32;
+    simd<uint8_t, LR> data;
+    simd<float, (NB <= 16 ? 16 : 32)> sc;
+    SYCL_ESIMD_FUNCTION void load(const uint8_t* qrow) {
+        if constexpr (LR == 256) {
+            simd<uint32_t, 64> r = esimd_exp::lsc_block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(qrow));
+            data = r.template bit_cast_view<uint8_t>();
+        } else {
+            static_assert(LR == 320);
+            simd<uint32_t, 80> v;
+            v.template select<64, 1>(0) =
+                esimd_exp::lsc_block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(qrow));
+            v.template select<16, 1>(64) =
+                esimd_exp::lsc_block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(qrow + 256));
+            data = v.template bit_cast_view<uint8_t>();
+        }
+        sc = gr_ld_scales<NB>(qrow + LR);
+    }
+};
+#endif
+
+// T=1 hyper-connection down projection from Q6_0 / Q5_0 / Q8_0 rows (fused_gr.cpp's STRATA_HC_Q8 path).
+// One work-group of 16 work-items handles one of the 16 chunks (N/4 elements of one stream) and 32 of the hc_lr
+// rows (two per lane): the chunk's normalized activations are staged in SLM once, both rows' packed weights are
+// loaded before the barrier, each lane dots them against the staged chunk with SIMD-32 unpack + FP32 FMA, and
+// row-groups 0..3 also compute the four BF16 injection rows.
+template <int N, int LR, HcQuantFmt FMT>
+struct GrReadQ8DownT1Esimd {
+    static constexpr int HC = 4;
+    static constexpr int D = N * HC;
+    static constexpr int KC = N / 4;
+    static constexpr int NB = KC / 32;
+    static constexpr int PR = LR + HC;
+    static constexpr int NRG = LR / 32;
+    static constexpr size_t ROW_BYTES = (FMT == HcQuantFmt::Q6_0) ? (size_t) (D / 32) * 26u
+                                    : (FMT == HcQuantFmt::Q5_0) ? (size_t) (D / 32) * 22u
+                                                                : (size_t) (D / 32) * 34u;
+    static constexpr uint32_t X_BYTES = (uint32_t) KC * 4u;
+    static constexpr uint32_t SSG_OFF = X_BYTES;
+    static constexpr uint32_t INJ_OFF = X_BYTES + 64u;
+    static constexpr uint32_t SLM_BYTES = X_BYTES + 128u;
+
+    struct Args {
+        const float* R;
+        const float* bo_prev;
+        const float* inj_prev;
+        const float* w_norm;
+        const uint16_t* w_inject;
+        const uint8_t* q8_down;
+        float* part;
+        bool apply;
+    };
+    Args a;
+
+    void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi;
+        (void) a;
+#else
+        using Raw = typename GrRowRawSel<FMT, KC>::type;
+        slm_init<SLM_BYTES>();
+        const int gid = (int) ndi.get_group(0);
+        const int lid = (int) ndi.get_local_id(0);
+        const int kc = gid / NRG;
+        const int rg = gid - kc * NRG;
+        const int c = kc >> 2;
+        const size_t e0 = (size_t) kc * KC;
+        const size_t lo_off = FMT == HcQuantFmt::Q8_0 ? e0 : e0 / 2;
+        const size_t hi_off = FMT == HcQuantFmt::Q6_0 ? (size_t) (D / 2) + e0 / 4
+                            : FMT == HcQuantFmt::Q5_0 ? (size_t) (D / 2) + e0 / 8 : 0u;
+        const size_t sc_off = FMT == HcQuantFmt::Q8_0 ? (size_t) D + e0 / 16
+                            : FMT == HcQuantFmt::Q6_0 ? (size_t) (D / 2 + D / 4) + e0 / 16
+                                                      : (size_t) (D / 2 + D / 8) + e0 / 16;
+        const int row0 = rg * 32 + lid;
+        const uint8_t* qr0 = a.q8_down + (size_t) row0 * ROW_BYTES;
+        const uint8_t* qr1 = qr0 + 16u * ROW_BYTES;
+        Raw r0, r1;
+        r0.load(qr0 + lo_off, qr0 + hi_off, qr0 + sc_off);
+        r1.load(qr1 + lo_off, qr1 + hi_off, qr1 + sc_off);
+        const float gw = a.apply ? 2.0f / (1.0f + exp(a.inj_prev[c] * (-0.25f))) : 0.0f;
+        if (rg < HC && a.w_inject != nullptr) {
+            const uint16_t* wp = a.w_inject + (size_t) rg * D + e0 + (size_t) lid * 32u;
+            esimd_exp::lsc_prefetch<uint32_t, 16, esimd_exp::lsc_data_size::default_size, esimd_exp::cache_hint::cached,
+                                     esimd_exp::cache_hint::cached>(reinterpret_cast<const uint32_t*>(wp));
+        }
+        if constexpr (KC == 512) {
+            const size_t off = e0 + (size_t) lid * 32u;
+            simd<float, 32> r = esimd_exp::lsc_block_load<float, 32>(a.R + off);
+            const simd<float, 32> wn = esimd_exp::lsc_block_load<float, 32>(a.w_norm + off);
+            if (a.apply) {
+                const simd<float, 32> bo = esimd_exp::lsc_block_load<float, 32>(a.bo_prev + off - (size_t) c * N);
+                r = gr_fma_s(bo, gw, r);
+            }
+            const simd<float, 32> x = r * wn;
+            slm_block_store<float, 32>((uint32_t) lid * 128u, x);
+            if (rg == 0) slm_scalar_store<float>(SSG_OFF + (uint32_t) lid * 4u, reduce<float>(r * r, std::plus<>{}));
+        } else {
+            static_assert(KC == 640);
+            const size_t off = e0 + (size_t) lid * 40u;
+            simd<float, 32> r0v = esimd_exp::lsc_block_load<float, 32>(a.R + off);
+            simd<float, 8> r1v = esimd_exp::lsc_block_load<float, 8>(a.R + off + 32);
+            const simd<float, 32> wn0 = esimd_exp::lsc_block_load<float, 32>(a.w_norm + off);
+            const simd<float, 8> wn1 = esimd_exp::lsc_block_load<float, 8>(a.w_norm + off + 32);
+            if (a.apply) {
+                const size_t boff = off - (size_t) c * N;
+                const simd<float, 32> bo0 = esimd_exp::lsc_block_load<float, 32>(a.bo_prev + boff);
+                const simd<float, 8> bo1 = esimd_exp::lsc_block_load<float, 8>(a.bo_prev + boff + 32);
+                r0v = gr_fma_s(bo0, gw, r0v);
+                r1v = gr_fma_s(bo1, gw, r1v);
+            }
+            const simd<float, 32> x0 = r0v * wn0;
+            const simd<float, 8> x1 = r1v * wn1;
+            slm_block_store<float, 32>((uint32_t) lid * 160u, x0);
+            slm_block_store<float, 8>((uint32_t) lid * 160u + 128u, x1);
+            if (rg == 0)
+                slm_scalar_store<float>(SSG_OFF + (uint32_t) lid * 4u,
+                                        reduce<float>(r0v * r0v, std::plus<>{}) +
+                                            reduce<float>(r1v * r1v, std::plus<>{}));
+        }
+        barrier();
+        if (rg == 0 && lid == 0) {
+            const simd<float, 16> parts = slm_block_load<float, 16>(SSG_OFF);
+            a.part[(size_t) 16 * PR + (size_t) kc] = reduce<float>(parts, std::plus<>{});
+        }
+        float d0, d1;
+        r0.dot2_slm(r1, 0u, d0, d1);
+        const size_t prow = (size_t) kc * PR + (size_t) row0;
+        a.part[prow] = d0;
+        a.part[prow + 16] = d1;
+        if (rg < HC && a.w_inject != nullptr) {
+            float ip = 0.0f;
+            for (int blk = lid; blk < NB; blk += 16) {
+                const uint16_t* wp = a.w_inject + (size_t) rg * D + e0 + (size_t) blk * 32u;
+                simd<uint32_t, 16> wr =
+                    esimd_exp::lsc_block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(wp));
+                const simd<float, 32> wf = bf16_to_f32_v<32>(wr.template bit_cast_view<uint16_t>());
+                const simd<float, 32> xb = slm_block_load<float, 32>((uint32_t) blk * 128u);
+                ip += reduce<float>(wf * xb, std::plus<>{});
+            }
+            slm_scalar_store<float>(INJ_OFF + (uint32_t) lid * 4u, ip);
+            barrier();
+            if (lid == 0) {
+                const simd<float, 16> parts = slm_block_load<float, 16>(INJ_OFF);
+                a.part[(size_t) kc * PR + (size_t) (LR + rg)] = reduce<float>(parts, std::plus<>{});
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+};
+
+// T=1 hyper-connection up projection + gate + stream mix from Q6_0 / Q5_0 / Q8_0 rows.
+// One work-group of 16 work-items owns 16 columns d0..d0+15: it reduces the down partials to lo in SLM once, keeps
+// lo in registers, and each lane dots the four streams' rows of its column with SIMD-32 unpack + FP32 FMA.
+template <int N, int LR, HcQuantFmt FMT>
+struct GrUpQ8T1Esimd {
+    static constexpr int HC = 4;
+    static constexpr int D = N * HC;
+    static constexpr int NB = LR / 32;
+    static constexpr int PR = LR + HC;
+    static constexpr size_t ROW_BYTES = (FMT == HcQuantFmt::Q6_0) ? (size_t) (LR / 32) * 26u
+                                    : (FMT == HcQuantFmt::Q5_0) ? (size_t) (LR / 32) * 22u
+                                                                : (size_t) (LR / 32) * 34u;
+    static constexpr size_t LO_B = (FMT == HcQuantFmt::Q8_0) ? (size_t) LR : (size_t) LR / 2;
+    static constexpr size_t HI_B = (FMT == HcQuantFmt::Q6_0) ? (size_t) LR / 4
+                                 : (FMT == HcQuantFmt::Q5_0) ? (size_t) LR / 8 : 0u;
+    static constexpr size_t SC_OFF = (FMT == HcQuantFmt::Q8_0) ? (size_t) LR : (size_t) LR / 2 + HI_B;
+    static constexpr uint32_t SLM_BYTES = (uint32_t) LR * 4u;
+
+    struct Args {
+        const uint8_t* q8_up;
+        const float* part;
+        const float* R;
+        float* R_out;
+        const float* bo_prev;
+        const float* inj_prev;
+        const float* w_norm;
+        float eps;
+        float* rs;
+        float* inject_out;
+        float* mixed;
+        bool apply;
+        bool has_inject;
+    };
+    Args a;
+
+    void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi;
+        (void) a;
+#else
+        slm_init<SLM_BYTES>();
+        const int grp = (int) ndi.get_group(0);
+        const int lid = (int) ndi.get_local_id(0);
+        const int d = grp * 16 + lid;
+        const simd<float, 16> sv = esimd_exp::lsc_block_load<float, 16>(a.part + (size_t) 16 * PR);
+        float rs_l[HC];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float ss = sv[c * 4];
+            ss += sv[c * 4 + 1];
+            ss += sv[c * 4 + 2];
+            ss += sv[c * 4 + 3];
+            rs_l[c] = 1.0f / sqrt_ieee(ss * (1.0f / (float) N) + a.eps);
+        }
+        if (grp == 0) {
+            if (lid == 0) {
+                a.rs[0] = rs_l[0];
+                a.rs[1] = rs_l[1];
+                a.rs[2] = rs_l[2];
+                a.rs[3] = rs_l[3];
+            }
+            if (a.has_inject && lid < 4) {
+                const int t = lid;
+                float isum = 0.0f;
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    float pp = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) pp += a.part[(size_t) (c * 4 + j) * PR + LR + t];
+                    isum = gr_fma1(rs_l[c], pp, isum);
+                }
+                a.inject_out[t] = isum;
+            }
+        }
+        if constexpr (LR == 256) {
+            const int r0 = lid * 16;
+            simd<float, 16> sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                simd<float, 16> pp = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    pp += esimd_exp::lsc_block_load<float, 16>(a.part + (size_t) (c * 4 + j) * PR + r0);
+                sum = gr_fma_s(pp, rs_l[c], sum);
+            }
+            const simd<float, 16> x = sum * 0.25f;
+            slm_block_store<float, 16>((uint32_t) r0 * 4u, x / (1.0f + exp(-x)));
+        } else {
+            static_assert(LR == 320);
+            const int r0 = lid * 20;
+            simd<float, 16> sum16 = 0.0f;
+            simd<float, 4> sum4 = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                simd<float, 16> pp16 = 0.0f;
+                simd<float, 4> pp4 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float* pq = a.part + (size_t) (c * 4 + j) * PR + r0;
+                    pp16 += esimd_exp::lsc_block_load<float, 16>(pq);
+                    pp4 += esimd_exp::lsc_block_load<float, 4>(pq + 16);
+                }
+                sum16 = gr_fma_s(pp16, rs_l[c], sum16);
+                sum4 = gr_fma_s(pp4, rs_l[c], sum4);
+            }
+            const simd<float, 16> x16 = sum16 * 0.25f;
+            const simd<float, 4> x4 = sum4 * 0.25f;
+            slm_block_store<float, 16>((uint32_t) r0 * 4u, x16 / (1.0f + exp(-x16)));
+            slm_block_store<float, 4>((uint32_t) (r0 + 16) * 4u, x4 / (1.0f + exp(-x4)));
+        }
+        barrier();
+        simd<float, 32> lb[NB];
+#pragma unroll
+        for (int b = 0; b < NB; ++b) lb[b] = slm_block_load<float, 32>((uint32_t) b * 128u);
+        float mixed_sum = 0.0f;
+#pragma unroll 1
+        for (int c = 0; c < HC; ++c) {
+            const size_t idx = (size_t) c * N + (size_t) d;
+            if (c + 1 < HC) {
+                const size_t nidx = (size_t) (c + 1) * N + (size_t) d;
+                if (nidx + 1 < (size_t) D) {
+                    const uint8_t* nq = a.q8_up + nidx * ROW_BYTES;
+                    esimd_exp::lsc_prefetch<uint32_t, 32, esimd_exp::lsc_data_size::default_size, esimd_exp::cache_hint::cached,
+                                             esimd_exp::cache_hint::cached>(reinterpret_cast<const uint32_t*>(nq));
+                    esimd_exp::lsc_prefetch<uint32_t, 32, esimd_exp::lsc_data_size::default_size, esimd_exp::cache_hint::cached,
+                                             esimd_exp::cache_hint::cached>(reinterpret_cast<const uint32_t*>(nq + 128));
+                    if constexpr (ROW_BYTES > 256)
+                        esimd_exp::lsc_prefetch<uint32_t, 32, esimd_exp::lsc_data_size::default_size,
+                                                 esimd_exp::cache_hint::cached, esimd_exp::cache_hint::cached>(
+                            reinterpret_cast<const uint32_t*>(nq + 256));
+                }
+            }
+            const uint8_t* qrow = a.q8_up + idx * ROW_BYTES;
+            simd<float, 32> acc = 0.0f;
+            if constexpr (FMT == HcQuantFmt::Q6_0) {
+                auto lo_raw = gr_ld_bytes<LO_B>(qrow);
+                auto hi_raw = gr_ld_bytes<HI_B>(qrow + LO_B);
+                auto sf = gr_ld_scales<NB>(qrow + SC_OFF);
+#pragma unroll
+                for (int b = 0; b < NB; ++b)
+                    acc = gr_fma(gr_q6_block32(lo_raw.template select<16, 1>(16 * b),
+                                               hi_raw.template select<8, 1>(8 * b), sf[b]),
+                                 lb[b], acc);
+            } else if constexpr (FMT == HcQuantFmt::Q5_0) {
+                auto lo_raw = gr_ld_bytes<LO_B>(qrow);
+                auto hi_raw = gr_ld_bytes<HI_B>(qrow + LO_B);
+                auto sf = gr_ld_scales<NB>(qrow + SC_OFF);
+#pragma unroll
+                for (int b = 0; b < NB; ++b)
+                    acc = gr_fma(gr_q5_block32(lo_raw.template select<16, 1>(16 * b),
+                                               hi_raw.template select<4, 1>(4 * b), sf[b]),
+                                 lb[b], acc);
+            } else {
+                auto data = gr_ld_bytes<LO_B>(qrow);
+                auto sf = gr_ld_scales<NB>(qrow + SC_OFF);
+#pragma unroll
+                for (int b = 0; b < NB; ++b)
+                    acc = gr_fma(gr_q8_block32(data.template select<32, 1>(32 * b), sf[b]), lb[b], acc);
+            }
+            const float dot = reduce<float>(acc, std::plus<>{});
+            float rv = a.R[idx];
+            if (a.apply) {
+                const float gw = 2.0f / (1.0f + exp(a.inj_prev[c] * (-0.25f)));
+                rv = gr_fma1(a.bo_prev[d], gw, rv);
+                a.R_out[idx] = rv;
+            }
+            const float g = 1.0f / (1.0f + exp(-dot));
+            mixed_sum = gr_fma1(rv * a.w_norm[idx] * rs_l[c], g, mixed_sum);
+        }
+        a.mixed[d] = mixed_sum * 0.25f;
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+};
+
+
+// T=1 hyper-connection read on weights in the Q8_0 row-split layout (int8 q, then one fp16 scale per 32 values):
+// Q8_0 projections use it directly, Q6_0 / Q5_0 after a one-time exact repack (the 6/5-bit codes fit int8).
+template <int N, int LR>
+struct GrReadQ8DownT1Q8Kernel {
+    static constexpr int HC = 4;
+    static constexpr int D = N * HC;
+    static constexpr int KC = N / 4;
+    static constexpr int NB = KC / 32;
+    static constexpr int PR = LR + HC;
+    static constexpr int NRG = LR / 32;
+    static constexpr size_t ROW_BYTES = (size_t) D + (size_t) (D / 16);
+    static constexpr uint32_t X_BYTES = (uint32_t) KC * 4u;
+    static constexpr uint32_t SSG_OFF = X_BYTES;
+    static constexpr uint32_t INJ_OFF = X_BYTES + 64u;
+    static constexpr uint32_t SLM_BYTES = X_BYTES + 128u;
+
+    struct Args {
+        const float* R;
+        const float* bo_prev;
+        const float* inj_prev;
+        const float* w_norm;
+        const uint16_t* w_inject;
+        const uint8_t* q8;
+        float* part;
+        bool apply;
+    };
+    Args a;
+
+    void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi;
+        (void) a;
+#else
+        slm_init<SLM_BYTES>();
+        const int gid = (int) ndi.get_group(0);
+        const int lid = (int) ndi.get_local_id(0);
+        const int kc = gid / NRG;
+        const int rg = gid - kc * NRG;
+        const int c = kc >> 2;
+        const size_t e0 = (size_t) kc * KC;
+        const int row0 = rg * 32 + lid;
+        const uint8_t* qr0 = a.q8 + (size_t) row0 * ROW_BYTES + e0;
+        const uint8_t* qr1 = qr0 + 16u * ROW_BYTES;
+        simd<uint32_t, 64> d00 = esimd_exp::lsc_block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(qr0));
+        simd<uint32_t, 64> d01 = esimd_exp::lsc_block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(qr0 + 256u));
+        simd<uint32_t, 64> d10 = esimd_exp::lsc_block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(qr1));
+        simd<uint32_t, 64> d11 = esimd_exp::lsc_block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(qr1 + 256u));
+        [[maybe_unused]] simd<uint32_t, 32> d02 = 0u;
+        [[maybe_unused]] simd<uint32_t, 32> d12 = 0u;
+        if constexpr (KC == 640) {
+            d02 = esimd_exp::lsc_block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qr0 + 512u));
+            d12 = esimd_exp::lsc_block_load<uint32_t, 32>(reinterpret_cast<const uint32_t*>(qr1 + 512u));
+        }
+        auto sf0 = gr_ld_scales<NB>(a.q8 + (size_t) row0 * ROW_BYTES + D + e0 / 16u);
+        auto sf1 = gr_ld_scales<NB>(a.q8 + (size_t) (row0 + 16) * ROW_BYTES + D + e0 / 16u);
+        auto b00 = d00.template bit_cast_view<uint8_t>();
+        auto b01 = d01.template bit_cast_view<uint8_t>();
+        auto b10 = d10.template bit_cast_view<uint8_t>();
+        auto b11 = d11.template bit_cast_view<uint8_t>();
+        [[maybe_unused]] simd<uint8_t, 128> b02 = 0u;
+        [[maybe_unused]] simd<uint8_t, 128> b12 = 0u;
+        if constexpr (KC == 640) {
+            b02 = d02.template bit_cast_view<uint8_t>();
+            b12 = d12.template bit_cast_view<uint8_t>();
+        }
+        const float gw = a.apply ? 2.0f / (1.0f + exp(a.inj_prev[c] * (-0.25f))) : 0.0f;
+        if (rg < HC && a.w_inject != nullptr) {
+            const uint16_t* wp = a.w_inject + (size_t) rg * D + e0 + (size_t) lid * 32u;
+            esimd_exp::lsc_prefetch<uint32_t, 16, esimd_exp::lsc_data_size::default_size, esimd_exp::cache_hint::cached,
+                                     esimd_exp::cache_hint::cached>(reinterpret_cast<const uint32_t*>(wp));
+        }
+        if constexpr (KC == 512) {
+            const size_t off = e0 + (size_t) lid * 32u;
+            simd<float, 32> r = esimd_exp::lsc_block_load<float, 32>(a.R + off);
+            const simd<float, 32> wn = esimd_exp::lsc_block_load<float, 32>(a.w_norm + off);
+            if (a.apply) {
+                const simd<float, 32> bo = esimd_exp::lsc_block_load<float, 32>(a.bo_prev + off - (size_t) c * N);
+                r = gr_fma_s(bo, gw, r);
+            }
+            const simd<float, 32> x = r * wn;
+            slm_block_store<float, 32>((uint32_t) lid * 128u, x);
+            if (rg == 0) slm_scalar_store<float>(SSG_OFF + (uint32_t) lid * 4u, reduce<float>(r * r, std::plus<>{}));
+        } else {
+            static_assert(KC == 640);
+            const size_t off = e0 + (size_t) lid * 40u;
+            simd<float, 32> r0v = esimd_exp::lsc_block_load<float, 32>(a.R + off);
+            simd<float, 8> r1v = esimd_exp::lsc_block_load<float, 8>(a.R + off + 32);
+            const simd<float, 32> wn0 = esimd_exp::lsc_block_load<float, 32>(a.w_norm + off);
+            const simd<float, 8> wn1 = esimd_exp::lsc_block_load<float, 8>(a.w_norm + off + 32);
+            if (a.apply) {
+                const size_t boff = off - (size_t) c * N;
+                const simd<float, 32> bo0 = esimd_exp::lsc_block_load<float, 32>(a.bo_prev + boff);
+                const simd<float, 8> bo1 = esimd_exp::lsc_block_load<float, 8>(a.bo_prev + boff + 32);
+                r0v = gr_fma_s(bo0, gw, r0v);
+                r1v = gr_fma_s(bo1, gw, r1v);
+            }
+            const simd<float, 32> x0 = r0v * wn0;
+            const simd<float, 8> x1 = r1v * wn1;
+            slm_block_store<float, 32>((uint32_t) lid * 160u, x0);
+            slm_block_store<float, 8>((uint32_t) lid * 160u + 128u, x1);
+            if (rg == 0)
+                slm_scalar_store<float>(SSG_OFF + (uint32_t) lid * 4u,
+                                        reduce<float>(r0v * r0v, std::plus<>{}) +
+                                            reduce<float>(r1v * r1v, std::plus<>{}));
+        }
+        barrier();
+        if (rg == 0 && lid == 0) {
+            const simd<float, 16> parts = slm_block_load<float, 16>(SSG_OFF);
+            a.part[(size_t) 16 * PR + (size_t) kc] = reduce<float>(parts, std::plus<>{});
+        }
+        simd<float, 32> acc0 = 0.0f;
+        simd<float, 32> acc1 = 0.0f;
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const simd<float, 32> xv = slm_block_load<float, 32>((uint32_t) b * 128u);
+            simd<int8_t, 32> q0;
+            simd<int8_t, 32> q1;
+            if (b < 8) {
+                q0 = b00.template select<32, 1>(32 * b).template bit_cast_view<int8_t>();
+                q1 = b10.template select<32, 1>(32 * b).template bit_cast_view<int8_t>();
+            } else if (b < 16) {
+                q0 = b01.template select<32, 1>(32 * (b - 8)).template bit_cast_view<int8_t>();
+                q1 = b11.template select<32, 1>(32 * (b - 8)).template bit_cast_view<int8_t>();
+            } else if constexpr (KC == 640) {
+                q0 = b02.template select<32, 1>(32 * (b - 16)).template bit_cast_view<int8_t>();
+                q1 = b12.template select<32, 1>(32 * (b - 16)).template bit_cast_view<int8_t>();
+            }
+            const float s0 = sf0[b];
+            const float s1 = sf1[b];
+            acc0 = gr_fma(simd<float, 32>(simd<int, 32>(q0)) * s0, xv, acc0);
+            acc1 = gr_fma(simd<float, 32>(simd<int, 32>(q1)) * s1, xv, acc1);
+        }
+        const size_t prow = (size_t) kc * PR + (size_t) row0;
+        a.part[prow] = reduce<float>(acc0, std::plus<>{});
+        a.part[prow + 16] = reduce<float>(acc1, std::plus<>{});
+        if (rg < HC && a.w_inject != nullptr) {
+            float ip = 0.0f;
+            for (int blk = lid; blk < NB; blk += 16) {
+                const uint16_t* wp = a.w_inject + (size_t) rg * D + e0 + (size_t) blk * 32u;
+                simd<uint32_t, 16> wr =
+                    esimd_exp::lsc_block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(wp));
+                const simd<float, 32> wf = bf16_to_f32_v<32>(wr.template bit_cast_view<uint16_t>());
+                const simd<float, 32> xb = slm_block_load<float, 32>((uint32_t) blk * 128u);
+                ip += reduce<float>(wf * xb, std::plus<>{});
+            }
+            slm_scalar_store<float>(INJ_OFF + (uint32_t) lid * 4u, ip);
+            barrier();
+            if (lid == 0) {
+                const simd<float, 16> parts = slm_block_load<float, 16>(INJ_OFF);
+                a.part[(size_t) kc * PR + (size_t) (LR + rg)] = reduce<float>(parts, std::plus<>{});
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+};
+
+template <int N, int LR>
+struct GrUpQ8T1Q8Kernel {
+    static constexpr int HC = 4;
+    static constexpr int D = N * HC;
+    static constexpr int NB = LR / 32;
+    static constexpr int PR = LR + HC;
+    static constexpr size_t ROW_BYTES = (size_t) LR + (size_t) (LR / 16);
+    static constexpr uint32_t SLM_BYTES = (uint32_t) LR * 4u;
+
+    struct Args {
+        const uint8_t* q8;
+        const float* part;
+        const float* R;
+        float* R_out;
+        const float* bo_prev;
+        const float* inj_prev;
+        const float* w_norm;
+        float eps;
+        float* rs;
+        float* inject_out;
+        float* mixed;
+        bool apply;
+        bool has_inject;
+    };
+    Args a;
+
+    void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi;
+        (void) a;
+#else
+        slm_init<SLM_BYTES>();
+        const int grp = (int) ndi.get_group(0);
+        const int lid = (int) ndi.get_local_id(0);
+        const int d = grp * 16 + lid;
+        using Row = GrUpRowQ8<LR>;
+        Row pre0, pre1;
+        pre0.load(a.q8 + (size_t) d * ROW_BYTES);
+        pre1.load(a.q8 + ((size_t) N + (size_t) d) * ROW_BYTES);
+        const simd<float, 16> sv = esimd_exp::lsc_block_load<float, 16>(a.part + (size_t) 16 * PR);
+        float rs_l[HC];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float ss = sv[c * 4];
+            ss += sv[c * 4 + 1];
+            ss += sv[c * 4 + 2];
+            ss += sv[c * 4 + 3];
+            rs_l[c] = 1.0f / sqrt_ieee(ss * (1.0f / (float) N) + a.eps);
+        }
+        if (grp == 0) {
+            if (lid == 0) {
+                a.rs[0] = rs_l[0];
+                a.rs[1] = rs_l[1];
+                a.rs[2] = rs_l[2];
+                a.rs[3] = rs_l[3];
+            }
+            if (a.has_inject && lid < 4) {
+                const int t = lid;
+                float isum = 0.0f;
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    float pp = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) pp += a.part[(size_t) (c * 4 + j) * PR + LR + t];
+                    isum = gr_fma1(rs_l[c], pp, isum);
+                }
+                a.inject_out[t] = isum;
+            }
+        }
+        if constexpr (LR == 256) {
+            const int r0 = lid * 16;
+            simd<float, 16> sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                simd<float, 16> pp = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    pp += esimd_exp::lsc_block_load<float, 16>(a.part + (size_t) (c * 4 + j) * PR + r0);
+                sum = gr_fma_s(pp, rs_l[c], sum);
+            }
+            const simd<float, 16> x = sum * 0.25f;
+            slm_block_store<float, 16>((uint32_t) r0 * 4u, x / (1.0f + exp(-x)));
+        } else {
+            static_assert(LR == 320);
+            const int r0 = lid * 20;
+            simd<float, 16> sum16 = 0.0f;
+            simd<float, 4> sum4 = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                simd<float, 16> pp16 = 0.0f;
+                simd<float, 4> pp4 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float* pq = a.part + (size_t) (c * 4 + j) * PR + r0;
+                    pp16 += esimd_exp::lsc_block_load<float, 16>(pq);
+                    pp4 += esimd_exp::lsc_block_load<float, 4>(pq + 16);
+                }
+                sum16 = gr_fma_s(pp16, rs_l[c], sum16);
+                sum4 = gr_fma_s(pp4, rs_l[c], sum4);
+            }
+            const simd<float, 16> x16 = sum16 * 0.25f;
+            const simd<float, 4> x4 = sum4 * 0.25f;
+            slm_block_store<float, 16>((uint32_t) r0 * 4u, x16 / (1.0f + exp(-x16)));
+            slm_block_store<float, 4>((uint32_t) (r0 + 16) * 4u, x4 / (1.0f + exp(-x4)));
+        }
+        // Two stream rows at a time: both loads issue together and share each block of lo (2x ILP, as the down
+        // kernel's two rows do).  The first pair is loaded before the lo reduction so its DRAM latency hides there.
+        barrier();
+        simd<float, 32> lb[NB];
+#pragma unroll
+        for (int b = 0; b < NB; ++b) lb[b] = slm_block_load<float, 32>((uint32_t) b * 128u);
+        float mixed_sum = 0.0f;
+        auto run_pair = [&](int c0, Row& r0, Row& r1) SYCL_ESIMD_FUNCTION {
+            simd<float, 32> acc0 = 0.0f;
+            simd<float, 32> acc1 = 0.0f;
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                simd<int8_t, 32> q0 = r0.data.template select<32, 1>(32 * b).template bit_cast_view<int8_t>();
+                simd<int8_t, 32> q1 = r1.data.template select<32, 1>(32 * b).template bit_cast_view<int8_t>();
+                const float s0 = r0.sc[b];
+                const float s1 = r1.sc[b];
+                acc0 = gr_fma(simd<float, 32>(simd<int, 32>(q0)) * s0, lb[b], acc0);
+                acc1 = gr_fma(simd<float, 32>(simd<int, 32>(q1)) * s1, lb[b], acc1);
+            }
+            const float dot0 = reduce<float>(acc0, std::plus<>{});
+            const float dot1 = reduce<float>(acc1, std::plus<>{});
+            auto finish = [&](int c, float dot) SYCL_ESIMD_FUNCTION {
+                const size_t idx = (size_t) c * N + (size_t) d;
+                float rv = a.R[idx];
+                if (a.apply) {
+                    const float gw = 2.0f / (1.0f + exp(a.inj_prev[c] * (-0.25f)));
+                    rv = gr_fma1(a.bo_prev[d], gw, rv);
+                    a.R_out[idx] = rv;
+                }
+                const float g = 1.0f / (1.0f + exp(-dot));
+                mixed_sum = gr_fma1(rv * a.w_norm[idx] * rs_l[c], g, mixed_sum);
+            };
+            finish(c0, dot0);
+            finish(c0 + 1, dot1);
+        };
+        run_pair(0, pre0, pre1);
+        if (d + 1 < N) {
+            const uint8_t* nq2 = a.q8 + ((size_t) 2 * N + (size_t) d) * ROW_BYTES;
+            const uint8_t* nq3 = a.q8 + ((size_t) 3 * N + (size_t) d) * ROW_BYTES;
+            esimd_exp::lsc_prefetch<uint32_t, 32, esimd_exp::lsc_data_size::default_size,
+                                     esimd_exp::cache_hint::cached, esimd_exp::cache_hint::cached>(
+                reinterpret_cast<const uint32_t*>(nq2));
+            esimd_exp::lsc_prefetch<uint32_t, 32, esimd_exp::lsc_data_size::default_size,
+                                     esimd_exp::cache_hint::cached, esimd_exp::cache_hint::cached>(
+                reinterpret_cast<const uint32_t*>(nq2 + 128));
+            esimd_exp::lsc_prefetch<uint32_t, 32, esimd_exp::lsc_data_size::default_size,
+                                     esimd_exp::cache_hint::cached, esimd_exp::cache_hint::cached>(
+                reinterpret_cast<const uint32_t*>(nq3));
+            esimd_exp::lsc_prefetch<uint32_t, 32, esimd_exp::lsc_data_size::default_size,
+                                     esimd_exp::cache_hint::cached, esimd_exp::cache_hint::cached>(
+                reinterpret_cast<const uint32_t*>(nq3 + 128));
+            if constexpr (ROW_BYTES > 256) {
+                esimd_exp::lsc_prefetch<uint32_t, 32, esimd_exp::lsc_data_size::default_size,
+                                         esimd_exp::cache_hint::cached, esimd_exp::cache_hint::cached>(
+                    reinterpret_cast<const uint32_t*>(nq2 + 256));
+                esimd_exp::lsc_prefetch<uint32_t, 32, esimd_exp::lsc_data_size::default_size,
+                                         esimd_exp::cache_hint::cached, esimd_exp::cache_hint::cached>(
+                    reinterpret_cast<const uint32_t*>(nq3 + 256));
+            }
+        }
+        Row r2, r3;
+        r2.load(a.q8 + ((size_t) 2 * N + (size_t) d) * ROW_BYTES);
+        r3.load(a.q8 + ((size_t) 3 * N + (size_t) d) * ROW_BYTES);
+        run_pair(2, r2, r3);
+        a.mixed[d] = mixed_sum * 0.25f;
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+};
+
+// One-time repack of a row-split Q6_0 / Q5_0 matrix [rows][cols] into the Q8_0 row-split layout (exact: the 6- and
+// 5-bit codes are int8 values and the fp16 block scales are copied unchanged).
+template <HcQuantFmt FMT>
+struct GrRepackHcQ8Kernel {
+    const uint8_t* src;
+    uint8_t* dst;
+    int64_t cols;
+    size_t src_row_bytes;
+    size_t dst_row_bytes;
+
+    void operator()(sycl::id<2> id) const {
+        const int64_t r = (int64_t) id[0], b = (int64_t) id[1];
+        const uint8_t* s = src + (size_t) r * src_row_bytes;
+        uint8_t* d = dst + (size_t) r * dst_row_bytes;
+        const size_t e0 = (size_t) b * 32u;
+        const size_t sc_off = FMT == HcQuantFmt::Q6_0 ? (size_t) (cols / 2 + cols / 4)
+                                                       : (size_t) (cols / 2 + cols / 8);
+        reinterpret_cast<uint16_t*>(d + cols)[(size_t) b] = reinterpret_cast<const uint16_t*>(s + sc_off)[(size_t) b];
+        int8_t* out = reinterpret_cast<int8_t*>(d + e0);
+        const int off = FMT == HcQuantFmt::Q6_0 ? 32 : 16;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const size_t e = e0 + (size_t) i;
+            const uint32_t lo = (e & 1) ? ((uint32_t) s[e >> 1] >> 4u) : ((uint32_t) s[e >> 1] & 0xFu);
+            uint32_t hi;
+            if constexpr (FMT == HcQuantFmt::Q6_0)
+                hi = ((uint32_t) s[(size_t) cols / 2 + (e >> 2)] >> (2u * (uint32_t) (e & 3u))) & 3u;
+            else
+                hi = ((uint32_t) s[(size_t) cols / 2 + (e >> 3)] >> ((uint32_t) e & 7u)) & 1u;
+            out[i] = (int8_t) ((int) (lo | (hi << 4u)) - off);
+        }
+    }
+};
 }  // namespace
 
 bool int8_dpas16(const sycl::device& d) {
@@ -5902,6 +6864,146 @@ bool bf16_dpas16(const sycl::device& d) {
         }
         return false;
     });
+}
+
+// The weights in the Q8_0 row-split layout: Q8_0 as is, Q6_0 / Q5_0 repacked once into a cached device copy.
+static const uint8_t* gr_q8_repacked(sycl::queue& q, const uint8_t* src, size_t rows, size_t cols, HcQuantFmt fmt) {
+    if (fmt == HcQuantFmt::Q8_0) return src;
+    if (fmt != HcQuantFmt::Q6_0 && fmt != HcQuantFmt::Q5_0) return nullptr;
+    if (src == nullptr || rows == 0 || cols == 0 || (cols & 31u) != 0u) return nullptr;
+    struct Entry {
+        const uint8_t* src;
+        size_t rows, cols;
+        HcQuantFmt fmt;
+        uint8_t* dst;
+    };
+    static std::mutex mu;
+    static std::vector<Entry> cache;
+    std::lock_guard<std::mutex> guard(mu);
+    for (const Entry& e : cache)
+        if (e.src == src && e.rows == rows && e.cols == cols && e.fmt == fmt) return e.dst;
+    const size_t dst_row = cols + cols / 16;
+    const size_t dst_bytes = rows * dst_row;
+    size_t free_b = 0, total_b = 0;
+    if (strata::gpu::mem_info(&free_b, &total_b) && free_b < dst_bytes + ((size_t) 512 << 20)) return nullptr;
+    uint8_t* dst = static_cast<uint8_t*>(strata::gpu::alloc_device(dst_bytes));
+    if (dst == nullptr) return nullptr;
+    try {
+        // a separate queue: during a window's graph recording the one-time repack must stay out of the graph
+        static std::vector<std::pair<sycl::device, std::unique_ptr<sycl::queue>>> queues;
+        const sycl::device dev = q.get_device();
+        sycl::queue* rq = nullptr;
+        for (auto& [d, pq] : queues)
+            if (d == dev) {
+                rq = pq.get();
+                break;
+            }
+        if (rq == nullptr) {
+            queues.emplace_back(dev, std::make_unique<sycl::queue>(q.get_context(), dev,
+                                                                   sycl::property::queue::in_order{}));
+            rq = queues.back().second.get();
+        }
+        const size_t src_row = (size_t) hc_quant_row_bytes((int64_t) cols, fmt);
+        const sycl::range<2> rng(rows, cols / 32);
+        if (fmt == HcQuantFmt::Q6_0)
+            rq->parallel_for(rng, GrRepackHcQ8Kernel<HcQuantFmt::Q6_0>{src, dst, (int64_t) cols, src_row, dst_row});
+        else
+            rq->parallel_for(rng, GrRepackHcQ8Kernel<HcQuantFmt::Q5_0>{src, dst, (int64_t) cols, src_row, dst_row});
+        rq->wait_and_throw();
+    } catch (const std::exception&) {
+        strata::gpu::free(dst);
+        return nullptr;
+    }
+    cache.push_back({src, rows, cols, fmt, dst});
+    return dst;
+}
+
+bool gr_read_q8_down_t1_esimd(sycl::queue& q, const float* R, const float* bo_prev, const float* inj_prev,
+                              const float* w_norm, const uint16_t* w_inject, const uint8_t* q8_down, float* part,
+                              bool apply, int n_embd, int hc_lr, HcQuantFmt hc_fmt, sycl::event& e) {
+    if (n_embd != 2048 && n_embd != 2560) return false;
+    if (hc_lr != (n_embd == 2048 ? 256 : 320)) return false;
+    if (hc_fmt != HcQuantFmt::Q6_0 && hc_fmt != HcQuantFmt::Q5_0 && hc_fmt != HcQuantFmt::Q8_0) return false;
+    if (!R || !w_norm || !q8_down || !part) return false;
+    if (apply && (!bo_prev || !inj_prev)) return false;
+    uintptr_t am = reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm) |
+                   reinterpret_cast<uintptr_t>(q8_down) | reinterpret_cast<uintptr_t>(part);
+    if (apply) am |= reinterpret_cast<uintptr_t>(bo_prev);
+    if (w_inject != nullptr) am |= reinterpret_cast<uintptr_t>(w_inject);
+    if ((am & 3u) != 0u) return false;
+    if (!bf16_dpas16(q.get_device())) return false;
+    const uint8_t* qp = gr_q8_repacked(q, q8_down, (size_t) hc_lr, (size_t) n_embd * 4u, hc_fmt);
+    if (qp != nullptr) {
+        auto go_q8 = [&]<int N, int LR>() {
+            using K = GrReadQ8DownT1Q8Kernel<N, LR>;
+            const typename K::Args args{R, bo_prev, inj_prev, w_norm, w_inject, qp, part, apply};
+            const size_t ng = (size_t) 16 * K::NRG;
+            e = q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), K{args}); });
+            return true;
+        };
+        if (n_embd == 2048) return go_q8.template operator()<2048, 256>();
+        return go_q8.template operator()<2560, 320>();
+    }
+    auto go = [&]<int N, int LR, HcQuantFmt F>() {
+        using K = GrReadQ8DownT1Esimd<N, LR, F>;
+        const typename K::Args args{R, bo_prev, inj_prev, w_norm, w_inject, q8_down, part, apply};
+        const size_t ng = (size_t) 16 * K::NRG;
+        e = q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(ng * 16u, 16u), K{args}); });
+        return true;
+    };
+    if (n_embd == 2048) {
+        if (hc_fmt == HcQuantFmt::Q6_0) return go.template operator()<2048, 256, HcQuantFmt::Q6_0>();
+        if (hc_fmt == HcQuantFmt::Q5_0) return go.template operator()<2048, 256, HcQuantFmt::Q5_0>();
+        return go.template operator()<2048, 256, HcQuantFmt::Q8_0>();
+    }
+    if (hc_fmt == HcQuantFmt::Q6_0) return go.template operator()<2560, 320, HcQuantFmt::Q6_0>();
+    if (hc_fmt == HcQuantFmt::Q5_0) return go.template operator()<2560, 320, HcQuantFmt::Q5_0>();
+    return go.template operator()<2560, 320, HcQuantFmt::Q8_0>();
+}
+
+bool gr_up_q8_t1_esimd(sycl::queue& q, const uint8_t* q8_up, const float* part, const float* R, float* R_out,
+                       const float* bo_prev, const float* inj_prev, const float* w_norm, float eps, float* rs,
+                       float* inject_out, float* mixed, bool apply, bool has_inject, int n_embd, int hc_lr,
+                       HcQuantFmt hc_fmt, sycl::event& e) {
+    if (n_embd != 2048 && n_embd != 2560) return false;
+    if (hc_lr != (n_embd == 2048 ? 256 : 320)) return false;
+    if (hc_fmt != HcQuantFmt::Q6_0 && hc_fmt != HcQuantFmt::Q5_0 && hc_fmt != HcQuantFmt::Q8_0) return false;
+    if (!q8_up || !part || !R || !w_norm || !rs || !mixed) return false;
+    if (apply && (!R_out || !bo_prev || !inj_prev)) return false;
+    if (has_inject && !inject_out) return false;
+    if (((reinterpret_cast<uintptr_t>(q8_up) | reinterpret_cast<uintptr_t>(part)) & 3u) != 0u) return false;
+    if (!bf16_dpas16(q.get_device())) return false;
+    const uint8_t* qp = gr_q8_repacked(q, q8_up, (size_t) n_embd * 4u, (size_t) hc_lr, hc_fmt);
+    if (qp != nullptr) {
+        auto go_q8 = [&]<int N, int LR>() {
+            using K = GrUpQ8T1Q8Kernel<N, LR>;
+            const typename K::Args args{qp, part, R, R_out, bo_prev, inj_prev, w_norm, eps, rs, inject_out, mixed,
+                                        apply, has_inject};
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>((size_t) (N / 16) * 16u, 16u), K{args});
+            });
+            return true;
+        };
+        if (n_embd == 2048) return go_q8.template operator()<2048, 256>();
+        return go_q8.template operator()<2560, 320>();
+    }
+    auto go = [&]<int N, int LR, HcQuantFmt F>() {
+        using K = GrUpQ8T1Esimd<N, LR, F>;
+        const typename K::Args args{q8_up, part, R, R_out, bo_prev, inj_prev, w_norm, eps, rs, inject_out, mixed,
+                                    apply, has_inject};
+        e = q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>((size_t) (N / 16) * 16u, 16u), K{args});
+        });
+        return true;
+    };
+    if (n_embd == 2048) {
+        if (hc_fmt == HcQuantFmt::Q6_0) return go.template operator()<2048, 256, HcQuantFmt::Q6_0>();
+        if (hc_fmt == HcQuantFmt::Q5_0) return go.template operator()<2048, 256, HcQuantFmt::Q5_0>();
+        return go.template operator()<2048, 256, HcQuantFmt::Q8_0>();
+    }
+    if (hc_fmt == HcQuantFmt::Q6_0) return go.template operator()<2560, 320, HcQuantFmt::Q6_0>();
+    if (hc_fmt == HcQuantFmt::Q5_0) return go.template operator()<2560, 320, HcQuantFmt::Q5_0>();
+    return go.template operator()<2560, 320, HcQuantFmt::Q8_0>();
 }
 
 bool fused_gr_down_silu_esimd(sycl::queue& q, const uint16_t* xn16, const uint16_t* w_down, uint16_t* lo16,

@@ -1317,9 +1317,9 @@ sycl::event gr_read_q8_down(sycl::queue& q, const GrMulti& m, float* part) {
     });
 }
 
-// Select FP32 vs SLM-Q8 DP4a for gr_read_q8 on live dispatches (TuneCache per device/shape/SG; XESTRATA_GR_READ_DP4A=0|1).
-template <int N, int LR, int T>
-sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part) {
+// Select FP32 vs SLM-Q8 DP4a for gr_read_q8 on live dispatches (TuneCache per device/shape/SG/FMT; XESTRATA_GR_READ_DP4A=0|1).
+template <int N, int LR, int T, HcQuantFmt FMT>
+sycl::event gr_read_q8_down_select_fmt(sycl::queue& q, const GrMulti& m, float* part) {
     const auto device = q.get_device();
     const int sg_w = xe::native_sg_16_or_32(device);
     static core::PerDevice<bool> sym_fold_dev;
@@ -1332,34 +1332,21 @@ sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part
              // tail penalties on 46-SM GPUs where 144 WGs (3.13 waves) achieves higher SM utilization.
              return cu > 0u && (cu <= 32u || (64u % cu) == 0u);
          }));
-    const HcQuantFmt fmt = m.a[0].hc_fmt;
-    constexpr bool kSubQ8Dp4a = true;
-    auto dispatch_fmt_dp4a = [&](auto fmt_tag) -> sycl::event {
-        constexpr HcQuantFmt F = decltype(fmt_tag)::value;
-        if (sg_w == 16) {
-            return use_sym_fold ? gr_read_q8_down<N, LR, T, kSubQ8Dp4a, 16, true, F>(q, m, part)
-                                : gr_read_q8_down<N, LR, T, kSubQ8Dp4a, 16, false, F>(q, m, part);
-        }
-        return use_sym_fold ? gr_read_q8_down<N, LR, T, kSubQ8Dp4a, 32, true, F>(q, m, part)
-                            : gr_read_q8_down<N, LR, T, kSubQ8Dp4a, 32, false, F>(q, m, part);
-    };
-    if (fmt == HcQuantFmt::Q6_0) return dispatch_fmt_dp4a(std::integral_constant<HcQuantFmt, HcQuantFmt::Q6_0>{});
-    if (fmt == HcQuantFmt::Q5_0) return dispatch_fmt_dp4a(std::integral_constant<HcQuantFmt, HcQuantFmt::Q5_0>{});
     const auto legacy = [&] {
         if (sg_w == 16) {
-            return use_sym_fold ? gr_read_q8_down<N, LR, T, false, 16, true>(q, m, part)
-                                : gr_read_q8_down<N, LR, T, false, 16, false>(q, m, part);
+            return use_sym_fold ? gr_read_q8_down<N, LR, T, false, 16, true, FMT>(q, m, part)
+                                : gr_read_q8_down<N, LR, T, false, 16, false, FMT>(q, m, part);
         }
-        return use_sym_fold ? gr_read_q8_down<N, LR, T, false, 32, true>(q, m, part)
-                            : gr_read_q8_down<N, LR, T, false, 32, false>(q, m, part);
+        return use_sym_fold ? gr_read_q8_down<N, LR, T, false, 32, true, FMT>(q, m, part)
+                            : gr_read_q8_down<N, LR, T, false, 32, false, FMT>(q, m, part);
     };
     const auto fast = [&] {
         if (sg_w == 16) {
-            return use_sym_fold ? gr_read_q8_down<N, LR, T, true, 16, true>(q, m, part)
-                                : gr_read_q8_down<N, LR, T, true, 16, false>(q, m, part);
+            return use_sym_fold ? gr_read_q8_down<N, LR, T, true, 16, true, FMT>(q, m, part)
+                                : gr_read_q8_down<N, LR, T, true, 16, false, FMT>(q, m, part);
         }
-        return use_sym_fold ? gr_read_q8_down<N, LR, T, true, 32, true>(q, m, part)
-                            : gr_read_q8_down<N, LR, T, true, 32, false>(q, m, part);
+        return use_sym_fold ? gr_read_q8_down<N, LR, T, true, 32, true, FMT>(q, m, part)
+                            : gr_read_q8_down<N, LR, T, true, 32, false, FMT>(q, m, part);
     };
     static const int mode = strata::env_auto("GR_READ_DP4A");
     if (mode == 0) return legacy();
@@ -1389,15 +1376,18 @@ sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part
     static std::mutex mu;
     std::lock_guard guard(mu);
     auto& state = per_device.get(device, [] { return DeviceTuning{}; }).states[2 * injects + applies];
-    constexpr auto domain = "gr.read_q8_dp4a_v3";
-    const auto key = [&] { return core::tune_fields({N, LR, T, injects, applies, sg_w}); };
+    constexpr auto domain = (FMT == HcQuantFmt::Q8_0) ? "gr.read_q8_dp4a_v3" : "gr.read_q8_dp4a_v4";
+    const auto key = [&] {
+        if constexpr (FMT == HcQuantFmt::Q8_0) return core::tune_fields({N, LR, T, injects, applies, sg_w});
+        else return core::tune_fields({N, LR, T, injects, applies, sg_w, (int) FMT});
+    };
     if (!state.loaded) {
         state.loaded = true;
         const auto v = core::TuneCache(q).get(domain, key());
         if (v && (*v == "0" || *v == "1")) state.choice = *v == "1";
     }
     if (state.choice >= 0) return state.choice == 1 ? fast() : legacy();
-    if (capture) return fast();
+    if (capture) return (sg_w == 16 && T == 1) ? legacy() : fast();
 
     const int i = state.issued;
     if (i < (int) state.samples.size()) {
@@ -1435,13 +1425,37 @@ sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part
 }
 
 template <int N, int LR, int T>
+sycl::event gr_read_q8_down_select(sycl::queue& q, const GrMulti& m, float* part) {
+    const HcQuantFmt fmt = m.a[0].hc_fmt;
+    if (fmt == HcQuantFmt::Q6_0) return gr_read_q8_down_select_fmt<N, LR, T, HcQuantFmt::Q6_0>(q, m, part);
+    if (fmt == HcQuantFmt::Q5_0) return gr_read_q8_down_select_fmt<N, LR, T, HcQuantFmt::Q5_0>(q, m, part);
+    return gr_read_q8_down_select_fmt<N, LR, T, HcQuantFmt::Q8_0>(q, m, part);
+}
+
+template <int N, int LR, int T>
 sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned long long* stamp_buf, int stamp_i0) {
     constexpr int PR = LR + HC;
     float* ssg = part + (size_t) T * Q8_NKC * PR;
-    (void) gr_read_q8_down_select<N, LR, T>(q, m, part);
+    const int esimd_mode = strata::env_auto("GR_READ_ESIMD");
+    sycl::event esimd_ev;
+    bool down_esimd = false;
+    if constexpr (T == 1) {
+        if (esimd_mode != 0)
+            down_esimd = xe::gr_read_q8_down_t1_esimd(q, m.a[0].R, m.a[0].bo_prev, m.a[0].inj_prev, m.a[0].w_norm,
+                                                      m.a[0].w_inject, m.a[0].q8_down, part, m.a[0].apply, N, LR,
+                                                      m.a[0].hc_fmt, esimd_ev);
+    }
+    if (!down_esimd) (void) gr_read_q8_down_select<N, LR, T>(q, m, part);
     if (stamp_buf) {   // the norm is in `down`: both of the BF16 read's stamps after it
         gpu_stamp(stamp_buf, stamp_i0, &q);
         gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
+    }
+    if constexpr (T == 1) {
+        if (esimd_mode != 0 && m.a[0].q8_mixed == nullptr &&
+            xe::gr_up_q8_t1_esimd(q, m.a[0].q8_up, part, m.a[0].R, m.a[0].R_out, m.a[0].bo_prev, m.a[0].inj_prev,
+                                  m.a[0].w_norm, m.a[0].eps, m.a[0].rs, m.a[0].inject_out, m.a[0].mixed, m.a[0].apply,
+                                  m.a[0].w_inject != nullptr, N, LR, m.a[0].hc_fmt, esimd_ev))
+            return esimd_ev;
     }
     if constexpr (N % 32 == 0) {
         if (m.a[0].q8_mixed == nullptr) {
@@ -2840,12 +2854,9 @@ HcQuantFmt hc_quant_fmt() {
         return static_cast<int>(HcQuantFmt::Q8_0);
     }();
     if (env_fmt >= 0) return static_cast<HcQuantFmt>(env_fmt);
-    // On warp-32 GPUs (where gr_read_v2's native Q6_0 kernel runs at full width), Q6_0 preserves Q8_0 Top-1 fidelity
-    // while saving ~80 MiB of VRAM and speeding up HC reads; warp-16 GPUs keep Q8_0 for the dedicated gr_read_q8 path.
-    if (xe::native_sg_16_or_32(core::Runtime::get().compute().get_device()) == 32) {
-        return HcQuantFmt::Q6_0;
-    }
-    return HcQuantFmt::Q8_0;
+    // Default to Q6_0 across all GPUs (preserves Q8_0 Top-1 fidelity while reducing HC read weight traffic by 23.5%;
+    // XESTRATA_HC_FMT=q8_0 restores Q8_0).
+    return HcQuantFmt::Q6_0;
 }
 
 const char* hc_quant_fmt_name(HcQuantFmt fmt) {
