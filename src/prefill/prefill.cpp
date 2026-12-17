@@ -1335,6 +1335,8 @@ struct TwIdxStage {
     int64_t blocks = 0;
     bool tried = false;
     strata::gpu::Stream s = nullptr;
+    const float* last_host = nullptr;
+    int64_t last_blocks = 0;
 
     ~TwIdxStage() {
         if (p != nullptr) {
@@ -1351,10 +1353,30 @@ struct TwIdxStage {
             if (cap > 0 && strata::gpu::alloc_device((void**) &p, (size_t) cap * 128 * sizeof(float))) {
                 blocks = cap;
                 s = cs;
+            } else {
+                std::fprintf(stderr,
+                             "xestrata prefill: Twindex prompt stage alloc failed (%lld blocks, %.1f MiB); "
+                             "falling back to Twindex select\n",
+                             (long long) cap, (double) cap * 128.0 * 4.0 / 1048576.0);
             }
         }
         if (p == nullptr || need_blocks > blocks) return nullptr;
-        if (!strata::gpu::copy_async(p, host_pooled, (size_t) need_blocks * 128 * sizeof(float), cs)) return nullptr;
+        int64_t from_blk = 0;
+        if (last_host == host_pooled && last_blocks > 0 && last_blocks <= need_blocks) {
+            // Re-copy the boundary block in case the previous sub-chunk ended mid-block (p0 % 4 != 0).
+            from_blk = last_blocks - 1;
+        }
+        const int64_t copy_blocks = need_blocks - from_blk;
+        if (copy_blocks > 0) {
+            if (!strata::gpu::copy_async(p + (size_t) from_blk * 128, host_pooled + (size_t) from_blk * 128,
+                                         (size_t) copy_blocks * 128 * sizeof(float), cs)) {
+                last_host = nullptr;
+                last_blocks = 0;
+                return nullptr;
+            }
+        }
+        last_host = host_pooled;
+        last_blocks = need_blocks;
         return p;
     }
 };
@@ -8324,6 +8346,9 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             int64_t qsa_index = 0, gdn_index = 0;
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
+            // Within one QSA layer's sub-chunk loop, once prior KV pages are staged into kv_plane, subsequent
+            // sub-chunks append directly into kv_plane and reuse it without re-copying [0, p0) from host RAM.
+            const strata::kernels::KvHostPools* layer_kv_plane = nullptr;
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
                 core::progress_beat();
@@ -8748,23 +8773,29 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
                         if (staged_read) {
-                            pt.mark(kPfKvStage, cs);
-                            const int fmt = core::qsa_kv_format(st);
-                            const strata::kernels::KvHostPools* next = nullptr;
-                            if (c + 1 == nc && pos0 + sc0 > 0) {
-                                for (int64_t i = l + 1; i < LE; ++i) {
-                                    if (!core::is_qsa_layer(g, i)) continue;
-                                    const auto& candidate = ss.qsa_states[qsa_index + 1];
-                                    if (staged_kv(candidate) && core::qsa_kv_format(candidate) == fmt &&
-                                        !(candidate.kv_mode == 2 && candidate.n_slots > 0 &&
-                                          (pos0 + sc0) <= candidate.n_slots * s.page_size))
-                                        next = &candidate.host;
-                                    break;
+                            if (layer_kv_plane != nullptr) {
+                                kv_plane = layer_kv_plane;
+                            } else {
+                                pt.mark(kPfKvStage, cs);
+                                const int fmt = core::qsa_kv_format(st);
+                                const strata::kernels::KvHostPools* next = nullptr;
+                                if (pos0 + sc0 > 0) {
+                                    const int64_t next_first_end = pos0 + sc0 + std::min(m.T, Sn);
+                                    for (int64_t i = l + 1; i < LE; ++i) {
+                                        if (!core::is_qsa_layer(g, i)) continue;
+                                        const auto& candidate = ss.qsa_states[qsa_index + 1];
+                                        if (staged_kv(candidate) && core::qsa_kv_format(candidate) == fmt &&
+                                            !(candidate.kv_mode == 2 && candidate.n_slots > 0 &&
+                                              next_first_end <= candidate.n_slots * s.page_size))
+                                            next = &candidate.host;
+                                        break;
+                                    }
                                 }
+                                kv_plane = &kv_prefetch.stage(st.host, fmt, (p0 + s.page_size - 1) / s.page_size,
+                                                              next, (pos0 + sc0 + s.page_size - 1) / s.page_size);
+                                layer_kv_plane = kv_plane;
+                                pt.mark(kPfQsa, cs);
                             }
-                            kv_plane = &kv_prefetch.stage(st.host, fmt, (p0 + s.page_size - 1) / s.page_size,
-                                                         next, (pos0 + sc0 + s.page_size - 1) / s.page_size);
-                            pt.mark(kPfQsa, cs);
                         }
                         if (fused_i4r) {
                             strata::kernels::QkNormRopeFwhtKvI4r f3;
