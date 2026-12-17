@@ -2007,21 +2007,26 @@ void dequant_row_i8(const WeightDev& w, int row, int8_t* out_i8) {
         const uint32_t a_j = w.form.mad_a_g[lane_j];
         const uint32_t b_j = w.form.mad_b_g[lane_j];
 
+        // Precompute predecessor step bases once per row (independent of kb and c_loc).
+        const uint8_t* prev_bases[16];
+        for (int m = 0; m < span; ++m) {
+            const int prev_t = (t_step - m + U) % U;
+            const int prev_rt_loc = prev_t / S;
+            const int prev_s = prev_t % S;
+            const size_t tile_row_base =
+                (static_cast<size_t>(run_idx) * static_cast<size_t>(run_tiles) + static_cast<size_t>(prev_rt_loc)) *
+                static_cast<size_t>(nkb);
+            prev_bases[m] =
+                w.codes + tile_row_base * tile_stride + static_cast<size_t>(prev_s) * step_block_bytes;
+        }
+
         for (int kb = 0; kb < nkb; ++kb) {
+            const size_t kb_off = static_cast<size_t>(kb) * tile_stride;
             for (int c_loc = 0; c_loc < kBlockK; ++c_loc) {
                 uint32_t st = 0;
+                const int64_t bit_off = static_cast<int64_t>(c_loc) * k;
                 for (int m = 0; m < span; ++m) {
-                    const int prev_t = (t_step - m + U) % U;
-                    const int prev_rt_loc = prev_t / S;
-                    const int prev_s = prev_t % S;
-                    const size_t prev_tile =
-                        (static_cast<size_t>(run_idx) * static_cast<size_t>(run_tiles) +
-                         static_cast<size_t>(prev_rt_loc)) *
-                            static_cast<size_t>(nkb) +
-                        static_cast<size_t>(kb);
-                    const uint8_t* step_ptr =
-                        w.codes + prev_tile * tile_stride + static_cast<size_t>(prev_s) * step_block_bytes;
-                    const uint32_t code = get_bits(step_ptr, static_cast<int64_t>(c_loc) * k, k);
+                    const uint32_t code = get_bits(prev_bases[m] + kb_off, bit_off, k);
                     st |= code << static_cast<unsigned>(m * k);
                 }
                 st &= st_mask;
@@ -2872,8 +2877,127 @@ STRATA_IQR_AVX2_FN inline void decode_trellis_tile16_b_avx2(const uint32_t* unit
     }
 }
 
+template<int K>
+STRATA_IQR_AVX2_FN inline void make_madg_unpack_tables_avx2(__m256i& shuf_lo, __m256i& shuf_hi, __m256i& shift_lo,
+                                                            __m256i& shift_hi) noexcept {
+    alignas(32) uint8_t sl[32];
+    alignas(32) uint8_t sh[32];
+    alignas(32) uint32_t vl[8];
+    alignas(32) uint32_t vh[8];
+    for (int c = 0; c < 8; ++c) {
+        const int bit0 = c * K;
+        const int b0 = bit0 >> 3;
+        const int s0 = bit0 & 7;
+        sl[c * 4 + 0] = static_cast<uint8_t>(b0);
+        sl[c * 4 + 1] = static_cast<uint8_t>((s0 + K > 8) ? (b0 + 1) : 0x80);
+        sl[c * 4 + 2] = 0x80u;
+        sl[c * 4 + 3] = 0x80u;
+        vl[c] = static_cast<uint32_t>(s0);
+
+        const int bit1 = (c + 8) * K;
+        const int b1 = bit1 >> 3;
+        const int s1 = bit1 & 7;
+        sh[c * 4 + 0] = static_cast<uint8_t>(b1);
+        sh[c * 4 + 1] = static_cast<uint8_t>((s1 + K > 8) ? (b1 + 1) : 0x80);
+        sh[c * 4 + 2] = 0x80u;
+        sh[c * 4 + 3] = 0x80u;
+        vh[c] = static_cast<uint32_t>(s1);
+    }
+    shuf_lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(sl));
+    shuf_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(sh));
+    shift_lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(vl));
+    shift_hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(vh));
+}
+
+template<int K>
+STRATA_IQR_AVX2_FN inline void unpack16_madg_codes_avx2(const uint8_t* ptr, __m256i shuf_lo, __m256i shuf_hi,
+                                                        __m256i shift_lo, __m256i shift_hi, __m256i vk_mask,
+                                                        __m256i& c0, __m256i& c1) noexcept {
+    const __m256i raw = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
+    c0 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_shuffle_epi8(raw, shuf_lo), shift_lo), vk_mask);
+    c1 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_shuffle_epi8(raw, shuf_hi), shift_hi), vk_mask);
+}
+
+template<int G, int K>
+STRATA_IQR_AVX2_FN inline void decode_madg_tile16_gk_avx2(const uint8_t* cur_tile, const uint8_t* prev_tile,
+                                                          const Form& form,
+                                                          int8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    constexpr int S = kTileRows / G;
+    constexpr int SPAN = (12 + K - 1) / K;
+    constexpr size_t STEP_BYTES = static_cast<size_t>(kBlockK / 8) * static_cast<size_t>(K);
+    constexpr int MAX_LOAD_OFF = static_cast<int>(STEP_BYTES) - 16;
+    const __m256i vk_mask = _mm256_set1_epi32((1 << K) - 1);
+    const __m256i vst_mask = _mm256_set1_epi32(0xFFF);
+    const __m256i vmask = _mm256_set1_epi32(0x3F3F3F3F);
+    const __m256i vones = _mm256_set1_epi32(0x01010101);
+    const __m256i vones16 = _mm256_set1_epi16(1);
+    const __m256i voff = _mm256_set1_epi32(126);
+    __m256i va[G];
+    __m256i vb[G];
+    for (int j = 0; j < G; ++j) {
+        va[j] = _mm256_set1_epi32(static_cast<int>(form.mad_a_g[j] & 0xFFFFFFu));
+        vb[j] = _mm256_set1_epi32(static_cast<int>(form.mad_b_g[j]));
+    }
+    __m256i shuf_lo_base, shuf_hi_base, shift_lo, shift_hi;
+    make_madg_unpack_tables_avx2<K>(shuf_lo_base, shuf_hi_base, shift_lo, shift_hi);
+
+    for (int cg = 0; cg < 8; ++cg) {
+        const int col0 = cg * 16;
+        const int byte0 = cg * 2 * K;
+        const int load_off = (byte0 <= MAX_LOAD_OFF) ? byte0 : MAX_LOAD_OFF;
+        const int delta = byte0 - load_off;
+        const __m256i vdelta = _mm256_set1_epi8(static_cast<char>(delta));
+        const __m256i shuf_lo = (delta == 0) ? shuf_lo_base : _mm256_add_epi8(shuf_lo_base, vdelta);
+        const __m256i shuf_hi = (delta == 0) ? shuf_hi_base : _mm256_add_epi8(shuf_hi_base, vdelta);
+
+        __m256i st0 = _mm256_setzero_si256();
+        __m256i st1 = _mm256_setzero_si256();
+        for (int seed = SPAN - 1; seed >= 1; --seed) {
+            __m256i c0, c1;
+            unpack16_madg_codes_avx2<K>(prev_tile + static_cast<size_t>(S - seed) * STEP_BYTES + load_off, shuf_lo,
+                                        shuf_hi, shift_lo, shift_hi, vk_mask, c0, c1);
+            st0 = _mm256_or_si256(_mm256_slli_epi32(st0, K), c0);
+            st1 = _mm256_or_si256(_mm256_slli_epi32(st1, K), c1);
+        }
+        for (int s = 0; s < S; ++s) {
+            __m256i c0, c1;
+            unpack16_madg_codes_avx2<K>(cur_tile + static_cast<size_t>(s) * STEP_BYTES + load_off, shuf_lo, shuf_hi,
+                                        shift_lo, shift_hi, vk_mask, c0, c1);
+            st0 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(st0, K), c0), vst_mask);
+            st1 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(st1, K), c1), vst_mask);
+            for (int j = 0; j < G; ++j) {
+                const __m256i h0 = _mm256_and_si256(_mm256_add_epi32(_mm256_mullo_epi32(st0, va[j]), vb[j]), vmask);
+                const __m256i h1 = _mm256_and_si256(_mm256_add_epi32(_mm256_mullo_epi32(st1, va[j]), vb[j]), vmask);
+                const __m256i r0 = _mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(h0, vones), vones16), voff);
+                const __m256i r1 = _mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(h1, vones), vones16), voff);
+                _mm_store_si128(reinterpret_cast<__m128i*>(&wtile[s * G + j][col0]), pack16_epi32_to_i8_avx2(r0, r1));
+            }
+        }
+    }
+}
+
+STRATA_IQR_AVX2_FN inline void decode_madg_tile16_avx2(const WeightDev& w, int rt, int kb,
+                                                       int8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    const int nkb = w.cols / kBlockK;
+    const int run_tiles = w.form.run_rows / kTileRows;
+    const int rp = (rt % run_tiles == 0) ? (rt + run_tiles - 1) : (rt - 1);
+    const size_t tile_stride = madg_tile_bytes(w.form.g, w.form.bits);
+    const uint8_t* cur_tile =
+        w.codes + (static_cast<size_t>(rt) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) * tile_stride;
+    const uint8_t* prev_tile =
+        w.codes + (static_cast<size_t>(rp) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) * tile_stride;
+    if (w.form.g == 2 && w.form.bits == 5) decode_madg_tile16_gk_avx2<2, 5>(cur_tile, prev_tile, w.form, wtile);
+    else if (w.form.g == 2 && w.form.bits == 3) decode_madg_tile16_gk_avx2<2, 3>(cur_tile, prev_tile, w.form, wtile);
+    else if (w.form.g == 4 && w.form.bits == 5) decode_madg_tile16_gk_avx2<4, 5>(cur_tile, prev_tile, w.form, wtile);
+    else decode_madg_tile16_gk_avx2<4, 7>(cur_tile, prev_tile, w.form, wtile);
+}
+
 STRATA_IQR_AVX2_FN inline void decode_trellis_tile16_avx2(const WeightDev& w, int rt, int kb, const int8_t* lut,
                                                           int8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    if (w.form.kind == Kind::TrellisMadG) {
+        decode_madg_tile16_avx2(w, rt, kb, wtile);
+        return;
+    }
     const int B = w.form.bits;
     const int udw = unit_dwords(B);
     const int nkb = w.cols / kBlockK;
@@ -3786,8 +3910,85 @@ STRATA_IQR_AVXVNNI_FN inline void decode_trellis_tile16_b_avxvnni(const uint32_t
     }
 }
 
+template<int G, int K>
+STRATA_IQR_AVXVNNI_FN inline void decode_madg_tile16_gk_avxvnni(const uint8_t* cur_tile, const uint8_t* prev_tile,
+                                                                const Form& form,
+                                                                uint8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    constexpr int S = kTileRows / G;
+    constexpr int SPAN = (12 + K - 1) / K;
+    constexpr size_t STEP_BYTES = static_cast<size_t>(kBlockK / 8) * static_cast<size_t>(K);
+    constexpr int MAX_LOAD_OFF = static_cast<int>(STEP_BYTES) - 16;
+    const __m256i vk_mask = _mm256_set1_epi32((1 << K) - 1);
+    const __m256i vst_mask = _mm256_set1_epi32(0xFFF);
+    const __m256i vmask = _mm256_set1_epi32(0x3F3F3F3F);
+    const __m256i vones = _mm256_set1_epi32(0x01010101);
+    const __m256i vtwo = _mm256_set1_epi32(2);  // -126 + 128 = +2
+    __m256i va[G];
+    __m256i vb[G];
+    for (int j = 0; j < G; ++j) {
+        va[j] = _mm256_set1_epi32(static_cast<int>(form.mad_a_g[j] & 0xFFFFFFu));
+        vb[j] = _mm256_set1_epi32(static_cast<int>(form.mad_b_g[j]));
+    }
+    __m256i shuf_lo_base, shuf_hi_base, shift_lo, shift_hi;
+    make_madg_unpack_tables_avx2<K>(shuf_lo_base, shuf_hi_base, shift_lo, shift_hi);
+
+    for (int cg = 0; cg < 8; ++cg) {
+        const int col0 = cg * 16;
+        const int byte0 = cg * 2 * K;
+        const int load_off = (byte0 <= MAX_LOAD_OFF) ? byte0 : MAX_LOAD_OFF;
+        const int delta = byte0 - load_off;
+        const __m256i vdelta = _mm256_set1_epi8(static_cast<char>(delta));
+        const __m256i shuf_lo = (delta == 0) ? shuf_lo_base : _mm256_add_epi8(shuf_lo_base, vdelta);
+        const __m256i shuf_hi = (delta == 0) ? shuf_hi_base : _mm256_add_epi8(shuf_hi_base, vdelta);
+
+        __m256i st0 = _mm256_setzero_si256();
+        __m256i st1 = _mm256_setzero_si256();
+        for (int seed = SPAN - 1; seed >= 1; --seed) {
+            __m256i c0, c1;
+            unpack16_madg_codes_avx2<K>(prev_tile + static_cast<size_t>(S - seed) * STEP_BYTES + load_off, shuf_lo,
+                                        shuf_hi, shift_lo, shift_hi, vk_mask, c0, c1);
+            st0 = _mm256_or_si256(_mm256_slli_epi32(st0, K), c0);
+            st1 = _mm256_or_si256(_mm256_slli_epi32(st1, K), c1);
+        }
+        for (int s = 0; s < S; ++s) {
+            __m256i c0, c1;
+            unpack16_madg_codes_avx2<K>(cur_tile + static_cast<size_t>(s) * STEP_BYTES + load_off, shuf_lo, shuf_hi,
+                                        shift_lo, shift_hi, vk_mask, c0, c1);
+            st0 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(st0, K), c0), vst_mask);
+            st1 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(st1, K), c1), vst_mask);
+            for (int j = 0; j < G; ++j) {
+                const __m256i h0 = _mm256_and_si256(_mm256_add_epi32(_mm256_mullo_epi32(st0, va[j]), vb[j]), vmask);
+                const __m256i h1 = _mm256_and_si256(_mm256_add_epi32(_mm256_mullo_epi32(st1, va[j]), vb[j]), vmask);
+                const __m256i r0 = _mm256_dpbusd_avx_epi32(vtwo, h0, vones);
+                const __m256i r1 = _mm256_dpbusd_avx_epi32(vtwo, h1, vones);
+                _mm_store_si128(reinterpret_cast<__m128i*>(&wtile[s * G + j][col0]), pack16_epi32_to_u8_avx2(r0, r1));
+            }
+        }
+    }
+}
+
+STRATA_IQR_AVXVNNI_FN inline void decode_madg_tile16_avxvnni(const WeightDev& w, int rt, int kb,
+                                                             uint8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    const int nkb = w.cols / kBlockK;
+    const int run_tiles = w.form.run_rows / kTileRows;
+    const int rp = (rt % run_tiles == 0) ? (rt + run_tiles - 1) : (rt - 1);
+    const size_t tile_stride = madg_tile_bytes(w.form.g, w.form.bits);
+    const uint8_t* cur_tile =
+        w.codes + (static_cast<size_t>(rt) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) * tile_stride;
+    const uint8_t* prev_tile =
+        w.codes + (static_cast<size_t>(rp) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) * tile_stride;
+    if (w.form.g == 2 && w.form.bits == 5) decode_madg_tile16_gk_avxvnni<2, 5>(cur_tile, prev_tile, w.form, wtile);
+    else if (w.form.g == 2 && w.form.bits == 3) decode_madg_tile16_gk_avxvnni<2, 3>(cur_tile, prev_tile, w.form, wtile);
+    else if (w.form.g == 4 && w.form.bits == 5) decode_madg_tile16_gk_avxvnni<4, 5>(cur_tile, prev_tile, w.form, wtile);
+    else decode_madg_tile16_gk_avxvnni<4, 7>(cur_tile, prev_tile, w.form, wtile);
+}
+
 STRATA_IQR_AVXVNNI_FN inline void decode_trellis_tile16_avxvnni(const WeightDev& w, int rt, int kb, const int8_t* lut,
                                                                 uint8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    if (w.form.kind == Kind::TrellisMadG) {
+        decode_madg_tile16_avxvnni(w, rt, kb, wtile);
+        return;
+    }
     const int B = w.form.bits;
     const int udw = unit_dwords(B);
     const int nkb = w.cols / kBlockK;
@@ -4651,9 +4852,91 @@ STRATA_IQR_AVXVNNIINT8_FN inline void decode_trellis_tile16_b_avxvnniint8(const 
     }
 }
 
+template<int G, int K>
+STRATA_IQR_AVXVNNIINT8_FN inline void decode_madg_tile16_gk_avxvnniint8(const uint8_t* cur_tile,
+                                                                        const uint8_t* prev_tile, const Form& form,
+                                                                        int8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    constexpr int S = kTileRows / G;
+    constexpr int SPAN = (12 + K - 1) / K;
+    constexpr size_t STEP_BYTES = static_cast<size_t>(kBlockK / 8) * static_cast<size_t>(K);
+    constexpr int MAX_LOAD_OFF = static_cast<int>(STEP_BYTES) - 16;
+    const __m256i vk_mask = _mm256_set1_epi32((1 << K) - 1);
+    const __m256i vst_mask = _mm256_set1_epi32(0xFFF);
+    const __m256i vmask = _mm256_set1_epi32(0x3F3F3F3F);
+    const __m256i vones = _mm256_set1_epi32(0x01010101);
+    const __m256i vneg = _mm256_set1_epi32(-126);
+    __m256i va[G];
+    __m256i vb[G];
+    for (int j = 0; j < G; ++j) {
+        va[j] = _mm256_set1_epi32(static_cast<int>(form.mad_a_g[j] & 0xFFFFFFu));
+        vb[j] = _mm256_set1_epi32(static_cast<int>(form.mad_b_g[j]));
+    }
+    __m256i shuf_lo_base, shuf_hi_base, shift_lo, shift_hi;
+    make_madg_unpack_tables_avx2<K>(shuf_lo_base, shuf_hi_base, shift_lo, shift_hi);
+
+    for (int cg = 0; cg < 8; ++cg) {
+        const int col0 = cg * 16;
+        const int byte0 = cg * 2 * K;
+        const int load_off = (byte0 <= MAX_LOAD_OFF) ? byte0 : MAX_LOAD_OFF;
+        const int delta = byte0 - load_off;
+        const __m256i vdelta = _mm256_set1_epi8(static_cast<char>(delta));
+        const __m256i shuf_lo = (delta == 0) ? shuf_lo_base : _mm256_add_epi8(shuf_lo_base, vdelta);
+        const __m256i shuf_hi = (delta == 0) ? shuf_hi_base : _mm256_add_epi8(shuf_hi_base, vdelta);
+
+        __m256i st0 = _mm256_setzero_si256();
+        __m256i st1 = _mm256_setzero_si256();
+        for (int seed = SPAN - 1; seed >= 1; --seed) {
+            __m256i c0, c1;
+            unpack16_madg_codes_avx2<K>(prev_tile + static_cast<size_t>(S - seed) * STEP_BYTES + load_off, shuf_lo,
+                                        shuf_hi, shift_lo, shift_hi, vk_mask, c0, c1);
+            st0 = _mm256_or_si256(_mm256_slli_epi32(st0, K), c0);
+            st1 = _mm256_or_si256(_mm256_slli_epi32(st1, K), c1);
+        }
+        for (int s = 0; s < S; ++s) {
+            __m256i c0, c1;
+            unpack16_madg_codes_avx2<K>(cur_tile + static_cast<size_t>(s) * STEP_BYTES + load_off, shuf_lo, shuf_hi,
+                                        shift_lo, shift_hi, vk_mask, c0, c1);
+            st0 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(st0, K), c0), vst_mask);
+            st1 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(st1, K), c1), vst_mask);
+            for (int j = 0; j < G; ++j) {
+                const __m256i h0 = _mm256_and_si256(_mm256_add_epi32(_mm256_mullo_epi32(st0, va[j]), vb[j]), vmask);
+                const __m256i h1 = _mm256_and_si256(_mm256_add_epi32(_mm256_mullo_epi32(st1, va[j]), vb[j]), vmask);
+                const __m256i r0 = _mm256_dpbssd_epi32(vneg, h0, vones);
+                const __m256i r1 = _mm256_dpbssd_epi32(vneg, h1, vones);
+                _mm_store_si128(reinterpret_cast<__m128i*>(&wtile[s * G + j][col0]), pack16_epi32_to_i8_avx2(r0, r1));
+            }
+        }
+    }
+}
+
+STRATA_IQR_AVXVNNIINT8_FN inline void decode_madg_tile16_avxvnniint8(const WeightDev& w, int rt, int kb,
+                                                                     int8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    const int nkb = w.cols / kBlockK;
+    const int run_tiles = w.form.run_rows / kTileRows;
+    const int rp = (rt % run_tiles == 0) ? (rt + run_tiles - 1) : (rt - 1);
+    const size_t tile_stride = madg_tile_bytes(w.form.g, w.form.bits);
+    const uint8_t* cur_tile =
+        w.codes + (static_cast<size_t>(rt) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) * tile_stride;
+    const uint8_t* prev_tile =
+        w.codes + (static_cast<size_t>(rp) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) * tile_stride;
+    if (w.form.g == 2 && w.form.bits == 5) {
+        decode_madg_tile16_gk_avxvnniint8<2, 5>(cur_tile, prev_tile, w.form, wtile);
+    } else if (w.form.g == 2 && w.form.bits == 3) {
+        decode_madg_tile16_gk_avxvnniint8<2, 3>(cur_tile, prev_tile, w.form, wtile);
+    } else if (w.form.g == 4 && w.form.bits == 5) {
+        decode_madg_tile16_gk_avxvnniint8<4, 5>(cur_tile, prev_tile, w.form, wtile);
+    } else {
+        decode_madg_tile16_gk_avxvnniint8<4, 7>(cur_tile, prev_tile, w.form, wtile);
+    }
+}
+
 STRATA_IQR_AVXVNNIINT8_FN inline void decode_trellis_tile16_avxvnniint8(const WeightDev& w, int rt, int kb,
                                                                         const int8_t* lut,
                                                                         int8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    if (w.form.kind == Kind::TrellisMadG) {
+        decode_madg_tile16_avxvnniint8(w, rt, kb, wtile);
+        return;
+    }
     const int B = w.form.bits;
     const int udw = unit_dwords(B);
     const int nkb = w.cols / kBlockK;
@@ -5203,9 +5486,90 @@ STRATA_IQR_AVX512VNNI_FN inline void decode_trellis_tile16_b_avx512vnni(const ui
     }
 }
 
+template<int G, int K>
+STRATA_IQR_AVX512VNNI_FN inline void decode_madg_tile16_gk_avx512vnni(const uint8_t* cur_tile, const uint8_t* prev_tile,
+                                                                      const Form& form,
+                                                                      uint8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    constexpr int S = kTileRows / G;
+    constexpr int SPAN = (12 + K - 1) / K;
+    constexpr size_t STEP_BYTES = static_cast<size_t>(kBlockK / 8) * static_cast<size_t>(K);
+    constexpr int MAX_LOAD_OFF = static_cast<int>(STEP_BYTES) - 16;
+    const __m256i vk_mask = _mm256_set1_epi32((1 << K) - 1);
+    const __m256i vst_mask = _mm256_set1_epi32(0xFFF);
+    const __m512i vmask = _mm512_set1_epi32(0x3F3F3F3F);
+    const __m512i vones = _mm512_set1_epi32(0x01010101);
+    const __m512i vtwo = _mm512_set1_epi32(2);
+    __m512i va[G];
+    __m512i vb[G];
+    for (int j = 0; j < G; ++j) {
+        va[j] = _mm512_set1_epi32(static_cast<int>(form.mad_a_g[j] & 0xFFFFFFu));
+        vb[j] = _mm512_set1_epi32(static_cast<int>(form.mad_b_g[j]));
+    }
+    __m256i shuf_lo_base, shuf_hi_base, shift_lo, shift_hi;
+    make_madg_unpack_tables_avx2<K>(shuf_lo_base, shuf_hi_base, shift_lo, shift_hi);
+
+    for (int cg = 0; cg < 8; ++cg) {
+        const int col0 = cg * 16;
+        const int byte0 = cg * 2 * K;
+        const int load_off = (byte0 <= MAX_LOAD_OFF) ? byte0 : MAX_LOAD_OFF;
+        const int delta = byte0 - load_off;
+        const __m256i vdelta = _mm256_set1_epi8(static_cast<char>(delta));
+        const __m256i shuf_lo = (delta == 0) ? shuf_lo_base : _mm256_add_epi8(shuf_lo_base, vdelta);
+        const __m256i shuf_hi = (delta == 0) ? shuf_hi_base : _mm256_add_epi8(shuf_hi_base, vdelta);
+
+        __m256i st0 = _mm256_setzero_si256();
+        __m256i st1 = _mm256_setzero_si256();
+        for (int seed = SPAN - 1; seed >= 1; --seed) {
+            __m256i c0, c1;
+            unpack16_madg_codes_avx2<K>(prev_tile + static_cast<size_t>(S - seed) * STEP_BYTES + load_off, shuf_lo,
+                                        shuf_hi, shift_lo, shift_hi, vk_mask, c0, c1);
+            st0 = _mm256_or_si256(_mm256_slli_epi32(st0, K), c0);
+            st1 = _mm256_or_si256(_mm256_slli_epi32(st1, K), c1);
+        }
+        for (int s = 0; s < S; ++s) {
+            __m256i c0, c1;
+            unpack16_madg_codes_avx2<K>(cur_tile + static_cast<size_t>(s) * STEP_BYTES + load_off, shuf_lo, shuf_hi,
+                                        shift_lo, shift_hi, vk_mask, c0, c1);
+            st0 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(st0, K), c0), vst_mask);
+            st1 = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi32(st1, K), c1), vst_mask);
+            const __m512i sv = _mm512_inserti64x4(_mm512_castsi256_si512(st0), st1, 1);
+            for (int j = 0; j < G; ++j) {
+                const __m512i hv = _mm512_and_si512(_mm512_add_epi32(_mm512_mullo_epi32(sv, va[j]), vb[j]), vmask);
+                const __m512i rv = _mm512_dpbusd_epi32(vtwo, hv, vones);
+                _mm_store_si128(reinterpret_cast<__m128i*>(&wtile[s * G + j][col0]), _mm512_cvtepi32_epi8(rv));
+            }
+        }
+    }
+}
+
+STRATA_IQR_AVX512VNNI_FN inline void decode_madg_tile16_avx512vnni(const WeightDev& w, int rt, int kb,
+                                                                   uint8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    const int nkb = w.cols / kBlockK;
+    const int run_tiles = w.form.run_rows / kTileRows;
+    const int rp = (rt % run_tiles == 0) ? (rt + run_tiles - 1) : (rt - 1);
+    const size_t tile_stride = madg_tile_bytes(w.form.g, w.form.bits);
+    const uint8_t* cur_tile =
+        w.codes + (static_cast<size_t>(rt) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) * tile_stride;
+    const uint8_t* prev_tile =
+        w.codes + (static_cast<size_t>(rp) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)) * tile_stride;
+    if (w.form.g == 2 && w.form.bits == 5) {
+        decode_madg_tile16_gk_avx512vnni<2, 5>(cur_tile, prev_tile, w.form, wtile);
+    } else if (w.form.g == 2 && w.form.bits == 3) {
+        decode_madg_tile16_gk_avx512vnni<2, 3>(cur_tile, prev_tile, w.form, wtile);
+    } else if (w.form.g == 4 && w.form.bits == 5) {
+        decode_madg_tile16_gk_avx512vnni<4, 5>(cur_tile, prev_tile, w.form, wtile);
+    } else {
+        decode_madg_tile16_gk_avx512vnni<4, 7>(cur_tile, prev_tile, w.form, wtile);
+    }
+}
+
 STRATA_IQR_AVX512VNNI_FN inline void decode_trellis_tile16_avx512vnni(const WeightDev& w, int rt, int kb,
                                                                       const int8_t* lut,
                                                                       uint8_t (&wtile)[kTileRows][kBlockK]) noexcept {
+    if (w.form.kind == Kind::TrellisMadG) {
+        decode_madg_tile16_avx512vnni(w, rt, kb, wtile);
+        return;
+    }
     const int B = w.form.bits;
     const int udw = unit_dwords(B);
     const int nkb = w.cols / kBlockK;
@@ -5471,9 +5835,11 @@ void gemm_rows(const WeightDev& w, const int8_t* xq, const float* xs, int M, int
         return;
     }
 
-    // Fast path 2: TrellisMad / TrellisLut (g == 1) tile-at-a-time (16 rows per unit fetch, decoded once for all M tokens).
-    if ((w.form.kind == Kind::TrellisMad || w.form.kind == Kind::TrellisLut) && (r0 % kTileRows) == 0 &&
-        (r1 % kTileRows) == 0 && !g256) {
+    // Fast path 2: TrellisMad / TrellisLut / TrellisMadG tile-at-a-time (16 rows per unit fetch, decoded once for all M tokens).
+    if ((w.form.kind == Kind::TrellisMad || w.form.kind == Kind::TrellisLut ||
+         (w.form.kind == Kind::TrellisMadG &&
+          madg_recipe_valid(w.form.g, w.form.bits, w.form.state_bits, w.form.run_rows))) &&
+        (r0 % kTileRows) == 0 && (r1 % kTileRows) == 0 && !g256) {
 #if STRATA_IQR_X86_SIMD
         thread_local std::vector<float> tl_acc;
         if (M > 1) tl_acc.resize(static_cast<size_t>(M) * kTileRows);
