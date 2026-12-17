@@ -39,6 +39,13 @@ public:
     /// placing MoE experts.
     using BudgetFn = std::function<uint64_t(const WeightTable& wt, uint64_t fixed_used, uint64_t all_experts_bytes)>;
 
+    struct DecodeStats {
+        double wait_ms = 0.0;
+        double cpu_ms = 0.0;
+        int64_t cpu_distinct = 0;
+        int64_t cpu_routed = 0;
+    };
+
     /// Open a MIX1 v1 file, validate geometry/PLE constants, upload protected plain weights, quantized dense/embed/head
     /// weights, and profile-prioritized MoE experts (GPU VRAM chunked by `max_alloc_bytes()`, with automatic CPU RAM
     /// overflow). `head` is optional; when non-null it is loaded with the IQR output head.
@@ -58,7 +65,7 @@ public:
                  bool add_to_out = false, bool pre_xq_is_v2 = false, int pre_xq_fwht_block = 0,
                  uint64_t pre_xq_xform_id = 0, void* shared_join_stream = nullptr,
                  const uint32_t* pre_dedup_n = nullptr, const void* pre_dedup_entries = nullptr,
-                 int pre_dedup_kcap = 0);
+                 int pre_dedup_kcap = 0, DecodeStats* decode_stats = nullptr);
     /// Asynchronously prefetch `layer`'s CPU overflow experts into the dedicated PCIe stream slab on the copy stream
     /// so DMA overlaps with Attention / Shared Expert / GPU MoE computation during prefill.
     void prefetch_layer(int64_t layer, void* compute_stream) noexcept;

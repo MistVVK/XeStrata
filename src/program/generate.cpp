@@ -19900,6 +19900,7 @@ int main(int argc, char** argv) {
 #endif
         const long long majflt0 = major_faults();
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
+        const int64_t mix_distinct0 = ver.mix_cpu_distinct, mix_routed0 = ver.mix_cpu_routed;
         const int64_t hits0 = drive.d.cache_hits;
         const int64_t refused0 = drive.d.cache_refused;
         const int64_t offload0 = drive.d.offload_entries;
@@ -20794,8 +20795,10 @@ int main(int argc, char** argv) {
                         "distinct / %.2f routed per layer\n",
                         "verify window", ver.ms_wait / (double) rounds, ver.ms_pool / (double) rounds, ver.ms_host / (double) rounds,
                         ver.ms_commit / (double) rounds,
-                        (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
-                        (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
+                        (double) (is_mix ? (ver.mix_cpu_distinct - mix_distinct0) : (drive.d.multi_misses - misses0)) /
+                            (double) (rounds * g.n_layers),
+                        (double) (is_mix ? (ver.mix_cpu_routed - mix_routed0) : (drive.d.multi_entries - entries0)) /
+                            (double) (rounds * g.n_layers));
         const int64_t hits = drive.d.cache_hits - hits0;
         const int64_t routed = hits + (drive.d.cache_refused - refused0) + (drive.d.offload_entries - offload0);
         if (routed > 0)

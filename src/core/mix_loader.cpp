@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -2261,7 +2262,8 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                         const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256,
                         strata::kernels::iqr::MoeDeferredCombine* deferred_out, bool add_to_out, bool pre_xq_is_v2,
                         int pre_xq_fwht_block, uint64_t pre_xq_xform_id, void* shared_join_stream,
-                        const uint32_t* pre_dedup_n, const void* pre_dedup_entries, int pre_dedup_kcap) {
+                        const uint32_t* pre_dedup_n, const void* pre_dedup_entries, int pre_dedup_kcap,
+                        DecodeStats* decode_stats) {
     if (deferred_out != nullptr) *deferred_out = {};
     auto join_shared = [&]() -> bool {
         if (shared_join_stream != nullptr) {
@@ -2626,6 +2628,8 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
         if (!join_shared()) return false;
 
         if (lay.has_cpu) {
+            using Clock = std::chrono::steady_clock;
+            const auto t_wait0 = decode_stats ? Clock::now() : Clock::time_point{};
             if (ev_d2h_done_ != nullptr) {
                 if (!strata::gpu::event_sync(ev_d2h_done_)) {
                     err = std::string("mix loader: wait D2H event failed: ") + strata::gpu::last_error();
@@ -2635,22 +2639,43 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                 err = std::string("mix loader: sync CPU overflow stream failed: ") + strata::gpu::last_error();
                 return false;
             }
+            if (decode_stats) {
+                decode_stats->wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_wait0).count();
+            }
             bool any_cpu = !lay.has_gpu && (!add_to_out || shared_f32 != nullptr);
-            if (!any_cpu && p_ids != nullptr) {
+            if (p_ids != nullptr && (decode_stats != nullptr || !any_cpu)) {
+                int32_t seen_buf[64];
+                int n_seen = 0;
                 for (size_t s = 0; s < n_slots; ++s) {
                     const int32_t eid = p_ids[s];
                     if (eid >= 0 && eid < g_.n_expert && !lay.is_gpu_res[static_cast<size_t>(eid)]) {
                         any_cpu = true;
-                        break;
+                        if (decode_stats == nullptr) break;
+                        ++decode_stats->cpu_routed;
+                        bool dup = false;
+                        for (int j = 0; j < n_seen; ++j) {
+                            if (seen_buf[j] == eid) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            if (n_seen < 64) seen_buf[n_seen++] = eid;
+                            ++decode_stats->cpu_distinct;
+                        }
                     }
                 }
             }
             if (any_cpu && p_cpu_out != nullptr) {
+                const auto t_cpu0 = decode_stats ? Clock::now() : Clock::time_point{};
                 std::memset(p_cpu_out, 0, x_elems * sizeof(float));
                 iqr::cpu::moe_ffn_multi(lay.cpu_gu.data(), static_cast<int>(lay.cpu_gu.size()), lay.cpu_dn.data(),
                                         static_cast<int>(lay.cpu_dn.size()), p_x, N, p_ids, p_w, static_cast<int>(T),
                                         static_cast<int>(top_k), act, p_cpu_out, N, cpu_shared, cpu_shared_gate,
                                         /*add_out=*/false, lay.cpu_live_res_slot.data(), nullptr);
+                if (decode_stats) {
+                    decode_stats->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_cpu0).count();
+                }
                 if (!lay.has_gpu && !add_to_out) {
                     if (!strata::gpu::copy_async(out_f32, p_cpu_out, x_elems * sizeof(float), stream)) {
                         err = std::string("mix loader: upload CPU-only MoE output failed: ") +

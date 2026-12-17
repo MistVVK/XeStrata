@@ -2736,12 +2736,19 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             const uint32_t* pre_dn = pre_dedup_kcap_[grp] > 0 ? (pre_dedup_n_ + grp) : nullptr;
             const void* pre_de =
                 pre_dedup_kcap_[grp] > 0 ? (pre_dedup_entries_ + (size_t) tb * (size_t) K * 16u) : nullptr;
+            MixLoader::DecodeStats mix_st{};
             if (!mix_loader_->run_moe(l, mixed_ + (size_t) tb * N, ids_ + tb * K, w_ + tb * K, n, K, bo_ + tb * N,
                                       shared_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr, cs, err,
                                       /*ext_scratch=*/nullptr, /*ext_scratch_bytes=*/0, pre_xq, pre_xs, pre_rot,
                                       pre_g256, nullptr, false, pre_v2, pre_fwht, pre_xform, sh_join, pre_dn, pre_de,
-                                      pre_dedup_kcap_[grp]))
+                                      pre_dedup_kcap_[grp], &mix_st))
                 return false;
+            ms_wait += mix_st.wait_ms;
+            ms_pool += mix_st.cpu_ms;
+            last_win_wait_ms_ += mix_st.wait_ms;
+            last_win_pool_ms_ += mix_st.cpu_ms;
+            mix_cpu_distinct += mix_st.cpu_distinct;
+            mix_cpu_routed += mix_st.cpu_routed;
         } else {
             if (eager_host && !recording_res_) {
                 if (!strata::gpu::stream_sync(cs)) {
@@ -6007,8 +6014,10 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
 
 void Verifier::absorb_stats(Verifier& o) {
     ms_wait += o.ms_wait; ms_pool += o.ms_pool; ms_host += o.ms_host; ms_commit += o.ms_commit;
+    mix_cpu_distinct += o.mix_cpu_distinct; mix_cpu_routed += o.mix_cpu_routed;
     windows += o.windows;
     o.ms_wait = o.ms_pool = o.ms_host = o.ms_commit = 0;
+    o.mix_cpu_distinct = o.mix_cpu_routed = 0;
     o.windows = 0;
     for (int k = 0; k < 2; ++k)
         for (int i = 0; i < kProfPer; ++i) { prof_sum_[k][i] += o.prof_sum_[k][i]; o.prof_sum_[k][i] = 0; }

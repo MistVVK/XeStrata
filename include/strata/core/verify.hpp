@@ -579,6 +579,7 @@ public:
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
+    int64_t mix_cpu_distinct = 0, mix_cpu_routed = 0;
     int64_t windows = 0;
     /// STRATA_VERIFY_PROFILE=1 - GPU stage counts since the last call (millions of device-clock ticks per
     /// window), as one line; empty when off, unsupported, or no windows have been profiled.
