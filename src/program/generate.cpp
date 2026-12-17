@@ -5280,6 +5280,7 @@ int main(int argc, char** argv) {
                                     : (64ull << 20);
         // Keep headroom for runtime/AuxIqrScratch (2-stage dense INT8/oneDNN dequant scratch ~32 MiB) and Verifier
         // window buffers (~32 MiB) so neither prefill chunk nor AuxIqrScratch starves on 4-16 GB GPUs.
+        const bool is_hip_mix = strata::core::Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_hip;
         const uint64_t base_res =
             o.vram_reserve_given
                 ? ((uint64_t) std::max(0, o.vram_reserve_mib) << 20)
@@ -5435,15 +5436,17 @@ int main(int argc, char** argv) {
             const uint64_t tight_res = base_res + sess_est + tw_vram + pf_est + draft_est;
             if (have_cur) {
                 const bool fits_all_gpu = (cur_free_b > tight_res) && (all_experts_bytes <= cur_free_b - tight_res);
-                // When overflowing to hybrid, keep an extra 224 MiB for Verifier/oneDNN/runtime allocations so Prefill
-                // retains its full 2048-token chunk without falling back to 256-token chunks.
-                const uint64_t hybrid_pad = (!fits_all_gpu && !o.vram_reserve_given) ? (224ull << 20) : 0ull;
+                // When overflowing to hybrid, keep extra headroom for Verifier/BLAS/runtime allocations and elastic K/V
+                // growth so prefill keeps its 2048-token chunk and HIP avoids hipErrorOutOfMemory / hipBLASLt stalls.
+                const uint64_t hybrid_pad =
+                    (!fits_all_gpu && !o.vram_reserve_given) ? ((is_hip_mix ? 768ull : 384ull) << 20) : 0ull;
                 const uint64_t post_need = tight_res + hybrid_pad;
                 const uint64_t moe_avail = (cur_free_b > post_need) ? (cur_free_b - post_need) : 0ull;
                 return fixed_used + moe_avail;
             }
             const bool fits_all_gpu = (free_b > tight_res) && (fixed_used + all_experts_bytes <= free_b - tight_res);
-            const uint64_t hybrid_pad = (!fits_all_gpu && !o.vram_reserve_given) ? (384ull << 20) : 0ull;
+            const uint64_t hybrid_pad =
+                (!fits_all_gpu && !o.vram_reserve_given) ? ((is_hip_mix ? 768ull : 384ull) << 20) : 0ull;
             const uint64_t reserve_b = tight_res + hybrid_pad;
             return free_b > reserve_b ? (free_b - reserve_b) : 0u;
         };

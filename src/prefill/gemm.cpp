@@ -140,6 +140,14 @@ bool onemath_device_eligible(const sycl::device& dev) {
     return be == sycl::backend::ext_oneapi_cuda || be == sycl::backend::ext_oneapi_hip;
 }
 
+// ROCm 10.1 hipBLASLt can deadlock inside hipblaslt.cpp after hipErrorOutOfMemory when called with near-zero free VRAM.
+// Keep 256 MiB of headroom on HIP so low-VRAM calls fall back cleanly to XeStrata's own WMMA kernels.
+bool hip_blas_vram_ok(const sycl::device& dev) {
+    if (dev.get_backend() != sycl::backend::ext_oneapi_hip) return true;
+    size_t free_b = 0, total_b = 0;
+    return !strata::gpu::mem_info(&free_b, &total_b) || free_b >= (256ull << 20);
+}
+
 // The backend of `dev`, its trial's outcome taken in (waited for) the first time
 Backend backend(const sycl::device& dev) {
     if (!onemath_device_eligible(dev)) {
@@ -202,6 +210,7 @@ template <class E>
 bool blas(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
           bool accumulate, void* stream) {
     sycl::queue& q = core::Runtime::get().stream(stream);
+    if (!hip_blas_vram_ok(q.get_device())) return false;
     const Backend b = backend(q.get_device());
     if (!b.blas || (std::is_same_v<E, oneapi::math::bfloat16> && !b.bf16)) return false;
 #if defined(STRATA_CUDA_CUBLASLT)
@@ -229,6 +238,7 @@ enum class Own { f16 = 0, bf16 = 1, kn = 2 };
 // Whether oneMath's library takes products of kind `k` on `dev` (none in the free mode).
 bool lib_takes([[maybe_unused]] const sycl::device& dev, [[maybe_unused]] Own k) {
 #if STRATA_ONEMATH
+    if (!hip_blas_vram_ok(dev)) return false;
     const Backend b = backend(dev);
     return b.blas && (k != Own::bf16 || b.bf16);
 #else
@@ -473,6 +483,7 @@ Pick batch_ex_pick(void* stream, bool x_t, bool w_nk, int64_t T, int64_t N, int6
 bool half_out(const uint16_t* X, const uint16_t* W, uint16_t* Y16, int64_t T, int64_t N, int64_t K, int64_t ldy,
               void* stream) {
     sycl::queue& q = core::Runtime::get().stream(stream);
+    if (!hip_blas_vram_ok(q.get_device())) return false;
     if (!backend(q.get_device()).blas) return false;
 #if defined(STRATA_CUDA_CUBLASLT)
     if (strata::kernels::cublaslt_dense_f16(X, W, Y16, T, N, K, ldy, !prefill_fp32_ref_enabled(), stream)) return true;
@@ -513,6 +524,7 @@ bool dense_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     static const bool on = env_on("DENSE_F32");
     if (!on) return false;
     sycl::queue& q = core::Runtime::get().stream(stream);
+    if (!hip_blas_vram_ok(q.get_device())) return false;
     const Backend b = backend(q.get_device());
     if (!b.blas) return false;
     const uint64_t need_bytes = static_cast<uint64_t>(T + N) * static_cast<uint64_t>(K) * sizeof(float);

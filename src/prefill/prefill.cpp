@@ -7205,6 +7205,10 @@ int64_t lm_margin_bytes(bool mix_mode = false) {
         return e ? (int64_t) std::strtoll(e, nullptr, 10) : (int64_t) -1;
     }();
     if (env_mib >= 0) return env_mib << 20;
+    // On HIP, leave 256 MiB so PrefillVramBudget, GDN probes, and hipBLASLt do not hit hipErrorOutOfMemory while
+    // layer-major R in VRAM holds the super-chunk workspace.
+    if (strata::core::Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_hip)
+        return (int64_t) 256 << 20;
     // MIX1 pre-allocates its scratch region and PCIe stream slab before prefill, so 64 MiB headroom suffices and lets
     // 8K+ prompts fit R in VRAM as a single super-chunk under tight VRAM budgets (avoiding 25+ GB of R PCIe traffic).
     return (mix_mode ? (int64_t) 64 : (int64_t) 96) << 20;
