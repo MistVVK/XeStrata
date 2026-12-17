@@ -1536,6 +1536,165 @@ STRATA_IQR_AVX2_FN void had_quant_act_i8_grouped_avx2(const void* x, int64_t ldx
     }
 }
 
+STRATA_IQR_AVX2_FN void fwht_inplace_avx2(float* x, int B) noexcept {
+    for (int base = 0; base < B; base += kBlockK) {
+        fwht128_inplace_avx2(x + base);
+    }
+    for (int h = kBlockK; h < B; h <<= 1) {
+        for (int i = 0; i < B; i += 2 * h) {
+            for (int j = 0; j < h; j += 8) {
+                const __m256 a = _mm256_loadu_ps(x + i + j);
+                const __m256 b = _mm256_loadu_ps(x + i + j + h);
+                _mm256_storeu_ps(x + i + j, _mm256_add_ps(a, b));
+                _mm256_storeu_ps(x + i + j + h, _mm256_sub_ps(a, b));
+            }
+        }
+    }
+}
+
+STRATA_IQR_AVX2_FN inline __m128i quant16_f32_div_to_i8_avx2(__m256 a, __m256 b, __m256 vsx) noexcept {
+    const __m256i vmin = _mm256_set1_epi32(-127);
+    const __m256i vmax = _mm256_set1_epi32(127);
+    const __m256i qa = _mm256_max_epi32(_mm256_min_epi32(_mm256_cvtps_epi32(_mm256_div_ps(a, vsx)), vmax), vmin);
+    const __m256i qb = _mm256_max_epi32(_mm256_min_epi32(_mm256_cvtps_epi32(_mm256_div_ps(b, vsx)), vmax), vmin);
+    __m256i p16 = _mm256_packs_epi32(qa, qb);
+    p16 = _mm256_permute4x64_epi64(p16, 0xD8);
+    const __m256i p8 = _mm256_packs_epi16(p16, p16);
+    return _mm_unpacklo_epi64(_mm256_castsi256_si128(p8), _mm256_extracti128_si256(p8, 1));
+}
+
+template<bool BF16_IN>
+STRATA_IQR_AVX2_FN inline __m256 load8_f32_avx2(const void* xr, int col) noexcept {
+    if constexpr (BF16_IN) {
+        const auto* xp = static_cast<const uint16_t*>(xr) + col;
+        return _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xp))), 16));
+    } else {
+        return _mm256_loadu_ps(static_cast<const float*>(xr) + col);
+    }
+}
+
+template<bool BF16_IN>
+STRATA_IQR_AVX2_FN void had_quant_act_v2_i8_avx2(const void* x, int64_t ldx, int M, int K, int fwht_block,
+                                                 const float* smooth_inv, const uint8_t* sign_u8, int8_t* q,
+                                                 float* s) {
+    constexpr float kInv127 = 1.0f / 127.0f;
+    if (fwht_block != 0 && fwht_block != 128 && fwht_block != 256 && fwht_block != 512) {
+        throw std::invalid_argument("iqr::cpu::had_quant_act_v2_i8: unsupported fwht_block");
+    }
+    if (K <= 0 || (K % kBlockK) != 0 || (fwht_block > 0 && (K % fwht_block) != 0)) {
+        throw std::invalid_argument("iqr::cpu::had_quant_act_v2_i8: invalid K for fwht_block");
+    }
+    const int ngrp = K / kBlockK;
+    const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i vbits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const size_t row_bytes = static_cast<size_t>(ldx) * (BF16_IN ? sizeof(uint16_t) : sizeof(float));
+
+    if (fwht_block == 0) {
+        alignas(32) float buf[kBlockK];
+        for (int m = 0; m < M; ++m) {
+            const void* xr = static_cast<const uint8_t*>(x) + static_cast<size_t>(m) * row_bytes;
+            int8_t* qr = q + static_cast<size_t>(m) * static_cast<size_t>(K);
+            float* sr = s + static_cast<size_t>(m) * static_cast<size_t>(ngrp);
+            for (int g = 0; g < ngrp; ++g) {
+                const int base = g * kBlockK;
+                __m256 am = _mm256_setzero_ps();
+                __m256i nonfin = _mm256_setzero_si256();
+                for (int i = 0; i < kBlockK; i += 8) {
+                    const __m256 v = load8_f32_avx2<BF16_IN>(xr, base + i);
+                    nonfin = _mm256_or_si256(
+                        nonfin, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask));
+                    am = _mm256_max_ps(am, _mm256_and_ps(v, abs_mask));
+                    _mm256_store_ps(buf + i, v);
+                }
+                if (!_mm256_testz_si256(nonfin, nonfin)) {
+                    throw std::runtime_error("iqr::cpu::had_quant_act_v2_i8: non-finite input");
+                }
+                const float sx = hmax_ymm_ps(am) * kInv127;
+                if (sx == 0.0f) {
+                    sr[g] = 0.0f;
+                    std::memset(qr + base, 0, kBlockK);
+                } else {
+                    sr[g] = sx;
+                    const __m256 vsx = _mm256_set1_ps(sx);
+                    for (int i = 0; i < kBlockK; i += 16) {
+                        _mm_storeu_si128(
+                            reinterpret_cast<__m128i*>(qr + base + i),
+                            quant16_f32_div_to_i8_avx2(_mm256_load_ps(buf + i), _mm256_load_ps(buf + i + 8), vsx));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const float inv_sqrt_b = 1.0f / std::sqrt(static_cast<float>(fwht_block));
+    const __m256 vinv_sqrt = _mm256_set1_ps(inv_sqrt_b);
+    const int nblk = K / fwht_block;
+    const int grps_per_blk = fwht_block / kBlockK;
+    alignas(32) float buf[512];
+    for (int m = 0; m < M; ++m) {
+        const void* xr = static_cast<const uint8_t*>(x) + static_cast<size_t>(m) * row_bytes;
+        int8_t* qr = q + static_cast<size_t>(m) * static_cast<size_t>(K);
+        float* sr = s + static_cast<size_t>(m) * static_cast<size_t>(ngrp);
+        for (int blk = 0; blk < nblk; ++blk) {
+            const int bbase = blk * fwht_block;
+            __m256i nonfin = _mm256_setzero_si256();
+            for (int i = 0; i < fwht_block; i += 8) {
+                const int col = bbase + i;
+                __m256 v = load8_f32_avx2<BF16_IN>(xr, col);
+                nonfin = _mm256_or_si256(
+                    nonfin, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask));
+                if (smooth_inv != nullptr) v = _mm256_mul_ps(v, _mm256_loadu_ps(smooth_inv + col));
+                if (sign_u8 != nullptr) {
+                    const uint8_t sb = sign_u8[col >> 3];
+                    const __m256i sm = _mm256_slli_epi32(
+                        _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(static_cast<int>(sb)), vbits), vbits),
+                        31);
+                    v = _mm256_xor_ps(v, _mm256_castsi256_ps(sm));
+                }
+                _mm256_store_ps(buf + i, v);
+            }
+            if (!_mm256_testz_si256(nonfin, nonfin)) {
+                throw std::runtime_error("iqr::cpu::had_quant_act_v2_i8: non-finite input");
+            }
+            fwht_inplace_avx2(buf, fwht_block);
+            __m256i out_nonfin = _mm256_setzero_si256();
+            for (int sg = 0; sg < grps_per_blk; ++sg) {
+                const int g = blk * grps_per_blk + sg;
+                const int off = sg * kBlockK;
+                const int col0 = bbase + off;
+                __m256 am = _mm256_setzero_ps();
+                for (int i = 0; i < kBlockK; i += 8) {
+                    const __m256 v = _mm256_mul_ps(_mm256_load_ps(buf + off + i), vinv_sqrt);
+                    out_nonfin = _mm256_or_si256(
+                        out_nonfin, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask));
+                    am = _mm256_max_ps(am, _mm256_and_ps(v, abs_mask));
+                    _mm256_store_ps(buf + off + i, v);
+                }
+                if (!_mm256_testz_si256(out_nonfin, out_nonfin)) {
+                    throw std::runtime_error("iqr::cpu::had_quant_act_v2_i8: non-finite transform output");
+                }
+                const float sx = hmax_ymm_ps(am) * kInv127;
+                if (sx == 0.0f) {
+                    sr[g] = 0.0f;
+                    std::memset(qr + col0, 0, kBlockK);
+                } else {
+                    sr[g] = sx;
+                    const __m256 vsx = _mm256_set1_ps(sx);
+                    for (int i = 0; i < kBlockK; i += 16) {
+                        _mm_storeu_si128(
+                            reinterpret_cast<__m128i*>(qr + col0 + i),
+                            quant16_f32_div_to_i8_avx2(_mm256_load_ps(buf + off + i),
+                                                       _mm256_load_ps(buf + off + i + 8), vsx));
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 #endif
 
@@ -1559,6 +1718,12 @@ void fwht128_inplace(float* x) noexcept {
 }
 
 void fwht_inplace(float* x, int B) noexcept {
+#if STRATA_IQR_X86_SIMD
+    if ((B == 128 || B == 256 || B == 512) && strata::kernels::cpu::cpu_avx2_ok()) {
+        fwht_inplace_avx2(x, B);
+        return;
+    }
+#endif
     for (int h = 1; h < B; h <<= 1) {
         for (int i = 0; i < B; i += 2 * h) {
             for (int j = 0; j < h; ++j) {
@@ -1654,6 +1819,12 @@ void had_quant_row_v2_impl(LoadFn load_fn, int K, int fwht_block, const float* s
 void had_quant_act_v2_i8(const float* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
                          const uint8_t* sign_u8, int8_t* q, float* s) {
     if (M <= 0) return;
+#if STRATA_IQR_X86_SIMD
+    if (strata::kernels::cpu::cpu_avx2_ok()) {
+        had_quant_act_v2_i8_avx2<false>(x, ldx, M, K, fwht_block, smooth_inv, sign_u8, q, s);
+        return;
+    }
+#endif
     const int ngrp = K / kBlockK;
     for (int m = 0; m < M; ++m) {
         const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(ldx);
@@ -1666,6 +1837,12 @@ void had_quant_act_v2_i8(const float* x, int64_t ldx, int M, int K, int fwht_blo
 void had_quant_act_v2_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int fwht_block, const float* smooth_inv,
                               const uint8_t* sign_u8, int8_t* q, float* s) {
     if (M <= 0) return;
+#if STRATA_IQR_X86_SIMD
+    if (strata::kernels::cpu::cpu_avx2_ok()) {
+        had_quant_act_v2_i8_avx2<true>(x, ldx, M, K, fwht_block, smooth_inv, sign_u8, q, s);
+        return;
+    }
+#endif
     const int ngrp = K / kBlockK;
     for (int m = 0; m < M; ++m) {
         const uint16_t* xr = x + static_cast<size_t>(m) * static_cast<size_t>(ldx);
