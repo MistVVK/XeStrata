@@ -7386,7 +7386,21 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     size_t free_b = 0, total_b = 0;
     if (!strata::gpu::mem_info(&free_b, &total_b)) { why = "the free VRAM is not known"; return 0; }
-    const int64_t room = (int64_t) free_b - lm_margin_bytes(mix_mode);
+    int64_t lm_margin = lm_margin_bytes(mix_mode);
+    // Keep room for TwIdxStage (FP32 pooled) + BF16 selection scratch when Twindex is active so lb.dev never starves
+    // qsa_select_prefill into decode-sized TwindexEngine::select_const_steps.
+    if (m.ss != nullptr && m.ss->qsa_states != nullptr && m.max_blocks > 0) {
+        bool has_tw = false;
+        for (int64_t qi = 0; qi < g.n_qsa_layers(); ++qi) {
+            const auto& qst = m.ss->qsa_states[qi];
+            if (qst.twindex != nullptr && qst.twindex_layer >= 0) { has_tw = true; break; }
+        }
+        if (has_tw) {
+            const int64_t tw_need = m.max_blocks * g.idx_key_dim * 6 + (int64_t{24} << 20);
+            lm_margin = std::max<int64_t>(lm_margin, ((mix_mode ? int64_t{64} : int64_t{96}) << 20) + tw_need);
+        }
+    }
+    const int64_t room = (int64_t) free_b - lm_margin;
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit_room = [&](int64_t avail, bool r_dev_flag) {   // the largest super-chunk (a multiple of the chunk) that fits `avail`
         int64_t s = S;

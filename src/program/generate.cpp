@@ -5292,6 +5292,18 @@ int main(int argc, char** argv) {
             o.vram_reserve_given
                 ? ((uint64_t) std::max(0, o.vram_reserve_mib) << 20)
                 : ((uint64_t) std::min(std::max(192, o.vram_reserve_mib), 192) << 20);
+        auto kv_cell_per_head = [&]() -> uint64_t {
+            const uint64_t hd = (uint64_t) g.head_dim;
+            const int i4_bits = o.kv == "i4r" ? 4 : o.kv == "k5v4" ? 5 : 6;
+            return (o.kv == "i4r" || o.kv == "i6r" || o.kv == "k5v4")
+                       ? strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, false) +
+                             strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, true)
+                   : o.kv == "q4_0" ? 2 * (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                   : o.kv == "k8v4" ? hd + (hd / strata::kernels::KV_Q8_GROUP) * 2 +
+                                          (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                   : o.kv == "int8" ? 2 * (hd + (hd / strata::kernels::KV_Q8_GROUP) * 2)
+                                    : 4 * hd;
+        };
         auto mix_budget_fn = [&](const strata::core::WeightTable& cur_wt, uint64_t fixed_used,
                                  uint64_t all_experts_bytes) -> uint64_t {
             // Resolve --kv-resident auto before computing session_bytes / MoE VRAM budget so 64K-262K contexts
@@ -5305,17 +5317,7 @@ int main(int argc, char** argv) {
                         o.kv_resident = 0;
                     } else {
                         const int64_t layers = g.n_qsa_layers() + (!o.mtp.empty() ? 1 : 0);
-                        const uint64_t hd = (uint64_t) g.head_dim;
-                        const int i4_bits = o.kv == "i4r" ? 4 : o.kv == "k5v4" ? 5 : 6;
-                        const uint64_t cell_per_head =
-                            (o.kv == "i4r" || o.kv == "i6r" || o.kv == "k5v4")
-                                ? strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, false) +
-                                      strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, true)
-                            : o.kv == "q4_0" ? 2 * (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                            : o.kv == "k8v4" ? hd + (hd / strata::kernels::KV_Q8_GROUP) * 2 +
-                                                   (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                            : o.kv == "int8" ? 2 * (hd + (hd / strata::kernels::KV_Q8_GROUP) * 2)
-                                             : 4 * hd;
+                        const uint64_t cell_per_head = kv_cell_per_head();
                         const uint64_t kv_host =
                             (uint64_t) layers * (uint64_t) o.max_context * (uint64_t) g.n_head_kv * cell_per_head;
                         size_t live_free = 0, live_total = 0;
@@ -5380,6 +5382,12 @@ int main(int argc, char** argv) {
                 strata::core::qsa_set_kv_resident(o.kv_resident);
                 kv_res_decided = true;
             }
+            // Account for Prefill::init()'s 1-layer full-context KV staging pool (take_stage) when KV streaming is
+            // active; bytes_needed_mix_est() is computed before --kv-resident auto resolves and excludes it.
+            const uint64_t kv_stage_est =
+                (pf_plan_chunk > 0 && o.kv_resident > 0 && mix_pf_ctx > o.kv_resident && g.n_qsa_layers() > 0)
+                    ? (uint64_t) ((mix_pf_ctx + 3) / 4 * 4) * (uint64_t) g.n_head_kv * kv_cell_per_head()
+                    : 0ull;
             // Decide Twindex against the loaded MIX1 indexer weights before placing MoE experts so host-offloaded
             // idx_pooled VRAM savings directly expand GPU-resident MoE capacity on long contexts / tight GPUs.
             if (!tw_decided && strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
@@ -5401,7 +5409,8 @@ int main(int argc, char** argv) {
                     strata::core::qsa_set_idx_host(true);
                     const uint64_t sess_no_idx = strata::core::session_bytes(g, tw_ctx, K, 0, hi0);
                     strata::core::qsa_set_idx_host(false);
-                    const uint64_t full_model_need = fixed_used + all_experts_bytes + sess_no_idx + pf_est + draft_est + base_res;
+                    const uint64_t full_model_need =
+                        fixed_used + all_experts_bytes + sess_no_idx + pf_est + kv_stage_est + draft_est + base_res;
                     const uint64_t avail_vram = (free_b > full_model_need) ? (free_b - full_model_need) : 0u;
                     tw_dec = strata::core::twindex_decide_startup(active_qsa0, tw_max_blocks, tw_max_nq, avail_vram,
                                                                   free_b > 0, /*with_current=*/false,
@@ -5419,6 +5428,12 @@ int main(int argc, char** argv) {
                 tw_decided = true;
             }
             const uint64_t tw_vram = tw_active ? tw_dec.twindex_bytes : 0ull;
+            // Reserve 1-layer TwIdxStage (FP32 pooled) + BF16 selection scratch so prompt prefill stays on
+            // qsa_select_prefill instead of falling back to decode-sized TwindexEngine::select_const_steps.
+            const uint64_t tw_stage_est =
+                (tw_active && pf_plan_chunk > 0 && g.n_qsa_layers() > 0)
+                    ? (uint64_t) (mix_pf_ctx / 4 + 2) * (uint64_t) g.idx_key_dim * 6ull
+                    : 0ull;
             // Query live free VRAM AFTER plain/dense/HC_Q8/Twindex-calib so backend USM pool retention (e.g. Level Zero
             // / HIP) is accounted for directly rather than guessed from startup free_b.
             size_t cur_free_b = 0, cur_total_b = 0;
@@ -5427,7 +5442,7 @@ int main(int argc, char** argv) {
             if (auto_max_context) {
                 const uint64_t sess_16k =
                     strata::core::session_bytes(g, std::min<int64_t>(auto_cap_cells, 16384), K, 0, hi0);
-                const uint64_t res_16k = base_res + sess_16k + tw_vram + pf_est + draft_est;
+                const uint64_t res_16k = base_res + sess_16k + tw_vram + tw_stage_est + pf_est + kv_stage_est + draft_est;
                 const bool all_fit_16k = have_cur
                     ? ((cur_free_b > res_16k) && (all_experts_bytes <= cur_free_b - res_16k))
                     : ((free_b > res_16k) && (fixed_used + all_experts_bytes <= free_b - res_16k));
@@ -5440,7 +5455,8 @@ int main(int argc, char** argv) {
             } else {
                 sess_est = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
             }
-            const uint64_t tight_res = base_res + sess_est + tw_vram + pf_est + draft_est;
+            const uint64_t tight_res =
+                base_res + sess_est + tw_vram + tw_stage_est + pf_est + kv_stage_est + draft_est;
             if (have_cur) {
                 const bool fits_all_gpu = (cur_free_b > tight_res) && (all_experts_bytes <= cur_free_b - tight_res);
                 // When overflowing to hybrid, keep extra headroom for Verifier/BLAS/runtime allocations and elastic K/V
