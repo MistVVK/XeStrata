@@ -587,7 +587,7 @@ public:
 
 private:
     bool capture(int T, std::string& err);
-    bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
+    bool evict_window_graph(int keep_t, bool& evicted, std::string& err, bool protect_t1 = false);
     bool no_window_eviction_ = false;
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;

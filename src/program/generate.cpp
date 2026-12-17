@@ -4208,6 +4208,13 @@ int main(int argc, char** argv) {
     }
     strata::core::progress_at("starting: building the GPU kernels (on a thread beside the load)");
     (void) strata::core::Runtime::get();
+    // HIP retains more runtime/USM-pool memory across draft bind, prefill probes, and verify setup than CUDA/L0
+    // (RX 9060 XT fell from a 700 MiB reserve to 166 MiB free before verify, and 35 MiB after elastic KV grow).
+    if (!o.vram_reserve_given &&
+        strata::core::Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_hip &&
+        o.vram_reserve_mib < 896) {
+        o.vram_reserve_mib = 896;
+    }
     strata::core::maybe_inject_gpu_fault_test(0);
     if (o.spill_scan || strata::core::spill_scan_env_enabled() || strata::core::spill_warn_env_enabled()) {
         const int64_t budget = o.spill_budget >= 0 ? o.spill_budget : strata::core::spill_budget_from_env();

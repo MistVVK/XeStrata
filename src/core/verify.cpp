@@ -3141,7 +3141,7 @@ bool Verifier::sync_slot_offsets(const uint64_t* host_off, int64_t count) {
     return win_.sync_slot_offsets(host_off, count);
 }
 
-bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
+bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err, bool protect_t1) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
     if (!tree_exec_.empty()) {
@@ -3158,6 +3158,9 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
     for (int t = 1; t <= top; ++t)
         have[t] = exec_[t] != nullptr || !segs_[t].empty() || exec_res_[t] != nullptr;
+    // Never evict the 1-token fallback graph during proactive window_fits() eviction for T > 1: if T still does not
+    // fit afterwards, falling back to T = 1 would recapture T = 1 on every decode step.
+    if (protect_t1 && keep_t > 1) have[1] = false;
     const int pinned = fl_active_ ? fl_T_ : 0;
     const int victim = strata::core::pick_window_victim(have, top, keep_t, pinned);
     if (victim == 0) return true;
@@ -3187,7 +3190,7 @@ bool Verifier::evict_windows_for(int keep_t, int& evicted_count, std::string& er
     const OnDevice dev(device_);
     while (!window_fits(keep_t)) {
         bool evicted = false;
-        if (!evict_window_graph(keep_t, evicted, err)) return false;
+        if (!evict_window_graph(keep_t, evicted, err, /*protect_t1=*/keep_t > 1)) return false;
         if (!evicted) break;
         ++evicted_count;
     }
@@ -3324,7 +3327,9 @@ bool Verifier::capture(int T, std::string& err) {
             const bool synced = strata::gpu::stream_sync(cs_);
             std::fprintf(stderr, "xestrata verify: captured the %d-token window (sync %s)\n", T,
                          synced ? "ok" : strata::gpu::last_error());
-            graph_free0_ = free0;   // what the graph takes shows at its first run, measured once run() has the window's tokens
+            // Skip the initial T=1 capture when estimating per-graph VRAM: its first run absorbs one-time driver
+            // kernel/pool initialization (up to ~500 MiB on Level Zero) rather than marginal graph size.
+            if (T > 1) graph_free0_ = free0;
             return true;
         }
         for (auto* e : segs_[T]) strata::gpu::graph_destroy(e);
@@ -4000,8 +4005,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     VDBG("window done\n");
     if (graph_free0_ > 0) {
         size_t free1 = 0, total_b = 0;
-        if (strata::gpu::mem_info(&free1, &total_b) && free1 < graph_free0_)
-            graph_bytes_max_ = std::max(graph_bytes_max_, graph_free0_ - free1);
+        if (strata::gpu::mem_info(&free1, &total_b) && free1 < graph_free0_) {
+            const size_t delta = std::min<size_t>(graph_free0_ - free1, (size_t) 128 << 20);
+            graph_bytes_max_ = std::max(graph_bytes_max_, delta);
+        }
         graph_free0_ = 0;
     }
     ++windows;
