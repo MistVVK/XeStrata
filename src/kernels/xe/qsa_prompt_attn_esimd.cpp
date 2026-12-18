@@ -4588,8 +4588,10 @@ struct HcDownSiluEsimd {
                         w_u32, surf_w, surf_h_w, surf_w, (int) ((k0 + 64) / 2), n0);
                 }
             }
-            simd<uint8_t, 2048> ax = esimd_exp::lsc_load_2d<uint8_t, 32, 32, 2, false, false>(
-                x_u8, surf_w, surf_h_x, surf_w, (int) (k0 * 2), (int) m0);
+            simd<uint8_t, 2048> ax =
+                esimd_exp::lsc_load_2d<uint8_t, 32, 32, 2, false, false, esimd_exp::cache_hint::cached,
+                                       esimd_exp::cache_hint::cached>(
+                    x_u8, surf_w, surf_h_x, surf_w, (int) (k0 * 2), (int) m0);
             auto ax32 = ax.template bit_cast_view<uint32_t>();
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
@@ -4691,8 +4693,10 @@ struct HcDownSilu2DEsimd {
                         w_u32, surf_w, surf_h_w, surf_w, (int) ((k0 + 64) / 2), (int) (n0 + 16));
                 }
             }
-            simd<uint8_t, 2048> ax = esimd_exp::lsc_load_2d<uint8_t, 32, 32, 2, false, false>(
-                x_u8, surf_w, surf_h_x, surf_w, (int) (k0 * 2), (int) m0);
+            simd<uint8_t, 2048> ax =
+                esimd_exp::lsc_load_2d<uint8_t, 32, 32, 2, false, false, esimd_exp::cache_hint::cached,
+                                       esimd_exp::cache_hint::cached>(
+                    x_u8, surf_w, surf_h_x, surf_w, (int) (k0 * 2), (int) m0);
             auto ax32 = ax.template bit_cast_view<uint32_t>();
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {

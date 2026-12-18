@@ -347,10 +347,11 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, int64_t scr
     const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch()).count();
     const int64_t prev_ns = g_last_trial_ns.load(std::memory_order_relaxed);
-    const double warm_s = (prev_ns == 0 || (now_ns - prev_ns) > 50'000'000LL) ? 0.10 : 0.015;
+    const double warm_s = (prev_ns == 0 || (now_ns - prev_ns) > 2'000'000'000LL) ? 0.10 : 0.0;
+    const int reps = (trial_rows >= 1024) ? 2 : 3;
     double own_s = 0, lib_s = 0, dnn_s = 0;
     try {
-        const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); }, 5, 1.05, warm_s);
+        const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); }, reps, 1.05, warm_s);
         if (own_i >= 0) own_s = measured.seconds[(size_t) own_i];
         if (lib_i >= 0) lib_s = measured.seconds[(size_t) lib_i];
         if (dnn_i >= 0) dnn_s = measured.seconds[(size_t) dnn_i];
