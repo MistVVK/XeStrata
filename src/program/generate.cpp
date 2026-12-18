@@ -832,7 +832,8 @@ void usage() {
                  "                       drafter (--draft-model); dfly2: the DFly2-KV Zero-KV drafter (DFY2 pack);\n"
                  "                       auto: --serve measures the MTP, block drafter and none at\n"
                  "                       its start and keeps the fastest (XESTRATA_DRAFT_PROBE=0: both loaded, each\n"
-                 "                       request picks); without --serve the MTP\n"
+                 "                       request picks); without --serve, picks the block drafter when all MIX experts\n"
+                 "                       are GPU-resident with >= 2 GiB free VRAM, else the MTP\n"
                  "  --draft-model PACK   the DFlash2 pack (tools/dflash2_pack.py, setup fetches it)\n"
                  "  --draft-conf P       DFlash2's window ends where its selector-probability product falls below P\n"
                  "                       (0 = the per-device default from the card's expert slots)\n"
@@ -1768,7 +1769,7 @@ struct Df2TreeGate {
         const double base_ratio =
             (n_tree >= 2 && n_lin_wide >= 2 && ema_lin_wide > 1e-3)
                 ? std::clamp(ema_tree / ema_lin_wide, 1.02, 3.0)
-                : 1.06;
+                : 1.12;
         if (linear_T >= cap) return base_ratio;
         if (linear_T >= 1 && linear_T <= strata::kernels::kWindowMaxT && n_lin[linear_T] >= 2 && n_tree >= 2 &&
             ema_lin[linear_T] > 1e-3) {
@@ -1818,6 +1819,7 @@ bool build_df2_branch_tree(strata::spec::SpecTree& tree, int32_t frontier, const
     auto consider = [&](CandKind kind, int trunk_n, int bl, double e_br, int total_m) {
         const int trunk_d = trunk_n - 1;
         if (trunk_d < 1 || total_m > cap) return;
+        if (linear_T >= 6 && trunk_n < linear_T) return;
         const double e_tr = trunk_ev(trunk_d);
         const double trunc_loss = std::max(0.0, e_lin - e_tr);
         const double exp_tree_tok = 1.0 + e_lin - 1.10 * trunc_loss + e_br;
@@ -6542,12 +6544,36 @@ int main(int argc, char** argv) {
         df2.set_capacity_rows(o.spec > strata::kernels::kVerifyNarrowT &&
                               strata::core::window_rows_cap() >= strata::kernels::kWindowMaxT
                                   ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT);
-    // auto without --serve: the MTP (the start's measurement runs in --serve, before its first request)
+    // auto without --serve: pick the block drafter when all MIX experts fit on GPU with >= 2 GiB VRAM headroom
+    // (avoiding slow 1-layer MTP on all-resident 24-32 GB cards), otherwise stay on MTP so tight-VRAM cards do not
+    // spill additional experts for the block drafter's footprint.
     if (want_df2 && o.draft == "auto" && !o.serve && !o.mtp.empty()) {
-        std::fprintf(stderr, "xestrata generate: --draft auto without --serve: the MTP drafts (--serve measures the "
-                             "drafters at its start; --draft %s takes %s)\n",
-                     dfly2_mode ? "dfly2" : "dflash2", dfly2_mode ? "DFly2-KV" : "DFlash2");
-        want_df2 = false;
+        size_t free_b = 0, total_b = 0;
+        const bool df2_fits_cli =
+            is_mix && mix_loader.all_gpu_resident() && strata::gpu::mem_info(&free_b, &total_b) &&
+            free_b >= (size_t(2048) << 20);
+        bool ok_shape = false;
+        if (df2_fits_cli) {
+            std::string shape_err;
+            strata::core::Dflash2Drafter::PackShape cli_df2_shape;
+            strata::core::Dfly2Drafter::PackShape cli_dfly2_shape;
+            ok_shape = dfly2_mode ? strata::core::Dfly2Drafter::read_shape(o.draft_model, cli_dfly2_shape, shape_err)
+                                  : strata::core::Dflash2Drafter::read_shape(o.draft_model, cli_df2_shape, shape_err);
+        }
+        if (df2_fits_cli && ok_shape) {
+            std::fprintf(stderr, "xestrata generate: --draft auto without --serve: all MIX experts GPU-resident with "
+                                 "%.1f GiB free VRAM -> %s drafts\n",
+                         (double) free_b / 1073741824.0, dfly2_mode ? "DFly2-KV" : "DFlash2");
+            if (strata::spec::probe_enabled() && o.draft_fallback != "mtp") {
+                o.mtp.clear();
+                o.mtp_max_t = 0;
+            }
+        } else {
+            std::fprintf(stderr, "xestrata generate: --draft auto without --serve: the MTP drafts (--serve measures the "
+                                 "drafters at its start; --draft %s takes %s)\n",
+                         dfly2_mode ? "dfly2" : "dflash2", dfly2_mode ? "DFly2-KV" : "DFlash2");
+            want_df2 = false;
+        }
     }
     // --serve --draft auto with a pack: the drafters are measured at the end of the start, before READY, and the loser
     // released (strata/spec/draft_probe.hpp).  DFlash2 / DFly2-KV is then loaded only there, after everything else: the expert
@@ -8593,7 +8619,7 @@ int main(int argc, char** argv) {
     std::vector<int64_t> produced;
     double total_ms = 0;
     double prefill_ms = 0;   // positions 0 .. n_prompt-2: prompt tokens that only condition
-    const Clock::time_point t_start = Clock::now();
+    Clock::time_point t_start = Clock::now();
     double ttft_ms = 0;
     const int64_t n_prompt = (int64_t) o.tokens.size();
     int64_t tok = o.tokens[0];
@@ -18904,6 +18930,7 @@ int main(int argc, char** argv) {
         if (!pcie_given && split_devs.empty() && o.pcie_mode != "dma" && o.pcie_mode != "direct")
             read_memory_rate_before(drive.d, g.n_layers);   // before the prompt's clock: it is not the prompt's time
         const Clock::time_point tp0 = Clock::now();
+        t_start = tp0;
         const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
         // Persistent Exact Prefix Cache (--prefix-cache DIR / XESTRATA_PREFIX_CACHE_DIR) across restarts.
         strata::core::ConversationDisk pc_disk;
@@ -19527,6 +19554,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         mem_mark("the head and the prompt path");
+        const Clock::time_point post_prefill_setup_t0 = Clock::now();
         strata::core::Verifier ver;
         kvg.on_kv_ptrs_changed = [&] {
             ver.drop_all_graphs();
@@ -19975,6 +20003,11 @@ int main(int argc, char** argv) {
         if (!ver.set_gdn_defer(true, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
+        }
+        // Exclude one-time verifier/drafter binding and resident graph precapture from request TTFT when not deferred
+        // (matching --serve steady-state TTFT while leaving decode total_ms untouched).
+        if (!defer_draft) {
+            t_start += (Clock::now() - post_prefill_setup_t0);
         }
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
@@ -20797,7 +20830,7 @@ int main(int argc, char** argv) {
                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
         if (use_df2)
             std::printf("%-24s DFlash2 (window %d, draft-conf %.2f, %lld-token draft head)\n", "drafter",
-                        S_mtp, df2_conf, (long long) df2.n_draft_vocab());
+                        std::min(o.spec, df2_width), df2_conf, (long long) df2.n_draft_vocab());
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);

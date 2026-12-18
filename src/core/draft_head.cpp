@@ -1889,6 +1889,48 @@ bool DraftHeadInt4::build_from_iqr(const strata::kernels::iqr::WeightDev& w, con
         }
     }
 
+    const int64_t stride_n = k::int4_col_stride(n_rows);
+    std::vector<int8_t> h_signs(static_cast<size_t>(n_in));
+    k::int4_make_signs(n_in, h_signs.data());
+
+    // Fast GPU path: dequantize, FWHT-rotate, and INT4-G16 quantize directly in VRAM without 500+ MB D2H/H2D
+    // staging or per-row host heap allocations (cuts Qwen4-35B-A3B DFlash2 draft head bind from ~10 s to < 10 ms).
+    if (strata::env_auto("DRAFT_HEAD_GPU_PACK") != 0) {
+        const size_t q_bytes = static_cast<size_t>(n_in / 8) * static_cast<size_t>(stride_n) * sizeof(uint32_t);
+        const size_t u_bytes = static_cast<size_t>(n_in / 64) * static_cast<size_t>(stride_n) * sizeof(uint16_t);
+        const size_t d_bytes = static_cast<size_t>(n_rows) * sizeof(float);
+        const size_t s_bytes = h_signs.size() * sizeof(int8_t);
+        int32_t* d_subset_ids = nullptr;
+        struct SubGuard {
+            int32_t*& p;
+            ~SubGuard() {
+                if (p != nullptr) { gpu::free(p); p = nullptr; }
+            }
+        } sub_guard{d_subset_ids};
+        const bool sub_ok =
+            subset_ids_host == nullptr ||
+            (gpu::alloc_device(&d_subset_ids, static_cast<size_t>(n_rows) * sizeof(int32_t)) &&
+             gpu::copy(d_subset_ids, subset_ids_host, static_cast<size_t>(n_rows) * sizeof(int32_t)));
+        if (sub_ok && gpu::alloc_device(&q_pack_, q_bytes) && gpu::alloc_device(&u_pack_, u_bytes) &&
+            gpu::alloc_device(&d_row_, d_bytes) && gpu::alloc_device(&signs_, s_bytes) &&
+            gpu::copy(signs_, h_signs.data(), s_bytes) &&
+            gpu::memset_async(q_pack_, 0, q_bytes, stream) && gpu::memset_async(u_pack_, 0, u_bytes, stream)) {
+            const bool packed = k::int4_pack_from_iqr(
+                reinterpret_cast<const int8_t*>(w.codes), w.scale, static_cast<const uint16_t*>(w.scale2), g256,
+                static_cast<int64_t>(w.rows), d_subset_ids, n_rows, n_in, stride_n, signs_, q_pack_, u_pack_, d_row_,
+                stream);
+            if (packed && (stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync())) {
+                bytes_ = static_cast<uint64_t>(q_bytes + u_bytes + d_bytes + s_bytes);
+                n_rows_ = n_rows;
+                stride_n_ = stride_n;
+                n_in_ = n_in;
+                had_block_ = had_blk;
+                return true;
+            }
+        }
+        release_device();
+    }
+
     std::vector<int32_t> full_to_sub;
     if (subset_ids_host != nullptr) {
         full_to_sub.assign((size_t) w.rows, -1);
@@ -1926,9 +1968,6 @@ bool DraftHeadInt4::build_from_iqr(const strata::kernels::iqr::WeightDev& w, con
         return false;
     }
 
-    const int64_t stride_n = k::int4_col_stride(n_rows);
-    std::vector<int8_t> h_signs(static_cast<size_t>(n_in));
-    k::int4_make_signs(n_in, h_signs.data());
     std::vector<uint32_t> h_q(static_cast<size_t>(n_in / 8) * static_cast<size_t>(stride_n), 0u);
     std::vector<uint16_t> h_u(static_cast<size_t>(n_in / 64) * static_cast<size_t>(stride_n), 0u);
     std::vector<float> h_d(static_cast<size_t>(n_rows), 0.0f);

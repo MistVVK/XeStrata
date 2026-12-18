@@ -135,6 +135,13 @@ void int4_hadamard_row(float* row, int n_in, const int8_t* signs);
 void int4_pack_rows(const float* rows, int64_t col0, int64_t n_rows, int n_in, int64_t stride_n, const int8_t* signs,
                     uint32_t* q_pack, uint16_t* u_pack, float* d_row);
 
+/// Device: dequantize unrotated SignedI8 IQR rows (Bf16Group128 or U8Group256RowBf16), rotate with `signs` + FWHT,
+/// quantize to INT4-G16, and write `q_pack`, `u_pack`, and `d_row` directly in VRAM without D2H/H2D staging.
+/// Returns false if device limits (SLM/sub-group) require the host fallback.
+bool int4_pack_from_iqr(const int8_t* w_codes, const void* w_scale, const uint16_t* w_scale2, bool g256,
+                        int64_t full_rows, const int32_t* subset_ids_dev, int64_t n_rows, int n_in, int64_t stride_n,
+                        const int8_t* signs_dev, uint32_t* q_pack, uint16_t* u_pack, float* d_row, void* stream);
+
 /// Device: fused in-register FWHT-128/64 + INT4-G16 unpack + FP32 dot product.
 /// Computes out[m * n_out + n] = dot(W_hat[n], x[m]) for m in [0, n_batch) and n in [0, n_out).
 /// All pointers are device pointers; `n_batch >= 1` is chunked by kInt4MaxBatch internally when wider.
