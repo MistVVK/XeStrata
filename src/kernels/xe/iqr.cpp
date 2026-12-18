@@ -3685,11 +3685,10 @@ void launch_gemm_impl(const WeightDev& w, const int8_t* xq, const float* xs, int
     auto& q = queue_for(stream);
 
     // Prefer 3-GPU matrix engine path when M amortizes SLM staging + MMA tile padding:
-    // for TrellisMad / TrellisMadG at M = 2..3 on non-HIP backends, register-direct Split-K DP4a GEMV avoids SLM
-    // writes/barriers and 62-75% zero-padded 8-row XMX/TC tiles; RDNA4 WMMA enters from M >= 2, SignedI8 from M >= 2.
-    const bool is_hip = (q.get_device().get_backend() == sycl::backend::ext_oneapi_hip);
-    const int min_mma_m =
-        (w.form.kind == Kind::SignedI8 || (is_hip && w.form.kind == Kind::TrellisMadG)) ? 2 : 4;
+    // Xe2 XMX (backend 1) and RDNA4 WMMA (backend 3) enter from M >= 2 (matching iqr_mma_gemm_pair);
+    // other backends keep M >= 4 for TrellisMad / TrellisMadG and M >= 2 for SignedI8.
+    const int mma_be = mma_backend_kind(stream);
+    const int min_mma_m = (w.form.kind == Kind::SignedI8 || mma_be == 1 || mma_be == 3) ? 2 : 4;
     if (M >= min_mma_m) {
         sycl::event ev;
         uint16_t* y_bf16 = (OUT16 && !out_f16) ? y_16 : nullptr;
