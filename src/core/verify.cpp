@@ -1233,7 +1233,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (mix_loader_ != nullptr) {
         if (!mix_loader_->reserve_moe_scratch(max_t, (int) ss.k, err)) return false;
-        if (mix_loader_->all_gpu_resident()) {
+        if (mix_loader_->decode_mapped_for_t(1)) {
             res_graph_ = !always_publish_ && MoeWindow::resident_graph_on();
             device_plan_ = false;
         }
@@ -1281,7 +1281,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const bool loop_on = la.loaded() && !bypass_loaded_;
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     const bool eager_host = eager_pool_ != nullptr;
-    const bool eager_mode = eager_graph_ || eager_host || (mix_loader_ != nullptr && !mix_loader_->all_gpu_resident());
+    const bool eager_mode =
+        eager_graph_ || eager_host || (mix_loader_ != nullptr && !mix_loader_->decode_mapped_for_t(T));
     const int G = (split_ && T >= 2 && !batch_rec_ && !eager_mode) ? 2 : 1;   // a batch window is one group
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input on a side branch of the graph.  fork(i): side i
     // after everything on cs so far; join(i): cs after everything on side i - a branch never races with what came
@@ -2393,7 +2394,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                  (sh_branch_forced &&
                                   (recording_res_ || strata::gpu::graph_branches_may_wait_for_host())));
         const bool sh_br_mix = G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
-                               mix_loader_ != nullptr && mix_loader_->all_gpu_resident() && n >= 1 &&
+                               mix_loader_ != nullptr && mix_loader_->decode_mapped_for_t(T) && n >= 1 &&
                                df_side_[0] != nullptr &&
                                (!ple_late || strata::gpu::graph_branches_may_wait_for_host()) &&
                                ((res_branch_ && sh_branch_on) || sh_branch_forced);
@@ -3345,7 +3346,7 @@ bool Verifier::capture(int T, std::string& err) {
 }
 
 bool Verifier::all_resident() const {
-    if (mix_loader_ != nullptr) return mix_loader_->all_gpu_resident();
+    if (mix_loader_ != nullptr) return mix_loader_->decode_mapped_for_t(1);
     const int64_t ne = g_->n_expert;
     for (int64_t i = lb_ * ne; i < le_ * ne; ++i)
         if (hits_.h_res[i] < 0) return false;
@@ -3405,7 +3406,9 @@ bool Verifier::prepare_resident_graphs(int max_t, int64_t pos0, std::string& err
     // Capture the small commit graph(s) first so tight-VRAM GPUs never starve commit capture after window graphs.
     if (!capture_commit(err)) return false;
     if (defer_ok() && !capture_commit(err, true)) return false;
-    const int hi = std::clamp(max_t, 1, max_t_);
+    const int cap_t = (mix_loader_ != nullptr) ? mix_loader_->decode_mapped_max_t() : max_t_;
+    const int hi = std::clamp(std::min(max_t, cap_t), 0, max_t_);
+    if (hi <= 0) return true;
     // Capture anchor sizes first (T=1, T=6 when hi>=6, T=(hi+1)/2, T=hi) so tight-VRAM GPUs retain the
     // high-throughput mid-block speculative widths (T=4..6) before hitting the headroom guard instead of snapping
     // every decode round up to T=8.
@@ -3746,8 +3749,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                               ss.qsa_states[ss.qsa_primary()].kv_mode == 2 &&
                               ss.qsa_states[ss.qsa_primary()].host.present();
     bool run_eager = eager_graph_ || kv_cpu_split ||
-                     (mix_loader_ != nullptr && (!mix_loader_->all_gpu_resident() || !res_graph_));
-    bool res = !run_eager && res_graph_ && all_resident();
+                     (mix_loader_ != nullptr && (!mix_loader_->decode_mapped_for_t(T) || !res_graph_));
+    bool res = !run_eager && res_graph_ &&
+               (mix_loader_ != nullptr ? mix_loader_->decode_mapped_for_t(T) : all_resident());
     if (!run_eager) {
         if (!prepare_twindex_graph(T, pos0, res, err)) return false;
     } else {
@@ -4019,7 +4023,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 
 bool Verifier::tree_verify_supported() const {
     return !tree_oom_ && g_ != nullptr && ss_ != nullptr && next_ == nullptr && lb_ == 0 && le_ == g_->n_layers &&
-           (mix_loader_ == nullptr || mix_loader_->all_gpu_resident()) && res_graph_ && all_resident() && max_t_ >= 2 &&
+           (mix_loader_ == nullptr || mix_loader_->decode_mapped_for_t(max_t_)) && res_graph_ && all_resident() && max_t_ >= 2 &&
            !rt_dump_ && !rt_replay_ &&
            hist_d_ == nullptr && sampling_.logit_bias == nullptr && sampling_.logit_bias_alt == nullptr &&
            sampling_.allowed == nullptr &&

@@ -14,6 +14,7 @@
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +33,22 @@
 
 namespace strata::core {
 namespace {
+
+// Parse XESTRATA_MIX_MAPPED_OVERFLOW: -1 = auto, 0 = off, 1 = T==1 only, 8 = T<=8.
+int parse_mix_mapped_overflow_env() noexcept {
+    const char* v = strata::env_get("MIX_MAPPED_OVERFLOW");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) return -1;
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0 ||
+        std::strcmp(v, "no") == 0) {
+        return 0;
+    }
+    if (std::strcmp(v, "1") == 0) return 1;
+    if (std::strcmp(v, "8") == 0 || std::strcmp(v, "all") == 0 || std::strcmp(v, "true") == 0 ||
+        std::strcmp(v, "on") == 0 || std::strcmp(v, "yes") == 0) {
+        return 8;
+    }
+    return -1;
+}
 
 constexpr const char* kHfPfx = "model.language_model.";
 constexpr uint64_t kAlign = 256u;
@@ -507,6 +524,12 @@ void MixLoader::release_all() noexcept {
             if (p.aux) strata::gpu::free(p.aux);
         }
         if (lay.gpu_live_res_slot) strata::gpu::free(lay.gpu_live_res_slot);
+        for (auto& p : lay.mapped_ptrs) {
+            if (p.codes) strata::gpu::free(p.codes);
+            if (p.scale) strata::gpu::free(p.scale);
+            if (p.scale2) strata::gpu::free(p.scale2);
+            if (p.aux) strata::gpu::free(p.aux);
+        }
         for (auto& p : lay.stream_ptrs) {
             if (p.codes) strata::gpu::free(p.codes);
             if (p.scale) strata::gpu::free(p.scale);
@@ -543,6 +566,7 @@ void MixLoader::release_all() noexcept {
     moe_cpu_bytes_ = 0;
     gpu_experts_ = 0;
     cpu_experts_ = 0;
+    decode_mapped_max_t_ = 0;
     is_mix_v2_ = false;
     loaded_ = false;
 }
@@ -1854,6 +1878,28 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     // -------------------------------------------------------------------------
     // 4. Build per-layer Mode 3 pointer-table buckets (GPU + CPU overflow).
     // -------------------------------------------------------------------------
+    static const int mapped_ovf_mode = parse_mix_mapped_overflow_env();
+    int mapped_max_t = 0;
+    if (moe_cpu_pinned_ != nullptr && cpu_experts_ > 0 && mapped_ovf_mode != 0) {
+        if (mapped_ovf_mode == 1) {
+            mapped_max_t = 1;
+        } else if (mapped_ovf_mode == 8) {
+            mapped_max_t = 8;
+        } else if (moe_cpu_bytes_ <= (uint64_t{3} << 29) && gpu_experts_ * 5u >= (gpu_experts_ + cpu_experts_) * 4u) {
+            // Auto mode defaults to T==1 mapped overflow + resident T=1 graph capture (accelerating V(1) decode
+            // without saturating low-bandwidth PCIe links at T=2..8 where overlapped CPU AVX2/AVX-512 wins).
+            // On HIP (high-bandwidth host-mapped PCIe zero-copy, e.g. RX 9060 XT Gen4 x16), small overflow
+            // (<= 1.0 GiB and >= 85% GPU-resident) wins across T<=8 as well.
+            const bool is_hip = (strata::core::device_info(0).backend == "HIP");
+            const bool hip_wide_ok =
+                is_hip && moe_cpu_bytes_ <= (uint64_t{1} << 30) &&
+                gpu_experts_ * 20u >= (gpu_experts_ + cpu_experts_) * 17u;
+            mapped_max_t = hip_wide_ok ? 8 : 1;
+        }
+    }
+    decode_mapped_max_t_ = mapped_max_t;
+    const bool want_decode_mapped = (decode_mapped_max_t_ > 0);
+
     layers_.resize(static_cast<size_t>(L));
     for (int64_t l = 0; l < L; ++l) {
         auto& lay = layers_[static_cast<size_t>(l)];
@@ -1866,7 +1912,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             HostPtrTable host{};
             int n_experts = 0;
         };
-        std::map<FormKey, BucketBuild> gpu_gu_map, gpu_dn_map, cpu_gu_map, cpu_dn_map;
+        std::map<FormKey, BucketBuild> gpu_gu_map, gpu_dn_map, cpu_gu_map, cpu_dn_map, mapped_gu_map, mapped_dn_map;
 
         auto record_mat = [&](std::map<FormKey, BucketBuild>& bmap, const iqr::ExpertMatLayout& mlay, bool has_cf,
                               const uint8_t* base_addr, int64_t e) {
@@ -1900,17 +1946,25 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                 gpu_live[static_cast<size_t>(e)] = static_cast<int32_t>(e);
                 record_mat(gpu_gu_map, em.gu_lay, em.gu_has_cf, moe_gpu_base + em.gu_off, e);
                 record_mat(gpu_dn_map, em.dn_lay, em.dn_has_cf, moe_gpu_base + em.dn_off, e);
+                if (want_decode_mapped) {
+                    record_mat(mapped_gu_map, em.gu_lay, em.gu_has_cf, moe_gpu_base + em.gu_off, e);
+                    record_mat(mapped_dn_map, em.dn_lay, em.dn_has_cf, moe_gpu_base + em.dn_off, e);
+                }
             } else {
                 lay.has_cpu = true;
                 lay.cpu_live_res_slot[static_cast<size_t>(e)] = static_cast<int32_t>(e);
                 record_mat(cpu_gu_map, em.gu_lay, em.gu_has_cf, moe_cpu_base + em.gu_off, e);
                 record_mat(cpu_dn_map, em.dn_lay, em.dn_has_cf, moe_cpu_base + em.dn_off, e);
+                if (want_decode_mapped) {
+                    record_mat(mapped_gu_map, em.gu_lay, em.gu_has_cf, moe_cpu_base + em.gu_off, e);
+                    record_mat(mapped_dn_map, em.dn_lay, em.dn_has_cf, moe_cpu_base + em.dn_off, e);
+                }
             }
         }
 
-        auto upload_gpu_buckets = [&](std::map<FormKey, BucketBuild>& bmap,
+        auto upload_dev_buckets = [&](std::map<FormKey, BucketBuild>& bmap,
                                       std::vector<iqr::MoeExpertWeights>& dst_buckets,
-                                      const XformGroupBuf* xf_buf) -> bool {
+                                      std::vector<DevicePtrTable>& dst_ptrs, const XformGroupBuf* xf_buf) -> bool {
             for (auto& [k, bb] : bmap) {
                 (void) k;
                 DevicePtrTable dt{};
@@ -1945,7 +1999,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                         return false;
                     }
                 }
-                lay.gpu_ptrs.push_back(dt);
+                dst_ptrs.push_back(dt);
                 iqr::MoeExpertWeights mw;
                 mw.mat = bb.mat;
                 mw.n_expert = static_cast<int>(E);
@@ -1967,8 +2021,8 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         const XformGroupBuf* xf_dn = is_mix_v2_ ? &xform_groups_[xform_slot(l, V2XformGroup::MoeDn)] : nullptr;
 
         if (lay.has_gpu) {
-            if (!upload_gpu_buckets(gpu_gu_map, lay.gpu_gu, xf_gu) ||
-                !upload_gpu_buckets(gpu_dn_map, lay.gpu_dn, xf_dn)) {
+            if (!upload_dev_buckets(gpu_gu_map, lay.gpu_gu, lay.gpu_ptrs, xf_gu) ||
+                !upload_dev_buckets(gpu_dn_map, lay.gpu_dn, lay.gpu_ptrs, xf_dn)) {
                 release_all();
                 return false;
             }
@@ -1980,6 +2034,26 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                     release_all();
                     return false;
                 }
+            }
+        }
+        if (want_decode_mapped && lay.has_cpu) {
+            std::string saved_err = err;
+            if (upload_dev_buckets(mapped_gu_map, lay.mapped_gu, lay.mapped_ptrs, xf_gu) &&
+                upload_dev_buckets(mapped_dn_map, lay.mapped_dn, lay.mapped_ptrs, xf_dn)) {
+                lay.decode_mapped_ready = true;
+            } else {
+                err = saved_err;
+                for (auto& p : lay.mapped_ptrs) {
+                    if (p.codes) strata::gpu::free(p.codes);
+                    if (p.scale) strata::gpu::free(p.scale);
+                    if (p.scale2) strata::gpu::free(p.scale2);
+                    if (p.aux) strata::gpu::free(p.aux);
+                }
+                lay.mapped_ptrs.clear();
+                lay.mapped_gu.clear();
+                lay.mapped_dn.clear();
+                lay.decode_mapped_ready = false;
+                decode_mapped_max_t_ = 0;
             }
         }
 
@@ -2118,6 +2192,14 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     // unlike GGUF's tiled modulo pairing.
     strata::kernels::gdn_set_grouped_heads(true);
 
+    if (decode_mapped_max_t_ > 0) {
+        std::fprintf(stderr,
+                     "xestrata: MIX decode mapped overflow active for T<=%d (%.2f GiB pinned host USM, %zu/%zu "
+                     "experts GPU; XESTRATA_MIX_MAPPED_OVERFLOW=0|1|8)\n",
+                     decode_mapped_max_t_, static_cast<double>(moe_cpu_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                     gpu_experts_, gpu_experts_ + cpu_experts_);
+    }
+
     loaded_ = true;
     return true;
 }
@@ -2249,11 +2331,15 @@ int MixLoader::small_batch_dedup_kcap(int64_t layer, int64_t T, int64_t top_k, v
     if (!loaded_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return 0;
     if (T < 2 || T > 8 || top_k <= 0 || T * top_k > 128 || g_.n_expert > 512) return 0;
     const auto& lay = layers_[static_cast<size_t>(layer)];
-    if (!lay.has_gpu || lay.gpu_gu.empty() || lay.gpu_dn.empty()) return 0;
-    const int32_t* gpu_live = lay.has_cpu ? lay.gpu_live_res_slot : nullptr;
+    const bool use_mapped = lay.has_cpu && lay.decode_mapped_ready && T <= decode_mapped_max_t_ &&
+                            !lay.mapped_gu.empty() && !lay.mapped_dn.empty();
+    if (!use_mapped && (!lay.has_gpu || lay.gpu_gu.empty() || lay.gpu_dn.empty())) return 0;
+    const auto& gu_v = use_mapped ? lay.mapped_gu : lay.gpu_gu;
+    const auto& dn_v = use_mapped ? lay.mapped_dn : lay.gpu_dn;
+    const int32_t* gpu_live = (lay.has_cpu && !use_mapped) ? lay.gpu_live_res_slot : nullptr;
     return strata::kernels::iqr::moe_small_batch_dedup_kcap(
-        lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
-        static_cast<int>(lay.gpu_dn.size()), static_cast<int>(T), static_cast<int>(top_k), stream, gpu_live);
+        gu_v.data(), static_cast<int>(gu_v.size()), dn_v.data(), static_cast<int>(dn_v.size()), static_cast<int>(T),
+        static_cast<int>(top_k), stream, gpu_live);
 }
 
 bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_dev, const float* weights_dev, int64_t T,
@@ -2520,6 +2606,38 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                 }
                 return true;
             }
+        }
+
+        // Small-batch decode (T <= decode_mapped_max_t_) with mapped overflow: GPU kernels read resident VRAM experts
+        // and pinned host USM overflow experts directly in ONE fused pass without D2H/H2D synchronization or CPU pool
+        // round-trips (fully capturable into a resident SYCL/HIP/CUDA graph). T >= 16 prefill stays on `d_stream_slab_`.
+        if (T >= 1 && T <= decode_mapped_max_t_ && lay.has_cpu && lay.decode_mapped_ready && !lay.mapped_gu.empty() &&
+            !lay.mapped_dn.empty()) {
+            if (!ensure_moe_scratch(static_cast<int>(T), static_cast<int>(top_k), err)) return false;
+            const bool use_pre_mapped =
+                pre_xq != nullptr && pre_xs != nullptr &&
+                (lay.mapped_gu[0].mat.form.is_mix_v2() == pre_xq_is_v2) &&
+                (pre_xq_is_v2
+                     ? (lay.mapped_gu[0].mat.form.fwht_block == pre_xq_fwht_block &&
+                        lay.mapped_gu[0].mat.form.xform_id == pre_xq_xform_id)
+                     : (lay.mapped_gu[0].mat.form.rotated == pre_xq_rotated &&
+                        (lay.mapped_gu[0].mat.form.scale == iqr::ScaleKind::U8Group256RowBf16) == pre_xq_g256));
+            if (use_pre_mapped) {
+                iqr::moe_ffn_from_i8_multi(lay.mapped_gu.data(), static_cast<int>(lay.mapped_gu.size()),
+                                           lay.mapped_dn.data(), static_cast<int>(lay.mapped_dn.size()), pre_xq, pre_xs,
+                                           ids_dev, weights_dev, static_cast<int>(T), static_cast<int>(top_k), act,
+                                           out_f32, N, moe_scratch_, stream, shared_f32, shared_gate_f32,
+                                           /*add_out=*/add_to_out, /*live_res_slot=*/nullptr, nullptr, nullptr,
+                                           shared_join_stream, pre_dedup_n, pre_dedup_entries, pre_dedup_kcap);
+            } else {
+                iqr::moe_ffn_multi(lay.mapped_gu.data(), static_cast<int>(lay.mapped_gu.size()), lay.mapped_dn.data(),
+                                   static_cast<int>(lay.mapped_dn.size()), x_f32, N, ids_dev, weights_dev,
+                                   static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_, stream,
+                                   shared_f32, shared_gate_f32, /*add_out=*/add_to_out, /*live_res_slot=*/nullptr,
+                                   nullptr, nullptr, shared_join_stream, pre_dedup_n, pre_dedup_entries,
+                                   pre_dedup_kcap);
+            }
+            return true;
         }
 
         // Decode / small-T (or fallback if PCIe slab unavailable): copy routing ids & inputs into pinned host USM,

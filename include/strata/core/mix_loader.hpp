@@ -89,6 +89,14 @@ public:
         return ext_scratch_bytes >= need;
     }
     bool all_gpu_resident() const noexcept { return loaded_ && cpu_experts_ == 0; }
+    /// Maximum decode window width T directly readable by GPU kernels via VRAM or single-GPU pinned host USM mapped
+    /// overflow (`XESTRATA_MIX_MAPPED_OVERFLOW=0|1|8|auto`). Returns 8 when all experts reside in VRAM.
+    int decode_mapped_max_t() const noexcept { return loaded_ ? (cpu_experts_ == 0 ? 8 : decode_mapped_max_t_) : 0; }
+    /// True when every expert is directly readable by GPU kernels for a decode window of width `T`.
+    bool decode_mapped_for_t(int64_t T) const noexcept {
+        return loaded_ && (cpu_experts_ == 0 || (T >= 1 && T <= decode_mapped_max_t_));
+    }
+    bool all_decode_device_accessible() const noexcept { return decode_mapped_for_t(1); }
     int small_batch_dedup_kcap(int64_t layer, int64_t T, int64_t top_k, void* stream) const noexcept;
     const ModelGeometry& geometry() const noexcept { return g_; }
     int64_t vocab_size() const noexcept { return n_vocab_; }
@@ -160,6 +168,13 @@ private:
         std::vector<DevicePtrTable> gpu_ptrs;
         int32_t* gpu_live_res_slot = nullptr;   ///< [n_expert] >=0 if expert is GPU-resident, -1 if CPU overflow
 
+        // Unified GPU VRAM + pinned host USM Mode-3 pointer tables for T <= 8 decode only (T >= 16 prefill always
+        // keeps `d_stream_slab_` DMA streaming so overflow weights are never re-read over PCIe across M-tiles).
+        std::vector<strata::kernels::iqr::MoeExpertWeights> mapped_gu;
+        std::vector<strata::kernels::iqr::MoeExpertWeights> mapped_dn;
+        std::vector<DevicePtrTable> mapped_ptrs;
+        bool decode_mapped_ready = false;
+
         std::vector<strata::kernels::iqr::MoeExpertWeights> cpu_gu;
         std::vector<strata::kernels::iqr::MoeExpertWeights> cpu_dn;
         std::vector<HostPtrTable> cpu_ptrs;
@@ -197,6 +212,7 @@ private:
     };
 
     bool loaded_ = false;
+    int decode_mapped_max_t_ = 0;
     bool is_mix_v2_ = false;
     ModelGeometry g_{};
     int64_t n_vocab_ = 0;

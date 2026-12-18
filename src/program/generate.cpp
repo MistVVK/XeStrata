@@ -19088,7 +19088,7 @@ int main(int argc, char** argv) {
     // MIX1 with speculative decoding (o.spec > 0) or all-resident T=1 (--draft off / o.spec == 0): run the last
     // prompt token through Verifier's T=1 window so DFlash2/MTP taps at n_prompt - 1 are captured and the uncaptured
     // per-layer eager loop is skipped.
-    const bool mix_direct_verify = is_mix && !o.serve && (o.spec > 0 || mix_loader.all_gpu_resident()) &&
+    const bool mix_direct_verify = is_mix && !o.serve && (o.spec > 0 || mix_loader.all_decode_device_accessible()) &&
                                    !o.no_capture && layer_dump == nullptr && half_dump == nullptr &&
                                    final_r == nullptr && o.dump_mixed.empty() && o.dump_residual.empty() &&
                                    !o.stage_timing && o.dump_routing.empty();
