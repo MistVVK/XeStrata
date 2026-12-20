@@ -7,6 +7,7 @@
 // in its code while the other engine took the option, 943abb056).
 #pragma once
 
+#include "strata/core/split_role.hpp"
 #include "strata/core/window_rows.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -203,7 +204,11 @@ struct SharedOptionFields {
     int* ngram_chain = nullptr;          ///< --ngram-chain N: append up to N prompt/output n-gram tokens onto drafts
     int ngram_chain_lo = 0, ngram_chain_hi = -1;
     int* pipeline_windows = nullptr;
+    bool* pipeline_windows_auto = nullptr;
+    strata::core::Origin* pipeline_windows_origin = nullptr;
     int pipeline_windows_hi = -1;        ///< generate 2; plain no upper bound
+    std::string* tp = nullptr;           ///< --tp auto|off|2|4
+    strata::core::Origin* tp_origin = nullptr;
     bool wide_window = false;            ///< --wide-window auto|off|on (core::set_wide_window, window_rows.hpp)
     int* adapt_mib_per_token = nullptr;
     bool adapt_mib_clamp0 = false;       ///< generate: max 0; plain as it is
@@ -211,8 +216,12 @@ struct SharedOptionFields {
     bool batch_clamp0 = false;           ///< plain: max 0; generate as it is
     int* expert_cache_remote = nullptr;  ///< --expert-cache-device1/2/3, an array of 3
     bool expert_cache_remote_clamp0 = false;   ///< plain: max 0
-    bool* split_roles_helper = nullptr;  ///< --split-roles any|helper (helper: true), --layer-split auto's second GPU
+    bool* split_roles_helper = nullptr;  ///< --split-roles any|helper|auto-elastic (helper: true)
+    strata::core::SplitRolesMode* split_roles_mode = nullptr;
+    bool* split_roles_explicit = nullptr;  ///< true when explicitly supplied (not server-implicit)
     bool* split_skip_if_fits = nullptr;  ///< --split-skip-if-fits: the first GPU alone when it holds every profiled pair
+    strata::core::SkipIfFitsMode* split_skip_mode = nullptr;
+    strata::core::Origin* split_skip_origin = nullptr;
     int* pool_tasks = nullptr;
     const char* pool_tasks_msg = nullptr;      ///< the engine's own error line
     bool pool_tasks_strict = false;            ///< generate: the whole value an integer
@@ -722,8 +731,36 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
         return 1;
     }
     if (a == "--pipeline-windows" && f.pipeline_windows) {
-        const int v = std::max(0, (int) std::strtol(next(a.c_str()), nullptr, 10));
-        *f.pipeline_windows = f.pipeline_windows_hi < 0 ? v : std::min(f.pipeline_windows_hi, v);
+        const std::string v = next(a.c_str());
+        if (v == "auto") {
+            if (f.pipeline_windows_auto) *f.pipeline_windows_auto = true;
+            if (f.pipeline_windows_origin) *f.pipeline_windows_origin = strata::core::Origin::Explicit;
+            *f.pipeline_windows = 0;
+            return 1;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(v.c_str(), &end, 10);
+        if (end == v.c_str() || *end != '\0' || parsed < 0 || parsed > 1000000L) {
+            std::fprintf(stderr, "%s: --pipeline-windows takes auto, 0, 1, or 2 (got \"%s\")\n", f.who, v.c_str());
+            return -1;
+        }
+        if (f.pipeline_windows_auto) *f.pipeline_windows_auto = false;
+        if (f.pipeline_windows_origin) *f.pipeline_windows_origin = strata::core::Origin::Explicit;
+        const int clamped = f.pipeline_windows_hi < 0 ? (int) parsed : std::min(f.pipeline_windows_hi, (int) parsed);
+        if (f.pipeline_windows_hi >= 0 && parsed > f.pipeline_windows_hi) {
+            std::fprintf(stderr, "%s: --pipeline-windows %ld normalized to %d\n", f.who, parsed, clamped);
+        }
+        *f.pipeline_windows = clamped;
+        return 1;
+    }
+    if (a == "--tp" && f.tp) {
+        const std::string v = next(a.c_str());
+        if (v != "auto" && v != "off" && v != "2" && v != "4") {
+            std::fprintf(stderr, "%s: --tp takes auto, off, 2, or 4 (got \"%s\")\n", f.who, v.c_str());
+            return -1;
+        }
+        *f.tp = v;
+        if (f.tp_origin) *f.tp_origin = strata::core::Origin::Explicit;
         return 1;
     }
     if (a == "--adapt-mib-per-token" && f.adapt_mib_per_token) {
@@ -742,9 +779,46 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
         f.expert_cache_remote[(size_t) (a.back() - '1')] = f.expert_cache_remote_clamp0 ? std::max(0, v) : v;
         return 1;
     }
-    if (a == "--split-skip-if-fits" && f.split_skip_if_fits) { *f.split_skip_if_fits = true; return 1; }
-    if (a == "--split-roles" && f.split_roles_helper) {
-        *f.split_roles_helper = std::string(next(a.c_str())) == "helper";
+    if (a == "--split-skip-if-fits" && f.split_skip_if_fits) {
+        *f.split_skip_if_fits = true;
+        if (f.split_skip_mode) *f.split_skip_mode = strata::core::SkipIfFitsMode::Force;
+        if (f.split_skip_origin) *f.split_skip_origin = strata::core::Origin::Explicit;
+        return 1;
+    }
+    if (a == "--split-skip-mode" && f.split_skip_mode) {
+        const std::string v = next(a.c_str());
+        if (v == "auto") {
+            *f.split_skip_mode = strata::core::SkipIfFitsMode::Auto;
+            if (f.split_skip_if_fits) *f.split_skip_if_fits = false;
+            if (f.split_skip_origin) *f.split_skip_origin = strata::core::Origin::Explicit;
+        } else if (v == "off") {
+            *f.split_skip_mode = strata::core::SkipIfFitsMode::Off;
+            if (f.split_skip_if_fits) *f.split_skip_if_fits = false;
+            if (f.split_skip_origin) *f.split_skip_origin = strata::core::Origin::Explicit;
+        } else if (v == "force") {
+            *f.split_skip_mode = strata::core::SkipIfFitsMode::Force;
+            if (f.split_skip_if_fits) *f.split_skip_if_fits = true;
+            if (f.split_skip_origin) *f.split_skip_origin = strata::core::Origin::Explicit;
+        } else {
+            std::fprintf(stderr, "%s: --split-skip-mode takes auto, off, or force (got \"%s\")\n", f.who, v.c_str());
+            return -1;
+        }
+        return 1;
+    }
+    if (a == "--split-roles" && (f.split_roles_helper || f.split_roles_mode)) {
+        const std::string v = next(a.c_str());
+        strata::core::SplitRolesMode m = strata::core::SplitRolesMode::Any;
+        if (!strata::core::parse_split_roles_mode(v, m)) {
+            std::fprintf(stderr, "xestrata: --split-roles takes any, helper, or auto-elastic (got \"%s\")\n",
+                         v.c_str());
+            return -1;
+        }
+        if (f.split_roles_mode) *f.split_roles_mode = m;
+        if (f.split_roles_helper) *f.split_roles_helper = (m == strata::core::SplitRolesMode::Helper);
+        if (f.split_roles_explicit) {
+            const char* imp = strata::env_get("SPLIT_ROLES_IMPLICIT");
+            *f.split_roles_explicit = !(imp != nullptr && std::strcmp(imp, "1") == 0);
+        }
         return 1;
     }
     if (a == "--pool-tasks" && f.pool_tasks) {
@@ -898,6 +972,67 @@ inline void kv_resident_from_env(const char* who, int64_t& out) {
             else std::fprintf(stderr, "%s: XESTRATA_KV_RESIDENT takes N, auto or off, not \"%s\"\n", who, v);
         }
     }
+}
+
+// Early startup scan shared by both generate.cpp and plain_generate.cpp (via main()) before SYCL/UR enumeration (B01).
+struct StartupGpuScan {
+    std::string first_gpu_raw;
+    std::string first_gpu_lower;
+    bool has_gpus = false;
+    bool has_multi_flag = false;
+    bool has_hw_bench = false;
+};
+
+// Returns 0 on valid args, or 2 after printing a diagnostic on invalid --gpu / --gpus combinations.
+inline int scan_startup_gpu_flags(int argc, char** argv, StartupGpuScan& out) {
+    out = {};
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--gpu" || a.rfind("--gpu=", 0) == 0) {
+            std::string val;
+            if (a == "--gpu") {
+                if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                    std::fprintf(stderr, "xestrata generate: --gpu needs a value\n");
+                    return 2;
+                }
+                val = argv[++i];
+            } else {
+                val = a.substr(6);
+                if (val.empty()) {
+                    std::fprintf(stderr, "xestrata generate: --gpu needs a value\n");
+                    return 2;
+                }
+            }
+            std::string low = val;
+            for (auto& c : low) c = (char) std::tolower((unsigned char) c);
+            if (!out.first_gpu_lower.empty() && out.first_gpu_lower != low) {
+                std::fprintf(stderr, "xestrata generate: conflicting --gpu values ('%s' vs '%s')\n",
+                             out.first_gpu_lower.c_str(), val.c_str());
+                return 2;
+            }
+            if (out.first_gpu_lower.empty()) {
+                out.first_gpu_lower = low;
+                out.first_gpu_raw = val;
+            }
+        } else if (a == "--gpus" || a.rfind("--gpus=", 0) == 0) {
+            out.has_gpus = true;
+            out.has_multi_flag = true;
+        } else if (a == "--layer-split" || a.rfind("--layer-split=", 0) == 0 ||
+                   a == "--split-device" || a.rfind("--split-device=", 0) == 0 ||
+                   a == "--split-roles" || a.rfind("--split-roles=", 0) == 0 ||
+                   a == "--remote-device" || a.rfind("--remote-device=", 0) == 0 ||
+                   a == "--expert-cache-device1" || a == "--expert-cache-device2" || a == "--expert-cache-device3" ||
+                   a == "--tp" || a.rfind("--tp=", 0) == 0) {
+            out.has_multi_flag = true;
+        } else if (a == "--hw-bench") {
+            out.has_hw_bench = true;
+        }
+    }
+    if (!out.first_gpu_lower.empty() && out.has_gpus) {
+        std::fprintf(stderr, "xestrata generate: --gpu and --gpus cannot be combined\n");
+        return 2;
+    }
+    return 0;
 }
 
 }  // namespace strata::program
