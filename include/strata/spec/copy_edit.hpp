@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted CopyIndex and EditCopy drafting logic (conservative Apache-2.0 notice; upstream file not recorded).
 // include/strata/spec/copy_edit.hpp - Pattern EditCopy + 4-token hash-chain CopyIndex drafter (pure C++ host side).
 //
 // Shared across every LLM engine (Qwen3.8-Flash-Next's generate.cpp and PlainModel's plain_generate.cpp):
