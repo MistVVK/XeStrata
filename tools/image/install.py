@@ -95,7 +95,6 @@ def main(argv=None) -> int:
         QI.parse_choices(a.model)
     except ValueError as e:
         ap.error(f"--model {a.model}: {e}")
-    gpu = S.gpu_info() or {}
     if a.models_dir is None:
         data, _ = S.data_folder(None)
         a.models_dir = str(data / "models")
@@ -105,6 +104,13 @@ def main(argv=None) -> int:
                             image_lora_training=a.lora_training, image_tools=a.tools)
     path = Path(a.config) if a.config else None
     cfg = json.loads(path.read_text(encoding="utf-8-sig")) if path is not None and path.is_file() else {}
+    gpu = None
+    cfg_pci = str(cfg.get("gpu_pci") or S.envvars.get("GPU_PCI") or "").strip().lower()
+    if cfg_pci:
+        gpu = next((g for g in S.gpus() if str(g.get("pci") or "").strip().lower() == cfg_pci), None)
+    gpu = gpu or S.gpu_info() or {}
+    if S.envvars.get("LAYER_SPLIT") == "off" and (ns.image_gpu in (None, "", "auto")):
+        ns.image_gpu = "same"
     # the RAM the model was set up to leave free (setup's --ram-reserve-gib, its engine's --ram-reserve-mib)
     rr = S.choices_from_config(path).get("ram_reserve_gib") if cfg and path is not None else None
     ns.ram_reserve_gib = rr
@@ -117,17 +123,28 @@ def main(argv=None) -> int:
     args = cfg.get("args") or []
     native = Path(args[args.index("--native") + 1]) if "--native" in args[:-1] else None
     name = str(cfg.get("model_name", "")).lower()
+    family = str(cfg.get("family") or "")
     text_gb: float | None
     # setup's family where the config names it; a config written before 2026-11-09 by its model name
-    fam = S.PLAIN_FAMILIES.get(str(cfg.get("family"))) or \
+    fam = S.PLAIN_FAMILIES.get(family) or \
         next((f for f in sorted(S.PLAIN_FAMILIES.values(), key=lambda f: len(f["name"]), reverse=True)
               if name.startswith(f["name"] + "-")), None)
     if fam is not None and native is not None:
         text_gb = S.DENSE_RAM_GB if fam.get("dense") else \
             (native.stat().st_size / 1e9 if native.exists() else 0.0) + 8
     else:
-        model = next((m for m in sorted(S.MODELS, key=len, reverse=True) if m.lower() in name), None)
-        text_gb = S.text_ram_gb(args, S.ram_gb(), model) if cfg else None
+        fam_entry = S.FAMILIES.get(family) if family else None
+        fam_models = (fam_entry.get("models")
+                      if isinstance(fam_entry, dict) and isinstance(fam_entry.get("models"), dict) else None)
+        cand = list(fam_models) if fam_models else list(S.MODELS)
+        if family == "edge0":
+            cand = list(getattr(S, "EDGE0_MODELS", ()))
+        elif not fam_models:
+            for fd in S.FAMILIES.values():
+                if isinstance(fd.get("models"), dict):
+                    cand.extend(fd["models"].keys())
+        model = next((m for m in sorted(set(cand), key=len, reverse=True) if m.lower() in name), None)
+        text_gb = S.text_ram_gb(args, S.ram_gb(), model, family=family or None) if cfg else None
     got = S.setup_images(ns, gpu, Path(a.models_dir), eng, text_gb, native)
     if got is None:
         return 1

@@ -5719,15 +5719,40 @@ def gpu_table(found) -> None:
         say(f"    GPU {g['index']}: {g['name']}, {mem} - " + ("can be used" if p is None else p))
 
 
+def gpu_selection_mode(a) -> str:
+    """Return the persisted config gpu_selection mode: 'auto', 'explicit', or 'unset'."""
+    raw = str(getattr(a, "gpus", "") or "").strip().lower()
+    if raw == "auto":
+        return "auto"
+    if raw or getattr(a, "gpu", None) is not None:
+        return "explicit"
+    return "unset"
+
+
 def parse_gpus(text, found) -> list:
-    """--gpus 0,2: a layer split across these cards (numbered as --check lists them), the first one running the early
-    layers (docs/MULTIGPU.md).  Two or more distinct cards that can be used."""
+    """--gpus auto or --gpus 0,2: auto classifies usable GPUs per §1.1 (all discrete cards when D>=2, single discrete
+    when D=1, iGPU when D=0); an explicit list takes two or more distinct usable cards (first runs early layers)."""
+    raw = str(text).strip().lower()
+    if raw == "auto":
+        usable = [x for x in found if gpu_problem(x) is None]
+        if not usable:
+            gpu_table(found)
+            fail("none of your GPUs can run XeStrata",
+                 "it needs an Intel GPU on the xe or i915 driver, an RDNA2 or later AMD GPU on amdgpu, or with "
+                 "--license contrib an NVIDIA GPU")
+        disc = sorted([x for x in usable if not x.get("integrated")],
+                      key=lambda x: (-round(x["vram_gb"]), x["index"]))
+        if len(disc) >= 2:
+            return [x["index"] for x in disc]
+        if len(disc) == 1:
+            return [disc[0]["index"]]
+        return [usable[0]["index"]]
     try:
         sel = [int(x) for x in str(text).split(",") if x.strip() != ""]
     except ValueError:
         sel = []
     if len(sel) < 2 or len(set(sel)) != len(sel):
-        fail(f"--gpus {text}: two or more different GPU numbers, as --check lists them, e.g. --gpus 0,1",
+        fail(f"--gpus {text}: auto, or two or more different GPU numbers as --check lists them, e.g. --gpus 0,1",
              "use --gpu N for one card")
     check_gpus(sel, found)
     return sel
@@ -5750,20 +5775,25 @@ def check_gpus(sel, found, what="") -> None:
 
 
 def choose_gpus(a, found) -> list:
-    """Which cards this install uses: --gpus (a layer split, the first card first), else --gpu, else the supported
-    card with the most VRAM.  Returns their numbers."""
+    """Which cards this install uses: --gpus (auto or explicit list), else --gpu, else the supported card with the
+    most VRAM.  XESTRATA_LAYER_SPLIT=off overrides multi-GPU selection down to the primary card after syntax check."""
     if a.gpus:
-        return parse_gpus(a.gpus, found)
-    if a.gpu is not None:
+        sel = parse_gpus(a.gpus, found)
+    elif a.gpu is not None:
         check_gpus([a.gpu], found)
-        return [a.gpu]
-    single = sorted([g for g in found if gpu_problem(g) is None], key=lambda x: (-round(x["vram_gb"]), x["index"]))
-    if not single:
-        gpu_table(found)
-        fail("none of your GPUs can run XeStrata",
-             "it needs an Intel GPU on the xe or i915 driver, an RDNA2 or later AMD GPU on amdgpu, or with --license "
-             "contrib an NVIDIA GPU")
-    return [single[0]["index"]]
+        sel = [a.gpu]
+    else:
+        single = sorted([g for g in found if gpu_problem(g) is None], key=lambda x: (-round(x["vram_gb"]), x["index"]))
+        if not single:
+            gpu_table(found)
+            fail("none of your GPUs can run XeStrata",
+                 "it needs an Intel GPU on the xe or i915 driver, an RDNA2 or later AMD GPU on amdgpu, or with "
+                 "--license contrib an NVIDIA GPU")
+        sel = [single[0]["index"]]
+    if len(sel) > 1 and envvars.get("LAYER_SPLIT") == "off":
+        ok("XESTRATA_LAYER_SPLIT=off: using the primary GPU alone (multi-GPU split/helper suppressed)")
+        return [sel[0]]
+    return sel
 
 
 def gpu_info(pick=None):
@@ -7048,6 +7078,298 @@ def experts_gb(path) -> float:
         return 0.0
 
 
+def _align256(n: int) -> int:
+    return (int(n) + 255) & ~255
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> int:
+    """Total non-overlapping byte length of `[start, end)` intervals."""
+    if not spans:
+        return 0
+    ordered = sorted((max(0, s), max(0, e)) for s, e in spans if e > s)
+    if not ordered:
+        return 0
+    total = 0
+    cur_s, cur_e = ordered[0]
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    return total + (cur_e - cur_s)
+
+
+def _known_sha256(path: Path) -> str | None:
+    name = path.name
+    if name in QWEN4_35B_MIX2_SHARDS:
+        return str(QWEN4_35B_MIX2_SHARDS[name][1])
+    for entries in REPO_PINS.values():
+        if name in entries:
+            return str(entries[name][1])
+    for files in EDGE0_FILES.values():
+        for rel, (_, sha) in files.items():
+            if Path(rel).name == name:
+                return str(sha)
+    return None
+
+
+def _inspect_rad_mix_schema2(path: Path) -> dict[str, Any] | None:
+    """Inspect a verified RAD v2 or MIX v1/v2 container header into integer-byte `size_schema: 2` static fields."""
+    try:
+        st_size = path.stat().st_size
+        if st_size < 248:
+            return None
+        with open(path, "rb") as f:
+            hdr = f.read(248)
+            magic, ver, file_bytes = struct.unpack_from("<IIQ", hdr, 0)
+            if magic == 0x3158494D and ver in (1, 2):
+                art_ver = f"mix-v{ver}"
+            elif magic == 0x31444152 and ver == 2:
+                art_ver = "rad-v2"
+            else:
+                return None
+            if file_bytes != st_size:
+                return None
+            # RadFileHeader fields after 5 RadStrOff (offset 56): 8 pairs of (off, count/bytes)
+            (str_off, str_bytes, _meta_off, _meta_count, dir_off, dir_count, plane_off, plane_count,
+             _enc_off, _enc_count, _vocab_off, _vocab_bytes, _prof_off, _prof_count,
+             _data_off, _data_bytes) = struct.unpack_from("<16Q", hdr, 56)
+            if dir_off + dir_count * 136 > st_size or plane_off + plane_count * 16 > st_size or \
+                    str_off + str_bytes > st_size:
+                return None
+            f.seek(str_off)
+            str_blob = f.read(str_bytes)
+            f.seek(dir_off)
+            dir_blob = f.read(dir_count * 136)
+            f.seek(plane_off)
+            plane_blob = f.read(plane_count * 16)
+    except (OSError, struct.error):
+        return None
+
+    def read_cstr(off: int) -> str:
+        if off >= len(str_blob):
+            return ""
+        end = str_blob.find(b"\x00", off)
+        return str_blob[off:(end if end >= 0 else len(str_blob))].decode("utf-8", "replace")
+
+    spans: list[tuple[int, int]] = []
+    gpu_dense = 0
+    gpu_experts = 0
+    host_embed = 0
+    gpu_mtp_embed = 0
+    layer_dense: dict[int, int] = {}
+    layer_experts: dict[int, int] = {}
+    for idx in range(dir_count):
+        base = idx * 136
+        name_off = struct.unpack_from("<Q", dir_blob, base)[0]
+        layer, expert, _slot, n_planes = struct.unpack_from("<iiiI", dir_blob, base + 80)
+        plane_first, e_off, e_bytes = struct.unpack_from("<QQQ", dir_blob, base + 96)
+        name = read_cstr(name_off)
+        aligned_b = 0
+        if n_planes > 0 and plane_first + n_planes <= plane_count:
+            for pi in range(plane_first, plane_first + n_planes):
+                poff, pbytes = struct.unpack_from("<QQ", plane_blob, pi * 16)
+                if poff + pbytes > st_size:
+                    return None
+                spans.append((poff, poff + pbytes))
+                aligned_b += _align256(pbytes)
+        else:
+            if e_off + e_bytes > st_size:
+                return None
+            spans.append((e_off, e_off + e_bytes))
+            aligned_b = _align256(e_bytes)
+        if name.endswith("embed_tokens.weight") or name == "token_embd.weight":
+            host_embed += e_bytes
+            gpu_mtp_embed += aligned_b
+        elif expert >= 0:
+            gpu_experts += aligned_b
+            if layer >= 0:
+                layer_experts[layer] = layer_experts.get(layer, 0) + aligned_b
+        else:
+            gpu_dense += aligned_b
+            if layer >= 0:
+                layer_dense[layer] = layer_dense.get(layer, 0) + aligned_b
+    payload = _merge_spans(spans)
+    if payload > st_size:
+        return None
+    n_layers = max(list(layer_dense) + list(layer_experts) + [-1]) + 1
+    out: dict[str, Any] = {
+        "size_schema": 2,
+        "size_source": "inspected",
+        "artifact_version": art_ver,
+        "container_bytes": int(st_size),
+        "file_payload_bytes": int(payload),
+        "file_overhead_bytes": int(st_size - payload),
+        "gpu_dense_bytes": int(gpu_dense),
+        "gpu_mtp_embed_bytes": int(gpu_mtp_embed),
+        "gpu_experts_bytes": int(gpu_experts),
+        "gpu_body_bytes": int(gpu_dense + gpu_experts),
+        "gpu_model_fixed_bytes": 512 << 20,
+        "kv_layout": {"attn_layers": 12, "cell_bytes": dict(autotune.KV_CELL_BYTES),
+                      "recurrent_state_bytes": int(autotune.SLOT_STATE_GB * (1 << 30))},
+        "host_ple_bytes": 0,
+        "host_embed_bytes": int(host_embed),
+    }
+    if n_layers > 0:
+        out["gpu_layer_dense_bytes"] = [int(layer_dense.get(li, 0)) for li in range(n_layers)]
+        out["gpu_layer_experts_bytes"] = [int(layer_experts.get(li, 0)) for li in range(n_layers)]
+    return out
+
+
+def _inspect_gguf_schema2(shards: list[Path]) -> dict[str, Any] | None:
+    """Inspect verified GGUF v2/v3 shard headers into integer-byte `size_schema: 2` static fields."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    from gguf_reader import GGUFFile
+    container_bytes = 0
+    payload_bytes = 0
+    gpu_dense = 0
+    gpu_experts = 0
+    host_embed = 0
+    gpu_mtp_embed = 0
+    layer_dense: dict[int, int] = {}
+    layer_experts: dict[int, int] = {}
+    ver_seen: int | None = None
+    first_meta: dict[str, Any] = {}
+    for s in shards:
+        try:
+            st_size = s.stat().st_size
+            gf = GGUFFile(s)
+        except (OSError, ValueError, struct.error):
+            return None
+        ver = int(getattr(gf, "version", 0) or 0)
+        if ver not in (2, 3):
+            return None
+        ver_seen = ver_seen or ver
+        if not first_meta:
+            first_meta = dict(getattr(gf, "metadata", {}) or {})
+        container_bytes += st_size
+        data_off = int(getattr(gf, "data_offset", 0) or 0)
+        spans: list[tuple[int, int]] = []
+        for t in gf.tensors:
+            tb = int(t.expected_bytes() or 0)
+            off = data_off + int(getattr(t, "offset", 0) or 0)
+            if tb > 0 and off + tb <= st_size:
+                spans.append((off, off + tb))
+            aligned_b = _align256(tb)
+            name = t.name
+            if name in ("token_embd.weight", "model.embed_tokens.weight"):
+                host_embed += tb
+                gpu_mtp_embed += aligned_b
+            elif re.match(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.", name):
+                lnum = int(name.split(".")[1])
+                gpu_experts += aligned_b
+                layer_experts[lnum] = layer_experts.get(lnum, 0) + aligned_b
+            else:
+                gpu_dense += aligned_b
+                m = re.match(r"blk\.(\d+)\.", name)
+                if m:
+                    lnum = int(m.group(1))
+                    layer_dense[lnum] = layer_dense.get(lnum, 0) + aligned_b
+        payload_bytes += _merge_spans(spans)
+    if payload_bytes > container_bytes or ver_seen is None:
+        return None
+    arch = str(first_meta.get("general.architecture") or "")
+    blk = first_meta.get(f"{arch}.block_count", 0) if arch else 0
+    n_blk = int(blk) if isinstance(blk, (int, float)) else 0
+    interval = first_meta.get(f"{arch}.full_attention_interval", 4) if arch else 4
+    n_int = max(1, int(interval)) if isinstance(interval, (int, float)) and interval > 0 else 4
+    attn_layers = max(1, n_blk // n_int) if n_blk > 0 else 12
+    n_kv = first_meta.get(f"{arch}.attention.head_count_kv", 0) if arch else 0
+    k_dim = first_meta.get(f"{arch}.attention.key_length", 0) if arch else 0
+    if isinstance(n_kv, list):
+        n_kv = max(n_kv) if n_kv else 0
+    if isinstance(k_dim, list):
+        k_dim = max(k_dim) if k_dim else 0
+    if isinstance(n_kv, (int, float)) and isinstance(k_dim, (int, float)) and n_kv > 0 and k_dim > 0:
+        fp16_cell = int(2 * int(n_kv) * int(k_dim) * 2)
+        cell_bytes = {"fp16": fp16_cell, "int8": fp16_cell // 2, "i6r": (fp16_cell * 3) // 8,
+                      "q4_0": fp16_cell // 4, "i4r": fp16_cell // 4, "k8v4": (fp16_cell * 3) // 8}
+    else:
+        cell_bytes = dict(autotune.KV_CELL_BYTES)
+    n_layers = max(list(layer_dense) + list(layer_experts) + [n_blk - 1, -1]) + 1
+    out: dict[str, Any] = {
+        "size_schema": 2,
+        "size_source": "inspected",
+        "artifact_version": f"gguf-v{ver_seen}",
+        "container_bytes": int(container_bytes),
+        "file_payload_bytes": int(payload_bytes),
+        "file_overhead_bytes": int(container_bytes - payload_bytes),
+        "gpu_dense_bytes": int(gpu_dense),
+        "gpu_mtp_embed_bytes": int(gpu_mtp_embed),
+        "gpu_experts_bytes": int(gpu_experts),
+        "gpu_body_bytes": int(gpu_dense + gpu_experts),
+        "gpu_model_fixed_bytes": 512 << 20,
+        "kv_layout": {"attn_layers": int(attn_layers), "cell_bytes": cell_bytes,
+                      "recurrent_state_bytes": int(autotune.SLOT_STATE_GB * (1 << 30))},
+        "host_ple_bytes": 0,
+        "host_embed_bytes": int(host_embed),
+    }
+    if n_layers > 0:
+        out["gpu_layer_dense_bytes"] = [int(layer_dense.get(li, 0)) for li in range(n_layers)]
+        out["gpu_layer_experts_bytes"] = [int(layer_experts.get(li, 0)) for li in range(n_layers)]
+    return out
+
+
+def build_size_schema2(args: list, family: str | None = None, model: str | None = None) -> dict[str, Any]:
+    """Compute exact integer-byte `size_schema: 2` static fields from verified model files referenced by `args`.
+    Returns `{}` when files are missing or the container format/version is unknown (never guesses from rounded GB)."""
+    native_p = flag_value(args, "--native") or flag_value(args, "--mix")
+    ple_p = flag_value(args, "--ple-gguf")
+    pack_p = flag_value(args, "--pack")
+    shas: dict[str, str] = {}
+    out: dict[str, Any] | None = None
+
+    if native_p:
+        p = Path(native_p)
+        if p.is_file():
+            if p.suffix.lower() in (".mix", ".rad"):
+                out = _inspect_rad_mix_schema2(p)
+                if out is not None:
+                    h = _known_sha256(p)
+                    if h:
+                        shas[p.name] = h
+            else:
+                shards = autotune.shard_paths(p)
+                if shards and all(s.is_file() for s in shards):
+                    out = _inspect_gguf_schema2(shards)
+                    if out is not None:
+                        for s in shards:
+                            h = _known_sha256(s)
+                            if h:
+                                shas[s.name] = h
+    elif pack_p and Path(pack_p).is_dir():
+        # Pack-only layout (e.g. Edge0 pack): inspect exact verified files without mixing host PLE.
+        root = Path(pack_p)
+        exp_f = root / "experts.bin"
+        dense_f = Path(flag_value(args, "--native-dense-gguf") or (root / "native_dense.gguf"))
+        if exp_f.is_file() and dense_f.is_file():
+            g = _inspect_gguf_schema2([dense_f])
+            if g is not None:
+                exp_b = exp_f.stat().st_size
+                g["artifact_version"] = "edge0-pack"
+                g["container_bytes"] += int(exp_b)
+                g["file_payload_bytes"] += int(exp_b)
+                g["gpu_experts_bytes"] += int(_align256(exp_b))
+                g["gpu_body_bytes"] = int(g["gpu_dense_bytes"] + g["gpu_experts_bytes"])
+                out = g
+                for fpath in (dense_f, exp_f):
+                    h = _known_sha256(fpath)
+                    if h:
+                        shas[fpath.name] = h
+    if out is None:
+        return {}
+    if ple_p and Path(ple_p).is_file():
+        ple_path = Path(ple_p)
+        out["host_ple_bytes"] = int(ple_path.stat().st_size)
+        h = _known_sha256(ple_path)
+        if h:
+            shas[ple_path.name] = h
+    out["sha256"] = shas
+    return out if autotune.validate_size_schema2(out) is not None else {}
+
+
 def custom_info(shards: list, mid: str) -> dict:
     """What setup needs of a model in the user's own files, from their headers (nothing is read past them): the
     architecture, the files (size and time, to tell a changed file), the sizes setup's tables give its own models
@@ -8088,17 +8410,35 @@ def remove_old_image_engine() -> None:
             ok(f"removed {rel}/: the earlier image generator (sd-cli), which XeStrata's own image engine replaced")
 
 
-def text_ram_gb(args: list, ram: float, model: str | None = None) -> float:
+def text_ram_gb(args: list, ram: float, model: str | None = None, family: str | None = None) -> float:
     """The RAM (GB) the text model's run config keeps for itself, the OS's room included: its RAM budget and the
     OS's room (--resident-budget-gib), all of it when its experts are read through the file cache (--mmap-experts),
-    else the size's RAM (MODELS' "ram_gb") and a KV cache streamed into RAM (--kv-resident)."""
+    else the size's RAM (catalog "ram_gb" across MODELS, FAMILIES[f]["models"], and EDGE0_MODELS) and a KV cache
+    streamed into RAM (--kv-resident)."""
     def val(flag):
         return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
     if "--mmap-experts" in args:
         return ram
     if val("--resident-budget-gib") is not None:
         return float(val("--resident-budget-gib")) + UNSLOTH_RAM_LEFT_GB
-    gb = float(MODELS[model].get("ram_gb", ram)) if model in MODELS else ram
+    spec: dict[str, Any] | None = None
+    if model:
+        if family and family in FAMILIES and isinstance(FAMILIES[family].get("models"), dict) and \
+                model in FAMILIES[family]["models"]:
+            spec = FAMILIES[family]["models"][model]
+        elif family == "edge0" and model in EDGE0_MODELS:
+            spec = EDGE0_MODELS[model]
+        elif model in MODELS:
+            spec = MODELS[model]
+        elif model in EDGE0_MODELS:
+            spec = EDGE0_MODELS[model]
+        else:
+            for fd in FAMILIES.values():
+                fmodels = fd.get("models")
+                if isinstance(fmodels, dict) and model in fmodels:
+                    spec = fmodels[model]
+                    break
+    gb = float(spec.get("ram_gb", ram)) if spec is not None else ram
     if "--kv-resident" in args and (mc := val("--max-context")) and mc != "auto":
         gb += kv_streaming_ram_gb(int(mc), val("--kv") or "int8")
     return gb
@@ -8574,6 +8914,8 @@ def image_gpu(a, cfg: dict) -> str | None:
     text card (one GPU)."""
     want = getattr(a, "image_gpu", None) or "auto"
     if want == "same":
+        return None
+    if want == "auto" and envvars.get("LAYER_SPLIT") == "off":
         return None
     usable = [x for x in gpus() if gpu_problem(x) is None]
     if want != "auto":
@@ -10896,7 +11238,7 @@ def run_gui(args: list) -> int:
 
 
 def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_browser=True, yes=False,
-          layer_split=None, keep=None) -> int:
+          layer_split=None, keep=None, gpu_selection: str | None = None) -> int:
     """keep: settings given on this start that the model keeps from now on (--host, --api-key, --draft-vocab,
     --vram-reserve-mib, --ple-io, --route-tail-skip)."""
     cfg = repoint_engine(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
@@ -10971,15 +11313,45 @@ def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_
     found = gpus()
     env = None
     usable = [x for x in found if gpu_problem(x) is None]
-    if isinstance(gpu, list) and len(gpu) > 1:        # --gpus: a layer split, saved for this model
+    layer_split_off = envvars.get("LAYER_SPLIT") == "off"
+    if gpu_selection == "auto":
+        sel_auto = gpu if isinstance(gpu, list) else parse_gpus("auto", found)
+        check_gpus(sel_auto, found)
+        cards = [next(x for x in found if x["index"] == i) for i in sel_auto]
+        if layer_split_off:
+            env = dict(os.environ, XESTRATA_GPU_PCI=cards[0]["pci"])
+            envvars.put(env, "LAYER_SPLIT", "off")
+            ok("GPU: " + gpu_name(cards[0]) + " (XESTRATA_LAYER_SPLIT=off)")
+        elif len(cards) > 1:
+            cfg["gpu_selection"] = "auto"
+            cfg["gpu_pci"], cfg["split_pci"] = cards[0]["pci"], [x["pci"] for x in cards[1:]]
+            if layer_split:
+                cfg["layer_split"] = str(layer_split)
+            write_config(cfg_path, cfg)
+            ok("saved for this model: auto GPUs " + " + ".join(gpu_name(x) for x in cards) +
+               f" ({cfg.get('layer_split') or 'auto'})")
+        else:
+            cfg["gpu_selection"] = "auto"
+            cfg["gpu_pci"] = cards[0]["pci"]
+            cfg.pop("split_pci", None)
+            cfg.pop("layer_split", None)
+            write_config(cfg_path, cfg)
+            ok("saved for this model: auto GPU " + gpu_name(cards[0]))
+    elif isinstance(gpu, list) and len(gpu) > 1:        # --gpus: a layer split, saved for this model
         check_gpus(gpu, found)
         cards = [next(x for x in found if x["index"] == i) for i in gpu]
-        cfg["gpu_pci"], cfg["split_pci"] = cards[0]["pci"], [x["pci"] for x in cards[1:]]
-        if layer_split:
-            cfg["layer_split"] = str(layer_split)
-        write_config(cfg_path, cfg)
-        ok("saved for this model: the layers split across " + " + ".join(gpu_name(x) for x in cards) +
-           f" ({cfg.get('layer_split') or 'auto'})")
+        if layer_split_off:
+            env = dict(os.environ, XESTRATA_GPU_PCI=cards[0]["pci"])
+            envvars.put(env, "LAYER_SPLIT", "off")
+            ok("GPU: " + gpu_name(cards[0]) + " (XESTRATA_LAYER_SPLIT=off)")
+        else:
+            cfg["gpu_selection"] = "explicit"
+            cfg["gpu_pci"], cfg["split_pci"] = cards[0]["pci"], [x["pci"] for x in cards[1:]]
+            if layer_split:
+                cfg["layer_split"] = str(layer_split)
+            write_config(cfg_path, cfg)
+            ok("saved for this model: the layers split across " + " + ".join(gpu_name(x) for x in cards) +
+               f" ({cfg.get('layer_split') or 'auto'})")
     elif gpu is not None:                              # --gpu N: this start only, by the card's PCI address
         check_gpus(gpu if isinstance(gpu, list) else [gpu], found)
         g = next(x for x in found if x["index"] == (gpu[0] if isinstance(gpu, list) else gpu))
@@ -11289,8 +11661,19 @@ def parallel_note(asked: int | None, vram_gb: float, arena_gb: float, ctx: int, 
 # user's - a "sampling" or "mcp_servers" block, "cors_origins", "open_browser" - and is kept when setup runs again, as
 # are "host" and "api_key" when this run does not give them
 SETUP_KEYS = frozenset({"exe", "args", "cwd", "tokenizer", "model_name", "family", "log", "lib_dirs", "port",
-                        "gpu_pci", "draft_vocab", "ple_io", "vision", "custom"})
-SPLIT_KEYS = frozenset({"split_pci", "layer_split"})
+                        "gpu_pci", "gpu_selection", "draft_vocab", "ple_io", "vision", "custom",
+                        "model_gb", "experts_gb", *autotune.SIZE_SCHEMA_KEYS})
+SPLIT_KEYS = frozenset({"split_pci", "layer_split", "tp", "pipeline_windows", "orchestration"})
+
+
+def apply_multi_gpu_opts(a, cfg: dict) -> None:
+    """Persist explicit --tp, --pipeline-windows, and --orchestration choices into a run config."""
+    for attr, key in (("tp", "tp"), ("pipeline_windows", "pipeline_windows"), ("orchestration", "orchestration")):
+        val = getattr(a, attr, None)
+        if val is not None and str(val).strip() != "":
+            cfg[key] = str(val).strip().lower()
+
+
 SETUP_VISION = frozenset({"exe", "mmproj", "model", "gpu", "gpu_pci", "mode", "max_tokens", "min_tokens", "detail",
                           "threads", "onednn", "fallback"})
 
@@ -12163,6 +12546,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     cfg["model_gb"] = round(d["size"] / 1e9, 1)
     if fam.get("profile"):
         cfg["experts_gb"] = experts_gb(gguf)
+    cfg["gpu_selection"] = gpu_selection_mode(a)
+    cfg.update(build_size_schema2(args, family, model))
     if gpu_chosen or sum(1 for x in found if gpu_problem(x) is None) > 1:
         cfg["gpu_pci"] = gpu["pci"]                    # the engine takes its GPU by PCI address (XESTRATA_GPU_PCI)
     if len(sel) > 1:                                   # --gpus: the layer split's other cards, as Qwen3.8-Flash-Next's
@@ -12170,6 +12555,7 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         cfg["split_pci"] = [gpu_info(i)["pci"] for i in sel[1:]]
         if a.layer_split:
             cfg["layer_split"] = str(a.layer_split)
+    apply_multi_gpu_opts(a, cfg)
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -12589,10 +12975,10 @@ OPTIONS = [
             "the GPU, numbered in PCI order as --check lists them (default: the one with the most VRAM); the engine "
             "takes it by PCI address",
             place="start", choices=[["", "As set up (the one with the most VRAM the first time)"]], default="",
-            gpu_choices="index", when=["multi_gpu"]),
+            gpu_choices="index", when=["multi_gpu", "gpus="]),
     _option("gpus", "Split the model's layers over these GPUs (two or more; the first runs the early layers)",
-            "a layer split across these GPUs, e.g. 0,1 (numbered as --check lists them; the first runs the early "
-            "layers; docs/MULTIGPU.md); saved for the model",
+            "a layer split across these GPUs, e.g. auto or 0,1 (numbered as --check lists them; the first runs the "
+            "early layers; docs/MULTIGPU.md); saved for the model",
             kind="gpus", place="start", when=["multi_gpu"]),
     _option("layer-split", "With a split: the first layer of each later GPU's share (e.g. 36, or 16,32 for three "
             "GPUs)",
@@ -12600,6 +12986,29 @@ OPTIONS = [
             "per GPU after the first - not layers per card; or auto (the default: measured on this PC)",
             kind="text", place="start", pattern=r"auto|[1-9][0-9]*(,[1-9][0-9]*)*", when=["multi_gpu", "gpus!="],
             hint="auto (measured on this PC)", takes="auto or rising layer numbers, e.g. 36 or 16,32"),
+    _option("tp", "Tensor parallelism across homogeneous P2P GPUs",
+            "tensor parallelism degree: auto (only on homogeneous same-backend P2P discrete GPUs), off, 2, or 4 "
+            "(docs/MULTIGPU.md)",
+            place="start",
+            choices=[["", "As set up (auto: homogeneous P2P GPUs only)"],
+                     ["auto", "Auto (homogeneous P2P GPUs only)"],
+                     ["off", "Off"], ["2", "2 GPUs (TP=2)"], ["4", "4 GPUs (TP=4)"]],
+            default="", when=["multi_gpu"]),
+    _option("pipeline-windows", "Overlapped verify windows on a layer split",
+            "overlapped speculative verify windows across layer-split stages: auto (default), 0 (off), 1, or 2 "
+            "(docs/MULTIGPU.md)",
+            place="start",
+            choices=[["", "As set up (auto)"], ["auto", "Auto"], ["0", "Off (0)"],
+                     ["1", "1 window"], ["2", "2 overlapped windows"]],
+            default="", when=["multi_gpu"]),
+    _option("orchestration", "Multi-GPU auto-orchestration policy",
+            "server multi-GPU auto-orchestration policy: auto (default), latency, throughput, or off "
+            "(docs/MULTIGPU.md)",
+            place="start",
+            choices=[["", "As set up (auto)"], ["auto", "Auto (recommended)"],
+                     ["latency", "Latency-first"], ["throughput", "Throughput-first (elastic pool)"],
+                     ["off", "Off (single GPU only)"]],
+            default="", when=["multi_gpu"]),
     _option("port", "Port", "the server's port (default: the one the install was set up with, 8095 for a new one)",
             kind="int", place="start", min=1, max=65535, hint="as set up (8095 for a new model)",
             takes="a port number, 1 to 65535"),
@@ -13151,8 +13560,16 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
     # R7 KL against off on B70 at 12 GiB: XS 0.008904, S 0.010352, M 0.011171; above the 0.0058 reference.
     # Leave Sync off unless the user passes --route-tail-skip, without changing other models' engine defaults.
     cfg["route_tail_skip_default"] = 0
+    cfg["gpu_selection"] = gpu_selection_mode(a)
+    cfg.update(build_size_schema2(args, family, model))
     if gpu_chosen or sum(1 for x in found if gpu_problem(x) is None) > 1:
         cfg["gpu_pci"] = gpu["pci"]
+    if len(sel) > 1:
+        cfg["gpu_pci"] = gpu["pci"]
+        cfg["split_pci"] = [gpu_info(i)["pci"] for i in sel[1:]]
+        if a.layer_split:
+            cfg["layer_split"] = str(a.layer_split)
+    apply_multi_gpu_opts(a, cfg)
     replicas_config(a, cfg)
     if a.host:
         cfg["host"] = a.host
@@ -13318,9 +13735,17 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
                            "tokenizer": str(pack / "tokenizer"), "model_name": tag, "family": family,
                            "log": str(STATE / f"xestrata-{tag}.log"), "lib_dirs": lib_dirs, "port": port,
                            "env": env, "model_gb": d["download_gb"],
-                           "experts_gb": files["experts.bin"][0] / 1e9}
+                           "experts_gb": files["experts.bin"][0] / 1e9,
+                           "gpu_selection": gpu_selection_mode(a)}
+    cfg.update(build_size_schema2(args, family, model))
     if gpu_chosen or sum(1 for x in found if gpu_problem(x) is None) > 1:
         cfg["gpu_pci"] = gpu["pci"]
+    if len(sel) > 1:
+        cfg["gpu_pci"] = gpu["pci"]
+        cfg["split_pci"] = [gpu_info(i)["pci"] for i in sel[1:]]
+        if a.layer_split:
+            cfg["layer_split"] = str(a.layer_split)
+    apply_multi_gpu_opts(a, cfg)
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -13608,9 +14033,11 @@ def main() -> int:
         ap.error("--bench-temperature takes 0 to 2 in steps of 0.1, e.g. --bench-temperature 1.0")
     if a.bench_rounds < 1:
         ap.error("--bench-rounds takes a number of rounds, 1 or more, e.g. --bench-rounds 3")
+    if a.gpu is not None and a.gpus:
+        ap.error("--gpu and --gpus cannot be used together")
     if a.gpu is not None:                              # --gpu 0,2 means --gpus 0,2 (a user tried it: issue report)
         if "," in a.gpu:
-            a.gpus, a.gpu = a.gpus or a.gpu, None
+            a.gpus, a.gpu = a.gpu, None
         elif a.gpu.strip().isdigit():
             a.gpu = int(a.gpu)
         else:
@@ -13705,7 +14132,8 @@ def main() -> int:
     # starting an installed model: --gpus 0,2 (or all) saves those cards for it and starts on them (it used to start
     # on the first one alone unless given with --setup), --gpu N runs this start on one card; neither: the saved
     # choice, and asked once when the PC has cards that could share the model
-    run_gpu = (parse_gpus(a.gpus, gpus()) if a.gpus else None) or a.gpu
+    run_gpu_sel = gpu_selection_mode(a)
+    run_gpu = parse_gpus(a.gpus, gpus()) if a.gpus else a.gpu
     port = a.port or 8095                              # a new install's port (issue #32: --port for an existing one)
     if a.bench_original_compat is not None:
         # upstream's benchmark mode (dfaebd9d), as it is: the newest installed model (--model and --family pick
@@ -13764,7 +14192,9 @@ def main() -> int:
             return start(run_cfg, a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
                          keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
                                "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser, "ple_io": a.ple_io,
-                               "route_tail_skip": a.route_tail_skip})
+                               "route_tail_skip": a.route_tail_skip, "tp": a.tp or None,
+                               "pipeline_windows": a.pipeline_windows or None,
+                               "orchestration": a.orchestration or None}, gpu_selection=run_gpu_sel)
         update_installed_engine()
         pick_cfg = have[0]
         if len(have) > 1:
@@ -13779,14 +14209,20 @@ def main() -> int:
         return 0 if a.no_start else start(pick_cfg, a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
                                           keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
                                                 "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser,
-                                                "ple_io": a.ple_io, "route_tail_skip": a.route_tail_skip})
+                                                "ple_io": a.ple_io, "route_tail_skip": a.route_tail_skip,
+                                                "tp": a.tp or None,
+                                                "pipeline_windows": a.pipeline_windows or None,
+                                                "orchestration": a.orchestration or None},
+                                          gpu_selection=run_gpu_sel)
     if have and not (a.setup or a.model or a.family or a.check or a.no_start):
         update_installed_engine()
         if len(have) == 1:
             return start(have[0], a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
                          keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
                                "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser, "ple_io": a.ple_io,
-                               "route_tail_skip": a.route_tail_skip})
+                               "route_tail_skip": a.route_tail_skip, "tp": a.tp or None,
+                               "pipeline_windows": a.pipeline_windows or None,
+                               "orchestration": a.orchestration or None}, gpu_selection=run_gpu_sel)
         say()
         for i, c in enumerate(have, 1):
             say(f"  {i}) {json.loads(c.read_text(encoding='utf-8-sig')).get('model_name', c.stem)}")
@@ -13796,7 +14232,9 @@ def main() -> int:
             return start(have[pick - 1], a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
                          keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
                                "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser, "ple_io": a.ple_io,
-                               "route_tail_skip": a.route_tail_skip})
+                               "route_tail_skip": a.route_tail_skip, "tp": a.tp or None,
+                               "pipeline_windows": a.pipeline_windows or None,
+                               "orchestration": a.orchestration or None}, gpu_selection=run_gpu_sel)
 
     # ---- 1. the PC
     step(1, "checking your PC")
@@ -14644,11 +15082,14 @@ def main() -> int:
     # experts the cache holds
     cfg["model_gb"] = mspec["download_gb"]
     cfg["experts_gb"] = mspec["arena_gb"]
+    cfg["gpu_selection"] = gpu_selection_mode(a)
+    cfg.update(build_size_schema2(args, family, model))
     if len(sel) > 1:                                   # --gpus: the layer split's other cards (docs/MULTIGPU.md)
         cfg["gpu_pci"] = gpu["pci"]
         cfg["split_pci"] = [gpu_info(i)["pci"] for i in sel[1:]]
         if a.layer_split:
             cfg["layer_split"] = str(a.layer_split)
+    apply_multi_gpu_opts(a, cfg)
     replicas_config(a, cfg)
     if draft_vocab:
         cfg["draft_vocab"] = draft_vocab
@@ -14688,12 +15129,13 @@ def main() -> int:
         if a.vision_detail:
             warn("--vision-detail: images are off for this model, so it is not used")
     if a.images:                                       # only when given: else an earlier "images" is carried over
-        got = setup_images(a, gpu, Path(a.models_dir), Path(cfg["exe"]).parent, text_ram_gb(cfg["args"], ram, model))
+        got = setup_images(a, gpu, Path(a.models_dir), Path(cfg["exe"]).parent,
+                           text_ram_gb(cfg["args"], ram, model, family=family))
         cfg["images"], cfg["image_models"] = got if got is not None else (None, None)
         place_images(a, cfg)
         if not cfg["image_models"]:
             cfg["image_models"] = None
-    setup_translate(a, cfg, CONF / f"xestrata-{tag.lower()}.json", text_ram_gb(cfg["args"], ram, model))
+    setup_translate(a, cfg, CONF / f"xestrata-{tag.lower()}.json", text_ram_gb(cfg["args"], ram, model, family=family))
     return finish_setup(a, cfg, tag, port, adopted, vision != "none")
 
 

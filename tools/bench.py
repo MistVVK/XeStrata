@@ -605,8 +605,9 @@ def run(cfg_path: Path, data: Path, gpus: list[dict], verbose: bool = False, ori
     instead of the config's, the first one first (setup's --gpu / --gpus for this bench only; #49)."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     if cards:
-        cfg = {k: v for k, v in cfg.items() if k not in ("gpu", "split_pci")}
+        cfg = {k: v for k, v in cfg.items() if k not in ("gpu", "split_pci", "gpu_selection")}
         cfg["gpu_pci"] = cards[0]
+        cfg["gpu_selection"] = "explicit"
         if len(cards) > 1:
             cfg["split_pci"] = cards[1:]
     busy = busy_engines()

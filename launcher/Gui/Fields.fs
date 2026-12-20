@@ -69,7 +69,24 @@ type Field(o: OptionSpec, page: Page) =
     let pathRow = row 8.0 [ pathOfChoice; browseButton pathOfChoice ]
     let textBox = box' ()
     let check = CheckBox(Content = Views.text (label o), IsChecked = Nullable(defaultChecked o))
-    let gpuBoxes = [| for g in page.Gpus -> CheckBox(Content = Views.text (sprintf "%s (%s)" g.Name (gb g.VramGb))) |]
+    let discreteGpus = page.Gpus |> Array.filter (fun g -> not g.Integrated && isNull g.Problem)
+    let gpusMode = ComboBox(MinWidth = 260.0)
+    let gpusModeItems =
+        [ "", tr "opt.gpus.unset" "Default (single GPU)"
+          "auto", tr "opt.gpus.auto" "Auto (all discrete GPUs)"
+          "explicit", tr "opt.gpus.explicit" "Choose GPUs (first checked = Stage 1)" ]
+    let mutable pickedOrder: int list = []
+    let gpuBoxes =
+        [| for g in discreteGpus ->
+            let cb = CheckBox(Content = Views.text (sprintf "%s (%s)" g.Name (gb g.VramGb)))
+            cb.IsCheckedChanged.Add(fun _ ->
+                if cb.IsChecked = Nullable true then
+                    if not (List.contains g.Index pickedOrder) then
+                        pickedOrder <- pickedOrder @ [ g.Index ]
+                else
+                    pickedOrder <- pickedOrder |> List.filter ((<>) g.Index))
+            cb |]
+    let gpusPanel = stack 4.0 [ for b in gpuBoxes -> b :> Control ]
     let mutable family: string = null
     /// the choices of the family chosen, and the one offered first
     let setChoices () =
@@ -90,6 +107,11 @@ type Field(o: OptionSpec, page: Page) =
             setChoices ()
             combo.SelectionChanged.Add(fun _ -> pathRow.IsVisible <- not (isNull o.PathChoice) && combo.SelectedIndex >= 0 && fst items[combo.SelectedIndex] = o.PathChoice)
             pathRow.IsVisible <- false
+        if o.Kind = "gpus" then
+            gpusMode.ItemsSource <- [ for _, l in gpusModeItems -> l ]
+            gpusMode.SelectedIndex <- 0
+            gpusPanel.IsVisible <- false
+            gpusMode.SelectionChanged.Add(fun _ -> gpusPanel.IsVisible <- gpusMode.SelectedIndex = 2)
         if o.Kind = "password" && o.Set then textBox.PlaceholderText <- tr "opt.keySet" "set (type to replace)"
         if o.Kind = "password" then textBox.PasswordChar <- '*'
         if o.Kind = "path" || o.Kind = "text" || o.Kind = "int" || o.Kind = "number" then
@@ -101,7 +123,7 @@ type Field(o: OptionSpec, page: Page) =
         match o.Kind with
         | "choice" -> withAbout (field (label o) (stack 4.0 [ combo :> Control; pathRow :> Control ]))
         | "flag" -> withAbout check
-        | "gpus" -> field (label o) (stack 4.0 [ for b in gpuBoxes -> b :> Control ])
+        | "gpus" -> field (label o) (stack 4.0 [ gpusMode :> Control; gpusPanel :> Control ])
         | "path" -> withAbout (field (label o) (row 8.0 [ textBox; browseButton textBox ]))
         | _ -> withAbout (field (label o) textBox)
 
@@ -129,9 +151,19 @@ type Field(o: OptionSpec, page: Page) =
             let on = check.IsChecked = Nullable true
             if isNull o.Values || o.Values.Length < 2 then (if on then "true" else "") else o.Values[if on then 0 else 1]
         | "gpus" ->
-            let picked = [ for i, b in Array.indexed gpuBoxes do if b.IsChecked = Nullable true then string page.Gpus[i].Index ]
-            if picked.Length >= 2 then String.Join(",", picked) else ""
+            match gpusMode.SelectedIndex with
+            | 1 -> "auto"
+            | 2 -> if pickedOrder.Length >= 2 then String.Join(",", pickedOrder |> List.map string) else ""
+            | _ -> ""
         | _ -> trimmed textBox
+
+    /// Value seen by `Shown` conditions (non-empty for `"gpus"` as soon as Auto or Explicit mode is chosen so `--gpu` hides).
+    member this.ConditionValue =
+        if o.Kind = "gpus" && gpusMode.SelectedIndex = 2 then
+            let v = this.Value
+            if v = "" then "explicit" else v
+        else
+            this.Value
 
     /// Whether describe's conditions hold for it now; `valueOf` gives another field's value.
     member _.Shown(valueOf: string -> string) =
@@ -149,6 +181,8 @@ type Field(o: OptionSpec, page: Page) =
         let inRange (x: float) = (not o.Min.HasValue || x >= o.Min.Value) && (not o.Max.HasValue || x <= o.Max.Value)
         match o.Kind with
         | "password" -> Result.Ok []
+        | "gpus" when gpusMode.SelectedIndex = 2 && pickedOrder.Length < 2 ->
+            Error(tr "opt.gpusNeedTwo" "Choose two or more discrete GPUs, or select Default or Auto.")
         | _ when v = "" ->
             if o.Kind = "choice" && not (isNull o.PathChoice) && combo.SelectedIndex >= 0 && fst items[combo.SelectedIndex] = o.PathChoice then
                 Error(takes ())
@@ -177,7 +211,7 @@ let make (options: OptionSpec[]) (place: string) (page: Page) =
 
 /// The fields' controls shown and hidden as their conditions hold now.
 let refresh (fields: Field list) =
-    let valueOf name = fields |> List.tryFind (fun f -> f.Spec.Name = name) |> Option.map (fun f -> f.Value) |> Option.defaultValue ""
+    let valueOf name = fields |> List.tryFind (fun f -> f.Spec.Name = name) |> Option.map (fun f -> f.ConditionValue) |> Option.defaultValue ""
     for f in fields do
         f.FamilyChanged()
     for f in fields do

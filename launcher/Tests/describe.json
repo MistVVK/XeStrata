@@ -3443,7 +3443,8 @@
       "default": "",
       "gpu_choices": "index",
       "when": [
-        "multi_gpu"
+        "multi_gpu",
+        "gpus="
       ]
     },
     {
@@ -3469,6 +3470,102 @@
       "hint": "auto (measured on this PC)",
       "takes": "auto or rising layer numbers, e.g. 36 or 16,32",
       "default": ""
+    },
+    {
+      "name": "tp",
+      "label": "Tensor parallelism across homogeneous P2P GPUs",
+      "kind": "choice",
+      "place": "start",
+      "choices": [
+        [
+          "",
+          "As set up (auto: homogeneous P2P GPUs only)"
+        ],
+        [
+          "auto",
+          "Auto (homogeneous P2P GPUs only)"
+        ],
+        [
+          "off",
+          "Off"
+        ],
+        [
+          "2",
+          "2 GPUs (TP=2)"
+        ],
+        [
+          "4",
+          "4 GPUs (TP=4)"
+        ]
+      ],
+      "default": "",
+      "when": [
+        "multi_gpu"
+      ]
+    },
+    {
+      "name": "pipeline-windows",
+      "label": "Overlapped verify windows on a layer split",
+      "kind": "choice",
+      "place": "start",
+      "choices": [
+        [
+          "",
+          "As set up (auto)"
+        ],
+        [
+          "auto",
+          "Auto"
+        ],
+        [
+          "0",
+          "Off (0)"
+        ],
+        [
+          "1",
+          "1 window"
+        ],
+        [
+          "2",
+          "2 overlapped windows"
+        ]
+      ],
+      "default": "",
+      "when": [
+        "multi_gpu"
+      ]
+    },
+    {
+      "name": "orchestration",
+      "label": "Multi-GPU auto-orchestration policy",
+      "kind": "choice",
+      "place": "start",
+      "choices": [
+        [
+          "",
+          "As set up (auto)"
+        ],
+        [
+          "auto",
+          "Auto (recommended)"
+        ],
+        [
+          "latency",
+          "Latency-first"
+        ],
+        [
+          "throughput",
+          "Throughput-first (elastic pool)"
+        ],
+        [
+          "off",
+          "Off (single GPU only)"
+        ]
+      ],
+      "default": "",
+      "when": [
+        "multi_gpu"
+      ]
     },
     {
       "name": "port",

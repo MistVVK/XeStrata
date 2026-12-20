@@ -664,7 +664,8 @@ type MainWindow(setup: Setup.Access) as this =
         let imagesField = field (tr "install.imageGenerationModelsTo" "Image generation: models to make images with, besides the text model") images
         let textOnlyOptions =
             set [ "low-ram"; "parallel"; "replicas"; "drafting"; "draft-vocab"; "script-guard"; "context-compress"
-                  "ple-io"; "route-tail-skip"; "vram-reserve-mib"; "gpu"; "gpus"; "layer-split"; "no-warmup"
+                  "ple-io"; "route-tail-skip"; "vram-reserve-mib"; "gpu"; "gpus"; "layer-split"; "tp"
+                  "pipeline-windows"; "orchestration"; "no-warmup"
                   "web-search"; "deepseek-api-key"; "tinyfish-api-key" ]
         // what setup's options are shown for: the family, size and context chosen (step 2's questions where setup
         // would ask them)

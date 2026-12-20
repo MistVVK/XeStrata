@@ -690,25 +690,44 @@ class Strata:
         alone showed them with no sizes (upstream 83f2a2c73 for its Qwen3.6)."""
         return (getattr(self.setup_module(), "PLAIN_FAMILIES", None) or {}).get(family)
 
+    def family_models_table(self, family) -> dict | None:
+        """Per-family model catalog (FAMILIES[family]['models'] for Qwen4-35B / MIX2, or EDGE0_MODELS), else None."""
+        S = self.setup_module()
+        if S is not None:
+            fd = (getattr(S, "FAMILIES", None) or {}).get(family)
+            if isinstance(fd, dict) and isinstance(fd.get("models"), dict):
+                return fd["models"]
+            if family == "edge0":
+                em = getattr(S, "EDGE0_MODELS", None)
+                if isinstance(em, dict):
+                    return em
+        return None
+
     def size_row(self, models, family, model) -> dict:
-        """One size as a model-table row: setup.MODELS's, or one made from a plain family's entry (the weights' size;
-        setup asks RAM + VRAM of it plus 8 GB, setup_plain)."""
+        """One size as a model-table row: setup.MODELS's, a family's own models table (Qwen4-35B / MIX2 / Edge0), or
+        one made from a plain family's entry (the weights' size; setup asks RAM + VRAM of it plus 8 GB, setup_plain)."""
         fam = self.plain_family(family)
-        if fam is None or model not in fam["models"]:
-            return models[model]
-        d = fam["models"][model]
-        gb = round(d["size"] / 1e9, 1)
-        if fam.get("dense"):   # every weight in the GPU's VRAM (setup_plain's dense_vram_gb), little RAM
-            ram = float(getattr(self.setup_module(), "DENSE_RAM_GB", 8))
-            return {"about": d["about"], "download_gb": gb, "ram_gb": ram, "vram_gb": gb,
+        if fam is not None and model in fam["models"]:
+            d = fam["models"][model]
+            gb = round(d["size"] / 1e9, 1)
+            if fam.get("dense"):   # every weight in the GPU's VRAM (setup_plain's dense_vram_gb), little RAM
+                ram = float(getattr(self.setup_module(), "DENSE_RAM_GB", 8))
+                return {"about": d["about"], "download_gb": gb, "ram_gb": ram, "vram_gb": gb,
+                        "vision": bool(fam.get("mmproj")), "experimental": not d.get("tested"), "families": (family,)}
+            return {"about": d["about"], "download_gb": gb, "ram_gb": round(gb + 8, 1), "mem_total": True,
                     "vision": bool(fam.get("mmproj")), "experimental": not d.get("tested"), "families": (family,)}
-        return {"about": d["about"], "download_gb": gb, "ram_gb": round(gb + 8, 1), "mem_total": True,
-                "vision": bool(fam.get("mmproj")), "experimental": not d.get("tested"), "families": (family,)}
+        ftab = self.family_models_table(family)
+        if ftab is not None and model in ftab:
+            return ftab[model]
+        return models[model]
 
     def sizes_of(self, models, family) -> list:
         fam = self.plain_family(family)
         if fam is not None:
             return list(fam["models"])
+        ftab = self.family_models_table(family)
+        if ftab is not None:
+            return list(ftab)
         return [m for m in models if family in models[m].get("families", ("qwen", "swift"))]
 
     # ---- paths
@@ -960,9 +979,16 @@ class Strata:
         elif vram < 11:
             notes.append("less than 12 GB of VRAM: it runs, but slowly (most experts stay on the CPU)")
         cmd = f"./setup.sh --setup --yes --family {fam} --model {model} --context {ctx}"
-        return {"family": fam, "model": model, "title": families[fam]["title"] + " " + model, "context": ctx,
-                "gpu": {k: best.get(k) for k in ("index", "name", "vram_gb", "pci")},
-                "download_gb": models[model]["download_gb"], "why": why, "notes": notes, "setup_command": cmd}
+        disc = sorted([g for g in usable if not g.get("integrated")],
+                      key=lambda g: (-round(g["vram_gb"]), g.get("index", 0)))
+        out = {"family": fam, "model": model, "title": families[fam]["title"] + " " + model, "context": ctx,
+               "gpu": {k: best.get(k) for k in ("index", "name", "vram_gb", "pci")},
+               "download_gb": models[model]["download_gb"], "why": why, "notes": notes, "setup_command": cmd}
+        if len(disc) >= 2:
+            out["gpus"] = [{k: g.get(k) for k in ("index", "name", "vram_gb", "pci")} for g in disc]
+            out["multi_gpu_mode"] = "auto"
+            out["setup_command"] = cmd + " --gpus auto"
+        return out
 
     def model_table(self, hw: dict | None) -> list:
         models, families, _ctx, _src = self.tables()
@@ -991,7 +1017,7 @@ class Strata:
                             # ("may run slower") - never "does not fit", whatever a RAM floor alone said
                             verdict = (("experimental: " if d.get("experimental") else "")
                                        + ("fits" if ram >= d["ram_gb"] else "may run slower"))
-                        elif S and S.low_ram_needed(m, ram) and S.low_ram_fits(m, ram, vram):
+                        elif S and S.low_ram_needed(m, ram, f) and S.low_ram_fits(m, ram, vram, f):
                             verdict = "fits in the low-RAM mode (slower: the GPU holds part of the experts)"
                     except Exception:                   # noqa: BLE001
                         pass
@@ -1217,6 +1243,9 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "model": installed_model, "port": port,
              "gpu": {"type": "integer", "minimum": 0, "maximum": 63,
                      "description": "run on this GPU for this start (PCI order, as setup --check lists them)"},
+             "orchestration": {"type": "string", "enum": ["auto", "latency", "throughput", "off"],
+                               "description": "multi-GPU orchestration mode for this start "
+                                              "(auto, latency, throughput, off)"},
              "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 600,
                               "description": "how long to wait for it to be ready (default 50: some AI apps end "
                                              "a tool call after 60 s)"}}},
@@ -1523,7 +1552,7 @@ class Tools:
                 "plan": plan, "log": str(log_path), "pid": p.pid}
 
     # ---- strata_start
-    def strata_start(self, model=None, port=None, gpu=None, wait_seconds=50) -> dict:
+    def strata_start(self, model=None, port=None, gpu=None, orchestration=None, wait_seconds=50) -> dict:
         s = self.s
         with s.lock:
             job = s.install_job()
@@ -1558,6 +1587,8 @@ class Tools:
                    "--port", str(port)]
             if gpu is not None:
                 cmd += ["--gpu", str(gpu)]
+            if orchestration is not None:
+                cmd += ["--orchestration", str(orchestration)]
             log_path = s.state_dir / "server.log"
             s.state_dir.mkdir(parents=True, exist_ok=True)
             with open(log_path, "a", encoding="utf-8") as f:

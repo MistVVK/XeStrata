@@ -124,17 +124,23 @@ The **Video** tab runs SeedVR2 video upscaling and SAM 3.1 video object tracking
 
 ## Sharing the GPU's memory
 
-- **Separate GPU (`--image-gpu auto`):** assigns image jobs to an unused discrete GPU so chat stays responsive. If a
-  second GPU serves as a helper expert cache, it releases in tens of milliseconds for the image job and re-attaches
-  afterward.
-- **Same GPU (`--image-gpu-policy`):**
+- **Separate free GPU (`SEPARATE_FREE`, `--image-gpu auto`):** assigns image jobs to an unused discrete GPU with no
+  lease handshake required, keeping chat and image generation fully parallel. When the secondary card acts as an
+  elastic standby replica (`ElasticPoolEngine`, `STANDBY_FREE` / `REPLICA_OPEN`), `CardLeaseManager` v2 drains and
+  evicts only that standby replica before handing the card to `xestrata-image` (`REPLICA_LOANED`), then returns it to
+  `STANDBY_FREE` afterward with zero restarts on the primary text engine (`E0`).
+- **Separate helper GPU (`SEPARATE_HELPER`, `--split-roles auto-elastic`):** when GPU 2 runs a verified helper cache
+  for the text model, `CardLeaseManager` closes it with checked `HELPER off` (`<30 ms` internal target), runs the image
+  job while chat continues on GPU 0 + CPU, and schedules reopen 2.0 s after the last active lease token returns.
+- **Same GPU or Split stage (`SHARED_STAGE`, `--image-gpu-policy`):** serializes with the text engine; if a topology
+  check or helper release cannot be confirmed, the card enters `Isolated` fail-closed mode until resync.
 
 | Policy | Behavior |
 | --- | --- |
-| `keep` | Keep text model in place; load as many image layers as fit in free VRAM and stream the rest from RAM |
-| `shrink` | Temporarily shrink text-model VRAM (`--vram-elastic`) and restore afterward (skipped on runtimes that cannot return VRAM, such as ROCm 7.x) |
-| `unload` | Save chat state, unload text engine, reload on next request (`lazy`) or immediately (`eager`), keeping experts in memfd / pagefile for fast reload |
-| `auto` (default) | `keep` if all layers fit -> `shrink` if possible -> streaming `keep` if minimum fits -> `unload` |
+| `keep` | Keep text model in place; load as many image layers as fit in ledger-verified free VRAM + reusable cache and stream the rest from RAM |
+| `shrink` | Single-GPU `--vram-elastic` only: temporarily shrink text-model VRAM and restore afterward (not used on multi-GPU Split stages or runtimes that cannot return VRAM, such as ROCm 7.x) |
+| `unload` | Save chat state, unload text engine when recoverable, reload on next request (`lazy`) or immediately (`eager`), keeping experts in memfd / pagefile for fast reload |
+| `auto` (default) | `keep` if all layers fit -> `shrink` on single-GPU elastic -> streaming `keep` if minimum fits -> `unload` |
 
 ## When something goes wrong
 
