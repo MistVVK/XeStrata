@@ -3376,7 +3376,9 @@ bool Verifier::launch_qsa_prefetch(int64_t next_layer, int T, bool segmented, st
     static const bool enabled = strata::env_auto("KV_PREFETCH") != 0;
     if (!enabled || pf_in_flight_ || g_ == nullptr || wt_ == nullptr || ss_ == nullptr || T <= 0 || T > max_t_)
         return true;
-    if (tp_degree_ > 1 || batch_rec_ || qsa_below_bound_ || mix_loader_ != nullptr) return true;
+    // Non-segmented monolithic graphs spin on flag B on the GPU; waiting on pf_cs_ before flag B deadlocks,
+    // and skipping pf_ready_ev_ also risks reading R_ before cs_ finishes writing it.
+    if (!segmented || tp_degree_ > 1 || batch_rec_ || qsa_below_bound_ || mix_loader_ != nullptr) return true;
     const ModelGeometry& g = *g_;
     if (next_layer < lb_ || next_layer >= le_ || !is_qsa_layer(g, next_layer)) return true;
     int64_t qi = 0;
