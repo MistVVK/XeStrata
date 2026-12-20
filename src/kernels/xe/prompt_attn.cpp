@@ -5,6 +5,7 @@
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/flash_attn.hpp"
 #include "strata/core/tune_cache.hpp"
+#include "strata/core/device.hpp"
 #include "strata/core/graph.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/timed_choice.hpp"
@@ -185,21 +186,40 @@ struct ScratchOf {
     std::mutex mu;
     Scratch s[2];
 };
-uint16_t* scratch(sycl::queue& queue, int slot, size_t n) {
+uint16_t* scratch(sycl::queue& queue, int slot, size_t n, bool prealloc = false) {
     ScratchOf& of = core::Runtime::of_queue(queue).queue_item<ScratchOf>(queue);
     std::lock_guard<std::mutex> g(of.mu);
     Scratch& sc = of.s[slot];
     if (sc.n >= n) return sc.p;
     if (queue.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return nullptr;
     size_t free_b = 0, total_b = 0;
-    if (!gpu::mem_info(&free_b, &total_b) || n * 2 > total_b / 32 || free_b + sc.n * 2 < n * 2) return nullptr;
+    if (!gpu::mem_info(&free_b, &total_b)) return nullptr;
+    const size_t need_b = n * sizeof(uint16_t);
+    const size_t held_b = sc.n * sizeof(uint16_t);
+    const size_t avail_b = free_b + held_b;
+    const size_t cap_b = total_b / 32;
+    size_t alloc_n = n;
+    if (prealloc) {
+        if (need_b > cap_b || avail_b < need_b) return nullptr;
+    } else if (need_b <= cap_b) {
+        if (avail_b < need_b) return nullptr;
+    } else {
+        // Runtime growth past total_b / 32 (e.g. 184K+ prompts on 12-16 GiB GPUs): allow while keeping
+        // core::vram_room(total_b) free, using 1.5x geometric growth to avoid per-chunk reallocations.
+        const size_t reserve_b = static_cast<size_t>(core::vram_room(total_b));
+        if (avail_b < reserve_b || avail_b - reserve_b < need_b) return nullptr;
+        const size_t max_n = (avail_b - reserve_b) / sizeof(uint16_t);
+        const size_t grow_n = sc.n > 0 ? sc.n + sc.n / 2 : n;
+        alloc_n = std::min(max_n, std::max(n, grow_n));
+    }
     queue.wait();
     if (sc.p != nullptr) {
         core::graph_epoch_bump();
         gpu::free(sc.p);
     }
     sc = Scratch{};
-    if (gpu::alloc_device(&sc.p, n * sizeof(uint16_t))) sc.n = n;
+    if (gpu::alloc_device(&sc.p, alloc_n * sizeof(uint16_t))) sc.n = alloc_n;
+    else if (alloc_n > n && gpu::alloc_device(&sc.p, n * sizeof(uint16_t))) sc.n = n;
     else sc.p = nullptr;
     return sc.p;
 }
@@ -216,10 +236,10 @@ void release_scratch(sycl::queue& queue, int slot) {
 }
 
 bool run_i8(sycl::queue& queue, const float* q, const QsaAttnPools& pools, int64_t pos0, int64_t T,
-            const QsaShapes& s, float* attn, void* stream) {
+            const QsaShapes& s, float* attn, void* stream, bool cap_scratch = false) {
     if (pools.page_table == nullptr || flash_attn_i8_kind(stream) == 0) return false;
     const int64_t CQ = s.n_head * s.head_dim;
-    uint16_t* q16 = scratch(queue, 0, (size_t) (2 * T * CQ));
+    uint16_t* q16 = scratch(queue, 0, (size_t) (2 * T * CQ), cap_scratch);
     if (q16 == nullptr) return false;
     uint16_t* o16 = q16 + T * CQ;
     queue.parallel_for(sycl::range<1>((size_t) (T * CQ)), [=](sycl::id<1> i) { q16[i] = f16_gpu::f16_from_f32(q[i]); });
@@ -289,7 +309,7 @@ void gather16(sycl::queue& queue, const QsaAttnPools& pools, int64_t page_size, 
 int forced_pick();
 
 bool run_maker(sycl::queue& queue, const float* q, const QsaAttnPools& pools, int64_t pos0, int64_t T,
-               const QsaShapes& s, float* attn, void* stream, int64_t window) {
+               const QsaShapes& s, float* attn, void* stream, int64_t window, bool cap_scratch = false) {
     const auto maker = sdpa_maker(queue, stream, SdpaUse::prompt, true, s.head_dim);
     if (maker == SdpaMaker::none) return false;
 #if STRATA_ONEDNN
@@ -304,7 +324,7 @@ bool run_maker(sycl::queue& queue, const float* q, const QsaAttnPools& pools, in
     if (window > 0 && pos0 + T <= window) window = 0;   // no key cut off: the causal mask alone
     if (pools.page_table == nullptr || pool_format(pools) < 0) return false;
     const int64_t CK = KH * hd, CQ = NH * hd;
-    uint16_t* k16 = scratch(queue, 1, maker_scratch(s, T, Tk));
+    uint16_t* k16 = scratch(queue, 1, maker_scratch(s, T, Tk), cap_scratch);
     if (k16 == nullptr) return false;
     uint16_t *v16 = k16 + Tk * CK, *q16 = v16 + Tk * CK, *o16 = q16 + T * CQ;
     if (hd == 128) gather16<128>(queue, pools, s.page_size, KH, k0, Tk, k16, v16);
@@ -337,7 +357,7 @@ void prepare_buffers(sycl::queue& queue, const QsaShapes& s, int64_t a, int64_t 
     const bool maker = sdpa_maker(queue, stream, SdpaUse::prompt, true, s.head_dim) != SdpaMaker::none;
     if (maker)
         for (const int64_t cells : {b, a})
-            if (scratch(queue, 1, maker_scratch(s, std::min<int64_t>(2048, cells / 2), cells)) != nullptr) break;
+            if (scratch(queue, 1, maker_scratch(s, std::min<int64_t>(2048, cells / 2), cells), true) != nullptr) break;
 }
 void release_unpicked(sycl::queue& queue, void* stream, const Picks& p) {
     if (p.short_pick != kPickI8 && p.long_pick != kPickI8) {
@@ -438,11 +458,11 @@ int time_pick(sycl::queue& queue, const QsaShapes& s, int fmt, int64_t cells, vo
         auto run = [&](int i, int64_t t, int64_t dq) -> bool {
             const int64_t p0 = cells - t;
             switch (i) {
-            case 0: return run_maker(queue, qv, pools, p0, t, s, out, stream, 0);
+            case 0: return run_maker(queue, qv, pools, p0, t, s, out, stream, 0, true);
             case 1: return run_mma(queue, qv, pools, fmt, p0, t, s, out);
             case 2: return fmt == kFmtF16 && prompt_attn(qv, pools.k_pool, pools.v_pool, pools.page_table, p0, t, s,
                                                          out, stream);
-            case 3: return run_i8(queue, qv, pools, p0, t, s, out, stream);
+            case 3: return run_i8(queue, qv, pools, p0, t, s, out, stream, true);
             default:
                 try { qsa_dense_attn_batch(qv, pools, steps, cells, s, scratch, out, dq, stream); return true; }
                 catch (const std::exception&) { return false; }
@@ -567,7 +587,7 @@ void prompt_attn_tune(const QsaShapes& s, int fmt, int64_t max_cells, void* stre
                 p.short_pick = p.long_pick = p.short_window = p.long_window = kPickMaker;
                 for (const int64_t cells : {b, a}) {
                     const size_t n = maker_scratch(s, std::min<int64_t>(2048, cells / 2), cells);
-                    if (scratch(queue, 1, n) != nullptr) break;
+                    if (scratch(queue, 1, n, true) != nullptr) break;
                 }
                 std::fprintf(stderr, "xestrata: prompt attention: the maker's kernel, untimed\n");
             } else {
@@ -578,13 +598,14 @@ void prompt_attn_tune(const QsaShapes& s, int fmt, int64_t max_cells, void* stre
         }
         const auto maker = sdpa_maker(queue, stream, SdpaUse::prompt, true, s.head_dim);   // resolve lazy libraries
         const core::TuneCache cache(queue);
+        const std::string_view domain = (fmt == kFmtI4r) ? "attn.prompt.i4r2" : "attn.prompt";
         const auto key = core::tune_fields({s.head_dim, s.n_head, s.n_head_kv, fmt, a, b, s.page_size});
         const auto valid = [&](int64_t pick) {
             return pick >= kPickNone && pick <= kPickMaker && (pick != kPickMaker || maker != SdpaMaker::none) &&
                    (pick != kPickFp16 || fmt == kFmtF16);
         };
         int64_t saved[5];
-        if (const auto value = cache.get("attn.prompt", key);
+        if (const auto value = cache.get(domain, key);
             value && core::parse_tune_fields(*value, saved) && valid(saved[0]) && valid(saved[1]) && valid(saved[2]) &&
             valid(saved[3]) && saved[2] != kPickI8 && saved[3] != kPickI8 && saved[4] == (a + b) / 2) {
             // Selected paths take their existing on-demand scratch if needed, not the trial's dummy tensors.
@@ -598,7 +619,7 @@ void prompt_attn_tune(const QsaShapes& s, int fmt, int64_t max_cells, void* stre
         release_unpicked(queue, stream, p);
         if (valid(p.short_pick) && valid(p.long_pick) && valid(p.short_window) && valid(p.long_window)) {
             const core::TuneCache settled(queue);
-            settled.put("attn.prompt", key, core::tune_fields({p.short_pick, p.long_pick, p.short_window, p.long_window, p.split}));
+            settled.put(domain, key, core::tune_fields({p.short_pick, p.long_pick, p.short_window, p.long_window, p.split}));
             settled.flush();
         }
         return p;
@@ -647,6 +668,35 @@ bool prompt_attn(const float* q, const QsaAttnPools& pools, int64_t pos0, int64_
     }
     if (fmt != kFmtF16) return false;   // the FP32 and WMMA kernels read FP16 pools: the caller keeps the decode kernel
     return prompt_attn(q, pools.k_pool, pools.v_pool, pools.page_table, pos0, T, s, attn, stream, window);
+}
+
+void prompt_attn_trim_scratch(void* stream) {
+    sycl::queue& queue = core::Runtime::get().stream(stream);
+    size_t free_b = 0, total_b = 0;
+    size_t cap_b = 0;
+    if (gpu::mem_info(&free_b, &total_b)) {
+        cap_b = total_b / 32;
+    } else {
+        uint64_t f = 0;
+        uint64_t t = queue.get_device().get_info<sycl::info::device::global_mem_size>();
+        core::apply_vram_limit(f, t);
+        cap_b = static_cast<size_t>(t / 32);
+    }
+    ScratchOf& of = core::Runtime::of_queue(queue).queue_item<ScratchOf>(queue);
+    std::lock_guard<std::mutex> g(of.mu);
+    bool waited = false;
+    for (Scratch& sc : of.s) {
+        if (sc.p != nullptr && sc.n * sizeof(uint16_t) > cap_b) {
+            if (!waited) {
+                queue.wait();
+                waited = true;
+            }
+            core::graph_epoch_bump();
+            gpu::free(sc.p);
+            sc = Scratch{};
+        }
+    }
+    flash_attn_i8_causal_trim(stream);
 }
 
 }  // namespace strata::kernels

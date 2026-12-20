@@ -149,9 +149,10 @@ void concat_rows(float* dst, const float* a, const float* b, int64_t n, int64_t 
     });
 }
 
-// the CPU rows of a verify window, +0.0 for the rows the GPU plan computes itself (hit_rows[0, *count))
+// the CPU rows of a verify window, +0.0 for the rows the GPU plan or reduced helper computes itself
+// (hit_rows[0, *count + (extra_zero_count ? *extra_zero_count : 0)))
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
-                           const int32_t* count, void* stream) {
+                           const int32_t* count, void* stream, const int32_t* extra_zero_count) {
     if (rows <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0)
         throw core::DeviceError("copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned");
@@ -159,7 +160,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
     const int64_t w4 = width / 4;
     queue_for(stream).parallel_for(sycl::nd_range<1>((size_t) rows * 128, 128), [=](sycl::nd_item<1> it) {
         const int64_t row = (int64_t) it.get_group(0);
-        const int c = *count;
+        const int c = *count + (extra_zero_count != nullptr ? *extra_zero_count : 0);
         bool h = false;
         for (int i = (int) it.get_local_id(0); i < c; i += 128) h |= hit_rows[i] == row;
         const bool hit = sycl::any_of_group(it.get_group(), h);

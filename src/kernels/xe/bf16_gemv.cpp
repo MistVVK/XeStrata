@@ -2887,4 +2887,110 @@ bool q8_rows_gemv_fp32_multi_hadquant_v2(const float* x, int64_t ldx, const uint
     return true;
 }
 
+namespace {
+
+template <int BLOCK_SIZE, int NT, class W>
+sycl::event launch_mmvf_indexed(sycl::queue& q, const float* x, int64_t ldx, const W* w, const int32_t* ids,
+                                int64_t n_ids, float* y, int64_t ldy, int n_in, int64_t n_vocab, int n_tok) {
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partials(sycl::range<1>(NT * 32), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_ids * BLOCK_SIZE, BLOCK_SIZE),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(BLOCK_SIZE), sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int t = (int) it.get_local_id(0);
+            const size_t rowi = it.get_group(0);
+            const int32_t id = ids[rowi];
+            if (id < 0 || (int64_t) id >= n_vocab) {
+                if (t == 0) {
+                    #pragma unroll
+                    for (int k = 0; k < NT; ++k)
+                        if (k < n_tok) y[(size_t) k * (size_t) ldy + rowi] = -1e30f;
+                }
+                return;
+            }
+            const W* row = w + (size_t) id * (size_t) n_in;
+            if constexpr (BLOCK_SIZE > 32) {
+                if (t < 32)
+                    for (int k = 0; k < NT; ++k) partials[k * 32 + t] = 0.0f;
+                sycl::group_barrier(it.get_group());
+            }
+            float acc[NT];
+            #pragma unroll
+            for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+            for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+                float w0, w1;
+                if constexpr (std::is_same_v<W, uint16_t>) {
+                    const uint32_t weight = reinterpret_cast<const uint32_t*>(row)[pair];
+                    w0 = f32_from_bf16((uint16_t) weight);
+                    w1 = f32_from_bf16((uint16_t) (weight >> 16));
+                } else {
+                    const sycl::float2 weight = reinterpret_cast<const sycl::float2*>(row)[pair];
+                    w0 = weight.x();
+                    w1 = weight.y();
+                }
+                #pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    if (k < n_tok) {
+                        const float* xin = x + (size_t) k * (size_t) ldx + 2 * (size_t) pair;
+                        acc[k] = sycl::fma(w0, xin[0], acc[k]);
+                        acc[k] = sycl::fma(w1, xin[1], acc[k]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < NT; ++k) acc[k] = warp_sum(sg, acc[k]);
+            if constexpr (BLOCK_SIZE > 32) {
+                if ((t & 31) == 0) {
+                    #pragma unroll
+                    for (int k = 0; k < NT; ++k) partials[k * 32 + t / 32] = acc[k];
+                }
+                sycl::group_barrier(it.get_group());
+                if (t < 32) {
+                    #pragma unroll
+                    for (int k = 0; k < NT; ++k) acc[k] = warp_sum(sg, partials[k * 32 + t]);
+                }
+            }
+            if (t == 0) {
+                #pragma unroll
+                for (int k = 0; k < NT; ++k)
+                    if (k < n_tok) y[(size_t) k * (size_t) ldy + rowi] = acc[k];
+            }
+        });
+    });
+}
+
+template <class W>
+void dispatch_mmvf_indexed(const float* x, int64_t ldx, const W* w, const int32_t* ids, int64_t n_ids,
+                           float* y, int64_t ldy, int64_t n_in, int64_t n_vocab, int n_tok, void* stream) {
+    if (n_ids <= 0 || n_tok <= 0) return;
+    if (n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() || n_vocab <= 0 ||
+        x == nullptr || w == nullptr || ids == nullptr || y == nullptr)
+        throw std::invalid_argument("mmvf_indexed: invalid geometry or null pointer");
+    auto& q = queue_for(stream);
+    const int ni = (int) n_in;
+    auto go_nt = [&]<int NT>() -> sycl::event {
+        if (ni >= 512) return launch_mmvf_indexed<256, NT, W>(q, x, ldx, w, ids, n_ids, y, ldy, ni, n_vocab, n_tok);
+        if (ni >= 256) return launch_mmvf_indexed<128, NT, W>(q, x, ldx, w, ids, n_ids, y, ldy, ni, n_vocab, n_tok);
+        return launch_mmvf_indexed<64, NT, W>(q, x, ldx, w, ids, n_ids, y, ldy, ni, n_vocab, n_tok);
+    };
+    sycl::event ev;
+    if (n_tok == 1) ev = go_nt.template operator()<1>();
+    else if (n_tok == 2) ev = go_nt.template operator()<2>();
+    else if (n_tok <= 4) ev = go_nt.template operator()<4>();
+    else ev = go_nt.template operator()<8>();
+    if (!stream) core::Runtime::get().wait(ev, "mmvf_indexed");
+}
+
+}  // namespace
+
+void bf16_gemv_fp32_indexed(const float* x, int64_t ldx, const uint16_t* w, const int32_t* ids, int64_t n_ids,
+                            float* y, int64_t ldy, int64_t n_in, int64_t n_vocab, int n_tok, void* stream) {
+    dispatch_mmvf_indexed<uint16_t>(x, ldx, w, ids, n_ids, y, ldy, n_in, n_vocab, n_tok, stream);
+}
+
+void f32_gemv_fp32_indexed(const float* x, int64_t ldx, const float* w, const int32_t* ids, int64_t n_ids,
+                           float* y, int64_t ldy, int64_t n_in, int64_t n_vocab, int n_tok, void* stream) {
+    dispatch_mmvf_indexed<float>(x, ldx, w, ids, n_ids, y, ldy, n_in, n_vocab, n_tok, stream);
+}
+
 }  // namespace strata::kernels

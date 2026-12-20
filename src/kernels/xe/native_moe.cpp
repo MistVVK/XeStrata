@@ -254,8 +254,8 @@ void combine_multi_hits(const float* parts, const float* hits, const int32_t* ds
 void native_moe_combine_multi_hits(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                    const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                    int n_tok, void* stream, const float* shared_gate) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || (shared_gate && !shared) || !hits || !dst || !count)
-        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens, hits");
+    if (!stream || n_embd <= 0 || k < 1 || k > 16 || n_tok < 1 || (shared_gate && !shared) || !hits || !dst || !count)
+        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..16 experts, tokens, hits");
     if (parts != nullptr)
         combine_multi_hits<true>(parts, hits, dst, count, weights, shared, output, n_embd, k, n_tok, stream, shared_gate);
     else
@@ -264,8 +264,8 @@ void native_moe_combine_multi_hits(const float* parts, const float* hits, const 
 
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream) {
-    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
-        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
+    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 16)
+        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..16 experts");
     const size_t row_bytes = size_t(n_embd) * sizeof(float);
     const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);
     if (!valid_span(parts, part_bytes) || !valid_span(weights, weight_bytes) || !valid_span(output, row_bytes)
@@ -280,8 +280,8 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const float* shared_gate,
                               const int32_t* slot, bool add_out) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || (shared_gate && !shared))
-        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
+    if (!stream || n_embd <= 0 || k < 1 || k > 16 || n_tok < 1 || (shared_gate && !shared))
+        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..16 experts, tokens");
     launch(explicit_stream(stream), parts, weights, shared, output, n_embd, int(k), n_tok, shared_gate, slot, add_out);
 }
 

@@ -3061,6 +3061,283 @@ struct LogitsI8IndexedKernel {
     }
 };
 
+template<int SC, int MT, int SG>
+struct LogitsI8IndexedMultiKernel {
+    static_assert(SG == 16 || SG == 32, "logits_i8_indexed_multi sub-group width");
+    static constexpr int kWg = 128;
+    static constexpr int kRowsPerWg = kWg / SG;
+    DevCtx c;
+    const float* x;
+    int64_t ldx;
+    int m0;
+    int m_cnt;
+    const int32_t* ids;
+    uint32_t n_ids;
+    float* out;
+    int64_t ldy;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const uint32_t ci = static_cast<uint32_t>(it.get_group(0)) * static_cast<uint32_t>(kRowsPerWg) +
+                            static_cast<uint32_t>(sgid);
+        if (ci >= n_ids) return;
+        const int32_t mapped = ids[ci];
+        if (mapped < 0 || static_cast<uint32_t>(mapped) >= c.N) {
+            if (lane == 0) {
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT == 1 || m < m_cnt) out[static_cast<size_t>(m0 + m) * static_cast<size_t>(ldy) + ci] = -1e30f;
+                }
+            }
+            return;
+        }
+        const uint32_t r = static_cast<uint32_t>(mapped);
+        const auto* w8 = reinterpret_cast<const int8_t*>(c.w_u32) + static_cast<size_t>(r) * static_cast<size_t>(c.K);
+        constexpr bool kG256 = (SC == static_cast<int>(ScaleKind::U8Group256RowBf16));
+        constexpr uint32_t kGrp = kG256 ? 256u : 128u;
+        const uint32_t ngrp = c.K / kGrp;
+        const float r_s2 = kG256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r]) : 1.0f;
+        const bool w_a8 = (reinterpret_cast<uintptr_t>(c.w_u32) & 7u) == 0;
+        const bool x_a16 = ((ldx & 3) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0);
+
+        float acc[MT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+        uint32_t k0 = 0;
+        for (; k0 + 256u <= c.K; k0 += 256u) {
+            if constexpr (SG == 32) {
+                const uint32_t k_off = k0 + static_cast<uint32_t>(lane) * 8u;
+                const uint64_t w64 = dev_load_w64_stream(w8 + k_off, w_a8);
+                const uint32_t w0 = static_cast<uint32_t>(w64);
+                const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
+                const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
+                const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
+                const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
+                const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
+                const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
+                const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
+                const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
+                const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
+                float ws = 1.0f;
+                if constexpr (!kG256) {
+                    const uint32_t g = (k0 >> 7) + (static_cast<uint32_t>(lane) >> 4);
+                    ws = dev_f32_from_bf16(
+                        static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+                } else {
+                    const uint32_t g = k0 >> 8;
+                    ws = static_cast<float>(
+                             static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]) *
+                         r_s2;
+                }
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT == 1 || m < m_cnt) {
+                        const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off;
+                        float sub = dev_i8x4_fma(fa0, fa1, fa2, fa3, dev_load_f4(xm, x_a16), 0.0f);
+                        sub = dev_i8x4_fma(fb0, fb1, fb2, fb3, dev_load_f4(xm + 4u, x_a16), sub);
+                        acc[m] = sycl::fma(sub, ws, acc[m]);
+                    }
+                }
+            } else {
+                float sub_g256[MT];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) sub_g256[m] = 0.0f;
+#pragma unroll
+                for (uint32_t ch = 0; ch < 2u; ++ch) {
+                    const uint32_t k_off = k0 + ch * 128u + static_cast<uint32_t>(lane) * 8u;
+                    const uint64_t w64 = dev_load_w64_stream(w8 + k_off, w_a8);
+                    const uint32_t w0 = static_cast<uint32_t>(w64);
+                    const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
+                    const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
+                    const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
+                    const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
+                    const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
+                    const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
+                    const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
+                    const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
+                    const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
+                    float ws = 1.0f;
+                    if constexpr (!kG256) {
+                        const uint32_t g = (k0 >> 7) + ch;
+                        ws = dev_f32_from_bf16(
+                            static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+                    }
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        if (MT == 1 || m < m_cnt) {
+                            const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off;
+                            float sub = dev_i8x4_fma(fa0, fa1, fa2, fa3, dev_load_f4(xm, x_a16), 0.0f);
+                            sub = dev_i8x4_fma(fb0, fb1, fb2, fb3, dev_load_f4(xm + 4u, x_a16), sub);
+                            if constexpr (!kG256) acc[m] = sycl::fma(sub, ws, acc[m]);
+                            else sub_g256[m] += sub;
+                        }
+                    }
+                }
+                if constexpr (kG256) {
+                    const uint32_t g = k0 >> 8;
+                    const float ws =
+                        static_cast<float>(
+                            static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]) *
+                        r_s2;
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        if (MT == 1 || m < m_cnt) acc[m] = sycl::fma(sub_g256[m], ws, acc[m]);
+                    }
+                }
+            }
+        }
+        if constexpr (!kG256) {
+            if (k0 < c.K) {
+                const uint32_t g = k0 >> 7;
+                const float ws = dev_f32_from_bf16(
+                    static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+                if constexpr (SG == 32) {
+                    const uint32_t k_off = k0 + static_cast<uint32_t>(lane) * 4u;
+                    const uint32_t w4 = xe::load_weight<true>(reinterpret_cast<const uint32_t*>(w8 + k_off));
+                    const float fa0 = static_cast<float>(static_cast<int8_t>(w4 & 0xFFu));
+                    const float fa1 = static_cast<float>(static_cast<int8_t>((w4 >> 8) & 0xFFu));
+                    const float fa2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu));
+                    const float fa3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu));
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        if (MT == 1 || m < m_cnt) {
+                            const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off;
+                            const float sub = dev_i8x4_fma(fa0, fa1, fa2, fa3, dev_load_f4(xm, x_a16), 0.0f);
+                            acc[m] = sycl::fma(sub, ws, acc[m]);
+                        }
+                    }
+                } else {
+                    const uint32_t k_off = k0 + static_cast<uint32_t>(lane) * 8u;
+                    const uint64_t w64 = dev_load_w64_stream(w8 + k_off, w_a8);
+                    const uint32_t w0 = static_cast<uint32_t>(w64);
+                    const uint32_t w1 = static_cast<uint32_t>(w64 >> 32);
+                    const float fa0 = static_cast<float>(static_cast<int8_t>(w0 & 0xFFu));
+                    const float fa1 = static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
+                    const float fa2 = static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
+                    const float fa3 = static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
+                    const float fb0 = static_cast<float>(static_cast<int8_t>(w1 & 0xFFu));
+                    const float fb1 = static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
+                    const float fb2 = static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
+                    const float fb3 = static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        if (MT == 1 || m < m_cnt) {
+                            const float* xm = x + static_cast<size_t>(m0 + m) * static_cast<size_t>(ldx) + k_off;
+                            float sub = dev_i8x4_fma(fa0, fa1, fa2, fa3, dev_load_f4(xm, x_a16), 0.0f);
+                            sub = dev_i8x4_fma(fb0, fb1, fb2, fb3, dev_load_f4(xm + 4u, x_a16), sub);
+                            acc[m] = sycl::fma(sub, ws, acc[m]);
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (MT == 1 || m < m_cnt) {
+                const float sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                if (lane == 0) out[static_cast<size_t>(m0 + m) * static_cast<size_t>(ldy) + ci] = sum;
+            }
+        }
+        }
+    }
+};
+
+template<int MT, int SG>
+struct LogitsI8IndexedV2Kernel {
+    static_assert(SG == 16 || SG == 32, "logits_i8_indexed_v2 sub-group width");
+    static constexpr int kWg = 128;
+    static constexpr int kRowsPerWg = kWg / SG;
+    DevCtx c;
+    const int8_t* xq;
+    const float* xs;
+    int m0;
+    int m_cnt;
+    const int32_t* ids;
+    uint32_t n_ids;
+    float* out;
+    int64_t ldy;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const uint32_t ci = static_cast<uint32_t>(it.get_group(0)) * static_cast<uint32_t>(kRowsPerWg) +
+                            static_cast<uint32_t>(sgid);
+        if (ci >= n_ids) return;
+        const int32_t mapped = ids[ci];
+        if (mapped < 0 || static_cast<uint32_t>(mapped) >= c.N) {
+            if (lane == 0) {
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT == 1 || m < m_cnt) out[static_cast<size_t>(m0 + m) * static_cast<size_t>(ldy) + ci] = -1e30f;
+                }
+            }
+            return;
+        }
+        const uint32_t r = static_cast<uint32_t>(mapped);
+        const auto* w8 = reinterpret_cast<const int8_t*>(c.w_u32) + static_cast<size_t>(r) * static_cast<size_t>(c.K);
+        const uint32_t ngrp = c.K / 128u;
+        float acc[MT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+        for (uint32_t g = 0; g < ngrp; ++g) {
+            const float ws = dev_f32_from_bf16(
+                static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+            if constexpr (SG == 32) {
+                const uint32_t k_off = g * 128u + static_cast<uint32_t>(lane) * 4u;
+                const uint32_t w4 = xe::load_weight<true>(reinterpret_cast<const uint32_t*>(w8 + k_off));
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT == 1 || m < m_cnt) {
+                        const uint32_t x4 = *reinterpret_cast<const uint32_t*>(
+                            xq + static_cast<size_t>(m0 + m) * static_cast<size_t>(c.K) + k_off);
+                        const int32_t dot = xe::dp4a(static_cast<int>(w4), static_cast<int>(x4), 0);
+                        const float as = xs[static_cast<size_t>(m0 + m) * static_cast<size_t>(ngrp) + g];
+                        acc[m] = sycl::fma(static_cast<float>(dot), ws * as, acc[m]);
+                    }
+                }
+            } else {
+                const uint32_t k_off = g * 128u + static_cast<uint32_t>(lane) * 8u;
+                const uint32_t w0 = xe::load_weight<true>(reinterpret_cast<const uint32_t*>(w8 + k_off));
+                const uint32_t w1 = xe::load_weight<true>(reinterpret_cast<const uint32_t*>(w8 + k_off + 4u));
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT == 1 || m < m_cnt) {
+                        const int8_t* xp = xq + static_cast<size_t>(m0 + m) * static_cast<size_t>(c.K) + k_off;
+                        const uint32_t x0 = *reinterpret_cast<const uint32_t*>(xp);
+                        const uint32_t x1 = *reinterpret_cast<const uint32_t*>(xp + 4u);
+                        int32_t dot = xe::dp4a(static_cast<int>(w0), static_cast<int>(x0), 0);
+                        dot = xe::dp4a(static_cast<int>(w1), static_cast<int>(x1), dot);
+                        const float as = xs[static_cast<size_t>(m0 + m) * static_cast<size_t>(ngrp) + g];
+                        acc[m] = sycl::fma(static_cast<float>(dot), ws * as, acc[m]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (MT == 1 || m < m_cnt) {
+                const float sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                if (lane == 0) out[static_cast<size_t>(m0 + m) * static_cast<size_t>(ldy) + ci] = sum;
+            }
+        }
+        }
+    }
+};
+
 [[maybe_unused]] inline uint32_t dev_get_bits_row(const uint8_t* row, int64_t bit_off, int width) noexcept {
     const uint8_t* b = row + (bit_off >> 3);
     const int sh = static_cast<int>(bit_off & 7);
@@ -4219,6 +4496,78 @@ void logits_i8_indexed(const WeightDev& head_i8, const float* x, const int32_t* 
             ? launch_sc(std::integral_constant<int, static_cast<int>(ScaleKind::U8Group256RowBf16)>{})
             : launch_sc(std::integral_constant<int, static_cast<int>(ScaleKind::Bf16Group128)>{});
     finish_launch(stream, ev, "iqr_logits_i8_indexed");
+}
+
+void logits_i8_indexed_multi(const WeightDev& head_i8, const float* x, int64_t ldx, int M, const int32_t* ids,
+                             int n_ids, float* y, int64_t ldy, void* stream, void* act_scratch) {
+    if (head_i8.form.kind != Kind::SignedI8 || !head_i8.codes || !head_i8.scale || !x || !ids || !y || M <= 0 ||
+        n_ids <= 0 || head_i8.rows <= 0 || head_i8.cols <= 0 || (head_i8.cols % kBlockK) != 0) {
+        throw core::DeviceError("iqr::logits_i8_indexed_multi: invalid arguments");
+    }
+    auto& q = queue_for(stream);
+    const DevCtx c = make_dev_ctx(head_i8);
+    const int sg_w = xe::native_sg_16_or_32(q.get_device());
+    if (head_i8.form.is_mix_v2()) {
+        if (!act_scratch || head_i8.form.scale != ScaleKind::Bf16Group128) {
+            throw core::DeviceError("iqr::logits_i8_indexed_multi: MIX2 v2 requires act_scratch and Bf16Group128");
+        }
+        auto* scratch_b = static_cast<uint8_t*>(act_scratch);
+        int8_t* xq = reinterpret_cast<int8_t*>(scratch_b);
+        const size_t xq_bytes = align256(static_cast<size_t>(M) * static_cast<size_t>(head_i8.cols));
+        float* xs = reinterpret_cast<float*>(scratch_b + xq_bytes);
+        had_quant_act_v2_i8(x, ldx, M, head_i8.cols, head_i8.form.fwht_block, head_i8.xform_smooth_inv,
+                            head_i8.xform_sign, xq, xs, stream);
+        auto launch_v2 = [&](auto sg_tag) -> sycl::event {
+            constexpr int SG_V = decltype(sg_tag)::value;
+            auto submit_mt = [&](auto mt_tag, int m0, int mc) -> sycl::event {
+                constexpr int MT_V = decltype(mt_tag)::value;
+                using K_t = LogitsI8IndexedV2Kernel<MT_V, SG_V>;
+                const size_t groups = static_cast<size_t>((n_ids + K_t::kRowsPerWg - 1) / K_t::kRowsPerWg);
+                return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                      K_t{c, xq, xs, m0, mc, ids, static_cast<uint32_t>(n_ids), y, ldy});
+            };
+            if (M == 1) return submit_mt(std::integral_constant<int, 1>{}, 0, 1);
+            if (M == 2) return submit_mt(std::integral_constant<int, 2>{}, 0, 2);
+            if (M <= 4) return submit_mt(std::integral_constant<int, 4>{}, 0, M);
+            sycl::event last;
+            for (int m0 = 0; m0 < M; m0 += 8) {
+                last = submit_mt(std::integral_constant<int, 8>{}, m0, std::min(8, M - m0));
+            }
+            return last;
+        };
+        const sycl::event ev = (sg_w == 16) ? launch_v2(std::integral_constant<int, 16>{})
+                                            : launch_v2(std::integral_constant<int, 32>{});
+        finish_launch(stream, ev, "iqr_logits_i8_indexed_v2");
+        return;
+    }
+    auto launch_sc_sg = [&](auto sc_tag, auto sg_tag) -> sycl::event {
+        constexpr int SC_V = decltype(sc_tag)::value;
+        constexpr int SG_V = decltype(sg_tag)::value;
+        auto submit_mt = [&](auto mt_tag, int m0, int mc) -> sycl::event {
+            constexpr int MT_V = decltype(mt_tag)::value;
+            using K_t = LogitsI8IndexedMultiKernel<SC_V, MT_V, SG_V>;
+            const size_t groups = static_cast<size_t>((n_ids + K_t::kRowsPerWg - 1) / K_t::kRowsPerWg);
+            return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                  K_t{c, x, ldx, m0, mc, ids, static_cast<uint32_t>(n_ids), y, ldy});
+        };
+        if (M == 1) return submit_mt(std::integral_constant<int, 1>{}, 0, 1);
+        if (M == 2) return submit_mt(std::integral_constant<int, 2>{}, 0, 2);
+        if (M <= 4) return submit_mt(std::integral_constant<int, 4>{}, 0, M);
+        sycl::event last;
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            last = submit_mt(std::integral_constant<int, 8>{}, m0, std::min(8, M - m0));
+        }
+        return last;
+    };
+    auto launch_sc = [&](auto sc_tag) -> sycl::event {
+        if (sg_w == 16) return launch_sc_sg(sc_tag, std::integral_constant<int, 16>{});
+        return launch_sc_sg(sc_tag, std::integral_constant<int, 32>{});
+    };
+    const sycl::event ev =
+        (head_i8.form.scale == ScaleKind::U8Group256RowBf16)
+            ? launch_sc(std::integral_constant<int, static_cast<int>(ScaleKind::U8Group256RowBf16)>{})
+            : launch_sc(std::integral_constant<int, static_cast<int>(ScaleKind::Bf16Group128)>{});
+    finish_launch(stream, ev, "iqr_logits_i8_indexed_multi");
 }
 
 void embed_lookup(const WeightDev& embed_canonical, const int32_t* token_ids, int M, float* out, int64_t ld_out,

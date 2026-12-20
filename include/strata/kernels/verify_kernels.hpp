@@ -303,4 +303,44 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
 
+/// Decode stage handoff wire stride in bytes:
+///   FP32: align16(((HC * N) + N + HC) * 4)
+///   BF16: align16(((HC + 1) * N) * 2) + align16(HC * 4)  (Rt and bo in RNE BF16, inj2 in FP32)
+inline size_t decode_handoff_row_stride(int64_t n_embd, int hc, bool bf16) {
+    auto align16 = [](size_t b) -> size_t { return (b + 15u) & ~size_t(15u); };
+    if (bf16) {
+        return align16(((size_t) hc + 1u) * (size_t) n_embd * 2u) + align16((size_t) hc * 4u);
+    }
+    return align16(((size_t) hc * (size_t) n_embd + (size_t) n_embd + (size_t) hc) * 4u);
+}
+
+/// Packs T rows of device (R[T, HC*N], bo[T, N], inj2[T, HC]) into device wire surface at absolute rows [row0, row0+T).
+/// Runs solely on device memory (graph-capturable, no host pointers). Zeroes alignment padding.
+void decode_handoff_pack(void* dst_wire, int row0, int T, size_t row_stride, bool bf16, const float* R,
+                         const float* bo, const float* inj2, int64_t n_embd, int hc, void* stream);
+
+/// Unpacks T rows from device wire surface at absolute rows [row0, row0+T) into device (R, bo, inj2).
+void decode_handoff_unpack(const void* src_wire, int row0, int T, size_t row_stride, bool bf16, float* R,
+                           float* bo, float* inj2, int64_t n_embd, int hc, void* stream);
+
+/// Prefill R conversion kernels (must run on compute queue, never copy-only queue).
+void fp32_to_bf16_rows(const float* src, uint16_t* dst, size_t count, void* stream);
+void bf16_to_fp32_rows(const uint16_t* src, float* dst, size_t count, void* stream);
+
+/// Adds `src[0..n_elems)` into `dst[0..n_elems)` only when neither abort_flag != 0 nor ready_flag >= 0x80000000u.
+/// Used after HW/kernel Helper-ready waits so two-stage abort never reads an unpopulated helper buffer.
+void helper_tok_add_guarded(float* dst, const float* src, int64_t n_elems, const uint32_t* abort_flag,
+                            const uint32_t* ready_flag, void* stream);
+
+/// MixHelperGpu zero-primary-hit base initializer:
+///   out[t, h] = (add_to_out ? out[t, h] : 0) + (shared ? shared[t, h] * (shared_gate ? sigmoid(shared_gate[t]) : 1) : 0)
+/// Bit-exact with MoeCombineVec4Kernel's sigmoid formula.
+void init_moe_base(float* out, const float* shared, const float* shared_gate, int64_t T, int64_t n_embd,
+                   bool add_to_out, void* stream);
+
+/// On-helper weighted token reduction (v5 §2.3.1):
+///   out[t, h] = sum_{j=0..n_entries-1, tok[j]==t} weights[j] * parts[j, h]  (ascending j in FP32; +0.0f if empty).
+void remote_weighted_token_reduce(const float* parts, const int32_t* tok, const float* weights, int n_entries,
+                                  int n_tok, int64_t n_embd, float* out, void* stream);
+
 }  // namespace strata::kernels

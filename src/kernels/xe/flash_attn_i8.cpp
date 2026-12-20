@@ -7,6 +7,7 @@
 // takes it.
 #include "strata/kernels/flash_attn.hpp"
 
+#include "strata/core/device.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/graph.hpp"
@@ -86,18 +87,38 @@ struct Bufs {
         *this = Bufs{};
     }
     bool grow(int64_t T, int64_t C, int64_t heads, int64_t Tq = -1, int64_t Cq = -1, int64_t hq = -1,
-              bool fit = false) {
+              bool fit = false, bool runtime_grow = false) {
         if (Tq < 0) Tq = T, Cq = C, hq = heads;
         const int64_t Tp = (T + CH - 1) / CH * CH, Tqp = (Tq + CH - 1) / CH * CH;
         const int64_t hs = std::max({heads, hq, cap_h});
         if (Tp <= cap_t && C <= cap_c && Tqp <= cap_qt && Cq <= cap_qc && hs <= cap_h) return true;
-        const int64_t qt = std::max(Tqp, cap_qt), qc = std::max(Cq, cap_qc), t = std::max(Tp, cap_t),
-                      c = std::max(C, cap_c);
-        const size_t need = (size_t) ((qt + 8) * qc + 2 * t * c + (qt + 8) * hs * 4 + t * hs * 4 + 3 * c * 4 +
-                                      c * 2 * SLICES * 4);
+        const int64_t qt = std::max(Tqp, cap_qt), qc = std::max(Cq, cap_qc), c = std::max(C, cap_c);
+        int64_t t = std::max(Tp, cap_t);
+        auto bytes_for = [&](int64_t tk) -> size_t {
+            return (size_t) ((qt + 8) * qc + 2 * tk * c + (qt + 8) * hs * 4 + tk * hs * 4 + 3 * c * 4 +
+                             c * 2 * SLICES * 4);
+        };
+        size_t need = bytes_for(t);
         size_t free_b = 0, total_b = 0;
-        if (fit && (!strata::gpu::mem_info(&free_b, &total_b) || need > total_b / 32 || free_b + held < need))
-            return false;
+        if (fit) {
+            if (!strata::gpu::mem_info(&free_b, &total_b)) return false;
+            const size_t avail_b = free_b + held;
+            const size_t cap_b = total_b / 32;
+            if (!runtime_grow) {
+                if (need > cap_b || avail_b < need) return false;
+            } else if (need <= cap_b) {
+                if (avail_b < need) return false;
+            } else {
+                const size_t reserve_b = static_cast<size_t>(core::vram_room(total_b));
+                if (avail_b < reserve_b || avail_b - reserve_b < need) return false;
+                const size_t budget_b = avail_b - reserve_b;
+                const int64_t grow_t = cap_t > 0 ? ((cap_t + cap_t / 2 + CH - 1) / CH) * CH : t;
+                if (grow_t > t && bytes_for(grow_t) <= budget_b) {
+                    t = grow_t;
+                    need = bytes_for(t);
+                }
+            }
+        }
         release();
         if (!strata::gpu::alloc_device(&q, (size_t) ((qt + 8) * qc)) ||
             !strata::gpu::alloc_device(&k, (size_t) (t * c)) || !strata::gpu::alloc_device(&vt, (size_t) (t * c)) ||
@@ -221,10 +242,24 @@ struct Paged {
     const int8_t* i8 = nullptr;
     const uint16_t* sc = nullptr;   // i8's scales
     const uint8_t* q4 = nullptr;
+    const uint8_t* i4r = nullptr;
+    const uint16_t* sink = nullptr; // optional BF16 sink rows [n_sink][kv_heads][hd]
     const int32_t* table = nullptr;
     int64_t kv_heads = 0, ps = 0, hd = 0;
+    int i4r_bits = 0, n_sink = 0;
+    bool is_v = false;
     float at(int64_t t, int64_t c, int64_t) const {
-        const int64_t h = c / hd, d = c - h * hd, cell = ((int64_t) table[t / ps] * kv_heads + h) * ps + t % ps;
+        const int64_t h = c / hd, d = c - h * hd;
+        if (i4r != nullptr) {
+            if (kv_is_sink_pos(t, n_sink) && sink != nullptr) {
+                const uint16_t bf = sink[kv_sink_row_offset(t, h, kv_heads, hd) + d];
+                return sycl::bit_cast<float>(static_cast<uint32_t>(bf) << 16);
+            }
+            const int64_t cell = ((int64_t) table[t / ps] * kv_heads + h) * ps + t % ps;
+            const uint8_t* r = i4r + cell * (int64_t) strata::kernels::i4r::row_bytes((int) hd, i4r_bits, is_v);
+            return strata::kernels::i4r::value(r, (int) hd, i4r_bits, (int) d, is_v);
+        }
+        const int64_t cell = ((int64_t) table[t / ps] * kv_heads + h) * ps + t % ps;
         if (f16 != nullptr) return f32_from_f16(f16[cell * hd + d]);
         if (i8 != nullptr) return (float) i8[cell * hd + d] * f32_from_f16(sc[cell * (hd / 64) + d / 64]);
         const uint8_t* blk = q4 + (cell * (hd / 32) + d / 32) * 18;   // block_q4_0 (kv_q4.hpp): its scale, 16 bytes
@@ -239,7 +274,20 @@ struct Paged {
             for (int u = 0; u < U; ++u) x[u] = 0.f;
             return;
         }
-        const int64_t h = c / hd, d = c - h * hd, cell = ((int64_t) table[t / ps] * kv_heads + h) * ps + t % ps;
+        const int64_t h = c / hd, d = c - h * hd;
+        if (i4r != nullptr) {
+            if (kv_is_sink_pos(t, n_sink) && sink != nullptr) {
+                const uint16_t* sp = sink + kv_sink_row_offset(t, h, kv_heads, hd) + d;
+#pragma unroll
+                for (int u = 0; u < U; ++u) x[u] = sycl::bit_cast<float>(static_cast<uint32_t>(sp[u]) << 16);
+                return;
+            }
+            const int64_t cell = ((int64_t) table[t / ps] * kv_heads + h) * ps + t % ps;
+            const uint8_t* r = i4r + cell * (int64_t) strata::kernels::i4r::row_bytes((int) hd, i4r_bits, is_v);
+            strata::kernels::i4r::values<U>(r, (int) hd, i4r_bits, (int) d, x, is_v);
+            return;
+        }
+        const int64_t cell = ((int64_t) table[t / ps] * kv_heads + h) * ps + t % ps;
         if (f16 != nullptr) {
             Dense(f16 + cell * hd + d).load(0, 0, 0, true, x);
         } else if (i8 != nullptr) {
@@ -1652,12 +1700,14 @@ bool run_causal(sycl::queue& q, const uint16_t* q16, const Paged& k16, const Pag
     if ((kind != 1 && kind != 2) || kv_heads <= 0 || heads % kv_heads != 0 || Tq > Tk || pos0 + Tq > Tk) return false;
     Bufs& b = causal_bufs_of(q);
     const int64_t C = heads * HD, CK = kv_heads * HD, Tkp = (Tk + CH - 1) / CH * CH, Tqp = (Tq + CH - 1) / CH * CH;
-    if (!b.grow(Tk, CK, kv_heads, Tq, C, heads, true)) return false;   // the keys' rows, the queries'
+    if (!b.grow(Tk, CK, kv_heads, Tq, C, heads, true, true)) return false;   // the keys' rows, the queries'
+    // i4r/i6r/k5v4 pools and q16 are already Hadamard-rotated; applying H again would invert the rotation.
+    const bool rot = k16.i4r == nullptr;
     key_stats<Paged>(q, k16, v16, Tk, CK, b.part, b.mean, b.sv);
     prep_i8<HD, Paged>(q, nullptr, k16, v16, b.mean, b.sv, Tk, Tkp, kv_heads, 0.f, nullptr, b.k, b.vt, nullptr, b.sk,
-                       true);
+                       rot);
     prep_i8<HD>(q, q16, q16, q16, b.mean, b.sv, Tq, Tqp, heads, 1.4426950408889634f / std::sqrt((float) HD), b.q,
-                nullptr, nullptr, b.sq, nullptr, true);
+                nullptr, nullptr, b.sq, nullptr, rot);
     const float* sv = b.sv;
     if (kind == 1) {
         using K = Kernel<true, HD, HD == 128 ? QT : 1>;
@@ -1760,10 +1810,22 @@ bool flash_attn_i8_causal(const uint16_t* q16, const QsaAttnPools& pools, int64_
     k.kv_heads = v.kv_heads = kv_heads;
     k.ps = v.ps = page_size;
     k.hd = v.hd = head_dim;
-    k.f16 = pools.k_pool, v.f16 = pools.v_pool;
-    if (k.f16 == nullptr) k.i8 = pools.k_q, k.sc = pools.k_scale, k.q4 = k.i8 == nullptr ? pools.k_q4 : nullptr;
-    if (v.f16 == nullptr) v.i8 = pools.v_q, v.sc = pools.v_scale, v.q4 = v.i8 == nullptr ? pools.v_q4 : nullptr;
-    auto none = [](const i8::Paged& p) { return p.f16 == nullptr && p.i8 == nullptr && p.q4 == nullptr; };
+    v.is_v = true;
+    if (pools.k_i4r != nullptr && pools.v_i4r != nullptr && kv_i4r_bits_ok(pools.i4r_bits)) {
+        k.i4r = pools.k_i4r;
+        v.i4r = pools.v_i4r;
+        k.sink = pools.k_sink;
+        v.sink = pools.v_sink;
+        k.i4r_bits = v.i4r_bits = pools.i4r_bits;
+        k.n_sink = v.n_sink = pools.kv_sink_tokens;
+    } else {
+        k.f16 = pools.k_pool, v.f16 = pools.v_pool;
+        if (k.f16 == nullptr) k.i8 = pools.k_q, k.sc = pools.k_scale, k.q4 = k.i8 == nullptr ? pools.k_q4 : nullptr;
+        if (v.f16 == nullptr) v.i8 = pools.v_q, v.sc = pools.v_scale, v.q4 = v.i8 == nullptr ? pools.v_q4 : nullptr;
+    }
+    auto none = [](const i8::Paged& p) {
+        return p.f16 == nullptr && p.i8 == nullptr && p.q4 == nullptr && p.i4r == nullptr;
+    };
     if (none(k) || none(v)) return false;
     sycl::queue& q = core::Runtime::get().stream(stream);
     const bool ok = head_dim == 128 ? i8::run_causal<128>(q, q16, k, v, Tq, Tk, heads, kv_heads, pos0, out16)
@@ -1786,6 +1848,26 @@ void flash_attn_i8_causal_release(void* stream) {
     std::lock_guard<std::mutex> g(of.mu);
     q.wait();
     of.b.release();
+}
+
+void flash_attn_i8_causal_trim(void* stream) {
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    size_t free_b = 0, total_b = 0;
+    size_t cap_b = 0;
+    if (strata::gpu::mem_info(&free_b, &total_b)) {
+        cap_b = total_b / 32;
+    } else {
+        uint64_t f = 0;
+        uint64_t t = q.get_device().get_info<sycl::info::device::global_mem_size>();
+        core::apply_vram_limit(f, t);
+        cap_b = static_cast<size_t>(t / 32);
+    }
+    i8::CausalOf& of = core::Runtime::of_queue(q).queue_item<i8::CausalOf>(q);
+    std::lock_guard<std::mutex> g(of.mu);
+    if (of.b.held > cap_b) {
+        q.wait();
+        of.b.release();
+    }
 }
 
 uint64_t flash_attn_i8_prefix_bytes(int64_t P, int64_t heads) { return i8::Prefix::bytes(P, heads); }

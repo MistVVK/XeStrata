@@ -17,6 +17,7 @@
 #include <thread>
 #include <typeindex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace strata::core {
@@ -77,6 +78,8 @@ public:
     // An engine stream for copies and events alone, on the GPU's copy engine where the device reports a copy-only
     // queue group (Level Zero); elsewhere an ordinary engine stream.  No kernel may go on it.
     sycl::queue* create_copy_stream();
+    /// True if `stream` was created on a hardware copy-only queue group where compute kernels cannot be submitted.
+    bool is_copy_only_stream(const void* stream) const;
     // Whether the GPU still answers (issue #10): Level Zero's zeDeviceGetStatus, "answers" or "lost" (or its result
     // code); "unknown" for a backend or a build without that call.  Safe after a failure: it submits no work.
     std::string device_status();
@@ -130,6 +133,12 @@ public:
     static bool drain_for_stop(std::chrono::milliseconds limit) noexcept;
     // Exceptional teardown cannot unwind past memory still in use by the GPU.
     void free(void* pointer) noexcept;
+    // Frees USM on this context after the caller has already completed checked stream_sync on all owning queues.
+    void free_synced(void* pointer) noexcept;
+    // Monotonic context generation assigned when this Runtime is created (used for peer access ref-counting).
+    uint64_t context_gen() const { return context_gen_; }
+    // Short bounded poll (poll_ms step up to max_ms) for asynchronous xe-driver VRAM reclamation after free_synced.
+    bool settle_vram_bounded(int max_ms, int poll_ms = 2) const;
     // Builds every kernel the binary carries for the device, on a thread of its own (the program: strata generate),
     // so that their modules are loaded while the model is: SYCL builds a kernel's on its first launch, and the first
     // verify window took 22 module loads, 30 ms of its first token, on the RTX 4070.  A kernel the device cannot run
@@ -178,6 +187,7 @@ private:
     void watch();
     bool measure_marks();
     int ordinal_;
+    uint64_t context_gen_ = 0;
     std::string pci_;
     std::mutex error_mutex_;
     std::exception_ptr error_;
@@ -185,8 +195,9 @@ private:
     std::optional<uint64_t> free_before_context_;
     sycl::context context_;
     sycl::queue compute_, transfer_;
-    std::mutex streams_mutex_;
+    mutable std::mutex streams_mutex_;
     std::list<sycl::queue> streams_;
+    std::unordered_set<const sycl::queue*> copy_only_streams_;
     // the queues' belongings (queue_item), destroyed before the queues and the context they free memory on
     struct ItemBase { virtual ~ItemBase() = default; };
     template <class T> struct Item : ItemBase {

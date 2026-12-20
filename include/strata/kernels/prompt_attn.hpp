@@ -45,4 +45,8 @@ bool prompt_attn(const float* q, const QsaAttnPools& pools, int64_t pos0, int64_
 /// kernel kept (the matrix engines' where it does not take a shape), its buffers taken now as the timing takes them.
 void prompt_attn_tune(const QsaShapes& s, int pool_format, int64_t max_cells, void* stream, bool timed = true);
 
+/// Releases any prompt attention scratch on `stream` that grew past the normal cap (total VRAM / 32) during a long
+/// prompt, returning that VRAM before post-prefill allocations (e.g. MoE expert refill or dynamic vision buffers).
+void prompt_attn_trim_scratch(void* stream);
+
 }  // namespace strata::kernels

@@ -201,6 +201,7 @@ std::optional<uint64_t> free_before_context_probe(const sycl::device& d) {
 // Read before the executable-kernel probe creates a context: the later process-memory delta must include that
 // probe's retained runtime allocations as well as the main context's.
 std::map<std::string, uint64_t> g_free_before_probe;
+std::atomic<bool> g_single_gpu_latch{false};
 
 // The GPUs the engine can drive, device 0 first: the GPU chosen below, then the others in the same order of
 // preference.  Read once.
@@ -218,6 +219,7 @@ std::vector<sycl::device> find_devices() {
     for (auto& c : w) c = (char) std::tolower((unsigned char) c);
     const char* force_probe_env = strata::env_get("FORCE_PROBE_KERNEL");
     const bool force_probe = force_probe_env != nullptr && force_probe_env[0] == '1' && force_probe_env[1] == '\0';
+    const bool single_only = single_gpu_latched();
     // Probe discrete GPUs and any explicitly selected PCI device first so that if the SPIR-V (Level Zero) backend
     // is already verified to have executable kernels, non-target integrated GPUs on the same backend skip spawning a
     // throwaway sycl::context + IGC JIT while remaining discoverable for explicit multi-GPU use.
@@ -225,15 +227,35 @@ std::vector<sycl::device> find_devices() {
     engine_gpus.reserve(gpu_devices.size());
     for (const auto& d : gpu_devices)
         if (engine_backend(d)) engine_gpus.push_back(d);
+    if (single_only) {
+        // Order candidates by preference BEFORE creating any SYCL context so secondary GPUs are never touched (v2 B01).
+        std::stable_sort(engine_gpus.begin(), engine_gpus.end(), [&w](const sycl::device& x, const sycl::device& y) {
+            if (!w.empty() && (pci_of(x) == w) != (pci_of(y) == w)) return pci_of(x) == w;
+            const bool ix = integrated(x), iy = integrated(y);
+            if (ix != iy) return iy;
+            const auto mx = x.get_info<sycl::info::device::global_mem_size>();
+            const auto my = y.get_info<sycl::info::device::global_mem_size>();
+            if (mx != my) return mx > my;
+            return x.get_info<sycl::info::device::max_compute_units>() >
+                   y.get_info<sycl::info::device::max_compute_units>();
+        });
+    }
     std::vector<size_t> probe_order;
     probe_order.reserve(engine_gpus.size());
-    for (size_t i = 0; i < engine_gpus.size(); ++i) {
-        const bool primary_pass = !integrated(engine_gpus[i]) || (!w.empty() && pci_of(engine_gpus[i]) == w);
-        if (primary_pass) probe_order.push_back(i);
-    }
-    for (size_t i = 0; i < engine_gpus.size(); ++i) {
-        const bool primary_pass = !integrated(engine_gpus[i]) || (!w.empty() && pci_of(engine_gpus[i]) == w);
-        if (!primary_pass) probe_order.push_back(i);
+    if (single_only) {
+        for (size_t i = 0; i < engine_gpus.size(); ++i) {
+            if (!w.empty() && pci_of(engine_gpus[i]) != w) continue;
+            probe_order.push_back(i);
+        }
+    } else {
+        for (size_t i = 0; i < engine_gpus.size(); ++i) {
+            const bool primary_pass = !integrated(engine_gpus[i]) || (!w.empty() && pci_of(engine_gpus[i]) == w);
+            if (primary_pass) probe_order.push_back(i);
+        }
+        for (size_t i = 0; i < engine_gpus.size(); ++i) {
+            const bool primary_pass = !integrated(engine_gpus[i]) || (!w.empty() && pci_of(engine_gpus[i]) == w);
+            if (!primary_pass) probe_order.push_back(i);
+        }
     }
     std::vector<sycl::device> candidates;
     std::string refused;
@@ -262,6 +284,7 @@ std::vector<sycl::device> find_devices() {
         }
         if (!skip_probe && d.get_backend() == sycl::backend::ext_oneapi_level_zero) lz_probe_ok = true;
         candidates.push_back(d);
+        if (single_only) break;
     }
     if (candidates.empty()) throw DeviceError(refused.empty() ? no_gpu_listed() : "no usable GPU" + refused);
     // setup names the card by PCI address: Level Zero's own numbering can include GPUs that setup does not list
@@ -845,9 +868,11 @@ std::optional<uint64_t> measure_before_context(const sycl::device& device) {
     }
     return std::nullopt;
 }
+std::atomic<uint64_t> g_runtime_context_gen{1};
 }  // namespace
 
-Runtime::Runtime(int ordinal, const sycl::device& device) : ordinal_(ordinal), pci_(pci_of(device)), device_(device),
+Runtime::Runtime(int ordinal, const sycl::device& device) : ordinal_(ordinal),
+    context_gen_(g_runtime_context_gen.fetch_add(1, std::memory_order_relaxed)), pci_(pci_of(device)), device_(device),
     free_before_context_(measure_before_context(device_)), context_(device_),
     compute_(context_, device_, handler(), sycl::property::queue::in_order{}),
     transfer_(context_, device_, handler(), sycl::property::queue::in_order{}), watchdog_([this] { watch(); }) {
@@ -972,6 +997,7 @@ sycl::queue* Runtime::create_copy_stream() {
                 std::lock_guard<std::mutex> lock(streams_mutex_);
                 sycl::queue* q = &streams_.emplace_back(
                     sycl::make_queue<sycl::backend::ext_oneapi_level_zero>(in, context_, handler()));
+                copy_only_streams_.insert(q);
                 static std::atomic<bool> said{false};
                 if (!said.exchange(true))
                     std::fprintf(stderr, "xestrata: the prompt's expert copies on the GPU's copy engine (queue group %u; "
@@ -1032,7 +1058,14 @@ void Runtime::destroy_stream(sycl::queue* stream) {
         items_.erase(stream);
     }
     std::lock_guard<std::mutex> lock(streams_mutex_);
+    copy_only_streams_.erase(stream);
     streams_.remove_if([stream](const sycl::queue& q) { return &q == stream; });
+}
+
+bool Runtime::is_copy_only_stream(const void* stream) const {
+    if (stream == nullptr) return false;
+    std::lock_guard<std::mutex> lock(streams_mutex_);
+    return copy_only_streams_.count(static_cast<const sycl::queue*>(stream)) != 0;
 }
 
 Runtime& Runtime::of_queue(sycl::queue& q) {
@@ -1443,6 +1476,16 @@ void Runtime::free(void* pointer) noexcept {
     }
 }
 
+void Runtime::free_synced(void* pointer) noexcept {
+    if (!pointer) return;
+    try {
+        sycl::free(pointer, context_);
+    } catch (const std::exception& e) {
+        if (is_device_lost_exception(e)) gpu_fatal(kExitGpuFatal, "device_lost", e.what(), ordinal_);
+        fatal(e.what());
+    }
+}
+
 namespace {
 uint64_t env_mib(const char* name) {
     const char* v = strata::env_get(name);
@@ -1583,6 +1626,25 @@ bool driver_free_memory(const sycl::device& d, uint64_t& free) {
     return true;
 }
 }  // namespace
+
+bool Runtime::settle_vram_bounded(int max_ms, int poll_ms) const {
+    if (max_ms <= 0 || integrated_gpu(device_) || !device_.has(sycl::aspect::ext_intel_pci_address)) return true;
+    std::string pci = pci_;
+    for (auto& c : pci) c = (char) std::tolower((unsigned char) c);
+    uint64_t total = 0, used = 0;
+    if (!xe_vram(pci, total, used)) return true;
+    const int step = std::max(1, poll_ms);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
+    constexpr uint64_t kStill = 1ull << 20;   // <= 1 MiB change in one step: settled
+    for (;;) {
+        if (std::chrono::steady_clock::now() >= deadline) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(step));
+        uint64_t now = 0;
+        if (!xe_vram(pci, total, now)) return true;
+        if (now + kStill >= used) return true;
+        used = now;
+    }
+}
 
 // The SYCL runtime's free memory (ext_intel_free_memory) comes on Level Zero from the driver's usable-memory property,
 // or, from a driver without it (compute-runtime 26.05), from sysman, whose zesInit fails for every GPU when one of
@@ -1816,5 +1878,65 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
     const uint64_t offset = used_ + padding;
     used_ = offset + bytes;
     return static_cast<uint8_t*>(base_) + offset;
+}
+
+bool layer_split_off_env() noexcept {
+    const char* v = strata::env_get("LAYER_SPLIT");
+    if (v == nullptr) return false;
+    std::string s(v);
+    for (auto& c : s) c = (char) std::tolower((unsigned char) c);
+    return s == "off" || s == "0" || s == "false";
+}
+
+void set_single_gpu_latch(bool enabled) noexcept {
+    if (enabled) g_single_gpu_latch.store(true, std::memory_order_release);
+}
+
+bool single_gpu_latched() noexcept {
+    return g_single_gpu_latch.load(std::memory_order_acquire) || layer_split_off_env();
+}
+
+void apply_linkless_gpu_adapter(bool igpu_candidate_active) {
+#if defined(__linux__)
+    if (std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2") != nullptr) return;
+    auto linkless = [](const std::string& dev) {
+        std::ifstream f("/sys/bus/pci/devices/" + dev + "/current_link_speed");
+        std::string v;
+        return !f || !std::getline(f, v) || v.rfind("Unknown", 0) == 0;
+    };
+    auto is_intel_vendor = [](const std::string& dev) {
+        std::ifstream f("/sys/bus/pci/devices/" + dev + "/vendor");
+        std::string v;
+        return f && std::getline(f, v) && (v.rfind("0x8086", 0) == 0 || v.rfind("0X8086", 0) == 0);
+    };
+    bool all = true, any = false, any_intel_linkless = false;
+    if (const char* pci = strata::env_get("GPU_PCI"); pci != nullptr && *pci != '\0') {
+        any = true;
+        all = linkless(pci);
+    }
+    if (DIR* d = opendir("/sys/bus/pci/devices")) {
+        bool scan_all = true, scan_any = false;
+        while (const dirent* e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            std::ifstream c(std::string("/sys/bus/pci/devices/") + e->d_name + "/class");
+            std::string cls;
+            if (!std::getline(c, cls) || cls.rfind("0x03", 0) != 0) continue;
+            scan_any = true;
+            const bool ll = linkless(e->d_name);
+            scan_all = scan_all && ll;
+            if (ll && is_intel_vendor(e->d_name)) any_intel_linkless = true;
+        }
+        closedir(d);
+        if (!any) {
+            any = scan_any;
+            all = scan_all;
+        }
+    }
+    if ((any && all) || (igpu_candidate_active && any_intel_linkless)) {
+        setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 0);
+    }
+#else
+    (void) igpu_candidate_active;
+#endif
 }
 }  // namespace strata::core

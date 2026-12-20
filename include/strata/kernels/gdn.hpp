@@ -78,6 +78,8 @@ struct TreeRowsCompactArgs {
     int64_t r_dim = 0;
     float* tap_buf = nullptr;
     int64_t tap_dim = 0;
+    float* hist_snap = nullptr;
+    int64_t hist_snap_dim = 0;
 };
 
 /// Promote off-trunk accepted KV cells in-place across up to kMaxLayers QSA layers in one launch (supports kv_mode

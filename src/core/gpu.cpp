@@ -39,6 +39,8 @@ namespace sx = sycl::ext::oneapi::experimental;
 struct Event {
     std::optional<sycl::event> ev;
     bool timing = false;
+    bool recorded = false;
+    int device = -1;
 };
 
 struct Graph {
@@ -61,6 +63,21 @@ std::map<const void*, std::pair<size_t, int>> g_live;   // the block's bytes and
 size_t g_live_bytes = 0;
 std::map<int, size_t> g_live_on;                        // per engine device
 std::map<int, size_t> g_live_peak;                      // high-water mark per engine device
+
+struct PeerKey {
+    int src = -1;
+    int dst = -1;
+    uint64_t src_gen = 0;
+    uint64_t dst_gen = 0;
+    bool operator<(const PeerKey& o) const {
+        if (src != o.src) return src < o.src;
+        if (dst != o.dst) return dst < o.dst;
+        if (src_gen != o.src_gen) return src_gen < o.src_gen;
+        return dst_gen < o.dst_gen;
+    }
+};
+std::mutex g_peer_mu;
+std::map<PeerKey, int> g_peer_refs;
 
 std::string refusal_state() {
     size_t held = 0, n = 0;
@@ -237,6 +254,16 @@ Stream stream_create(bool high_priority) {
 Stream stream_create_copy() {
     try { return rt().create_copy_stream(); }
     catch (const std::exception& e) { fail("stream_create_copy", e); return nullptr; }
+}
+
+bool stream_is_copy_only(Stream s) {
+    if (s == nullptr) return false;
+    try {
+        auto* r = core::Runtime::owner_of_stream(s);
+        return r != nullptr && r->is_copy_only_stream(s);
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 void stream_destroy(Stream s) {
@@ -520,6 +547,41 @@ void free(const void* p) {
     (owner ? *owner : rt()).free(const_cast<void*>(p));
 }
 
+void free_batch_synced(int device, const void* const* ptrs, size_t count) {
+    if (ptrs == nullptr || count == 0) return;
+    std::vector<const void*> to_free;
+    to_free.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const void* p = ptrs[i];
+        if (p == nullptr) continue;
+        if (core::hip_arena::free_if_owned(p)) continue;
+        to_free.push_back(p);
+    }
+    if (to_free.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_live_mu);
+        for (const void* p : to_free) {
+            if (auto it = g_live.find(p); it != g_live.end()) {
+                g_live_bytes -= it->second.first;
+                g_live_on[it->second.second] -= it->second.first;
+                g_live.erase(it);
+            }
+        }
+    }
+    core::Runtime& fallback = (device >= 0 && device < core::Runtime::count()) ? core::Runtime::at(device) : rt();
+    for (const void* p : to_free) {
+        core::Runtime* owner = core::Runtime::owner(p);
+        (owner ? *owner : fallback).free_synced(const_cast<void*>(p));
+    }
+}
+
+bool settle_vram_fast(int device, int max_ms, int poll_ms) {
+    try {
+        core::Runtime& r = (device >= 0 && device < core::Runtime::count()) ? core::Runtime::at(device) : rt();
+        return r.settle_vram_bounded(max_ms, poll_ms);
+    } catch (const std::exception& e) { return fail("settle_vram_fast", e); }
+}
+
 namespace {
 
 // Whether a range mapped again reaches its new memory on the current device, from the copies as from the kernels.
@@ -771,7 +833,11 @@ bool copy_async_after(void* dst, const void* src, size_t bytes, Stream s, const 
             if (after != nullptr && after->ev) h.depends_on(*after->ev);
             if (bytes > 0) h.memcpy(dst, src, bytes);
         });
-        if (done != nullptr) done->ev = e;
+        if (done != nullptr) {
+            done->ev = e;
+            done->recorded = true;
+            done->device = rt_of(s).ordinal();
+        }
         return true;
     } catch (const std::exception& e) { return fail("copy_async_after", e); }
 }
@@ -882,6 +948,7 @@ bool host_register_on(int device, void* p, size_t bytes) {
 bool peer_access(int a, int b) {
 #if defined(SYCL_EXT_ONEAPI_PEER_ACCESS)
     try {
+        if (a == b || a < 0 || b < 0 || a >= core::Runtime::count() || b >= core::Runtime::count()) return false;
         sycl::device da = core::Runtime::at(a).device();   // a copy: ext_oneapi_can_access_peer is not const
         const sycl::device& db = core::Runtime::at(b).device();
         if (da.get_backend() != db.get_backend()) return false;
@@ -896,6 +963,108 @@ bool peer_access(int a, int b) {
 #endif
 }
 
+bool enable_peer_access(int src, int dst) {
+#if defined(SYCL_EXT_ONEAPI_PEER_ACCESS)
+    try {
+        if (src == dst || src < 0 || dst < 0 || src >= core::Runtime::count() || dst >= core::Runtime::count()) {
+            g_error = "enable_peer_access: invalid or identical device ordinals";
+            return false;
+        }
+        if (!same_backend(src, dst) || !peer_access(src, dst) || !peer_access(dst, src)) {
+            g_error = "enable_peer_access: bidirectional peer access unsupported";
+            return false;
+        }
+        auto& rsrc = core::Runtime::at(src);
+        auto& rdst = core::Runtime::at(dst);
+        const PeerKey key{src, dst, rsrc.context_gen(), rdst.context_gen()};
+        std::lock_guard<std::mutex> lock(g_peer_mu);
+        int& ref = g_peer_refs[key];
+        if (ref == 0) {
+            sycl::device da = rsrc.device();
+            da.ext_oneapi_enable_peer_access(rdst.device());
+        }
+        ++ref;
+        return true;
+    } catch (const std::exception& e) { return fail("enable_peer_access", e); }
+#else
+    (void) src;
+    (void) dst;
+    g_error = "enable_peer_access: SYCL_EXT_ONEAPI_PEER_ACCESS not supported by toolchain";
+    return false;
+#endif
+}
+
+bool disable_peer_access(int src, int dst) {
+#if defined(SYCL_EXT_ONEAPI_PEER_ACCESS)
+    try {
+        if (src == dst || src < 0 || dst < 0 || src >= core::Runtime::count() || dst >= core::Runtime::count()) {
+            g_error = "disable_peer_access: invalid device ordinals";
+            return false;
+        }
+        auto& rsrc = core::Runtime::at(src);
+        auto& rdst = core::Runtime::at(dst);
+        const PeerKey key{src, dst, rsrc.context_gen(), rdst.context_gen()};
+        std::lock_guard<std::mutex> lock(g_peer_mu);
+        auto it = g_peer_refs.find(key);
+        if (it == g_peer_refs.end() || it->second <= 0) {
+            g_error = "disable_peer_access: reference count underflow";
+            return false;
+        }
+        --it->second;
+        if (it->second == 0) {
+            g_peer_refs.erase(it);
+            sycl::device da = rsrc.device();
+            da.ext_oneapi_disable_peer_access(rdst.device());
+        }
+        return true;
+    } catch (const std::exception& e) { return fail("disable_peer_access", e); }
+#else
+    (void) src;
+    (void) dst;
+    return false;
+#endif
+}
+
+bool copy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, Stream s, const char* what,
+                     int layer) {
+    if (bytes == 0) return true;
+    try {
+        if (src_dev == dst_dev || src_dev < 0 || dst_dev < 0 || src_dev >= core::Runtime::count() ||
+            dst_dev >= core::Runtime::count()) {
+            g_error = "copy_peer_async: invalid device ordinals";
+            return false;
+        }
+        if (dst == nullptr || src == nullptr) {
+            g_error = "copy_peer_async: null pointer";
+            return false;
+        }
+        auto& rsrc = core::Runtime::at(src_dev);
+        auto& rdst = core::Runtime::at(dst_dev);
+        if (rsrc.device().get_backend() != rdst.device().get_backend()) {
+            g_error = "copy_peer_async: cross-backend peer copy forbidden";
+            return false;
+        }
+        {
+            const PeerKey key{src_dev, dst_dev, rsrc.context_gen(), rdst.context_gen()};
+            std::lock_guard<std::mutex> lock(g_peer_mu);
+            auto it = g_peer_refs.find(key);
+            if (it == g_peer_refs.end() || it->second <= 0) {
+                g_error = "copy_peer_async: peer access not enabled for directed pair";
+                return false;
+            }
+        }
+        sycl::queue& queue = s != nullptr ? *static_cast<sycl::queue*>(s) : rsrc.compute();
+        auto& owner = core::Runtime::of_queue(queue);
+        if (owner.ordinal() != src_dev) {
+            g_error = "copy_peer_async: stream does not belong to source device";
+            return false;
+        }
+        core::Runtime::CopyWatch watch(owner, what, bytes, layer);
+        queue.memcpy(dst, src, bytes);
+        return true;
+    } catch (const std::exception& e) { return fail("copy_peer_async", e); }
+}
+
 bool same_backend(int a, int b) {
     try { return core::Runtime::at(a).device().get_backend() == core::Runtime::at(b).device().get_backend(); }
     catch (const std::exception& e) { return fail("same_backend", e); }
@@ -906,14 +1075,14 @@ std::string device_name(int device) {
     catch (const std::exception& e) { fail("device_name", e); return {}; }
 }
 
-void host_unregister_on(int device, void* p) {
-    try { sx::release_from_device_copy(p, core::Runtime::at(device).context()); }
-    catch (const std::exception& e) { fail("host_unregister_on", e); }
+bool host_unregister_on(int device, void* p) {
+    try { sx::release_from_device_copy(p, core::Runtime::at(device).context()); return true; }
+    catch (const std::exception& e) { return fail("host_unregister_on", e); }
 }
 
-void host_unregister(void* p) {
-    try { sx::release_from_device_copy(p, rt().context()); }
-    catch (const std::exception& e) { fail("host_unregister", e); }
+bool host_unregister(void* p) {
+    try { sx::release_from_device_copy(p, rt().context()); return true; }
+    catch (const std::exception& e) { return fail("host_unregister", e); }
 }
 
 bool launch_host(Stream s, std::function<void()> fn) {
@@ -932,18 +1101,39 @@ bool event_create(Event** e, bool timing) {
 void event_destroy(Event* e) { delete e; }
 
 bool event_record(Event* e, Stream s) {
+    if (e == nullptr) { g_error = "event_record: null event"; return false; }
     // an event without timing is a barrier where the runtime measured timestamps to slow the waits (measure_marks)
     try {
         auto& queue = q(s);
-        e->ev = e->timing || !rt_of(s).marks_by_barrier() ? sx::submit_profiling_tag(queue)
-                                                          : queue.ext_oneapi_submit_barrier();
+        auto& owner = rt_of(s);
+        e->ev = e->timing || !owner.marks_by_barrier() ? sx::submit_profiling_tag(queue)
+                                                       : queue.ext_oneapi_submit_barrier();
+        e->recorded = true;
+        e->device = owner.ordinal();
         return true;
     }
-    catch (const std::exception& ex) { return fail("event_record", ex); }
+    catch (const std::exception& ex) {
+        e->ev.reset();
+        e->recorded = false;
+        e->device = -1;
+        return fail("event_record", ex);
+    }
+}
+
+bool event_recorded(const Event* e) { return e != nullptr && e->recorded && e->ev.has_value(); }
+
+void event_reset(Event* e) {
+    if (e == nullptr) return;
+    e->ev.reset();
+    e->recorded = false;
+    e->device = -1;
 }
 
 Status event_status(const Event* e) {
-    if (!e->ev) return Status::Done;
+    if (!event_recorded(e)) {
+        g_error = "event_status: event was not recorded";
+        return Status::Failed;
+    }
     try {
         return e->ev->get_info<sycl::info::event::command_execution_status>() ==
                sycl::info::event_command_status::complete ? Status::Done : Status::Pending;
@@ -953,13 +1143,22 @@ Status event_status(const Event* e) {
 bool event_query(const Event* e) { return event_status(e) == Status::Done; }
 
 bool event_sync(const Event* e) {
-    if (!e->ev) return true;
-    try { rt().wait(*e->ev, "event sync"); return true; }
+    if (!event_recorded(e)) {
+        g_error = "event_sync: event was not recorded";
+        return false;
+    }
+    try {
+        core::Runtime& owner = (e->device >= 0 && e->device < core::Runtime::count())
+                                   ? core::Runtime::at(e->device)
+                                   : rt();
+        owner.wait(*e->ev, "event sync");
+        return true;
+    }
     catch (const std::exception& ex) { return fail("event_sync", ex); }
 }
 
 bool stream_wait_event(Stream s, const Event* e) {
-    if (!e->ev) return true;
+    if (!event_recorded(e)) return true;
     try { q(s).ext_oneapi_submit_barrier({*e->ev}); return true; }
     catch (const std::exception& ex) { return fail("stream_wait_event", ex); }
 }
@@ -1072,7 +1271,11 @@ bool graph_launch(const Graph* g, Stream s, Event* done) {
         core::record_gpu_launch("graph_launch", -1, static_cast<int32_t>(std::min<size_t>(g->nodes, INT32_MAX)),
                                 static_cast<uint32_t>(g->nodes), 1, 1, 0, 0, 0, rt_of(s).ordinal());
         const sycl::event ev = q(s).ext_oneapi_graph(g->exec);
-        if (done != nullptr) done->ev = ev;
+        if (done != nullptr) {
+            done->ev = ev;
+            done->recorded = true;
+            done->device = rt_of(s).ordinal();
+        }
         return true;
     }
     catch (const std::exception& e) { return fail("graph_launch", e); }

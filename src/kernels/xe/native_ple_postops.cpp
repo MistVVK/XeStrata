@@ -18,6 +18,7 @@
 #define STRATA_DEVICE_ARCH_TAG_TU xe_native_ple_postops
 #include "strata/kernels/device_arch_tag.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -243,6 +244,90 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
         }
         for (int r = 0; r < HISTORY; ++r) history[size_t(c) * HISTORY + r] = h[r];
     });
+}
+
+void native_ple_postops_tree_snap(float* key, float* hidden, const float* value, const float* history,
+                                  const PleWeights& w, float* query_norm, float* gated, float* gate_out, int T,
+                                  const int16_t* parent_host, float* snap, void* stream, int n_embd) {
+    constexpr int kMaxTreeT = 16;
+    if (!stream || T <= 0 || T > kMaxTreeT || !key || !hidden || !value || !history || !query_norm || !gated ||
+        !gate_out || !parent_host)
+        throw std::invalid_argument("native PLE postops tree: null input or invalid tree size");
+    struct TreeAncTable {
+        int32_t tap[kMaxTreeT][4];        // >=0: query_norm[idx], <0: history[-idx - 1]
+        int32_t hist_src[kMaxTreeT][9];   // >=0: query_norm[idx], <0: history[-idx - 1]
+    };
+    TreeAncTable tbl{};
+    for (int t = 0; t < T; ++t) {
+        int32_t chain[kMaxTreeT];
+        int depth_cnt = 0;
+        int cur = t;
+        while (cur >= 0 && cur < T && depth_cnt < kMaxTreeT) {
+            chain[depth_cnt++] = cur;
+            const int par = parent_host[cur];
+            if (par >= cur) break;
+            cur = par;
+        }
+        for (int k = 0; k < 4; ++k) {
+            const int lag = 9 - 3 * k;   // 9, 6, 3, 0
+            if (lag < depth_cnt) {
+                tbl.tap[t][k] = chain[lag];
+            } else {
+                const int h_idx = 9 + (depth_cnt - 1) - lag;
+                tbl.tap[t][k] = -(std::clamp(h_idx, 0, HISTORY - 1) + 1);
+            }
+        }
+        for (int r = 0; r < HISTORY; ++r) {
+            const int p = r + depth_cnt - HISTORY;
+            if (p >= 0) {
+                const int lag_from_t = (HISTORY - 1) - r;
+                tbl.hist_src[t][r] = chain[lag_from_t];
+            } else {
+                const int h_idx = r + depth_cnt;
+                tbl.hist_src[t][r] = -(std::clamp(h_idx, 0, HISTORY - 1) + 1);
+            }
+        }
+    }
+    const int N = n_embd > 0 ? n_embd : NG_N_EMBD;
+    const int D = H * N;
+    auto& q = queue_for(stream);
+    const int rows = T * H;
+    const size_t total = size_t(T) * (size_t) D;
+    rms_rep(q, key, w.norm_key, key, rows, N);
+    rms_rep(q, hidden, w.norm_query, query_norm, rows, N);
+    gate(q, key, query_norm, gate_out, rows, 1.0f / std::sqrt(float(N)), N);
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+        const size_t i = id[0], t = i / (size_t) D, d = i % (size_t) D;
+        gated[i] = value[t * (size_t) N + d % (size_t) N] * gate_out[t * H + d / (size_t) N];
+    });
+    rms_rep(q, gated, w.norm_conv, query_norm, rows, N);
+    const uint16_t* weights = w.conv1d_f16;
+    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        const int t = int(i / (size_t) D), c = int(i % (size_t) D);
+        float sum = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const int src = tbl.tap[t][k];
+            const float x = src >= 0 ? query_norm[size_t(src) * (size_t) D + c]
+                                     : history[size_t(c) * HISTORY + (-src - 1)];
+            const float term = x * f32_from_f16(weights[c * 4 + k]);
+            sum = k == 0 ? term : sum + term;
+        }
+        hidden[i] = hidden[i] + (gated[i] + silu(sum));
+    });
+    if (snap != nullptr) {
+        q.parallel_for(sycl::range<1>((size_t) D), [=](sycl::id<1> id) {
+            const int c = int(id[0]);
+            for (int t = 0; t < T; ++t) {
+                float* out = snap + size_t(t) * HISTORY * (size_t) D + size_t(c) * HISTORY;
+                for (int r = 0; r < HISTORY; ++r) {
+                    const int src = tbl.hist_src[t][r];
+                    out[r] = src >= 0 ? query_norm[size_t(src) * (size_t) D + c]
+                                      : history[size_t(c) * HISTORY + (-src - 1)];
+                }
+            }
+        });
+    }
 }
 
 }  // namespace strata::kernels

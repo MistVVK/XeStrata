@@ -40,4 +40,12 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream,
                                    int n_embd = 0);
 
+/// Tree-topology Layer 1 PLE postops (v5 §2.2.2): each node t in [0, T) attends along its tree ancestor chain
+/// `parent_host[t]` (root parent < 0) for dilated conv taps (-9, -6, -3, 0), falling back to window-start `history`
+/// when depth is shorter than the lag, and writes each node's 9-slot post-node history to `snap[t]`.
+/// Does NOT mutate `history` in place; commit() installs the accepted leaf's snapshot from compacted `snap`.
+void native_ple_postops_tree_snap(float* key, float* hidden, const float* value, const float* history,
+                                  const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
+                                  const int16_t* parent_host, float* snap, void* stream, int n_embd = 0);
+
 } // namespace strata::kernels

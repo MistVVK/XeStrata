@@ -30,7 +30,8 @@ void tree_compact_rows(const TreeRowsCompactArgs& a, void* stream) {
     const int64_t s2 = a.idx_raw_l != nullptr ? a.n_qsa * a.id_dim : 0;
     const int64_t s3 = a.r_buf != nullptr ? a.r_dim : 0;
     const int64_t s4 = a.tap_buf != nullptr ? a.tap_dim : 0;
-    const int64_t total = s0 + s1 + s2 + s3 + s4;
+    const int64_t s5 = a.hist_snap != nullptr ? a.hist_snap_dim : 0;
+    const int64_t total = s0 + s1 + s2 + s3 + s4 + s5;
     if (total <= 0) return;
     constexpr size_t kWg = 256;
     const size_t n_global = ((size_t) total + kWg - 1) / kWg * kWg;
@@ -72,10 +73,16 @@ void tree_compact_rows(const TreeRowsCompactArgs& a, void* stream) {
             for (int p = 0; p < a.n_pairs; ++p) {
                 a.r_buf[(int64_t) a.dst[p] * a.r_dim + col] = a.r_buf[(int64_t) a.src[p] * a.r_dim + col];
             }
-        } else {
+        } else if (gid < s0 + s1 + s2 + s3 + s4) {
             const int64_t col = gid - (s0 + s1 + s2 + s3);
             for (int p = 0; p < a.n_pairs; ++p) {
                 a.tap_buf[(int64_t) a.dst[p] * a.tap_dim + col] = a.tap_buf[(int64_t) a.src[p] * a.tap_dim + col];
+            }
+        } else {
+            const int64_t col = gid - (s0 + s1 + s2 + s3 + s4);
+            for (int p = 0; p < a.n_pairs; ++p) {
+                a.hist_snap[(int64_t) a.dst[p] * a.hist_snap_dim + col] =
+                    a.hist_snap[(int64_t) a.src[p] * a.hist_snap_dim + col];
             }
         }
     });

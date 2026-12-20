@@ -401,6 +401,11 @@ void logits_i8(const WeightDev& head_i8, const float* x, int64_t ldx, int M, flo
 /// out[i] = dot(W_i8[vocab_map ? vocab_map[cand[i]] : cand[i]], x) for i in [0, n_cand).
 void logits_i8_indexed(const WeightDev& head_i8, const float* x, const int32_t* cand, const int32_t* vocab_map,
                        int n_cand, float* out, void* stream);
+/// Multi-column (M in 1..8) indexed int8 lm_head for zero-copy draft subsets (both unrotated SignedI8 and MIX2 v2):
+/// y[m * ldy + j] = dot(W_i8[ids[j]], x[m * ldx ..]) for m in [0, M), j in [0, n_ids).
+/// When `head_i8.form.is_mix_v2()` is true, `act_scratch` must hold at least align256(M * K) + M * (K / 128) * 4 B.
+void logits_i8_indexed_multi(const WeightDev& head_i8, const float* x, int64_t ldx, int M, const int32_t* ids,
+                             int n_ids, float* y, int64_t ldy, void* stream, void* act_scratch = nullptr);
 
 /// Embedding lookup from canonical row-major IQR table (TrellisLut, TrellisMad, SignedI8, ScalarTable, Zero).
 /// Applies inverse unnormalized fwht128 when `embed_canonical.form.rotated` is true.

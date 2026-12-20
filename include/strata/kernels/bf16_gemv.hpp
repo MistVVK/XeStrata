@@ -37,6 +37,14 @@ void f32_gemv_fp32_mmvf(const float* x, const float* w, float* y, int64_t n_in, 
 /// read once, every output bit-identical to its own single-row call.  ldx even.
 void f32_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const float* w, float* y, int64_t ldy, int64_t n_in,
                               int64_t n_out, int n_tok, void* stream);
+/// Indexed BF16-weight/FP32-activation GEMV for n_tok (1..8) rows:
+/// y[t * ldy + j] = dot(w[ids[j]], x[t * ldx ..]) for j in [0, n_ids). Out-of-range ids yield -1e30f.
+void bf16_gemv_fp32_indexed(const float* x, int64_t ldx, const uint16_t* w, const int32_t* ids, int64_t n_ids,
+                            float* y, int64_t ldy, int64_t n_in, int64_t n_vocab, int n_tok, void* stream);
+/// Indexed F32-weight/FP32-activation GEMV for n_tok (1..8) rows:
+/// y[t * ldy + j] = dot(w[ids[j]], x[t * ldx ..]) for j in [0, n_ids). Out-of-range ids yield -1e30f.
+void f32_gemv_fp32_indexed(const float* x, int64_t ldx, const float* w, const int32_t* ids, int64_t n_ids,
+                           float* y, int64_t ldy, int64_t n_in, int64_t n_vocab, int n_tok, void* stream);
 /// y[t * ldy + j] = x[t * ldx ..] . w[j * n_in ..] for n_tok rows at once, F32 throughout: the prompt's router and
 /// shared-expert gate, where n_tok is hundreds and the MMVF would read the activations again for every output.  Sums
 /// in another order than the MMVF (the same values to rounding).

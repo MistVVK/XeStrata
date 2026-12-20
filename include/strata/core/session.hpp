@@ -23,8 +23,10 @@
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -98,6 +100,29 @@ struct SessionState {
     /// Looped adapter: one Twindex runtime per extra core pass (its QSA states hold that pass's own keys, so
     /// each pass compresses and selects through its own engine, with the physical layer's fit).
     std::vector<std::shared_ptr<TwindexEngine>> twindex_passes;
+    /// Shared fatal failure boundary across stages and window parities (v5 §2.2.1).
+    struct CorruptState {
+        std::atomic<bool> flag{false};
+        mutable std::mutex mu;
+        std::string reason;
+        bool is_corrupt() const noexcept { return flag.load(std::memory_order_acquire); }
+        void latch(const std::string& why) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (reason.empty()) reason = why.empty() ? "session corrupt" : why;
+            flag.store(true, std::memory_order_release);
+        }
+        std::string message() const {
+            std::lock_guard<std::mutex> lk(mu);
+            return reason;
+        }
+    };
+    std::shared_ptr<CorruptState> corrupt = std::make_shared<CorruptState>();
+    bool is_corrupt() const noexcept { return corrupt && corrupt->is_corrupt(); }
+    void mark_corrupt(const std::string& why) {
+        if (!corrupt) corrupt = std::make_shared<CorruptState>();
+        corrupt->latch(why);
+    }
+    std::string corrupt_reason() const { return corrupt ? corrupt->message() : std::string(); }
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10

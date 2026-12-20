@@ -2937,4 +2937,196 @@ bool gpu_stamp_available() {
 #endif
 }
 
+namespace {
+inline uint16_t f32_to_bf16_rne(float v) {
+    uint32_t u = sycl::bit_cast<uint32_t>(v);
+    if ((u & 0x7f800000u) == 0x7f800000u) {
+        return (u & 0x007fffffu) ? (uint16_t) ((u >> 16) | 0x0040u) : (uint16_t) (u >> 16);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return (uint16_t) (u >> 16);
+}
+inline float bf16_to_f32_exact(uint16_t h) {
+    return sycl::bit_cast<float>((uint32_t) h << 16);
+}
+}  // namespace
+
+void decode_handoff_pack(void* dst_wire, int row0, int T, size_t row_stride, bool bf16, const float* R,
+                         const float* bo, const float* inj2, int64_t n_embd, int hc, void* stream) {
+    if (T <= 0 || n_embd <= 0 || hc <= 0) return;
+    const size_t r_elems = (size_t) hc * (size_t) n_embd;
+    const size_t bo_elems = (size_t) n_embd;
+    const size_t inj_elems = (size_t) hc;
+    const size_t bf16_bytes = ((r_elems + bo_elems) * 2u + 15u) & ~size_t(15u);
+    const size_t total_u32_per_row = row_stride / 4u;
+    const size_t total = (size_t) T * total_u32_per_row;
+    auto* base = static_cast<uint8_t*>(dst_wire) + (size_t) row0 * row_stride;
+    auto& q = Q(stream);
+    const sycl::event e = q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+            const size_t idx = id[0];
+            const size_t t = idx / total_u32_per_row;
+            const size_t w = idx % total_u32_per_row;
+            uint32_t* row_u32 = reinterpret_cast<uint32_t*>(base + t * row_stride);
+            if (!bf16) {
+                if (w < r_elems) {
+                    row_u32[w] = sycl::bit_cast<uint32_t>(R[t * r_elems + w]);
+                } else if (w < r_elems + bo_elems) {
+                    row_u32[w] = sycl::bit_cast<uint32_t>(bo[t * bo_elems + (w - r_elems)]);
+                } else if (w < r_elems + bo_elems + inj_elems) {
+                    row_u32[w] = sycl::bit_cast<uint32_t>(inj2[t * inj_elems + (w - r_elems - bo_elems)]);
+                } else {
+                    row_u32[w] = 0u;
+                }
+            } else {
+                const size_t byte_off = w * 4u;
+                if (byte_off < bf16_bytes) {
+                    const size_t e0 = w * 2u;
+                    const size_t e1 = e0 + 1u;
+                    auto fetch = [&](size_t eidx) -> uint16_t {
+                        if (eidx < r_elems) return f32_to_bf16_rne(R[t * r_elems + eidx]);
+                        if (eidx < r_elems + bo_elems) return f32_to_bf16_rne(bo[t * bo_elems + (eidx - r_elems)]);
+                        return 0u;
+                    };
+                    const uint32_t lo = (uint32_t) fetch(e0);
+                    const uint32_t hi = (uint32_t) fetch(e1);
+                    row_u32[w] = lo | (hi << 16);
+                } else {
+                    const size_t inj_i = (byte_off - bf16_bytes) / 4u;
+                    if (inj_i < inj_elems) {
+                        row_u32[w] = sycl::bit_cast<uint32_t>(inj2[t * inj_elems + inj_i]);
+                    } else {
+                        row_u32[w] = 0u;
+                    }
+                }
+            }
+        });
+    });
+    done(stream, e, "decode_handoff_pack");
+}
+
+void decode_handoff_unpack(const void* src_wire, int row0, int T, size_t row_stride, bool bf16, float* R,
+                           float* bo, float* inj2, int64_t n_embd, int hc, void* stream) {
+    if (T <= 0 || n_embd <= 0 || hc <= 0) return;
+    const size_t r_elems = (size_t) hc * (size_t) n_embd;
+    const size_t bo_elems = (size_t) n_embd;
+    const size_t inj_elems = (size_t) hc;
+    const size_t bf16_bytes = ((r_elems + bo_elems) * 2u + 15u) & ~size_t(15u);
+    const size_t elems_per_row = r_elems + bo_elems + inj_elems;
+    const size_t total = (size_t) T * elems_per_row;
+    const auto* base = static_cast<const uint8_t*>(src_wire) + (size_t) row0 * row_stride;
+    auto& q = Q(stream);
+    const sycl::event e = q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+            const size_t idx = id[0];
+            const size_t t = idx / elems_per_row;
+            const size_t j = idx % elems_per_row;
+            const uint8_t* row_ptr = base + t * row_stride;
+            if (!bf16) {
+                const float* row_f = reinterpret_cast<const float*>(row_ptr);
+                const float v = row_f[j];
+                if (j < r_elems) R[t * r_elems + j] = v;
+                else if (j < r_elems + bo_elems) bo[t * bo_elems + (j - r_elems)] = v;
+                else inj2[t * inj_elems + (j - r_elems - bo_elems)] = v;
+            } else {
+                if (j < r_elems) {
+                    const uint16_t* row_h = reinterpret_cast<const uint16_t*>(row_ptr);
+                    R[t * r_elems + j] = bf16_to_f32_exact(row_h[j]);
+                } else if (j < r_elems + bo_elems) {
+                    const uint16_t* row_h = reinterpret_cast<const uint16_t*>(row_ptr);
+                    bo[t * bo_elems + (j - r_elems)] = bf16_to_f32_exact(row_h[j]);
+                } else {
+                    const float* inj_f = reinterpret_cast<const float*>(row_ptr + bf16_bytes);
+                    inj2[t * inj_elems + (j - r_elems - bo_elems)] = inj_f[j - r_elems - bo_elems];
+                }
+            }
+        });
+    });
+    done(stream, e, "decode_handoff_unpack");
+}
+
+void fp32_to_bf16_rows(const float* src, uint16_t* dst, size_t count, void* stream) {
+    if (count == 0) return;
+    auto& q = Q(stream);
+    const sycl::event e = q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+            const size_t i = id[0];
+            dst[i] = f32_to_bf16_rne(src[i]);
+        });
+    });
+    done(stream, e, "fp32_to_bf16_rows");
+}
+
+void bf16_to_fp32_rows(const uint16_t* src, float* dst, size_t count, void* stream) {
+    if (count == 0) return;
+    auto& q = Q(stream);
+    const sycl::event e = q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+            const size_t i = id[0];
+            dst[i] = bf16_to_f32_exact(src[i]);
+        });
+    });
+    done(stream, e, "bf16_to_fp32_rows");
+}
+
+void helper_tok_add_guarded(float* dst, const float* src, int64_t n_elems, const uint32_t* abort_flag,
+                            const uint32_t* ready_flag, void* stream) {
+    if (n_elems <= 0) return;
+    auto& q = Q(stream);
+    const sycl::event e = q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::range<1>((size_t) n_elems), [=](sycl::id<1> id) {
+            if (abort_flag != nullptr && read_host(abort_flag) != 0u) return;
+            if (ready_flag != nullptr && read_host(ready_flag) >= 0x80000000u) return;
+            const size_t i = id[0];
+            dst[i] += src[i];
+        });
+    });
+    done(stream, e, "helper_tok_add_guarded");
+}
+
+void init_moe_base(float* out, const float* shared, const float* shared_gate, int64_t T, int64_t n_embd,
+                   bool add_to_out, void* stream) {
+    if (T <= 0 || n_embd <= 0) return;
+    const size_t total = (size_t) T * (size_t) n_embd;
+    const size_t cols = (size_t) n_embd;
+    auto& q = Q(stream);
+    const sycl::event e = q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+            const size_t i = id[0];
+            const size_t t = i / cols;
+            float acc = add_to_out ? out[i] : 0.0f;
+            if (shared != nullptr) {
+                const float g = shared_gate != nullptr ? (1.0f / (1.0f + sycl::exp(-shared_gate[t]))) : 1.0f;
+                acc = sycl::fma(shared[i], g, acc);
+            }
+            out[i] = acc;
+        });
+    });
+    done(stream, e, "init_moe_base");
+}
+
+void remote_weighted_token_reduce(const float* parts, const int32_t* tok, const float* weights, int n_entries,
+                                  int n_tok, int64_t n_embd, float* out, void* stream) {
+    if (n_tok <= 0 || n_embd <= 0) return;
+    const size_t total = (size_t) n_tok * (size_t) n_embd;
+    const size_t cols = (size_t) n_embd;
+    auto& q = Q(stream);
+    const sycl::event e = q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+            const size_t idx = id[0];
+            const int t = (int) (idx / cols);
+            const size_t col = idx % cols;
+            float sum = 0.0f;
+            for (int j = 0; j < n_entries; ++j) {
+                if (tok[j] == t) {
+                    sum += weights[j] * parts[(size_t) j * cols + col];
+                }
+            }
+            out[idx] = sum;
+        });
+    });
+    done(stream, e, "remote_weighted_token_reduce");
+}
+
 }  // namespace strata::kernels

@@ -836,6 +836,19 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 
         // ---- the pool, on the bytes the doorbell published.  **THESE ARE LAYER `l`'s EXPERTS.**
         if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, k, y_miss);
+        if (s.db->pool_failed) {
+            err = s.db->pool_fail != nullptr ? std::string(s.db->pool_fail)
+                                             : ("session_loop: expert pool failed at layer " + std::to_string(l));
+            doorbell_abort(*s.db);
+            s.mark_corrupt(err);
+            (void) strata::gpu::stream_sync(cs);
+            return false;
+        }
+        if (!doorbell_publish_helper_layer(*s.db, l, err)) {
+            s.mark_corrupt(err);
+            (void) strata::gpu::stream_sync(cs);
+            return false;
+        }
 
         // ---- **AND THEY ARE COMBINED BY LAYER `l`, NOT BY LAYER `l+1`.**
         //
@@ -1075,21 +1088,41 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
                 const strata::gpu::Status st = strata::gpu::stream_status(cs);
                 if (st == strata::gpu::Status::Failed) {
                     err = "session_run_token: layer " + std::to_string(l) + ": " + strata::gpu::last_error();
+                    doorbell_abort(*s.db);
+                    s.mark_corrupt(err);
                     return false;
                 }
                 if (st == strata::gpu::Status::Done && *seq < want) {
                     err = "session_run_token: layer " + std::to_string(l) + " never rang (graph finished)";
+                    doorbell_abort(*s.db);
+                    s.mark_corrupt(err);
                     return false;
                 }
             }
             if (now - t0 > std::chrono::seconds(20)) {
                 err = "session_run_token: timed out waiting for layer " + std::to_string(l);
+                doorbell_abort(*s.db);
+                s.mark_corrupt(err);
+                (void) strata::gpu::stream_sync(cs);
                 return false;
             }
         }
         const auto t1 = Clock::now();
         progress_at("token: the CPU experts of layer", l);
         if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, s.k, y_miss_host);
+        if (s.db->pool_failed) {
+            err = s.db->pool_fail != nullptr ? std::string(s.db->pool_fail)
+                                             : ("session_run_token: expert pool failed at layer " + std::to_string(l));
+            doorbell_abort(*s.db);
+            s.mark_corrupt(err);
+            (void) strata::gpu::stream_sync(cs);
+            return false;
+        }
+        if (!doorbell_publish_helper_layer(*s.db, l, err)) {
+            s.mark_corrupt(err);
+            (void) strata::gpu::stream_sync(cs);
+            return false;
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
         *flag = want;

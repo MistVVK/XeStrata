@@ -93,6 +93,18 @@ uint64_t unreported_vram_margin(const std::string& pci, uint64_t total);
 /// The device's largest allocation, under STRATA_MAX_ALLOC_MIB.
 uint64_t max_alloc_bytes();
 
+/// True when `XESTRATA_LAYER_SPLIT=off` suppresses all multi-GPU split/helper/iGPU escalation (v5 §1.1, §6.1).
+bool layer_split_off_env() noexcept;
+
+/// Latches single-GPU enumeration before SYCL context creation (`B01`: no secondary GPU contexts/probes).
+void set_single_gpu_latch(bool enabled) noexcept;
+bool single_gpu_latched() noexcept;
+
+/// Must be invoked before SYCL initialization (Runtime::count / Runtime::get): sets SYCL_UR_USE_LEVEL_ZERO_V2=0
+/// when the selected primary or an active iGPU helper candidate is a linkless (current_link_speed == "Unknown")
+/// Intel integrated GPU (v5 §1.1).
+void apply_linkless_gpu_adapter(bool igpu_candidate_active);
+
 class Runtime;
 
 class DeviceError : public std::runtime_error {

@@ -44,6 +44,8 @@ std::string failure_report(const std::exception& e);
 Stream stream_create(bool high_priority = false);
 /// A stream for copies and events alone (Runtime::create_copy_stream): the copy engine where the device has one.
 Stream stream_create_copy();
+/// True if `s` targets a hardware copy-only queue group (compute kernels must not be submitted to it).
+bool stream_is_copy_only(Stream s);
 void stream_destroy(Stream s);
 bool stream_sync(Stream s);
 /// What a poll found (stream_status, event_status).  Failed: the query itself failed, its message in last_error(); a
@@ -83,6 +85,11 @@ template <class T> bool alloc_device(T** p, size_t bytes) { *p = static_cast<T*>
 template <class T> bool alloc_host(T** p, size_t bytes) { *p = static_cast<T*>(alloc_host(bytes)); return *p; }
 /// Frees device or host USM after draining the runtime's queues (null is a no-op).
 void free(const void* p);
+/// Frees a batch of USM pointers on `device` after the caller has completed checked stream_sync on all owning queues.
+/// Avoids per-pointer Runtime::finish() barriers while updating device_held tracking atomically.
+void free_batch_synced(int device, const void* const* ptrs, size_t count);
+/// Short bounded poll for asynchronous xe-driver VRAM reclamation after free_batch_synced.
+bool settle_vram_fast(int device, int max_ms = 20, int poll_ms = 2);
 /// The device address of host USM (itself); false for memory that is not host USM.
 bool is_host_usm(const void* p);
 inline bool device_pointer(void** d, const void* h) {
@@ -184,13 +191,21 @@ bool host_register_on(int device, void* p, size_t bytes);
 /// Whether engine device `a`'s kernels can access device `b`'s memory directly (sycl_ext_oneapi_peer_access: NVLink
 /// or PCIe peer-to-peer, one backend); false for devices of different backends or without the extension.
 bool peer_access(int a, int b);
+/// Enables or disables peer access for directed pair `(src, dst)` with per-(pair, context generation) reference
+/// counting. Requires same backend, distinct devices, and bidirectional peer_access capability.
+bool enable_peer_access(int src, int dst);
+bool disable_peer_access(int src, int dst);
+/// Submits an async device-to-device peer copy on stream `s` (owned by `src_dev`) from `src` (on `src_dev`) to
+/// `dst` (on `dst_dev`). Requires active peer access for `(src_dev, dst_dev)`.
+bool copy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, Stream s,
+                     const char* what = "GPU peer copy", int layer = -1);
 /// Whether engine devices `a` and `b` are run by the same backend (Level Zero, CUDA, HIP): one maker's runtime, whose
 /// host USM and registrations the other device's runtime may not take.
 bool same_backend(int a, int b);
 /// The device's name as the runtime reports it.
 std::string device_name(int device);
-void host_unregister_on(int device, void* p);
-void host_unregister(void* p);
+bool host_unregister_on(int device, void* p);
+bool host_unregister(void* p);
 
 /// Runs `fn` on a host thread after the work already on `s`; later work on `s` waits for it (cudaLaunchHostFunc).
 bool launch_host(Stream s, std::function<void()> fn);
@@ -201,10 +216,15 @@ bool event_create(Event** e, bool timing = false);
 void event_destroy(Event* e);
 /// Marks the current end of `s`.
 bool event_record(Event* e, Stream s);
-/// Done when the marked position has been reached (and when nothing was recorded).
+/// Whether `e` currently holds a recorded queue position.
+bool event_recorded(const Event* e);
+/// Clears a recorded event back to the unrecorded state (caller must ensure all waiters finished).
+void event_reset(Event* e);
+/// Done when the marked position has been reached. Returns Failed if `e` was not recorded.
 Status event_status(const Event* e);
-/// event_status(e) == Done: a failed query reads as "not yet", for a caller that waits elsewhere.
+/// event_status(e) == Done: a failed or unrecorded query reads as false.
 bool event_query(const Event* e);
+/// Waits on the recording device's runtime (and checks async exceptions). Returns false if `e` was not recorded.
 bool event_sync(const Event* e);
 /// Makes later work on `s` wait for the marked position (cudaStreamWaitEvent).
 bool stream_wait_event(Stream s, const Event* e);

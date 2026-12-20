@@ -101,6 +101,8 @@ struct WeightRef {
     const void* hc_q8 = nullptr;
     /// Format of hc_q8 (strata::kernels::HcQuantFmt: 0=Q8_0, 1=Q4_1, 2=Q4_0, 3=Q5_0, 4=Q6_0).
     uint8_t hc_q8_fmt = 0;
+    /// Per-instance 4-slot BF16 dequantization scratch owned by NativeDense (isolates multi-GPU stages).
+    void* const* hc_scratch = nullptr;
     /// Optional Q8_0 row-split copy (`kNativeQ8Rows`) of a BF16 decode projection (router, PLE, indexer, GDN a/b),
     /// owned by NativeDense; `data` keeps the BF16 copy for prefill.
     const void* bf16_q8 = nullptr;

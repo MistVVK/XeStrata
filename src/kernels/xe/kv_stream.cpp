@@ -20,7 +20,9 @@
 
 namespace strata::kernels {
 
-template <int RT> class KvResolveKernel;   // asked for its work-group (work_group_upto_1024)
+template <int RT, bool Prefetch = false> class KvResolveKernel;   // asked for its work-group (work_group_upto_1024)
+template <int RT> using KvResolveDemandKernel = KvResolveKernel<RT, false>;
+template <int RT> using KvResolvePrefetchKernel = KvResolveKernel<RT, true>;
 
 namespace {
 
@@ -141,14 +143,14 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
 
 namespace {
 // The resolve kernel: one work-group of RT work-items (1024 where the device takes it).
-template <int RT>
+template <int RT, bool Prefetch = false>
 void resolve_launch(sycl::queue& queue, const KvStreamMap mm, const int32_t* ids, const int32_t* steps, int nq,
                     int capi, int page_size) {
     queue.submit([&](sycl::handler& hd) {
         sycl::local_accessor<int, 1> sh(sycl::range<1>(2), hd);          // s_nmiss, s_cut
         sycl::local_accessor<int, 1> warp_sums(sycl::range<1>(32), hd);
-        hd.parallel_for<KvResolveKernel<RT>>(sycl::nd_range<1>(RT, RT),
-                                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        hd.parallel_for<KvResolveKernel<RT, Prefetch>>(sycl::nd_range<1>(RT, RT),
+                                                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const auto grp = it.get_group();
             const int tid = (int) it.get_local_id(0);
             local_atomic<int> s_nmiss(sh[0]);
@@ -160,23 +162,40 @@ void resolve_launch(sycl::queue& queue, const KvStreamMap mm, const int32_t* ids
                 const int width = steps[q * kStepCount + kStepWidth];
                 const int32_t* qi = ids + (long long) q * capi;
                 for (int i = tid; i < width; i += RT) {
-                    const int b = qi[i] / page_size;
-                    if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+                    const int id_i = qi[i];
+                    if constexpr (Prefetch) {
+                        if (id_i < 0) continue;
+                    }
+                    const int b = id_i / page_size;
+                    if constexpr (Prefetch) {
+                        if (b < 0 || b >= (int) mm.n_blocks) continue;
+                        if (i > 0 && qi[i - 1] >= 0 && qi[i - 1] / page_size == b) continue;
+                    } else {
+                        if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+                    }
                     ++lookups;
                     const int sl = mm.page_table[b];
                     if (sl >= 0) {
                         mm.slot_stamp[sl] = epoch;
-                        mm.slot_ref[sl] = 1;
+                        if constexpr (!Prefetch) mm.slot_ref[sl] = 1;
                     } else if (sl == -1) {
                         int expected = -1;
-                        if (global_atomic<int32_t>(mm.page_table[b]).compare_exchange_strong(expected, -2))
-                            mm.miss_block[s_nmiss.fetch_add(1)] = b;
+                        if (global_atomic<int32_t>(mm.page_table[b]).compare_exchange_strong(expected, -2)) {
+                            const int idx = s_nmiss.fetch_add(1);
+                            if constexpr (Prefetch) {
+                                if (idx < (int) mm.n_slots) mm.miss_block[idx] = b;
+                                else mm.page_table[b] = -1;
+                            } else {
+                                mm.miss_block[idx] = b;
+                            }
+                        }
                     }
                 }
             }
             const int tot_lookups = sycl::reduce_over_group(grp, lookups, sycl::plus<int>());
             sycl::group_barrier(grp);
-            const int need = sh[0], n = (int) mm.n_slots;
+            const int raw_need = sh[0], n = (int) mm.n_slots;
+            const int need = Prefetch ? (raw_need < n ? raw_need : n) : raw_need;
             int hand = mm.ctl[1], got = 0;
             for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
                 const int j = (int) (((long long) hand + tid) % n);
@@ -209,27 +228,31 @@ void resolve_launch(sycl::queue& queue, const KvStreamMap mm, const int32_t* ids
                 if (old >= 0) mm.page_table[old] = -1;
                 mm.slot_block[sl] = b;
                 mm.slot_stamp[sl] = epoch;
-                mm.slot_ref[sl] = 1;
+                mm.slot_ref[sl] = Prefetch ? 0 : 1;
                 mm.page_table[b] = sl;
             }
             if (tid == 0) {
                 mm.ctl[0] = epoch;
                 mm.ctl[1] = hand;
                 mm.ctl[2] = placed;
-                if (placed < need) mm.ctl[3] = 1;
-                auto* c = reinterpret_cast<unsigned long long*>(mm.ctl + 4);
-                c[0] += (unsigned long long) placed;
-                c[1] += (unsigned long long) tot_lookups;
-                c[2] += 1ull;
+                if constexpr (!Prefetch) {
+                    if (placed < need) mm.ctl[3] = 1;
+                    auto* c = reinterpret_cast<unsigned long long*>(mm.ctl + 4);
+                    c[0] += (unsigned long long) placed;
+                    c[1] += (unsigned long long) tot_lookups;
+                    c[2] += 1ull;
+                } else {
+                    (void) tot_lookups;
+                }
             }
         });
     });
 }
-}  // namespace
 
-void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
-                       const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
-                       void* stream) {
+template <bool Prefetch>
+void kv_stream_resolve_impl(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                            const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                            void* stream, const char* what) {
     if (n_q <= 0) return;
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0)
         throw core::DeviceError("kv_stream: a block's scale run must be a multiple of 16 bytes");
@@ -237,15 +260,16 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     // see the same slot and may both take it for two misses (upstream f3925cf).  The engine never streams with fewer
     // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
     auto& queue = queue_for(stream);
-    const int rt = xe::work_group_upto_1024<KvResolveKernel>(queue);
+    const int rt = Prefetch ? xe::work_group_upto_1024<KvResolvePrefetchKernel>(queue)
+                            : xe::work_group_upto_1024<KvResolveDemandKernel>(queue);
     if (m.n_slots < rt)
         throw core::DeviceError("kv_stream: " + std::to_string(m.n_slots) + " slots is fewer than the resolve block (" +
                                 std::to_string(rt) + "): the clock sweep would take a slot twice");
     const KvStreamMap mm = m;
     const int nq = (int) n_q, capi = (int) cap, page_size = (int) s.page_size;
-    if (rt == 1024) resolve_launch<1024>(queue, mm, ids, steps, nq, capi, page_size);
-    else if (rt == 512) resolve_launch<512>(queue, mm, ids, steps, nq, capi, page_size);
-    else resolve_launch<256>(queue, mm, ids, steps, nq, capi, page_size);
+    if (rt == 1024) resolve_launch<1024, Prefetch>(queue, mm, ids, steps, nq, capi, page_size);
+    else if (rt == 512) resolve_launch<512, Prefetch>(queue, mm, ids, steps, nq, capi, page_size);
+    else resolve_launch<256, Prefetch>(queue, mm, ids, steps, nq, capi, page_size);
     const Runs r = runs_of(slots, host, fmt, s);
     const auto e = queue.parallel_for(sycl::nd_range<1>(size_t{96} * 128, 128), [=](sycl::nd_item<1> it) {
         const int need = mm.ctl[2];
@@ -261,7 +285,20 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
             }
         }
     });
-    finish(stream, e, "kv_stream_resolve");
+    finish(stream, e, what);
+}
+}  // namespace
+
+void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                       const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                       void* stream) {
+    kv_stream_resolve_impl<false>(m, slots, host, fmt, ids, steps, n_q, cap, s, stream, "kv_stream_resolve");
+}
+
+void kv_stream_prefetch(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                        void* stream) {
+    kv_stream_resolve_impl<true>(m, slots, host, fmt, ids, steps, n_q, cap, s, stream, "kv_stream_prefetch");
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

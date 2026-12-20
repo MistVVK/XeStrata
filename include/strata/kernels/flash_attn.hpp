@@ -115,6 +115,7 @@ bool flash_attn_i8_causal(const uint16_t* q16, const QsaAttnPools& pools, int64_
 bool flash_attn_i8_causal_prepare(int64_t Tq, int64_t Tk, int64_t heads, int64_t kv_heads, int64_t head_dim,
                                   void* stream);
 void flash_attn_i8_causal_release(void* stream);
+void flash_attn_i8_causal_trim(void* stream);
 /// A prefix of P keys made once (flash_attn_i8_prefix_bytes of device memory, from their k16 and v16) that
 /// flash_attn_i8_prefixed's T rows attend to after their own keys, its values at their scales times v_from / v_to (a
 /// head's).

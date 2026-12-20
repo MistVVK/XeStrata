@@ -265,19 +265,47 @@ bool copy_batch_async(const CopyOp* ops, size_t count, Stream s, const char* wha
             if (q != nullptr && q->get_device().get_backend() == sycl::backend::ext_oneapi_cuda &&
                 q->ext_oneapi_get_state() != sx::queue_state::recording &&
                 batch_caps_of(q->get_device(), q->get_context()).usable) {
-                auto payload = std::make_shared<BatchPayload>();
-                payload->dsts.reserve(nonzero);
-                payload->srcs.reserve(nonzero);
-                payload->sizes.reserve(nonzero);
-                for (size_t i = 0; i < count; ++i) {
+                // Reject pointers owned by a foreign SYCL runtime's USM (e.g. Level Zero host USM) from
+                // cuMemcpyBatchAsync_v2 so unregistered cross-driver VMAs fall back cleanly to standard copy_async.
+                const sycl::context qctx = q->get_context();
+                bool foreign_usm = false;
+                uintptr_t prev_src_page = ~uintptr_t{0};
+                uintptr_t prev_dst_page = ~uintptr_t{0};
+                for (size_t i = 0; i < count && !foreign_usm; ++i) {
                     if (ops[i].bytes == 0) continue;
-                    payload->dsts.push_back(reinterpret_cast<CUdeviceptr>(ops[i].dst));
-                    payload->srcs.push_back(reinterpret_cast<CUdeviceptr>(const_cast<void*>(ops[i].src)));
-                    payload->sizes.push_back(ops[i].bytes);
+                    const uintptr_t sp = reinterpret_cast<uintptr_t>(ops[i].src) >> 26;
+                    if (sp != prev_src_page) {
+                        prev_src_page = sp;
+                        if (sycl::get_pointer_type(ops[i].src, qctx) == sycl::usm::alloc::unknown &&
+                            core::Runtime::owner(ops[i].src) != nullptr) {
+                            foreign_usm = true;
+                        }
+                    }
+                    const uintptr_t dp = reinterpret_cast<uintptr_t>(ops[i].dst) >> 26;
+                    if (!foreign_usm && dp != prev_dst_page) {
+                        prev_dst_page = dp;
+                        if (sycl::get_pointer_type(ops[i].dst, qctx) == sycl::usm::alloc::unknown &&
+                            core::Runtime::owner(ops[i].dst) != nullptr) {
+                            foreign_usm = true;
+                        }
+                    }
                 }
-                core::Runtime* owner = s != nullptr ? core::Runtime::owner_of_stream(s) : &core::Runtime::get();
-                core::Runtime::CopyWatch watch(owner != nullptr ? *owner : core::Runtime::get(), what, total_bytes, layer);
-                if (raw_cuda_batch_submit(*q, payload)) return true;
+                if (!foreign_usm) {
+                    auto payload = std::make_shared<BatchPayload>();
+                    payload->dsts.reserve(nonzero);
+                    payload->srcs.reserve(nonzero);
+                    payload->sizes.reserve(nonzero);
+                    for (size_t i = 0; i < count; ++i) {
+                        if (ops[i].bytes == 0) continue;
+                        payload->dsts.push_back(reinterpret_cast<CUdeviceptr>(ops[i].dst));
+                        payload->srcs.push_back(reinterpret_cast<CUdeviceptr>(const_cast<void*>(ops[i].src)));
+                        payload->sizes.push_back(ops[i].bytes);
+                    }
+                    core::Runtime* owner = s != nullptr ? core::Runtime::owner_of_stream(s) : &core::Runtime::get();
+                    core::Runtime::CopyWatch watch(owner != nullptr ? *owner : core::Runtime::get(), what, total_bytes,
+                                                   layer);
+                    if (raw_cuda_batch_submit(*q, payload)) return true;
+                }
             }
         } catch (const std::exception& e) {
             // Fall through to standard per-op async copies if native batch submission refuses a pointer or state.
