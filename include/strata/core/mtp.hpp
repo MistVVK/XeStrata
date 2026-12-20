@@ -98,10 +98,20 @@ public:
     bool use_vocab_file(const std::string& name);
     const std::string& vocab_file() const { return vocab_file_; }
     void share_experts(const MtpDrafter& owner) { experts_ = owner.experts_; experts_host_ = owner.experts_host_; }
-    /// DF-05: the gathered draft-head rows and vocabulary (this drafter keeps owning them), for the DFlash2 drafter
-    /// to share when they are the same bytes (the same head and vocabulary file).  rows null: the whole head.
-    struct SharedHead { const uint8_t* rows; const int32_t* vocab_dev; int64_t n; int type; };
+    /// DF-05: the gathered (or zero-copy) draft-head rows and vocabulary (this drafter keeps owning them), for the
+    /// DFlash2 drafter to share when they are the same head and vocabulary file.  rows null: full/zero-copy head.
+    struct SharedHead {
+        const uint8_t* rows = nullptr;
+        const int32_t* vocab_dev = nullptr;
+        int64_t n = 0;
+        int type = -1;
+        std::shared_ptr<DraftSubset> subset;
+    };
     SharedHead shared_head() const;
+    /// Seeds dynamic zero-copy draft-head slots (most-recent-first) from prompt tokens (no-op unless zero-copy subset).
+    bool seed_dynamic_tokens(const int32_t* ids, int64_t n, std::vector<int32_t>* dirty_out = nullptr);
+    /// Admits newly emitted out-of-subset tokens into dynamic zero-copy draft-head slots.
+    bool observe_dynamic_tokens(const int32_t* toks, int64_t n, std::vector<int32_t>* dirty_out = nullptr);
     void set_parkable_head(bool on) { parkable_head_ = on; }
     bool head_can_park() const { return subset_ && subset_->can_park(); }
     uint64_t parkable_head_bytes() const { return subset_ ? subset_->bytes() : 0; }
@@ -128,6 +138,9 @@ public:
     /// --pipeline-windows: capture the prefill graphs and size its input records for windows of up to max_t rows now,
     /// so a later prefill(sync = false) of a window neither captures nor allocates (both wait for the device).
     bool prepare_prefill(std::string& err);
+    /// Orders `verify_stream` (on the same device) or host-syncs before the verifier overwrites `R_` after an
+    /// asynchronous `prefill(..., sync=false)` (v5 §2.2.2).
+    bool wait_prefill_read(strata::gpu::Stream verify_stream, int verify_dev, std::string& err);
     strata::gpu::Stream stream() const { return cs_; }
 
     /// Whether the chain drafts one more after `n` drafts, whose probabilities are probs[0..n-1] (the window's own
@@ -263,6 +276,7 @@ private:
     strata::gpu::Graph* prefill_exec_[9] = {};
     strata::gpu::Graph* prefill_dev_exec_[9] = {};
     // --pipeline-windows 2 (chain_launch)
+    bool ensure_subset_ids_synced(std::string& err);
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
     bool force_on_ = false, chain_live_ = false;
     const float* src_R_ = nullptr;
@@ -280,6 +294,8 @@ private:
     int32_t* pf_host_ = nullptr;
     int64_t pf_host_cap_ = 0;
     strata::gpu::Event* pf_ev_ = nullptr;
+    strata::gpu::Event* pf_r_done_ = nullptr;
+    bool pf_r_done_live_ = false;
     strata::gpu::Graph* round_exec_[9] = {};
 
     struct Tensor {
@@ -312,7 +328,9 @@ private:
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), dynamic shortlist, or whole head
-    uint8_t* dhead_ = nullptr;   ///< subset_ or shortlist_ rows, ids and size, or null (the whole head)
+    uint8_t* dhead_ = nullptr;   ///< subset_ or shortlist_ rows, ids and size, or null (the whole/zero-copy head)
+    bool zero_copy_sub_ = false;
+    bool has_subset() const { return dhead_ != nullptr || zero_copy_sub_; }
     std::shared_ptr<DraftSubset> subset_;
     std::shared_ptr<DraftShortlist> shortlist_;
     /// The 2-stage exact sketch draft head (DraftHeadSketch), preferred on large vocabularies when measured faster.

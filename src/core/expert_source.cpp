@@ -31,6 +31,7 @@
 
 #include "strata/core/gpu.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/runtime.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
@@ -1340,6 +1341,7 @@ bool FileExpertSource::registered_on(int device) const {
 }
 
 void FileExpertSource::close() {
+    destroy_cold_pools();
     io_stop();
     ram_stop();
     if (complement_arena_ || xstage_) strata::gpu::device_sync();
@@ -3723,6 +3725,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
     int rotate_want = strata::env_auto("EXCHANGE_ROTATE");
     if (rotate_want < 0) {
+        const bool ram_adapt_req = strata::env_auto("RAM_ADAPT") == 1 || strata::env_auto("RAM_ADAPT2") == 1;
         uint64_t first = 0, extra = 0;
         bool mixed = false;
         for (const uint64_t b : layer_blob_bytes_)
@@ -3733,9 +3736,9 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         const uint64_t plain_total = (uint64_t) n * blob;
         extra = rotate_total > plain_total ? rotate_total - plain_total : 0;
         uint64_t have = 0;
-        if (detail::HostMemory hm; mixed && detail::host_available_memory(hm)) have = hm.available;
-        const bool room = !mixed ? false : have == 0 || have >= extra + (1ull << 30);
-        rotate_want = mixed && room ? 1 : 0;
+        if (detail::HostMemory hm; detail::host_available_memory(hm)) have = hm.available;
+        const bool room = extra == 0 ? true : (have == 0 || have >= extra + (1ull << 30));
+        rotate_want = (!ram_adapt_req && room) ? 1 : 0;
         if (mixed)
             std::fprintf(stderr, "xestrata: the exchange buffer rotation: %s (the pack's layers differ in block size: "
                                  "%.2f GiB more page-locked RAM, %.2f GiB available; XESTRATA_EXCHANGE_ROTATE=0/1 picks "
@@ -3849,6 +3852,348 @@ int64_t FileExpertSource::commit_exchanges() {
     staged_.clear();
     exchanges_ += n;
     return n;
+}
+
+void FileExpertSource::resolve_cold_budget() {
+    if (cold_budget_resolved_) return;
+    cold_budget_resolved_ = true;
+    cold_budget_bytes_ = 0;
+    if (!complement_ready_ || complement_bytes_ == 0) return;
+    const char* env = strata::env_get("COLD_BACKUP_MIB");
+    uint64_t want = 0;
+    if (env != nullptr && *env != '\0' && std::strcmp(env, "auto") != 0) {
+        char* end = nullptr;
+        const long long mib = std::strtoll(env, &end, 10);
+        if (end == env || mib <= 0) return;
+        want = static_cast<uint64_t>(mib) << 20;
+    } else {
+        want = std::min<uint64_t>(1024ull << 20, complement_bytes_ / 2);
+        detail::HostMemory hm;
+        constexpr uint64_t kHeadroom = 8ull << 30;
+        if (detail::host_available_memory(hm)) {
+            if (hm.available <= kHeadroom) want = 0;
+            else want = std::min<uint64_t>(want, hm.available - kHeadroom);
+        }
+    }
+    uint64_t max_blob = 0;
+    for (const uint64_t b : layer_blob_bytes_) max_blob = std::max(max_blob, b);
+    if (max_blob == 0 || want < max_blob) return;
+    cold_budget_bytes_ = want;
+}
+
+FileExpertSource::ColdDevicePool* FileExpertSource::ensure_cold_pool(int dev, size_t stride) {
+    resolve_cold_budget();
+    if (cold_budget_bytes_ == 0 || stride == 0) return nullptr;
+    const int key = dev < 0 ? 0 : dev;
+    auto it = cold_pools_.find(key);
+    if (it != cold_pools_.end()) return it->second.get();
+    const uint64_t remaining = cold_budget_bytes_ > cold_pool_bytes_ ? (cold_budget_bytes_ - cold_pool_bytes_) : 0;
+    size_t n_slots = static_cast<size_t>(remaining / stride);
+    if (n_slots == 0) return nullptr;
+    // Cap per-device slot count so multi-GPU splits share the cold-backup budget fairly and keep lookup small.
+    constexpr size_t kMaxSlotsPerDev = 256;
+    if (n_slots > kMaxSlotsPerDev) n_slots = kMaxSlotsPerDev;
+    auto pool = std::make_unique<ColdDevicePool>();
+    pool->dev = dev;
+    pool->slot_stride = stride;
+    pool->arena_bytes = n_slots * stride;
+    const OnDevice on(dev);
+    pool->bg_stream = strata::gpu::stream_create();
+    if (pool->bg_stream == nullptr) return nullptr;
+    void* mem = nullptr;
+    if (strata::gpu::alloc_host(&mem, pool->arena_bytes) && mem != nullptr) {
+        pool->arena = static_cast<uint8_t*>(mem);
+        pool->pinned = true;
+    } else {
+        pool->arena = static_cast<uint8_t*>(std::malloc(pool->arena_bytes));
+        pool->pinned = false;
+    }
+    if (pool->arena == nullptr) {
+        strata::gpu::stream_destroy(pool->bg_stream);
+        return nullptr;
+    }
+    pool->slots.resize(n_slots);
+    bool ev_ok = true;
+    for (size_t i = 0; i < n_slots; ++i) {
+        pool->slots[i].host_ptr = pool->arena + i * stride;
+        if (!strata::gpu::event_create(&pool->slots[i].ready_ev, false)) {
+            ev_ok = false;
+            break;
+        }
+    }
+    if (!ev_ok) {
+        for (ColdBackupSlot& sl : pool->slots) {
+            if (sl.ready_ev != nullptr) strata::gpu::event_destroy(sl.ready_ev);
+        }
+        if (pool->pinned) (void) strata::gpu::free(pool->arena);
+        else std::free(pool->arena);
+        strata::gpu::stream_destroy(pool->bg_stream);
+        return nullptr;
+    }
+    cold_pool_bytes_ += pool->arena_bytes;
+    ColdDevicePool* raw = pool.get();
+    cold_pools_.emplace(key, std::move(pool));
+    std::fprintf(stderr,
+                 "FileExpertSource: cold-expert D2H backup pool on GPU %d: %zu slots (%.1f MiB %s)\n",
+                 key, n_slots, static_cast<double>(raw->arena_bytes) / 1048576.0,
+                 raw->pinned ? "page-locked" : "pageable");
+    return raw;
+}
+
+void FileExpertSource::destroy_cold_pools() {
+    std::lock_guard<std::mutex> lk(cold_mu_);
+    for (auto& [key, pool] : cold_pools_) {
+        (void) key;
+        if (!pool) continue;
+        const OnDevice on(pool->dev);
+        if (pool->bg_stream != nullptr) (void) strata::gpu::stream_sync(pool->bg_stream);
+        for (ColdBackupSlot& sl : pool->slots) {
+            if (sl.ready_ev != nullptr) strata::gpu::event_destroy(sl.ready_ev);
+        }
+        if (pool->arena != nullptr) {
+            if (pool->pinned) (void) strata::gpu::free(pool->arena);
+            else std::free(pool->arena);
+        }
+        if (pool->bg_stream != nullptr) strata::gpu::stream_destroy(pool->bg_stream);
+    }
+    cold_pools_.clear();
+    cold_pool_bytes_ = 0;
+    cold_budget_bytes_ = 0;
+    cold_budget_resolved_ = false;
+}
+
+void FileExpertSource::stage_cold_backups(const float* usage, const int32_t* host_res, int64_t n_layers,
+                                          int64_t n_expert, int64_t max_stage,
+                                          const std::function<ColdHome(int32_t)>& locate) {
+    if (!complement_ready_ || usage == nullptr || host_res == nullptr || n_layers <= 0 || n_expert <= 0 ||
+        max_stage <= 0 || !locate) {
+        return;
+    }
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (lay.mixed() && !exchange_storage_.active()) return;
+    uint64_t max_blob = 0;
+    for (const uint64_t b : layer_blob_bytes_) max_blob = std::max(max_blob, b);
+    if (max_blob == 0) return;
+
+    std::lock_guard<std::mutex> lk(cold_mu_);
+    if (cold_corrupted_.load(std::memory_order_acquire)) return;
+    resolve_cold_budget();
+    if (cold_budget_bytes_ == 0) return;
+
+    struct Cand {
+        float score;
+        int32_t layer;
+        int32_t expert;
+        int32_t gpu_slot;
+        ColdHome home;
+    };
+    std::vector<Cand> cands;
+    cands.reserve(static_cast<size_t>(max_stage) * 4u);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const ColdHome home = locate(static_cast<int32_t>(l));
+        if (home.cache == nullptr) continue;
+        const int key = home.dev < 0 ? 0 : home.dev;
+        const auto pit = cold_pools_.find(key);
+        const ColdDevicePool* existing = pit != cold_pools_.end() ? pit->second.get() : nullptr;
+        const size_t base = static_cast<size_t>(l * n_expert);
+        for (int64_t e = 0; e < n_expert; ++e) {
+            const int32_t slot = host_res[base + static_cast<size_t>(e)];
+            if (slot < 0) continue;
+            if (has_resident(l, e)) continue;
+            if (existing != nullptr) {
+                const auto sit = existing->by_gpu_slot.find(slot);
+                if (sit != existing->by_gpu_slot.end()) {
+                    const ColdBackupSlot& b = existing->slots[sit->second];
+                    if (b.layer == static_cast<int32_t>(l) && b.expert == static_cast<int32_t>(e)) continue;
+                }
+            }
+            cands.push_back({usage[base + static_cast<size_t>(e)], static_cast<int32_t>(l),
+                             static_cast<int32_t>(e), slot, home});
+        }
+    }
+    if (cands.empty()) return;
+    const size_t k = std::min<size_t>(static_cast<size_t>(max_stage), cands.size());
+    std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(k), cands.end(),
+                      [](const Cand& a, const Cand& b) {
+                          if (a.score != b.score) return a.score < b.score;
+                          if (a.layer != b.layer) return a.layer < b.layer;
+                          return a.expert < b.expert;
+                      });
+    for (size_t i = 0; i < k; ++i) {
+        const Cand& c = cands[i];
+        ColdDevicePool* pool = ensure_cold_pool(c.home.dev, static_cast<size_t>(max_blob));
+        if (pool == nullptr || pool->slots.empty()) continue;
+        if (pool->by_gpu_slot.find(c.gpu_slot) != pool->by_gpu_slot.end()) continue;
+        // Prefer an empty slot; else evict the oldest completed slot (never blocking on an in-flight slot).
+        size_t victim = pool->slots.size();
+        uint64_t oldest = UINT64_MAX;
+        for (size_t si = 0; si < pool->slots.size(); ++si) {
+            ColdBackupSlot& sl = pool->slots[si];
+            if (sl.in_flight && strata::gpu::event_query(sl.ready_ev)) sl.in_flight = false;
+            if (sl.gpu_slot < 0 && !sl.in_flight) {
+                victim = si;
+                break;
+            }
+            if (!sl.in_flight && sl.stamp < oldest) {
+                oldest = sl.stamp;
+                victim = si;
+            }
+        }
+        if (victim >= pool->slots.size()) continue;
+        ColdBackupSlot& dst = pool->slots[victim];
+        if (dst.gpu_slot >= 0) pool->by_gpu_slot.erase(dst.gpu_slot);
+        const size_t nbytes = static_cast<size_t>(lay.blob_bytes(c.layer, c.expert));
+        if (nbytes == 0 || nbytes > pool->slot_stride) {
+            dst.layer = dst.expert = dst.gpu_slot = -1;
+            dst.bytes = 0;
+            continue;
+        }
+        const OnDevice on(pool->dev);
+        if (!strata::gpu::copy_async(dst.host_ptr, c.home.cache->device_slot(c.gpu_slot), nbytes, pool->bg_stream)) {
+            dst.layer = dst.expert = dst.gpu_slot = -1;
+            dst.bytes = 0;
+            dst.in_flight = false;
+            continue;
+        }
+        pool->bg_dirty = true;
+        if (!strata::gpu::event_record(dst.ready_ev, pool->bg_stream)) {
+            const bool drained = (pool->bg_stream != nullptr) && strata::gpu::stream_sync(pool->bg_stream);
+            if (drained) {
+                pool->bg_dirty = false;
+                dst.layer = dst.expert = dst.gpu_slot = -1;
+                dst.bytes = 0;
+                dst.in_flight = false;
+                continue;
+            }
+            // Background D2H was submitted and cannot be proven finished: pin slot ownership and stop staging.
+            dst.layer = c.layer;
+            dst.expert = c.expert;
+            dst.gpu_slot = c.gpu_slot;
+            dst.bytes = nbytes;
+            dst.stamp = ++cold_stamp_;
+            dst.in_flight = true;
+            pool->by_gpu_slot[c.gpu_slot] = victim;
+            cold_corrupted_.store(true, std::memory_order_release);
+            break;
+        }
+        dst.layer = c.layer;
+        dst.expert = c.expert;
+        dst.gpu_slot = c.gpu_slot;
+        dst.bytes = nbytes;
+        dst.stamp = ++cold_stamp_;
+        dst.in_flight = true;
+        pool->by_gpu_slot[c.gpu_slot] = victim;
+        cold_staged_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+FileExpertSource::ColdBackupStatus FileExpertSource::consume_cold_backup(
+    int32_t layer, int32_t out_expert, int dev, int32_t gpu_slot, int64_t q, size_t bytes) {
+    if (cold_corrupted_.load(std::memory_order_acquire)) return ColdBackupStatus::SyncFailed;
+    if (gpu_slot < 0 || bytes == 0) return ColdBackupStatus::Miss;
+    uint8_t* xbuf = exchange_buffer(q, layer);
+    std::lock_guard<std::mutex> lk(cold_mu_);
+    if (cold_corrupted_.load(std::memory_order_acquire)) return ColdBackupStatus::SyncFailed;
+    const int key = dev < 0 ? 0 : dev;
+    auto pit = cold_pools_.find(key);
+    if (pit == cold_pools_.end() || !pit->second) return ColdBackupStatus::Miss;
+    ColdDevicePool& pool = *pit->second;
+    auto sit = pool.by_gpu_slot.find(gpu_slot);
+    if (sit == pool.by_gpu_slot.end()) return ColdBackupStatus::Miss;
+    ColdBackupSlot& sl = pool.slots[sit->second];
+    const bool match = (sl.layer == layer && sl.expert == out_expert && sl.bytes == bytes);
+    bool sync_ok = true;
+    if (sl.in_flight) {
+        if (!strata::gpu::event_query(sl.ready_ev)) {
+            const OnDevice on(pool.dev);
+            sync_ok = strata::gpu::event_sync(sl.ready_ev);
+            if (!sync_ok && pool.bg_stream != nullptr) {
+                sync_ok = strata::gpu::stream_sync(pool.bg_stream);
+                if (sync_ok) pool.bg_dirty = false;
+            }
+        }
+        if (sync_ok) sl.in_flight = false;
+    }
+    if (!sync_ok) {
+        cold_corrupted_.store(true, std::memory_order_release);
+        return ColdBackupStatus::SyncFailed;
+    }
+    pool.by_gpu_slot.erase(sit);
+    if (match && xbuf != nullptr) {
+        std::memcpy(xbuf, sl.host_ptr, bytes);
+        cold_hits_.fetch_add(1, std::memory_order_relaxed);
+    }
+    sl.layer = sl.expert = sl.gpu_slot = -1;
+    sl.bytes = 0;
+    return (match && xbuf != nullptr) ? ColdBackupStatus::Hit : ColdBackupStatus::Miss;
+}
+
+bool FileExpertSource::invalidate_cold_slot(int dev, int32_t gpu_slot) {
+    if (cold_corrupted_.load(std::memory_order_acquire)) return false;
+    if (gpu_slot < 0) return true;
+    std::lock_guard<std::mutex> lk(cold_mu_);
+    if (cold_corrupted_.load(std::memory_order_acquire)) return false;
+    const int key = dev < 0 ? 0 : dev;
+    auto pit = cold_pools_.find(key);
+    if (pit == cold_pools_.end() || !pit->second) return true;
+    ColdDevicePool& pool = *pit->second;
+    auto sit = pool.by_gpu_slot.find(gpu_slot);
+    if (sit == pool.by_gpu_slot.end()) return true;
+    ColdBackupSlot& sl = pool.slots[sit->second];
+    if (sl.in_flight) {
+        bool sync_ok = strata::gpu::event_query(sl.ready_ev);
+        if (!sync_ok) {
+            const OnDevice on(pool.dev);
+            sync_ok = strata::gpu::event_sync(sl.ready_ev);
+            if (!sync_ok && pool.bg_stream != nullptr) {
+                sync_ok = strata::gpu::stream_sync(pool.bg_stream);
+                if (sync_ok) pool.bg_dirty = false;
+            }
+        }
+        if (!sync_ok) {
+            cold_corrupted_.store(true, std::memory_order_release);
+            return false;
+        }
+        sl.in_flight = false;
+    }
+    pool.by_gpu_slot.erase(sit);
+    sl.layer = sl.expert = sl.gpu_slot = -1;
+    sl.bytes = 0;
+    return true;
+}
+
+bool FileExpertSource::sync_and_clear_cold_backups() {
+    std::lock_guard<std::mutex> lk(cold_mu_);
+    bool all_synced = !cold_corrupted_.load(std::memory_order_acquire);
+    for (auto& [key, pool] : cold_pools_) {
+        (void) key;
+        if (!pool) continue;
+        bool any_flight = pool->bg_dirty;
+        for (const ColdBackupSlot& sl : pool->slots) {
+            if (sl.in_flight) {
+                any_flight = true;
+                break;
+            }
+        }
+        bool synced = true;
+        if (any_flight && pool->bg_stream != nullptr) {
+            const OnDevice on(pool->dev);
+            synced = strata::gpu::stream_sync(pool->bg_stream);
+            if (synced) pool->bg_dirty = false;
+        }
+        if (!synced) {
+            cold_corrupted_.store(true, std::memory_order_release);
+            all_synced = false;
+            continue;
+        }
+        pool->by_gpu_slot.clear();
+        for (ColdBackupSlot& sl : pool->slots) {
+            sl.layer = sl.expert = sl.gpu_slot = -1;
+            sl.bytes = 0;
+            sl.in_flight = false;
+        }
+    }
+    return all_synced;
 }
 
 uint64_t FileExpertSource::replacement_offset(size_t outgoing, uint64_t bytes) const {
@@ -4213,6 +4558,7 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
 }
 
 uint64_t FileExpertSource::unpin_under_pressure(uint64_t target_bytes, std::string& out_note) {
+    sync_and_clear_cold_backups();
     out_note.clear();
     if (!complement_ready_ || !complement_pinned_) return 0;
     if (complement_partial_ && complement_arena_ != nullptr) {
@@ -4287,9 +4633,12 @@ uint64_t FileExpertSource::unpin_under_pressure(uint64_t target_bytes, std::stri
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
                           int64_t k, float* out) {
-    (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;   // a previous layer already failed; do not make it worse
+    d.helper_reduce_active = false;
+    if (d.helper_tok_out != nullptr && n_embd > 0) {
+        std::memset(d.helper_tok_out, 0, (size_t) n_embd * sizeof(float));
+    }
 
     using namespace strata::kernels::cpu;
     // Clause 3: the blob's internal offsets are compile-time constants, so a mismatched geometry does not
@@ -4316,18 +4665,12 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     // so anything cached against it would be layer 0's activation reused 48 times.
     act_quant_q8_1(x_f, H, d.act);
 
-    // ---- R4.2c: THE POOL'S HALF OF THE SPLIT.  **IT DOES NOT DECIDE ANYTHING - `Launch` ALREADY DID.**
-    //
-    // The decision has to be made on THIS layer's ids, and `Launch` is the only callback that runs before the
-    // pool while the ids are known (the doorbell publishes them when the ring fires).  So `expert_hit_run`
-    // decides, and this consumes `d.is_hit`.  The first version decided here instead, which meant `Launch`
-    // computed the PREVIOUS layer's experts into this layer's rows: C1 went from mean KL 9.69e-02 to 1.03e+00.
-    //
-    // `njobs` indexes the JOB ARRAY and `i` indexes the OUTPUT - they are the same only when nothing is a hit.
     const bool graph_hits = d.host_res != nullptr;
     const bool use_hits = graph_hits || (d.hits_ready() && d.decided);
     int64_t njobs = 0;
 
+    uint8_t remote_owned_slot[32] = {};
+    bool reduce_active = false;
     if (d.remote_count > 0) {
         int32_t kind[32];
         if (k > 32) {
@@ -4337,11 +4680,20 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             kind[i] = ids[i] == -1 ? -2 : (use_hits && ids[i] >= 0 && ids[i] < d.n_expert && (graph_hits
                 ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] >= 0
                 : d.is_hit[(size_t) i] != 0) ? 0 : -1);
+        const float* const reduce_w = (d.helper_tok_out != nullptr && weights != nullptr) ? weights : nullptr;
         static thread_local std::string remote_error;
-        for (int r = 0; r < d.remote_count; ++r)
-            if (!d.remote[r]->begin(d.layers, x_f, ids, 1, k, kind, d.host_res, remote_error)) {
+        for (int r = 0; r < d.remote_count; ++r) {
+            if (!d.remote[r]->begin(d.layers, x_f, ids, 1, k, kind, d.host_res, remote_error, reduce_w)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+            if (d.remote[r]->reduce_mode()) reduce_active = true;
+            for (int64_t i = 0; i < k; ++i) {
+                if (d.remote[r]->owns(i)) {
+                    remote_owned_slot[(size_t) i] = 1;
+                    kind[(size_t) i] = 2;   // exclude from subsequent helpers
+                }
+            }
+        }
     }
 
     for (int64_t i = 0; i < k; ++i) {
@@ -4358,6 +4710,20 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             d.fail_expert = e;
             return;
         }
+        // A hit's row was zeroed by `Launch` and belongs to the GPU; the pool must not touch it.
+        if (use_hits && (graph_hits ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0
+                                    : d.is_hit[(size_t) i] != 0)) {
+            if (graph_hits) ++d.cache_hits;
+            std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+            continue;
+        }
+        if (graph_hits) ++d.cache_refused;   // token graph: a miss (nothing is admitted during a token)
+
+        if (i < 32 && remote_owned_slot[(size_t) i] != 0) {
+            std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+            continue;
+        }
+
         const uint8_t* b = d.src->blob(d.layers, e);
         if (b == nullptr) {
             // The one failure the loop cannot see.  Leaving `out` at its previous contents would feed the NEXT
@@ -4369,23 +4735,6 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             d.fail_expert = e;
             ++d.missing;
             return;
-        }
-        // A hit's row was zeroed by `Launch` and belongs to the GPU; the pool must not touch it.
-        if (use_hits && (graph_hits ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0
-                                    : d.is_hit[(size_t) i] != 0)) {
-            if (graph_hits) ++d.cache_hits;
-            // The GPU owns this row and `hit_out` is zeroed, so the CPU's contribution is zero - but
-            // `y_miss` is a REUSED pinned buffer, so the row must be written, not merely skipped.
-            std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
-            continue;
-        }
-        if (graph_hits) ++d.cache_refused;   // token graph: a miss (nothing is admitted during a token)
-
-        bool remote_owns = false;
-        for (int r = 0; r < d.remote_count; ++r) remote_owns |= d.remote[r]->owns(i);
-        if (remote_owns) {
-            std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
-            continue;
         }
 
         // `njobs` indexes the JOB ARRAY and `i` indexes the OUTPUT - they are the same only when nothing is a
@@ -4401,12 +4750,39 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     // Plan v0.3 P4: rows of every expert across all threads (bitwise the same as `run`).
     if (d.split_rows) d.pool->run_split(d.jobs.data(), (int) njobs);
     else d.pool->run(d.jobs.data(), (int) njobs);
+    d.helper_reduce_active = reduce_active;
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
-        for (int r = 0; r < d.remote_count; ++r)
-            if (!d.remote[r]->finish(out, remote_error)) {
-                d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
+        if (reduce_active && d.helper_tok_out != nullptr) {
+            int order[3] = {0, 1, 2};
+            std::string pci[3];
+            for (int r = 0; r < d.remote_count; ++r) {
+                const int dev = d.remote[r]->device();
+                pci[r] = dev >= 0 ? device_info(dev).pci : std::string();
             }
+            std::sort(order, order + d.remote_count, [&](int a, int b) {
+                if (pci[a] != pci[b]) return pci[a] < pci[b];
+                const int da = d.remote[a]->device(), db = d.remote[b]->device();
+                return da != db ? da < db : a < b;
+            });
+            bool acc = false;
+            for (int idx = 0; idx < d.remote_count; ++idx) {
+                const int r = order[idx];
+                if (d.remote[r]->reduce_mode()) {
+                    if (!d.remote[r]->finish_reduced(d.helper_tok_out, acc, remote_error)) {
+                        d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
+                    }
+                    acc = true;
+                } else if (!d.remote[r]->finish(out, remote_error)) {
+                    d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
+                }
+            }
+        } else {
+            for (int r = 0; r < d.remote_count; ++r)
+                if (!d.remote[r]->finish(out, remote_error)) {
+                    d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
+                }
+        }
     }
     ++d.layers;
     d.experts += k;
@@ -4580,6 +4956,7 @@ bool measure_cpu_expert_one_ms(ExpertDispatch& d, int64_t n_layers, double& c, i
 bool ExpertDispatch::fetch_can(int64_t layer) const {
     return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->dst2 != nullptr &&
            plan->pcie_mode == 2 && src != nullptr && src->pcie_layer(layer) && remote_count == 0 &&
+           configured_helper_count == 0 &&
            cache_base != nullptr && (cache_blob > 0 || cache_slot_off != nullptr) &&
            !strata::kernels::cpu::expert_layout().mixed();
 }
@@ -4830,18 +5207,31 @@ static void latent_cpu_run(ExpertDispatch& d, const int32_t* ids, int64_t n_tok,
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace strata::kernels::cpu;
-    if (d.failed) return;
+    auto fail_dispatch = [&](const char* msg, int64_t expert = -1) {
+        d.failed = true;
+        d.fail = msg;
+        d.fail_layer = d.layers;
+        if (expert >= 0) d.fail_expert = expert;
+        if (d.plan != nullptr && d.plan->pool_failed != nullptr) {
+            *d.plan->pool_failed = true;
+            if (d.plan->pool_fail != nullptr) *d.plan->pool_fail = msg;
+        }
+    };
+    if (d.failed) {
+        if (d.plan != nullptr && d.plan->pool_failed != nullptr) {
+            *d.plan->pool_failed = true;
+            if (d.plan->pool_fail != nullptr) *d.plan->pool_fail = d.fail;
+        }
+        return;
+    }
+    d.helper_reduce_active = false;
     // (a window of more than MAXT tokens: an expert's tokens go to jobs of at most MAXT, as the CPU kernels take)
     if (n_tok < 1 || n_tok > strata::kernels::kWindowMaxT) {
-        d.failed = true;
-        d.fail = "a verify window has more tokens than the expert pool takes";
-        d.fail_layer = d.layers;
+        fail_dispatch("a verify window has more tokens than the expert pool takes");
         return;
     }
     if (k < 1 || k > kMaxWindowEntries / n_tok) {
-        d.failed = true;
-        d.fail = "a verify window routes more entries than the expert pool's window tables hold";
-        d.fail_layer = d.layers;
+        fail_dispatch("a verify window routes more entries than the expert pool's window tables hold");
         return;
     }
     if (d.lookahead) d.lookahead->submit(d.layers, x_f, n_tok, d.host_res);
@@ -4850,6 +5240,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const bool native = lay.native;
     // the activation width: a native layer's own (models other than Qwen3.8), else the S2 kernels' compiled H
     const int64_t W = native ? lay.fmt[(size_t) d.layers].n_embd : (int64_t) H;
+    float* const h_tok_out = d.helper_tok_out != nullptr
+                                 ? d.helper_tok_out
+                                 : (d.plan != nullptr ? d.plan->helper_tok_out : nullptr);
+    if (h_tok_out != nullptr && W > 0) {
+        std::memset(h_tok_out, 0, (size_t) n_tok * (size_t) W * sizeof(float));
+    }
     if (native && d.nact_multi.size() < (size_t) std::max<int64_t>(MAXT, n_tok))
         d.nact_multi.resize((size_t) std::max<int64_t>(MAXT, n_tok));
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
@@ -4874,7 +5270,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe, 2 a helper GPU, -2 skipped
+    uint8_t remote_owned_slot[kMaxWindowEntries];
     std::fill_n(kind, kMaxWindowEntries, -1);
+    std::fill_n(remote_owned_slot, kMaxWindowEntries, (uint8_t) 0);
+    bool reduce_active = false;
+    const float* const reduce_w = (h_tok_out != nullptr && d.route_w != nullptr) ? d.route_w : nullptr;
     int split_m = -1;                      // the measured split's PCIe count for this layer (-1: no split)
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
@@ -5131,10 +5531,38 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
             }
         }
+        int rem_zero = 0;
+        if (d.remote_count > 0) {
+            static thread_local std::string remote_error;
+            for (int r = 0; r < d.remote_count; ++r) {
+                if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error, reduce_w)) {
+                    fail_dispatch(remote_error.c_str());
+                    return;
+                }
+                if (d.remote[r]->reduce_mode()) reduce_active = true;
+                for (int64_t i = 0; i < n; ++i) {
+                    if (d.remote[r]->owns(i)) {
+                        remote_owned_slot[(size_t) i] = 1;
+                        kind[i] = 2;
+                    }
+                }
+            }
+            if (reduce_active) {
+                // Append helper-owned reduction rows after P.dst[0..entries) so copy_rows_from_mapped zeroes them on
+                // device without PCIe reads from ymiss while moe_hit_add/combine still read only [0..counts[1]).
+                for (int64_t i = 0; i < n; ++i) {
+                    if (remote_owned_slot[(size_t) i] != 0 && entries + rem_zero < P.cap) {
+                        P.dst[entries + rem_zero] = (int32_t) i;
+                        ++rem_zero;
+                    }
+                }
+            }
+        }
         P.start2[fetches] = entries;
         P.counts[0] = groups;
         P.counts[1] = entries;
         P.counts[2] = fetches;
+        P.counts[3] = rem_zero;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         pt("publish", fetches);
         if (P.publish) P.publish(P.ctx);
@@ -5146,14 +5574,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             kind[i] = e == -1 ? -2 : ((e >= 0 && e < d.n_expert && d.host_res != nullptr &&
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0 : -1);
         }
-    }
-    if (d.remote_count > 0) {
-        static thread_local std::string remote_error;
-        for (int r = 0; r < d.remote_count; ++r) {
-            if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)) {
-                d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
+        if (d.remote_count > 0) {
+            static thread_local std::string remote_error;
+            for (int r = 0; r < d.remote_count; ++r) {
+                if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error, reduce_w)) {
+                    fail_dispatch(remote_error.c_str());
+                    return;
+                }
+                if (d.remote[r]->reduce_mode()) reduce_active = true;
+                for (int64_t i = 0; i < n; ++i) {
+                    if (d.remote[r]->owns(i)) {
+                        remote_owned_slot[(size_t) i] = 1;
+                        kind[i] = 2;
+                    }
+                }
             }
-            for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
     // the verify window's copy_rows_from_mapped zeroes the rows the GPU computed itself (STRATA_DEC_BATCH, the
@@ -5166,13 +5601,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     static const bool device_plan = [] {
         return strata::core::pick_from_env("VERIFY_DEVICE_PLAN") == strata::core::Pick::On;
     }();
-    const bool gpu_zeroes_hits = d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan;
+    const bool gpu_zeroes_hits = d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch &&
+                                 (!device_plan || d.configured_helper_count > 0 || d.remote_count > 0);
     const bool any_cpu = std::any_of(kind, kind + n, [](int32_t v) { return v == -1; });   // -2: skipped, no work
     // ---- the latent MoE (Edge0): the CPU share runs the A blobs over the window's D rows (the GPU computed D
     // and published them through the doorbell), then the U on the GPU from its q8_1 rows of h, or here.
     if (d.latent && any_cpu) {
         if (d.remote_count > 0) {
-            d.failed = true; d.fail = "the latent MoE does not support helper GPUs"; d.fail_layer = d.layers;
+            fail_dispatch("the latent MoE does not support helper GPUs");
             return;
         }
         static thread_local std::vector<int64_t> lmiss;
@@ -5194,7 +5630,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     std::memset(out + (size_t) i * d.lat_H, 0, (size_t) d.lat_H * sizeof(float));
         }
         latent_cpu_run(d, ids, n_tok, k, kind, out);
-        if (d.failed) return;
+        if (d.failed) {
+            fail_dispatch(d.fail);
+            return;
+        }
         for (int64_t i = 0; i < n; ++i) {
             const int64_t e = ids[i];
             if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
@@ -5231,21 +5670,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int64_t e = ids[i];
             float* row = out + (size_t) i * W;
             if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP or CED-MoE deferred sentinel (-1): contributes zero
-                std::memset(row, 0, (size_t) H * sizeof(float));
+                std::memset(row, 0, (size_t) W * sizeof(float));
                 ++d.tail_skipped;
                 continue;
             }
             if (e < 0 || e >= d.n_expert) {
-                d.failed = true;
-                d.fail = "a routed expert id is out of range";
-                d.fail_layer = d.layers;
-                d.fail_expert = e;
+                fail_dispatch("a routed expert id is out of range", e);
                 return;
             }
-            if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote result staged into this row below
+            if (kind[i] >= 0 || remote_owned_slot[(size_t) i] != 0) {   // CUDA0, PCIe, or a remote result
                 if (kind[i] == 0) ++d.cache_hits;
                 else ++d.offload_entries;                       // #588: PCIe or another GPU
-                if (!(gpu_zeroes_hits && kind[i] <= 1)) std::memset(row, 0, (size_t) W * sizeof(float));
+                const bool gpu_zeroes_this =
+                    gpu_zeroes_hits && (kind[i] <= 1 || (remote_owned_slot[(size_t) i] != 0 && reduce_active));
+                if (!gpu_zeroes_this) std::memset(row, 0, (size_t) W * sizeof(float));
                 continue;
             }
             ++d.cache_refused;
@@ -5269,11 +5707,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const bool zc = d.cold_mode == 4 && native && d.src->zc_roles(d.layers, e, zp);
                 const uint8_t* b = zc ? zp[0] : d.src->blob(d.layers, e);
                 if (b == nullptr) {
-                    d.failed = true;
-                    d.fail = "the expert source could not produce a blob";
-                    d.fail_layer = d.layers;
-                    d.fail_expert = e;
                     ++d.missing;
+                    fail_dispatch("the expert source could not produce a blob", e);
                     return;
                 }
                 jo = (int16_t) njobs++;
@@ -5303,12 +5738,42 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }
+    d.helper_reduce_active = reduce_active;
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
-        for (int r = 0; r < d.remote_count; ++r)
-            if (!d.remote[r]->finish(out, remote_error)) {
-                d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
+        if (reduce_active && h_tok_out != nullptr) {
+            int order[3] = {0, 1, 2};
+            std::string pci[3];
+            for (int r = 0; r < d.remote_count; ++r) {
+                const int dev = d.remote[r]->device();
+                pci[r] = dev >= 0 ? device_info(dev).pci : std::string();
             }
+            std::sort(order, order + d.remote_count, [&](int a, int b) {
+                if (pci[a] != pci[b]) return pci[a] < pci[b];
+                const int da = d.remote[a]->device(), db = d.remote[b]->device();
+                return da != db ? da < db : a < b;
+            });
+            bool acc = false;
+            for (int idx = 0; idx < d.remote_count; ++idx) {
+                const int r = order[idx];
+                if (d.remote[r]->reduce_mode()) {
+                    if (!d.remote[r]->finish_reduced(h_tok_out, acc, remote_error)) {
+                        fail_dispatch(remote_error.c_str());
+                        return;
+                    }
+                    acc = true;
+                } else if (!d.remote[r]->finish(out, remote_error)) {
+                    fail_dispatch(remote_error.c_str());
+                    return;
+                }
+            }
+        } else {
+            for (int r = 0; r < d.remote_count; ++r)
+                if (!d.remote[r]->finish(out, remote_error)) {
+                    fail_dispatch(remote_error.c_str());
+                    return;
+                }
+        }
     }
     const auto c4 = std::chrono::steady_clock::now();
     pt("ran");
@@ -6015,6 +6480,20 @@ namespace {
 // copies only (Level Zero's), but its memory is the GPU driver's, which the OS cannot take back when RAM runs short
 // (issue #10), so it is not taken for a "may be needed".
 bool arena_host_usm_faster() {
+    // Heterogeneous runtimes (e.g. Level Zero + CUDA) cannot cross-register another driver's host USM allocation;
+    // keep the standard registered mmap mapping so every GPU can register it (mirrors PinnedArena::to_host_usm).
+    const auto cur_be = Runtime::get().device().get_backend();
+    for (int d = 0; d < Runtime::count(); ++d) {
+        if (Runtime::at(d).device().get_backend() != cur_be) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "xestrata: the expert arena: mixed GPU runtimes present: keeping the registered "
+                                     "mapping so every GPU can register it\n");
+            }
+            return false;
+        }
+    }
     static const bool picked = [] {
         constexpr uint64_t kProbe = 16ull << 20;
         const std::vector<uint64_t> bounds{0, kProbe};

@@ -26,6 +26,7 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/exchange_storage.hpp"
+#include "strata/core/gpu.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
@@ -342,7 +343,7 @@ private:
 /// after the ring and published before the CPU starts its own share.  Groups of entries that share a blob; the
 /// blob is a VRAM slot or a pinned host blob read over PCIe.
 struct GpuPlanSink {
-    int32_t* counts = nullptr;             ///< [0] groups, [1] entries
+    int32_t* counts = nullptr;             ///< [0] groups, [1] entries, [2] fetches, [3] helper-reduced zero rows
     int32_t* start = nullptr;              ///< cap + 1
     int32_t* dst = nullptr;                ///< cap: the entry's row of parts (token * k + j)
     int32_t* tok = nullptr;                ///< cap: the entry's token
@@ -366,6 +367,11 @@ struct GpuPlanSink {
     /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
     /// holds the arena's device alias.
     int pcie_mode = 0;
+    /// Active ring's host buffer `(n_tok, n_embd)` for on-helper weighted token reduction (owned by MoeWindow).
+    float* helper_tok_out = nullptr;
+    /// Optional failure propagation into MoeWindow::answer for two-stage abort on pool/helper errors.
+    bool* pool_failed = nullptr;
+    const char** pool_fail = nullptr;
 };
 
 struct PcieSplitTimes;
@@ -378,6 +384,9 @@ struct ExpertDispatch {
     ForesightSwap* fs = nullptr;            ///< opt-in XESTRATA_FS_SLOTS: VRAM swap slots for recent/predicted misses
     RemoteExperts* remote[3] = {}; ///< optional CUDA1..3 tiers for otherwise CPU-served rows
     int remote_count = 0;
+    int configured_helper_count = 0; ///< helpers configured at startup (persists across HELPER off/on)
+    float* helper_tok_out = nullptr; ///< optional host buffer `(n_tok, n_embd)` for on-helper weighted reduction
+    bool helper_reduce_active = false; ///< true if the most recent dispatch ran on-helper weighted reduction
     int64_t n_expert = strata::kernels::cpu::NE;
 
     /// Counters, for the driver to report rather than for control flow.
@@ -859,6 +868,35 @@ public:
     bool exchange_rotation() const { return exchange_storage_.active(); }
     uint64_t rotated_exchanges() const { return exchange_storage_.exchanges(); }
     uint64_t avoided_exchange_copy_bytes() const { return exchange_storage_.avoided_bytes(); }
+    /// Home GPU cache and device index (-1 = primary device) for background cold-expert D2H backup staging.
+    struct ColdHome {
+        const ExpertCache* cache = nullptr;
+        int dev = -1;
+    };
+    /// Background cold-expert D2H eviction backup pool (`XESTRATA_COLD_BACKUP_MIB=auto|0|N`):
+    /// Stages up to `max_stage` coldest GPU-resident non-complement experts onto a dedicated per-device copy stream
+    /// so later evictions copy from host DRAM instead of stalling on synchronous PCIe D2H transfers.
+    void stage_cold_backups(const float* usage, const int32_t* host_res, int64_t n_layers, int64_t n_expert,
+                            int64_t max_stage, const std::function<ColdHome(int32_t)>& locate);
+    /// Result of consuming a cold-backup entry for an outgoing GPU slot: distinguishes a verified miss from an
+    /// unsynchronized DMA failure where the GPU slot must NOT be overwritten.
+    enum class ColdBackupStatus : uint8_t { Hit, Miss, SyncFailed };
+    /// Consumes a ready or in-flight cold backup of `(layer, out_expert)` at `(dev, gpu_slot)` into
+    /// `exchange_buffer(q, layer)`. Always drains any unrelated in-flight read of `(dev, gpu_slot)` before returning
+    /// `Miss` so the caller can safely overwrite `gpu_slot`; returns `SyncFailed` and retains slot ownership when DMA
+    /// completion cannot be verified.
+    ColdBackupStatus consume_cold_backup(int32_t layer, int32_t out_expert, int dev, int32_t gpu_slot, int64_t q,
+                                         size_t bytes);
+    /// Waits for any in-flight background D2H backup reading `(dev, gpu_slot)` and clears its cached entry.
+    /// Returns false (keeping ownership pinned and marking the pool corrupted) if DMA completion cannot be verified.
+    bool invalidate_cold_slot(int dev, int32_t gpu_slot);
+    /// Drains all in-flight background D2H backups and clears all cached entries (before slot lending / shrink / close).
+    /// Returns false if any background DMA could not be synchronized.
+    bool sync_and_clear_cold_backups();
+    bool cold_backup_corrupted() const { return cold_corrupted_.load(std::memory_order_acquire); }
+    uint64_t cold_backup_hits() const { return cold_hits_.load(std::memory_order_relaxed); }
+    uint64_t cold_backup_staged() const { return cold_staged_.load(std::memory_order_relaxed); }
+    uint64_t cold_backup_bytes() const { return cold_pool_bytes_; }
     /// With the compact copy ready: blobs read from the mapped file since (what the plain mmap mode may read from
     /// the SSD).  0 in a steady resident mode; lend-region experts that did not fit the RAM count here.
     int64_t file_reads() const { return file_reads_.load(std::memory_order_relaxed); }
@@ -1217,6 +1255,38 @@ private:
     int64_t xstage_cap_ = 0;
     uint64_t xstage_blob_ = 0;
     int64_t exchanges_ = 0;
+    struct ColdBackupSlot {
+        uint8_t* host_ptr = nullptr;
+        strata::gpu::Event* ready_ev = nullptr;
+        int32_t layer = -1;
+        int32_t expert = -1;
+        int32_t gpu_slot = -1;
+        size_t bytes = 0;
+        uint64_t stamp = 0;
+        bool in_flight = false;
+    };
+    struct ColdDevicePool {
+        int dev = -1;
+        strata::gpu::Stream bg_stream = nullptr;
+        uint8_t* arena = nullptr;
+        bool pinned = false;
+        bool bg_dirty = false;
+        size_t arena_bytes = 0;
+        size_t slot_stride = 0;
+        std::vector<ColdBackupSlot> slots;
+        std::unordered_map<int32_t, size_t> by_gpu_slot;
+    };
+    mutable std::mutex cold_mu_;
+    std::unordered_map<int, std::unique_ptr<ColdDevicePool>> cold_pools_;
+    uint64_t cold_budget_bytes_ = 0;
+    uint64_t cold_pool_bytes_ = 0;
+    uint64_t cold_stamp_ = 0;
+    bool cold_budget_resolved_ = false;
+    std::atomic<bool> cold_corrupted_{false};
+    std::atomic<uint64_t> cold_hits_{0}, cold_staged_{0};
+    void resolve_cold_budget();
+    ColdDevicePool* ensure_cold_pool(int dev, size_t stride);
+    void destroy_cold_pools();
     std::atomic<int64_t> file_reads_{0};
     int64_t reads_ = 0;
     int fd_ = -1;

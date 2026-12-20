@@ -10,6 +10,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/draft_head.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -112,7 +113,12 @@ void Dflash2Drafter::release() {
             if (dvocab_ && !subset_ && !vocab_borrowed_) strata::gpu::free(const_cast<int32_t*>(dvocab_));
         }
         subset_.reset();
+        host_subset_.reset();
         head_int4_.reset();
+        if (cb_owned_) {
+            strata::gpu::free(d_pred_cb_);
+            strata::gpu::free(d_succ_cb_);
+        }
         strata::gpu::free(iq_sub_codes_);
         strata::gpu::free(iq_sub_scale_);
         strata::gpu::free(h_logq_);
@@ -141,6 +147,20 @@ void Dflash2Drafter::release() {
     head_w_ = nullptr;
     iq_sub_codes_ = nullptr;
     iq_sub_scale_ = nullptr;
+    d_pred_cb_ = nullptr;
+    d_succ_cb_ = nullptr;
+    cb_row_bytes_ = 0;
+    cb_rows_ = 0;
+    cb_owned_ = false;
+    compact_cb_active_ = false;
+    zero_copy_head_ = false;
+    synced_subset_epoch_ = 0;
+    host_pred_cb_.clear();
+    host_pred_cb_.shrink_to_fit();
+    host_succ_cb_.clear();
+    host_succ_cb_.shrink_to_fit();
+    cb_tok_to_slot_.clear();
+    cb_tok_to_slot_.shrink_to_fit();
     vocab_borrowed_ = dhead_shared_ = bound_ = sel_q4_ = causal_ = head_uses_xf_ = ctx_pending_ = false;
     shared_ = SharedHead{};
     embed_ = nullptr;
@@ -162,9 +182,14 @@ void Dflash2Drafter::release() {
 
 uint64_t Dflash2Drafter::ram_bytes() const {
     if (device_ < 0) return 0;
-    uint64_t b = meta_bytes() + (uint64_t) N_ * 4 + 64 * sizeof(int32_t) + ring_log_bytes() + ring_stash_bytes();
+    uint64_t b = meta_bytes() + (uint64_t) N_ * 4 + 64 * sizeof(int32_t) + ring_log_bytes() + ring_stash_bytes() +
+                 host_pred_cb_.size() + host_succ_cb_.size();
     if (h_logq_ != nullptr) b += (uint64_t) capacity_rows_ * N_ + (uint64_t) capacity_rows_ * (N_ / 32) * 4;
     return b;
+}
+
+bool Dflash2Drafter::compact_cb_enabled() {
+    return strata::env_auto("DF2_COMPACT_CB") != 0;
 }
 
 const Dflash2Drafter::Tensor& Dflash2Drafter::find(const std::string& name) const {
@@ -184,6 +209,8 @@ bool Dflash2Drafter::read_shape(const std::string& path, PackShape& shape, std::
     std::string index(hdr[2], ' ');
     if (std::fread(index.data(), 1, hdr[2], f.get()) != hdr[2]) { err = "dflash2: the pack's index is cut short"; return false; }
     shape = PackShape{};
+    const bool compact_cb = compact_cb_enabled();
+    uint64_t packed_bytes = 0;
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
         if (j == std::string::npos) break;
@@ -199,7 +226,14 @@ bool Dflash2Drafter::read_shape(const std::string& path, PackShape& shape, std::
             else if (key == "taps") ok = read_int_list(c, shape.taps);
             else if (key == "causal") { int cv = 0; ok = read_int(c, cv); shape.causal = cv != 0; }
         } else if (read_tensor_line(line, a, b, v)) {
-            shape.bytes = std::max<uint64_t>(shape.bytes, (uint64_t) v[2] + (uint64_t) v[3]);
+            const std::string tname = a;
+            if (compact_cb && tname.find("_codebook") != std::string::npos) {
+                // Kept in host RAM; compact subset rows are accounted for in bind_bytes().
+            } else {
+                packed_bytes = (packed_bytes + 255ull) & ~255ull;
+                packed_bytes += (uint64_t) v[3];
+            }
+            if (!compact_cb) shape.bytes = std::max<uint64_t>(shape.bytes, (uint64_t) v[2] + (uint64_t) v[3]);
         } else if (line.starts_with("t ")) {
             ok = false;
         }
@@ -209,6 +243,7 @@ bool Dflash2Drafter::read_shape(const std::string& path, PackShape& shape, std::
             return false;
         }
     }
+    if (compact_cb) shape.bytes = packed_bytes;
     if (shape.taps.empty() || shape.hidden <= 0) { err = "dflash2: " + path + " has no taps in its index"; return false; }
     return true;
 }
@@ -303,25 +338,64 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     in_max_ = std::max({(int) taps_.size() * N_, I_, NH_ * HD_, N_});
     if (cs_ == nullptr) cs_ = strata::gpu::stream_create();
     if (cs_ == nullptr) { err = "dflash2: the drafter's stream"; return false; }
+    const bool compact_cb = compact_cb_enabled();
+    std::vector<uint64_t> file_offs;
+    file_offs.reserve(tensors_.size());
+    if (compact_cb) {
+        total = 0;
+        for (Tensor& t : tensors_) {
+            file_offs.push_back(t.off);
+            if (t.name.find("_codebook") != std::string::npos) {
+                t.off = ~uint64_t{0};
+            } else {
+                total = (total + 255ull) & ~255ull;
+                t.off = total;
+                total += t.bytes;
+            }
+        }
+    } else {
+        for (const Tensor& t : tensors_) file_offs.push_back(t.off);
+    }
     if (!strata::gpu::alloc_device(&blob_, total)) {
         err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)";
         return false;
     }
     vram_ += total;
     uint64_t max_bytes = 0;
-    for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
+    for (const Tensor& t : tensors_) {
+        if (!compact_cb || t.name.find("_codebook") == std::string::npos) max_bytes = std::max(max_bytes, t.bytes);
+    }
     std::vector<uint8_t> stage(max_bytes);
     uint8_t* tmp = nullptr;
     if (!strata::gpu::alloc_device(&tmp, max_bytes)) { err = "dflash2: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; ~TmpFree() { strata::gpu::free(p); } } tmp_free{tmp};
-    for (const Tensor& t : tensors_) {
+    for (size_t ti = 0; ti < tensors_.size(); ++ti) {
+        const Tensor& t = tensors_[ti];
+        const uint64_t foff = file_offs[ti];
 #if defined(_WIN32)
-        _fseeki64(f.get(), data_off + (long long) t.off, SEEK_SET);
+        _fseeki64(f.get(), data_off + (long long) foff, SEEK_SET);
 #else
-        fseeko(f.get(), data_off + (off_t) t.off, SEEK_SET);
+        fseeko(f.get(), data_off + (off_t) foff, SEEK_SET);
 #endif
-        if (std::fread(stage.data(), 1, t.bytes, f.get()) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
         const bool codebook = t.name.find("_codebook") != std::string::npos;
+        if (compact_cb && codebook) {
+            if (t.dtype == "q4_0") sel_q4_ = true;
+            if (t.rows <= 0 || (t.bytes % (uint64_t) t.rows) != 0) {
+                err = "dflash2: malformed selector codebook geometry";
+                return false;
+            }
+            cb_row_bytes_ = (size_t) (t.bytes / (uint64_t) t.rows);
+            cb_rows_ = t.rows;
+            std::vector<uint8_t>& dst_host =
+                (t.name.find("predecessor") != std::string::npos) ? host_pred_cb_ : host_succ_cb_;
+            dst_host.resize((size_t) t.bytes);
+            if (std::fread(dst_host.data(), 1, (size_t) t.bytes, f.get()) != (size_t) t.bytes) {
+                err = "dflash2: the pack is shorter than its index";
+                return false;
+            }
+            continue;
+        }
+        if (std::fread(stage.data(), 1, t.bytes, f.get()) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
         if (t.dtype == "q4_0" && codebook) {
             sel_q4_ = true;   // the converted pack: Q4_0 rows in block order, the select kernel dequantizes them
             if (!strata::gpu::copy(blob_ + t.off, stage.data(), t.bytes)) { err = "dflash2: codebook upload"; return false; }
@@ -456,23 +530,237 @@ bool head_subset_requested() {
 }
 }  // namespace
 
-uint64_t Dflash2Drafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, const std::string& vocab_file) const {
-    if (head_native()) return (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) std::max<int64_t>(0, n_vocab) * 4;
-    if (shared_.rows != nullptr && shared_.n > 0)
-        return (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) shared_.n * 4;
-    const int64_t sub = DraftSubset::file_tokens(vocab_file);
-    const bool gathered = sub > 0 && sub < n_vocab;
-    const int64_t dv = gathered ? sub : n_vocab;
-    uint64_t bytes = (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) dv * 4;
-    if (gathered) {
-        uint64_t rows_b = (uint64_t) dv * head_row_bytes;
-        if (DraftHeadInt4::env_mode() == 1 && N_ > 0 && strata::kernels::int4_had_block(N_) > 0) {
-            const uint64_t int4_b = DraftHeadInt4::estimate_bytes(dv, N_);
-            if (int4_b > 0) rows_b = std::min(rows_b, int4_b);
-        }
-        bytes += rows_b + (uint64_t) dv * 4;
+uint64_t Dflash2Drafter::deferred_codebook_bytes(const std::string& vocab_file, const NativeHead* head) const {
+    if (host_pred_cb_.empty() || host_succ_cb_.empty()) return 0;
+    const uint64_t cb_rb = cb_row_bytes_ > 0 ? (uint64_t) cb_row_bytes_ : (sel_q4_ ? 144ull : 512ull);
+    const int64_t full_rows = cb_rows_ > 0 ? cb_rows_ : vocab_;
+    if (head_native()) return (uint64_t) std::max<int64_t>(0, full_rows) * cb_rb * 2ull;
+    if ((shared_.rows != nullptr || shared_.subset != nullptr) && shared_.n > 0) {
+        const int64_t rows = (shared_.vocab_dev != nullptr && (full_rows <= 0 || shared_.n < full_rows))
+                                 ? (shared_.n + 1)
+                                 : std::max<int64_t>(0, full_rows);
+        return (uint64_t) rows * cb_rb * 2ull;
     }
-    return bytes;
+    const int64_t sub = DraftSubset::file_tokens(vocab_file);
+    if (sub > 0 && (full_rows <= 0 || sub < full_rows)) {
+        const int int4_mode = DraftHeadInt4::env_mode();
+        const auto* iq_w = head != nullptr ? head->iqr_weight() : nullptr;
+        const bool iqr_must_full =
+            iq_w != nullptr &&
+            (iq_w->form.kind != strata::kernels::iqr::Kind::SignedI8 ||
+             (iq_w->form.rotated && !iq_w->form.is_mix_v2()) ||
+             iq_w->codes == nullptr || iq_w->scale == nullptr || iq_w->cols <= 0 ||
+             (iq_w->cols % strata::kernels::iqr::kBlockK) != 0);
+        const bool may_zc = int4_mode != 1 && DraftSubset::zero_copy_enabled() && !iqr_must_full;
+        const bool may_runtime_full =
+            iqr_must_full ||
+            ((head == nullptr || iq_w != nullptr) && !may_zc && int4_mode != 1 && !head_subset_requested());
+        if (may_runtime_full) return (uint64_t) std::max<int64_t>(0, full_rows) * cb_rb * 2ull;
+        const int64_t dv = full_rows > 0 ? std::min<int64_t>(full_rows, sub + (may_zc ? DraftSubset::kDynamicSlots : 0))
+                                         : (sub + (may_zc ? DraftSubset::kDynamicSlots : 0));
+        return (uint64_t) (dv + 1) * cb_rb * 2ull;
+    }
+    return (uint64_t) std::max<int64_t>(0, full_rows) * cb_rb * 2ull;
+}
+
+uint64_t Dflash2Drafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, const std::string& vocab_file,
+                                    const NativeHead* head) const {
+    const uint64_t cb_rb = cb_row_bytes_ > 0 ? (uint64_t) cb_row_bytes_ : (sel_q4_ ? 144ull : 512ull);
+    auto cb_extra = [&](int64_t dv, bool is_subset) -> uint64_t {
+        if (!compact_cb_enabled()) return 0;
+        const int64_t rows = (is_subset && dv > 0 && dv < n_vocab) ? (dv + 1) : std::max<int64_t>(0, n_vocab);
+        return (uint64_t) rows * cb_rb * 2ull;
+    };
+    if (head_native()) {
+        return (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) std::max<int64_t>(0, n_vocab) * 4 +
+               cb_extra(n_vocab, false);
+    }
+    if ((shared_.rows != nullptr || shared_.subset != nullptr) && shared_.n > 0) {
+        return (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) shared_.n * 4 +
+               cb_extra(shared_.n, shared_.vocab_dev != nullptr);
+    }
+    const int64_t sub = DraftSubset::file_tokens(vocab_file);
+    const bool has_sub = sub > 0 && sub < n_vocab;
+    const uint64_t full_logits =
+        (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) std::max<int64_t>(0, n_vocab) * 4;
+    const uint64_t full_bytes = full_logits + cb_extra(n_vocab, false);
+    if (!has_sub) return full_bytes;
+    const int int4_mode = DraftHeadInt4::env_mode();
+    const auto* iq_w = head != nullptr ? head->iqr_weight() : nullptr;
+    const bool iqr_must_full =
+        iq_w != nullptr &&
+        (iq_w->form.kind != strata::kernels::iqr::Kind::SignedI8 ||
+         (iq_w->form.rotated && !iq_w->form.is_mix_v2()) ||
+         iq_w->codes == nullptr || iq_w->scale == nullptr || iq_w->cols <= 0 ||
+         (iq_w->cols % strata::kernels::iqr::kBlockK) != 0);
+    if (iqr_must_full) return full_bytes;
+    const bool will_int4 = int4_mode != 0 && N_ > 0 && strata::kernels::int4_had_block(N_) > 0;
+    const bool may_zc = int4_mode != 1 && DraftSubset::zero_copy_enabled();
+    const int64_t dv_zc = std::min<int64_t>(n_vocab, sub + DraftSubset::kDynamicSlots);
+    const uint64_t zc_bytes =
+        (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) dv_zc * 4 + cb_extra(dv_zc, true) + (uint64_t) dv_zc * 4;
+    uint64_t rows_b = (uint64_t) sub * head_row_bytes;
+    if (will_int4) {
+        const uint64_t int4_b = DraftHeadInt4::estimate_bytes(sub, N_);
+        if (int4_b > 0) rows_b = std::min(rows_b, int4_b);
+    }
+    const uint64_t sub_bytes = (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) sub * 4 + cb_extra(sub, true) +
+                               rows_b + (uint64_t) sub * 4;
+    if (!may_zc && int4_mode != 1 && (head == nullptr || iq_w != nullptr)) {
+        const uint64_t probe_peak = full_logits + rows_b + (uint64_t) sub * 4 + cb_extra(sub, true);
+        return std::max(sub_bytes, std::max(full_bytes, probe_peak));
+    }
+    if (may_zc && !will_int4) return zc_bytes;
+    if (may_zc) return std::max(zc_bytes, sub_bytes);
+    return sub_bytes;
+}
+
+bool Dflash2Drafter::init_codebooks(std::string& err) {
+    if (cb_owned_) {
+        strata::gpu::free(d_pred_cb_);
+        strata::gpu::free(d_succ_cb_);
+        d_pred_cb_ = nullptr;
+        d_succ_cb_ = nullptr;
+        cb_owned_ = false;
+    }
+    compact_cb_active_ = false;
+    cb_tok_to_slot_.clear();
+    if (host_pred_cb_.empty() || host_succ_cb_.empty()) {
+        d_pred_cb_ = blob_ + find("candidate_selector.predecessor_codebook").off;
+        d_succ_cb_ = blob_ + find("candidate_selector.successor_codebook").off;
+        return true;
+    }
+    const bool use_compact = dvocab_ != nullptr && n_dvocab_ > 0 && n_dvocab_ < cb_rows_;
+    if (use_compact) {
+        std::vector<int32_t> host_ids((size_t) n_dvocab_);
+        const DraftSubset* active_sub = active_subset();
+        if (active_sub != nullptr && active_sub->size() == n_dvocab_) {
+            host_ids = active_sub->ids();
+        } else if (!strata::gpu::copy(host_ids.data(), dvocab_, host_ids.size() * sizeof(int32_t))) {
+            err = "dflash2: failed to read draft vocab IDs for compact codebooks";
+            return false;
+        }
+        const size_t total_rows = (size_t) n_dvocab_ + 1u;
+        const size_t bytes = total_rows * cb_row_bytes_;
+        std::vector<uint8_t> p_stage(bytes, 0), s_stage(bytes, 0);
+        cb_tok_to_slot_.assign((size_t) std::max<int64_t>(cb_rows_, vocab_), -1);
+        for (int64_t i = 0; i < n_dvocab_; ++i) {
+            const int32_t id = host_ids[(size_t) i];
+            if (id >= 0 && id < cb_rows_) {
+                std::memcpy(p_stage.data() + (size_t) i * cb_row_bytes_,
+                            host_pred_cb_.data() + (size_t) id * cb_row_bytes_, cb_row_bytes_);
+                std::memcpy(s_stage.data() + (size_t) i * cb_row_bytes_,
+                            host_succ_cb_.data() + (size_t) id * cb_row_bytes_, cb_row_bytes_);
+                if ((size_t) id < cb_tok_to_slot_.size() && cb_tok_to_slot_[(size_t) id] < 0)
+                    cb_tok_to_slot_[(size_t) id] = (int32_t) i;
+            }
+        }
+        if (!strata::gpu::alloc_device(&d_pred_cb_, bytes) || !strata::gpu::alloc_device(&d_succ_cb_, bytes) ||
+            !strata::gpu::copy(d_pred_cb_, p_stage.data(), bytes) ||
+            !strata::gpu::copy(d_succ_cb_, s_stage.data(), bytes)) {
+            if (d_pred_cb_) { strata::gpu::free(d_pred_cb_); d_pred_cb_ = nullptr; }
+            if (d_succ_cb_) { strata::gpu::free(d_succ_cb_); d_succ_cb_ = nullptr; }
+            err = "dflash2: compact selector codebooks do not fit in VRAM";
+            return false;
+        }
+        cb_owned_ = true;
+        compact_cb_active_ = true;
+        synced_subset_epoch_ = active_sub != nullptr ? active_sub->dynamic_epoch() : 0;
+        vram_ += (uint64_t) bytes * 2ull;
+        std::fprintf(stderr,
+                     "xestrata dflash2: compact selector codebooks (%lld + 1 rows, %.1f MiB vs %.1f MiB full)\n",
+                     (long long) n_dvocab_, (double) (bytes * 2u) / 1048576.0,
+                     (double) (host_pred_cb_.size() + host_succ_cb_.size()) / 1048576.0);
+        return true;
+    }
+    const size_t bytes = host_pred_cb_.size();
+    if (!strata::gpu::alloc_device(&d_pred_cb_, bytes) || !strata::gpu::alloc_device(&d_succ_cb_, bytes) ||
+        !strata::gpu::copy(d_pred_cb_, host_pred_cb_.data(), bytes) ||
+        !strata::gpu::copy(d_succ_cb_, host_succ_cb_.data(), bytes)) {
+        if (d_pred_cb_) { strata::gpu::free(d_pred_cb_); d_pred_cb_ = nullptr; }
+        if (d_succ_cb_) { strata::gpu::free(d_succ_cb_); d_succ_cb_ = nullptr; }
+        err = "dflash2: selector codebooks do not fit in VRAM";
+        return false;
+    }
+    cb_owned_ = true;
+    vram_ += (uint64_t) bytes * 2ull;
+    return true;
+}
+
+bool Dflash2Drafter::sync_compact_codebook_slots(const std::vector<int32_t>& slots, const int32_t* ids_host) {
+    if (!compact_cb_active_ || slots.empty() || ids_host == nullptr || d_pred_cb_ == nullptr || d_succ_cb_ == nullptr ||
+        cb_row_bytes_ == 0)
+        return true;
+    const OnDevice on_device(device_);
+    // Refresh lookup table for any updated dynamic slots and upload their compact rows asynchronously.
+    for (size_t i = 0; i < cb_tok_to_slot_.size(); ++i) {
+        const int32_t s = cb_tok_to_slot_[i];
+        if (s >= 0) {
+            for (int32_t dirty : slots) {
+                if (s == dirty) { cb_tok_to_slot_[i] = -1; break; }
+            }
+        }
+    }
+    bool all_ok = true;
+    for (int32_t slot : slots) {
+        if (slot < 0 || slot >= n_dvocab_) continue;
+        const int32_t tok = ids_host[(size_t) slot];
+        if (tok < 0 || tok >= cb_rows_) continue;
+        const size_t dst_off = (size_t) slot * cb_row_bytes_;
+        const size_t src_off = (size_t) tok * cb_row_bytes_;
+        const bool pred_ok = strata::gpu::copy_async(d_pred_cb_ + dst_off, host_pred_cb_.data() + src_off,
+                                                     cb_row_bytes_, cs_, "dflash2 cb pred dyn");
+        const bool succ_ok = strata::gpu::copy_async(d_succ_cb_ + dst_off, host_succ_cb_.data() + src_off,
+                                                     cb_row_bytes_, cs_, "dflash2 cb succ dyn");
+        if (pred_ok && succ_ok) {
+            if ((size_t) tok < cb_tok_to_slot_.size()) cb_tok_to_slot_[(size_t) tok] = slot;
+        } else {
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+bool Dflash2Drafter::sync_active_subset() {
+    if (!bound_) return true;
+    DraftSubset* sub = active_subset();
+    if (sub == nullptr || !sub->zero_copy()) return true;
+    const OnDevice on_device(device_);
+    if (sub->gpu_ids_dirty() && !sub->flush_dirty_ids(cs_)) return false;
+    if (!compact_cb_active_) return true;
+    const uint64_t ep = sub->dynamic_epoch();
+    if (ep == synced_subset_epoch_) return true;
+    void* up_s = sub->last_upload_stream();
+    if (up_s != nullptr && up_s != cs_) {
+        if (!strata::gpu::stream_sync(up_s)) return false;
+    }
+    std::vector<int32_t> dirty;
+    sub->dynamic_slots_since(synced_subset_epoch_, dirty);
+    if (dirty.empty()) {
+        synced_subset_epoch_ = ep;
+        return true;
+    }
+    if (!sync_compact_codebook_slots(dirty, sub->ids().data())) return false;
+    synced_subset_epoch_ = ep;
+    return true;
+}
+
+void Dflash2Drafter::seed_dynamic_tokens(const int32_t* prompt_ids, int64_t n) {
+    DraftSubset* sub = active_subset();
+    if (!bound_ || sub == nullptr || !sub->zero_copy() || prompt_ids == nullptr || n <= 0) return;
+    const OnDevice on_device(device_);
+    std::vector<int32_t> dirty;
+    if (sub->seed_tokens(prompt_ids, n, cs_, &dirty))
+        (void) sync_active_subset();
+}
+
+void Dflash2Drafter::observe_dynamic_tokens(const int32_t* toks, int64_t n) {
+    DraftSubset* sub = active_subset();
+    if (!bound_ || sub == nullptr || !sub->zero_copy() || toks == nullptr || n <= 0) return;
+    const OnDevice on_device(device_);
+    std::vector<int32_t> dirty;
+    if (sub->observe_tokens(toks, n, cs_, &dirty))
+        (void) sync_active_subset();
 }
 
 bool Dflash2Drafter::try_enable_head_int4(int type, const void* src_rows, size_t row_bytes, int64_t n_rows,
@@ -501,7 +789,7 @@ bool Dflash2Drafter::try_enable_head_int4(int type, const void* src_rows, size_t
 }
 
 bool Dflash2Drafter::bind_raw(EmbedFn embed, HeadFn head, int head_type, int64_t head_rows,
-                              const std::vector<int32_t>& vocab, std::string& err) {
+                              const std::vector<int32_t>& vocab, std::string& err, bool defer_codebooks) {
     const OnDevice on_device(device_);
     embed_ = std::move(embed);
     head_fn_ = std::move(head);
@@ -524,6 +812,7 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, HeadFn head, int head_type, int64_t
         return false;
     }
     vram_ += (uint64_t) (capacity_rows_ - 1) * (uint64_t) n_dvocab_ * 4;
+    if (!defer_codebooks && !init_codebooks(err)) return false;
     bound_ = true;
     return true;
 }
@@ -549,6 +838,7 @@ bool Dflash2Drafter::bind_host(HostEmbedFn embed, HeadFn head, int64_t head_rows
         return false;
     }
     vram_ += (uint64_t) (capacity_rows_ - 1) * (uint64_t) n_dvocab_ * 4;
+    if (!init_codebooks(err)) return false;
     bound_ = true;
     if (head_rows_dev != nullptr && head_type >= 0) {
         const int probe_m = std::min(ndraft_, kDrafts);
@@ -584,6 +874,32 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
         head_uses_xf_ = true;
         head_w_ = nullptr;
 
+        if (!head_native() && int4_mode != 1 && !vocab_file.empty() && DraftSubset::zero_copy_enabled() &&
+            iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 &&
+            (!iq_w->form.rotated || iq_w->form.is_mix_v2()) && iq_w->codes != nullptr && iq_w->scale != nullptr &&
+            iq_w->cols > 0 && (iq_w->cols % strata::kernels::iqr::kBlockK) == 0) {
+            auto sub = std::make_shared<DraftSubset>();
+            std::string sub_err;
+            if (sub->load_zero_copy(vocab_file, iq_w->rows, DraftSubset::kDynamicSlots, "xestrata dflash2", sub_err) &&
+                sub->size() > 0 && sub->size() < iq_w->rows &&
+                (sub->size() + strata::kernels::kDf2TopBlocks - 1) / strata::kernels::kDf2TopBlocks <= 4096) {
+                subset_ = std::move(sub);
+                dvocab_ = subset_->ids_device();
+                n_dvocab_ = subset_->size();
+                zero_copy_head_ = true;
+                vram_ += subset_->bytes();
+                head_fn_ = [this, iq_w](const uint8_t*, const uint8_t*, const float* xf, int n, float* y, void* s) {
+                    strata::kernels::iqr::logits_i8_indexed_multi(*iq_w, xf, N_, n, dvocab_, (int) n_dvocab_, y,
+                                                                  n_dvocab_, s, xq_);
+                };
+                if (!bind_raw(std::move(embed), std::move(head_fn_), -1, n_dvocab_, {}, err)) return false;
+                std::fprintf(stderr,
+                             "xestrata dflash2: %lld-token zero-copy indexed IQR draft head (0 MiB weight copy), "
+                             "drafter %.0f MiB of VRAM\n",
+                             (long long) n_dvocab_, (double) vram_ / 1048576.0);
+                return true;
+            }
+        }
         HeadFn iqr_fn = [this, iq_w](const uint8_t*, const uint8_t*, const float* xf, int n, float* y, void* s) {
             if (iq_w->form.is_mix_v2()) {
                 int8_t* xq_iqr = reinterpret_cast<int8_t*>(xq_);
@@ -595,17 +911,52 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                 strata::kernels::iqr::logits_i8(*iq_w, xf, N_, n, y, iq_w->rows, s);
             }
         };
-        if (!bind_raw(std::move(embed), std::move(iqr_fn), -1, iq_w->rows, {}, err)) return false;
+        if (!head_native() && int4_mode == 1 && iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 &&
+            !iq_w->form.rotated) {
+            auto sub = std::make_shared<DraftSubset>();
+            bool has_sub = false;
+            if (!vocab_file.empty() && DraftSubset::file_tokens(vocab_file) > 0) {
+                std::string sub_err;
+                if (sub->load_ids(vocab_file, iq_w->rows, "xestrata dflash2", sub_err) && sub->size() > 0 &&
+                    sub->size() <= iq_w->rows) {
+                    has_sub = true;
+                }
+            }
+            const int64_t int4_rows = has_sub ? sub->size() : (int64_t) iq_w->rows;
+            auto h4 = std::make_unique<DraftHeadInt4>();
+            std::string int4_err;
+            if (h4->build_from_iqr(*iq_w, has_sub ? sub->ids().data() : nullptr, int4_rows, cs_, int4_err)) {
+                auto dummy_probe = [](float*, void*) {};
+                if (h4->choose(fn_ + N_, probe_m, dummy_probe, nullptr, cs_, "xestrata dflash2", false, 0)) {
+                    head_int4_ = std::move(h4);
+                    vram_ += head_int4_->bytes();
+                    if (has_sub) {
+                        subset_ = std::move(sub);
+                        dvocab_ = subset_->ids_device();
+                        n_dvocab_ = subset_->size();
+                        vram_ += subset_->bytes();
+                    }
+                    if (!bind_raw(std::move(embed), std::move(iqr_fn), -1, int4_rows, {}, err)) return false;
+                    std::fprintf(stderr, "xestrata dflash2: %lld-token INT4-G16 IQR draft head, drafter %.0f MiB of VRAM\n",
+                                 (long long) n_dvocab_, (double) vram_ / 1048576.0);
+                    return true;
+                }
+            } else {
+                std::fprintf(stderr, "xestrata dflash2: INT4-G16 IQR draft head skipped (%s)\n", int4_err.c_str());
+            }
+        }
+        const bool may_try_subset = !head_native() && int4_mode != 1 && !vocab_file.empty() &&
+                                    iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 && !iq_w->form.rotated &&
+                                    iq_w->form.scale == strata::kernels::iqr::ScaleKind::Bf16Group128 &&
+                                    iq_w->codes != nullptr && iq_w->scale != nullptr && iq_w->cols > 0 &&
+                                    (iq_w->cols % strata::kernels::iqr::kBlockK) == 0;
+        if (!bind_raw(std::move(embed), std::move(iqr_fn), -1, iq_w->rows, {}, err, may_try_subset)) return false;
 
         // Runtime-measured choice between full 248k shared target IQR head (zero missing tokens, -211 MiB VRAM) and
         // lossless 8-bit SignedI8 subset gather (faster on lower-bandwidth GPUs with ample VRAM headroom).
         const bool force_subset = head_subset_requested();
         double full_head_ms = 0.0;
-        if (!head_native() && int4_mode != 1 && !vocab_file.empty() &&
-            iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 && !iq_w->form.rotated &&
-            iq_w->form.scale == strata::kernels::iqr::ScaleKind::Bf16Group128 && iq_w->codes != nullptr &&
-            iq_w->scale != nullptr && iq_w->cols > 0 &&
-            (iq_w->cols % strata::kernels::iqr::kBlockK) == 0) {
+        if (may_try_subset) {
             bool want_subset = force_subset;
             if (!force_subset && strata::gpu::memset_async(fn_ + N_, 0, (size_t) probe_m * (size_t) N_ * sizeof(float), cs_) &&
                 strata::gpu::stream_sync(cs_)) {
@@ -668,6 +1019,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                             dvocab_ = subset_->ids_device();
                             n_dvocab_ = subset_->size();
                             vram_ += head_int4_->bytes() + subset_->bytes();
+                            if (!init_codebooks(err)) return false;
                             std::fprintf(stderr,
                                          "xestrata dflash2: %lld-token INT4-G16 IQR subset draft head (%.1f MiB, "
                                          "full %.2f ms), drafter %.0f MiB of VRAM\n",
@@ -748,6 +1100,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                                 return false;
                             }
                             vram_ += codes_b + scale_b + ids_b;
+                            if (!init_codebooks(err)) return false;
                             std::fprintf(stderr,
                                          "xestrata dflash2: %lld-token SignedI8 IQR subset draft head (%.1f MiB, "
                                          "full %.2f ms), drafter %.0f MiB of VRAM\n",
@@ -762,43 +1115,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                 }
             }
         }
-        if (!head_native() && int4_mode == 1 && iq_w->form.kind == strata::kernels::iqr::Kind::SignedI8 &&
-            !iq_w->form.rotated) {
-            auto sub = std::make_shared<DraftSubset>();
-            bool has_sub = false;
-            if (!vocab_file.empty() && DraftSubset::file_tokens(vocab_file) > 0) {
-                std::string sub_err;
-                if (sub->load_ids(vocab_file, iq_w->rows, "xestrata dflash2", sub_err) && sub->size() > 0 &&
-                    sub->size() <= iq_w->rows) {
-                    has_sub = true;
-                }
-            }
-            const int64_t int4_rows = has_sub ? sub->size() : (int64_t) iq_w->rows;
-            auto h4 = std::make_unique<DraftHeadInt4>();
-            std::string int4_err;
-            if (h4->build_from_iqr(*iq_w, has_sub ? sub->ids().data() : nullptr, int4_rows, cs_, int4_err)) {
-                auto full_probe = [this, probe_m](float* out, void* st) {
-                    for (int r = 0; r < probe_m; r += 8) {
-                        head_fn_(nullptr, nullptr, fn_ + (size_t) (r + 1) * N_, std::min(8, probe_m - r),
-                                 out + (size_t) r * (size_t) n_dvocab_, st);
-                    }
-                };
-                if (strata::gpu::memset_async(fn_ + N_, 0, (size_t) probe_m * (size_t) N_ * sizeof(float), cs_) &&
-                    strata::gpu::stream_sync(cs_) &&
-                    h4->choose(fn_ + N_, probe_m, full_probe, logits_, cs_, "xestrata dflash2", false, 0)) {
-                    head_int4_ = std::move(h4);
-                    vram_ += head_int4_->bytes();
-                    if (has_sub) {
-                        subset_ = sub;
-                        dvocab_ = subset_->ids_device();
-                        n_dvocab_ = subset_->size();
-                        vram_ += subset_->bytes();
-                    }
-                }
-            } else {
-                std::fprintf(stderr, "xestrata dflash2: INT4-G16 IQR draft head skipped (%s)\n", int4_err.c_str());
-            }
-        }
+        if (may_try_subset && !init_codebooks(err)) return false;
         if (full_head_ms > 0.0 && !head_int4_) {
             std::fprintf(stderr, "xestrata dflash2: %lld-token shared target IQR draft head (full %.2f ms), drafter %.0f MiB of VRAM\n",
                          (long long) n_dvocab_, full_head_ms, (double) vram_ / 1048576.0);
@@ -809,35 +1126,63 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
         }
         return true;
     }
+    auto make_indexed_head = [&](int htype, int64_t hrows) -> HeadFn {
+        if (htype == 30) {   // GGML_TYPE_BF16
+            head_uses_xf_ = true;
+            return [this, hrows](const uint8_t* rows, const uint8_t*, const float* xf, int n, float* y, void* s) {
+                strata::kernels::bf16_gemv_fp32_indexed(xf, N_, reinterpret_cast<const uint16_t*>(rows), dvocab_,
+                                                        n_dvocab_, y, n_dvocab_, N_, hrows, n, s);
+            };
+        }
+        if (htype == 0) {   // GGML_TYPE_F32
+            head_uses_xf_ = true;
+            return [this, hrows](const uint8_t* rows, const uint8_t*, const float* xf, int n, float* y, void* s) {
+                strata::kernels::f32_gemv_fp32_indexed(xf, N_, reinterpret_cast<const float*>(rows), dvocab_,
+                                                       n_dvocab_, y, n_dvocab_, N_, hrows, n, s);
+            };
+        }
+        return [this](const uint8_t* rows, const uint8_t* xq, const float*, int n, float* y, void* s) {
+            strata::kernels::native_mmvq_indexed(head_type_, rows, xq, y, N_, (int) n_dvocab_, dvocab_, nullptr, s, n);
+        };
+    };
     HeadFn head_fn = [this](const uint8_t* rows, const uint8_t* xq, const float*, int n, float* y, void* s) {
         strata::kernels::native_mmvq(head_type_, rows, xq, y, N_, (int) n_dvocab_, n, s);
     };
-    if (!head_native() && shared_.rows != nullptr && shared_.n > 0) {   // the MTP drafter's gathered head: the same bytes, no second copy
-        head_w_ = shared_.rows;
+    if (!head_native() && (shared_.rows != nullptr || (shared_.subset != nullptr && shared_.subset->zero_copy())) &&
+        shared_.n > 0) {   // the MTP drafter's gathered or zero-copy head: no second copy
+        const bool shared_zc = shared_.rows == nullptr && shared_.subset != nullptr && shared_.subset->zero_copy();
+        head_w_ = shared_zc ? static_cast<const uint8_t*>(head->weights()) : shared_.rows;
         dvocab_ = shared_.vocab_dev;
         n_dvocab_ = shared_.n;
         dhead_shared_ = true;
+        zero_copy_head_ = shared_zc;
+        if (shared_.subset) host_subset_ = shared_.subset;
         head_type_ = shared_.type;
         embed_ = std::move(embed);
-        head_fn_ = std::move(head_fn);
+        head_fn_ = shared_zc ? make_indexed_head(head_type_, head_rows) : std::move(head_fn);
         if (logits_ == nullptr && !strata::gpu::alloc_device(&logits_, (size_t) (capacity_rows_ - 1) * (size_t) n_dvocab_ * 4)) {
             err = "dflash2: the draft logits do not fit";
             return false;
         }
         vram_ += (uint64_t) (capacity_rows_ - 1) * (uint64_t) n_dvocab_ * 4;
+        if (!init_codebooks(err)) return false;
         bound_ = true;
-        auto full_probe = [this, probe_m](float* out, void* st) {
-            strata::kernels::quantize_q8_1(fn_ + N_, xq_, N_, probe_m, strata::kernels::Q81Rule::Decode, st);
-            for (int r = 0; r < probe_m; r += 8) {
-                head_fn_(head_w_, xq_ + strata::kernels::native_q8_1_rows_bytes(N_, r), fn_ + (size_t) (r + 1) * N_,
-                         std::min(8, probe_m - r), out + (size_t) r * (size_t) n_dvocab_, st);
-            }
-        };
-        if (try_enable_head_int4(head_type_, head_w_, head->row_bytes(), n_dvocab_, nullptr, false, full_probe,
-                                 probe_m))
-            vram_ += head_int4_->bytes();
+        if (!shared_zc) {
+            auto full_probe = [this, probe_m](float* out, void* st) {
+                strata::kernels::quantize_q8_1(fn_ + N_, xq_, N_, probe_m, strata::kernels::Q81Rule::Decode, st);
+                for (int r = 0; r < probe_m; r += 8) {
+                    head_fn_(head_w_, xq_ + strata::kernels::native_q8_1_rows_bytes(N_, r), fn_ + (size_t) (r + 1) * N_,
+                             std::min(8, probe_m - r), out + (size_t) r * (size_t) n_dvocab_, st);
+                }
+            };
+            if (try_enable_head_int4(head_type_, head_w_, head->row_bytes(), n_dvocab_, nullptr, false, full_probe,
+                                     probe_m))
+                vram_ += head_int4_->bytes();
+        }
         std::fprintf(stderr, "xestrata dflash2: %lld-token draft head %s, drafter %.0f MiB of VRAM\n",
-                     (long long) n_dvocab_, head_int4_ ? "INT4-G16 (shared vocab)" : "shared with the MTP",
+                     (long long) n_dvocab_,
+                     shared_zc ? "zero-copy shared with the MTP"
+                               : (head_int4_ ? "INT4-G16 (shared vocab)" : "shared with the MTP"),
                      (double) vram_ / 1048576.0);
         return true;
     }
@@ -885,6 +1230,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                         dvocab_ = dv;
                         vram_ += (uint64_t) sub_ids.size() * 4 + head_int4_->bytes() +
                                  (alloc_logits ? (uint64_t) logits_bytes : 0);
+                        if (!init_codebooks(err)) return false;
                         bound_ = true;
                         std::fprintf(stderr,
                                      "xestrata dflash2: %lld-token INT4-G16 draft head (%.1f MiB vs %.1f MiB native), "
@@ -900,18 +1246,36 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
             }
         }
         auto sub = std::make_shared<DraftSubset>();
-        if (!sub->load(vocab_file, head_rows, head->weights(), head->row_bytes(), cs_, "xestrata dflash2", err))
-            return false;
-        if (sub->size() > 0) {
-            subset_ = sub;
-            head_w_ = sub->rows();
-            vram_ += sub->bytes();
+        const bool zc_supported = head->type() == 30 || head->type() == 0 ||
+                                  strata::kernels::native_mmvq_indexed_supported(head->type());
+        if (DraftSubset::zero_copy_enabled() && zc_supported && DraftHeadInt4::env_mode() != 1) {
+            if (!sub->load_zero_copy(vocab_file, head_rows, DraftSubset::kDynamicSlots, "xestrata dflash2", err))
+                return false;
+            if (sub->size() > 0 &&
+                (sub->size() + strata::kernels::kDf2TopBlocks - 1) / strata::kernels::kDf2TopBlocks <= 4096) {
+                subset_ = sub;
+                dvocab_ = sub->ids_device();
+                n_dvocab_ = sub->size();
+                head_w_ = static_cast<const uint8_t*>(head->weights());
+                head_type_ = head->type();
+                zero_copy_head_ = true;
+                vram_ += sub->bytes();
+                head_fn = make_indexed_head(head_type_, head_rows);
+            }
+        } else {
+            if (!sub->load(vocab_file, head_rows, head->weights(), head->row_bytes(), cs_, "xestrata dflash2", err))
+                return false;
+            if (sub->size() > 0) {
+                subset_ = sub;
+                head_w_ = sub->rows();
+                vram_ += sub->bytes();
+            }
         }
     }
     if (head_w_ == nullptr) head_w_ = static_cast<const uint8_t*>(head->weights());
+    if (subset_) dvocab_ = subset_->ids_device();   // set before bind_raw so init_codebooks builds compact tables
     if (!bind_raw(std::move(embed), std::move(head_fn), head->type(), subset_ ? subset_->size() : head_rows, {}, err))
         return false;
-    if (subset_) dvocab_ = subset_->ids_device();   // the subset's own device ids (it owns them)
     if (!subset_ && !tried_subset_int4) {
         auto full_probe = [this, probe_m](float* out, void* st) {
             strata::kernels::quantize_q8_1(fn_ + N_, xq_, N_, probe_m, strata::kernels::Q81Rule::Decode, st);
@@ -925,9 +1289,16 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
             vram_ += head_int4_->bytes();
     }
     if (subset_) {
-        std::fprintf(stderr, "xestrata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n",
-                     (long long) n_dvocab_, (double) ((int64_t) n_dvocab_ * row_bytes) / 1048576.0,
-                     (double) vram_ / 1048576.0);
+        if (zero_copy_head_) {
+            std::fprintf(stderr,
+                         "xestrata dflash2: %lld-token zero-copy draft head (%.2f MiB IDs, 0 MiB weight copy), "
+                         "drafter %.0f MiB of VRAM\n",
+                         (long long) n_dvocab_, (double) subset_->bytes() / 1048576.0, (double) vram_ / 1048576.0);
+        } else {
+            std::fprintf(stderr, "xestrata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n",
+                         (long long) n_dvocab_, (double) ((int64_t) n_dvocab_ * row_bytes) / 1048576.0,
+                         (double) vram_ / 1048576.0);
+        }
     } else if (head_int4_) {
         std::fprintf(stderr,
                      "xestrata dflash2: %lld-token INT4-G16 draft head (%.1f MiB), drafter %.0f MiB of VRAM\n",
@@ -959,7 +1330,7 @@ bool Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
     }
 }
 
-void Dflash2Drafter::stage(int n_ctx, int64_t pos0, int64_t block_s, int32_t anchor, bool block) {
+bool Dflash2Drafter::stage(int n_ctx, int64_t pos0, int64_t block_s, int32_t anchor, bool block) {
     for (int i = 0; i < capacity_rows_; ++i) {
         h_meta_[i] = (int32_t) (pos0 + std::min(i, std::max(n_ctx, 1) - 1));
         h_meta_[block_pos_offset() + i] = (int32_t) (block_s + i);
@@ -968,6 +1339,23 @@ void Dflash2Drafter::stage(int n_ctx, int64_t pos0, int64_t block_s, int32_t anc
     h_meta_[16] = anchor;
     h_meta_[17] = (int32_t) block_s;
     h_meta_[18] = history_.epoch();
+    if (compact_cb_active_ && block) {
+        int32_t cb_ix = -1;
+        if (anchor >= 0 && (size_t) anchor < cb_tok_to_slot_.size()) cb_ix = cb_tok_to_slot_[(size_t) anchor];
+        if (cb_ix < 0) {
+            if (anchor >= 0 && anchor < cb_rows_ && d_pred_cb_ != nullptr && !host_pred_cb_.empty()) {
+                if (!strata::gpu::copy_async(d_pred_cb_ + (size_t) n_dvocab_ * cb_row_bytes_,
+                                             host_pred_cb_.data() + (size_t) anchor * cb_row_bytes_, cb_row_bytes_,
+                                             cs_, "dflash2 anchor cb")) {
+                    return false;
+                }
+            }
+            cb_ix = (int32_t) n_dvocab_;
+        }
+        h_meta_[19] = cb_ix;
+    } else {
+        h_meta_[19] = anchor;
+    }
     float* tables = reinterpret_cast<float*>(h_meta_ + meta_ints());
     strata::kernels::df2_rope_table_cpu(h_meta_, capacity_rows_, theta_, tables);
     strata::kernels::df2_rope_table_cpu(h_meta_ + block_pos_offset(), capacity_rows_, theta_, tables + (ptrdiff_t) capacity_rows_ * 128);
@@ -977,13 +1365,14 @@ void Dflash2Drafter::stage(int n_ctx, int64_t pos0, int64_t block_s, int32_t anc
         if (!host_embed_(anchor, row)) std::memset(row, 0, (size_t) N_ * 4);   // an id outside the table: a poor draft, never a wrong token
         bytes += (size_t) N_ * 4;
     }
-    strata::gpu::copy_async(d_meta_, h_meta_, bytes, cs_, "dflash2 meta");
+    if (!strata::gpu::copy_async(d_meta_, h_meta_, bytes, cs_, "dflash2 meta")) return false;
     if (block && h_draw_ != nullptr && d_draw_ != nullptr) {
         const bool draw_on = coupled_draft_ && !draft_sp_.greedy && draft_sp_.temperature > 0.0f &&
                              draft_verify_traversal_active();
         *h_draw_ = strata::kernels::make_df2_select_draw(draft_sp_, (uint64_t) block_s, vocab_, draw_on);
-        strata::gpu::copy_async(d_draw_, h_draw_, sizeof(*h_draw_), cs_, "dflash2 draw");
+        if (!strata::gpu::copy_async(d_draw_, h_draw_, sizeof(*h_draw_), cs_, "dflash2 draw")) return false;
     }
+    return true;
 }
 
 bool Dflash2Drafter::record_context(const float* taps, int n, std::string& err) {
@@ -1110,12 +1499,14 @@ bool Dflash2Drafter::record_block(std::string& err) {
             head_fn_(head_w_, xq_ + strata::kernels::native_q8_1_rows_bytes(N_, r), fn_ + (size_t) (r + 1) * N_,
                      std::min(8, drafts - r), logits_ + (size_t) r * n_dvocab_, cs_);
     }
-    df2_topk(logits_, (int) n_dvocab_, dvocab_, drafts, topscratch_, topval_, toptok_, cs_);
+    df2_topk(logits_, (int) n_dvocab_, compact_cb_active_ ? nullptr : dvocab_, drafts, topscratch_, topval_, toptok_,
+             cs_);
     df2_select(hsel_ + rank_, topval_, toptok_,
-               reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
-               reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_,
-               drafts, d_meta_ + 16, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, sel_q4_, d_draw_, d_dists_,
-               d_out_ + 32, reinterpret_cast<float*>(d_out_) + 48);
+               reinterpret_cast<const uint16_t*>(d_pred_cb_),
+               reinterpret_cast<const uint16_t*>(d_succ_cb_), rank_,
+               drafts, compact_cb_active_ ? (d_meta_ + 19) : (d_meta_ + 16), d_out_,
+               reinterpret_cast<float*>(d_out_) + 16, cs_, sel_q4_, d_draw_, d_dists_,
+               d_out_ + 32, reinterpret_cast<float*>(d_out_) + 48, compact_cb_active_ ? dvocab_ : nullptr);
     return true;
     } catch (const std::exception& e) {
         err = std::string("dflash2: ") + e.what();
@@ -1270,6 +1661,7 @@ bool Dflash2Drafter::replay(const int32_t* positions, const int8_t* q, const flo
 }
 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
+    (void) sync_active_subset();
     std::string err;
     const auto replay_rows = [this](const int32_t* pos, const int8_t* q, const float* scales, int rows, int32_t epoch,
                                     std::string& e) { return replay(pos, q, scales, rows, epoch, e); };
@@ -1288,7 +1680,16 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     return ok;
 }
 
-void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) { history_.note_rows(toks, n, pos0); }
+void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
+    history_.note_rows(toks, n, pos0);
+    if (bound_ && toks != nullptr && n > 0) {
+        if (!dhead_shared_ && subset_ && subset_->zero_copy()) {
+            observe_dynamic_tokens(toks, n);
+        } else {
+            (void) sync_active_subset();
+        }
+    }
+}
 
 bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err) {
     const OnDevice on_device(device_);
@@ -1452,7 +1853,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
     }
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
         const int m = (int) std::min<int64_t>(kRows, n - r0);
-        stage(m, pos0 + r0, pos0 + r0 + m, 0, false);
+        if (!stage(m, pos0 + r0, pos0 + r0 + m, 0, false)) { err = "dflash2: context stage upload"; return false; }
         log_stage(pos0 + r0, m);
         if (!record_context(taps + (size_t) r0 * (size_t) tap_n, m, err)) return false;
         log_fetch(m);
@@ -1469,7 +1870,7 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
     const OnDevice on_device(device_);
     if (n < 1 || n > capacity_rows_) { err = "dflash2: context_async rows exceed capacity"; return false; }
     if (ctx_pending_ && !context_wait(err)) return false;
-    stage((int) n, pos0, pos0 + n, 0, false);
+    if (!stage((int) n, pos0, pos0 + n, 0, false)) { err = "dflash2: context_async stage upload"; return false; }
     log_stage(pos0, (int) n);
     if (!record_context(taps, (int) n, err)) return false;
     log_fetch((int) n);
@@ -1494,6 +1895,7 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     if (n_new < 1 || n_new > capacity_rows_) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
     if (ctx_pending_ && !context_wait(err)) return false;
+    if (!sync_active_subset()) { err = "dflash2: compact codebook sync failed"; return false; }
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
     auto& graph = exec_[block_rows_ == kRows ? 0 : 1][n_new];
@@ -1502,7 +1904,7 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         graph_taps_ = taps;
     }
     const int64_t s = pos0 + n_new;
-    stage(n_new, pos0, s, anchor);
+    if (!stage(n_new, pos0, s, anchor)) { err = "dflash2: stage upload failed"; return false; }
     log_stage(pos0, n_new);
     if (!strata::gpu::graph_launch(graph, cs_)) { err = "dflash2: graph launch"; return false; }
     if (!strata::gpu::copy_async(h_out_, d_out_, 64 * sizeof(int32_t), cs_, "dflash2 picks")) { err = "dflash2: picks"; return false; }

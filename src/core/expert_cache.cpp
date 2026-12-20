@@ -990,6 +990,46 @@ void ExpertCache::close() {
     layer_next_.clear();
 }
 
+bool ExpertCache::close_synced(int device) {
+    off_.clear();
+    size_off_.clear();
+    last_piece_first_ = 0;
+    std::vector<const void*> ptrs;
+    if (!usm_pieces_.empty()) {
+        for (UsmPiece& up : usm_pieces_)
+            if (up.ptr != nullptr) ptrs.push_back(up.ptr);
+        usm_pieces_.clear();
+        base_ = nullptr;
+    }
+    for (void* p : pieces_)
+        if (p != nullptr) ptrs.push_back(p);
+    pieces_.clear();
+    piece_ranges_.clear();
+    if (!segs_.empty()) {
+        release_segmented();
+    } else if (vmm_) {
+        vmm_.reset();
+        base_ = nullptr;
+    } else if (base_ != nullptr) {
+        ptrs.push_back(base_);
+        base_ = nullptr;
+    }
+    if (!ptrs.empty()) {
+        strata::gpu::free_batch_synced(device, ptrs.data(), ptrs.size());
+    }
+    residency_.clear();
+    slots_ = 0;
+    live_slots_ = 0;
+    n_layers_ = 0;
+    n_expert_ = 0;
+    blob_ = 0;
+    next_free_ = 0;
+    fills_ = 0;
+    admitted_ = 0;
+    layer_next_.clear();
+    return true;
+}
+
 /// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
 /// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {

@@ -28,6 +28,11 @@ namespace strata::core {
 /// subset reads less a draft step (upstream #474); a file with no usable ids leaves size() 0, the whole head.
 class DraftSubset {
 public:
+    static constexpr int kDynamicSlots = 1024;
+    /// XESTRATA_DRAFT_ZERO_COPY=auto|1|0 (default on): keep only the fixed int32 ID table in VRAM and index the
+    /// target LM head directly instead of duplicating gathered draft-head weight rows.
+    static bool zero_copy_enabled();
+
     DraftSubset() = default;
     ~DraftSubset();
     DraftSubset(const DraftSubset&) = delete;
@@ -38,12 +43,36 @@ public:
     /// Reads `path`'s ids below `n_vocab` and uploads only the int32 id table to device (no gathered weight copy).
     /// Used when a sketch or quantized draft head gathers candidate rows directly from `head_rows` via `id_map`.
     bool load_ids(const std::string& path, int64_t n_vocab, const char* who, std::string& err);
+    /// Zero-copy draft subset: loads deduplicated static base token IDs from `path` plus `dynamic_slots` fixed tail
+    /// slots for per-prompt/live out-of-subset tokens, allocating only the int32 ID table in VRAM (`rows() == nullptr`).
+    bool load_zero_copy(const std::string& path, int64_t n_vocab, int dynamic_slots, const char* who, std::string& err);
     /// Reads `path`'s ids below `n_vocab` and gathers their `row_bytes` rows of `head_rows` (device) into VRAM.
     /// False (and `err`) when they do not fit, after a hint of the smaller subsets setup ships; true with size() 0
     /// when the file has no usable id (`who` names the engine in the lines).
     bool load(const std::string& path, int64_t n_vocab, const void* head_rows, size_t row_bytes, void* stream,
               const char* who, std::string& err, bool virtual_rows = false);
     int64_t size() const { return (int64_t) ids_.size(); }
+    int64_t base_size() const { return n_base_; }
+    int64_t dynamic_capacity() const { return dyn_cap_; }
+    bool zero_copy() const { return zero_copy_; }
+    /// Compact slot index [0, size()) of `token_id`, or -1 if absent.
+    int32_t slot_of(int32_t token_id) const noexcept {
+        return (token_id >= 0 && (size_t) token_id < tok_to_slot_.size()) ? tok_to_slot_[(size_t) token_id] : -1;
+    }
+    /// Populates dynamic tail slots most-recent-first from `prompt_ids[0..n)` and async-uploads only the tail IDs.
+    bool seed_tokens(const int32_t* prompt_ids, int64_t n, void* stream, std::vector<int32_t>* dirtied_slots = nullptr);
+    /// Admits newly emitted out-of-subset tokens into the dynamic tail ring and async-uploads only the tail IDs.
+    bool observe_tokens(const int32_t* toks, int64_t n, void* stream, std::vector<int32_t>* dirtied_slots = nullptr);
+    /// Monotonic epoch incremented on every dynamic slot replacement so shared consumers (DFlash2) stay in sync.
+    uint64_t dynamic_epoch() const noexcept { return dyn_epoch_; }
+    /// Stream on which the most recent dynamic ID table upload succeeded (may be nullptr for synchronous copy).
+    void* last_upload_stream() const noexcept { return last_upload_stream_; }
+    /// True if host dynamic IDs were modified but have not yet been successfully uploaded to `d_ids_`.
+    bool gpu_ids_dirty() const noexcept { return gpu_ids_dirty_; }
+    /// Retries uploading the dynamic tail of `ids_` to `d_ids_` when `gpu_ids_dirty()` is true.
+    bool flush_dirty_ids(void* stream);
+    /// Collects all dynamic slot indices [n_base_, n_base_ + dyn_cap_) modified strictly after `seen_epoch`.
+    void dynamic_slots_since(uint64_t seen_epoch, std::vector<int32_t>& out_slots) const;
     const uint8_t* rows() const { return rows_; }
     const int32_t* ids_device() const { return d_ids_; }
     const std::vector<int32_t>& ids() const { return ids_; }
@@ -58,6 +87,16 @@ private:
     uint8_t* rows_ = nullptr;
     int32_t* d_ids_ = nullptr;
     std::vector<int32_t> ids_;
+    std::vector<int32_t> tok_to_slot_;
+    int64_t n_vocab_ = 0;
+    int64_t n_base_ = 0;
+    int64_t dyn_cap_ = 0;
+    int64_t dyn_cursor_ = 0;
+    bool zero_copy_ = false;
+    uint64_t dyn_epoch_ = 0;
+    std::vector<uint64_t> dyn_slot_epoch_;
+    bool gpu_ids_dirty_ = false;
+    void* last_upload_stream_ = nullptr;
     uint64_t bytes_ = 0;
     size_t mapping_bytes_ = 0;
     strata::gpu::VmemSegment* mapping_ = nullptr;

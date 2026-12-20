@@ -603,18 +603,30 @@ bool resident_stage_swaps(FileExpertSource& src, const std::vector<int32_t>& hos
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
     for (const Swap& s : swaps) {
-        if (s.out < 0 || !src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) {
+        if (s.out < 0) {
+            kept.push_back(s);
+            continue;
+        }
+        const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
+        if (slot < 0) continue;
+        const SwapHome home = locate(s.layer);
+        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) {
+            if (!src.invalidate_cold_slot(home.dev, slot)) return false;
             kept.push_back(s);
             continue;
         }
         const int64_t q = (int64_t) staged.size();
         if (q >= src.exchange_capacity()) continue;
-        const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
-        if (slot < 0) continue;
-        const SwapHome home = locate(s.layer);
+        const size_t nbytes = (size_t) layout.blob_bytes(s.layer, s.out);
+        const auto cb_st = src.consume_cold_backup(s.layer, s.out, home.dev, slot, q, nbytes);
+        if (cb_st == FileExpertSource::ColdBackupStatus::SyncFailed) return false;
+        if (cb_st == FileExpertSource::ColdBackupStatus::Hit) {
+            staged.push_back({s.layer, s.in, s.out, q});
+            kept.push_back(s);
+            continue;
+        }
         const OnDevice on(home.dev);
-        if (gpu::copy_async(src.exchange_buffer(q, s.layer), home.cache->device_slot(slot),
-                            (size_t) layout.blob_bytes(s.layer, s.out), home.stream) != true)
+        if (gpu::copy_async(src.exchange_buffer(q, s.layer), home.cache->device_slot(slot), nbytes, home.stream) != true)
             return false;
         if (std::find_if(used.begin(), used.end(), [&](const SwapHome& h) { return h.stream == home.stream; }) == used.end())
             used.push_back(home);

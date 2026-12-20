@@ -147,6 +147,7 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_dev_exec_) if (e) strata::gpu::graph_destroy(e);
     if (pf_dev_) strata::gpu::free(pf_dev_);
     if (pf_ev_) strata::gpu::event_destroy(pf_ev_);
+    if (pf_r_done_) strata::gpu::event_destroy(pf_r_done_);
     if (pf_host_) strata::gpu::free(pf_host_);
     for (auto& e : round_exec_) if (e) strata::gpu::graph_destroy(e);
     for (auto& e : step_exec_) if (e) strata::gpu::graph_destroy(e);
@@ -222,6 +223,8 @@ void MtpDrafter::release_weights(bool keep_head) {
     drop(h_out_);
     drop(h_prob_);
     if (pf_ev_) { strata::gpu::event_destroy(pf_ev_); pf_ev_ = nullptr; }
+    if (pf_r_done_) { strata::gpu::event_destroy(pf_r_done_); pf_r_done_ = nullptr; }
+    pf_r_done_live_ = false;
     if (ev_chain_) { strata::gpu::event_destroy(ev_chain_); ev_chain_ = nullptr; }
     for (strata::gpu::Event*& e : ev_step_)
         if (e) { strata::gpu::event_destroy(e); e = nullptr; }
@@ -233,6 +236,7 @@ void MtpDrafter::release_weights(bool keep_head) {
         shortlist_.reset();
         dhead_ = nullptr;
         dvocab_ = nullptr;
+        zero_copy_sub_ = false;
     }
     tensors_.clear();
 }
@@ -632,7 +636,7 @@ bool MtpDrafter::top2_env() {
 // STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
 // the step just wrote (row 0), on the host.  Slow; only for measuring what a second branch would have caught.
 void MtpDrafter::record_top2(int j) {
-    const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
+    const int64_t nv = has_subset() ? n_dvocab_ : n_vocab_;
     if ((int64_t) lg_host_.size() < nv) lg_host_.resize((size_t) nv);
     if ((int) top2_.size() < max_t_) top2_.assign((size_t) max_t_, -1);
     if (j < 0 || j >= max_t_) return;
@@ -646,7 +650,7 @@ void MtpDrafter::record_top2(int j) {
         if (b1 < 0 || v > lg_host_[(size_t) b1]) { b2 = b1; b1 = i; }
         else if (b2 < 0 || v > lg_host_[(size_t) b2]) b2 = i;
     }
-    top2_[(size_t) j] = b2 < 0 ? -1 : dhead_ != nullptr ? dvocab_host_[(size_t) b2] : (int32_t) b2;
+    top2_[(size_t) j] = b2 < 0 ? -1 : has_subset() ? dvocab_host_[(size_t) b2] : (int32_t) b2;
 }
 
 namespace {
@@ -689,7 +693,7 @@ bool MtpDrafter::experts_to_host(std::string& err) {
 }
 
 bool MtpDrafter::use_vocab_file(const std::string& name) {
-    if (dhead_ != nullptr || full_head_env()) return false;
+    if (has_subset() || full_head_env()) return false;
     const int64_t now = DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_);
     const int64_t then = DraftSubset::file_tokens(rt_dir_ + "/" + name);
     if (then <= 0 || (now > 0 && then >= now)) return false;
@@ -699,12 +703,17 @@ bool MtpDrafter::use_vocab_file(const std::string& name) {
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
-    if (dhead_ == nullptr && owns_draft_head_ && !full_head_env())
-        bytes += (uint64_t) DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_) * (head_row_bytes + 4);
+    const int64_t sub = full_head_env() ? 0 : DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_);
+    const bool zc_plan = sub > 0 && DraftSubset::zero_copy_enabled() && !parkable_head_ && !coupled_draft_env();
+    if (!has_subset() && owns_draft_head_ && sub > 0) {
+        if (zc_plan)
+            bytes += (uint64_t) std::min<int64_t>(n_vocab, sub + DraftSubset::kDynamicSlots) * sizeof(int32_t);
+        else
+            bytes += (uint64_t) sub * (head_row_bytes + 4);
+    }
     // the draft head's fast path (2-stage sketch or 2-bit), an upper bound (dropped where it does not measure faster);
     // greedy drafting uses it even when coupled sampling is enabled for sampled requests.
-    if (sketch_ == nullptr && int2_ == nullptr && owns_draft_head_ && g_ != nullptr) {
-        const int64_t sub = full_head_env() ? 0 : DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_);
+    if (!zc_plan && sketch_ == nullptr && int2_ == nullptr && owns_draft_head_ && g_ != nullptr) {
         const int64_t rows = sub > 0 ? sub : n_vocab;
         const char* int2_env = strata::env_get("DRAFT_INT2");
         const bool force_int2 = int2_env != nullptr && int2_env[0] != 0 && std::strtol(int2_env, nullptr, 10) != 0;
@@ -788,7 +797,34 @@ void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t 
 
 
 MtpDrafter::SharedHead MtpDrafter::shared_head() const {
-    return {dhead_, dvocab_, n_dvocab_, head_ != nullptr ? head_->type() : -1};
+    return {dhead_, dvocab_, n_dvocab_, head_ != nullptr ? head_->type() : -1, subset_};
+}
+
+bool MtpDrafter::seed_dynamic_tokens(const int32_t* ids, int64_t n, std::vector<int32_t>* dirty_out) {
+    if (!owns_draft_head_ || !subset_ || !subset_->zero_copy() || ids == nullptr || n <= 0) return true;
+    const OnDevice on_device(device_);
+    const bool ok = subset_->seed_tokens(ids, n, cs_, dirty_out);
+    if (ok && top2_env()) dvocab_host_ = subset_->ids();
+    return ok;
+}
+
+bool MtpDrafter::observe_dynamic_tokens(const int32_t* toks, int64_t n, std::vector<int32_t>* dirty_out) {
+    if (!owns_draft_head_ || !subset_ || !subset_->zero_copy() || toks == nullptr || n <= 0) return true;
+    const OnDevice on_device(device_);
+    const bool ok = subset_->observe_tokens(toks, n, cs_, dirty_out);
+    if (ok && top2_env()) dvocab_host_ = subset_->ids();
+    return ok;
+}
+
+bool MtpDrafter::ensure_subset_ids_synced(std::string& err) {
+    if (!subset_ || !subset_->zero_copy() || !subset_->gpu_ids_dirty()) return true;
+    const OnDevice on_device(device_);
+    if (!subset_->flush_dirty_ids(cs_)) {
+        err = std::string("mtp: failed to sync dynamic draft vocab IDs to GPU: ") + strata::gpu::last_error();
+        return false;
+    }
+    if (top2_env()) dvocab_host_ = subset_->ids();
+    return true;
 }
 
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
@@ -815,6 +851,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         subset_ = shared->subset_;
         shortlist_ = shared->shortlist_;
         dhead_ = shared->dhead_;
+        zero_copy_sub_ = shared->zero_copy_sub_;
         dvocab_ = shared->dvocab_;
         dvocab_host_ = shared->dvocab_host_;
         n_dvocab_ = shared->n_dvocab_;
@@ -822,36 +859,70 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one (the shared part: core/draft_head)
     const std::string vocab = rt_dir_ + "/" + vocab_file_;
-    if (dhead_ == nullptr && shared == nullptr && !full_head_env() && DraftSubset::file_tokens(vocab) > 0) {
+    if (!has_subset() && shared == nullptr && !full_head_env() && DraftSubset::file_tokens(vocab) > 0) {
+        const bool try_zc = DraftSubset::zero_copy_enabled() && !parkable_head_ && !coupled_draft_env();
         if (head->weights() != nullptr) {
+            const bool zc_ok = try_zc && (head->type() == 30 || head->type() == 0 ||
+                                          strata::kernels::native_mmvq_indexed_supported(head->type()));
             auto sub = std::make_shared<DraftSubset>();
-            if (!sub->load(vocab, n_vocab_, head->weights(), head->row_bytes(), nullptr, "xestrata mtp", err, parkable_head_)) return false;
-            if (sub->size() > 0) {
-                subset_ = sub;
-                dhead_ = const_cast<uint8_t*>(sub->rows());
-                dvocab_ = const_cast<int32_t*>(sub->ids_device());
-                dvocab_host_ = sub->ids();
-                n_dvocab_ = sub->size();
-                vram_ += sub->bytes();
+            if (zc_ok) {
+                if (!sub->load_zero_copy(vocab, n_vocab_, DraftSubset::kDynamicSlots, "xestrata mtp", err))
+                    return false;
+                if (sub->size() > 0) {
+                    subset_ = sub;
+                    dhead_ = nullptr;
+                    zero_copy_sub_ = true;
+                    dvocab_ = const_cast<int32_t*>(sub->ids_device());
+                    dvocab_host_ = sub->ids();
+                    n_dvocab_ = sub->size();
+                    vram_ += sub->bytes();
+                }
+            } else {
+                if (!sub->load(vocab, n_vocab_, head->weights(), head->row_bytes(), nullptr, "xestrata mtp", err,
+                               parkable_head_))
+                    return false;
+                if (sub->size() > 0) {
+                    subset_ = sub;
+                    dhead_ = const_cast<uint8_t*>(sub->rows());
+                    dvocab_ = const_cast<int32_t*>(sub->ids_device());
+                    dvocab_host_ = sub->ids();
+                    n_dvocab_ = sub->size();
+                    vram_ += sub->bytes();
+                }
             }
-        } else if (head->iqr_weight() != nullptr && DraftHeadSketch::env_mode() != 0 &&
+        } else if (head->iqr_weight() != nullptr &&
                    head->iqr_weight()->form.kind == strata::kernels::iqr::Kind::SignedI8) {
             auto sub = std::make_shared<DraftSubset>();
-            if (sub->load_ids(vocab, n_vocab_, "xestrata mtp", err) && sub->size() > 0 && sub->size() <= n_vocab_) {
-                subset_ = sub;
-                dvocab_ = const_cast<int32_t*>(sub->ids_device());
-                dvocab_host_ = sub->ids();
-                n_dvocab_ = sub->size();
-                vram_ += sub->bytes();
-            } else {
-                err.clear();
+            if (try_zc && !head->iqr_weight()->form.rotated) {
+                if (sub->load_zero_copy(vocab, n_vocab_, DraftSubset::kDynamicSlots, "xestrata mtp", err) &&
+                    sub->size() > 0 && sub->size() <= n_vocab_) {
+                    subset_ = sub;
+                    dhead_ = nullptr;
+                    zero_copy_sub_ = true;
+                    dvocab_ = const_cast<int32_t*>(sub->ids_device());
+                    dvocab_host_ = sub->ids();
+                    n_dvocab_ = sub->size();
+                    vram_ += sub->bytes();
+                } else {
+                    err.clear();
+                }
+            } else if (DraftHeadSketch::env_mode() != 0) {
+                if (sub->load_ids(vocab, n_vocab_, "xestrata mtp", err) && sub->size() > 0 && sub->size() <= n_vocab_) {
+                    subset_ = sub;
+                    dvocab_ = const_cast<int32_t*>(sub->ids_device());
+                    dvocab_host_ = sub->ids();
+                    n_dvocab_ = sub->size();
+                    vram_ += sub->bytes();
+                } else {
+                    err.clear();
+                }
             }
         }
     }
     if (shared != nullptr) {
         sketch_ = shared->sketch_;
         int2_ = shared->int2_;
-    } else {
+    } else if (!zero_copy_sub_) {
         if (DraftShortlist::env_cap() > 0 && dhead_ == nullptr && !full_head_env() && !coupled_draft_env() &&
             setup_shortlist()) {
             // Explicit XESTRATA_MTP_SHORTLIST=N requested; skip sketch and 2-bit heads.
@@ -1347,7 +1418,13 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                     sample_ + t * N, dummy_inj_, cs);
         if (head_->iqr_weight() != nullptr) {
             const auto* iq_w = head_->iqr_weight();
-            if (sketch_ != nullptr && T == 1 && !coupled_rec_) {
+            if (zero_copy_sub_ && dvocab_ != nullptr) {
+                if (iq_w->form.is_mix_v2())
+                    iqr::logits_i8_indexed_multi(*iq_w, sample_, N, T, dvocab_, (int) n_dvocab_, head_logits_, n_dvocab_,
+                                                 cs, xq_);
+                else
+                    iqr::logits_i8_indexed(*iq_w, sample_, dvocab_, nullptr, (int) n_dvocab_, head_logits_, cs);
+            } else if (sketch_ != nullptr && T == 1 && !coupled_rec_) {
                 const bool has_sub = (dvocab_ != nullptr);
                 const DraftHeadSketch::Exact exact{};
                 const DraftHeadSketch::ExactIndexed exact_idx = [this, iq_w](const uint8_t*, const int32_t* cand,
@@ -1365,6 +1442,19 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                                 exact_idx);
             } else {
                 if (!head_->run(sample_, head_logits_, cs, err)) return false;
+            }
+        } else if (zero_copy_sub_ && dvocab_ != nullptr) {
+            const int type = head_->type();
+            if (type == 30) {
+                bf16_gemv_fp32_indexed(sample_, N, reinterpret_cast<const uint16_t*>(head_->weights()), dvocab_,
+                                       n_dvocab_, head_logits_, n_dvocab_, N, n_vocab_, T, cs);
+            } else if (type == 0) {
+                f32_gemv_fp32_indexed(sample_, N, reinterpret_cast<const float*>(head_->weights()), dvocab_, n_dvocab_,
+                                      head_logits_, n_dvocab_, N, n_vocab_, T, cs);
+            } else {
+                if (!head_q8_fused) quantize_q8_1(sample_, xq_, (int) N, T, Q81Rule::Decode, cs);
+                native_mmvq_indexed(type, head_->weights(), xq_, head_logits_, (int) N, (int) n_dvocab_, dvocab_,
+                                    nullptr, cs, T);
             }
         } else {
             if (!head_q8_fused) quantize_q8_1(sample_, xq_, (int) N, T, Q81Rule::Decode, cs);
@@ -1398,7 +1488,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
             }
         }
-        const bool sub = dhead_ != nullptr;
+        const bool sub = has_subset();
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain for the row that will verify this draft
@@ -1600,7 +1690,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         // the records go up from pinned memory (upstream #1996): with !sync this returns before the copy has read
         // them, and a pageable vector would be gone by then.  Without pinned memory, the copy is waited for.
         const int64_t need = n * per_row;
-        if (pf_host_ != nullptr && pf_ev_ != nullptr && !strata::gpu::event_sync(pf_ev_)) {   // the last copy read it
+        if (pf_host_ != nullptr && strata::gpu::event_recorded(pf_ev_) && !strata::gpu::event_sync(pf_ev_)) {   // the last copy read it
             err = std::string("mtp prefill: ") + strata::gpu::last_error();
             return false;
         }
@@ -1643,13 +1733,27 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             if (!strata::gpu::copy_async(tok_, d_tk + c, (size_t) T * 4, cs_) ||
                 !strata::gpu::copy_async(step_, d_stp + c * 4, (size_t) T * 16, cs_) ||
                 !strata::gpu::copy_async(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cs_) ||
-                !strata::gpu::copy_async(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cs_) ||
-                !strata::gpu::graph_launch(prefill_dev_exec_[T], cs_)) {
+                !strata::gpu::copy_async(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cs_)) {
+                err = std::string("mtp prefill: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (!sync) {
+                if (pf_r_done_ == nullptr && !strata::gpu::event_create(&pf_r_done_)) {
+                    err = std::string("mtp prefill: read-done event create: ") + strata::gpu::last_error();
+                    return false;
+                }
+                if (!strata::gpu::event_record(pf_r_done_, cs_)) {
+                    err = std::string("mtp prefill: read-done event record: ") + strata::gpu::last_error();
+                    return false;
+                }
+                pf_r_done_live_ = true;
+            }
+            if (!strata::gpu::graph_launch(prefill_dev_exec_[T], cs_)) {
                 err = std::string("mtp prefill: ") + strata::gpu::last_error();
                 return false;
             }
         }
-        if (!sync) {   // the caller orders on stream(); the records are staged
+        if (!sync) {   // the caller orders on stream() / wait_prefill_read(); the records are staged
             committed_kv_cells_ = std::max(committed_kv_cells_, cell0 + n);
             ms_prefill += ms_since(t0);
             return true;
@@ -1658,6 +1762,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             err = std::string("mtp prefill: ") + strata::gpu::last_error();
             return false;
         }
+        pf_r_done_live_ = false;
         committed_kv_cells_ = std::max(committed_kv_cells_, cell0 + n);
         ms_prefill += ms_since(t0);
         return true;
@@ -1684,6 +1789,26 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     }
     committed_kv_cells_ = std::max(committed_kv_cells_, cell0 + n);
     ms_prefill += ms_since(t0);
+    return true;
+}
+
+bool MtpDrafter::wait_prefill_read(strata::gpu::Stream verify_stream, int verify_dev, std::string& err) {
+    if (!pf_r_done_live_ || pf_r_done_ == nullptr || !strata::gpu::event_recorded(pf_r_done_)) {
+        pf_r_done_live_ = false;
+        return true;
+    }
+    bool ok = false;
+    if (verify_stream != nullptr && verify_dev == device_) {
+        const OnDevice on_device(device_);
+        ok = strata::gpu::stream_wait_event(verify_stream, pf_r_done_);
+    } else {
+        ok = strata::gpu::event_sync(pf_r_done_);
+    }
+    pf_r_done_live_ = false;
+    if (!ok) {
+        err = std::string("mtp wait_prefill_read: ") + strata::gpu::last_error();
+        return false;
+    }
     return true;
 }
 
@@ -1735,6 +1860,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
     if (shortlist_ && shortlist_->active() && head_ != nullptr)
         shortlist_->observe_tokens(tokens, a + 1, head_->weights(), cs_);
+    if (owns_draft_head_ && subset_ && subset_->zero_copy()) {
+        if (!observe_dynamic_tokens(tokens, a + 1)) {
+            err = std::string("mtp: failed to upload dynamic draft vocab IDs: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (!ensure_subset_ids_synced(err)) return false;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     // The next verify window's PLE rows are read while the GPU drafts (upstream a36be1db): its first token is tokens[a],
@@ -1923,6 +2055,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     h_row_[0] = a;
     h_row_[1] = 0;
+    if (!ensure_subset_ids_synced(err)) return false;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
@@ -2038,6 +2171,14 @@ bool MtpDrafter::draft_chain_submit(int T, const int32_t* tokens, int64_t p, int
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     if (shortlist_ && shortlist_->active() && head_ != nullptr)
         shortlist_->observe_tokens(tokens, a + 1, head_->weights(), cs_);
+    if (owns_draft_head_ && subset_ && subset_->zero_copy()) {
+        if (!observe_dynamic_tokens(tokens, a + 1)) {
+            err = std::string("mtp draft_chain_submit: failed to upload dynamic draft vocab IDs: ") +
+                  strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (!ensure_subset_ids_synced(err)) return false;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     bool ok = strata::gpu::graph_launch(cp ? round_exec_c_[T] : round_exec_[T], cs_);

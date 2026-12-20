@@ -2780,7 +2780,7 @@ void df2_select_path_cutoff(float min_p) {
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb,
                 int rank, int rows, const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream,
                 bool cb_q4, const Df2SelectDraw* draw, strata::spec::DraftDeviceOut* out_dists, int32_t* out_alt_tok,
-                float* out_alt_prob) {
+                float* out_alt_prob, const int32_t* vocab_map) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     const float path_min_p = g_select_path_min_p.load(std::memory_order_relaxed);
     Q(stream).submit([&](sycl::handler& hd) {
@@ -2816,6 +2816,9 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                 }
                 sycl::group_barrier(it.get_group());
                 if (tid == 0) {
+                    auto map_tok = [&](int32_t ix) -> int32_t {
+                        return (vocab_map != nullptr && ix >= 0) ? vocab_map[ix] : ix;
+                    };
                     int bj = 0;
                     float bv = sc[0];
                     for (int j = 1; j < kDf2TopK; ++j)
@@ -2826,26 +2829,28 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                     const float prev_path = path_p[0];
                     const float next_path = prev_path * p;
                     path_p[0] = next_path;
+                    const int32_t top_ix = tok[i * kDf2TopK + bj];
+                    const int32_t top_t = map_tok(top_ix);
                     if (has_alt) {
-                        const int32_t top_t = tok[i * kDf2TopK + bj];
                         int bj2 = -1;
                         float bv2 = -INFINITY;
                         for (int j = 0; j < kDf2TopK; ++j) {
-                            if (tok[i * kDf2TopK + j] != top_t && sc[j] > bv2) {
+                            if (map_tok(tok[i * kDf2TopK + j]) != top_t && sc[j] > bv2) {
                                 bv2 = sc[j];
                                 bj2 = j;
                             }
                         }
                         if (bj2 >= 0) {
                             const float p2 = sycl::exp(bv2 - bv) / z;
-                            out_alt_tok[i] = tok[i * kDf2TopK + bj2];
+                            const int32_t alt_ix = tok[i * kDf2TopK + bj2];
+                            out_alt_tok[i] = map_tok(alt_ix);
                             out_alt_prob[i] = p2;
                             if (i < 4 && i + 1 < rows) {
                                 const float ev = prev_path * p2;
                                 if (ev > best_ev[0]) {
                                     best_ev[0] = ev;
                                     prev[2] = i;
-                                    prev[3] = out_alt_tok[i];
+                                    prev[3] = alt_ix;
                                 }
                             }
                         } else {
@@ -2872,10 +2877,12 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                         const float neg_inf = -INFINITY;
                         const float pos_inf = INFINITY;
                         int32_t s_ids[kDf2TopK];
+                        int32_t s_ix[kDf2TopK];
                         float s_val[kDf2TopK];
                         int nv = 0;
                         for (int j = 0; j < kDf2TopK; ++j) {
-                            const int32_t id = tok[i * kDf2TopK + j];
+                            const int32_t raw_ix = tok[i * kDf2TopK + j];
+                            const int32_t id = map_tok(raw_ix);
                             const float sv = sc[j];
                             if (id < 0 || (d.vocab > 0 && id >= d.vocab)) continue;
                             if (!(sv > neg_inf && sv < pos_inf) || sv != sv) continue;
@@ -2887,14 +2894,17 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                             int pos = nv++;
                             while (pos > 0 && s_val[pos - 1] < sv) {
                                 s_ids[pos] = s_ids[pos - 1];
+                                s_ix[pos] = s_ix[pos - 1];
                                 s_val[pos] = s_val[pos - 1];
                                 --pos;
                             }
                             s_ids[pos] = id;
+                            s_ix[pos] = raw_ix;
                             s_val[pos] = sv;
                         }
                         if (nv == 0) {
-                            s_ids[0] = tok[i * kDf2TopK + bj];
+                            s_ids[0] = top_t;
+                            s_ix[0] = top_ix;
                             s_val[0] = 0.0f;
                             nv = 1;
                         }
@@ -2955,6 +2965,7 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                             wsum += cw[m];
                         }
                         int32_t q_id[spec::kTravMaxK];
+                        int32_t q_ix[spec::kTravMaxK];
                         float q_val[spec::kTravMaxK];
                         int cnt = 0;
                         float qsum = 0.0f;
@@ -2963,6 +2974,7 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                                 const float qm = cw[m] / wsum;
                                 if (qm > 0.0f) {
                                     q_id[cnt] = s_ids[m];
+                                    q_ix[cnt] = s_ix[m];
                                     q_val[cnt] = qm;
                                     qsum += qm;
                                     ++cnt;
@@ -2971,6 +2983,7 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                         }
                         if (cnt == 0) {
                             q_id[0] = s_ids[0];
+                            q_ix[0] = s_ix[0];
                             q_val[0] = 1.0f;
                             qsum = 1.0f;
                             cnt = 1;
@@ -3008,15 +3021,15 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                         }
                         out_tok[i] = q_id[sel];
                         out_prob[i] = p;
-                        prev[0] = out_tok[i];
+                        prev[0] = q_ix[sel];
                     } else {
                         if (has_draw) {
                             out_dists[i].status = 0;
                             out_dists[i].count = 0;
                         }
-                        out_tok[i] = tok[i * kDf2TopK + bj];
+                        out_tok[i] = top_t;
                         out_prob[i] = p;
-                        prev[0] = out_tok[i];
+                        prev[0] = top_ix;
                     }
                 }
                 sycl::group_barrier(it.get_group());
@@ -3057,10 +3070,10 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                                 if (sc[j] > bv) { bv = sc[j]; bj = j; }
                             float z = 0.0f;
                             for (int j = 0; j < kDf2TopK; ++j) z += sycl::exp(sc[j] - bv);
-                            const int32_t pick_t = tok[row_i * kDf2TopK + bj];
-                            out_alt_tok[12 + step] = pick_t;
+                            const int32_t pick_ix = tok[row_i * kDf2TopK + bj];
+                            out_alt_tok[12 + step] = (vocab_map != nullptr && pick_ix >= 0) ? vocab_map[pick_ix] : pick_ix;
                             out_alt_prob[12 + step] = 1.0f / z;
-                            prev[0] = pick_t;
+                            prev[0] = pick_ix;
                         }
                         sycl::group_barrier(it.get_group());
                     }

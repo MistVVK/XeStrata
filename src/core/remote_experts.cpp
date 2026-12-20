@@ -23,6 +23,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/platform/env.hpp"
 #include "strata/platform/spin_wait.hpp"
@@ -43,7 +44,8 @@ namespace strata::core {
 namespace {
 constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int64_t FF = strata::kernels::cpu::FF;
-constexpr int64_t CAP = (int64_t) strata::kernels::kWindowMaxT * 10;   // a window's rows x top-10 (upstream 9d3c8c366)
+constexpr int64_t CAP = (int64_t) strata::kernels::kWindowMaxT * 16;   // 256 entries (kWindowMaxT x up to top-16)
+static_assert(CAP == RemoteExperts::kMaxWindowEntries, "CAP must match RemoteExperts::kMaxWindowEntries");
 
 // Small enough to copy as one buffer per layer; the kernels read the arrays through pointers into one allocation.
 struct RemoteMeta {
@@ -52,6 +54,7 @@ struct RemoteMeta {
     int32_t dst[CAP];
     int32_t tok[CAP];
     int32_t ids[CAP];   ///< a mixed pack: the expert of each compact row (the R1Q2 product reads its type by it)
+    float weights[CAP]; ///< routing weights in compact entry order j for on-helper weighted reduction
     int32_t count;
 };
 
@@ -484,53 +487,102 @@ bool RemoteExperts::computes_layout(std::string& why) {
     return true;
 }
 
-void RemoteExperts::close() {
-    if (device_ < 0) return;
+bool RemoteExperts::supports_window(int max_window_t, int k) {
+    return max_window_t >= 1 && max_window_t <= strata::kernels::kWindowMaxT && k >= 1 &&
+           (int64_t) max_window_t * (int64_t) k <= CAP;
+}
+
+uint64_t RemoteExperts::fixed_residual_bytes(int device) {
+    if (device < 0 || device >= Runtime::count()) return 0;
+    // Account for UR Level Zero UMF Disjoint Pool retention (<= 4 MiB device + <= 2 MiB host) plus
+    // process-lifetime hadamard_device_signs and context overhead (v5 §3.4).
+    const auto info = device_info(device);
+    if (info.backend == "Level Zero") return 16ull << 20;
+    return 8ull << 20;
+}
+
+bool RemoteExperts::drain_and_close(std::string& err) {
+    if (device_ < 0) return true;
+    const int dev = device_;
+    bool ok = true;
     try {
-        const OnDevice on(device_);
-        if (stream_) gpu::stream_sync(stream_);
-        if (read_stream_) gpu::stream_sync(read_stream_);
-        cache_.close();
-        for (const void* p : {(const void*) d_x_, (const void*) d_out_, (const void*) d_x16_, (const void*) d_out16_,
-                              (const void*) d_q8_, (const void*) d_scales_,
-                              (const void*) d_scratch_, (const void*) d_meta_, (const void*) d_types_,
-                              (const void*) h_x_, (const void*) h_out_, (const void*) h_x16_, (const void*) h_out16_,
-                              (const void*) h_meta_, (const void*) read_stage_})
-            gpu::free(p);
-        if (stream_) gpu::stream_destroy(stream_);
-        if (read_stream_) gpu::stream_destroy(read_stream_);
-    } catch (const std::exception& e) {   // teardown, from the destructor too: said, not thrown
-        std::fprintf(stderr, "GPU%d experts: close: %s\n", device_, e.what());
+        const OnDevice on(dev);
+        if (stream_ && !gpu::stream_sync(stream_)) {
+            ok = false;
+            if (err.empty()) err = failed(dev, "drain compute stream");
+        }
+        if (read_stream_ && !gpu::stream_sync(read_stream_)) {
+            ok = false;
+            if (err.empty()) err = failed(dev, "drain read stream");
+        }
+        if (ok) {
+            if (!cache_.close_synced(dev)) {
+                ok = false;
+                if (err.empty()) err = failed(dev, "free cache batch");
+            }
+            const void* ptrs[] = {
+                d_x_, d_parts_, d_out_, d_x16_, d_out16_, d_tok_out16_, d_q8_, d_scales_,
+                d_scratch_, d_meta_, d_types_, h_x_, h_out_, h_tok_out_, h_x16_, h_out16_,
+                h_tok_out16_, h_meta_, read_stage_,
+            };
+            gpu::free_batch_synced(dev, ptrs, sizeof(ptrs) / sizeof(ptrs[0]));
+            if (stream_) gpu::stream_destroy(stream_);
+            if (read_stream_) gpu::stream_destroy(read_stream_);
+            gpu::settle_vram_fast(dev, 30, 2);
+        }
+    } catch (const std::exception& e) {
+        ok = false;
+        if (err.empty()) err = "GPU" + std::to_string(dev) + " experts: close: " + e.what();
     }
     device_ = -1;
     stream_ = nullptr;
     read_stream_ = nullptr;
     read_stage_ = nullptr;
     read_stage_bytes_ = 0;
-    h_x_ = h_out_ = d_x_ = d_out_ = nullptr;
-    h_x16_ = h_out16_ = d_x16_ = d_out16_ = nullptr;
+    h_x_ = h_out_ = h_tok_out_ = d_x_ = d_parts_ = d_out_ = nullptr;
+    h_x16_ = h_out16_ = h_tok_out16_ = d_x16_ = d_out16_ = d_tok_out16_ = nullptr;
     h_meta_ = d_meta_ = nullptr;
     d_q8_ = nullptr;
     d_scales_ = nullptr;
     d_scratch_ = nullptr;
     d_types_ = nullptr;
     d_start_ = d_dst_ = d_tok_ = d_count_ = nullptr;
+    d_weights_ = nullptr;
     d_ptr_ = nullptr;
     zero_copy_ = false;
     fp16_wire_ = false;
+    reduce_mode_ = false;
+    n_active_ = 0;
+    n_tok_ = 0;
+    scratch_bytes_ = 0;
     link_gbs_ = 0.0;
     original_row_.clear();
     layers_present_.clear();
+    return ok;
+}
+
+void RemoteExperts::close() {
+    std::string ignore;
+    if (!drain_and_close(ignore) && !ignore.empty())
+        std::fprintf(stderr, "%s\n", ignore.c_str());
 }
 
 bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                          const std::vector<std::pair<int32_t, int32_t>>& ranked,
                          const ExpertCache& primary, ExpertSource& source,
-                         std::vector<uint8_t>& claimed, std::string& err, bool fit) {
+                         std::vector<uint8_t>& claimed, std::string& err, bool fit,
+                         int max_window_t, int max_k, uint64_t extra_reserve_bytes,
+                         bool* out_no_room) {
+    if (out_no_room) *out_no_room = false;
     close();
     if (device < 1 || device >= Runtime::count() || slots <= 0 || ranked.empty() ||
         layers <= 0 || experts <= 0 || claimed.size() != (size_t) layers * (size_t) experts) {
         err = "GPU" + std::to_string(device) + " experts: need the device, ranked experts and positive slot count";
+        return false;
+    }
+    if (max_window_t > 0 && max_k > 0 && !supports_window(max_window_t, max_k)) {
+        err = "GPU" + std::to_string(device) + " experts: window shape (" + std::to_string(max_window_t) + " x " +
+              std::to_string(max_k) + ") exceeds helper capacity (" + std::to_string(CAP) + ")";
         return false;
     }
     if (std::string why; !computes_layout(why)) {
@@ -567,23 +619,54 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                          "xestrata: GPU%d experts: %s; using dedicated host staging\n",
                          device, why.c_str());
         }
+        // Pre-compute runtime scratch & wire reserve so fit=true never over-selects blobs and then OOMs (v5 §3.1, §3.4).
+        int64_t est_h = H, est_ff = FF;
+        if (lay.native && !lay.fmt.empty()) {
+            est_h = est_ff = 0;
+            for (const auto& f : lay.fmt) {
+                est_h = std::max<int64_t>(est_h, f.n_embd);
+                est_ff = std::max<int64_t>(est_ff, f.n_ff);
+            }
+        }
+        size_t est_scratch = std::max<size_t>(
+            (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, est_h, est_ff),
+            strata::kernels::native_expert_scratch_bytes(CAP, est_ff));
+        if (lay.mixed()) {
+            est_scratch = std::max(est_scratch, strata::kernels::bih3_r1q2_grouped_scratch_bytes(CAP, est_h, est_ff));
+        }
+        const uint64_t runtime_est =
+            (uint64_t) est_scratch + (uint64_t) ((int64_t) CAP + (int64_t) strata::kernels::kWindowMaxT * 2) * (uint64_t) est_h * 6ull +
+            (lay.mixed() ? (uint64_t) layers * (uint64_t) experts * 2ull : 0ull);
+        const uint64_t total_margin = (512ull << 20) + runtime_est + extra_reserve_bytes;
+
         uint64_t needed = 0;
         selected.reserve((size_t) std::min<int64_t>(slots, layers * experts));
         std::vector<uint8_t> picked(claimed.size(), 0);
+        bool saw_unclaimed = false;
         for (const auto& pair : ranked) {
             if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
             const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
             if (primary.slot_of(pair.first, pair.second) < 0 && !claimed[index] && !picked[index]) {
+                saw_unclaimed = true;
                 const uint64_t blob =
                     lay.native ? (lay.blob_bytes(pair.first, pair.second) + 255) / 256 * 256 : lay.max_blob;
-                if (fit && needed + blob + (512ull << 20) > free_bytes) break;
+                if (fit && needed + blob + total_margin > free_bytes) continue;
                 selected.push_back(pair);
                 needed += blob;
                 picked[index] = 1;
                 if ((int) selected.size() >= slots) break;
             }
         }
-        if (selected.empty()) { err = "GPU" + std::to_string(device) + " experts: no unclaimed experts remain"; close(); return false; }
+        if (selected.empty()) {
+            if (fit && saw_unclaimed) {
+                if (out_no_room) *out_no_room = true;
+                err = "GPU" + std::to_string(device) + " experts: insufficient free VRAM after margin";
+            } else {
+                err = "GPU" + std::to_string(device) + " experts: no unclaimed experts remain";
+            }
+            close();
+            return false;
+        }
         // room for the runtime, the staging and the driver's later allocations
         if (needed + (512ull << 20) > free_bytes) {
             err = "GPU" + std::to_string(device) + " experts: slots leave less than 512 MiB free; reduce "
@@ -701,25 +784,33 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                 }
         }
         const size_t rows = (size_t) CAP * h_ * sizeof(float);
+        const size_t tok_rows = (size_t) strata::kernels::kWindowMaxT * h_ * sizeof(float);
+        const size_t q8_bytes = (size_t) CAP * (h_ / 32) * 36;
+        const size_t scale_bytes = (size_t) CAP * (h_ / 32) * sizeof(float);
         stream_ = gpu::stream_create();
         read_stream_ = gpu::stream_create_copy();
         const char* step = stream_ == nullptr                                   ? "stream"
                          : read_stream_ == nullptr                              ? "cache read stream"
                          : !gpu::alloc_host(&h_x_, rows)                        ? "input staging"
                          : !gpu::alloc_host(&h_out_, rows)                      ? "result staging"
+                         : !gpu::alloc_host(&h_tok_out_, tok_rows)              ? "reduced result staging"
                          : !gpu::alloc_host(&h_meta_, sizeof(RemoteMeta))       ? "metadata staging"
                          : !gpu::alloc_device(&d_x_, rows)                      ? "input"
-                         : !gpu::alloc_device(&d_out_, rows)                    ? "result"
-                         : !gpu::alloc_device(&d_q8_, (size_t) CAP * (h_ / 32) * 36) ? "activation"
-                         : !gpu::alloc_device(&d_scales_, (size_t) CAP * (h_ / 32) * sizeof(float)) ? "activation scales"
+                         : !gpu::alloc_device(&d_parts_, rows)                  ? "expert parts"
+                         : !gpu::alloc_device(&d_out_, tok_rows)                ? "reduced result"
+                         : !gpu::alloc_device(&d_q8_, q8_bytes)                 ? "activation"
+                         : !gpu::alloc_device(&d_scales_, scale_bytes)          ? "activation scales"
                          : !gpu::alloc_device(&d_scratch_, scratch)             ? "scratch"
                          : !gpu::alloc_device(&d_meta_, sizeof(RemoteMeta))     ? "group metadata"
                          : !types.empty() && (!gpu::alloc_device(&d_types_, types.size()) ||
                                               !gpu::copy(d_types_, types.data(), types.size())) ? "expert types"
                                                                                 : nullptr;
         if (step != nullptr) { err = failed(device, step); close(); return false; }
+        scratch_bytes_ = (uint64_t) rows + (uint64_t) rows + (uint64_t) tok_rows + (uint64_t) q8_bytes +
+                         (uint64_t) scale_bytes + (uint64_t) scratch + (uint64_t) sizeof(RemoteMeta) +
+                         (uint64_t) types.size();
         // Zero copy: the helper's kernels read their input from, and write their compact rows into, its own host USM
-        // - two copies fewer a layer, each a PCIe round trip.  STRATA_REMOTE_ZEROCOPY=0 copies.
+        // (scatter mode only; disabled during weighted token reduction per v5 §2.3.1).
         const char* zc = strata::env_get("REMOTE_ZEROCOPY");
         zero_copy_ = !(zc && zc[0] == '0') && gpu::kernels_read_host(h_x_) && gpu::kernels_read_host(h_out_);
         // Candidate 3: FP16 activation/result wire transfer for slow helper links (OCuLink / USB4 / PCIe x4).
@@ -732,14 +823,14 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
             fp16_wire_ = false;
         } else if (rows > 0) {
             (void) gpu::copy_async(d_x_, h_x_, rows, stream_);
-            (void) gpu::copy_async(h_out_, d_out_, rows, stream_);
+            (void) gpu::copy_async(h_out_, d_parts_, rows, stream_);
             (void) gpu::stream_sync(stream_);
             constexpr int kReps = 4;
             const auto t0 = std::chrono::steady_clock::now();
             bool ok_probe = true;
             for (int r = 0; r < kReps && ok_probe; ++r)
                 ok_probe = gpu::copy_async(d_x_, h_x_, rows, stream_) &&
-                           gpu::copy_async(h_out_, d_out_, rows, stream_);
+                           gpu::copy_async(h_out_, d_parts_, rows, stream_);
             if (ok_probe && gpu::stream_sync(stream_)) {
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 if (sec > 1e-9) link_gbs_ = (double) (2ull * rows * kReps) / (sec * 1e9);
@@ -748,12 +839,16 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         }
         if (fp16_wire_) {
             const size_t rows16 = (size_t) CAP * h_ * sizeof(uint16_t);
-            const char* step16 = !gpu::alloc_host(&h_x16_, rows16)      ? "fp16 input staging"
-                               : !gpu::alloc_host(&h_out16_, rows16)    ? "fp16 result staging"
-                               : !gpu::alloc_device(&d_x16_, rows16)    ? "fp16 input"
-                               : !gpu::alloc_device(&d_out16_, rows16)  ? "fp16 result"
-                                                                        : nullptr;
+            const size_t tok_rows16 = (size_t) strata::kernels::kWindowMaxT * h_ * sizeof(uint16_t);
+            const char* step16 = !gpu::alloc_host(&h_x16_, rows16)           ? "fp16 input staging"
+                               : !gpu::alloc_host(&h_out16_, rows16)         ? "fp16 result staging"
+                               : !gpu::alloc_host(&h_tok_out16_, tok_rows16) ? "fp16 reduced result staging"
+                               : !gpu::alloc_device(&d_x16_, rows16)         ? "fp16 input"
+                               : !gpu::alloc_device(&d_out16_, rows16)       ? "fp16 result"
+                               : !gpu::alloc_device(&d_tok_out16_, tok_rows16) ? "fp16 reduced result"
+                                                                             : nullptr;
             if (step16 != nullptr) { err = failed(device, step16); close(); return false; }
+            scratch_bytes_ += (uint64_t) rows16 + (uint64_t) rows16 + (uint64_t) tok_rows16;
             zero_copy_ = zero_copy_ && gpu::kernels_read_host(h_x16_) && gpu::kernels_read_host(h_out16_);
             std::fprintf(stderr,
                          "xestrata: GPU%d experts: FP16 wire transfer ON (link %.1f GB/s; XESTRATA_REMOTE_FP16=0 disables)\n",
@@ -764,6 +859,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         d_start_ = meta->start;
         d_dst_ = meta->dst;
         d_tok_ = meta->tok;
+        d_weights_ = meta->weights;
         d_count_ = &meta->count;
     } catch (const std::exception& e) {
         err = "GPU" + std::to_string(device) + " experts: " + e.what();
@@ -791,18 +887,27 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
 
 bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                           int64_t k, const int32_t* kind, const int32_t* primary_res,
-                          std::string& err) {
+                          std::string& err, const float* weights) {
     // cumulative host time in here (staging and launches), reported per request by the driver
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
-    const int64_t n = n_tok * k;
-    if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || layer < 0 ||
-        (size_t) layer >= layers_present_.size() || device_ < 0) {
+    // Always clear per-layer state BEFORE any early return (v5 §2.3.1).
+    n_active_ = 0;
+    n_tok_ = 0;
+    groups_ = 0;
+    reduce_mode_ = false;
+    std::fill(owned_.begin(), owned_.end(), 0);
+    group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
+
+    if (device_ < 0 || x == nullptr || ids == nullptr || k <= 0 || n_tok <= 0 ||
+        n_tok > strata::kernels::kWindowMaxT || n_tok > CAP / k ||
+        layer < 0 || (size_t) layer >= layers_present_.size()) {
         err = "GPU" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
     }
-    std::fill(owned_.begin(), owned_.begin() + n, 0);
-    group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
+    const int64_t n = n_tok * k;
+    n_tok_ = n_tok;
+    reduce_mode_ = (weights != nullptr) && (strata::env_auto("REMOTE_REDUCE") != 0);
     if (!layers_present_[(size_t) layer]) return true;
     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
     for (int64_t i = 0; i < n; ++i) {
@@ -811,6 +916,10 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
             (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
         const int32_t slot = cache_.slot_of(layer, e);
         if (slot < 0) continue;
+        if (reduce_mode_ && !std::isfinite(weights[i])) {
+            err = "GPU" + std::to_string(device_) + " experts: non-finite routing weight";
+            return false;
+        }
         owned_[(size_t) i] = 1;
         int32_t group = -1;
         for (size_t g = 0; g < group_id_.size(); ++g)
@@ -827,17 +936,25 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     for (size_t g = 0; g < group_id_.size(); ++g) {
         start_.push_back((int32_t) dst_.size());
         for (int64_t i = 0; i < n; ++i) if (group_of_[(size_t) i] == (int32_t) g) {
-            // the kernels read the activation from `tok`, so the output rows are packed densely for the return
+            // the kernels read the activation from `tok`, so the output rows are packed densely in d_parts_
             original_row_.push_back((int32_t) i);
             dst_.push_back((int32_t) dst_.size());
             tok_.push_back((int32_t) (i / k));
         }
     }
     start_.push_back((int32_t) dst_.size());
+    n_active_ = (int64_t) dst_.size();
     // Buffers of this helper's own live until its GPU has read them: the CPU pool writes other rows meanwhile.
     if (fp16_wire_) {
         const int64_t n_in = n_tok * h_;
-        for (int64_t j = 0; j < n_in; ++j) h_x16_[j] = strata::kernels::f16_from_f32(x[j]);
+        for (int64_t j = 0; j < n_in; ++j) {
+            const float v = x[j];
+            if (!std::isfinite(v) || std::fabs(v) > 65504.0f) {
+                err = "GPU" + std::to_string(device_) + " experts: non-finite or FP16-overflowing activation input";
+                return false;
+            }
+            h_x16_[j] = strata::kernels::f16_from_f32(v);
+        }
     } else {
         std::memcpy(h_x_, x, (size_t) n_tok * h_ * sizeof(float));
     }
@@ -846,27 +963,33 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     std::memcpy(meta->start, start_.data(), start_.size() * sizeof(start_[0]));
     std::memcpy(meta->dst, dst_.data(), dst_.size() * sizeof(dst_[0]));
     std::memcpy(meta->tok, tok_.data(), tok_.size() * sizeof(tok_[0]));
-    for (size_t j = 0; j < original_row_.size(); ++j) meta->ids[j] = ids[original_row_[j]];
+    for (size_t j = 0; j < original_row_.size(); ++j) {
+        const int32_t orig = original_row_[j];
+        meta->ids[j] = ids[orig];
+        meta->weights[j] = reduce_mode_ ? weights[orig] : 1.0f;
+    }
     meta->count = (int32_t) group_id_.size();
     groups_ = (int32_t) group_id_.size();
-    const uint64_t compact_bytes = (uint64_t) dst_.size() * h_ * (fp16_wire_ ? sizeof(uint16_t) : sizeof(float));
+    const bool use_zc = !reduce_mode_ && zero_copy_;
+    const int64_t out_rows = reduce_mode_ ? n_tok : (int64_t) dst_.size();
+    const uint64_t compact_bytes = (uint64_t) out_rows * h_ * (fp16_wire_ ? sizeof(uint16_t) : sizeof(float));
     try {
         const OnDevice on(device_);
         void* s = stream_;
         if (fp16_wire_) {
-            if ((!zero_copy_ && !gpu::copy_async(d_x16_, h_x16_, (size_t) n_tok * h_ * sizeof(uint16_t), s)) ||
+            if ((!use_zc && !gpu::copy_async(d_x16_, h_x16_, (size_t) n_tok * h_ * sizeof(uint16_t), s)) ||
                 !gpu::copy_async(d_meta_, h_meta_, sizeof(RemoteMeta), s)) {
                 err = failed(device_, "copy input");
                 return false;
             }
-            strata::kernels::f16_to_f32_bulk(zero_copy_ ? h_x16_ : d_x16_, d_x_, n_tok * h_, s);
-        } else if ((!zero_copy_ && !gpu::copy_async(d_x_, h_x_, (size_t) n_tok * h_ * sizeof(float), s)) ||
+            strata::kernels::f16_to_f32_bulk(use_zc ? h_x16_ : d_x16_, d_x_, n_tok * h_, s);
+        } else if ((!use_zc && !gpu::copy_async(d_x_, h_x_, (size_t) n_tok * h_ * sizeof(float), s)) ||
                    !gpu::copy_async(d_meta_, h_meta_, sizeof(RemoteMeta), s)) {
             err = failed(device_, "copy input");
             return false;
         }
-        const float* xin = (fp16_wire_ || !zero_copy_) ? d_x_ : h_x_;
-        float* out = (fp16_wire_ || !zero_copy_) ? d_out_ : h_out_;
+        const float* xin = (fp16_wire_ || !use_zc) ? d_x_ : h_x_;
+        float* parts_out = (reduce_mode_ || fp16_wire_ || !use_zc) ? d_parts_ : h_out_;
         const auto& lay = strata::kernels::cpu::expert_layout();
         if (lay.native) {
             const auto& fmt = lay.fmt[(size_t) layer];
@@ -886,8 +1009,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
             // APR: and the down weights the rotated h
             const float* d_signs = fmt.had_d ? strata::kernels::hadamard_device_signs(fmt.d_signs, (int) fmt.n_ff)
                                              : nullptr;
-            if (lay.mixed()) {   // R1Q2, a type each expert: the verify window's grouped product (moe_window.cpp),
-                                 // on the path this GPU's report gives it
+            if (lay.mixed()) {   // R1Q2, a type each expert: the verify window's grouped product (moe_window.cpp)
                 strata::kernels::Bih3R1q2Layer B;
                 B.n_embd = (int) fmt.n_embd;
                 B.n_ff = (int) fmt.n_ff;
@@ -898,7 +1020,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                 B.d_signs = d_signs;
                 std::memcpy(B.p2, fmt.p2, sizeof B.p2);
                 strata::kernels::bih3_r1q2_grouped(B, d_ptr_, d_start_, d_count_, d_dst_, d_tok_, groups_,
-                                                   (int64_t) dst_.size(), d_q8_, d_scratch_, out, s);
+                                                   (int64_t) dst_.size(), d_q8_, d_scratch_, parts_out, s);
             } else {
                 auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff,
                                                                fmt.up_type, fmt.has_gate);
@@ -910,23 +1032,39 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                     L.d_signs = d_signs;
                 }
                 strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_, groups_,
-                                                       (int64_t) dst_.size(), d_q8_, d_scratch_, out, s);
+                                                       (int64_t) dst_.size(), d_q8_, d_scratch_, parts_out, s);
             }
         } else {
             strata::kernels::quantize_q8_0_scaled(xin, d_q8_, d_scales_, n_tok * h_, s);
             strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_, groups_,
-                                                   (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, out, s,
+                                                   (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, parts_out, s,
                                                    (int) n_tok, (int) h_, (int) ff_);
         }
-        if (fp16_wire_) {
-            strata::kernels::f32_to_f16_bulk(d_out_, zero_copy_ ? h_out16_ : d_out16_, (int64_t) dst_.size() * h_, s);
-            if (!zero_copy_ && !gpu::copy_async(h_out16_, d_out16_, (size_t) compact_bytes, s)) {
+        if (reduce_mode_) {
+            // Separate allocation d_out_[kWindowMaxT, H]: weighted FP32 reduction in ascending j order.
+            strata::kernels::remote_weighted_token_reduce(d_parts_, d_tok_, d_weights_, (int) dst_.size(), (int) n_tok,
+                                                          h_, d_out_, s);
+            if (fp16_wire_) {
+                strata::kernels::f32_to_f16_bulk(d_out_, d_tok_out16_, n_tok * h_, s);
+                if (!gpu::copy_async(h_tok_out16_, d_tok_out16_, (size_t) compact_bytes, s)) {
+                    err = failed(device_, "copy reduced fp16 results");
+                    return false;
+                }
+            } else if (!gpu::copy_async(h_tok_out_, d_out_, (size_t) compact_bytes, s)) {
+                err = failed(device_, "copy reduced results");
+                return false;
+            }
+        } else {
+            if (fp16_wire_) {
+                strata::kernels::f32_to_f16_bulk(d_parts_, use_zc ? h_out16_ : d_out16_, (int64_t) dst_.size() * h_, s);
+                if (!use_zc && !gpu::copy_async(h_out16_, d_out16_, (size_t) compact_bytes, s)) {
+                    err = failed(device_, "copy results");
+                    return false;
+                }
+            } else if (!use_zc && !gpu::copy_async(h_out_, d_parts_, (size_t) compact_bytes, s)) {
                 err = failed(device_, "copy results");
                 return false;
             }
-        } else if (!zero_copy_ && !gpu::copy_async(h_out_, d_out_, (size_t) compact_bytes, s)) {
-            err = failed(device_, "copy results");
-            return false;
         }
     } catch (const std::exception& e) {
         err = "GPU" + std::to_string(device_) + " experts: " + e.what();
@@ -939,13 +1077,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     return true;
 }
 
-bool RemoteExperts::finish(float* out, std::string& err) {
-    if (group_id_.empty()) return true;
-    // This thread polls the helper's queue while it runs, as upstream's CUDA helper spins (cudaDeviceScheduleSpin):
-    // a wait in the driver is a barrier submitted and a sleep woken by an interrupt, every layer of every window, on
-    // the decode's critical path once the CPU pool is done.  The polling stops 4x the helper's layer time after the
-    // launch (begin to done, a moving average; none yet: the first wait blocks), then blocks as before, so a stuck
-    // GPU still reaches the runtime's watchdog.  STRATA_REMOTE_SPIN=0 always blocks.
+bool RemoteExperts::wait_stream_(std::string& err) {
     static const bool spin = [] {
         const char* v = strata::env_get("REMOTE_SPIN");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
@@ -973,11 +1105,64 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     ms_wait_ += std::chrono::duration<double, std::milli>(w1 - w0).count();
     const double run = std::chrono::duration<double, std::milli>(w1 - launched_at_).count();
     run_avg_ms_ = run_avg_ms_ > 0 ? 0.9 * run_avg_ms_ + 0.1 * run : run;
+    return true;
+}
+
+bool RemoteExperts::finish_reduced(float* tok_out, bool accumulate, std::string& err) {
+    if (!reduce_mode_) {
+        err = "GPU" + std::to_string(device_) + " experts: finish_reduced called while scatter mode was frozen";
+        return false;
+    }
+    const int64_t elems = n_tok_ * h_;
+    if (n_active_ == 0 || group_id_.empty()) {
+        if (!accumulate && tok_out != nullptr && elems > 0) {
+            std::memset(tok_out, 0, (size_t) elems * sizeof(float));
+        }
+        return true;
+    }
+    if (tok_out == nullptr || elems <= 0) {
+        err = "GPU" + std::to_string(device_) + " experts: invalid reduced output buffer";
+        return false;
+    }
+    if (!wait_stream_(err)) return false;
+    if (fp16_wire_) {
+        for (int64_t j = 0; j < elems; ++j) {
+            const float v = strata::kernels::f32_from_f16(h_tok_out16_[j]);
+            if (!std::isfinite(v)) {
+                err = "GPU" + std::to_string(device_) + " experts: non-finite or FP16-overflowing reduced result";
+                return false;
+            }
+            tok_out[j] = accumulate ? (tok_out[j] + v) : v;
+        }
+    } else {
+        for (int64_t j = 0; j < elems; ++j) {
+            const float v = h_tok_out_[j];
+            if (!std::isfinite(v)) {
+                err = "GPU" + std::to_string(device_) + " experts: non-finite reduced result";
+                return false;
+            }
+            tok_out[j] = accumulate ? (tok_out[j] + v) : v;
+        }
+    }
+    return true;
+}
+
+bool RemoteExperts::finish(float* out, std::string& err) {
+    if (reduce_mode_) return finish_reduced(out, /*accumulate=*/false, err);
+    if (group_id_.empty()) return true;
+    if (!wait_stream_(err)) return false;
     if (fp16_wire_) {
         for (size_t i = 0; i < original_row_.size(); ++i) {
             float* dst_row = out + (size_t) original_row_[i] * h_;
             const uint16_t* src_row = h_out16_ + i * h_;
-            for (int64_t j = 0; j < h_; ++j) dst_row[j] = strata::kernels::f32_from_f16(src_row[j]);
+            for (int64_t j = 0; j < h_; ++j) {
+                const float v = strata::kernels::f32_from_f16(src_row[j]);
+                if (!std::isfinite(v)) {
+                    err = "GPU" + std::to_string(device_) + " experts: non-finite FP16 scatter result";
+                    return false;
+                }
+                dst_row[j] = v;
+            }
         }
     } else {
         for (size_t i = 0; i < original_row_.size(); ++i)

@@ -96,20 +96,34 @@ public:
                                   const ExpertCache& primary, ExpertSource& source,
                                   const std::vector<uint8_t>& claimed, strata::kernels::cpu::ExpertPool& pool,
                                   RemoteIgpuProbe& out, std::string& err);
+    static constexpr int64_t kMaxWindowEntries = 256;
+    static bool supports_window(int max_window_t, int k);
+
     /// `fit`: up to `slots` as far as the device's free memory takes them (HELPER on, after an image job that kept
     /// part of the card), instead of refusing when they do not all fit.
+    /// When `fit == true` and normal unclaimed candidates exist but 0 individually fit after margin + scratch +
+    /// `extra_reserve_bytes`, sets `*out_no_room = true` (if non-null) and returns false (v5 §3.4).
     bool open(int device, int slots, int64_t layers, int64_t experts,
               const std::vector<std::pair<int32_t, int32_t>>& ranked,
               const ExpertCache& primary, ExpertSource& source,
-              std::vector<uint8_t>& claimed, std::string& err, bool fit = false);
+              std::vector<uint8_t>& claimed, std::string& err, bool fit = false,
+              int max_window_t = 0, int max_k = 0, uint64_t extra_reserve_bytes = 0,
+              bool* out_no_room = nullptr);
+    bool drain_and_close(std::string& err);
     void close();
+    /// Estimated non-releasable fixed driver/UMF pool/sign-cache residual bytes on a helper device (v5 §3.4).
+    static uint64_t fixed_residual_bytes(int device);
 
     /// `kind` is the primary verifier's classification (-1 = CPU candidate),
     /// or null on the one-token path. Entries already served on CUDA0 are excluded.
+    /// When `weights != nullptr` and `XESTRATA_REMOTE_REDUCE != 0`, freezes weighted token-reduction mode
+    /// for this (layer, sub-window) and returns T x H reduced outputs via `finish_reduced`.
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                int64_t k, const int32_t* kind, const int32_t* primary_res,
-               std::string& err);
-    bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
+               std::string& err, const float* weights = nullptr);
+    bool owns(int64_t index) const { return index >= 0 && (size_t) index < owned_.size() && owned_[(size_t) index] != 0; }
+    bool reduce_mode() const { return reduce_mode_; }
+    int64_t active_entries() const { return n_active_; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
     /// The engine device this helper runs on (-1: not open).
@@ -120,6 +134,10 @@ public:
         return slot >= 0 ? cache_.device_slot(slot) : nullptr;
     }
     bool finish(float* out, std::string& err);
+    bool finish_reduced(float* tok_out, bool accumulate, std::string& err);
+    /// Total device bytes held by this helper (expert cache + runtime scratch / reduction buffers).
+    uint64_t device_bytes() const { return cache_.bytes() + scratch_bytes_; }
+    uint64_t scratch_bytes() const { return scratch_bytes_; }
     int64_t resident() const { return cache_.resident(); }
     int64_t computed() const { return computed_; }
     int64_t launched_layers() const { return launched_layers_; }
@@ -159,17 +177,25 @@ private:
     size_t read_stage_bytes_ = 0;
     std::mutex read_mu_;            ///< one cache reader at a time (the stager is threaded)
     float* h_x_ = nullptr;     ///< host USM of this GPU's runtime: its kernels read it in place (zero copy)
-    float* h_out_ = nullptr;   ///< the same, written in place
+    float* h_out_ = nullptr;   ///< scatter result staging [CAP, H]
+    float* h_tok_out_ = nullptr; ///< reduced token result staging [kWindowMaxT, H]
     uint16_t* h_x16_ = nullptr;
     uint16_t* h_out16_ = nullptr;
+    uint16_t* h_tok_out16_ = nullptr;
     void* h_meta_ = nullptr;
     bool zero_copy_ = false;
     bool fp16_wire_ = false;
+    bool reduce_mode_ = false;
+    int64_t n_active_ = 0;
+    int64_t n_tok_ = 0;
+    uint64_t scratch_bytes_ = 0;
     double link_gbs_ = 0.0;
     float* d_x_ = nullptr;
-    float* d_out_ = nullptr;
+    float* d_parts_ = nullptr;   ///< expert-wise FP32 results [CAP, H]
+    float* d_out_ = nullptr;     ///< reduced token FP32 results [kWindowMaxT, H] (distinct from d_parts_)
     uint16_t* d_x16_ = nullptr;
     uint16_t* d_out16_ = nullptr;
+    uint16_t* d_tok_out16_ = nullptr;
     uint8_t* d_q8_ = nullptr;
     float* d_scales_ = nullptr;
     void* d_scratch_ = nullptr;
@@ -178,8 +204,10 @@ private:
     int32_t* d_start_ = nullptr;
     int32_t* d_dst_ = nullptr;
     int32_t* d_tok_ = nullptr;
+    float* d_weights_ = nullptr;
     int32_t* d_count_ = nullptr;
     unsigned long long* d_ptr_ = nullptr;
+    bool wait_stream_(std::string& err);
     std::vector<uint8_t> owned_;
     std::vector<uint8_t> layers_present_;
     std::vector<int32_t> group_of_, group_id_;

@@ -135,6 +135,8 @@ public:
     /// unless `set_skip_initial_zero(true)` deferred zeroing.
     bool zero_arena();
     void close();
+    /// Release all cache device buffers in one batch after caller-verified stream sync (v5 §3.4).
+    bool close_synced(int device);
 
     bool valid() const { return base_ != nullptr; }
     /// The slots usable now: all of them, unless `shrink` gave the tail's VRAM back (#533) - then the ones wholly

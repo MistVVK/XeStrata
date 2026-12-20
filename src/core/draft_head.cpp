@@ -84,6 +84,10 @@ void draft_head_hint(const char* who, int64_t n_tokens, int64_t row_bytes) {
 
 }  // namespace
 
+bool DraftSubset::zero_copy_enabled() {
+    return strata::env_auto("DRAFT_ZERO_COPY") != 0;
+}
+
 DraftSubset::~DraftSubset() {
     if (mapping_ != nullptr) gpu::vmem_unmap(rows_, mapping_bytes_, mapping_);
     if (mapping_bytes_ != 0 && rows_ != nullptr) gpu::vmem_free(rows_, mapping_bytes_);
@@ -103,6 +107,16 @@ int64_t DraftSubset::file_tokens(const std::string& path) {
 
 bool DraftSubset::load_ids(const std::string& path, int64_t n_vocab, const char* who, std::string& err) {
     ids_.clear();
+    tok_to_slot_.clear();
+    n_vocab_ = std::max<int64_t>(0, n_vocab);
+    n_base_ = 0;
+    dyn_cap_ = 0;
+    dyn_cursor_ = 0;
+    zero_copy_ = false;
+    dyn_epoch_ = 0;
+    dyn_slot_epoch_.clear();
+    gpu_ids_dirty_ = false;
+    last_upload_stream_ = nullptr;
     if (d_ids_ != nullptr) {
         gpu::free(d_ids_);
         d_ids_ = nullptr;
@@ -126,13 +140,214 @@ bool DraftSubset::load_ids(const std::string& path, int64_t n_vocab, const char*
         err = std::string(who) + ": the draft vocabulary does not fit";
         return false;
     }
+    n_base_ = (int64_t) ids_.size();
+    tok_to_slot_.assign((size_t) n_vocab_, -1);
+    for (int64_t i = 0; i < n_base_; ++i) {
+        const int32_t id = ids_[(size_t) i];
+        if (id >= 0 && (size_t) id < tok_to_slot_.size() && tok_to_slot_[(size_t) id] < 0)
+            tok_to_slot_[(size_t) id] = (int32_t) i;
+    }
     bytes_ = ids_.size() * 4;
     return true;
+}
+
+bool DraftSubset::load_zero_copy(const std::string& path, int64_t n_vocab, int dynamic_slots, const char* who,
+                                 std::string& err) {
+    ids_.clear();
+    tok_to_slot_.clear();
+    n_vocab_ = std::max<int64_t>(0, n_vocab);
+    n_base_ = 0;
+    dyn_cap_ = 0;
+    dyn_cursor_ = 0;
+    zero_copy_ = false;
+    dyn_epoch_ = 0;
+    dyn_slot_epoch_.clear();
+    gpu_ids_dirty_ = false;
+    last_upload_stream_ = nullptr;
+    if (d_ids_ != nullptr) {
+        gpu::free(d_ids_);
+        d_ids_ = nullptr;
+    }
+    if (n_vocab_ <= 0) return true;
+    tok_to_slot_.assign((size_t) n_vocab_, -1);
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        int32_t v = 0;
+        while (std::fread(&v, sizeof v, 1, f) == 1) {
+            if (v >= 0 && v < n_vocab_ && tok_to_slot_[(size_t) v] < 0) {
+                tok_to_slot_[(size_t) v] = (int32_t) ids_.size();
+                ids_.push_back(v);
+            }
+        }
+        std::fclose(f);
+    }
+    if (ids_.empty()) {
+        tok_to_slot_.clear();
+        std::fprintf(stderr, "%s: %s: no draft tokens read; the drafts use the whole head\n", who, path.c_str());
+        return true;
+    }
+    n_base_ = (int64_t) ids_.size();
+    dyn_cap_ = std::clamp<int64_t>(dynamic_slots, 0, std::max<int64_t>(0, n_vocab_ - n_base_));
+    if (dyn_cap_ > 0) {
+        for (int32_t filler = 0; (int64_t) ids_.size() < n_base_ + dyn_cap_ && filler < n_vocab_; ++filler) {
+            if (tok_to_slot_[(size_t) filler] < 0) {
+                tok_to_slot_[(size_t) filler] = (int32_t) ids_.size();
+                ids_.push_back(filler);
+            }
+        }
+        dyn_cap_ = (int64_t) ids_.size() - n_base_;
+    }
+    if (!gpu::alloc_device(&d_ids_, ids_.size() * 4) || !gpu::copy(d_ids_, ids_.data(), ids_.size() * 4)) {
+        if (d_ids_ != nullptr) {
+            gpu::free(d_ids_);
+            d_ids_ = nullptr;
+        }
+        ids_.clear();
+        tok_to_slot_.clear();
+        n_base_ = 0;
+        dyn_cap_ = 0;
+        err = std::string(who) + ": the zero-copy draft vocabulary does not fit";
+        return false;
+    }
+    zero_copy_ = true;
+    dyn_epoch_ = 0;
+    dyn_slot_epoch_.assign((size_t) std::max<int64_t>(0, dyn_cap_), 0);
+    gpu_ids_dirty_ = false;
+    last_upload_stream_ = nullptr;
+    bytes_ = ids_.size() * 4;
+    std::fprintf(stderr, "%s: zero-copy draft head over %lld base + %lld dynamic tokens (%.2f MiB IDs, 0 MiB weight copy)\n",
+                 who, (long long) n_base_, (long long) dyn_cap_, (double) bytes_ / 1048576.0);
+    return true;
+}
+
+bool DraftSubset::flush_dirty_ids(void* stream) {
+    if (!zero_copy_ || dyn_cap_ <= 0 || d_ids_ == nullptr) return true;
+    if (!gpu_ids_dirty_) return true;
+    const bool ok = stream != nullptr
+                        ? gpu::copy_async(d_ids_ + n_base_, ids_.data() + n_base_, (size_t) dyn_cap_ * sizeof(int32_t),
+                                          stream, "draft_subset flush")
+                        : gpu::copy(d_ids_ + n_base_, ids_.data() + n_base_, (size_t) dyn_cap_ * sizeof(int32_t));
+    if (ok) {
+        gpu_ids_dirty_ = false;
+        last_upload_stream_ = stream;
+    }
+    return ok;
+}
+
+void DraftSubset::dynamic_slots_since(uint64_t seen_epoch, std::vector<int32_t>& out_slots) const {
+    out_slots.clear();
+    if (!zero_copy_ || dyn_cap_ <= 0 || seen_epoch >= dyn_epoch_) return;
+    for (int64_t k = 0; k < dyn_cap_; ++k) {
+        if ((size_t) k < dyn_slot_epoch_.size() && dyn_slot_epoch_[(size_t) k] > seen_epoch) {
+            out_slots.push_back((int32_t) (n_base_ + k));
+        }
+    }
+}
+
+bool DraftSubset::seed_tokens(const int32_t* prompt_ids, int64_t n, void* stream, std::vector<int32_t>* dirtied_slots) {
+    if (dirtied_slots != nullptr) dirtied_slots->clear();
+    if (!zero_copy_ || dyn_cap_ <= 0 || d_ids_ == nullptr || prompt_ids == nullptr || n <= 0) return true;
+    std::vector<int32_t> fresh;
+    fresh.reserve((size_t) dyn_cap_);
+    std::vector<uint8_t> picked((size_t) n_vocab_, 0);
+    for (int64_t i = n - 1; i >= 0 && (int64_t) fresh.size() < dyn_cap_; --i) {
+        const int32_t id = prompt_ids[i];
+        if (id < 0 || id >= n_vocab_) continue;
+        const int32_t existing = tok_to_slot_[(size_t) id];
+        if (existing >= 0 && existing < n_base_) continue;
+        if (picked[(size_t) id]) continue;
+        picked[(size_t) id] = 1;
+        fresh.push_back(id);
+    }
+    bool changed = false;
+    for (size_t k = 0; k < fresh.size(); ++k) {
+        const int32_t id = fresh[k];
+        const int32_t cur_slot = tok_to_slot_[(size_t) id];
+        if (cur_slot >= n_base_) continue;   // already resident in dynamic tail
+        int64_t target = -1;
+        for (int64_t step = 0; step < dyn_cap_; ++step) {
+            const int64_t cand = n_base_ + ((dyn_cursor_ + step) % dyn_cap_);
+            const int32_t occupant = ids_[(size_t) cand];
+            if (occupant < 0 || occupant >= n_vocab_ || !picked[(size_t) occupant]) {
+                target = cand;
+                dyn_cursor_ = (cand - n_base_ + 1) % dyn_cap_;
+                break;
+            }
+        }
+        if (target < 0) {
+            target = n_base_ + dyn_cursor_;
+            dyn_cursor_ = (dyn_cursor_ + 1) % dyn_cap_;
+        }
+        const int32_t old_id = ids_[(size_t) target];
+        if (old_id >= 0 && old_id < n_vocab_ && tok_to_slot_[(size_t) old_id] == target)
+            tok_to_slot_[(size_t) old_id] = -1;
+        ids_[(size_t) target] = id;
+        tok_to_slot_[(size_t) id] = (int32_t) target;
+        ++dyn_epoch_;
+        if ((size_t) (target - n_base_) < dyn_slot_epoch_.size())
+            dyn_slot_epoch_[(size_t) (target - n_base_)] = dyn_epoch_;
+        changed = true;
+        gpu_ids_dirty_ = true;
+        if (dirtied_slots != nullptr) dirtied_slots->push_back((int32_t) target);
+    }
+    if (!changed && !gpu_ids_dirty_) return true;
+    const bool ok = stream != nullptr
+                        ? gpu::copy_async(d_ids_ + n_base_, ids_.data() + n_base_, (size_t) dyn_cap_ * sizeof(int32_t),
+                                          stream, "draft_subset seed")
+                        : gpu::copy(d_ids_ + n_base_, ids_.data() + n_base_, (size_t) dyn_cap_ * sizeof(int32_t));
+    if (ok) {
+        gpu_ids_dirty_ = false;
+        last_upload_stream_ = stream;
+    }
+    return ok;
+}
+
+bool DraftSubset::observe_tokens(const int32_t* toks, int64_t n, void* stream, std::vector<int32_t>* dirtied_slots) {
+    if (dirtied_slots != nullptr) dirtied_slots->clear();
+    if (!zero_copy_ || dyn_cap_ <= 0 || d_ids_ == nullptr || toks == nullptr || n <= 0) return true;
+    bool changed = false;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t id = toks[i];
+        if (id < 0 || id >= n_vocab_) continue;
+        if (tok_to_slot_[(size_t) id] >= 0) continue;
+        const int64_t target = n_base_ + dyn_cursor_;
+        dyn_cursor_ = (dyn_cursor_ + 1) % dyn_cap_;
+        const int32_t old_id = ids_[(size_t) target];
+        if (old_id >= 0 && old_id < n_vocab_ && tok_to_slot_[(size_t) old_id] == target)
+            tok_to_slot_[(size_t) old_id] = -1;
+        ids_[(size_t) target] = id;
+        tok_to_slot_[(size_t) id] = (int32_t) target;
+        ++dyn_epoch_;
+        if ((size_t) (target - n_base_) < dyn_slot_epoch_.size())
+            dyn_slot_epoch_[(size_t) (target - n_base_)] = dyn_epoch_;
+        changed = true;
+        gpu_ids_dirty_ = true;
+        if (dirtied_slots != nullptr) dirtied_slots->push_back((int32_t) target);
+    }
+    if (!changed && !gpu_ids_dirty_) return true;
+    const bool ok = stream != nullptr
+                        ? gpu::copy_async(d_ids_ + n_base_, ids_.data() + n_base_, (size_t) dyn_cap_ * sizeof(int32_t),
+                                          stream, "draft_subset observe")
+                        : gpu::copy(d_ids_ + n_base_, ids_.data() + n_base_, (size_t) dyn_cap_ * sizeof(int32_t));
+    if (ok) {
+        gpu_ids_dirty_ = false;
+        last_upload_stream_ = stream;
+    }
+    return ok;
 }
 
 bool DraftSubset::load(const std::string& path, int64_t n_vocab, const void* head_rows, size_t row_bytes, void* stream,
                        const char* who, std::string& err, bool virtual_rows) {
     ids_.clear();
+    tok_to_slot_.clear();
+    n_vocab_ = std::max<int64_t>(0, n_vocab);
+    n_base_ = 0;
+    dyn_cap_ = 0;
+    dyn_cursor_ = 0;
+    zero_copy_ = false;
+    dyn_epoch_ = 0;
+    dyn_slot_epoch_.clear();
+    gpu_ids_dirty_ = false;
+    last_upload_stream_ = nullptr;
     if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
         int32_t v = 0;
         while (std::fread(&v, sizeof v, 1, f) == 1)
@@ -173,6 +388,13 @@ bool DraftSubset::load(const std::string& path, int64_t n_vocab, const void* hea
     if (!(stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync())) {
         err = std::string(who) + ": the draft head's rows";
         return false;
+    }
+    n_base_ = n;
+    tok_to_slot_.assign((size_t) n_vocab_, -1);
+    for (int64_t i = 0; i < n_base_; ++i) {
+        const int32_t id = ids_[(size_t) i];
+        if (id >= 0 && (size_t) id < tok_to_slot_.size() && tok_to_slot_[(size_t) id] < 0)
+            tok_to_slot_[(size_t) id] = (int32_t) i;
     }
     bytes_ = (uint64_t) n * row_bytes + ids_.size() * 4;
     std::fprintf(stderr, "%s: draft head over %lld tokens (%.1f MiB)\n", who, (long long) n,

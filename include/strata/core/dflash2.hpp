@@ -73,10 +73,29 @@ public:
               std::string& err);
     /// XESTRATA_DF2_HEAD=native: skip gathering a pruned draft-vocabulary head copy and share the target's whole head.
     static bool head_native();
-    /// The MTP drafter's gathered draft-head rows and vocabulary (it keeps owning them) when they are the same bytes
-    /// this drafter would gather (the same head and vocabulary file): bind then uses them instead of a second copy.
-    struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; int64_t n = 0; int type = -1; };
+    /// XESTRATA_DF2_COMPACT_CB=auto|1|0 (default on): keep selector codebooks in host RAM and cache only the active
+    /// draft vocabulary rows (+ 1 anchor fallback row) in VRAM.
+    static bool compact_cb_enabled();
+    /// The MTP drafter's gathered (or zero-copy) draft-head rows and vocabulary (it keeps owning them) when they are
+    /// the same head and vocabulary file: bind then uses them instead of a second copy.
+    struct SharedHead {
+        const uint8_t* rows = nullptr;
+        const int32_t* vocab_dev = nullptr;
+        int64_t n = 0;
+        int type = -1;
+        std::shared_ptr<DraftSubset> subset;
+    };
     void share_head(const SharedHead& s) { shared_ = s; }
+    /// Seeds dynamic zero-copy draft-head slots (most-recent-first) from prompt tokens and syncs compact codebooks.
+    void seed_dynamic_tokens(const int32_t* prompt_ids, int64_t n);
+    /// Admits newly emitted out-of-subset tokens into dynamic zero-copy draft-head slots and syncs compact codebooks.
+    void observe_dynamic_tokens(const int32_t* toks, int64_t n);
+    /// Syncs compact codebook rows for externally dirtied dynamic subset slots (when sharing a DraftSubset with PlainModel/MTP).
+    bool sync_compact_codebook_slots(const std::vector<int32_t>& slots, const int32_t* ids_host);
+    /// Synchronizes any pending dynamic DraftSubset replacements (owned or shared with MTP/PlainModel) into compact codebooks.
+    bool sync_active_subset();
+    /// Attaches a shared DraftSubset owned by PlainModel for dynamic token/codebook synchronization in bind_host().
+    void attach_host_subset(const std::shared_ptr<DraftSubset>& sub) { host_subset_ = sub; }
     bool head_shared() const { return dhead_shared_; }
     /// A test's embedding and head: raw callbacks (the head runs over the q8_1 rows this drafter quantizes - `xq`,
     /// or the same rows in fp32, `xf`, for a head of bf16 rows - `head_rows` rows of the native form, or the gathered
@@ -85,7 +104,7 @@ public:
     using HeadFn = std::function<void(const uint8_t* rows, const uint8_t* xq, const float* xf, int n, float* y,
                                       void* stream)>;
     bool bind_raw(EmbedFn embed, HeadFn head, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab,
-                  std::string& err);
+                  std::string& err, bool defer_codebooks = false);
     /// The plain engine's: its embedding is dequantized on the host a token at a time (the table stays in the model's
     /// mapping), so the drafter asks for two rows only - the mask token's once here, the anchor's as it stages a
     /// round - and the round's graph copies them into the block.  `head_rows` rows of the head, `vocab_dev` (null:
@@ -172,7 +191,10 @@ public:
     uint64_t vram_bytes() const { return vram_; }
     /// The VRAM bind() will allocate for the draft head over `vocab_file`'s subset (or the whole head): the gathered
     /// rows and the draft logits.  The expert cache is sized before bind(), so it reserves this.
-    uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, const std::string& vocab_file) const;
+    uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, const std::string& vocab_file,
+                        const NativeHead* head = nullptr) const;
+    /// Selector codebook VRAM deferred from load() to bind() when XESTRATA_DF2_COMPACT_CB is active (0 otherwise).
+    uint64_t deferred_codebook_bytes(const std::string& vocab_file, const NativeHead* head = nullptr) const;
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int64_t vocab() const { return vocab_; }
     int n_embd() const { return N_; }
@@ -202,11 +224,17 @@ private:
     /// The block's input rows into h_: the target's embedding of the anchor and the mask tokens
     bool embed_rows(std::string& err);
     bool alloc(std::string& err);
+    bool init_codebooks(std::string& err);
     bool try_enable_head_int4(int type, const void* src_rows, size_t row_bytes, int64_t n_rows,
                               const int32_t* subset_ids_dev, bool replaces_copy,
                               const std::function<void(float*, void*)>& full_probe, int probe_m);
+    DraftSubset* active_subset() const {
+        if (subset_) return subset_.get();
+        if (host_subset_) return host_subset_.get();
+        return shared_.subset.get();
+    }
     /// Stage the context and block positions, rope tables, and anchor (and its host embedding) in one device copy.
-    void stage(int n_ctx, int64_t pos0, int64_t block_s, int32_t anchor, bool block = true);
+    bool stage(int n_ctx, int64_t pos0, int64_t block_s, int32_t anchor, bool block = true);
     int meta_ints() const { return capacity_rows_ == kRows ? 32 : 64; }
     int table_floats() const { return capacity_rows_ * 2 * 128; }
     size_t meta_bytes() const { return (size_t) (meta_ints() + table_floats()) * 4; }
@@ -237,10 +265,23 @@ private:
     int head_type_ = -1;
     int64_t n_dvocab_ = 0;
     const int32_t* dvocab_ = nullptr;
-    std::shared_ptr<DraftSubset> subset_;   ///< the gathered draft head (owned), or the shared one
+    std::shared_ptr<DraftSubset> subset_;   ///< the gathered or zero-copy draft head subset
+    std::shared_ptr<DraftSubset> host_subset_;   ///< optional shared subset attached by PlainModel (bind_host)
     std::unique_ptr<DraftHeadInt4> head_int4_;   ///< optional INT4-G16 draft head (graph-capture safe)
     uint8_t* iq_sub_codes_ = nullptr;       ///< optional 8-bit SignedI8 gathered subset codes for IQR target heads
     uint16_t* iq_sub_scale_ = nullptr;      ///< optional BF16-group-128 gathered subset scales for IQR target heads
+    // Compact selector codebooks (Pillar 3): full tables in host RAM, compact [n_dvocab_ + 1] rows in VRAM.
+    std::vector<uint8_t> host_pred_cb_;
+    std::vector<uint8_t> host_succ_cb_;
+    std::vector<int32_t> cb_tok_to_slot_;
+    uint8_t* d_pred_cb_ = nullptr;
+    uint8_t* d_succ_cb_ = nullptr;
+    size_t cb_row_bytes_ = 0;
+    int64_t cb_rows_ = 0;
+    bool cb_owned_ = false;
+    bool compact_cb_active_ = false;
+    bool zero_copy_head_ = false;
+    uint64_t synced_subset_epoch_ = 0;
     SharedHead shared_;
     bool dhead_shared_ = false;
     bool bound_ = false;
