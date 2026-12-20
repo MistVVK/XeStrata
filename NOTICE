@@ -146,7 +146,8 @@ Every copyright holder whose work is in this repository, its license and where t
   src/core/rad_dflash2_runner.cpp), written after radiance's
   abi/rad_*.h, core/format/radfile.{h,cpp}, libr4d/r4d_{iqr,iqr_dec,iqr_layout,gemm_iqr,moe_iqr,logits_vocab,fwht,had_quant_act_i8}.*,
   and libref/ref_{quant,gemm,moe}.cpp (https://codeberg.org/StillDeadcode/radiance); that code stays under Apache-2.0,
-  the files as a whole are under the LGPL (LGPL-3.0-or-later AND Apache-2.0) - LICENSES/Apache-2.0.txt.
+  the files as a whole are under the LGPL (LGPL-3.0-or-later AND Apache-2.0, with MIT from kusuriya-labs/shelf in
+  iqr_moe.{hpp,cpp}, kv_i4r.{hpp,cpp} and kv_i4r_parts.hpp as noted below) - LICENSES/Apache-2.0.txt.
 - Copyright (c) 2026 SergiioB and the vllm-hf-int4-g16-xpu contributors
   Apache-2.0 - design techniques adapted in XeStrata's SYCL/ESIMD quantized matrix, decode, and draft-head kernels
   (src/kernels/xe/iq_mmq.cpp, src/kernels/xe/iq_mmq_kernels.hpp, src/kernels/xe/qsa_prompt_attn_esimd.cpp,
@@ -266,11 +267,20 @@ Every copyright holder whose work is in this repository, its license and where t
 - Copyright (c) 2026 @Root0ne
   MIT - third_party/main/gguf-radar/ (gguf-radar 0.1.3, its package, unmodified), which tools/strata_inspect.py and
   setup.py check GGUF files and chat templates with - third_party/main/gguf-radar/LICENSE, LICENSES/MIT.txt
+- Copyright 2026 1872183316 (https://github.com/1872183316/quantscope)
+  MIT or Apache-2.0, at your option - third_party/main/quantscope/quantscope.py (commit bfdf205), which
+  tools/strata_inspect.py and setup.py inspect remote and local GGUF/safetensors headers with -
+  third_party/main/quantscope/LICENSE-MIT, third_party/main/quantscope/LICENSE-APACHE, LICENSES/MIT.txt,
+  LICENSES/Apache-2.0.txt
 - Copyright Works Applications Co., Ltd.; UniDic parts Copyright (c) 2011-2013 The UniDic Consortium
   Apache-2.0 and BSD-3-Clause - third_party/main/sudachidict/ (SudachiDict core v20261015, extracted Japanese 2+
   character pure-Han headwords), which serve/script_guard.py uses in Japanese dictionary modes -
   third_party/main/sudachidict/LICENSE-2.0.txt, third_party/main/sudachidict/LEGAL, LICENSES/Apache-2.0.txt,
   LICENSES/BSD-3-Clause.txt
+- Copyright 2026 Baidu (https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)
+  Apache-2.0 - third_party/main/ernie-5.5/ (encoding_ernie.py and decoding_ernie.py at revision
+  ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe, unmodified), which serve/ernie5_5_dialect.py renders prompts with and
+  serve/test_ernie5_5_dialect.py checks against - third_party/main/ernie-5.5/LICENSE, LICENSES/Apache-2.0.txt
 - Copyright 2000-2018 Kevin Atkinson (with Public Domain Moby Words II and Brian Kelk UK English Wordlist parts)
   MIT-CMU and Public Domain - third_party/main/scowl/ (SCOWL 2020.12.07 levels 10-20, extracted lowercase common
   English words and contractions), which serve/script_guard.py uses for Japanese English-leak two-tier soft bias -
@@ -302,10 +312,11 @@ Every copyright holder whose work is in this repository, its license and where t
   third_party/main/intel-llvm/patches/, which tools/intel_llvm_build.py applies to the release it builds. intel/llvm
   itself is not in this repository - third_party/main/intel-llvm/LICENSE.TXT, LICENSES/Apache-2.0.txt,
   LICENSES/LLVM-exception.txt
-- Copyright Intel Corporation and the oneDNN contributors
-  Apache-2.0 - oneDNN's pull requests #6468 and #6472 (https://github.com/uxlfoundation/oneDNN), backported to the tag
-  CMakeLists.txt fetches, in third_party/main/oneDNN/patches/, which CMakeLists.txt applies before it builds oneDNN.
-  oneDNN itself is not in this repository - third_party/main/oneDNN/LICENSE, LICENSES/Apache-2.0.txt
+- Copyright Intel Corporation and the oneDNN contributors; patch notices Copyright 2026 MistVVK and the XeStrata contributors
+  Apache-2.0 - oneDNN's pull requests #6468 and #6472 (https://github.com/uxlfoundation/oneDNN), rebased/backported
+  by XeStrata to the tag CMakeLists.txt fetches, in third_party/main/oneDNN/patches/, which CMakeLists.txt applies
+  before it builds oneDNN. oneDNN itself is not in this repository - third_party/main/oneDNN/LICENSE,
+  LICENSES/Apache-2.0.txt
 - Copyright 2022-2026 Maxime Chambonnet, Étienne Mollier, Cordell Bloor, Xuanteng Huang, Christian Kastner, Igor Luppi, Talha Can Havadar
   Expat (MIT) - the target features tools/intel_llvm_build.py gives ROCm's device libraries' build, transcribed
   from the debian/rules of Debian's rocm-llvm package (https://salsa.debian.org/rocm-team/rocm-llvm); they stay
