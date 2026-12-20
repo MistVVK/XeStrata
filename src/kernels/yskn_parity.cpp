@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the warp layout from YASAKANI's repack.cu to write synthetic test containers on the host.
 // src/kernels/yskn_parity.cpp - the .yskn products on the GPU (yskn.hpp) against the CPU reference
 // (artifact/yskn.hpp), on a synthetic container covering 2/3/4/5-bit trellis codes (K = 4, 6, 8, 10) in YASAKANI's
 // warp layout, with and without output rotation, a seed past 2^53, and row/column permutations.

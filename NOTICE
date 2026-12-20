@@ -129,7 +129,8 @@ Every copyright holder whose work is in this repository, its license and where t
   The .yskn models' container reader and reference products (include/strata/artifact/yskn.hpp,
   src/artifact/yskn.cpp), integer sums (include/strata/kernels/yskn_sum.hpp), the trellis state window the readers
   share (include/strata/kernels/trellis.hpp) and GPU products (include/strata/kernels/yskn.hpp,
-  src/kernels/xe/yskn.cpp, src/kernels/xe/yskn_mma.hpp, src/kernels/xe/yskn_mma.cpp), and GGUF skeleton writer
+  src/kernels/xe/yskn.cpp, src/kernels/xe/yskn_mma.hpp, src/kernels/xe/yskn_mma.cpp), the warp layout used to write
+  synthetic test containers (src/kernels/yskn_parity.cpp, after YASAKANI's repack.cu), and the GGUF skeleton writer
   (tools/yskn_skeleton.py) are written after YASAKANI's format.hpp, signs.hpp, loader.cpp, repack.cu, lnord.cu,
   a8_prologue.cuh and q35_kernels.cu. The block drafter weights and context update (include/strata/core/bdraft2.hpp,
   src/core/bdraft2.cpp) are written after YASAKANI's engine35.cpp. These files stay under Apache-2.0; as a whole
