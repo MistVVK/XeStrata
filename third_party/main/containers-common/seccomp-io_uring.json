@@ -1133,7 +1133,7 @@
 			],
 			"action": "SCMP_ACT_ALLOW",
 			"args": [],
-			"comment": "XeStrata: the engine pins its expert arena with io_uring's fixed buffers",
+			"comment": "Modified by XeStrata: allowed io_uring for fixed buffers in the expert arena",
 			"includes": {},
 			"excludes": {}
 		}

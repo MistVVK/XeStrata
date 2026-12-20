@@ -25,3 +25,6 @@ Result: 115,624 words.
 | `LICENSE-2.0.txt` | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` |
 | `LEGAL` | `725a8776b38e058b185e905594bc9a2437dbf3787df022fffeefedb9a84e4665` |
 | `ja_kanji_words.txt.gz` | `7d390d98c0300202d57d5eb4e0ad019e73cea64f9cc38a2df9be81e24c5da66f` |
+
+XeStrata modified SudachiDict core v20261015 data for `ja_kanji_words.txt.gz`:
+it selected Han headwords, removed duplicates, sorted the list and compressed it.

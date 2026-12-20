@@ -10,9 +10,9 @@ long-k-dispatch: keep v0.2.41 dual-M schedule above 8192 bytes of K, where v0.2.
      if constexpr (std::is_same_v<OutT, __bf16>) {
          dim3 grid((N + 255) / 256, (M + 255) / 256);
 -        if (use_nonduplicated_wmma_schedule() && M >= kBigTiledMinM &&
-+        // XeStrata (2026-11-24): keep the dual-M kernel for long K. On RX 9060 XT (gfx1200, ROCm 10.1),
-+        // K=16384, M=4115, N=3072 took 4.79 ms with it and 5.17 ms with big-tiled (N=16384: 21.5 vs 24.5);
-+        // K=12288 and shorter still gain from big-tiled.
++        // Modified 2026 by MistVVK and the XeStrata contributors: keep the dual-M kernel for long K (2026-11-24).
++        // On RX 9060 XT (gfx1200, ROCm 10.1), K=16384, M=4115, N=3072 took 4.79 ms with it and 5.17 ms with
++        // big-tiled (N=16384: 21.5 vs 24.5); K=12288 and shorter still gain from big-tiled.
 +        if (K <= 8192 && use_nonduplicated_wmma_schedule() && M >= kBigTiledMinM &&
              grid.x * grid.y >= kBigTiledMinRounds * device_wgp_count()) {
              gemm_int8_big_tiled_kernel<false, Epi><<<grid, 1024, 0, stream>>>(

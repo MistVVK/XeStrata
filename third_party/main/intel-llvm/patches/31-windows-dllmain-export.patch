@@ -11,10 +11,11 @@ and its address for isLinkedStatically, but do not export it. Windows execution 
 diff --git a/sycl/source/detail/global_handler.cpp b/sycl/source/detail/global_handler.cpp
 --- a/sycl/source/detail/global_handler.cpp
 +++ b/sycl/source/detail/global_handler.cpp
-@@ -379,9 +379,8 @@ void GlobalHandler::shutdown() {
+@@ -379,9 +379,9 @@ void GlobalHandler::shutdown() {
  }
  
  #ifdef _WIN32
++// Modified 2026 by MistVVK and the XeStrata contributors: DllMain export.
 -extern "C" __SYCL_EXPORT BOOL WINAPI DllMain(HINSTANCE hinstDLL,
 -                                             DWORD fdwReason,
 -                                             LPVOID lpReserved) {
