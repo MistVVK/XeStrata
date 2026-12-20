@@ -41,6 +41,8 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cstdlib>
 #include <exception>
 #include "strata/core/gpu.hpp"
@@ -434,6 +436,15 @@ bool moe_combine_parts(const ModelGeometry& g, int64_t layer, int64_t k, const M
 // `sum_j w_l[j] * expert_{ids_{l-1},j}(x_{l-1})`, which is finite, fluent and not the model.
 try {
     native_moe_combine(parts, b.weights, b.shared, out, g.n_embd, k, stream);
+    if (b.helper_tok_base != nullptr) {
+        const uint32_t want = (uint32_t) (layer + 1);
+        if (b.m_helper_flag != nullptr) {
+            if (!strata::gpu::stream_wait_u32_ge(b.m_helper_flag, want, stream))
+                wait_flag_ge(b.m_helper_flag, want, stream);
+        }
+        helper_tok_add_guarded(out, b.helper_tok_base + (size_t) layer * (size_t) g.n_embd, g.n_embd,
+                               b.m_abort_flag, b.m_helper_flag, stream);
+    }
 } catch (const std::exception& error) {
     err = "blk." + std::to_string(layer) + ".moe_combine" + ": " + error.what();
     return false;
@@ -1451,10 +1462,87 @@ uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {    db.
 // ONE region per field, each MAPPED PINNED, so the device and the host have different pointers to the same
 // bytes and no copy is needed to publish them.
 auto alloc = [&](size_t n, void** h, void** d, const char* what) {        if (!strata::gpu::alloc_host(h, n)) {            std::fprintf(stderr, "doorbell_init: host allocation (%s) failed: %s\n", what, strata::gpu::last_error());            return false;        }        if (!strata::gpu::device_pointer(d, *h)) {            std::fprintf(stderr, "doorbell_init: %s is not host USM\n", what);            return false;        }        std::memset(*h, 0, n);        bytes += n;        return true;    };    if (!alloc((size_t) g.n_embd * 4, (void**) &db.h_x_f, (void**) &db.d_x_f, "x_f")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_ids, (void**) &db.d_ids, "ids")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_weights, (void**) &db.d_weights, "weights")) return 0;    if (!alloc(4, (void**) &db.h_seq, (void**) &db.d_seq, "seq")) return 0;    if (!alloc(4, (void**) &db.h_flag, (void**) &db.d_flag, "flag")) return 0;    return bytes;}
-void doorbell_free(Doorbell& db) {    if (db.h_x_f) strata::gpu::free(db.h_x_f);    if (db.h_ids) strata::gpu::free(db.h_ids);    if (db.h_weights) strata::gpu::free(db.h_weights);    if (db.h_seq) strata::gpu::free(db.h_seq);    if (db.h_flag) strata::gpu::free(db.h_flag);    db = Doorbell{};}
+bool doorbell_enable_helpers(const ModelGeometry& g, Doorbell& db, std::string& err) {
+    if (db.d_helper_tok != nullptr) return true;
+    const size_t bytes = (size_t) g.n_layers * (size_t) g.n_embd * sizeof(float);
+    if (!strata::gpu::alloc_host((void**) &db.h_helper_tok, bytes) ||
+        !strata::gpu::alloc_device((void**) &db.d_helper_tok, bytes) ||
+        !strata::gpu::alloc_signal_u32(&db.h_helper_flag, &db.m_helper_flag) ||
+        !strata::gpu::alloc_signal_u32(&db.h_abort_flag, &db.m_abort_flag)) {
+        err = "doorbell_enable_helpers: helper buffer allocation failed";
+        return false;
+    }
+    std::memset(db.h_helper_tok, 0, bytes);
+    strata::gpu::memset(db.d_helper_tok, 0, bytes);
+    std::atomic_ref<uint32_t>(*db.h_helper_flag).store(0u, std::memory_order_seq_cst);
+    std::atomic_ref<uint32_t>(*db.h_abort_flag).store(0u, std::memory_order_seq_cst);
+    db.helper_copy = strata::gpu::stream_create_copy();
+    if (db.helper_copy == nullptr) {
+        err = std::string("doorbell_enable_helpers: copy stream create failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    db.n_layers = g.n_layers;
+    return true;
+}
+
+bool doorbell_publish_helper_layer(const Doorbell& db, int64_t layer, std::string& err) {
+    if (db.d_helper_tok == nullptr) return true;
+    if (layer < 0 || layer >= db.n_layers) {
+        err = "doorbell_publish_helper_layer: layer out of range";
+        doorbell_abort(db);
+        return false;
+    }
+    const size_t off = (size_t) layer * (size_t) db.n_embd;
+    const size_t bytes = (size_t) db.n_embd * sizeof(float);
+    if (!strata::gpu::copy_async(db.d_helper_tok + off, db.h_helper_tok + off, bytes, db.helper_copy,
+                                 "doorbell helper tok", (int) layer) ||
+        !strata::gpu::stream_sync(db.helper_copy)) {
+        err = std::string("doorbell_publish_helper_layer: ") + strata::gpu::last_error();
+        doorbell_abort(db);
+        return false;
+    }
+    std::atomic_ref<uint32_t>(*db.h_helper_flag).store((uint32_t) (layer + 1), std::memory_order_release);
+    return true;
+}
+
+void doorbell_abort(const Doorbell& db) noexcept {
+    if (db.h_abort_flag != nullptr) {
+        std::atomic_ref<uint32_t>(*db.h_abort_flag).store(1u, std::memory_order_seq_cst);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (db.h_helper_flag != nullptr) {
+        std::atomic_ref<uint32_t>(*db.h_helper_flag).store(UINT32_MAX, std::memory_order_seq_cst);
+    }
+    if (db.h_flag != nullptr) {
+        std::atomic_ref<uint32_t>(*db.h_flag).store(UINT32_MAX, std::memory_order_seq_cst);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void doorbell_free(Doorbell& db) {
+    if (db.helper_copy != nullptr) {
+        strata::gpu::stream_sync(db.helper_copy);
+        strata::gpu::stream_destroy(db.helper_copy);
+    }
+    if (db.h_helper_tok) strata::gpu::free(db.h_helper_tok);
+    if (db.d_helper_tok) strata::gpu::free(db.d_helper_tok);
+    strata::gpu::free_signal_u32(db.h_helper_flag);
+    strata::gpu::free_signal_u32(db.h_abort_flag);
+    if (db.h_x_f) strata::gpu::free(db.h_x_f);
+    if (db.h_ids) strata::gpu::free(db.h_ids);
+    if (db.h_weights) strata::gpu::free(db.h_weights);
+    if (db.h_seq) strata::gpu::free(db.h_seq);
+    if (db.h_flag) strata::gpu::free(db.h_flag);
+    db = Doorbell{};
+}
 void doorbell_reset(const Doorbell& db) {
     if (db.h_seq) *db.h_seq = 0;
     if (db.h_flag) *(volatile uint32_t*) db.h_flag = 0;
+    if (db.h_helper_flag) std::atomic_ref<uint32_t>(*db.h_helper_flag).store(0u, std::memory_order_seq_cst);
+    if (db.h_abort_flag) std::atomic_ref<uint32_t>(*db.h_abort_flag).store(0u, std::memory_order_seq_cst);
+    auto& mdb = const_cast<Doorbell&>(db);
+    mdb.pool_failed = false;
+    mdb.pool_fail = nullptr;
 }
 // ================================ THE TWO ENDS OF A TOKEN ================================
 bool embed_table(const WeightTable& tables, const ModelGeometry& g, void* stream, strata::kernels::EmbedTable& table,

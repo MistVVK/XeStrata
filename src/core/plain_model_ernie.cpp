@@ -5556,4 +5556,27 @@ void PlainModel::ernie_print_profile() const {
     if (ernie_) ernie_->print_profile();
 }
 
+std::vector<int> PlainModel::ernie_helper_devices() const {
+    std::vector<int> out;
+    if (!ernie_) return out;
+    for (const auto& h : ernie_->helpers) {
+        if (h && h->device >= 0) out.push_back(h->device);
+    }
+    return out;
+}
+
+uint64_t PlainModel::ernie_helper_bytes() const {
+    if (!ernie_) return 0;
+    uint64_t total = 0;
+    for (const auto& h : ernie_->helpers) {
+        if (!h || h->device < 0) continue;
+        total += static_cast<uint64_t>(h->cache.bytes());
+        // Include workspace allocations on the helper device (~16 MiB) conservatively.
+        total += static_cast<uint64_t>(16 * ernie_->d.latent) * 4ull +
+                 static_cast<uint64_t>(ernie_->d.latent) * 4ull +
+                 k::native_expert_scratch_bytes(16, ernie_->d.expert_ffn);
+    }
+    return total;
+}
+
 }  // namespace strata::core

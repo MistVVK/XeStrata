@@ -55,6 +55,8 @@ struct MoeWindowShape {
     int64_t n_expert = 0;
     int64_t k = 0;
     int max_t = 1;          ///< tokens a window holds, 1..kVerifyMaxT
+    int max_rings = 0;      ///< maximum rings per window (0 = default 2 * n_layers); sized for helper banks
+    bool has_helpers = false; ///< reserve per-ring helper reduction banks & independent ready/abort signals
 };
 
 /// The VRAM expert tier the window reads: its slot arena (null: none, every expert from RAM).
@@ -163,6 +165,16 @@ public:
     /// `add_out`: when `resident` is true, accumulate into `out` (`out += sum`) instead of overwriting.
     void combine(int grp, int tb, int n, const float* w, const float* shared, float* out, const float* shared_gate,
                  strata::gpu::Stream cs, bool resident = false, bool add_out = false);
+    /// For `!dec_batch` callers combining per token with `moe_combine_parts`: wait on helper-ready and add the
+    /// reduced helper token outputs for `[tb, tb + n)` into `out` (no-op when `!has_helpers`).
+    bool wait_and_add_helper_tok(uint32_t ring, int tb, int n, float* out, strata::gpu::Stream cs, std::string& err);
+    /// Total device bytes reserved for per-ring helper reduction banks (0 when `!has_helpers`).
+    uint64_t helper_device_bytes() const {
+        return sh_.has_helpers
+                   ? (uint64_t) max_rings_ * (uint64_t) sh_.max_t * (uint64_t) sh_.n_embd * sizeof(float)
+                   : 0;
+    }
+    bool has_helpers() const { return sh_.has_helpers; }
 
     /// Device (max_t * k, n_embd): the experts' outputs, row t * k + j for token t's j-th routed expert.
     float* parts(int tb = 0) const { return parts_ + (size_t) tb * (size_t) (sh_.k * sh_.n_embd); }
@@ -188,8 +200,10 @@ public:
     /// and a 20 s stall; without a mark it falls back to the stream's status.  `who` and `layer` name it in the error.
     bool wait_ring(uint32_t want, strata::gpu::Stream cs, const char* who, int64_t layer, std::string& err) const;
     /// Ring `want` answered: the pool's CPU experts and plan for tokens [tb, tb + n) of group `grp` of `groups`, an
-    /// empty plan where the pool published none, and the flags raised.
-    void answer(uint32_t want, int grp, int groups, int tb, int n, int64_t layer, MoePoolFn pool, void* user);
+    /// empty plan where the pool published none, helper reduction H2D + independent ready publish, and the flags
+    /// raised.  Returns false (after two-stage abort) on pool/helper/copy failure.
+    bool answer(uint32_t want, int grp, int groups, int tb, int n, int64_t layer, MoePoolFn pool, void* user,
+                std::string& err);
     /// Segmented: ring `want`'s PCIe copies have landed; then the segment after it launched.
     bool next_segment(uint32_t want, strata::gpu::Graph* next, strata::gpu::Stream cs, const char* who,
                       int64_t layer, std::string& err);
@@ -233,6 +247,12 @@ private:
     void raise_flag_b_ordered(uint32_t want);
     void set_plan_slot(int grp, int groups);
     int32_t* plan_dev(int grp) const { return plan_ + (size_t) grp * (size_t) (plan_i32_ + 16); }
+    float* helper_tok_host(uint32_t ring, int tb) const {
+        return h_helper_tok_ + ((size_t) (ring - 1) * (size_t) sh_.max_t + (size_t) tb) * (size_t) sh_.n_embd;
+    }
+    float* helper_tok_dev(uint32_t ring, int tb) const {
+        return d_helper_tok_ + ((size_t) (ring - 1) * (size_t) sh_.max_t + (size_t) tb) * (size_t) sh_.n_embd;
+    }
 
     static constexpr int64_t kStagingBlobs = 16;
     static constexpr int64_t kPcieGroupRows = 4;   // the PCIe call's groups side by side (of <= 16)
@@ -249,6 +269,12 @@ private:
     strata::gpu::Stream copies_[2] = {nullptr, nullptr};   ///< 0 the normal priority, 1 high
     strata::gpu::Stream copy_ = nullptr;                   ///< copies_[the chosen one] (the stream in use)
     bool copy_used_ = false;               ///< copies queued on copy_ since it was last drained
+    strata::gpu::Stream helper_copy_ = nullptr;            ///< dedicated helper H2D copy queue (copy-only on L0)
+    bool helper_copy_only_ = false;
+    bool helper_copy_used_ = false;
+    bool helper_async_copy_ok_ = false;
+    int max_rings_ = 0;
+    uint32_t cur_rec_ring_ = 0;
     strata::gpu::Event* ev_wait_ = nullptr;  ///< the launched graph's tail, read by wait_ring (init)
     bool wait_marked_ = false;               ///< mark_done was called since reset
     uint32_t cur_ring_ = 0;
@@ -267,6 +293,10 @@ private:
     uint32_t *h_flag_ = nullptr, *m_flag_ = nullptr;     ///< the CPU's rows are in place
     uint32_t *h_flagA_ = nullptr, *m_flagA_ = nullptr;   ///< the plan is published
     uint32_t *h_flagB_ = nullptr, *m_flagB_ = nullptr;   ///< the PCIe share has landed in staging
+    uint32_t *h_helper_flag_ = nullptr, *m_helper_flag_ = nullptr; ///< independent helper-ready signal
+    uint32_t *h_abort_flag_ = nullptr, *m_abort_flag_ = nullptr;   ///< two-stage abort guard for combine kernels
+    float* h_helper_tok_ = nullptr;                      ///< [max_rings_, max_t, n_embd] pinned host banks
+    float* d_helper_tok_ = nullptr;                      ///< [max_rings_, max_t, n_embd] device banks
     int32_t *h_plan_ = nullptr, *m_plan_ = nullptr;      ///< a plan per token group
     int64_t plan_i32_ = 0;
     GpuPlanSink sink_;

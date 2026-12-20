@@ -120,6 +120,10 @@ struct MoEBuffers {
     uint8_t* x_q8_0 = nullptr;    ///< n_embd, block_q8_0 - the shared expert's weights want Q8_0 on the layers
                                   ///< whose types are Q2_0/Q4_0/Q5_0/Q8_0/IQ4_NL, which is most of them
     uint8_t* x_q8k = nullptr;     ///< n_embd, block_q8_K - and Q8_K on the K-quant ones
+    /// Optional single-row helper reduction banks `[n_layers, n_embd]` and independent ready/abort flags.
+    const float* helper_tok_base = nullptr;
+    const uint32_t* m_helper_flag = nullptr;
+    const uint32_t* m_abort_flag = nullptr;
 };
 
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k);
@@ -469,10 +473,27 @@ struct Doorbell {
     float* d_weights = nullptr;
     uint32_t* d_seq = nullptr;
     uint32_t* d_flag = nullptr;
+    // Optional single-row on-helper weighted reduction banks [n_layers, n_embd] + independent ready/abort signals.
+    int64_t n_layers = 0;
+    float* h_helper_tok = nullptr;
+    float* d_helper_tok = nullptr;
+    uint32_t* h_helper_flag = nullptr;
+    uint32_t* m_helper_flag = nullptr;
+    uint32_t* h_abort_flag = nullptr;
+    uint32_t* m_abort_flag = nullptr;
+    void* helper_copy = nullptr;
+    bool pool_failed = false;
+    const char* pool_fail = nullptr;
 };
 
 /// Allocates the four mapped-pinned regions.  Returns the bytes, or 0 on failure.
 uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db);
+/// Enables per-layer helper reduction banks, independent ready/abort flags, and copy queue on `db`.
+bool doorbell_enable_helpers(const ModelGeometry& g, Doorbell& db, std::string& err);
+/// H2D-copies layer `layer`'s reduced helper row on `db.helper_copy` and publishes `h_helper_flag = layer + 1`.
+bool doorbell_publish_helper_layer(const Doorbell& db, int64_t layer, std::string& err);
+/// Two-stage abort for single-row token graph / loop: latch abort, then release all waits with UINT32_MAX.
+void doorbell_abort(const Doorbell& db) noexcept;
 void doorbell_free(Doorbell& db);
 /// Zeroes `h_seq` (and `h_flag`), so a caller can wait for it to become `expected` from a known state.
 void doorbell_reset(const Doorbell& db);

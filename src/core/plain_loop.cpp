@@ -779,6 +779,10 @@ struct PlainModel::LoopState {
     float* h_res_topkw = nullptr;
     float* h_res_xin = nullptr;
     float* h_res_parts = nullptr;
+    float* d_helper_tok = nullptr;
+    float* h_helper_tok = nullptr;
+    float* d_topk_w_masked = nullptr;
+    float* h_topk_w_masked = nullptr;
     const uint8_t** h_grp_ptr_p = nullptr;
     int32_t *h_grp_start_p = nullptr, *h_ent_tok_p = nullptr, *h_ent_dst_p = nullptr, *h_ng_p = nullptr;
     std::vector<uint8_t> h_cpu_nact;
@@ -3615,6 +3619,10 @@ bool PlainModel::load_loop(std::string& err) {
         L.h_res_topkw = L.halloc<float>((size_t) max_dec_entries);
         L.h_res_xin = L.halloc<float>((size_t) max_dec_t * (size_t) L.D);
         L.h_res_parts = L.halloc<float>((size_t) max_dec_entries * (size_t) L.D);
+        L.d_helper_tok = L.dalloc<float>((size_t) max_dec_t * (size_t) L.D);
+        L.h_helper_tok = L.halloc<float>((size_t) max_dec_t * (size_t) L.D);
+        L.d_topk_w_masked = L.dalloc<float>((size_t) max_dec_entries);
+        L.h_topk_w_masked = L.halloc<float>((size_t) max_dec_entries);
         L.h_grp_ptr_p = L.halloc<const uint8_t*>((size_t) max_dec_entries);
         L.h_grp_start_p = L.halloc<int32_t>((size_t) max_dec_entries + 1u);
         L.h_ent_tok_p = L.halloc<int32_t>((size_t) max_dec_entries);
@@ -3626,6 +3634,7 @@ bool PlainModel::load_loop(std::string& err) {
         L.g_moe_next.assign((size_t) max_dec_entries, -1);
         if (!L.d_exp_scratch || !L.d_exp_parts || !L.d_grp_ptr || !L.d_grp_start || !L.d_n_groups ||
             !L.d_ent_tok || !L.d_ent_dst || !L.h_res_topk || !L.h_res_topkw || !L.h_res_xin || !L.h_res_parts ||
+            !L.d_helper_tok || !L.h_helper_tok || !L.d_topk_w_masked || !L.h_topk_w_masked ||
             !L.h_grp_ptr_p || !L.h_grp_start_p || !L.h_ent_tok_p || !L.h_ent_dst_p || !L.h_ng_p) {
             err = "plain loop: no memory for GGUF decode MoE buffers";
             return false;
@@ -4834,7 +4843,9 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
         }
         std::vector<uint8_t> remote_owned;
         std::vector<int32_t> remote_kind;
-        const bool helper_single_pass = !active_helpers.empty() && M <= k::kWindowMaxT && P <= k::kWindowMaxT * 10;
+        const bool helper_single_pass =
+            !active_helpers.empty() && RemoteExperts::supports_window(M, k_used) && P <= (int) RemoteExperts::kMaxWindowEntries;
+        bool helper_reduce = false;
         if (helper_single_pass) {
             remote_owned.assign((size_t) P, 0);
             remote_kind.assign((size_t) P, -1);
@@ -4846,13 +4857,17 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                 }
                 if (res_table[(size_t) ip * (size_t) L.E + (size_t) e] >= 0) remote_kind[(size_t) pid] = 0;
             }
+            const float* const reduce_w =
+                (strata::env_auto("REMOTE_REDUCE") != 0 && L.h_res_topkw != nullptr) ? L.h_res_topkw : nullptr;
             for (RemoteExperts* h : active_helpers) {
-                if (!h->begin(ip, L.h_res_xin, L.h_res_topk, M, k_used, remote_kind.data(), res_table.data(), err))
+                if (!h->begin(ip, L.h_res_xin, L.h_res_topk, M, k_used, remote_kind.data(), res_table.data(), err,
+                              reduce_w))
                     return false;
+                if (h->reduce_mode()) helper_reduce = true;
                 for (int pid = 0; pid < P; ++pid) {
                     if (h->owns(pid)) {
                         remote_owned[(size_t) pid] = 1;
-                        remote_kind[(size_t) pid] = 0;
+                        remote_kind[(size_t) pid] = 2;
                     }
                 }
             }
@@ -4989,18 +5004,46 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             cpu_ms_acc += std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
             (void) pool;
         }
-        if (helper_single_pass) {
-            for (RemoteExperts* h : active_helpers) {
-                if (!h->finish(L.h_res_parts, err)) return false;
+        if (helper_single_pass && helper_reduce) {
+            std::memset(L.h_helper_tok, 0, (size_t) M * (size_t) D * sizeof(float));
+            std::vector<RemoteExperts*> ordered = active_helpers;
+            std::sort(ordered.begin(), ordered.end(), [](RemoteExperts* a, RemoteExperts* b) {
+                const int da = a->device(), db = b->device();
+                const std::string pa = da >= 0 ? device_info(da).pci : std::string();
+                const std::string pb = db >= 0 ? device_info(db).pci : std::string();
+                return pa != pb ? pa < pb : da < db;
+            });
+            bool acc = false;
+            for (RemoteExperts* h : ordered) {
+                if (!h->finish_reduced(L.h_helper_tok, acc, err)) return false;
+                acc = true;
             }
+            // Mask helper-owned slots to 0.0f in a temporary device weight vector so native_moe_combine_multi skips
+            // unwritten L.d_exp_parts rows (`native_moe.cpp:41-48`) without copying zeros across PCIe.
             for (int pid = 0; pid < P; ++pid) {
-                if (remote_owned[(size_t) pid] != 0) {
-                    strata::gpu::copy_async(L.d_exp_parts + (size_t) pid * (size_t) D,
-                                            L.h_res_parts + (size_t) pid * (size_t) D, (size_t) D * 4, cs);
+                L.h_topk_w_masked[pid] = remote_owned[(size_t) pid] != 0 ? 0.0f : L.h_res_topkw[pid];
+            }
+            if (!strata::gpu::copy_async(L.d_topk_w_masked, L.h_topk_w_masked, (size_t) P * sizeof(float), cs) ||
+                !strata::gpu::copy_async(L.d_helper_tok, L.h_helper_tok, (size_t) M * (size_t) D * sizeof(float), cs)) {
+                err = std::string("plain loop: helper reduced H2D: ") + strata::gpu::last_error();
+                return false;
+            }
+            k::native_moe_combine_multi(L.d_exp_parts, L.d_topk_w_masked, nullptr, L.b_moe_raw, D, k_used, M, cs);
+            k::helper_tok_add_guarded(L.b_moe_raw, L.d_helper_tok, (int64_t) M * (int64_t) D, nullptr, nullptr, cs);
+        } else {
+            if (helper_single_pass) {
+                for (RemoteExperts* h : active_helpers) {
+                    if (!h->finish(L.h_res_parts, err)) return false;
+                }
+                for (int pid = 0; pid < P; ++pid) {
+                    if (remote_owned[(size_t) pid] != 0) {
+                        strata::gpu::copy_async(L.d_exp_parts + (size_t) pid * (size_t) D,
+                                                L.h_res_parts + (size_t) pid * (size_t) D, (size_t) D * 4, cs);
+                    }
                 }
             }
+            k::native_moe_combine_multi(L.d_exp_parts, L.b_topk_w, nullptr, L.b_moe_raw, D, k_used, M, cs);
         }
-        k::native_moe_combine_multi(L.d_exp_parts, L.b_topk_w, nullptr, L.b_moe_raw, D, k_used, M, cs);
         return true;
     };
 

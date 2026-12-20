@@ -229,8 +229,14 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
         const int64_t c_last = std::min(n, c_end);
         // the rows handed on, into this stage's own pinned memory (and its rows out from there); XESTRATA_TP2_PEER
         // (prompt_split): read where they are and written on into the next stage's, both pinned on the two GPUs
-        if (!first() && !hand_in_peer_)
-            std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
+        if (!first() && c_last > c_begin) {
+            if (hand_in == nullptr) {
+                err = "plain prompt: missing incoming stage handoff buffer";
+                return false;
+            }
+            if (!hand_in_peer_)
+                std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
+        }
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
             const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
             float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;

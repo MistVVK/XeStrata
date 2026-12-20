@@ -27,11 +27,14 @@
 
 #include <cstdio>
 
+#include "strata/core/collective.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/kv_split_decode.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/moe_window.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/shard_manifest.hpp"
+#include "strata/core/stage_handoff.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/spec/spec_tree.hpp"
@@ -74,8 +77,25 @@ class MixLoader;
 class StageLink {
 public:
     virtual ~StageLink() = default;
-    /// Rows [row0, row0 + n) of this stage's hand-off (`Verifier::handoff_floats` each) are written: the next stage's.
-    virtual void rows(const float* hand_out, int row0, int n) = 0;
+    /// Transfers rows [row0, row0 + n) across this stage boundary via StageHandoff (blocking).
+    virtual bool transfer_rows(int row0, int n, std::string& err) = 0;
+    /// Non-blocking transfer for --batch-groups poll: status_out = 1 done, 0 pending prior rx_read_done, -1 error.
+    virtual bool transfer_rows_nb(int row0, int n, int& status_out, std::string& err) = 0;
+    /// Pure multi-stage tree eligibility check on this stage and downstream stages (no allocation/flush/RNG).
+    virtual bool can_run_tree_stage(int M, int64_t pos0, bool sampled, bool trav_ready) const = 0;
+    /// Executes one stage of multi-stage tree verify (non-final stages transfer rows; final stage extracts outputs).
+    virtual bool run_tree_stage(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, int32_t* out,
+                                std::string& err) = 0;
+    /// Compacts off-trunk accepted rows on this stage and downstream stages without committing.
+    virtual bool compact_tree_stage(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
+                                    std::string& err) = 0;
+    /// Records/waits stage completion events across this stage and downstream stages before single commit.
+    virtual bool sync_tree_stage_done(std::string& err) = 0;
+    /// Updates last_tokens_ to the accepted path on this stage and downstream stages prior to commit().
+    virtual void set_tree_accepted_tokens(const strata::spec::SpecTree& tree,
+                                          const strata::spec::SpecTree::WalkResult& walk) = 0;
+    /// Drains streams (including df_side_) and drops all graphs on this stage and downstream stages.
+    virtual bool drain_and_drop_graphs(std::string& err) = 0;
     /// The window and the batch window, continued on the next stage.  `pool` is this process's CPU pool function
     /// (a stage in another process serves its layers' experts with its own).
     virtual bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, int32_t* out, std::string& err) = 0;
@@ -128,8 +148,23 @@ public:
 /// has one of its own (a stage on another GPU, whose context cannot read this one's host memory).
 class InProcessStage final : public StageLink {
 public:
-    void bind(Verifier* next, void* pool_user) { next_ = next; user_ = pool_user; }
-    void rows(const float* hand_out, int row0, int n) override;
+    void bind(Verifier* src, Verifier* next, void* pool_user, StageHandoff* handoff = nullptr) {
+        src_ = src;
+        next_ = next;
+        user_ = pool_user;
+        handoff_ = handoff;
+    }
+    bool transfer_rows(int row0, int n, std::string& err) override;
+    bool transfer_rows_nb(int row0, int n, int& status_out, std::string& err) override;
+    bool can_run_tree_stage(int M, int64_t pos0, bool sampled, bool trav_ready) const override;
+    bool run_tree_stage(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, int32_t* out,
+                        std::string& err) override;
+    bool compact_tree_stage(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
+                            std::string& err) override;
+    bool sync_tree_stage_done(std::string& err) override;
+    void set_tree_accepted_tokens(const strata::spec::SpecTree& tree,
+                                  const strata::spec::SpecTree::WalkResult& walk) override;
+    bool drain_and_drop_graphs(std::string& err) override;
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, int32_t* out, std::string& err) override;
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                        int32_t* out, std::string& err) override;
@@ -164,8 +199,10 @@ public:
     bool was_released() const override;
 
 private:
+    Verifier* src_ = nullptr;
     Verifier* next_ = nullptr;
     void* user_ = nullptr;   ///< what the next stage's pool calls get
+    StageHandoff* handoff_ = nullptr;
 };
 
 class Verifier {
@@ -192,17 +229,47 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Attach a MIX1 loader so verify dispatches dense IQR projections, head, and routed MoE through MixLoader.
     void set_mix_loader(MixLoader* loader) { mix_loader_ = loader; }
+    /// Tensor Parallelism (N in {2, 4}): set before `init()` on every rank 0..N-1.
+    void set_tp_rank(int rank, int degree) {
+        if (degree > 1 && rank >= 0 && rank < degree) {
+            tp_rank_ = rank;
+            tp_degree_ = degree;
+        } else {
+            tp_rank_ = 0;
+            tp_degree_ = 1;
+        }
+    }
+    /// Binds Rank 0's lockstep collective group, manifest, and all N rank verifiers after every rank's `init()`.
+    void bind_tp_group(CollectiveGroup* group, const ShardManifest* manifest,
+                       const std::vector<Verifier*>* all_ranks) {
+        tp_group_ = group;
+        tp_manifest_ = manifest;
+        tp_ranks_ = all_ranks;
+    }
+    int tp_degree() const noexcept { return tp_degree_; }
+    int tp_rank() const noexcept { return tp_rank_; }
 
     /// Whether this verifier can run parallel ancestor-mask speculative tree verification (omega mode).
     bool tree_verify_supported() const;
+    /// Pure multi-stage tree eligibility check for actual node count M at pos0 (no alloc/flush/capture/RNG).
+    bool can_run_tree(int M, int64_t pos0) const;
+    bool can_run_tree_stage(int M, int64_t pos0, bool sampled, bool trav_ready) const;
     /// Whether a tree verification graph is already cached or VRAM is not tight (avoids costly eager tree fallback).
     bool tree_graph_ready() const { return !graph_tight_ || !tree_exec_.empty(); }
     /// Parallel verify of a multi-branch / multi-level speculative tree with ancestor masks; writes argmax per node.
     bool run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                   std::string& err);
+    bool run_tree_stage(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                        std::string& err);
     /// Commit the winning greedy path of the last run_tree(), keeping KV, QSA indexer, PLE, and GDN bit-exact.
     bool commit_tree(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
                      PoolMultiFn pool, void* user, std::string& err);
+    bool compact_tree_stage(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
+                            std::string& err);
+    bool sync_tree_stage_done(std::string& err);
+    void set_tree_accepted_tokens(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk);
+    /// Checked drain of cs_, df_side_[0..1], wait_commit, and drop_all_graphs across all stages (v5 §3.2.3).
+    bool drain_and_drop_graphs(std::string& err);
     /// Whether the last run() captured its window's graph: that round's time is mostly the capture's, not the window's
     bool captured_last() const { return captured_last_; }
     double last_capture_ms() const noexcept { return last_capture_ms_; }
@@ -327,6 +394,14 @@ public:
     void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out) {
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
+    /// Binds immutable device-wire StageHandoff objects for incoming (lb_ > 0) and outgoing (le_ < n_layers) boundaries.
+    /// Drops captured graphs if generation/codec/pointers changed.
+    void set_handoffs(StageHandoff* in_handoff, StageHandoff* out_handoff) {
+        const bool changed = (in_handoff_ != in_handoff) || (out_handoff_ != out_handoff);
+        in_handoff_ = in_handoff;
+        out_handoff_ = out_handoff;
+        if (changed && g_ != nullptr) drop_all_graphs();
+    }
     /// The DFlash2 drafter's taps: the completed output (the mean of the hyper-connection streams) of these layers,
     /// gathered for every window row into tap_dev() ([T][ntap][n_embd]).  Only the layers this stage runs below the
     /// last are kept.  Set before init; empty (the default) allocates nothing and records nothing.
@@ -365,15 +440,13 @@ public:
     void set_handoff_rows(int rows) { handoff_rows_ = rows; }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.  Everything goes through a StageLink (an InProcessStage here).
-    void set_next(Verifier* next, void* next_user) {
-        local_next_.bind(next, next_user);
+    void set_next(Verifier* next, void* next_user, StageHandoff* handoff = nullptr) {
+        local_next_.bind(this, next, next_user, handoff);
         next_ = next != nullptr ? &local_next_ : nullptr;
+        if (handoff != nullptr) out_handoff_ = handoff;
     }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
-    /// The previous stage in this process wrote rows [row0, row0 + n) of its hand-off `from`: they become this stage's
-    /// (copied into its own hand-off when it has one: a stage on another GPU).  InProcessStage::rows.
-    void accept_rows(const float* from, int row0, int n);
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
@@ -427,7 +500,9 @@ public:
     /// The window's graph completed; false while it runs.  An error sets `err`.
     bool done(std::string& err);
     /// After `done`: the profile, the last stage's host sampling and picks (`out` may be null on an earlier stage).
-    bool pl_finish(int32_t* out, std::string& err);
+    /// Pass `emit_handoff = false` for doomed speculative windows (`pump0(D)`) and `pl_drain` so unconsumed tickets
+    /// are never emitted to the next stage (v5 §2.1.2 V4B01).
+    bool pl_finish(int32_t* out, std::string& err, bool emit_handoff = true);
     /// The commit without a host sync; `ss.ple_prev` advances now (host side).  A second call for the same window
     /// (after its state was restored) replays it with another count.
     bool pl_commit_async(int n_keep, std::string& err);
@@ -566,6 +641,8 @@ public:
     const uint32_t* latent_xlseq() const { return win_.latent_xlseq(); }
     const uint8_t* latent_act0_mapped() const { return win_.latent_act0_mapped(); }
     bool latent() const { return win_.latent(); }
+    /// Whether helper GPUs are configured for this session (allocates per-ring helper reduction banks & ready signals).
+    void set_has_helpers(bool on) { has_helpers_ = on; }
     /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (default on).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
@@ -702,13 +779,27 @@ private:
     int handoff_rows_ = 0;               ///< set_handoff_rows (0: kVerifyNarrowT)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
+    StageHandoff* in_handoff_ = nullptr;
+    StageHandoff* out_handoff_ = nullptr;
     StageLink* next_ = nullptr;          ///< set_next: the next stage, through this link only
     InProcessStage local_next_;
-    bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
+    bool ple_stage() const { return lb_ <= 1 && 1 < le_ && (tp_degree_ <= 1 || tp_rank_ == 0); }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err, bool defer = false);   ///< defer: commit_def_exec_
     bool record_commit(std::string& err, bool defer = false);
     void switch_to_eager(const char* stage, const std::string& reason);
     bool record_window(int T, strata::gpu::Stream cs, std::string& err);
+    bool run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                std::string& err);
+    bool commit_tp(int n_keep, std::string& err);
+    enum class TpWinPhase : uint8_t {
+        Full = 0,
+        InitInputs = 1,
+        Layer1Ple = 2,
+        LayerAttn = 3,
+        LayerPreFfn = 4,
+        LayerMoe = 5,
+        Head = 6,
+    };
     KvSplitDecode kv_split_;
     bool eager_graph_ = false;
     bool eager_kv_split_ = false;
@@ -722,6 +813,7 @@ private:
     // pipelined windows (pl_launch ...)
     strata::gpu::Stream ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)
     bool always_publish_ = false;
+    bool has_helpers_ = false;
     bool pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], std::string& err);
     strata::gpu::Event *ev_done_ = nullptr, *ev_commit_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< host copy of the stamps (pipelined windows)
@@ -840,6 +932,9 @@ private:
         bool use_tw = false;
         bool below = false;
         bool slm = false;
+        uint64_t in_gen = 0;
+        uint64_t out_gen = 0;
+        int codec = 0;
         int16_t parent[strata::kernels::kWindowMaxT] = {};
         strata::gpu::Graph* g = nullptr;
     };
@@ -904,6 +999,32 @@ private:
     double last_win_wait_ms_ = 0.0;
     double last_win_pool_ms_ = 0.0;
     double last_capture_ms_ = 0.0;
+    int tp_rank_ = 0;
+    int tp_degree_ = 1;
+    CollectiveGroup* tp_group_ = nullptr;
+    const ShardManifest* tp_manifest_ = nullptr;
+    const std::vector<Verifier*>* tp_ranks_ = nullptr;
+    TpWinPhase tp_phase_ = TpWinPhase::Full;
+    int64_t tp_only_layer_ = -1;
+    int8_t tp_pending_override_ = -1;
+    uint64_t tp_req_id_ = 1;
+    uint64_t tp_win_seq_ = 0;
+    bool tp_internal_call_ = false;
+    // Pillar 2: 1-layer-ahead async QSA KV prefetch (XESTRATA_KV_PREFETCH=auto|1|0)
+    strata::gpu::Stream pf_cs_ = nullptr;
+    strata::gpu::Event* pf_ready_ev_ = nullptr;
+    strata::gpu::Event* pf_done_ev_ = nullptr;
+    void* pf_arena_ = nullptr;
+    float *pf_R_ = nullptr, *pf_mixed_ = nullptr, *pf_lo_ = nullptr, *pf_rs_ = nullptr;
+    float *pf_inj_ = nullptr, *pf_xn_ = nullptr, *pf_qidx_ = nullptr, *pf_scores_ = nullptr;
+    int32_t* pf_sel_ = nullptr;
+    bool pf_in_flight_ = false;
+    bool pf_done_recorded_ = false;
+    bool pf_oom_ = false;
+    bool ensure_qsa_prefetch();
+    bool launch_qsa_prefetch(int64_t next_layer, int T, bool segmented, std::string& err);
+    bool wait_qsa_prefetch_stream(std::string& err);
+    bool wait_qsa_prefetch_host(std::string& err);
     bool ensure_batch_scratch(int batch_t, std::string& err);
 };
 

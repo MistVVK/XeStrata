@@ -32,10 +32,12 @@
 #pragma once
 
 #include "strata/artifact/model_spec.hpp"
+#include "strata/core/collective.hpp"
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/draft_head.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/flex_wss.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/state_freeze.hpp"
@@ -44,6 +46,8 @@
 #include "strata/core/moe_window.hpp"
 #include "strata/core/pcie_auto.hpp"
 #include "strata/core/peer_link.hpp"
+#include "strata/core/shard_manifest.hpp"
+#include "strata/core/split_role.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/core/vram_profile.hpp"
@@ -189,6 +193,10 @@ struct PlainOptions {
     /// too: the first stage computes a guess of the next window while the last checks this one (spec_step_pl);
     /// 0: serial.  -1: 1 on a layer split.
     int pipeline_windows = -1;
+    bool pipeline_windows_auto = false;
+    Origin pipeline_windows_origin = Origin::Absent;
+    std::string tp = "auto";
+    Origin tp_origin = Origin::Absent;
     /// --kv-grow (1) / --no-kv-grow (0) (--serve): the live session's K/V in virtual memory, physical memory only for
     /// the cells the requests reach, the expert tier (in --vram-elastic's segments) giving VRAM up for them and taking
     /// it back after a short request; -1: on where the device's virtual memory pages are 2 MiB or more, as
@@ -241,10 +249,13 @@ struct PlainOptions {
     /// discrete GPUs) used as static remote expert tiers; auto-sizes slots to fit free VRAM when
     /// --expert-cache-deviceN is not set for that helper.
     std::string remote_device;
-    /// --split-roles any|helper and --split-skip-if-fits: the second GPU's role in --layer-split auto (a stage of the
-    /// split, a helper expert cache, or none), as Qwen3.8-Flash-Next's (core/split_role.hpp)
+    /// --split-roles any|helper|auto-elastic and --split-skip-if-fits: the second GPU's role in --layer-split auto
     bool split_roles_helper = false;
+    SplitRolesMode split_roles_mode = SplitRolesMode::Any;
+    bool split_roles_explicit = false;
     bool split_skip_if_fits = false;
+    SkipIfFitsMode split_skip_mode = SkipIfFitsMode::Auto;
+    Origin split_skip_origin = Origin::Absent;
     bool pcie_split = true;         ///< split the missed experts between the CPU and PCIe by measured times
     /// --pcie-frac F: that share of the missed experts over PCIe in every window, instead of the measured split and the
     /// decode's first windows' choice (< 0: measured)
@@ -634,6 +645,15 @@ public:
         if (ernie_) return ernie_drafts();
         return loop_ ? loop_drafts() : (tail().has_mtp_ ? tail().n_mtp_ : 0);
     }
+    /// Apply or restore Norm-Layer Weight-Space Sampling (WSS) across all stages/TP ranks (`scale == 0` restores exact
+    /// original bytes; `scale < 0` auto-scales by layer depth). Sets `*changed` if any norm weights changed.
+    bool apply_norm_wss(float scale, uint64_t seed, bool* changed, std::string& err);
+    bool wss_active() const { return root_->wss_mgr_.active(); }
+    bool wss_corrupted() const { return root_->wss_mgr_.corrupted(); }
+    bool wss_matches(float scale, uint64_t seed) const {
+        if (cpu_ != nullptr) return true;
+        return root_->wss_mgr_.matches(scale, seed, spec_.n_layer);
+    }
     /// The resolved rope scaling of the full-attention layers (the file's and the options' meet, load_qwen): the
     /// startup summary reads it.  A GLM-5.3-Flash (nope MLA) keeps the identity (its rotation is none).
     const strata::kernels::RopeScaling& rope_full() const { return tail().rope_full_; }
@@ -650,8 +670,14 @@ public:
         int type = -1;          ///< the GGUF / engine row type (30: bf16, read with fp32 rows)
         int64_t n_in = 0, n_rows = 0;
         const int32_t* vocab_dev = nullptr;   ///< row i's token (null: row i is token i)
+        int64_t full_rows = 0;                ///< total rows in `rows` when `zero_copy` is true
+        bool zero_copy = false;               ///< true: `rows` is the full target head indexed by `vocab_dev`
     };
     HeadView draft_head_view() const;
+    std::shared_ptr<DraftSubset> draft_subset() const { return tail().subset_; }
+    void set_draft_subset_sync(std::function<void(const std::vector<int32_t>&, const int32_t*)> fn) {
+        tail().draft_subset_sync_ = std::move(fn);
+    }
     /// The target's whole yskn head, owned by the model (null for a GGUF head). It outlives an attached drafter.
     const strata::kernels::YsknDev* yskn_draft_head() const;
     /// The target's .rad vocabulary-weighted head, inverse row map, or unrotated i8 head (null for non-.rad models).
@@ -865,6 +891,19 @@ public:
     /// Secondary remote expert tiers (core/remote_experts.hpp), opened on helper GPUs by --remote-device /
     /// --expert-cache-device1..3.
     const std::array<std::unique_ptr<RemoteExperts>, 3>& remote_helpers() const { return helpers_; }
+    bool is_cpu() const noexcept { return cpu_ != nullptr; }
+    int tp_degree() const noexcept { return tp_degree_; }
+    const std::vector<int>& tp_devices() const noexcept { return tp_devices_; }
+    std::vector<int> stage_devices() const;
+    std::vector<int> configured_helper_devices() const;
+    bool helper_lendable() const noexcept;
+    uint64_t helper_held_bytes() const noexcept;
+    uint64_t helper_fixed_bytes() const noexcept;
+    /// Checked HELPER off/on transaction for serve mode (v5 §3.4).
+    /// Returns true when a valid HELPER status reply (`status_out` = "off" | "open" | "no_room") should be emitted;
+    /// returns false with `code_out` = "refused" | "error" | "unknown" when an ERR HELPER line should be emitted.
+    bool helper_command(bool want_on, int64_t& experts_out, int64_t& free_mib_out, int64_t& held_mib_out,
+                        std::string& status_out, std::string& code_out, std::string& err);
 
     /// Dynamic Vision Loan: temporarily borrows tail slots from `cache_` (respecting `image_lend_floor`, supporting
     /// Tier 1 contiguous, Tier 2/3 USM pieces, and set_max_piece) or free VRAM on dense models to run the in-engine
@@ -934,6 +973,8 @@ private:
     int64_t ernie_spec_accepted() const;
     double ernie_spec_ms_check() const;
     double ernie_spec_ms_draft() const;
+    std::vector<int> ernie_helper_devices() const;
+    uint64_t ernie_helper_bytes() const;
 
     static void loop_free(LoopState*);
     std::unique_ptr<LoopState, void (*)(LoopState*)> loop_{nullptr, &loop_free};
@@ -995,12 +1036,31 @@ private:
     std::array<bool, 3> helper_fit_{false, false, false};
     bool helper_is_auto_ = false;
     std::array<std::unique_ptr<RemoteExperts>, 3> helpers_;
+    int configured_helper_count_ = 0;
+    int dedicated_helper_idx_ = -1;
+    bool helper_open_ = false;
+    bool helper_broken_ = false;
+    int helper_slot_cap_ = 0;
+    std::vector<std::pair<int32_t, int32_t>> helper_ranked_;
     bool preflight_helpers(const std::vector<int>& exclude_devs, std::string& err);
     bool open_helpers(std::string& err);
     /// The free slots of each layer take `want`'s (layer, expert) pairs in order, read in parallel; `filled`: how many
     bool fill_tier(const std::vector<std::pair<int64_t, int32_t>>& want, int64_t& filled, std::string& err);
     PlainModel* root_ = this;
     std::vector<std::unique_ptr<PlainModel>> next_;
+    int tp_degree_ = 1;
+    int tp_rank_ = 0;
+    std::shared_ptr<CollectiveGroup> tp_group_;
+    ShardManifest tp_manifest_;
+    ModelSpec tp_full_spec_;
+    std::vector<int> tp_devices_;
+    std::vector<std::unique_ptr<PlainModel>> tp_peers_;
+    uint64_t tp_req_id_ = 1;
+    uint64_t tp_win_seq_ = 0;
+    bool tp_pre_routed_ = false;
+    std::vector<int32_t> tp_route_ids_host_;
+    std::vector<float> tp_route_w_host_;
+    std::vector<PlainModel*> tp_all_ranks();
     bool first() const { return lb_ == 0; }
     bool last() const { return le_ == spec_.n_layer; }
     PlainModel& tail() { return next_.empty() ? *this : *next_.back(); }
@@ -1008,6 +1068,13 @@ private:
     std::vector<PlainModel*> chain();
     /// A later stage: blocks [lb, le) on GPU `dev`, the experts from root's tiers
     bool load_stage(const PlainOptions& opt, PlainModel* root, int64_t lb, int64_t le, int dev, std::string& err);
+    /// A Tensor Parallelism peer rank `rank` (1..degree-1) on GPU `dev` sharing `group` and `manifest` (v2 §4).
+    bool load_tp_rank(const PlainOptions& opt, PlainModel* root, int rank, int degree,
+                      std::shared_ptr<CollectiveGroup> group, const ShardManifest& manifest,
+                      const ModelSpec& full_spec, int dev, std::string& err);
+    bool init_tp_group_and_manifest(std::string& err);
+    void apply_tp_spec_slice();
+    bool tp_stage_forward(const int32_t* tokens, int T, int64_t pos, std::string& err, bool defer);
     /// The split's points from each GPU's free memory (split_auto)
     bool split_auto_points(std::string& err);
     /// The second GPU's role in --layer-split auto (split_auto_points): a stage, a helper expert cache, or none
@@ -1220,6 +1287,16 @@ private:
     /// Qwen3.5 UD files keep alpha and beta in F16, which no product kernel reads).  `widen`: any type but BF16 and F32
     /// widened to F32 (exact; the GDN's alpha_f and beta_f)
     bool upload(const GgufModel& m, const std::string& name, W& w, std::string& err, bool f32 = false, bool widen = false);
+    /// TP sliced GGUF weight upload: `row_ranges` selects O-axis slices (empty => all rows),
+    /// `col_ranges` selects block-aligned I-axis slices per row (empty => all cols).
+    bool upload_tp_sliced(const GgufModel& m, const std::string& name,
+                          const std::vector<ShardRange>& row_ranges,
+                          const std::vector<ShardRange>& col_ranges,
+                          W& w, std::string& err, bool f32 = false, bool widen = false);
+    /// TP sliced 1D/2D F32 vector upload: selects contiguous element groups `ranges` (each multiplied by `inner_stride`).
+    bool upload_f32_tp_sliced(const GgufModel& m, const std::string& name, uint64_t full_elements,
+                              int64_t inner_stride, const std::vector<ShardRange>& ranges,
+                              const float*& out, std::string& err);
     /// The decode layouts of the matrices upload put on the GPU since the last call (native_mmvq_tune), timed over
     /// all of them: the model's weights, read as the decode reads them, rather than a span allocated for the timing.
     bool tune_uploaded(std::string& err);
@@ -1359,8 +1436,15 @@ private:
     /// One block over the window's T rows of x_ (MoE layer `ml` of the tiers, ring `ring` + 1): a segmented window's
     /// graphs go into `segs`.  `tail_only` (record_mtp when T > 1): update K/V for all T rows, then run Q, attention,
     /// O and FFN/MoE for row T - 1 only.
+    enum class TpBlockPhase : uint8_t {
+        Full = 0,
+        AttnOnly = 1,
+        FfnOnly = 2,
+        PostFfnOnly = 3,
+    };
     bool record_block(const Block& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
-                      strata::gpu::Stream cs, std::string& err, bool tail_only = false);
+                      strata::gpu::Stream cs, std::string& err, bool tail_only = false,
+                      TpBlockPhase tp_phase = TpBlockPhase::Full);
     /// The MTP layer over T rows: the embeddings staged in m_emb_, the trunk's rows in mtp_h_; the last row's normed
     /// output into mtp_h_'s first row (the next draft step's input) and its logits.
     bool record_mtp(int T, strata::gpu::Stream cs, std::string& err);
@@ -1978,9 +2062,13 @@ private:
     /// Whether the window rule keeps another draft after the n drafts made (opt_.spec_window).
     bool draft_more(int n) const;
     float* mtp_h_ = nullptr;
-    // the drafts' head over opt_.draft_vocab's subset (null: the whole head); a draft's pick is its index there
+    // the drafts' head over opt_.draft_vocab's subset (null: the whole/zero-copy head); a draft's pick is its index there
     void* dhead_ = nullptr;
-    std::unique_ptr<DraftSubset> subset_;   ///< the token subset dhead_, dvocab_ and n_dvocab_ come from
+    std::shared_ptr<DraftSubset> subset_;   ///< the token subset dhead_, dvocab_ and n_dvocab_ come from
+    std::function<void(const std::vector<int32_t>&, const int32_t*)> draft_subset_sync_;
+    bool has_draft_subset() const {
+        return dhead_ != nullptr || (subset_ != nullptr && subset_->zero_copy() && subset_->size() > 0);
+    }
     std::unique_ptr<DraftShortlist> shortlist_;   ///< dynamic hot-vocabulary shortlist (null: off)
     std::unique_ptr<DraftHeadInt2> int2_;   ///< the drafts' head at 2 bits (null: as it is)
     std::unique_ptr<ForesightSwap> fs_swap_; ///< opt-in XESTRATA_FS_SLOTS VRAM swap slots (root owns)
@@ -2033,6 +2121,18 @@ private:
     std::vector<strata::kernels::KvHostPools> kv_host_;   ///< per attention block: the host copy (empty: not streamed)
     int32_t* kv_stream_table_ = nullptr;      ///< the ring table, block % kv_stream_slots_ (the streamed layers)
     std::vector<bool> attn_stream_;           ///< per attention block: streamed
+    // Pillar 4: DecodeKvBoost — reuse idle permanent prefill scratch (`prompt_dev_`) for an expanded KV decode ring
+    // at deterministic fixed device offsets (zero allocation churn, zero decode graph recapture across turns).
+    std::vector<KvPtrs> boost_kv_;
+    int32_t* boost_stream_table_ = nullptr;
+    int64_t boost_slots_ = 0;
+    int64_t boost_cells_ = 0;
+    bool decode_boost_active_ = false;
+    void init_decode_kv_boost();
+    void suspend_decode_kv_boost() { decode_boost_active_ = false; }
+    void activate_decode_kv_boost(int64_t upto_pos);
+    int64_t active_kv_stream_slots() const { return decode_boost_active_ && boost_slots_ > 0 ? boost_slots_ : kv_stream_slots_; }
+    int64_t active_kv_resident_cells() const { return decode_boost_active_ && boost_cells_ > 0 ? boost_cells_ : kv_resident_cells_; }
     bool kv_streamed(size_t a) const { return kv_stream_slots_ > 0 && a < attn_stream_.size() && attn_stream_[a]; }
     bool any_qsa_kv_streamed() const {
         if (kv_stream_slots_ <= 0) return false;
@@ -2051,7 +2151,7 @@ private:
     /// allocate attention block a's host copy (the identity layout, the whole context); false on a failed allocation
     bool alloc_kv_host(size_t a, std::string& err);
     const int32_t* table_of(size_t a) const {
-        if (kv_streamed(a)) return kv_stream_table_;
+        if (kv_streamed(a)) return decode_boost_active_ && boost_stream_table_ != nullptr ? boost_stream_table_ : kv_stream_table_;
         return swa_table_ != nullptr && a < attn_swa_.size() && attn_swa_[a] ? swa_table_ : page_table_;
     }
     bool ringed(size_t a) const { return ring_pages_ > 0 && a < attn_swa_.size() && attn_swa_[a]; }
@@ -2182,6 +2282,9 @@ private:
     ShortPrefillMeta* h_short_meta_ = nullptr;
     uint64_t kv_layout_epoch_ = 0;
     uint64_t page_table_epoch_ = 0;
+    bool prepare_auto_topology(bool supports_split, bool supports_helper, std::string& err);
+    NormWssManager wss_mgr_;
+    void register_wss_norms();
 };
 
 }  // namespace strata::core

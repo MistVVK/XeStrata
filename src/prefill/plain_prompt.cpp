@@ -16,6 +16,7 @@
 #include "strata/core/plain_model.hpp"
 #include "strata/core/vision_loan.hpp"
 #include "strata/core/peer_link.hpp"
+#include "strata/core/stage_handoff.hpp"
 #include "kv_stage_prefetch.hpp"
 #include "strata/core/probe_cache.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -210,6 +211,11 @@ PlainModel::PromptGemm& PlainModel::prompt_gemm() {
 
 bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
     if (!settle_swaps(true, err)) return false;   // the tier's copies may still be writing the slots lent below
+    if (complement_ != nullptr && !complement_->sync_and_clear_cold_backups()) {
+        err = "plain prompt: cold backup background DMA failed to synchronize";
+        return false;
+    }
+    suspend_decode_kv_boost();
     if (dense_) {   // no tier: the buffers of its own (open_dense), in even chunks of up to their length
         if (borrow_first_ >= 0 || prompt_dev_.at.empty() || prompt_dev_T_ < 1) {
             err = "plain prompt: no buffers for the prompt's chunks";
@@ -289,6 +295,7 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
 }
 
 bool PlainModel::prompt_return(std::string& err) {
+    if (cs_ != nullptr) k::prompt_attn_trim_scratch(cs_);
     const int64_t LS = (int64_t) moe_local_.size(), n = cache_.slots();
     if (dense_) borrow_first_ = -1;   // its own buffers: nothing to give back
     if (borrow_first_ < 0 || LS <= 0) return true;   // a borrow needs slots, and slots need MoE layers
@@ -549,6 +556,7 @@ bool PlainModel::prompt_warm(std::string& err) {
     if (suzume_) return suzume_prompt_warm(err);
     if (loop_) return loop_prompt_warm(err);
     if (cpu_ != nullptr) return true;   // the CPU's products need no warming
+    if (tp_degree_ > 1) return true;    // TP prefill runs lockstep through forward_run / tp_stage_forward
     for (auto& st : next_) {   // every GPU's products
         const OnDevice on(st->dev_);
         if (!st->prompt_warm(err)) return false;
@@ -579,6 +587,7 @@ bool PlainModel::prompt_warm(std::string& err) {
     }
     std::string err2;
     if (!prompt_return(err2) && ok) { err = err2; return false; }
+    if (ok) activate_decode_kv_boost(0);
     return ok;
 }
 
@@ -1846,6 +1855,29 @@ bool PlainModel::prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* 
     if (suzume_) return suzume_prompt(tokens, n, pos, out, logits, err);
     if (loop_) return loop_prompt(tokens, n, pos, out, logits, err);
     if (cpu_ != nullptr) return cpu_run(tokens, n, pos, 1, out, logits, err);
+    if (tp_degree_ > 1) {
+        if (n <= 0) {
+            err = "plain model: no tokens to read";
+            return false;
+        }
+        std::vector<int32_t> last_out(static_cast<size_t>(opt_.max_t), 0);
+        std::vector<float> last_logits(
+            logits != nullptr ? static_cast<size_t>(opt_.max_t) * static_cast<size_t>(n_vocab_) : 0u);
+        if (!forward_run(tokens, n, pos, last_out.data(), logits != nullptr ? last_logits.data() : nullptr, err,
+                         [this, n](int64_t read) {
+                             if (prompt_progress_) prompt_progress_(read, n);
+                         })) {
+            return false;
+        }
+        const int last_T = static_cast<int>((n - 1) % opt_.max_t) + 1;
+        if (out != nullptr) *out = last_out[static_cast<size_t>(last_T - 1)];
+        if (logits != nullptr) {
+            std::memcpy(logits, last_logits.data() + static_cast<size_t>(last_T - 1) * static_cast<size_t>(n_vocab_),
+                        static_cast<size_t>(n_vocab_) * sizeof(float));
+        }
+        seed_draft_shortlist(tokens, n);
+        return true;
+    }
     // upstream 711a7e937: the stall report asks this stream (the one the prompt's waits block on) whether its work is done
     const strata::core::WatchedStream watched("the prompt path's compute stream", cs_, strata::core::current_device());
     const bool ok = next_.empty() ? prompt_one(tokens, n, pos, out, logits, err)
@@ -1934,20 +1966,39 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
         }
         longest = std::max(longest, c[i]->pb_.T);
     }
+    // Validate XESTRATA_HANDOFF_PIPE contract (v2 §3.1, §3.2, m02) and checked byte sizes before allocating planes.
+    strata::core::HandoffPipePlan pipe_plan;
+    if (!strata::core::resolve_handoff_pipe(longest, strata::env_get("HANDOFF_PIPE"), pipe_plan, err,
+                                            /*auto_allow_pipe=*/true)) {
+        give_back(c.size());
+        return false;
+    }
     // XESTRATA_TP2_PEER: each stage's rows on in host memory pinned on its GPU and the next one's, the next stage
     // reading them in place: no host copy between the stages (two with --pipeline-windows), and both copies DMA.
     // A stage whose pair refuses it hands on through its own pinned memory, said once
     for (size_t i = 0; i + 1 < c.size(); ++i) {
         PlainModel* st = c[i];
-        const size_t need = (size_t) (longest * st->hand_w_) * 4;
-        bool peer = strata::core::tp2_peer_on() && c[i + 1]->dev_ != st->dev_;
+        if (st->hand_w_ <= 0 || st->hand_w_ != c[i + 1]->hand_w_) {
+            give_back(c.size());
+            err = "plain prompt: mismatched stage handoff width across layer split";
+            return false;
+        }
+        size_t elems = 0, need = 0;
+        if (!strata::core::checked_mul_size((size_t) longest, (size_t) st->hand_w_, elems) ||
+            !strata::core::checked_mul_size(elems, sizeof(float), need)) {
+            give_back(c.size());
+            err = "plain prompt: handoff buffer size overflow";
+            return false;
+        }
+        bool peer = strata::core::shared_pinned_on() && c[i + 1]->dev_ != st->dev_;
         for (int b = 0; peer && b < 2; ++b) {
             if (st->hand_peer_[b].bytes() >= need) continue;
             std::string why;
             peer = st->hand_peer_[b].alloc(need, {st->dev_, c[i + 1]->dev_}, why);
             if (!peer) {
-                st->hand_peer_[0].release();
-                st->hand_peer_[1].release();
+                std::string rel_err;
+                (void) st->hand_peer_[0].release_checked(rel_err);
+                (void) st->hand_peer_[1].release_checked(rel_err);
                 static bool said = false;
                 if (!said)
                     std::fprintf(stderr, "xestrata plain: the layer split's rows through each GPU's own pinned memory: %s\n",
@@ -1963,7 +2014,9 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
         return s + 1 < c.size() && c[s + 1]->hand_in_peer_ ? st->hand_peer_[j % 2].data() : st->hand_host_;
     };
     bool ok = true;
-    if (opt_.pipeline_windows == 0) {
+    const bool use_tick_pipe =
+        (opt_.pipeline_windows > 0) || (pipe_plan.pieces >= 2 && c.size() >= 2 && n > longest);
+    if (!use_tick_pipe) {
         for (int64_t c0 = 0, j = 0; ok && c0 < n; c0 += longest, ++j) {
             const float* hand = nullptr;
             for (size_t s = 0; s < c.size(); ++s) {
@@ -1976,13 +2029,13 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
             if (ok && prompt_progress_) prompt_progress_(std::min(n, c0 + longest), n);
         }
     } else {
-        // the chunks pipelined over the stages (--pipeline-windows, as Qwen3.8-Flash-Next's prefill chain): stage s
-        // reads chunk j while stage s + 1 reads chunk j - 1, a thread each.  Each stage reads its chunks in order, the
-        // same rows as the serial loop, so the same state; a chunk's rows handed on are copied out between the ticks
+        // Pipelined chunks across stages: stage s reads chunk j while stage s + 1 reads chunk j - 1 on distinct
+        // edge-owned parity buffers (hand_peer_[j % 2] or per-edge hands[s][j]), joined at each tick barrier so
+        // no stage overwrites an input still read downstream (v2 §3.2, B05).
         std::vector<int64_t> starts;
         for (int64_t c0 = 0; c0 < n; c0 += longest) starts.push_back(c0);
         const size_t J = starts.size(), S = c.size();
-        std::vector<std::vector<float>> hands(J);
+        std::vector<std::vector<float>> hands(S * J);
         std::vector<std::string> errs(S);
         std::vector<char> failed(S, 0);
         auto run = [&](size_t s, size_t j) {
@@ -1991,14 +2044,14 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
             st->hand_out_ = hand_of(s, j);
             const float* hand = s == 0 ? nullptr
                                 : st->hand_in_peer_ ? c[s - 1]->hand_peer_[j % 2].data()
-                                                    : hands[j].data();
+                                                    : hands[(s - 1) * J + j].data();
             if (!st->prompt_chunks(tokens, n, pos, out, logits, errs[s], starts[j], starts[j] + longest, hand)) {
                 failed[s] = 1;
                 return;
             }
             if (s + 1 < S && !c[s + 1]->hand_in_peer_) {
                 const int64_t rows = std::min(n, starts[j] + longest) - starts[j];
-                hands[j].assign(st->hand_host_, st->hand_host_ + (size_t) rows * (size_t) st->hand_w_);
+                hands[s * J + j].assign(st->hand_host_, st->hand_host_ + (size_t) rows * (size_t) st->hand_w_);
             }
         };
         for (size_t tick = 0; ok && tick < J + S - 1; ++tick) {
@@ -2016,10 +2069,16 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
                     err = errs[s];
                     ok = false;
                 }
-            if (ok && tick >= S - 1) {
-                const size_t j = tick - (S - 1);
-                std::vector<float>().swap(hands[j]);
-                if (prompt_progress_) prompt_progress_(std::min(n, starts[j] + longest), n);
+            if (ok) {
+                for (size_t s = 1; s < S; ++s) {
+                    if (tick >= s && tick - s < J) {
+                        std::vector<float>().swap(hands[(s - 1) * J + (tick - s)]);
+                    }
+                }
+                if (tick >= S - 1) {
+                    const size_t j = tick - (S - 1);
+                    if (prompt_progress_) prompt_progress_(std::min(n, starts[j] + longest), n);
+                }
             }
         }
     }
@@ -2029,6 +2088,7 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
         st->hand_in_peer_ = false;
         const OnDevice on(st->dev_);
         if (!st->prompt_return(err2) && ok) { err = err2; ok = false; }
+        if (ok) st->activate_decode_kv_boost(pos + n);
     }
     if (!ok) return false;
     for (PlainModel* st : c) {   // each tier's counts from the prompt, its free slots filled (prompt_one)
@@ -2079,6 +2139,7 @@ bool PlainModel::prompt_one(const int32_t* tokens, int64_t n, int64_t pos, int32
     tc = std::chrono::steady_clock::now();
     std::string err2;
     if (!prompt_return(err2) && ok) { err = err2; return false; }
+    if (ok) activate_decode_kv_boost(pos + n);
     if (profile)
         std::fprintf(stderr, "xestrata plain: the chunks %.1f ms, giving the tier its slots back %.1f ms\n", chunks_ms, since(tc));
     const auto t0 = std::chrono::steady_clock::now();

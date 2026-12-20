@@ -51,6 +51,7 @@
 #include "strata/core/link_probe.hpp"
 #include "strata/core/split_predict.hpp"
 #include "strata/core/split_role.hpp"
+#include "strata/core/topology_probe.hpp"
 #include "strata/core/twindex_capture.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/core/expert_tier.hpp"
@@ -466,6 +467,22 @@ PlainModel::~PlainModel() {
         return;
     }
     next_.clear();   // the later stages read the root's experts and pool
+    if (tp_degree_ > 1 && tp_rank_ == 0) {
+        if (cs_ != nullptr) (void) strata::gpu::stream_sync(cs_);
+        for (auto& peer : tp_peers_) {
+            if (peer && peer->cs_ != nullptr) {
+                const OnDevice on_p(peer->dev_);
+                (void) strata::gpu::stream_sync(peer->cs_);
+            }
+        }
+        if (tp_group_) {
+            tp_group_->close();
+            tp_group_.reset();
+        }
+        tp_peers_.clear();
+    } else {
+        tp_group_.reset();
+    }
     const OnDevice on(dev_);
     if (vision_temp_buf_ != nullptr) {
         strata::gpu::free(vision_temp_buf_);
@@ -1420,7 +1437,7 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
         return false;
     }
     // Keep token_embd.weight resident when tied with the output head: emb_ reads it from the mapping on CPU.
-    if (name != "token_embd.weight") strata::core::release_mapped_pages(raw_src, (size_t) raw_bytes);
+    if (name != "token_embd.weight" && tp_degree_ <= 1) strata::core::release_mapped_pages(raw_src, (size_t) raw_bytes);
     if (w.type == kQ6K && k::native_q6_k_rows_ok(w.n_in)) {   // the same results, each row's loads aligned
         k::native_q6_k_to_rows(d, w.n_in, w.n_out, cs_);
         w.type = k::kNativeQ6KRows;
@@ -1432,6 +1449,249 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
     weight_at_.push_back(d);
     weight_bytes_.push_back(bytes);
     if (k::native_mmvq_supported(w.type)) tune_wait_.push_back(&w);
+    return true;
+}
+
+namespace {
+
+struct TpGgufBlockGeom {
+    int blck = 0;
+    size_t bpb = 0;
+    QuantFormat qfmt = QuantFormat::Unknown;
+};
+
+TpGgufBlockGeom tp_gguf_geom(int type) noexcept {
+    switch (type) {
+        case 0: return {1, 4, QuantFormat::Fp32};
+        case 1: return {1, 2, QuantFormat::Fp16};
+        case 30: return {1, 2, QuantFormat::Bf16};
+        case 2: return {32, 18, QuantFormat::Q8_0};
+        case 6: return {32, 22, QuantFormat::Q8_0};
+        case 7: return {32, 24, QuantFormat::Q8_0};
+        case 8: return {32, 34, QuantFormat::Q8_0};
+        case 20: return {32, 18, QuantFormat::Q8_0};
+        case 39: return {32, 17, QuantFormat::Q8_0};
+        case 40: return {64, 36, QuantFormat::Q2_0};
+        case 42: return {64, 18, QuantFormat::Q2_0};
+        case 10: return {256, 84, QuantFormat::Q4_K};
+        case 11: return {256, 110, QuantFormat::Q4_K};
+        case 12: return {256, 144, QuantFormat::Q4_K};
+        case 13: return {256, 176, QuantFormat::Q4_K};
+        case 14: return {256, 210, QuantFormat::Q4_K};
+        case 15: return {256, 292, QuantFormat::Q8_K};
+        case 16: return {256, 66, QuantFormat::Q4_K};
+        case 17: return {256, 74, QuantFormat::Q4_K};
+        case 18: return {256, 98, QuantFormat::Iq3Xxs};
+        case 19: return {256, 50, QuantFormat::Q4_K};
+        case 21: return {256, 110, QuantFormat::Iq3S};
+        case 22: return {256, 82, QuantFormat::Q4_K};
+        case 23: return {256, 136, QuantFormat::Q4_K};
+        case 29: return {256, 56, QuantFormat::Q4_K};
+        default: return {};
+    }
+}
+
+std::vector<ShardRange> coalesce_head_ranges(const std::vector<int64_t>& heads, int64_t stride, int64_t base_offset = 0) {
+    std::vector<ShardRange> out;
+    for (int64_t h : heads) {
+        const int64_t b = base_offset + h * stride;
+        if (!out.empty() && out.back().begin + out.back().len == b) {
+            out.back().len += stride;
+        } else {
+            out.push_back({b, stride});
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+bool PlainModel::upload_tp_sliced(const GgufModel& m, const std::string& name,
+                                  const std::vector<ShardRange>& row_ranges,
+                                  const std::vector<ShardRange>& col_ranges,
+                                  W& w, std::string& err, bool f32, bool widen) {
+    if (tp_degree_ <= 1) return upload(m, name, w, err, f32, widen);
+    size_t at = 0;
+    const TensorInfo* t = m.find(name, &at);
+    if (t == nullptr || t->shape.size() < 2 || !m.in_bounds(*t, at)) {
+        err = "plain model TP: " + name + " is missing, not a matrix, or truncated";
+        return false;
+    }
+    const TpGgufBlockGeom gm = tp_gguf_geom((int) t->type);
+    if (gm.blck <= 0 || gm.bpb == 0) {
+        err = "plain model TP: unsupported GGUF tensor type for " + name + " (" + t->type_name() + ")";
+        return false;
+    }
+    const int64_t full_in = (int64_t) t->shape[0];
+    int64_t full_out = 1;
+    for (size_t i = 1; i < t->shape.size(); ++i) full_out *= (int64_t) t->shape[i];
+    if (full_in <= 0 || full_out <= 0 || (full_in % gm.blck) != 0) {
+        err = "plain model TP: invalid matrix shape for " + name;
+        return false;
+    }
+    std::vector<ShardRange> rr = row_ranges.empty() ? std::vector<ShardRange>{{0, full_out}} : row_ranges;
+    std::vector<ShardRange> cr = col_ranges.empty() ? std::vector<ShardRange>{{0, full_in}} : col_ranges;
+    int64_t new_out = 0, new_in = 0;
+    for (const ShardRange& rg : rr) {
+        if (rg.begin < 0 || rg.len <= 0 || rg.begin > full_out - rg.len) {
+            err = "plain model TP: O-slice out of bounds for " + name;
+            return false;
+        }
+        new_out += rg.len;
+    }
+    for (const ShardRange& rg : cr) {
+        if (rg.begin < 0 || rg.len <= 0 || rg.begin > full_in - rg.len ||
+            (rg.begin % gm.blck) != 0 || (rg.len % gm.blck) != 0) {
+            err = "plain model TP: I-slice out of bounds or unaligned for " + name;
+            return false;
+        }
+        new_in += rg.len;
+    }
+
+    const size_t full_row_bytes = static_cast<size_t>(full_in / gm.blck) * gm.bpb;
+    const size_t new_row_bytes = static_cast<size_t>(new_in / gm.blck) * gm.bpb;
+    const auto* raw_bytes_ptr = static_cast<const uint8_t*>(m.shard(at).tensor_data(*t));
+    std::vector<uint8_t> packed(static_cast<size_t>(new_out) * new_row_bytes);
+    uint8_t* dst_p = packed.data();
+    for (const ShardRange& rg : rr) {
+        for (int64_t r = rg.begin; r < rg.begin + rg.len; ++r) {
+            const uint8_t* src_row = raw_bytes_ptr + static_cast<size_t>(r) * full_row_bytes;
+            for (const ShardRange& cg : cr) {
+                const size_t off_b = static_cast<size_t>(cg.begin / gm.blck) * gm.bpb;
+                const size_t len_b = static_cast<size_t>(cg.len / gm.blck) * gm.bpb;
+                std::memcpy(dst_p, src_row + off_b, len_b);
+                dst_p += len_b;
+            }
+        }
+    }
+
+    w = W{};
+    w.type = (int) t->type;
+    w.n_in = (int) new_in;
+    w.n_out = (int) new_out;
+    if (hdmd_block_ > 0 && hdmd_weights_.count(name) != 0) {
+        if (w.n_in % hdmd_block_ != 0) {
+            err = "plain model TP: prism.hadamard block size does not divide sliced width of " + name;
+            return false;
+        }
+        w.hdmd_block = hdmd_block_;
+        if (!hdmd_host_signs_.empty()) {
+            const auto it = hdmd_host_signs_.find((int) full_in);
+            if (it == hdmd_host_signs_.end()) {
+                err = "plain model TP: missing prism.hadamard signs for " + name;
+                return false;
+            }
+            if (col_ranges.empty()) {
+                w.hdmd_signs = hdmd_dev_signs_.at((int) full_in);
+            } else {
+                std::vector<float> sliced_signs;
+                sliced_signs.reserve((size_t) new_in);
+                for (const ShardRange& cg : cr) {
+                    sliced_signs.insert(sliced_signs.end(), it->second.begin() + cg.begin,
+                                        it->second.begin() + cg.begin + cg.len);
+                }
+                void* ds = nullptr;
+                if (!strata::gpu::alloc_device(&ds, sliced_signs.size() * sizeof(float)) ||
+                    !strata::gpu::copy(ds, sliced_signs.data(), sliced_signs.size() * sizeof(float))) {
+                    err = "plain model TP: failed to upload sliced hadamard signs for " + name;
+                    return false;
+                }
+                allocs_.push_back(ds);
+                w.hdmd_signs = static_cast<const float*>(ds);
+            }
+        }
+        if (hdmd_gdn_v_grouped_ && name.find(".ssm_out.") != std::string::npos) {
+            w.hdmd_gdn_v_perm = (spec_.ssm_dt_rank / spec_.ssm_n_group) > 1;
+        }
+    }
+
+    const void* src = packed.data();
+    uint64_t bytes = packed.size();
+    std::vector<float> wide;
+    if (w.type == kF16 || (widen && w.type != kBF16 && w.type != kF32)) {
+        f32 = true;
+        wide.resize(static_cast<size_t>(w.n_in) * static_cast<size_t>(w.n_out));
+        if (!k::cpu::native_row_to_float(w.type, src, wide.data(), (int64_t) wide.size())) {
+            err = "plain model TP: widening " + name + " from " + t->type_name() + " failed";
+            return false;
+        }
+        src = wide.data();
+        bytes = (uint64_t) wide.size() * 4;
+        w.type = kF32;
+    }
+    if (!k::native_mmvq_supported(w.type) && !((w.type == kBF16 || (f32 && w.type == kF32)) && w.n_in % 2 == 0)) {
+        err = "plain model TP: " + name + " is " + t->type_name() + ", unsupported by native kernels";
+        return false;
+    }
+    void* d = nullptr;
+    if (!strata::gpu::alloc_device(&d, bytes)) {
+        err = "plain model TP: no VRAM for " + name;
+        return false;
+    }
+    allocs_.push_back(d);
+    if (!strata::gpu::copy(d, src, bytes)) {
+        err = "plain model TP: uploading " + name + " failed";
+        return false;
+    }
+    if (w.type == kQ6K && k::native_q6_k_rows_ok(w.n_in)) {
+        k::native_q6_k_to_rows(d, w.n_in, w.n_out, cs_);
+        w.type = k::kNativeQ6KRows;
+    } else if (w.type == kQ80 && k::native_q8_0_rows_ok(w.n_in)) {
+        k::native_q8_0_to_rows(d, w.n_in, w.n_out, cs_);
+        w.type = k::kNativeQ8Rows;
+    }
+    w.data = d;
+    weight_at_.push_back(d);
+    weight_bytes_.push_back(bytes);
+    if (k::native_mmvq_supported(w.type)) tune_wait_.push_back(&w);
+    return true;
+}
+
+bool PlainModel::upload_f32_tp_sliced(const GgufModel& m, const std::string& name, uint64_t full_elements,
+                                      int64_t inner_stride, const std::vector<ShardRange>& ranges,
+                                      const float*& out, std::string& err) {
+    if (tp_degree_ <= 1) return upload_f32(m, name, full_elements, out, err);
+    size_t at = 0;
+    const TensorInfo* t = m.find(name, &at);
+    if (t == nullptr || (t->type != kF32 && t->type != kBF16) || t->elements() != full_elements || !m.in_bounds(*t, at)) {
+        err = "plain model TP: " + name + " is missing, wrong type, or unexpected size";
+        return false;
+    }
+    const void* raw_src = m.shard(at).tensor_data(*t);
+    std::vector<float> full_vec;
+    const float* full_f32 = nullptr;
+    if (t->type == kBF16) {
+        full_vec.resize(full_elements);
+        const auto* h = static_cast<const uint16_t*>(raw_src);
+        for (uint64_t i = 0; i < full_elements; ++i) {
+            const uint32_t u = (uint32_t) h[i] << 16;
+            std::memcpy(&full_vec[i], &u, 4);
+        }
+        full_f32 = full_vec.data();
+    } else {
+        full_f32 = static_cast<const float*>(raw_src);
+    }
+    std::vector<float> sliced;
+    for (const ShardRange& rg : ranges) {
+        const uint64_t off = static_cast<uint64_t>(rg.begin) * static_cast<uint64_t>(inner_stride);
+        const uint64_t cnt = static_cast<uint64_t>(rg.len) * static_cast<uint64_t>(inner_stride);
+        if (rg.begin < 0 || rg.len <= 0 || off > full_elements || cnt > full_elements - off) {
+            err = "plain model TP: F32 slice out of bounds for " + name;
+            return false;
+        }
+        sliced.insert(sliced.end(), full_f32 + off, full_f32 + off + cnt);
+    }
+    void* d = nullptr;
+    if (!strata::gpu::alloc_device(&d, sliced.size() * sizeof(float))) {
+        err = "plain model TP: no VRAM for " + name;
+        return false;
+    }
+    allocs_.push_back(d);
+    if (!strata::gpu::copy(d, sliced.data(), sliced.size() * sizeof(float))) {
+        err = "plain model TP: uploading " + name + " failed";
+        return false;
+    }
+    out = static_cast<const float*>(d);
     return true;
 }
 
@@ -1759,6 +2019,93 @@ bool PlainModel::load_block(const GgufModel& m, int64_t l, Block& b, std::string
             !upload_f32(m, p + "post_ffw_norm", N, b.ffn_post, err))
             return false;
     }
+    if (tp_degree_ > 1) {
+        // Tensor Parallelism rank-local weight loading using pre-validated ShardManifest (v2 §4.2–§4.4).
+        if (b.recurrent) {
+            const GdnTpMap& gm = tp_manifest_.gdn;
+            const int64_t S = gm.S;
+            const auto& kh = gm.global_k_heads[(size_t) tp_rank_];
+            const auto& vh = gm.global_v_heads[(size_t) tp_rank_];
+            std::vector<ShardRange> qkv_ranges;
+            for (const auto& rg : coalesce_head_ranges(kh, S, 0)) qkv_ranges.push_back(rg);
+            for (const auto& rg : coalesce_head_ranges(kh, S, gm.h_k * S)) qkv_ranges.push_back(rg);
+            for (const auto& rg : coalesce_head_ranges(vh, S, 2 * gm.h_k * S)) qkv_ranges.push_back(rg);
+            const std::vector<ShardRange> z_ranges = coalesce_head_ranges(vh, S, 0);
+            const std::vector<ShardRange> vhead_ranges = coalesce_head_ranges(vh, 1, 0);
+            const uint64_t full_C = (uint64_t) (2 * gm.h_k * S + gm.h_v * S);
+            const uint64_t local_C = (uint64_t) (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner);
+            if (!upload_tp_sliced(m, p + "attn_qkv.weight", qkv_ranges, {}, b.qkv, err) ||
+                !upload_tp_sliced(m, p + "attn_gate.weight", z_ranges, {}, b.z, err) ||
+                !upload_tp_sliced(m, p + "ssm_alpha.weight", vhead_ranges, {}, b.alpha, err, true) ||
+                !upload_tp_sliced(m, p + "ssm_beta.weight", vhead_ranges, {}, b.beta, err, true) ||
+                (b.alpha.type != kBF16 && b.alpha.type != kF32 &&
+                 (!upload_tp_sliced(m, p + "ssm_alpha.weight", vhead_ranges, {}, b.alpha_f, err, true, true) ||
+                  !upload_tp_sliced(m, p + "ssm_beta.weight", vhead_ranges, {}, b.beta_f, err, true, true))) ||
+                !upload_tp_sliced(m, p + "ssm_out.weight", {}, z_ranges, b.ssm_out, err) ||
+                !upload_f32_tp_sliced(m, p + "ssm_conv1d.weight", full_C * (uint64_t) s.ssm_d_conv,
+                                      s.ssm_d_conv, qkv_ranges, b.conv, err) ||
+                !upload_f32_tp_sliced(m, p + "ssm_dt.bias", (uint64_t) gm.h_v, 1, vhead_ranges, b.dt, err) ||
+                !upload_f32_tp_sliced(m, p + "ssm_a", (uint64_t) gm.h_v, 1, vhead_ranges, b.a, err) ||
+                !upload_f32(m, p + "ssm_norm.weight", (uint64_t) s.ssm_d_state, b.ssm_norm, err))
+                return false;
+            if ((uint64_t) b.qkv.n_out != local_C || b.z.n_out != s.ssm_d_inner || b.alpha.n_out != s.ssm_dt_rank ||
+                b.beta.n_out != s.ssm_dt_rank || b.ssm_out.n_in != s.ssm_d_inner) {
+                err = "plain model TP: block " + std::to_string(l) + " GDN sliced shape mismatch";
+                return false;
+            }
+        } else {
+            const AttnTpMap& am = tp_manifest_.attn;
+            const int64_t hd = s.key_length;
+            const int64_t nkv = s.n_head_kv[(size_t) l];
+            const int64_t q_mul = has_gate_ ? 2 : 1;
+            const ShardRange qr = {am.q_heads[(size_t) tp_rank_].begin * q_mul * hd,
+                                   am.q_heads[(size_t) tp_rank_].len * q_mul * hd};
+            const ShardRange kvr = {am.kv_heads[(size_t) tp_rank_].begin * hd,
+                                    am.kv_heads[(size_t) tp_rank_].len * hd};
+            const ShardRange wor = am.wo_i_slices[(size_t) tp_rank_];
+            if (!upload_tp_sliced(m, p + "attn_q.weight", {qr}, {}, b.q, err) ||
+                !upload_tp_sliced(m, p + "attn_k.weight", {kvr}, {}, b.k, err) ||
+                !upload_tp_sliced(m, p + "attn_v.weight", {kvr}, {}, b.v, err) ||
+                !upload_tp_sliced(m, p + "attn_output.weight", {}, {wor}, b.o, err) ||
+                !upload_f32(m, p + "attn_q_norm.weight", (uint64_t) hd, b.q_norm, err) ||
+                !upload_f32(m, p + "attn_k_norm.weight", (uint64_t) hd, b.k_norm, err))
+                return false;
+            if (b.q.n_out != q_mul * s.n_head * hd || b.k.n_out != nkv * hd || b.v.n_out != nkv * hd ||
+                b.o.n_in != s.n_head * hd || nkv <= 0 || s.n_head % nkv != 0 || (nkv_ != 0 && nkv != nkv_)) {
+                err = "plain model TP: block " + std::to_string(l) + " attention sliced shape mismatch";
+                return false;
+            }
+            nkv_ = nkv;
+        }
+        if (dense_) {
+            const ShardRange fr = tp_manifest_.ffn_slices[(size_t) tp_rank_];
+            if (!upload_tp_sliced(m, p + "ffn_gate.weight", {fr}, {}, b.sh_gate, err) ||
+                !upload_tp_sliced(m, p + "ffn_up.weight", {fr}, {}, b.sh_up, err) ||
+                !upload_tp_sliced(m, p + "ffn_down.weight", {}, {fr}, b.sh_down, err))
+                return false;
+            if (b.sh_gate.n_in != s.n_embd || b.sh_gate.n_out != s.n_ff || b.sh_up.n_in != s.n_embd ||
+                b.sh_up.n_out != s.n_ff || b.sh_down.n_in != s.n_ff || b.sh_down.n_out != s.n_embd) {
+                err = "plain model TP: block " + std::to_string(l) + " dense FFN sliced shape mismatch";
+                return false;
+            }
+            return true;
+        }
+        if (tp_rank_ == 0) {
+            if (!upload_f32(m, p + "ffn_gate_inp.weight", N * E, b.router, err)) return false;
+        }
+        if (!has_shared_) return true;
+        const ShardRange sfr = tp_manifest_.ffn_slices[(size_t) tp_rank_];
+        if (!upload_f32(m, p + "ffn_gate_inp_shexp.weight", N, b.sh_gate_inp, err) ||
+            !upload_tp_sliced(m, p + "ffn_gate_shexp.weight", {sfr}, {}, b.sh_gate, err) ||
+            !upload_tp_sliced(m, p + "ffn_up_shexp.weight", {sfr}, {}, b.sh_up, err) ||
+            !upload_tp_sliced(m, p + "ffn_down_shexp.weight", {}, {sfr}, b.sh_down, err))
+            return false;
+        if (b.sh_gate.type != b.sh_up.type || b.sh_gate.n_out != s.n_ff_shexp || b.sh_down.n_in != s.n_ff_shexp) {
+            err = "plain model TP: block " + std::to_string(l) + " shared expert sliced shape mismatch";
+            return false;
+        }
+        return true;
+    }
     if (b.recurrent) {
         const uint64_t C = (uint64_t) (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner);
         if (loop) {
@@ -1914,6 +2261,300 @@ std::vector<PlainModel*> PlainModel::chain() {
     return c;
 }
 
+std::vector<PlainModel*> PlainModel::tp_all_ranks() {
+    std::vector<PlainModel*> out{this};
+    for (auto& p : tp_peers_) out.push_back(p.get());
+    return out;
+}
+
+void PlainModel::apply_tp_spec_slice() {
+    if (tp_degree_ <= 1) return;
+    tp_full_spec_ = spec_;
+    if (tp_manifest_.has_attn) {
+        spec_.n_head = tp_manifest_.attn.q_heads[(size_t) tp_rank_].len;
+        const int64_t kv_local = tp_manifest_.attn.kv_heads[(size_t) tp_rank_].len;
+        for (int64_t& nkv : spec_.n_head_kv) {
+            if (nkv > 0) nkv = kv_local;
+        }
+    }
+    if (tp_manifest_.has_gdn) {
+        spec_.ssm_n_group = tp_manifest_.gdn.h_k_r;
+        spec_.ssm_dt_rank = tp_manifest_.gdn.h_v_r;
+        spec_.ssm_d_inner = tp_manifest_.gdn.h_v_r * tp_manifest_.gdn.S;
+    }
+    if (tp_manifest_.has_dense_ffn) {
+        const int64_t ff_local = tp_manifest_.ffn_slices[(size_t) tp_rank_].len;
+        if (spec_.dense()) spec_.n_ff = ff_local;
+        else spec_.n_ff_shexp = ff_local;
+    }
+}
+
+bool PlainModel::init_tp_group_and_manifest(std::string& err) {
+    tp_degree_ = 1;
+    tp_rank_ = 0;
+    tp_devices_.clear();
+    tp_group_.reset();
+    tp_peers_.clear();
+
+    const bool explicit_tp = (opt_.tp == "2" || opt_.tp == "4");
+    if (opt_.tp == "off" || layer_split_off_env()) return true;
+    if (!explicit_tp && opt_.tp != "auto") {
+        err = "plain model: unsupported --tp value '" + opt_.tp + "' (expected auto, off, 2, or 4)";
+        return false;
+    }
+
+    auto reject_or_fallback = [&](const std::string& reason) -> bool {
+        if (explicit_tp) {
+            err = "plain model: --tp " + opt_.tp + " unavailable: " + reason;
+            return false;
+        }
+        return true;
+    };
+
+    const bool arch_ok = (spec_.arch == ModelArch::Qwen35 || spec_.arch == ModelArch::Qwen35Moe ||
+                          spec_.arch == ModelArch::Qwen3 || spec_.arch == ModelArch::Qwen3Moe);
+    if (!arch_ok || model_ == nullptr || yskn_ != nullptr || rad_ != nullptr || st_dir_ != nullptr ||
+        loop_ad_.active) {
+        return reject_or_fallback("architecture or container format is not TP-supported");
+    }
+    if (opt_.cpu || opt_.encoder || opt_.stream_blocks || opt_.dry || opt_.batch_slots > 0 ||
+        !opt_.qsa_indexer.empty() || (opt_.gpu_layers >= 0 && opt_.gpu_layers < spec_.n_layer)) {
+        return reject_or_fallback(
+            "incompatible with cpu, encoder, stream_blocks, dry, --batch, --qsa-indexer, or --gpu-layers");
+    }
+    if (explicit_tp && !opt_.split_at.empty()) {
+        return reject_or_fallback("cannot combine explicit --tp with explicit --layer-split");
+    }
+    if (explicit_tp && opt_.pipeline_windows_origin == Origin::Explicit && opt_.pipeline_windows > 0) {
+        return reject_or_fallback("cannot combine explicit --tp with --pipeline-windows > 0");
+    }
+
+    // Enumerate candidate discrete devices (respecting --split-device order if provided).
+    std::vector<int> cand;
+    bool allow_same_dev = false;
+    const int n_vis = Runtime::count();
+    if (n_vis > 0 && !device_info(0).integrated) cand.push_back(0);
+    if (!opt_.split_devices.empty()) {
+        for (int d : opt_.split_devices) {
+            if (d >= 0 && d < n_vis && !device_info(d).integrated) {
+                if (std::find(cand.begin(), cand.end(), d) != cand.end()) {
+                    if (!explicit_tp) continue;
+                    allow_same_dev = true;
+                }
+                cand.push_back(d);
+            }
+        }
+    } else {
+        for (int d = 1; d < n_vis; ++d) {
+            if (!device_info(d).integrated) cand.push_back(d);
+        }
+    }
+
+    int target_n = 0;
+    if (explicit_tp) {
+        target_n = (opt_.tp == "4") ? 4 : 2;
+        if ((int) cand.size() < target_n) {
+            return reject_or_fallback("requires " + std::to_string(target_n) + " discrete GPUs, found " +
+                                      std::to_string(cand.size()));
+        }
+    } else {
+        // --tp auto: ONLY consider TP on homogeneous same-backend P2P-capable discrete GPUs (v2 §2.4, §7 G4/G5-TP).
+        if (cand.size() < 2u || !p2p_allowed()) return true;
+        auto all_homog_p2p = [&](int n) -> bool {
+            if ((int) cand.size() < n) return false;
+            const DeviceInfo d0 = device_info(cand[0]);
+            for (int i = 1; i < n; ++i) {
+                const DeviceInfo di = device_info(cand[(size_t) i]);
+                if (di.name != d0.name || !gpu::same_backend(cand[0], cand[(size_t) i]) ||
+                    !gpu::peer_access(cand[0], cand[(size_t) i]) || !gpu::peer_access(cand[(size_t) i], cand[0])) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (all_homog_p2p(4)) target_n = 4;
+        else if (all_homog_p2p(2)) target_n = 2;
+        else return true;
+    }
+
+    std::vector<int> devs(cand.begin(), cand.begin() + target_n);
+    // Inspect real GGUF tensor formats BEFORE allocating any GPU memory (v2 §4.2, B10–B12).
+    ShardManifestSpec mspec{};
+    mspec.tp_degree = target_n;
+    mspec.ordered_devices = devs;
+    mspec.generation = 1;
+    mspec.n_layers = spec_.n_layer;
+    mspec.n_head = spec_.n_head;
+    mspec.head_dim = spec_.key_length;
+    mspec.n_expert = spec_.dense() ? 0 : spec_.n_expert;
+    mspec.n_ff = spec_.dense() ? spec_.n_ff : (spec_.n_ff_shexp > 0 ? spec_.n_ff_shexp : 0);
+
+    bool found_attn = false, found_gdn = false, found_ffn = false;
+    for (int64_t l = 0; l < spec_.n_layer; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        size_t at = 0;
+        if (spec_.recurrent[(size_t) l]) {
+            if (!found_gdn) {
+                const TensorInfo* ts = model_->find(p + "ssm_out.weight", &at);
+                if (ts == nullptr) return reject_or_fallback("missing " + p + "ssm_out.weight");
+                mspec.has_gdn = true;
+                mspec.gdn_h_k = spec_.ssm_n_group;
+                mspec.gdn_h_v = spec_.ssm_dt_rank;
+                mspec.gdn_s = spec_.ssm_d_state;
+                mspec.gdn_grouped = (rad_ != nullptr &&
+                                     (spec_.arch == ModelArch::Qwen35Moe || spec_.arch == ModelArch::Qwen35 ||
+                                      spec_.arch == ModelArch::SenseNovaLoop));
+                mspec.ssm_out_fmt = tp_gguf_geom((int) ts->type).qfmt;
+                found_gdn = true;
+            }
+        } else {
+            if (!found_attn) {
+                const TensorInfo* to = model_->find(p + "attn_output.weight", &at);
+                if (to == nullptr) return reject_or_fallback("missing " + p + "attn_output.weight");
+                mspec.n_head_kv = spec_.n_head_kv[(size_t) l];
+                mspec.wo_fmt = tp_gguf_geom((int) to->type).qfmt;
+                found_attn = true;
+            }
+        }
+        if (!found_ffn && mspec.n_ff > 0) {
+            const std::string dname = spec_.dense() ? (p + "ffn_down.weight") : (p + "ffn_down_shexp.weight");
+            const TensorInfo* td = model_->find(dname, &at);
+            if (td == nullptr) return reject_or_fallback("missing " + dname);
+            mspec.down_fmt = tp_gguf_geom((int) td->type).qfmt;
+            found_ffn = true;
+        }
+    }
+    if (!found_attn) mspec.n_head = 0;
+
+    ShardManifest manifest{};
+    std::string merr;
+    if (!build_shard_manifest(mspec, manifest, merr)) {
+        return reject_or_fallback(merr);
+    }
+
+    CollectiveCodec codec = CollectiveCodec::Fp32;
+    bool codec_auto = true;
+    std::string cerr;
+    if (!resolve_tp_codec(strata::env_get("TP_CODEC"), codec, codec_auto, cerr, /*allow_auto_bf16=*/false)) {
+        err = "plain model TP: " + cerr;
+        return false;
+    }
+
+    if (!explicit_tp) {
+        // Under --tp auto, reject heterogeneous pairs before touching secondary GPUs (G4) and enforce the v2 §7 L400
+        // certification gate until homogeneous P2P G3 (< 1e-5) + G5-TP (>= 1.05x) certification completes.
+        const auto d0 = device_info(devs[0]);
+        for (size_t r = 1u; r < devs.size(); ++r) {
+            const auto dr = device_info(devs[r]);
+            if (dr.integrated || dr.name != d0.name || !strata::gpu::same_backend(devs[0], devs[r])) {
+                return true;
+            }
+        }
+        const auto tp_auto_certified = []() noexcept -> bool { return false; };
+        if (!tp_auto_certified()) return true;
+        CollectiveProbeResult pr{};
+        std::string perr;
+        if (!CollectiveGroup::probe_group(devs, codec, pr, perr) || !pr.p2p_copy_ok || pr.ar_rtt_1row_ms <= 0.0) {
+            return true;
+        }
+        // Estimate per-token decode cost for single-GPU vs per-sync-segment TP (v2 §2.3, M06).
+        const double alone_step_ms = 10.0;
+        const double head_ms = 0.5;
+        const double per_seg_alone_ms = (alone_step_ms - head_ms) / std::max(1.0, 2.0 * static_cast<double>(spec_.n_layer));
+        const double per_seg_rank_ms = per_seg_alone_ms / static_cast<double>(target_n);
+        const double payload_b = static_cast<double>(spec_.n_embd) * static_cast<double>(collective_codec_bytes(codec));
+        const double payload_ms = (pr.ar_bw_bytes_per_ms > 0.0) ? (payload_b / pr.ar_bw_bytes_per_ms) : 0.0;
+        const double coll_ms = std::max(pr.ar_rtt_1row_ms, payload_ms);
+        const double router_ms = spec_.dense() ? 0.0 : pr.ar_rtt_1row_ms * 0.5;
+        TpCostInputs tci{};
+        tci.tp_degree = target_n;
+        tci.same_backend_p2p = pr.p2p_copy_ok;
+        tci.auto_certified = tp_auto_certified();
+        tci.head_draft_commit_ms = head_ms;
+        tci.avg_committed_tokens = 1.0;
+        tci.segments.reserve(static_cast<size_t>(spec_.n_layer) * 2u);
+        for (int64_t l = 0; l < spec_.n_layer; ++l) {
+            TpSyncSegment attn_seg;
+            attn_seg.rank_compute_ms.assign(static_cast<size_t>(target_n), per_seg_rank_ms);
+            attn_seg.collective_ms = coll_ms;
+            tci.segments.push_back(std::move(attn_seg));
+            TpSyncSegment ffn_seg;
+            ffn_seg.rank_compute_ms.assign(static_cast<size_t>(target_n), per_seg_rank_ms);
+            ffn_seg.collective_ms = coll_ms + router_ms;
+            tci.segments.push_back(std::move(ffn_seg));
+        }
+        double tp_ms_per_tok = 0.0;
+        if (!evaluate_tp_cost(tci, tp_ms_per_tok) || tp_ms_per_tok * 1.05 > alone_step_ms) return true;
+    } else if (!allow_same_dev && core::topology_probe_force_fresh()) {
+        CollectiveProbeResult pr{};
+        std::string perr;
+        (void) CollectiveGroup::probe_group(devs, codec, pr, perr);
+    }
+
+    auto grp = std::make_shared<CollectiveGroup>();
+    GroupSpec gs{};
+    gs.ordered_devices = devs;
+    gs.transport = CollectiveTransport::Auto;
+    gs.codec = codec;
+    gs.max_rows = std::max<int64_t>(opt_.max_t, 16);
+    gs.H = spec_.n_embd;
+    const size_t route_b = static_cast<size_t>(std::max<int64_t>(opt_.max_t, 16)) *
+                           static_cast<size_t>(std::max<int64_t>(spec_.n_expert_used, 16)) * 8u + 128u;
+    const size_t qsa_b = static_cast<size_t>(std::max<int64_t>(opt_.max_t, 16)) * 4096u * sizeof(int32_t);
+    gs.max_broadcast_bytes = std::max(route_b, qsa_b);
+    gs.epoch = 1;
+    gs.allow_same_device = allow_same_dev;
+    std::string gerr;
+    if (!grp->init(gs, gerr)) {
+        return reject_or_fallback("CollectiveGroup init failed: " + gerr);
+    }
+
+    tp_degree_ = target_n;
+    tp_rank_ = 0;
+    tp_devices_ = std::move(devs);
+    tp_manifest_ = std::move(manifest);
+    tp_group_ = std::move(grp);
+    opt_.split_auto = false;
+    opt_.split_at.clear();
+    opt_.remote_device.clear();
+    opt_.pipeline_windows = 0;
+    opt_.pipeline_windows_auto = false;
+    apply_tp_spec_slice();
+    return true;
+}
+
+bool PlainModel::load_tp_rank(const PlainOptions& opt, PlainModel* root, int rank, int degree,
+                              std::shared_ptr<CollectiveGroup> group, const ShardManifest& manifest,
+                              const ModelSpec& full_spec, int dev, std::string& err) {
+    opt_ = opt;
+    opt_.spec = 0;  // MTP drafter & LM head live exclusively on Rank 0 (v2 §4.4, B15)
+    opt_.split_auto = false;
+    opt_.split_at.clear();
+    opt_.remote_device.clear();
+    opt_.pipeline_windows = 0;
+    opt_.pipeline_windows_auto = false;
+    root_ = root;
+    tp_rank_ = rank;
+    tp_degree_ = degree;
+    tp_group_ = std::move(group);
+    tp_manifest_ = manifest;
+    tp_devices_ = manifest.ordered_devices;
+    spec_ = full_spec;
+    apply_tp_spec_slice();
+    lb_ = 0;
+    le_ = spec_.n_layer;
+    dev_ = dev;
+    route_dump_ = root->route_dump_;
+    const OnDevice on(dev_);
+    try {
+        model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.gguf));
+    } catch (const std::exception& e) {
+        err = std::string("plain model TP rank ") + std::to_string(rank) + ": " + e.what();
+        return false;
+    }
+    return load_arch(err);
+}
+
 bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     opt_ = opt;
     if (!opt_.dump_routing.empty()) {
@@ -1932,6 +2573,10 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     // the window rule's sizes: a wide window's (up to max_t), else the 8 rows it always had
     if (opt_.max_t > k::kVerifyNarrowT) policy_ = strata::spec::DraftPolicy(opt_.max_t);
     if (opt_.cpu) {
+        if (opt_.tp == "2" || opt_.tp == "4") {
+            err = "plain model: --tp " + opt_.tp + " is not compatible with --device cpu";
+            return false;
+        }
         if (opt_.max_cells == 0) opt_.max_cells = 32768;
         return cpu_load(err);
     }
@@ -1947,23 +2592,38 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         }
     }
     // .strata v1.1 container (Inkling-2-Mini), or a .yskn v2 Inkling-2-Mini text model: dispatch directly to load_loop
-    // without opening as GGUF.
+    // after running the lifted common topology entry (Inkling2Loop: Split unsupported, Alone/Helper via common selector).
     if (strata::artifact::is_strata_file(opt_.gguf) || strata::artifact::is_yskn_text_file(opt_.gguf)) {
+        if (opt_.tp == "2" || opt_.tp == "4") {
+            err = "plain model: --tp " + opt_.tp + " is not supported for Inkling-2-Mini loop models";
+            return false;
+        }
         if (opt_.kv_i4r != 0) {
             err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
             return false;
         }
+        if (!prepare_auto_topology(/*supports_split=*/false, /*supports_helper=*/true, err)) return false;
         return load_loop(err);
     }
-    // Secondary ERNIE 5.5 safetensors directory (`ernie5_5_moe`): dispatch directly to load_ernie.
+    // Secondary ERNIE 5.5 safetensors directory (`ernie5_5_moe`): lifted common topology check before load_ernie.
     if (ernie5_5::is_ernie5_5_dir(opt_.gguf)) {
+        if (opt_.tp == "2" || opt_.tp == "4") {
+            err = "plain model: --tp " + opt_.tp + " is not supported for ERNIE 5.5 models";
+            return false;
+        }
         if (opt_.kv_i4r != 0) {
             err = "plain model: --kv i4r/i6r is not supported for ERNIE 5.5 models";
             return false;
         }
+        if (!prepare_auto_topology(/*supports_split=*/false, /*supports_helper=*/true, err)) return false;
         return load_ernie(err);
     }
     if (is_suzume_safetensors_dir(opt_.gguf)) {
+        if (opt_.tp == "2" || opt_.tp == "4") {
+            err = "plain model: --tp " + opt_.tp + " is not supported for Suzume models";
+            return false;
+        }
+        if (!prepare_auto_topology(/*supports_split=*/false, /*supports_helper=*/false, err)) return false;
         return load_suzume(err);
     }
     // Generic .rad v2 / MIX1 v1 container: open directly via RadReader without GGUF skeleton.
@@ -1977,6 +2637,7 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
                 err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
                 return false;
             }
+            if (!prepare_auto_topology(/*supports_split=*/false, /*supports_helper=*/true, err)) return false;
             return load_loop(err);
         }
         if (!prepare_loop_adapter(err)) return false;
@@ -2015,6 +2676,7 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
                 err = "plain model: --kv i4r/i6r is not supported for ERNIE 5.5 models";
                 return false;
             }
+            if (!prepare_auto_topology(/*supports_split=*/false, /*supports_helper=*/true, err)) return false;
             model_.reset();
             return load_ernie(err);
         }
@@ -2023,10 +2685,14 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
                 err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
                 return false;
             }
+            if (!prepare_auto_topology(/*supports_split=*/false, /*supports_helper=*/true, err)) return false;
             return load_loop(err);
         }
         if (!prepare_loop_adapter(err)) return false;
     }
+    if (!init_tp_group_and_manifest(err)) return false;
+    if (tp_degree_ <= 1 && !prepare_auto_topology(/*supports_split=*/true, /*supports_helper=*/!spec_.dense(), err))
+        return false;
     if (!moe_top_k_check(err)) return false;
     auto_max_cells_ = (opt_.max_cells == 0);
     if (auto_max_cells_) {
@@ -2074,6 +2740,7 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
             }
     }
     if (opt_.split_auto && !split_auto_points(err)) return false;
+    if (auto_max_cells_ && opt_.split_at.empty()) opt_.max_cells = std::min<int64_t>(auto_max_cap_, 4096);
     const std::vector<int64_t>& at = opt_.split_at;
     for (size_t i = 0; i < at.size(); ++i)
         if (at[i] < 1 || at[i] >= nl || (i > 0 && at[i] <= at[i - 1])) {
@@ -2087,11 +2754,15 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     }
     lb_ = 0;
     le_ = at.empty() ? nl : at[0];
-    dev_ = at.empty() ? -1 : split_devs_[0];
+    dev_ = tp_degree_ > 1 ? tp_devices_[0] : (at.empty() ? -1 : split_devs_[0]);
     // --gpu-layers: a dense model's blocks after the first N on the CPU (their weights in the RAM, read from the GGUF
     // and packed as --device cpu's), the head on the GPU; not given, from the free VRAM
-    if (opt_.gpu_layers < 0 && spec_.dense() && at.empty() && !opt_.split_auto && opt_.batch_slots == 0 &&
-        !opt_.encoder && !opt_.vision && k::cpu::cpu_avx2_ok() && !auto_gpu_layers(err))
+    if (tp_degree_ <= 1 && opt_.gpu_layers < 0 && spec_.dense() && at.empty() && !opt_.split_auto &&
+        opt_.batch_slots == 0 && !opt_.encoder && !opt_.vision && k::cpu::cpu_avx2_ok() && !auto_gpu_layers(err))
+        return false;
+    // Multi-GPU dense layer split: resolve auto KV format and KV streaming uniformly across all stages.
+    if (tp_degree_ <= 1 && spec_.dense() && !at.empty() && opt_.batch_slots == 0 && !opt_.encoder &&
+        !auto_gpu_layers(err))
         return false;
     if (spec_.arch == ModelArch::SenseNovaLoop && opt_.gpu_layers >= 0 && opt_.gpu_layers < nl) {
         err = "plain model: SenseNova-Loop does not run blocks on the CPU"; return false;
@@ -2149,16 +2820,36 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         if (!st->load_stage(opt_, this, lb, le, split_devs_[i + 1], err)) return false;
         next_.push_back(std::move(st));
     }
+    if (tp_degree_ > 1) {
+        for (int r = 1; r < tp_degree_; ++r) {
+            auto peer = std::make_unique<PlainModel>();
+            if (!peer->load_tp_rank(opt_, this, r, tp_degree_, tp_group_, tp_manifest_, tp_full_spec_,
+                                    tp_devices_[(size_t) r], err)) {
+                return false;
+            }
+            tp_peers_.push_back(std::move(peer));
+        }
+    }
     finish_experts();
     if (!open_helpers(err)) return false;
     strata::gpu::pin_reserve_release();   // loaded: the pinned memory's last reserve goes back
     set_adapt_period(4 * (int64_t) opt_.adapt_every);
     adapt_auto_ = adapt_period_ > 0 && !opt_.adapt_every_given;
-    for (PlainModel* st : chain()) {
+    for (PlainModel* st : (tp_degree_ > 1 ? tp_all_ranks() : chain())) {
         const OnDevice on(st->dev_);
         if (!st->reset(err)) return false;
     }
-    if (!next_.empty()) {
+    register_wss_norms();
+    if (tp_degree_ > 1) {
+        std::string where;
+        for (int r = 0; r < tp_degree_; ++r) {
+            where += (where.empty() ? "" : ", ") + strata::gpu::device_name(tp_devices_[(size_t) r]) + " (rank " +
+                     std::to_string(r) + ")";
+        }
+        std::fprintf(stderr, "xestrata plain: tensor parallelism TP=%d (%s, codec=%s): %s\n", tp_degree_,
+                     collective_transport_name(tp_group_->transport()), collective_codec_name(tp_group_->codec()),
+                     where.c_str());
+    } else if (!next_.empty()) {
         std::string where;
         for (PlainModel* st : chain())
             where += (where.empty() ? "" : ", ") + strata::gpu::device_name(st->dev_) + " blocks " +
@@ -2166,6 +2857,69 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         std::fprintf(stderr, "xestrata plain: a layer split: %s\n", where.c_str());
     }
     return true;
+}
+
+void PlainModel::register_wss_norms() {
+    if (cpu_ != nullptr || root_ != this) return;
+    const size_t N = static_cast<size_t>(spec_.n_embd);
+    if (N == 0) return;
+    const std::vector<PlainModel*> stages = tp_degree_ > 1 ? tp_all_ranks() : chain();
+    for (PlainModel* st : stages) {
+        const int dev = st->dev_ >= 0 ? st->dev_ : 0;
+        const bool zc = st->rad_zero_centered_norm_;
+        for (int64_t l = st->lb_; l < st->le_; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            if (st->glm_ && (size_t) l < st->gblocks_.size()) {
+                const GBlock& gb = st->gblocks_[(size_t) l];
+                if (gb.attn_norm != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "attn_norm", const_cast<float*>(gb.attn_norm), N,
+                                           NormWssManager::NormFormat::F32, false, true);
+                if (gb.ffn_norm != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "ffn_norm", const_cast<float*>(gb.ffn_norm), N,
+                                           NormWssManager::NormFormat::F32, false, true);
+                if (gb.attn_norm_g.w != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "attn_norm_g", const_cast<float*>(gb.attn_norm_g.w), N,
+                                           NormWssManager::NormFormat::F32, false, true);
+                if (gb.attn_post_g.w != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "attn_post_g", const_cast<float*>(gb.attn_post_g.w), N,
+                                           NormWssManager::NormFormat::F32, false, true);
+                if (gb.ffn_norm_g.w != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "ffn_norm_g", const_cast<float*>(gb.ffn_norm_g.w), N,
+                                           NormWssManager::NormFormat::F32, false, true);
+                if (gb.ffn_post_g.w != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "ffn_post_g", const_cast<float*>(gb.ffn_post_g.w), N,
+                                           NormWssManager::NormFormat::F32, false, true);
+            } else if ((size_t) l < st->blocks_.size()) {
+                const Block& b = st->blocks_[(size_t) l];
+                if (b.attn_norm != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "attn_norm", const_cast<float*>(b.attn_norm), N,
+                                           NormWssManager::NormFormat::F32, zc, true);
+                if (b.post_norm != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "post_norm", const_cast<float*>(b.post_norm), N,
+                                           NormWssManager::NormFormat::F32, zc, true);
+                if (b.attn_post != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "attn_post", const_cast<float*>(b.attn_post), N,
+                                           NormWssManager::NormFormat::F32, zc, true);
+                if (b.ffn_post != nullptr)
+                    wss_mgr_.register_norm(dev, pfx + "ffn_post", const_cast<float*>(b.ffn_post), N,
+                                           NormWssManager::NormFormat::F32, zc, true);
+            }
+        }
+        if (st->out_norm_ != nullptr) {
+            wss_mgr_.register_norm(dev, "output_norm", const_cast<float*>(st->out_norm_), N,
+                                   NormWssManager::NormFormat::F32, zc, true);
+        }
+        if (st->out_norm_g_.w != nullptr) {
+            wss_mgr_.register_norm(dev, "output_norm_g", const_cast<float*>(st->out_norm_g_.w), N,
+                                   NormWssManager::NormFormat::F32, false, true);
+        }
+    }
+}
+
+bool PlainModel::apply_norm_wss(float scale, uint64_t seed, bool* changed, std::string& err) {
+    if (changed != nullptr) *changed = false;
+    if (cpu_ != nullptr) return true;
+    return root_->wss_mgr_.apply(scale, seed, spec_.n_layer, changed, err);
 }
 
 bool PlainModel::load_stage(const PlainOptions& opt, PlainModel* root, int64_t lb, int64_t le, int dev,
@@ -2235,6 +2989,131 @@ bool PlainModel::moe_top_k_check(std::string& err) {
     return true;
 }
 
+namespace {
+
+bool kv_rot_supported(const ModelSpec& s) {
+    const int hd = static_cast<int>(s.key_length);
+    return (hd == 128 || hd == 256) && s.swa_window == 0 &&
+           s.arch != ModelArch::Glm5Next && s.arch != ModelArch::GigaChat4 &&
+           s.arch != ModelArch::DeepseekV2 && s.arch != ModelArch::Ernie55 &&
+           s.arch != ModelArch::Inkling2Loop && s.arch != ModelArch::Plamo3 &&
+           s.arch != ModelArch::NemotronH;
+}
+
+uint64_t kv_row_bytes_for(const ModelSpec& s, bool i8, int q4, int tcq, int i4r = 0) {
+    const int hd = static_cast<int>(s.key_length);
+    const uint64_t i8_row = static_cast<uint64_t>(hd) + static_cast<uint64_t>(hd / k::KV_Q8_GROUP) * 2;
+    if (i4r != 0)
+        return k::kv_i4r_plane_bytes_per_head(hd, i4r, false) +
+               k::kv_i4r_plane_bytes_per_head(hd, i4r, true);
+    if (tcq != 0) return 2 * k::kv_tcq_bytes_per_head(hd, tcq);
+    if (q4 == 1) return 2 * k::kv_q4_bytes_per_head(hd);
+    if (q4 == 2) return i8_row + k::kv_q4_bytes_per_head(hd);
+    return i8 ? 2 * i8_row : 4 * static_cast<uint64_t>(hd);
+}
+
+uint64_t plan_kv_row_bytes(const ModelSpec& s, const PlainOptions& opt) {
+    if (!opt.kv_auto || opt.kv_int8 || opt.kv_q4 != 0 || opt.kv_tcq != 0 || opt.kv_i4r != 0)
+        return kv_row_bytes_for(s, opt.kv_int8, opt.kv_q4, opt.kv_tcq, opt.kv_i4r);
+    if (opt.kv_prefer_rot && kv_rot_supported(s)) return kv_row_bytes_for(s, false, 0, 0, 6);
+    return kv_row_bytes_for(s, false, 0, 0, 0);
+}
+
+uint64_t plan_attn_layer_kv_bytes(const ModelSpec& s, const PlainOptions& opt, int64_t cells, int64_t nkv) {
+    const uint64_t c = static_cast<uint64_t>(std::max<int64_t>(cells, 0));
+    if (s.arch == ModelArch::Glm5Next || s.arch == ModelArch::GigaChat4) {
+        const int64_t g_qk_rope = s.arch == ModelArch::GigaChat4 ? s.rope_dims : 0;
+        const int64_t g_lat_w = s.kv_lora_rank + g_qk_rope;
+        const bool need_ic = s.idx_top_k > 0 && s.idx_kpool > 1;
+        const bool need_pl = s.idx_top_k > 0 && s.idx_kpool > 0;
+        const uint64_t id = static_cast<uint64_t>(std::max<int64_t>(s.idx_key_length, 0));
+        const uint64_t kpool = static_cast<uint64_t>(std::max<int64_t>(s.idx_kpool, 1));
+        const uint64_t per_cell =
+            (need_ic ? 2 * id * 4 : 0ull) +
+            (need_pl ? (id * 4 + kpool - 1) / kpool : 0ull) +
+            (opt.kv_ram ? 0ull : static_cast<uint64_t>(std::max<int64_t>(g_lat_w, 0)) * 2);
+        return c * per_cell;
+    }
+    return c * static_cast<uint64_t>(std::max<int64_t>(nkv, 1)) * plan_kv_row_bytes(s, opt);
+}
+
+uint64_t gdn_layer_state_bytes(const ModelSpec& s) {
+    if (s.ssm_d_state <= 0 || s.ssm_dt_rank <= 0) return 0;
+    return static_cast<uint64_t>(s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state +
+                                 (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
+}
+
+// Estimates pre-KV VRAM that an unloaded later split stage (si >= 1, blocks [s_lb, s_le)) will occupy:
+// non-expert block weights (excluding MoE experts when !dense), output head and MTP non-expert weights on the last
+// stage, plus recurrent GDN states and snapshot buffers.
+uint64_t stage_fixed_non_kv_bytes(const ModelSpec& s, const PlainOptions& opt, const GgufModel* model,
+                                  const strata::rad::RadReader* rad, const strata::yskn::Container* yskn,
+                                  const char* head_nm, bool dense, bool model_mtp, int64_t phys_nl, int64_t s_lb,
+                                  int64_t s_le, bool is_last, int n_snap, uint64_t fallback_per_layer_b) {
+    uint64_t weight_b = 0;
+    if (rad != nullptr) {
+        for (size_t i = 0; i < rad->entry_count(); ++i) {
+            const strata::rad::RadFileEntry& e = rad->entry(i);
+            const std::string_view nm = rad->entry_name(e);
+            if (nm.rfind("blk.", 0) == 0) {
+                const int64_t l = std::strtoll(nm.data() + 4, nullptr, 10);
+                if (l >= s_lb && l < s_le) weight_b += rad_repacked_entry_bytes(*rad, e);
+            } else if (is_last && (nm == "output_norm.weight" || nm == "output.weight" || nm == "output.vrow" ||
+                                   nm.rfind("output.k", 0) == 0)) {
+                weight_b += rad_repacked_entry_bytes(*rad, e);
+            }
+        }
+    } else if (model != nullptr) {
+        const bool ext_mtp = model_mtp && !opt.mtp_safetensors.empty();
+        for (size_t i = 0; i < model->size(); ++i) {
+            for (const TensorInfo& ti : model->shard(i).tensors()) {
+                if (ti.name.rfind("blk.", 0) == 0) {
+                    if (!dense && ti.name.find("_exps.weight") != std::string::npos) continue;
+                    const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
+                    if ((l >= s_lb && l < s_le) || (is_last && model_mtp && !ext_mtp && l == phys_nl))
+                        weight_b += uploaded_bytes(ti);
+                } else if (is_last && (ti.name == head_nm || ti.name == "output_norm.weight")) {
+                    weight_b += uploaded_bytes(ti);
+                }
+            }
+        }
+        if (is_last && ext_mtp) weight_b += file_size_or_zero(opt.mtp_safetensors);
+    }
+    if (yskn != nullptr) {
+        for (const strata::yskn::TensorDesc& t : yskn->tensors()) {
+            if (t.role == "embedding") continue;
+            uint64_t b = t.stream_bytes + 24576 + static_cast<uint64_t>(t.physical_rows) * 6 +
+                         static_cast<uint64_t>(t.cols) + (t.has_rot_out ? static_cast<uint64_t>(t.physical_rows) : 0ull);
+            if (t.name.find("linear_attn.out_proj") != std::string::npos) b += static_cast<uint64_t>(t.cols) * 4;
+            else if (t.name.find("linear_attn.in_proj_qkv") != std::string::npos ||
+                     t.name.find("linear_attn.in_proj_z") != std::string::npos)
+                b += static_cast<uint64_t>(t.rows) * 4;
+            if (t.name.rfind("layers.", 0) == 0) {
+                const int64_t l = std::strtoll(t.name.c_str() + 7, nullptr, 10);
+                if (l >= s_lb && l < s_le) weight_b += b;
+            } else if (is_last && t.name == "lm_head") {
+                weight_b += b;
+            }
+        }
+    }
+    if (weight_b == 0 && fallback_per_layer_b > 0 && s_le > s_lb) {
+        weight_b = fallback_per_layer_b * static_cast<uint64_t>(s_le - s_lb);
+    }
+    uint64_t gdn_b = 0;
+    const uint64_t rb = gdn_layer_state_bytes(s);
+    if (rb > 0) {
+        int64_t n_gdn = 0;
+        for (int64_t l = s_lb; l < s_le; ++l)
+            if (s.recurrent[static_cast<size_t>(l)]) ++n_gdn;
+        const uint64_t mult = static_cast<uint64_t>(1 + std::max(0, n_snap)) *
+                              (!is_last && model_mtp && opt.pipeline_windows >= 2 ? 2ull : 1ull);
+        gdn_b = static_cast<uint64_t>(n_gdn) * rb * mult;
+    }
+    return weight_b + gdn_b;
+}
+
+}  // namespace
+
 // --kv not given: the FP16 cache unless it leaves blocks off the GPU (whose CPU forward costs far more than the
 // cache's rounding); then the first of INT8, tcq5 and tcq4 (heads of 256, not PLaMo 3's: kv_tcq.hpp) with which the
 // GPU holds them all, else the smallest.  In this order each rounds the cache a little more than the one before.
@@ -2251,10 +3130,7 @@ void PlainModel::auto_kv_format(Fits fits, KvRow kv_row, int64_t nl) {
     // sliding-window ring, and not an architecture with its own cache (MLA's latent, ERNIE-5.5's fp8, Inkling-2-Mini /
     // PLaMo 3's window, NemotronH's hybrid).  Anything else keeps the FP16 / int8 / trellis pick below.  The row bytes
     // are computed here (not through kv_row, whose MoE form has no i4r term) so both the dense and MoE fits agree.
-    const bool rot_ok = (hd == 128 || hd == 256) && s.swa_window == 0 &&
-        s.arch != ModelArch::Glm5Next && s.arch != ModelArch::GigaChat4 && s.arch != ModelArch::DeepseekV2 &&
-        s.arch != ModelArch::Ernie55 && s.arch != ModelArch::Inkling2Loop && s.arch != ModelArch::Plamo3 &&
-        s.arch != ModelArch::NemotronH;
+    const bool rot_ok = kv_rot_supported(s);
     if (opt_.kv_prefer_rot && rot_ok) {
         // tight VRAM prefers the smaller i4r to keep expert headroom; otherwise i6r (the default) first
         const int order[2] = {tight_vram_ ? 4 : 6, tight_vram_ ? 6 : 4};
@@ -2297,6 +3173,7 @@ void PlainModel::auto_kv_format(Fits fits, KvRow kv_row, int64_t nl) {
 bool PlainModel::auto_gpu_layers(std::string& err) {
     const ModelSpec& s = spec_;
     const int64_t nl = s.n_layer;
+    const bool is_split = !opt_.split_at.empty();
     size_t f = 0, t = 0;
     {
         const OnDevice on(dev_);
@@ -2304,7 +3181,7 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     }
     const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);   // (mem_info applies XESTRATA_VRAM_LIMIT_MIB)
     const VramTierProfile vp = detect_vram_tier_profile(t, free_b);
-    tight_vram_ = vp.tight;
+    tight_vram_ = is_split ? false : vp.tight;
     tight_omit_mtp_ = false;
     // each block's weights; the head and the final norm; a block's K/V (a sliding-window layer's ring: the window and
     // a prompt chunk) or recurrent state.  When loop_ad_.active, base weights belong only to physical layers (shared
@@ -2408,7 +3285,10 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     uint64_t rec_snap_b = 0;
     int64_t n_gdn_auto = 0;
     std::vector<bool> phys_counted((size_t) phys_nl, false);
+    const int64_t plan_cells = (is_split && auto_max_cells_) ? auto_max_cap_ : opt_.max_cells;
     for (int64_t l = 0; l < nl; ++l) {
+        if (is_split && std::binary_search(opt_.split_at.begin(), opt_.split_at.end(), l))
+            std::fill(phys_counted.begin(), phys_counted.end(), false);
         const int64_t pl = phys_layer_of(l);
         if (pl >= 0 && pl < phys_nl && !phys_counted[(size_t) pl]) {
             block[(size_t) l] += phys_block[(size_t) pl];
@@ -2425,9 +3305,9 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
              qsa_q35_sidecar ||
              (qsa_q35_gguf && model_ != nullptr && model_->find("blk." + std::to_string(pl) + ".indexer.q_proj.weight") != nullptr));
         if (has_qsa_here)
-            block[(size_t) l] += (uint64_t) (opt_.max_cells / 4 + 1) * 128 * 4 +
+            block[(size_t) l] += (uint64_t) (plan_cells / 4 + 1) * 128 * 4 +
                                  (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
-        const int64_t cells = s.layer_swa(l) ? std::min<int64_t>(opt_.max_cells, s.swa_window + chunk) : opt_.max_cells;
+        const int64_t cells = s.layer_swa(l) ? std::min<int64_t>(plan_cells, s.swa_window + chunk) : plan_cells;
         if (s.recurrent[(size_t) l]) {
             const uint64_t rb = (uint64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state +
                                             (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
@@ -2443,7 +3323,82 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     const uint64_t draft_snap_b = opt_.draft_windows > 0
                                       ? (gdn_defer_auto ? gdn_rec_b : (uint64_t) opt_.draft_windows * rec_snap_b)
                                       : (mtp && gdn_defer_auto ? gdn_rec_b : 0);
-    uint64_t mtp_kv_cells = mtp ? (uint64_t) opt_.max_cells * (uint64_t) nkv : 0;
+    uint64_t mtp_kv_cells = mtp ? (uint64_t) plan_cells * (uint64_t) nkv : 0;
+    if (is_split) {
+        const int n_stages = static_cast<int>(opt_.split_at.size()) + 1;
+        std::vector<int64_t> stage_lb(static_cast<size_t>(n_stages), 0);
+        std::vector<int64_t> stage_le(static_cast<size_t>(n_stages), nl);
+        std::vector<uint64_t> stage_free(static_cast<size_t>(n_stages), 0);
+        std::vector<uint64_t> stage_reserve(static_cast<size_t>(n_stages), 0);
+        for (int si = 0; si < n_stages; ++si) {
+            const size_t idx = static_cast<size_t>(si);
+            stage_lb[idx] = si == 0 ? 0 : opt_.split_at[idx - 1];
+            stage_le[idx] = si + 1 < n_stages ? opt_.split_at[idx] : nl;
+            size_t sf = 0, st = 0;
+            {
+                const OnDevice on(split_devs_[idx]);
+                if (!strata::gpu::mem_info(&sf, &st)) {
+                    err = "plain model: a GPU's memory is unknown";
+                    return false;
+                }
+            }
+            const uint64_t sfree = si == 0 ? counted_free(sf, sf, opt_.vram_free_mib) : static_cast<uint64_t>(sf);
+            const VramTierProfile svp = detect_vram_tier_profile(st, sfree);
+            const uint64_t spad =
+                (yskn_ || rad_) && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : svp.prompt_pad_bytes;
+            const int64_t res_mib =
+                si == 0 ? opt_.reserve_mib : (opt_.reserve_later_mib >= 0 ? opt_.reserve_later_mib : opt_.reserve_mib);
+            stage_free[idx] = sfree;
+            stage_reserve[idx] =
+                (res_mib >= 0 ? (static_cast<uint64_t>(res_mib) << 20)
+                              : core::vram_room(st, /*parts*/ 1, kTierRoomLeast) + spad) +
+                yskn_scratch_b + (si + 1 == n_stages ? head + draft_snap_b + opt_.draft_reserve_bytes : 0);
+        }
+        const auto fits_stages = [&](uint64_t row, uint64_t* bytes) -> int64_t {
+            int64_t fit_n = 0;
+            uint64_t sum_b = 0;
+            bool all_ok = true;
+            for (int si = 0; si < n_stages; ++si) {
+                const size_t idx = static_cast<size_t>(si);
+                uint64_t used = stage_reserve[idx] + (si + 1 == n_stages ? mtp_weights + mtp_kv_cells * row : 0);
+                if (used > stage_free[idx]) all_ok = false;
+                for (int64_t l = stage_lb[idx]; l < stage_le[idx]; ++l) {
+                    const uint64_t need_l = block[static_cast<size_t>(l)] + kv_cells[static_cast<size_t>(l)] * row;
+                    if (used + need_l <= stage_free[idx]) {
+                        used += need_l;
+                        ++fit_n;
+                    } else {
+                        all_ok = false;
+                    }
+                    sum_b += need_l;
+                }
+            }
+            if (bytes != nullptr) *bytes += sum_b + mtp_weights + mtp_kv_cells * row;
+            return all_ok ? nl : std::min<int64_t>(fit_n, std::max<int64_t>(nl - 1, 0));
+        };
+        auto_kv_format(fits_stages, kv_row, nl);
+        const int64_t fit_s = fits_stages(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq, opt_.kv_i4r), nullptr);
+        if (!auto_max_cells_ && fit_s < nl && opt_.kv_resident < 0 && opt_.max_cells >= 65536 &&
+            (opt_.kv_tcq == 0 || opt_.kv_auto)) {
+            const int64_t ps = attn_shapes().page_size;
+            const int64_t ring = std::min<int64_t>(opt_.max_cells, (32768 + opt_.max_t + ps - 1) / ps * ps);
+            for (int64_t l = 0; l < nl; ++l)
+                if (!s.recurrent[static_cast<size_t>(l)] && !s.layer_swa(l))
+                    kv_cells[static_cast<size_t>(l)] = static_cast<uint64_t>(ring * nkv);
+            if (mtp) mtp_kv_cells = static_cast<uint64_t>(ring * nkv);
+            if (opt_.kv_tcq != 0) {
+                opt_.kv_tcq = 0;
+                opt_.kv_int8 = fits_stages(kv_row(false, 0, 0), nullptr) < nl;
+                std::fprintf(stderr, "xestrata plain: the K/V cache in %s for KV streaming\n",
+                             opt_.kv_int8 ? "int8" : "fp16");
+            }
+            kv_stream_auto_ = true;
+            if (first())
+                std::fprintf(stderr, "xestrata plain: the resident K/V does not fit beside the weights: KV streaming "
+                                     "(auto), the last 32768 cells a layer in VRAM\n");
+        }
+        return true;
+    }
     // the window's and the prompt's buffers and the driver's share: the layer split's reserve (split_auto_points)
     // - the device's room, core::vram_room, plus the 1 GiB this stage's windows and prompt path take (a .yskn model
     // counts its prompt scratch in yskn_scratch_b and open_dense shrinks the chunk when a post-load drafter reserves
@@ -2535,52 +3490,598 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     return true;
 }
 
+bool PlainModel::prepare_auto_topology(bool supports_split, bool supports_helper, std::string& err) {
+    if (layer_split_off_env()) {
+        set_single_gpu_latch(true);
+        opt_.split_auto = false;
+        opt_.split_at.clear();
+        opt_.split_devices.clear();
+        opt_.split_roles_helper = false;
+        opt_.split_roles_mode = SplitRolesMode::Any;
+        opt_.split_roles_explicit = false;
+        opt_.split_skip_if_fits = false;
+        opt_.remote_device.clear();
+        opt_.expert_cache_remote = {};
+        opt_.pipeline_windows = 0;
+        opt_.pipeline_windows_auto = false;
+        opt_.tp = "off";
+        opt_.batch_groups = 1;
+        return true;
+    }
+
+    const char* role_env = strata::env_get("SPLIT_ROLE");
+    const std::string role = role_env != nullptr ? role_env : "";
+    if (!role.empty() && role != "split" && role != "helper") {
+        err = "plain model: XESTRATA_SPLIT_ROLE must be 'split' or 'helper' (got '" + role + "')";
+        return false;
+    }
+
+    const bool has_manual_remote = !opt_.remote_device.empty() || opt_.expert_cache_remote[0] > 0 ||
+                                   opt_.expert_cache_remote[1] > 0 || opt_.expert_cache_remote[2] > 0;
+    const bool has_split_roles =
+        opt_.split_roles_explicit || opt_.split_roles_helper || opt_.split_roles_mode != SplitRolesMode::Any;
+
+    // Standalone --split-roles or XESTRATA_SPLIT_ROLE promotes to --layer-split auto (v5 §4.3.2).
+    if (!opt_.split_auto && opt_.split_at.empty() && !has_manual_remote && (has_split_roles || !role.empty())) {
+        opt_.split_auto = true;
+    }
+
+    // Contradiction checks (v5 §4.3.1): fixed K + explicit helper/auto-elastic or auto-only flags, or manual remote
+    // mixed with auto/roles/role force.
+    if (!opt_.split_at.empty()) {
+        if (!supports_split) {
+            err = "plain model: explicit --layer-split is not supported for this model architecture";
+            return false;
+        }
+        if (role == "helper" || (opt_.split_roles_explicit && opt_.split_roles_mode != SplitRolesMode::Any) ||
+            opt_.split_roles_helper) {
+            err = "plain model: explicit --layer-split contradicts helper role restriction";
+            return false;
+        }
+    }
+    if (has_manual_remote && (opt_.split_auto || has_split_roles || !role.empty())) {
+        err = "plain model: manual --remote-device / --expert-cache-device1..3 cannot be combined with "
+              "--layer-split auto, --split-roles, or XESTRATA_SPLIT_ROLE";
+        return false;
+    }
+    if (role == "split" && !supports_split) {
+        err = "plain model: XESTRATA_SPLIT_ROLE=split is not supported for this model architecture";
+        return false;
+    }
+    if (role == "helper" && !supports_helper) {
+        err = "plain model: XESTRATA_SPLIT_ROLE=helper is not supported for this model architecture";
+        return false;
+    }
+    if (role == "split" && (opt_.split_roles_explicit || opt_.split_roles_helper) &&
+        (opt_.split_roles_mode != SplitRolesMode::Any || opt_.split_roles_helper)) {
+        err = "plain model: XESTRATA_SPLIT_ROLE=split contradicts explicit --split-roles restriction";
+        return false;
+    }
+
+    // For non-split architectures (Inkling2Loop, Ernie55, Suzume): resolve Alone vs Helper directly through the
+    // shared 8-row selector when --layer-split auto is active (v5 §4.3.2).
+    if (!supports_split && opt_.split_auto) {
+        std::vector<int> cands{0};
+        if (!opt_.split_devices.empty()) {
+            cands.insert(cands.end(), opt_.split_devices.begin(), opt_.split_devices.end());
+        } else {
+            for (int d = 1; d < Runtime::count(); ++d)
+                if (!device_info(d).integrated) cands.push_back(d);
+        }
+        const bool can_helper =
+            supports_helper && cands.size() >= 2u && opt_.batch_slots <= 0 && opt_.pipeline_windows <= 0;
+        SplitRoleInputs ri;
+        ri.alone_ms = 1.0;
+        ri.split_ms = 1e30;
+        ri.feasible_alone = true;
+        ri.feasible_split = false;
+        ri.helper_eligible = can_helper;
+        ri.helper_held = can_helper ? 1 : 0;
+        ri.helper_ms = can_helper ? 0.5 : 1e30;
+        ri.roles_helper = opt_.split_roles_helper;
+        ri.roles_mode = opt_.split_roles_mode;
+        ri.roles_explicit = opt_.split_roles_explicit;
+        ri.skip_if_fits = opt_.split_skip_if_fits;
+        ri.role = role;
+        const SplitRoleChoice ch = choose_split_role(ri);
+        if (ch.role == SplitRole::Error) {
+            err = "plain model: role selection failed: " + ch.error_reason;
+            return false;
+        }
+        opt_.split_auto = false;
+        opt_.split_at.clear();
+        if (ch.role == SplitRole::Helper && cands.size() >= 2u) {
+            opt_.remote_device = std::to_string(cands[1]);
+        }
+    }
+    return true;
+}
+
 bool PlainModel::split_auto_points(std::string& err) {
     opt_.split_at.clear();
     const int n = (int) split_devs_.size();
-    if (n < 2) return true;
+    if (n < 2) {
+        const char* role_env = strata::env_get("SPLIT_ROLE");
+        if (role_env != nullptr && role_env[0] != '\0') {
+            err = std::string("plain model: XESTRATA_SPLIT_ROLE=") + role_env + " requires at least 2 usable GPUs";
+            return false;
+        }
+        opt_.split_auto = false;
+        split_devs_.clear();
+        return true;
+    }
     const ModelSpec& s = spec_;
     const int64_t M = s.n_moe_layers();
-    if (M < n) return true;
+    if (M == 0) {
+        // Dense model (M == 0): bypass old `M < n` silent exit and place dense blocks across GPUs (H = false,
+        // v5 §4.3.2-4.3.3) through the shared 8-row selector!
+        const char* role_env = strata::env_get("SPLIT_ROLE");
+        const std::string role = role_env != nullptr ? role_env : "";
+        if (role == "helper" ||
+            (opt_.split_roles_explicit && opt_.split_roles_mode == SplitRolesMode::Helper) ||
+            opt_.split_roles_helper) {
+            err = "plain model: dense model has no MoE experts for helper role";
+            return false;
+        }
+        const int64_t nl = s.n_layer;
+        const int64_t phys_nl = loop_ad_.active ? loop_ad_.phys_layers : nl;
+        std::vector<uint64_t> phys_block(static_cast<size_t>(phys_nl), 0);
+        std::vector<uint64_t> yskn_b(static_cast<size_t>(nl), 0);
+        uint64_t head = 0, mtp_weights = 0;
+        const bool ext_mtp = !opt_.mtp_safetensors.empty() && opt_.spec >= 2 &&
+                             (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop);
+        const bool mtp = ext_mtp || (model_ != nullptr && opt_.spec >= 2 && s.n_nextn == 1 &&
+                                     (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop) &&
+                                     model_->find("blk." + std::to_string(phys_nl) + ".nextn.eh_proj.weight") != nullptr);
+        if (rad_ != nullptr) {
+            for (size_t i = 0; i < rad_->entry_count(); ++i) {
+                const strata::rad::RadFileEntry& e = rad_->entry(i);
+                const std::string_view nm = rad_->entry_name(e);
+                if (nm.rfind("blk.", 0) == 0) {
+                    const int64_t l = std::strtoll(nm.data() + 4, nullptr, 10);
+                    if (l >= 0 && l < phys_nl) phys_block[static_cast<size_t>(l)] += rad_repacked_entry_bytes(*rad_, e);
+                } else if (nm == "output_norm.weight" || nm == "output.weight" || nm == "output.vrow" ||
+                           nm.rfind("output.k", 0) == 0) {
+                    head += rad_repacked_entry_bytes(*rad_, e);
+                }
+            }
+        } else if (model_ != nullptr) {
+            for (size_t i = 0; i < model_->size(); ++i)
+                for (const TensorInfo& ti : model_->shard(i).tensors()) {
+                    const uint64_t b = uploaded_bytes(ti);
+                    if (ti.name.rfind("blk.", 0) == 0) {
+                        const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
+                        if (l >= 0 && l < phys_nl) phys_block[static_cast<size_t>(l)] += b;
+                        else if (mtp && !ext_mtp && l == phys_nl) mtp_weights += b;
+                    } else if (ti.name == head_name() || ti.name == "output_norm.weight") {
+                        head += b;
+                    }
+                }
+        }
+        if (ext_mtp) mtp_weights = file_size_or_zero(opt_.mtp_safetensors);
+        if (loop_ad_.active) {
+            const uint64_t ckpt_b = file_size_or_zero(opt_.loop_ckpt);
+            head += ckpt_b + static_cast<uint64_t>(std::max(0, loop_ad_.num_passes - 1)) * (100ull << 20);
+        }
+        uint64_t yskn_dev_scratch = 0;
+        if (yskn_) {
+            const int64_t lanes =
+                static_cast<int64_t>(Runtime::get().device().get_info<sycl::info::device::max_compute_units>()) * 256;
+            for (const strata::yskn::TensorDesc& td : yskn_->tensors()) {
+                if (td.role == "embedding") continue;
+                uint64_t b = td.stream_bytes + 24576 + static_cast<uint64_t>(td.physical_rows) * 6 +
+                             static_cast<uint64_t>(td.cols) +
+                             (td.has_rot_out ? static_cast<uint64_t>(td.physical_rows) : 0);
+                if (td.name.find("linear_attn.out_proj") != std::string::npos) b += static_cast<uint64_t>(td.cols) * 4;
+                else if (td.name.find("linear_attn.in_proj_qkv") != std::string::npos ||
+                         td.name.find("linear_attn.in_proj_z") != std::string::npos)
+                    b += static_cast<uint64_t>(td.rows) * 4;
+                if (td.name.rfind("layers.", 0) == 0) {
+                    const int64_t l = std::strtoll(td.name.c_str() + 7, nullptr, 10);
+                    if (l >= 0 && l < nl) yskn_b[static_cast<size_t>(l)] += b;
+                } else if (td.name == "lm_head") {
+                    head += b;
+                }
+                k::YsknDev d;
+                d.rows = td.physical_rows;
+                d.cols = td.cols;
+                d.n_workers = yskn_workers(d.rows, d.cols, lanes);
+                yskn_dev_scratch = std::max<uint64_t>(yskn_dev_scratch, k::yskn_scratch_bytes(d, opt_.max_t));
+            }
+        }
+        const auto yskn_scratch_for = [&](size_t dev_total_b) -> uint64_t {
+            if (!yskn_) return 0;
+            size_t w16 = 0, x16 = 0, yrot = 0;
+            yskn_prompt_sizes(*yskn_, yskn_prompt_rows_for(dev_total_b), w16, x16, yrot);
+            return yskn_dev_scratch + w16 + x16 + yrot;
+        };
+        const int64_t nkv = std::max<int64_t>(
+            1, s.n_head_kv.empty() ? 1 : *std::max_element(s.n_head_kv.begin(), s.n_head_kv.end()));
+        const int64_t chunk = std::max<int64_t>(opt_.prompt_chunk, opt_.max_t);
+        const char* qsa_mode_env = strata::env_get("QSA_MODE");
+        const std::string qsa_mode_s = qsa_mode_env ? std::string(qsa_mode_env) : std::string();
+        const bool qsa_env_off = qsa_mode_s == "off";
+        const bool qsa_pre_loop = qsa_mode_s == "pre_loop";
+        const char* qsa_dense = strata::env_get("SENSENOVA_QSA_DENSE");
+        const bool qsa_sn = s.arch == ModelArch::SenseNovaLoop && !qsa_env_off &&
+                            !(qsa_dense && std::strtol(qsa_dense, nullptr, 10) != 0);
+        const bool qsa_q35_sidecar = s.arch == ModelArch::Qwen35 && !qsa_env_off && !opt_.qsa_indexer.empty();
+        const bool qsa_q35_gguf = s.arch == ModelArch::Qwen35 && !qsa_env_off && opt_.qsa_indexer.empty();
+        if (qsa_q35_sidecar) head += file_size_or_zero(opt_.qsa_indexer);
+        const int64_t qsa_cut = loop_ad_.active ? loop_ad_.core_start : 24;
+        const int64_t snap_mult = 1 + (mtp ? std::min<int64_t>(opt_.spec - 1, opt_.max_t - 1) : 0);
+        const bool gdn_defer_auto = !glm_ && !(mtp && opt_.pipeline_windows >= 2);
+        const auto eval_need = [&](int64_t cells_cap, std::vector<uint64_t>& fixed_l, std::vector<uint64_t>& kv_l,
+                                   uint64_t& mtp_kv, uint64_t& draft_snap) {
+            fixed_l.assign(static_cast<size_t>(nl), 0);
+            kv_l.assign(static_cast<size_t>(nl), 0);
+            std::vector<bool> phys_counted(static_cast<size_t>(phys_nl), false);
+            uint64_t rec_snap_b = 0;
+            int64_t n_gdn = 0;
+            for (int64_t l = 0; l < nl; ++l) {
+                const size_t ul = static_cast<size_t>(l);
+                fixed_l[ul] = yskn_b[ul];
+                const int64_t pl = phys_layer_of(l);
+                if (pl >= 0 && pl < phys_nl && !phys_counted[static_cast<size_t>(pl)]) {
+                    fixed_l[ul] += phys_block[static_cast<size_t>(pl)];
+                    phys_counted[static_cast<size_t>(pl)] = true;
+                }
+                if (s.arch == ModelArch::SenseNovaLoop && l != pl && l < phys_nl && !phys_counted[ul]) {
+                    fixed_l[ul] += phys_block[ul];
+                    phys_counted[ul] = true;
+                }
+                const bool has_qsa_here =
+                    !s.recurrent[ul] && (!qsa_pre_loop || pl < qsa_cut) &&
+                    ((qsa_sn && model_ != nullptr &&
+                      model_->find("blk." + std::to_string(l) + ".indexer.q_proj.weight") != nullptr) ||
+                     qsa_q35_sidecar ||
+                     (qsa_q35_gguf && model_ != nullptr &&
+                      model_->find("blk." + std::to_string(pl) + ".indexer.q_proj.weight") != nullptr));
+                if (has_qsa_here)
+                    fixed_l[ul] += static_cast<uint64_t>(cells_cap / 4 + 1) * 128 * 4 +
+                                   static_cast<uint64_t>(4 + 3 * opt_.max_t) * 128 * 4 + 4;
+                if (s.recurrent[ul]) {
+                    const uint64_t rb = gdn_layer_state_bytes(s);
+                    fixed_l[ul] += (gdn_defer_auto ? uint64_t{1} : static_cast<uint64_t>(snap_mult)) * rb;
+                    rec_snap_b += rb;
+                    ++n_gdn;
+                } else {
+                    const int64_t cells = s.layer_swa(l) ? std::min<int64_t>(cells_cap, s.swa_window + chunk) : cells_cap;
+                    kv_l[ul] = static_cast<uint64_t>(cells * nkv);
+                }
+            }
+            const uint64_t gdn_rec_b =
+                static_cast<uint64_t>(n_gdn) * static_cast<uint64_t>(opt_.max_t) *
+                static_cast<uint64_t>(2 * (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) + 2 * s.ssm_dt_rank) * 4;
+            draft_snap = opt_.draft_windows > 0
+                             ? (gdn_defer_auto ? gdn_rec_b : static_cast<uint64_t>(opt_.draft_windows) * rec_snap_b)
+                             : (mtp && gdn_defer_auto ? gdn_rec_b : 0);
+            mtp_kv = mtp ? static_cast<uint64_t>(cells_cap) * static_cast<uint64_t>(nkv) : 0;
+        };
+        const bool kv_auto_unpicked =
+            opt_.kv_auto && !opt_.kv_int8 && opt_.kv_q4 == 0 && opt_.kv_tcq == 0 && opt_.kv_i4r == 0;
+        const bool rot_ok = kv_rot_supported(s);
+        const uint64_t plan_kv_row = plan_kv_row_bytes(s, opt_);
+        const int64_t alone_cells = auto_max_cells_ ? std::min<int64_t>(auto_max_cap_, 4096) : opt_.max_cells;
+        const int64_t split_cells = opt_.max_cells;
+        std::vector<uint64_t> fixed_alone, kv_alone;
+        uint64_t mtp_kv_alone = 0, draft_snap_alone = 0;
+        eval_need(alone_cells, fixed_alone, kv_alone, mtp_kv_alone, draft_snap_alone);
+
+        std::vector<size_t> dev_f(static_cast<size_t>(n), 0), dev_t(static_cast<size_t>(n), 0);
+        std::vector<uint64_t> dev_free(static_cast<size_t>(n), 0);
+        for (int d = 0; d < n; ++d) {
+            const size_t ud = static_cast<size_t>(d);
+            const OnDevice on(split_devs_[ud]);
+            if (!strata::gpu::mem_info(&dev_f[ud], &dev_t[ud])) {
+                err = "plain model: a GPU's memory is unknown";
+                return false;
+            }
+            dev_free[ud] = d == 0 ? counted_free(dev_f[0], dev_f[0], opt_.vram_free_mib)
+                                  : static_cast<uint64_t>(dev_f[ud]);
+        }
+        const uint64_t U =
+            static_cast<uint64_t>(std::max<int64_t>(opt_.prompt_chunk > 0 ? opt_.prompt_chunk : opt_.max_t, opt_.max_t));
+        const uint64_t N = static_cast<uint64_t>(std::max<int64_t>(s.n_embd, 0));
+        const uint64_t NH = static_cast<uint64_t>(std::max<int64_t>(s.n_head, 0));
+        const uint64_t HD = static_cast<uint64_t>(std::max<int64_t>(s.key_length, 0));
+        const uint64_t NKV = static_cast<uint64_t>(nkv);
+        const uint64_t FS = static_cast<uint64_t>(std::max<int64_t>(s.n_ff, 0));
+        const uint64_t ZV = static_cast<uint64_t>(std::max<int64_t>(s.ssm_d_inner, 0));
+        const uint64_t C = static_cast<uint64_t>(std::max<int64_t>(2 * s.ssm_n_group * s.ssm_d_state, 0)) + ZV;
+        const uint64_t HV = static_cast<uint64_t>(std::max<int64_t>(s.ssm_dt_rank, 0));
+        const uint64_t QW = 2 * NH * HD;
+        const uint64_t max_in = std::max<uint64_t>({N, ZV, NH * HD, FS});
+        const uint64_t core_act_b =
+            opt_.prompt_chunk > 0
+                ? U * (5 * N * 4 + max_in * 2 + (QW + 3 * NH * HD + 3 * NKV * HD) * 4 + 2 * FS * 4 +
+                       (ZV > 0 ? (2 * C + 2 * ZV + 4 * HV) * 4 + ZV * 2 : 0))
+                : 0ull;
+        const uint64_t gemm_and_rt_b = 2 * FS * N * 2 + (768ull << 20);
+        const VramTierProfile vp0 = detect_vram_tier_profile(dev_t[0], dev_free[0]);
+        const uint64_t alone_pad =
+            (yskn_ || rad_) && opt_.draft_reserve_bytes > 0
+                ? (448ull << 20)
+                : std::max<uint64_t>(vp0.prompt_pad_bytes, core_act_b + gemm_and_rt_b);
+        const uint64_t res0_alone =
+            (opt_.reserve_mib >= 0 ? (static_cast<uint64_t>(opt_.reserve_mib) << 20)
+                                   : core::vram_room(dev_t[0], /*parts*/ 1, kTierRoomLeast) + alone_pad) +
+            draft_snap_alone + opt_.draft_reserve_bytes + yskn_scratch_for(dev_t[0]) + head + mtp_weights;
+        uint64_t total_alone = mtp_kv_alone * plan_kv_row;
+        for (int64_t l = 0; l < nl; ++l)
+            total_alone += fixed_alone[static_cast<size_t>(l)] + kv_alone[static_cast<size_t>(l)] * plan_kv_row;
+        const bool alone_fits =
+            (total_alone + head > 0 && res0_alone <= dev_free[0] && total_alone <= dev_free[0] - res0_alone);
+        if (alone_fits && opt_.split_skip_if_fits && role != "split") {
+            opt_.split_at.clear();
+            split_devs_.clear();
+            opt_.split_auto = false;
+            return true;
+        }
+        std::vector<double> room(static_cast<size_t>(n), 0.0);
+        std::vector<uint64_t> fixed_split, kv_split;
+        uint64_t chosen_split_row = plan_kv_row;
+        double room_sum = 0.0;
+        const auto check_split_with = [&](uint64_t row_b, int64_t cells_cap) -> bool {
+            if (nl < n) return false;
+            std::vector<uint64_t> f_try, kv_try;
+            uint64_t mtp_kv_try = 0, draft_snap_try = 0;
+            eval_need(cells_cap, f_try, kv_try, mtp_kv_try, draft_snap_try);
+            std::vector<double> room_try(static_cast<size_t>(n), 0.0);
+            double sum_try = 0.0;
+            bool all_pos = true;
+            for (int d = 0; d < n; ++d) {
+                const size_t ud = static_cast<size_t>(d);
+                const VramTierProfile vpd = detect_vram_tier_profile(dev_t[ud], dev_free[ud]);
+                const uint64_t pad_d =
+                    (yskn_ || rad_) && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : vpd.prompt_pad_bytes;
+                const int64_t res_mib_d =
+                    d == 0 ? opt_.reserve_mib : (opt_.reserve_later_mib >= 0 ? opt_.reserve_later_mib : opt_.reserve_mib);
+                const uint64_t tail_d =
+                    d == n - 1 ? (head + mtp_weights + mtp_kv_try * row_b + draft_snap_try + opt_.draft_reserve_bytes)
+                               : 0ull;
+                const uint64_t res_d =
+                    (res_mib_d >= 0 ? (static_cast<uint64_t>(res_mib_d) << 20)
+                                    : core::vram_room(dev_t[ud], /*parts*/ 1, kTierRoomLeast) + pad_d) +
+                    yskn_scratch_for(dev_t[ud]) + tail_d;
+                const uint64_t r = dev_free[ud] > res_d ? (dev_free[ud] - res_d) : 0ull;
+                if (r == 0) all_pos = false;
+                room_try[ud] = static_cast<double>(r);
+                sum_try += room_try[ud];
+            }
+            uint64_t body_try = 0;
+            for (int64_t l = 0; l < nl; ++l)
+                body_try += f_try[static_cast<size_t>(l)] + kv_try[static_cast<size_t>(l)] * row_b;
+            if (!all_pos || sum_try <= 0.0 || static_cast<double>(body_try) > sum_try) return false;
+            room = std::move(room_try);
+            fixed_split = std::move(f_try);
+            kv_split = std::move(kv_try);
+            chosen_split_row = row_b;
+            room_sum = sum_try;
+            return true;
+        };
+        bool split_fits = check_split_with(plan_kv_row, split_cells);
+        if (!split_fits && kv_auto_unpicked) {
+            const uint64_t min_res_row =
+                (opt_.kv_prefer_rot && rot_ok)
+                    ? kv_row_bytes_for(s, false, 0, 0, 4)
+                    : ((s.key_length == 256 && s.arch != ModelArch::Plamo3)
+                           ? kv_row_bytes_for(s, false, 0, 4, 0)
+                           : kv_row_bytes_for(s, true, 0, 0, 0));
+            if (min_res_row < plan_kv_row) split_fits = check_split_with(min_res_row, split_cells);
+        }
+        if (!split_fits && opt_.kv_resident != 0 && split_cells >= 65536 && (opt_.kv_tcq == 0 || opt_.kv_auto)) {
+            const int64_t ps = attn_shapes().page_size;
+            const int64_t ring_cells = std::min<int64_t>(split_cells, (32768 + opt_.max_t + ps - 1) / ps * ps);
+            const uint64_t stream_row = kv_auto_unpicked ? kv_row_bytes_for(s, true, 0, 0, 0) : plan_kv_row;
+            split_fits = check_split_with(stream_row, ring_cells);
+        }
+        if (!alone_fits && !split_fits && role != "split" && !opt_.split_roles_helper &&
+            !(opt_.split_roles_explicit && opt_.split_roles_mode == SplitRolesMode::Helper)) {
+            opt_.split_at.clear();
+            split_devs_.clear();
+            opt_.split_auto = false;
+            return true;
+        }
+        std::vector<int64_t> dense_cuts;
+        if (split_fits) {
+            std::vector<double> cum_cost(static_cast<size_t>(nl) + 1, 0.0);
+            for (int64_t l = 0; l < nl; ++l) {
+                const size_t ul = static_cast<size_t>(l);
+                const double lc = static_cast<double>(fixed_split[ul] + kv_split[ul] * chosen_split_row);
+                cum_cost[ul + 1] = cum_cost[ul] + lc;
+            }
+            const double total_cost = cum_cost[static_cast<size_t>(nl)];
+            int64_t prev_l = 0;
+            double cum_room = 0.0;
+            for (int d = 0; d + 1 < n; ++d) {
+                cum_room += room[static_cast<size_t>(d)];
+                const int64_t min_l = prev_l + 1;
+                const int64_t max_l = nl - (n - 1 - d);
+                int64_t best_l = min_l;
+                if (total_cost > 0.0) {
+                    const double target = (cum_room / room_sum) * total_cost;
+                    double best_diff = std::fabs(cum_cost[static_cast<size_t>(min_l)] - target);
+                    for (int64_t cand = min_l + 1; cand <= max_l; ++cand) {
+                        const double diff = std::fabs(cum_cost[static_cast<size_t>(cand)] - target);
+                        if (diff < best_diff) {
+                            best_diff = diff;
+                            best_l = cand;
+                        }
+                    }
+                } else {
+                    const int64_t take = std::max<int64_t>(
+                        1, static_cast<int64_t>(std::llround((room[static_cast<size_t>(d)] / room_sum) *
+                                                             static_cast<double>(nl))));
+                    best_l = std::clamp<int64_t>(prev_l + take, min_l, max_l);
+                }
+                prev_l = best_l;
+                dense_cuts.push_back(best_l);
+            }
+        }
+        SplitRoleInputs ri;
+        ri.alone_ms = alone_fits ? 1.0 : 1e30;
+        ri.split_ms = split_fits ? 1.05 : 1e30;
+        ri.feasible_alone = alone_fits;
+        ri.feasible_split = split_fits;
+        ri.alone_holds_all = alone_fits;
+        ri.helper_eligible = false;
+        ri.helper_held = 0;
+        ri.roles_helper = opt_.split_roles_helper;
+        ri.roles_mode = opt_.split_roles_mode;
+        ri.roles_explicit = opt_.split_roles_explicit;
+        ri.skip_if_fits = opt_.split_skip_if_fits;
+        ri.role = role;
+        const SplitRoleChoice ch = choose_split_role(ri);
+        if (ch.role == SplitRole::Error) {
+            err = "plain model: dense --layer-split auto: " + ch.error_reason;
+            return false;
+        }
+        if (ch.role == SplitRole::Split) {
+            opt_.split_at = std::move(dense_cuts);
+        } else {
+            opt_.split_at.clear();
+            split_devs_.clear();
+            opt_.split_auto = false;
+        }
+        return true;
+    }
+    if (M < n || model_ == nullptr) return true;
+    const int64_t nl = s.n_layer;
     uint64_t head = 0;
-    if (size_t at = 0; const TensorInfo* t = model_->find(head_name(), &at)) head = uploaded_bytes(*t);
-    // a MoE layer's experts (the largest layer's three tensors: a file's layers can differ in type), and whether the
-    // last GPU runs the MTP layer as well
-    uint64_t layer_b = 0;
-    for (int64_t l = 0; l < s.n_layer; ++l) {
+    if (size_t at = 0; const TensorInfo* t = model_->find(head_name(), &at)) head += uploaded_bytes(*t);
+    if (size_t at = 0; const TensorInfo* t = model_->find("output_norm.weight", &at)) head += uploaded_bytes(*t);
+    const bool mtp = opt_.spec >= 2 && model_->find("blk." + std::to_string(nl) + ".nextn.eh_proj.weight") != nullptr;
+    // a MoE layer's experts (the largest layer's three tensors: a file's layers can differ in type), plus total expert
+    // and non-expert (dense trunk + KV + GDN) bytes so 256K context is deducted from each stage's expert headroom.
+    std::vector<uint64_t> blk_b(static_cast<size_t>(nl), 0), exp_up_b(static_cast<size_t>(nl), 0);
+    uint64_t mtp_non_exp_w = 0, mtp_exp_b = 0;
+    for (size_t i = 0; i < model_->size(); ++i)
+        for (const TensorInfo& ti : model_->shard(i).tensors()) {
+            if (ti.name.rfind("blk.", 0) != 0) continue;
+            const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
+            const bool is_exp = ti.name.find("_exps.weight") != std::string::npos;
+            if (l >= 0 && l < nl) {
+                const uint64_t b = uploaded_bytes(ti);
+                blk_b[static_cast<size_t>(l)] += b;
+                if (is_exp) exp_up_b[static_cast<size_t>(l)] += b;
+            } else if (mtp && l == nl) {
+                if (is_exp) mtp_exp_b += tensor_payload_bytes(ti);
+                else mtp_non_exp_w += uploaded_bytes(ti);
+            }
+        }
+    uint64_t layer_b = 0, total_exp_b = mtp_exp_b;
+    for (int64_t l = 0; l < nl; ++l) {
         if (!s.layer_routes(l)) continue;
         uint64_t b = 0;
         for (const char* w : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"})
             if (size_t at = 0; const TensorInfo* t = model_->find("blk." + std::to_string(l) + "." + w + ".weight", &at))
                 b += tensor_payload_bytes(*t);
         layer_b = std::max(layer_b, b);
+        total_exp_b += b;
     }
-    const bool mtp = opt_.spec >= 2 && model_->find("blk." + std::to_string(s.n_layer) + ".nextn.eh_proj.weight") != nullptr;
-    std::vector<double> room((size_t) n, 0.0), link((size_t) n, 0.0);
+    const int64_t nkv = std::max<int64_t>(
+        1, s.n_head_kv.empty() ? 1 : *std::max_element(s.n_head_kv.begin(), s.n_head_kv.end()));
+    const int64_t chunk = std::max<int64_t>(opt_.prompt_chunk, opt_.max_t);
+    const auto non_exp_for = [&](int64_t cells_cap, uint64_t& mtp_ne_out) -> uint64_t {
+        uint64_t tot = 0;
+        for (int64_t l = 0; l < nl; ++l) {
+            const size_t ul = static_cast<size_t>(l);
+            const uint64_t d_w = blk_b[ul] > exp_up_b[ul] ? (blk_b[ul] - exp_up_b[ul]) : 0ull;
+            const int64_t cells = s.layer_swa(l) ? std::min<int64_t>(cells_cap, s.swa_window + chunk) : cells_cap;
+            const uint64_t state_kv =
+                s.recurrent[ul] ? gdn_layer_state_bytes(s) : plan_attn_layer_kv_bytes(s, opt_, cells, nkv);
+            tot += d_w + state_kv;
+        }
+        mtp_ne_out = mtp ? (mtp_non_exp_w + plan_attn_layer_kv_bytes(s, opt_, cells_cap, nkv)) : 0ull;
+        return tot;
+    };
+    uint64_t mtp_non_exp_b = 0;
+    const uint64_t total_non_exp_b = non_exp_for(opt_.max_cells, mtp_non_exp_b);
+    std::vector<double> room(static_cast<size_t>(n), 0.0), link(static_cast<size_t>(n), 0.0);
+    std::vector<uint64_t> dev_free_b(static_cast<size_t>(n), 0), dev_base_res(static_cast<size_t>(n), 0);
+    double room_sum = 0.0;
     for (int d = 0; d < n; ++d) {
-        const OnDevice on(split_devs_[(size_t) d]);
+        const size_t ud = static_cast<size_t>(d);
+        const OnDevice on(split_devs_[ud]);
         size_t f = 0, t = 0;
         if (!strata::gpu::mem_info(&f, &t)) { err = "plain model: a GPU's memory is unknown"; return false; }
-        const uint64_t free_b = f, total_b = t;   // (mem_info applies STRATA_VRAM_LIMIT_MIB)
-        const uint64_t reserve =
-            core::vram_room(total_b, /*parts*/ 1, kTierRoomLeast) + (1ull << 30) + (d == n - 1 ? head : 0);
-        room[(size_t) d] = free_b > reserve ? (double) (free_b - reserve) : 0.0;
-        link[(size_t) d] = std::max(0.0, probe_host_to_device_gbps()) * 1e9;
+        const uint64_t free_b = d == 0 ? counted_free(f, f, opt_.vram_free_mib) : static_cast<uint64_t>(f);
+        const int64_t res_mib_d =
+            d == 0 ? opt_.reserve_mib : (opt_.reserve_later_mib >= 0 ? opt_.reserve_later_mib : opt_.reserve_mib);
+        const uint64_t base_res = res_mib_d >= 0 ? (static_cast<uint64_t>(res_mib_d) << 20)
+                                                 : core::vram_room(t, /*parts*/ 1, kTierRoomLeast);
+        dev_free_b[ud] = free_b;
+        dev_base_res[ud] = base_res;
+        const uint64_t stage_non_exp = std::max<uint64_t>(
+            1ull << 30, total_non_exp_b / static_cast<uint64_t>(n) + (d == n - 1 ? mtp_non_exp_b : 0) + (512ull << 20));
+        const uint64_t reserve = base_res + stage_non_exp + (d == n - 1 ? head : 0);
+        room[ud] = free_b > reserve ? static_cast<double>(free_b - reserve) : 0.0;
+        room_sum += room[ud];
+        link[ud] = std::max(0.0, probe_host_to_device_gbps()) * 1e9;
+    }
+    if (room_sum <= 0.0) {
+        for (int d = 0; d < n; ++d) {
+            const size_t ud = static_cast<size_t>(d);
+            const uint64_t reserve = dev_base_res[ud] + (1ull << 30) + (d == n - 1 ? head : 0);
+            room[ud] = dev_free_b[ud] > reserve ? static_cast<double>(dev_free_b[ud] - reserve) : 0.0;
+        }
     }
     const std::vector<int64_t> count = choose_split_by_room(M, layer_b, mtp, room, link);
     if (count.empty()) return true;
     int64_t seen = 0, l = 0, want = 0;
     for (int d = 0; d + 1 < n; ++d) {
-        want += count[(size_t) d];
-        while (l < s.n_layer && seen < want) seen += s.layer_routes(l++) ? 1 : 0;
-        if (l >= s.n_layer) break;
+        want += count[static_cast<size_t>(d)];
+        while (l < nl && seen < want) seen += s.layer_routes(l++) ? 1 : 0;
+        if (l >= nl) break;
         opt_.split_at.push_back(l);
     }
-    if ((int) opt_.split_at.size() != n - 1) opt_.split_at.clear();
+    if (static_cast<int>(opt_.split_at.size()) != n - 1) opt_.split_at.clear();
+    if (opt_.profile.empty() && opt_.split_skip_mode != SkipIfFitsMode::Off &&
+        opt_.expert_cache_remote[0] <= 0 && opt_.expert_cache_remote[1] <= 0 && opt_.expert_cache_remote[2] <= 0 &&
+        opt_.remote_device.empty()) {
+        const int64_t alone_cells = auto_max_cells_ ? std::min<int64_t>(auto_max_cap_, 4096) : opt_.max_cells;
+        uint64_t mtp_ne_alone = 0;
+        const uint64_t non_exp_alone = non_exp_for(alone_cells, mtp_ne_alone);
+        const uint64_t need_alone = dev_base_res[0] + (1ull << 30) + head + non_exp_alone + mtp_ne_alone + total_exp_b;
+        if (total_exp_b > 0 && need_alone <= dev_free_b[0]) {
+            const char* role_env = strata::env_get("SPLIT_ROLE");
+            const std::string role = role_env != nullptr ? role_env : "";
+            SplitRoleInputs ri;
+            ri.alone_ms = 1.0;
+            ri.split_ms = 1.05;
+            ri.feasible_alone = true;
+            ri.feasible_split = !opt_.split_at.empty();
+            ri.alone_holds_all = true;
+            ri.helper_eligible = false;
+            ri.helper_held = 0;
+            ri.roles_helper = opt_.split_roles_helper;
+            ri.roles_mode = opt_.split_roles_mode;
+            ri.roles_explicit = opt_.split_roles_explicit;
+            ri.skip_if_fits = opt_.split_skip_if_fits ||
+                              (opt_.split_skip_mode == SkipIfFitsMode::Auto && opt_.pipeline_windows <= 1 &&
+                               opt_.batch_groups <= 1);
+            ri.role = role;
+            const SplitRoleChoice ch = choose_split_role(ri);
+            if (ch.role == SplitRole::Error) {
+                err = "plain model: --layer-split auto: " + ch.error_reason;
+                return false;
+            }
+            if (ch.role != SplitRole::Split) {
+                std::fprintf(stderr, "xestrata plain: --layer-split auto: %s holds all experts and context - one GPU\n",
+                             strata::gpu::device_name(split_devs_[0]).c_str());
+                opt_.split_at.clear();
+                split_devs_.clear();
+                opt_.split_auto = false;
+                return true;
+            }
+        }
+    }
     for (int d = 0; d < n; ++d)
         std::fprintf(stderr, "xestrata plain: --layer-split auto: %s, %.1f GiB for experts, %.1f GB/s from the host: %lld "
-                             "MoE layers\n", strata::gpu::device_name(split_devs_[(size_t) d]).c_str(),
-                     room[(size_t) d] / 1073741824.0, link[(size_t) d] / 1e9, (long long) count[(size_t) d]);
+                             "MoE layers\n", strata::gpu::device_name(split_devs_[static_cast<size_t>(d)]).c_str(),
+                     room[static_cast<size_t>(d)] / 1073741824.0, link[static_cast<size_t>(d)] / 1e9,
+                     static_cast<long long>(count[static_cast<size_t>(d)]));
     return split_auto_role(err);
 }
 
@@ -2598,7 +4099,7 @@ bool PlainModel::split_auto_role(std::string& err) {
         return true;
     const ModelSpec& s = spec_;
     const int64_t L = s.n_layer, E = s.n_expert, M = s.n_moe_layers();
-    if (M < 1 || E < 1 || opt_.profile.empty()) return true;
+    if (M < 1 || E < 1 || opt_.profile.empty() || model_ == nullptr) return true;
     // The choice prices a single-token decode window and is unreliable for plain's MTP verify window (which pipelines
     // the stages across the GPUs).  Measured (B70 + RTX 4070, both models MTP): ornith alone decoded 6.7% faster than
     // the split (the choice right); q36 alone decoded 6% slower at 1K and 18.5% slower at 32K, the prompt 13.5% slower
@@ -2607,7 +4108,15 @@ bool PlainModel::split_auto_role(std::string& err) {
     // XESTRATA_SPLIT_ROLE=split/helper forces a role either way.  generate.cpp keeps its own use of the shared choice.
     const char* role_auto = strata::env_get("SPLIT_ROLE_AUTO");
     const char* role_force = strata::env_get("SPLIT_ROLE");
-    const bool choice_on = (role_auto != nullptr && std::string(role_auto) == "1") ||
+    // Explicit --split-roles, --layer-split auto with new mode, default SkipIfFitsMode::Auto (unless
+    // XESTRATA_SPLIT_ROLE_AUTO=0), or XESTRATA_SPLIT_ROLE activate the shared role selector.
+    const bool auto_off = role_auto != nullptr && std::string(role_auto) == "0";
+    const bool explicit_new_req =
+        opt_.split_roles_explicit || opt_.split_roles_helper || opt_.split_roles_mode != SplitRolesMode::Any;
+    const bool auto_skip_req =
+        !auto_off && (opt_.split_skip_if_fits || opt_.split_skip_mode == SkipIfFitsMode::Auto);
+    const bool choice_on = explicit_new_req || auto_skip_req ||
+                           (role_auto != nullptr && std::string(role_auto) == "1") ||
                            (role_force != nullptr && role_force[0] != '\0');
     if (!choice_on) return true;
     // the profile, its MoE layer indices read as the trunk's blocks (the prediction's layers are the blocks).  A
@@ -2648,9 +4157,8 @@ bool PlainModel::split_auto_role(std::string& err) {
         dense_all += (uint64_t) dense_l[(size_t) l];
         const int64_t cells = s.layer_swa(l) ? std::min<int64_t>(opt_.max_cells, s.swa_window + chunk) : opt_.max_cells;
         kv_l[(size_t) l] = s.recurrent[(size_t) l]
-                               ? (int64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state +
-                                            (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4
-                               : cells * nkv * s.key_length * 2 * (opt_.kv_int8 ? 1 : 2);
+                               ? static_cast<int64_t>(gdn_layer_state_bytes(s))
+                               : static_cast<int64_t>(plan_attn_layer_kv_bytes(s, opt_, cells, nkv));
     }
     // the measurements, per GPU (the first, then the second): free memory, read bandwidth, link, small-copy latency
     std::vector<int64_t> free0((size_t) n), reserve((size_t) n);
@@ -2689,8 +4197,11 @@ bool PlainModel::split_auto_role(std::string& err) {
         const OnDevice on(split_devs_[(size_t) d]);
         size_t f = 0, t = 0;
         if (!strata::gpu::mem_info(&f, &t)) { err = "plain model: a GPU's memory is unknown"; return false; }
-        free0[(size_t) d] = (int64_t) f;
-        reserve[(size_t) d] = (int64_t) (core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + (1ull << 30));
+        free0[(size_t) d] = (int64_t) (d == 0 ? counted_free(f, f, opt_.vram_free_mib) : f);
+        reserve[(size_t) d] = (int64_t) ((d == 0 && opt_.reserve_mib >= 0
+                                              ? (uint64_t) opt_.reserve_mib << 20
+                                              : core::vram_room(t, /*parts*/ 1, kTierRoomLeast)) +
+                                         (1ull << 30));
         bw[(size_t) d] = core::split_gpu_bandwidth(split_devs_[(size_t) d]);
         link_gbps[(size_t) d] = std::max(0.0, probe_host_to_device_gbps());
         const double copy_ms = core::probe_copy_latency_ms();
@@ -2757,11 +4268,12 @@ bool PlainModel::split_auto_role(std::string& err) {
     const bool helper_eligible = helper_takes && opt_.pipeline_windows <= 0 && opt_.batch_slots <= 0 && role != "split";
     core::HelperCachePrediction hc;
     if (helper_eligible) {
-        double submit_ms = 0.0, layer_ms = 0.0;
-        {
-            const OnDevice on(split_devs_[1]);
-            layer_ms = core::probe_helper_layer_ms(submit_ms);
-        }
+        const core::HelperLayerProbe hp =
+            core::probe_helper_layer_cached(split_devs_[0], split_devs_[1], "host_staging",
+                                            strata::env_auto("REMOTE_FP16") != 0 ? "fp16" : "f32",
+                                            strata::env_auto("REMOTE_REDUCE") != 0, "plain");
+        double submit_ms = hp.ok() ? hp.submit_ms : 0.0;
+        double layer_ms = hp.ok() ? (hp.submit_ms + hp.exec_after_submit_ms) : -1.0;
         if (layer_ms < 0.0) { layer_ms = 2.0 * side_ms[1]; submit_ms = 0.0; }
         const double rt = layer_ms + (link_gbps[1] > 0.0 ? 2.0 * hand_bytes / (link_gbps[1] * 1e6) : 0.0);
         core::HelperCacheInputs hi;
@@ -2797,10 +4309,21 @@ bool PlainModel::split_auto_role(std::string& err) {
     ri.gain = gain;
     ri.helper_gain = hgain;
     ri.roles_helper = opt_.split_roles_helper;
-    ri.skip_if_fits = opt_.split_skip_if_fits;
+    ri.roles_mode = opt_.split_roles_mode;
+    ri.roles_explicit = opt_.split_roles_explicit;
+    ri.feasible_alone = alone_r.startable;
+    ri.feasible_split = split_r.startable;
+    const bool effective_skip =
+        opt_.split_skip_if_fits ||
+        (opt_.split_skip_mode == SkipIfFitsMode::Auto && opt_.pipeline_windows <= 1 && opt_.batch_groups <= 1);
+    ri.skip_if_fits = effective_skip;
     ri.helper_eligible = helper_eligible;
     ri.role = role;
     const core::SplitRoleChoice choice = core::choose_split_role(ri);
+    if (choice.role == core::SplitRole::Error) {
+        err = "plain model: --layer-split auto: " + choice.error_reason;
+        return false;
+    }
     if (helper_eligible)
         std::fprintf(stderr, "xestrata plain: --layer-split auto: %s as a helper expert cache instead: %.1f ms per window "
                              "(%lld more experts there, ~%.1f%% of the routed mass on the GPUs) against %.1f split -> %s\n",
@@ -2810,16 +4333,23 @@ bool PlainModel::split_auto_role(std::string& err) {
         std::fprintf(stderr, "xestrata plain: layer split skipped (--split-skip-if-fits): %s holds every one of the %zu "
                              "profiled pairs - one GPU\n", strata::gpu::device_name(split_devs_[0]).c_str(), prof.size());
         opt_.split_at.clear();
+        split_devs_.clear();
+        opt_.split_auto = false;
     } else if (choice.role == core::SplitRole::Helper) {
+        opt_.remote_device = std::to_string(split_devs_[1]);
         opt_.expert_cache_remote[0] = (int) hc.held;
         opt_.split_at.clear();
+        split_devs_.clear();
         std::fprintf(stderr, "xestrata plain: --layer-split auto: the second GPU a helper expert cache (%lld experts)\n",
                      (long long) hc.held);
     } else if (choice.role == core::SplitRole::Alone) {
-        std::fprintf(stderr, "xestrata plain: --layer-split auto: %s alone (%.1f ms per window) - the second GPU's role is "
-                             "not predicted %.0f%% shorter (XESTRATA_SPLIT_GAIN_PCT, XESTRATA_SPLIT_ROLE)\n",
-                     strata::gpu::device_name(split_devs_[0]).c_str(), alone_ms, 100.0 * gain);
+        std::fprintf(stderr, "xestrata plain: --layer-split auto: %s alone (%.1f ms per window) - %s\n",
+                     strata::gpu::device_name(split_devs_[0]).c_str(), alone_ms,
+                     choice.has_contender ? "the second GPU's role is not predicted shorter by margin"
+                                          : "no feasible secondary GPU role");
         opt_.split_at.clear();
+        split_devs_.clear();
+        opt_.split_auto = false;
     }
     return true;
 }
@@ -2883,8 +4413,9 @@ bool PlainModel::load_qwen(std::string& err) {
     nemotron_ = s.arch == ModelArch::NemotronH;
     // a dense model's decode windows with a graph or straight onto the stream, whichever is faster on this GPU
     // (StepForm, timed in stage_forward).  The other models keep their graphs: their windows answer the CPU's rings
-    // between graph segments
-    if (!dense_) step_form_.fix(0);
+    // between graph segments.  Under TP, bypass single-GPU whole-window graph capture (B16).
+    if (tp_degree_ > 1) step_form_.fix(1);
+    else if (!dense_) step_form_.fix(0);
     if ((opt_.encoder || opt_.stream_blocks) &&
         (!opt_.encoder || !dense_ || !opt_.split_at.empty() || opt_.split_auto)) {
         err = "plain model: an encoder (streamed or not) is a dense model (qwen35, qwen3) on one GPU";
@@ -2949,7 +4480,8 @@ bool PlainModel::load_qwen(std::string& err) {
         const GgufModel& m = *model_;
         if (!load_hadamard(err)) return false;
         if (!load_embedding(err)) return false;
-        if (last() || cpu_tail_ != nullptr) {   // the head: the last stage's (an encoder's: none; a CPU tail's: here)
+        const bool load_head = (last() || cpu_tail_ != nullptr) && !(tp_degree_ > 1 && tp_rank_ > 0);
+        if (load_head) {   // the head: the last stage's (an encoder's: none; a CPU tail's: here; TP rank 0 only)
             if ((!opt_.encoder && !upload(m, head_name(), head_, err)) ||
                 !upload_f32(m, "output_norm.weight", (uint64_t) s.n_embd, out_norm_, err))
                 return false;
@@ -2964,9 +4496,10 @@ bool PlainModel::load_qwen(std::string& err) {
     // Native .rad [QKV|Z] / [gate|up] already use their IQR paths; safetensors, .yskn and borrowed/streamed
     // blocks keep their own layouts. GGUF packs replace the original bytes; the corresponding activation slab
     // below also replaces existing slots, so neither reserves extra prefill VRAM under W0-3.
-    if (dense_ && model_ != nullptr && !rad_ && !yskn_ && !opt_.encoder && !opt_.stream_blocks && !loop_ad_.active &&
-        opt_.prompt_chunk > 0 && s.n_ff > 0 && s.n_ff % 64 == 0 && strata::env_auto("COMBINE_QKV_GU") != 0 &&
-        !prefill::prefill_fp32_ref_enabled() && !k::no_xmx() && k::has_form(k::MatrixForm::f16_grouped)) {
+    if (tp_degree_ <= 1 && dense_ && model_ != nullptr && !rad_ && !yskn_ && !opt_.encoder && !opt_.stream_blocks &&
+        !loop_ad_.active && opt_.prompt_chunk > 0 && s.n_ff > 0 && s.n_ff % 64 == 0 &&
+        strata::env_auto("COMBINE_QKV_GU") != 0 && !prefill::prefill_fp32_ref_enabled() && !k::no_xmx() &&
+        k::has_form(k::MatrixForm::f16_grouped)) {
         const auto b = PrefillVramBudget::for_device(dev_).snapshot();
         // Preserve the ordinary reserve and draft headroom. The weight pack must fit as ONE allocation.
         const uint64_t reserve = (opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
@@ -3240,7 +4773,7 @@ bool PlainModel::load_qwen(std::string& err) {
     }
     const bool was_auto_max_cells = auto_max_cells_;
     auto resolve_qwen_auto_max_cells = [&](bool before_gdn_snap) -> bool {
-        if (!auto_max_cells_ || !(first() && last()) || cpu_tail_ != nullptr) return true;
+        if (!auto_max_cells_ || !first() || cpu_tail_ != nullptr) return true;
         auto_max_cells_ = false;
         if (opt_.encoder) {
             opt_.max_cells = std::min<int64_t>(auto_max_cap_, 32768);
@@ -3252,7 +4785,48 @@ bool PlainModel::load_qwen(std::string& err) {
             return true;
         }
         const uint64_t free_b = counted_free(fb, fb, opt_.vram_free_mib);
-        uint64_t lay_total = 0, lay_max_blob = 0, per_layer_one_slot = 0;
+        const bool is_split = !last() && !opt_.split_at.empty() && split_devs_.size() >= opt_.split_at.size() + 1;
+        const int n_stages = is_split ? static_cast<int>(opt_.split_at.size()) + 1 : 1;
+        const int64_t phys_nl = loop_ad_.active ? loop_ad_.phys_layers : s.n_layer;
+        const bool want_pl_est = model_mtp_ && opt_.pipeline_windows >= 2 && is_split;
+        const int n_snap_est = before_gdn_snap ? 0 : ((!glm_ && !want_pl_est) ? 0 : n_snap_);
+        uint64_t fallback_per_layer_b = 0;
+        if (st_dir_ != nullptr && le_ > lb_) {
+            fallback_per_layer_b = strata::gpu::device_held() / static_cast<uint64_t>(le_ - lb_);
+        }
+        struct StageBudget {
+            int64_t lb = 0, le = 0;
+            bool is_last = true;
+            uint64_t tb = 0, free_post = 0;
+            uint64_t lay_total = 0, one_slot = 0;
+        };
+        std::vector<StageBudget> stages(static_cast<size_t>(n_stages));
+        for (int si = 0; si < n_stages; ++si) {
+            const size_t idx = static_cast<size_t>(si);
+            auto& sb = stages[idx];
+            sb.lb = si == 0 ? 0 : opt_.split_at[idx - 1];
+            sb.le = si + 1 < n_stages ? opt_.split_at[idx] : s.n_layer;
+            sb.is_last = (si + 1 == n_stages);
+            if (si == 0) {
+                sb.tb = tb;
+                sb.free_post = free_b;
+            } else {
+                size_t sf = 0, st = 0;
+                {
+                    const OnDevice on(split_devs_[idx]);
+                    if (!strata::gpu::mem_info(&sf, &st) || sf == 0) {
+                        opt_.max_cells = std::min<int64_t>(auto_max_cap_, 32768);
+                        return true;
+                    }
+                }
+                const uint64_t fixed_s = stage_fixed_non_kv_bytes(s, opt_, model_.get(), rad_.get(), yskn_.get(),
+                                                                  head_name(), dense_, model_mtp_, phys_nl, sb.lb,
+                                                                  sb.le, sb.is_last, n_snap_est, fallback_per_layer_b);
+                sb.tb = st;
+                sb.free_post = static_cast<uint64_t>(sf) > fixed_s ? (static_cast<uint64_t>(sf) - fixed_s) : 0ull;
+            }
+        }
+        uint64_t lay_total = 0, lay_max_blob = 0;
         if (!dense_) {
             std::vector<int64_t> moe_blocks;
             for (int64_t l = 0; l < s.n_layer; ++l)
@@ -3264,17 +4838,37 @@ bool PlainModel::load_qwen(std::string& err) {
                 const auto& lay = k::cpu::expert_layout();
                 lay_total = lay.total;
                 lay_max_blob = lay.max_blob;
-                for (size_t li = 0; li < lay.bytes.size(); ++li) per_layer_one_slot += lay.bytes[li];
+                for (int si = 0; si < n_stages; ++si) {
+                    auto& sb = stages[static_cast<size_t>(si)];
+                    for (size_t li = 0; li < lay.bytes.size() && li < lay.block.size(); ++li) {
+                        const int64_t bl = lay.block[li];
+                        if ((bl >= sb.lb && bl < sb.le) ||
+                            (sb.is_last && model_mtp_ && !mtp_dense_ && bl == s.n_layer)) {
+                            sb.one_slot += lay.bytes[li];
+                            sb.lay_total += lay.bytes[li] * static_cast<uint64_t>(lay.n_expert);
+                        }
+                    }
+                }
             }
             if (opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 && !opt_.kv_int8 &&
                 lay_total > 0) {
-                const VramTierProfile vp = detect_vram_tier_profile(tb, free_b, lay_total);
-                tight_vram_ = vp.tight;
-                const uint64_t res_est = opt_.reserve_mib >= 0 ? ((uint64_t) opt_.reserve_mib << 20)
-                                         : core::vram_room(tb, 1, kTierRoomLeast) + vp.prompt_pad_bytes;
-                const uint64_t tier_cap = vp.prefer_compressed_kv ? (free_b * 3 / 4) : (free_b / 2);
-                const uint64_t tier_b = std::min<uint64_t>(lay_total + lay_max_blob, tier_cap);
-                const uint64_t kv_room_ref = free_b > res_est + tier_b ? free_b - res_est - tier_b : 0;
+                std::vector<uint64_t> kv_room_ref(static_cast<size_t>(n_stages), 0);
+                for (int si = 0; si < n_stages; ++si) {
+                    const size_t idx = static_cast<size_t>(si);
+                    const auto& sb = stages[idx];
+                    const VramTierProfile svp = detect_vram_tier_profile(sb.tb, sb.free_post, sb.lay_total);
+                    if (si == 0) tight_vram_ = svp.tight;
+                    const int64_t res_mib_s =
+                        si == 0 ? opt_.reserve_mib
+                                : (opt_.reserve_later_mib >= 0 ? opt_.reserve_later_mib : opt_.reserve_mib);
+                    const uint64_t res_est = res_mib_s >= 0 ? (static_cast<uint64_t>(res_mib_s) << 20)
+                                                            : core::vram_room(sb.tb, 1, kTierRoomLeast) + svp.prompt_pad_bytes;
+                    const uint64_t free_after_res = sb.free_post > res_est ? (sb.free_post - res_est) : 0ull;
+                    const uint64_t tier_cap = svp.prefer_compressed_kv ? (free_after_res / 2) : (sb.free_post / 2);
+                    const uint64_t tier_b =
+                        sb.lay_total > 0 ? std::min<uint64_t>(sb.lay_total + lay_max_blob, tier_cap) : 0ull;
+                    kv_room_ref[idx] = free_after_res > tier_b ? (free_after_res - tier_b) : 0ull;
+                }
                 const int64_t ref_cells = std::min<int64_t>(auto_max_cap_, 32768);
                 const int hd = static_cast<int>(qs.head_dim);
                 auto kv_row = [&](bool i8, int q4, int tcq) -> uint64_t {
@@ -3285,51 +4879,29 @@ bool PlainModel::load_qwen(std::string& err) {
                     return i8 ? 2 * i8_row : 4 * (uint64_t) hd;
                 };
                 auto fits_ref = [&](uint64_t row, uint64_t* bytes) -> int64_t {
-                    uint64_t kv = 0;
-                    for (int64_t i = 0; i < n_attn; ++i) {
-                        const int64_t c = (s.swa_window > 0 && i < (int64_t) blocks_.size())
-                                              ? std::min<int64_t>(ref_cells, s.swa_window + std::max<int64_t>(opt_.prompt_chunk, opt_.max_t))
-                                              : ref_cells;
-                        kv += (uint64_t) c * (uint64_t) qs.n_head_kv * row;
+                    uint64_t total_kv = 0;
+                    bool all_ok = true;
+                    for (int si = 0; si < n_stages; ++si) {
+                        const size_t idx = static_cast<size_t>(si);
+                        const auto& sb = stages[idx];
+                        uint64_t kv = 0;
+                        for (int64_t l = sb.lb; l < sb.le; ++l) {
+                            if (blocks_[static_cast<size_t>(l)].attn < 0) continue;
+                            const int64_t c = s.layer_swa(l)
+                                                  ? std::min<int64_t>(ref_cells, s.swa_window + std::max<int64_t>(opt_.prompt_chunk, opt_.max_t))
+                                                  : ref_cells;
+                            kv += static_cast<uint64_t>(c) * static_cast<uint64_t>(qs.n_head_kv) * row;
+                        }
+                        const bool stage_mtp = (si == 0 && !is_split) ? has_mtp_ : (sb.is_last && model_mtp_);
+                        if (stage_mtp) kv += static_cast<uint64_t>(ref_cells) * static_cast<uint64_t>(qs.n_head_kv) * row;
+                        total_kv += kv;
+                        if (kv > kv_room_ref[idx]) all_ok = false;
                     }
-                    if (bytes != nullptr) *bytes = kv;
-                    return kv <= kv_room_ref ? n_attn : 0;
+                    if (bytes != nullptr) *bytes = total_kv;
+                    return all_ok ? n_attn : 0;
                 };
                 auto_kv_format(fits_ref, kv_row, n_attn);
             }
-        }
-        const VramTierProfile vp = detect_vram_tier_profile(tb, free_b, lay_total);
-        tight_vram_ = tight_vram_ || vp.tight;
-        const uint64_t base_reserve =
-            (opt_.reserve_mib >= 0 ? ((uint64_t) opt_.reserve_mib << 20)
-                                   : core::vram_room(tb, 1, kTierRoomLeast)) +
-            opt_.draft_reserve_bytes;
-        uint64_t snap_extra = 0;
-        if (before_gdn_snap && n_gdn_local_ > 0 && (model_mtp_ || opt_.draft_windows > 0 || opt_.suffix_draft > 0)) {
-            snap_extra = (uint64_t) n_gdn_local_ * (uint64_t) opt_.max_t *
-                         (uint64_t) (2 * C + 2 * s.ssm_dt_rank) * 4;
-        }
-        const uint64_t win_buf_est =
-            (uint64_t) opt_.max_t * ((uint64_t) (8 * s.n_embd + 2 * C + 3 * s.ssm_d_inner + n_vocab_) * 4) +
-            (64ull << 20);
-        uint64_t healthy_post = 0, hard_post = 0;
-        if (dense_) {
-            const uint64_t pad = (yskn_ || rad_) && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : vp.prompt_pad_bytes;
-            healthy_post = std::max<uint64_t>(pad, 256ull << 20);
-            hard_post = 128ull << 20;
-        } else {
-            const uint64_t scratch_pad = dynamic_mmvq_scratch_on() ? (32ull << 20) : (64ull << 20);
-            const uint64_t window_b =
-                tier_window_bytes(opt_.max_t, s.n_expert_used, s.n_embd, lay_max_blob, vp.moe_staging_blobs, scratch_pad);
-            const uint64_t fixed_sum = base_reserve + snap_extra + win_buf_est + window_b;
-            const uint64_t rem_after_fixed = free_b > fixed_sum ? (free_b - fixed_sum) : 0;
-            const uint64_t full_tier = lay_total > 0 ? (lay_total + lay_max_blob) : UINT64_MAX;
-            const uint64_t min_slots_b = std::max<uint64_t>(512ull << 20, 4 * per_layer_one_slot);
-            const uint64_t healthy_tier = std::min<uint64_t>(
-                full_tier, std::max<uint64_t>({1536ull << 20, rem_after_fixed / 4, min_slots_b}));
-            const uint64_t hard_tier = std::min<uint64_t>(full_tier, min_slots_b);
-            healthy_post = window_b + healthy_tier;
-            hard_post = window_b + hard_tier;
         }
         const size_t hd = (size_t) qs.head_dim;
         auto kv_one_block = [&](int64_t want) -> uint64_t {
@@ -3347,17 +4919,19 @@ bool PlainModel::load_qwen(std::string& err) {
             ? ((s.swa_window + std::max<int64_t>(opt_.prompt_chunk, opt_.max_t) + qs.page_size - 1) / qs.page_size * qs.page_size)
             : 0;
         const uint64_t slot_mult = (uint64_t) (1 + std::max(0, opt_.batch_slots));
-        auto kv_need_at = [&](int64_t want) -> uint64_t {
+        auto kv_need_for = [&](const StageBudget& sb, int si, int64_t want) -> uint64_t {
             const int64_t aligned = (std::max<int64_t>(want, qs.page_size) + qs.page_size - 1) / qs.page_size * qs.page_size;
             uint64_t total = 0;
-            for (int64_t l = lb_; l < le_; ++l) {
-                const Block& b = blocks_[(size_t) l];
-                if (b.attn < 0) continue;
-                const int64_t c = (b.swa && swa_cap > 0 && opt_.batch_slots == 0) ? std::min<int64_t>(aligned, swa_cap) : aligned;
+            for (int64_t l = sb.lb; l < sb.le; ++l) {
+                if (blocks_[static_cast<size_t>(l)].attn < 0) continue;
+                const int64_t c = (s.layer_swa(l) && swa_cap > 0 && opt_.batch_slots == 0)
+                                      ? std::min<int64_t>(aligned, swa_cap)
+                                      : aligned;
                 total += slot_mult * kv_one_block(c);
                 if (sparse_qsa_) total += (uint64_t) (aligned / 4 + 1) * 128 * 4 + (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
             }
-            if (has_mtp_) total += slot_mult * kv_one_block(aligned);
+            const bool stage_mtp = (si == 0 && !is_split) ? has_mtp_ : (sb.is_last && model_mtp_);
+            if (stage_mtp) total += slot_mult * kv_one_block(aligned);
             const int64_t pages = aligned / qs.page_size;
             total += (uint64_t) pages * 8;
             if (opt_.vision) total += (uint64_t) aligned * 12;
@@ -3366,18 +4940,73 @@ bool PlainModel::load_qwen(std::string& err) {
             if (sparse_qsa_) total += (uint64_t) opt_.max_t * (uint64_t) (aligned / 4 + 1) * 4;
             return total;
         };
-        const uint64_t fixed_core = base_reserve + snap_extra + win_buf_est;
-        const uint64_t room_healthy = free_b > fixed_core + healthy_post ? (free_b - fixed_core - healthy_post) : 0;
-        auto fit = strata::core::context_that_fits(auto_max_cap_, room_healthy, kv_need_at);
-        if (fit.cells < 4096) {
-            const uint64_t room_hard = free_b > fixed_core + hard_post ? (free_b - fixed_core - hard_post) : 0;
-            const auto fit2 = strata::core::context_that_fits(auto_max_cap_, room_hard, kv_need_at);
-            if (fit2.cells > fit.cells) fit = fit2;
+        int64_t chosen_cells = auto_max_cap_;
+        for (int si = 0; si < n_stages; ++si) {
+            const auto& sb = stages[static_cast<size_t>(si)];
+            const VramTierProfile vp_s = detect_vram_tier_profile(sb.tb, sb.free_post, sb.lay_total);
+            if (si == 0) tight_vram_ = tight_vram_ || vp_s.tight;
+            const int64_t res_mib_s =
+                si == 0 ? opt_.reserve_mib
+                        : (opt_.reserve_later_mib >= 0 ? opt_.reserve_later_mib : opt_.reserve_mib);
+            const uint64_t base_reserve =
+                (res_mib_s >= 0 ? (static_cast<uint64_t>(res_mib_s) << 20)
+                                : core::vram_room(sb.tb, 1, kTierRoomLeast)) +
+                (sb.is_last ? opt_.draft_reserve_bytes : 0ull);
+            int64_t n_gdn_s = 0;
+            for (int64_t l = sb.lb; l < sb.le; ++l)
+                if (s.recurrent[static_cast<size_t>(l)]) ++n_gdn_s;
+            uint64_t snap_extra = 0;
+            if ((before_gdn_snap || (si > 0 && !want_pl_est)) && n_gdn_s > 0 &&
+                (model_mtp_ || opt_.draft_windows > 0 || opt_.suffix_draft > 0)) {
+                snap_extra = static_cast<uint64_t>(n_gdn_s) * static_cast<uint64_t>(opt_.max_t) *
+                             static_cast<uint64_t>(2 * C + 2 * s.ssm_dt_rank) * 4;
+            }
+            const uint64_t win_buf_est =
+                static_cast<uint64_t>(opt_.max_t) *
+                    static_cast<uint64_t>((8 * s.n_embd + 2 * C + 3 * s.ssm_d_inner + (sb.is_last ? n_vocab_ : 0)) * 4) +
+                (64ull << 20);
+            uint64_t healthy_post = 0, hard_post = 0;
+            if (dense_) {
+                const uint64_t pad = (yskn_ || rad_) && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : vp_s.prompt_pad_bytes;
+                healthy_post = std::max<uint64_t>(pad, 256ull << 20);
+                hard_post = 128ull << 20;
+            } else {
+                const uint64_t scratch_pad = dynamic_mmvq_scratch_on() ? (32ull << 20) : (64ull << 20);
+                const uint64_t window_b = tier_window_bytes(opt_.max_t, s.n_expert_used, s.n_embd, lay_max_blob,
+                                                            vp_s.moe_staging_blobs, scratch_pad);
+                const uint64_t fixed_sum = base_reserve + snap_extra + win_buf_est + window_b;
+                const uint64_t rem_after_fixed = sb.free_post > fixed_sum ? (sb.free_post - fixed_sum) : 0ull;
+                uint64_t healthy_tier = 0, hard_tier = 0;
+                if (sb.lay_total > 0 || lay_total == 0) {
+                    const uint64_t full_tier = sb.lay_total > 0 ? (sb.lay_total + lay_max_blob) : UINT64_MAX;
+                    const uint64_t min_slots_b = std::max<uint64_t>(512ull << 20, 4 * sb.one_slot);
+                    healthy_tier = std::min<uint64_t>(
+                        full_tier, std::max<uint64_t>({1536ull << 20, rem_after_fixed / 4, min_slots_b}));
+                    hard_tier = std::min<uint64_t>(full_tier, min_slots_b);
+                }
+                healthy_post = window_b + healthy_tier;
+                hard_post = window_b + hard_tier;
+            }
+            const uint64_t fixed_core = base_reserve + snap_extra + win_buf_est;
+            const uint64_t room_healthy =
+                sb.free_post > fixed_core + healthy_post ? (sb.free_post - fixed_core - healthy_post) : 0ull;
+            auto kv_need_stage = [&](int64_t want) -> uint64_t { return kv_need_for(sb, si, want); };
+            auto fit = strata::core::context_that_fits(chosen_cells, room_healthy, kv_need_stage);
+            if (fit.cells < 4096) {
+                const uint64_t room_hard =
+                    sb.free_post > fixed_core + hard_post ? (sb.free_post - fixed_core - hard_post) : 0ull;
+                const auto fit2 = strata::core::context_that_fits(chosen_cells, room_hard, kv_need_stage);
+                if (fit2.cells > fit.cells) fit = fit2;
+            }
+            chosen_cells = std::min<int64_t>(chosen_cells, fit.cells > 0 ? fit.cells : 2048);
         }
-        opt_.max_cells = std::clamp<int64_t>(fit.cells > 0 ? fit.cells : 2048, 2048, auto_max_cap_);
+        opt_.max_cells = std::clamp<int64_t>(chosen_cells, 2048, auto_max_cap_);
+        uint64_t total_kv_b = 0;
+        for (int si = 0; si < n_stages; ++si)
+            total_kv_b += kv_need_for(stages[static_cast<size_t>(si)], si, opt_.max_cells);
         std::fprintf(stderr,
                      "xestrata plain: --max-context auto resolved ceiling to %lld tokens (%.2f GiB full K/V budget)\n",
-                     (long long) opt_.max_cells, (double) kv_need_at(opt_.max_cells) / 1073741824.0);
+                     (long long) opt_.max_cells, (double) total_kv_b / 1073741824.0);
         return true;
     };
     if (sparse_qsa_) {
@@ -3567,8 +5196,16 @@ bool PlainModel::load_qwen(std::string& err) {
     // (--suffix-draft, --lookup-chain: as many as a window's drafts can be, MTP layer or not)
     // (--draft dflash2: DFlash2's windows, draft_windows.  Those past what the MTP layer and the lookup need are the
     // drafter's, as set_window_drafts' are: set_window_drafts may free them, n_snap_load_ marks where they start)
+    // Resolve --pipeline-windows auto after split topology and model MTP eligibility are known (v2 §3.3, M08).
+    if (opt_.pipeline_windows_auto && opt_.pipeline_windows <= 0 && !opt_.split_at.empty() && cpu_tail_ == nullptr) {
+        if (model_mtp_ && !sparse_qsa_ && opt_.split_at.size() == 1 && opt_.batch_slots == 0 && opt_.spec >= 2) {
+            opt_.pipeline_windows = 2;
+        } else {
+            opt_.pipeline_windows = 1;
+        }
+    }
     const int widest = std::min(opt_.max_t, k::kVerifyMaxT + 1) - 1;
-    const bool want_pl = model_mtp_ && opt_.pipeline_windows >= 2 && !last();
+    const bool want_pl = model_mtp_ && opt_.pipeline_windows >= 2 && !opt_.split_at.empty() && cpu_tail_ == nullptr;
     const bool host_spec_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
                               strata::spec::CopyEditDrafter::edit_copy_enabled() ||
                               strata::spec::OmegaTreeBuilder::enabled();
@@ -3636,18 +5273,31 @@ bool PlainModel::load_qwen(std::string& err) {
     // the drafts' head over a token subset (Qwen3.8's draft head, mtp.cpp): on the RX 9060 XT the whole Q8_0 head of
     // Qwen3.6's 248,320 tokens took 1.7 ms a draft, at the card's bandwidth, 2026-10-15.  The engine's row layouts
     // (upload) rewrite each row in place, so a row keeps its GGUF type's size.
-    if (has_mtp_ && n_mtp_ > 0 && !opt_.draft_vocab.empty()) {
+    if (((has_mtp_ && n_mtp_ > 0) || !opt_.draft_model.empty()) && !opt_.draft_vocab.empty() && head_.data != nullptr) {
         const int gguf_type = head_.type == k::kNativeQ8Rows    ? kQ80
                               : head_.type == k::kNativeQ6KRows ? kQ6K
                                                                 : head_.type;
         const size_t row = head_.type == kBF16 ? (size_t) head_.n_in * 2
                                                : k::cpu::native_row_bytes(gguf_type, head_.n_in);
-        subset_ = std::make_unique<DraftSubset>();   // the shared part (core/draft_head), as Qwen3.8's drafter's
-        if (!subset_->load(opt_.draft_vocab, n_vocab_, head_.data, row, cs_, "xestrata plain", err)) return false;
-        if (subset_->size() > 0) {
-            dhead_ = const_cast<uint8_t*>(subset_->rows());
-            dvocab_ = subset_->ids();
-            n_dvocab_ = subset_->size();
+        const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
+        const bool zc_ok = DraftSubset::zero_copy_enabled() && !opt_.coupled_draft &&
+                           (hw.type == kBF16 || hw.type == kF32 || k::native_mmvq_indexed_supported(hw.type));
+        subset_ = std::make_shared<DraftSubset>();   // the shared part (core/draft_head), as Qwen3.8's drafter's
+        if (zc_ok) {
+            if (!subset_->load_zero_copy(opt_.draft_vocab, n_vocab_, DraftSubset::kDynamicSlots, "xestrata plain", err))
+                return false;
+            if (subset_->size() > 0) {
+                dhead_ = nullptr;
+                dvocab_ = subset_->ids();
+                n_dvocab_ = subset_->size();
+            }
+        } else {
+            if (!subset_->load(opt_.draft_vocab, n_vocab_, head_.data, row, cs_, "xestrata plain", err)) return false;
+            if (subset_->size() > 0) {
+                dhead_ = const_cast<uint8_t*>(subset_->rows());
+                dvocab_ = subset_->ids();
+                n_dvocab_ = subset_->size();
+            }
         }
     }
     if (!resolve_qwen_auto_max_cells(false)) return false;
@@ -3671,6 +5321,152 @@ bool PlainModel::load_qwen(std::string& err) {
         if (ring_pages_ > 0 && first())
             std::fprintf(stderr, "xestrata plain: the sliding-window layers' K/V in a ring of %lld cells (window %lld)\n",
                          (long long) ring_pages_ * qs.page_size, (long long) s.swa_window);
+    }
+    // --kv not given, a MoE model: resolve the K/V format BEFORE resolve_kv_resident so kv_resident_fits_vram sees the
+    // chosen compressed format (i6r/i4r/int8) rather than unpicked FP16 sizes, evaluating all stages on a layer split.
+    if (!dense_ && root_ == this && !opt_.encoder && opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 &&
+        opt_.kv_q4 == 0 && !opt_.kv_int8) {
+        size_t f = 0, t = 0;
+        std::vector<int64_t> moe_blocks;
+        for (int64_t l = 0; l < s.n_layer; ++l)
+            if (s.layer_routes(l)) moe_blocks.push_back(l);
+        if (model_mtp_ && !mtp_dense_) moe_blocks.push_back(s.n_layer);
+        if (strata::gpu::mem_info(&f, &t) &&
+            (st_dir_ != nullptr ? build_safetensors_expert_layout(s, err)
+                                : expert_layout_from_gguf(opt_.gguf, moe_blocks, s.n_expert, s.n_embd, s.n_ff_exp, err))) {
+            const auto& lay = k::cpu::expert_layout();
+            const bool is_split = !opt_.split_at.empty() && split_devs_.size() >= opt_.split_at.size() + 1;
+            const int n_stages = is_split ? static_cast<int>(opt_.split_at.size()) + 1 : 1;
+            const int64_t phys_nl = loop_ad_.active ? loop_ad_.phys_layers : s.n_layer;
+            const bool want_pl_est = model_mtp_ && opt_.pipeline_windows >= 2 && is_split && cpu_tail_ == nullptr;
+            const int n_snap_est = (!glm_ && !want_pl_est) ? 0 : n_snap_;
+            uint64_t fallback_per_layer_b = 0;
+            if (st_dir_ != nullptr && le_ > lb_) {
+                fallback_per_layer_b = strata::gpu::device_held() / static_cast<uint64_t>(le_ - lb_);
+            }
+            struct MoeStage {
+                int64_t lb = 0, le = 0;
+                bool is_last = true;
+                uint64_t kv_room = 0;
+                uint64_t free_after_res = 0;
+            };
+            std::vector<MoeStage> mstages(static_cast<size_t>(n_stages));
+            bool stages_ok = true;
+            for (int si = 0; si < n_stages; ++si) {
+                const size_t idx = static_cast<size_t>(si);
+                auto& ms = mstages[idx];
+                ms.lb = si == 0 ? 0 : opt_.split_at[idx - 1];
+                ms.le = si + 1 < n_stages ? opt_.split_at[idx] : s.n_layer;
+                ms.is_last = (si + 1 == n_stages);
+                uint64_t s_tb = t, s_free_post = 0;
+                if (si == 0) {
+                    s_free_post = counted_free(f, f, opt_.vram_free_mib);
+                } else {
+                    size_t sf = 0, st = 0;
+                    {
+                        const OnDevice on(split_devs_[idx]);
+                        if (!strata::gpu::mem_info(&sf, &st)) {
+                            stages_ok = false;
+                            break;
+                        }
+                    }
+                    const uint64_t fixed_s = stage_fixed_non_kv_bytes(s, opt_, model_.get(), rad_.get(), yskn_.get(),
+                                                                      head_name(), dense_, model_mtp_, phys_nl, ms.lb,
+                                                                      ms.le, ms.is_last, n_snap_est,
+                                                                      fallback_per_layer_b);
+                    s_tb = st;
+                    s_free_post = static_cast<uint64_t>(sf) > fixed_s ? (static_cast<uint64_t>(sf) - fixed_s) : 0ull;
+                }
+                uint64_t s_lay_total = 0;
+                for (size_t li = 0; li < lay.bytes.size() && li < lay.block.size(); ++li) {
+                    const int64_t bl = lay.block[li];
+                    if ((bl >= ms.lb && bl < ms.le) ||
+                        (ms.is_last && model_mtp_ && !mtp_dense_ && bl == s.n_layer)) {
+                        s_lay_total += lay.bytes[li] * static_cast<uint64_t>(lay.n_expert);
+                    }
+                }
+                const VramTierProfile svp = detect_vram_tier_profile(s_tb, s_free_post, s_lay_total);
+                if (si == 0) tight_vram_ = svp.tight;
+                const int64_t res_mib_s =
+                    si == 0 ? opt_.reserve_mib
+                            : (opt_.reserve_later_mib >= 0 ? opt_.reserve_later_mib : opt_.reserve_mib);
+                const uint64_t s_reserve =
+                    res_mib_s >= 0 ? (static_cast<uint64_t>(res_mib_s) << 20)
+                                   : core::vram_room(s_tb, /*parts*/ 1, kTierRoomLeast) + svp.prompt_pad_bytes;
+                ms.free_after_res = s_free_post > s_reserve ? (s_free_post - s_reserve) : 0ull;
+                const uint64_t tier_cap = svp.prefer_compressed_kv ? (ms.free_after_res / 2) : (s_free_post / 2);
+                const uint64_t tier_b =
+                    s_lay_total > 0 ? std::min<uint64_t>(s_lay_total + lay.max_blob, tier_cap) : 0ull;
+                ms.kv_room = ms.free_after_res > tier_b ? (ms.free_after_res - tier_b) : 0ull;
+            }
+            if (stages_ok) {
+                int64_t explicit_res = opt_.kv_vram > 0 ? opt_.kv_vram : (opt_.kv_resident > 0 ? opt_.kv_resident : 0);
+                if (explicit_res <= 0) {
+                    if (const char* e = strata::env_get("KV_VRAM")) {
+                        const long long v = std::strtoll(e, nullptr, 10);
+                        if (v > 0) explicit_res = v;
+                    }
+                }
+                const int64_t explicit_slots =
+                    explicit_res > 0 ? (explicit_res + opt_.max_t + qs.page_size - 1) / qs.page_size : 0;
+                const bool explicit_stream = explicit_slots > 0 && explicit_slots < n_pages_ && !glm_ && !opt_.cpu &&
+                                             cpu_tail_ == nullptr && !opt_.encoder && opt_.batch_slots == 0;
+                const int hd = static_cast<int>(qs.head_dim);
+                auto kv_row = [&](bool i8, int q4, int tcq) -> uint64_t {
+                    const uint64_t i8_row = (uint64_t) hd + (uint64_t) hd / k::KV_Q8_GROUP * 2;
+                    if (tcq != 0) return 2 * k::kv_tcq_bytes_per_head(hd, tcq);
+                    if (q4 == 1) return 2 * k::kv_q4_bytes_per_head(hd);
+                    if (q4 == 2) return i8_row + k::kv_q4_bytes_per_head(hd);
+                    return i8 ? 2 * i8_row : 4 * (uint64_t) hd;
+                };
+                auto stage_kv_bytes = [&](const MoeStage& ms, int si, uint64_t row) -> uint64_t {
+                    uint64_t kv = 0;
+                    for (int64_t l = ms.lb; l < ms.le; ++l) {
+                        const int64_t a = blocks_[static_cast<size_t>(l)].attn;
+                        if (a < 0 || (opt_.encoder && a > 0)) continue;
+                        const bool is_swa = s.layer_swa(l);
+                        const int64_t cells = (explicit_stream && !is_swa)
+                                                  ? explicit_slots * qs.page_size
+                                                  : (is_swa && ring_pages_ > 0)
+                                                        ? std::min<int64_t>(opt_.max_cells, ring_pages_ * qs.page_size)
+                                                        : opt_.max_cells;
+                        kv += static_cast<uint64_t>(cells) * static_cast<uint64_t>(qs.n_head_kv) * row;
+                    }
+                    const bool stage_mtp = (si == 0 && !is_split) ? has_mtp_ : (ms.is_last && model_mtp_);
+                    if (stage_mtp) {
+                        const int64_t cells = explicit_stream ? explicit_slots * qs.page_size : opt_.max_cells;
+                        kv += static_cast<uint64_t>(cells) * static_cast<uint64_t>(qs.n_head_kv) * row;
+                    }
+                    return kv;
+                };
+                auto fits = [&](uint64_t row, uint64_t* bytes) -> int64_t {
+                    uint64_t total_kv = 0;
+                    bool all_ok = true;
+                    for (int si = 0; si < n_stages; ++si) {
+                        const auto& ms = mstages[static_cast<size_t>(si)];
+                        const uint64_t kv = stage_kv_bytes(ms, si, row);
+                        total_kv += kv;
+                        if (kv > ms.kv_room) all_ok = false;
+                    }
+                    if (bytes != nullptr) *bytes = total_kv;
+                    return all_ok ? n_attn : 0;   // the whole cache on the GPU(s), or the pick rounds it
+                };
+                auto_kv_format(fits, kv_row, n_attn);
+                if (opt_.kv_tcq != 0) {
+                    bool tcq_fits_res = true;
+                    const uint64_t tcq_row = kv_row(false, 0, opt_.kv_tcq);
+                    for (int si = 0; si < n_stages; ++si) {
+                        const auto& ms = mstages[static_cast<size_t>(si)];
+                        if (stage_kv_bytes(ms, si, tcq_row) > ms.free_after_res) tcq_fits_res = false;
+                    }
+                    if (explicit_stream || (!tcq_fits_res && opt_.kv_resident < 0 && opt_.max_cells >= 65536)) {
+                        opt_.kv_tcq = 0;
+                        opt_.kv_int8 = true;
+                        std::fprintf(stderr, "xestrata plain: the K/V cache in int8 for KV streaming\n");
+                    }
+                }
+            }
+        }
     }
     // --kv-resident: resolve auto/off/N, then plan the streamed layers' ring (the trailing cells in VRAM, the rest in
     // the host copy). The sliding-window layers keep their own ring; the MTP layer's attention streams too. The ring
@@ -3698,54 +5494,6 @@ bool PlainModel::load_qwen(std::string& err) {
             std::fprintf(stderr, "xestrata plain: KV streaming: the last %lld cells a layer in VRAM, the rest in RAM "
                                  "(~%.2f GiB of host copy)\n", (long long) kv_resident_cells_,
                          (double) kv_host_bytes() / 1073741824.0);
-    }
-    // --kv not given, a MoE model: the same auto pick as the dense one (auto_kv_format), the same order.  The K/V is
-    // allocated before the experts' tier (open_experts takes what VRAM is left), so the
-    // pick sizes the cache against the free VRAM less a reserve and the tier's estimate: the experts it would hold,
-    // capped at half the free VRAM so a large expert set (read from RAM) does not push the cache below FP16.
-    if (!dense_ && root_ == this && !opt_.encoder && opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 &&
-        opt_.kv_q4 == 0 && !opt_.kv_int8) {
-        size_t f = 0, t = 0;
-        std::vector<int64_t> moe_blocks;
-        for (int64_t l = 0; l < s.n_layer; ++l)
-            if (s.layer_routes(l)) moe_blocks.push_back(l);
-        if (model_mtp_) moe_blocks.push_back(s.n_layer);
-        if (strata::gpu::mem_info(&f, &t) &&
-            (st_dir_ != nullptr ? build_safetensors_expert_layout(s, err)
-                                : expert_layout_from_gguf(opt_.gguf, moe_blocks, s.n_expert, s.n_embd, s.n_ff_exp, err))) {
-            const auto& lay = k::cpu::expert_layout();
-            const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);
-            const VramTierProfile vp = detect_vram_tier_profile(t, free_b, lay.total);
-            tight_vram_ = vp.tight;
-            const uint64_t reserve = opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
-                                     : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + vp.prompt_pad_bytes;
-            const uint64_t tier_cap = vp.prefer_compressed_kv ? (free_b * 3 / 4) : (free_b / 2);
-            const uint64_t tier_b = std::min<uint64_t>(lay.total + lay.max_blob, tier_cap);
-            const uint64_t kv_room = free_b > reserve + tier_b ? free_b - reserve - tier_b : 0;
-            const int hd = static_cast<int>(qs.head_dim);
-            auto kv_row = [&](bool i8, int q4, int tcq) -> uint64_t {
-                const uint64_t i8_row = (uint64_t) hd + (uint64_t) hd / k::KV_Q8_GROUP * 2;
-                if (tcq != 0) return 2 * k::kv_tcq_bytes_per_head(hd, tcq);
-                if (q4 == 1) return 2 * k::kv_q4_bytes_per_head(hd);
-                if (q4 == 2) return i8_row + k::kv_q4_bytes_per_head(hd);
-                return i8 ? 2 * i8_row : 4 * (uint64_t) hd;
-            };
-            auto fits = [&](uint64_t row, uint64_t* bytes) -> int64_t {
-                uint64_t kv = 0;
-                for (int64_t i = 0; i < n_attn; ++i) {
-                    bool mine = has_mtp_ && i == mtp_.attn;
-                    for (int64_t l = lb_; l < le_ && !mine; ++l) mine = blocks_[(size_t) l].attn == i;
-                    if (!mine || (opt_.encoder && i > 0)) continue;
-                    const int64_t cells = kv_streamed((size_t) i) ? (int64_t) kv_stream_slots_ * qs.page_size
-                                        : ringed((size_t) i) ? std::min<int64_t>(opt_.max_cells, ring_pages_ * qs.page_size)
-                                        : opt_.max_cells;
-                    kv += (uint64_t) cells * (uint64_t) qs.n_head_kv * row;
-                }
-                if (bytes != nullptr) *bytes = kv;
-                return kv <= kv_room ? n_attn : 0;   // the whole cache on the GPU, or the pick rounds it
-            };
-            auto_kv_format(fits, kv_row, n_attn);
-        }
     }
     // the decode attention's form for this GPU (an fp16 cache), timed before any graph is recorded and before the cache
     // takes its VRAM (an encoder does not decode)
@@ -4065,10 +5813,10 @@ bool PlainModel::load_qwen(std::string& err) {
         xq_ = xq_dyn_.data();
         xq_dyn_.set_batch_cap(init_cap);
     }
-    setup_int2();   // before the expert tier takes what VRAM is left
+    if (!(tp_degree_ > 1 && tp_rank_ > 0)) setup_int2();   // before the expert tier takes what VRAM is left
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
     if (k::onednn_dense_ok(cs_)) k::onednn_dense_warm_wait();
-    if (dense_ && !opt_.encoder && !opt_.dry && !prefill::prefill_fp32_ref_enabled() &&
+    if (tp_degree_ <= 1 && dense_ && !opt_.encoder && !opt_.dry && !prefill::prefill_fp32_ref_enabled() &&
         opt_.prompt_chunk >= prefill::Gemm::kLlmW8a8Rows && opt_.max_cells >= prefill::Gemm::kLlmW8a8Rows) {
         (void) prefill::Gemm::llm_w8a8_bf16(cs_, true);
     }
@@ -4810,7 +6558,8 @@ bool PlainModel::open_experts(std::string& err) {
     tight_vram_ = vp_win.tight;
     const uint64_t scratch_pad = dynamic_mmvq_scratch_on() ? (32ull << 20) : (64ull << 20);
     const uint64_t window_b =
-        tier_window_bytes(opt_.max_t, s.n_expert_used, s.n_embd, lay.max_blob, vp_win.moe_staging_blobs, scratch_pad);
+        tier_window_bytes(opt_.max_t, s.n_expert_used, s.n_embd, lay.max_blob, vp_win.moe_staging_blobs, scratch_pad) +
+        (last() ? opt_.draft_reserve_bytes : 0ull);
     uint64_t per_layer_b = 0;
     for (int64_t l : moe_local_) per_layer_b += lay.bytes[(size_t) l];
     // the room, the reserve and the slots a layer takes by the tiers' one rule (plan_tier_room, expert_tier.hpp)
@@ -5001,6 +6750,10 @@ bool PlainModel::open_experts(std::string& err) {
     ws.n_expert = E;
     ws.k = moe_k();
     ws.max_t = opt_.max_t;
+    ws.has_helpers = std::any_of(root_->helper_dev_.begin(), root_->helper_dev_.end(), [](int d) { return d >= 0; });
+    if (ws.has_helpers) {
+        ws.max_rings = (int) std::max<int64_t>(1, L + 2);
+    }
     MoeWindowTier tier;
     tier.cache_base = cache_.device_slot(0);
     tier.blob = (int64_t) lay.max_blob;
@@ -5151,6 +6904,7 @@ bool PlainModel::open_experts(std::string& err) {
                                  "keeps them)\n", (double) freed / 1073741824.0,
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
+    init_decode_kv_boost();
     free_b_ = free_b;
     return true;
 }
@@ -5250,6 +7004,7 @@ bool PlainModel::open_dense(std::string& err) {
                                  "there)\n", (long long) opt_.prompt_chunk, (long long) asked);
         }
     }
+    init_decode_kv_boost();
     free_b_ = free_b;
     return true;
 }
@@ -5383,6 +7138,7 @@ bool PlainModel::fill_tier(const std::vector<std::pair<int64_t, int32_t>>& want,
     std::vector<PipelineFillItem> todo;
     for (const auto& [l, e] : want) {
         if (l < 0 || (size_t) l >= free_.size() || e < 0 || e >= E) continue;
+        if (tp_degree_ > 1 && tp_manifest_.has_moe && !tp_manifest_.moe.is_owned(l, e, tp_rank_)) continue;
         auto& f = free_[(size_t) l];
         if (f.empty() || res_[(size_t) (l * E + e)] >= 0) continue;
         todo.push_back({l, e, f.back()});
@@ -5444,10 +7200,12 @@ bool PlainModel::preflight_helpers(const std::vector<int>& exclude_devs, std::st
         }
         return true;
     }
+    const auto igpu_mode = remote_igpu_mode();
     for (int r = 0, next = 1; r < 3; ++r) {
         if (opt_.expert_cache_remote[(size_t) r] <= 0) continue;
         while (next < Runtime::count() &&
-               std::find(exclude_devs.begin(), exclude_devs.end(), next) != exclude_devs.end())
+               (std::find(exclude_devs.begin(), exclude_devs.end(), next) != exclude_devs.end() ||
+                (igpu_mode == RemoteIgpuMode::Off && device_info(next).integrated)))
             ++next;
         double free_gib = 0;
         if (next >= Runtime::count() || !RemoteExperts::preflight(next, free_gib, err)) {
@@ -5455,6 +7213,8 @@ bool PlainModel::preflight_helpers(const std::vector<int>& exclude_devs, std::st
                   (next >= Runtime::count() ? std::string("no GPU left that runs no stage") : err);
             return false;
         }
+        // Standalone --expert-cache-deviceN choosing an iGPU under Auto mode requires probe_igpu_vs_cpu (v5 §1.1 rank 6).
+        if (device_info(next).integrated && igpu_mode == RemoteIgpuMode::Auto) helper_is_auto_ = true;
         std::fprintf(stderr, "xestrata plain: helper GPU %d (%s), %.2f GiB free before the experts' RAM copy\n", next,
                      strata::gpu::device_name(next).c_str(), free_gib);
         helper_dev_[(size_t) r] = next++;
@@ -5521,7 +7281,7 @@ bool PlainModel::open_helpers(std::string& err) {
         }
         auto h = std::make_unique<RemoteExperts>();
         if (!h->open(helper_dev_[(size_t) r], caps[(size_t) r], L, E, by[(size_t) r], cache_, *src_, claimed, err,
-                     helper_fit_[(size_t) r])) {
+                     helper_fit_[(size_t) r], opt_.max_t, (int) moe_k())) {
             if (is_igpu && helper_is_auto_) {
                 std::fprintf(stderr, "xestrata plain: integrated helper GPU %d skipped (%s); using CPU\n",
                              helper_dev_[(size_t) r], err.c_str());
@@ -5535,10 +7295,210 @@ bool PlainModel::open_helpers(std::string& err) {
                      helper_dev_[(size_t) r], strata::gpu::device_name(helper_dev_[(size_t) r]).c_str(),
                      (long long) h->resident(), h->gib(),
                      opt_.expert_cache_remote_placement.c_str());
-        for (PlainModel* st : chain())
+        for (PlainModel* st : chain()) {
             if (st->disp_.remote_count < 3) st->disp_.remote[st->disp_.remote_count++] = h.get();
+            st->disp_.configured_helper_count = std::max(st->disp_.configured_helper_count, st->disp_.remote_count);
+        }
         helpers_[(size_t) r] = std::move(h);
     }
+    configured_helper_count_ = 0;
+    dedicated_helper_idx_ = -1;
+    helper_slot_cap_ = 0;
+    helper_ranked_.clear();
+    int single_idx = -1;
+    for (int r = 0; r < 3; ++r) {
+        if (helpers_[(size_t) r] != nullptr && helpers_[(size_t) r]->device() >= 0) {
+            ++configured_helper_count_;
+            single_idx = r;
+        }
+    }
+    if (configured_helper_count_ == 1 && single_idx >= 0) {
+        dedicated_helper_idx_ = single_idx;
+        helper_slot_cap_ = caps[(size_t) single_idx];
+        helper_ranked_ = by[(size_t) single_idx];
+    }
+    helper_open_ = configured_helper_count_ > 0;
+    return true;
+}
+
+std::vector<int> PlainModel::stage_devices() const {
+    std::vector<int> out;
+    if (cpu_ != nullptr) return out;
+    if (tp_degree_ > 1 && !tp_devices_.empty()) return tp_devices_;
+    out.push_back(dev_ >= 0 ? dev_ : 0);
+    for (const auto& st : next_) {
+        if (st && st->dev_ >= 0) out.push_back(st->dev_);
+    }
+    return out;
+}
+
+std::vector<int> PlainModel::configured_helper_devices() const {
+    std::vector<int> out;
+    if (cpu_ != nullptr) return out;
+    if (ernie_ != nullptr) {
+        return ernie_helper_devices();
+    }
+    for (int r = 0; r < 3; ++r) {
+        if (helpers_[(size_t) r] != nullptr && helpers_[(size_t) r]->device() >= 0) {
+            out.push_back(helpers_[(size_t) r]->device());
+        } else if (configured_helper_count_ == 1 && dedicated_helper_idx_ == r && helper_dev_[(size_t) r] >= 0) {
+            // Preserve configured helper device identity across OFF / NO_ROOM (v5 §3.4, §5.1).
+            out.push_back(helper_dev_[(size_t) r]);
+        }
+    }
+    return out;
+}
+
+bool PlainModel::helper_lendable() const noexcept {
+    if (cpu_ != nullptr || ernie_ != nullptr || helper_broken_) return false;
+    if (!next_.empty() || opt_.batch_slots > 0 || opt_.pipeline_windows > 0) return false;
+    if (configured_helper_count_ != 1 || dedicated_helper_idx_ < 0 || dedicated_helper_idx_ >= 3) return false;
+    if (helper_dev_[(size_t) dedicated_helper_idx_] < 0 || src_ == nullptr || helper_ranked_.empty()) return false;
+    return true;
+}
+
+uint64_t PlainModel::helper_held_bytes() const noexcept {
+    if (cpu_ != nullptr) return 0;
+    if (ernie_ != nullptr) return ernie_helper_bytes();
+    uint64_t total = 0;
+    for (int r = 0; r < 3; ++r) {
+        if (helpers_[(size_t) r] != nullptr && helpers_[(size_t) r]->device() >= 0) {
+            total += helpers_[(size_t) r]->device_bytes();
+        }
+    }
+    return total;
+}
+
+uint64_t PlainModel::helper_fixed_bytes() const noexcept {
+    if (cpu_ != nullptr) return 0;
+    uint64_t total = 0;
+    for (int d : configured_helper_devices()) {
+        total += RemoteExperts::fixed_residual_bytes(d);
+    }
+    return total;
+}
+
+bool PlainModel::helper_command(bool want_on, int64_t& experts_out, int64_t& free_mib_out, int64_t& held_mib_out,
+                                std::string& status_out, std::string& code_out, std::string& err) {
+    experts_out = 0;
+    free_mib_out = 0;
+    held_mib_out = 0;
+    status_out.clear();
+    code_out.clear();
+
+    const bool structurally_lendable =
+        cpu_ == nullptr && ernie_ == nullptr && next_.empty() && opt_.batch_slots <= 0 && opt_.pipeline_windows <= 0 &&
+        configured_helper_count_ == 1 && dedicated_helper_idx_ >= 0 && dedicated_helper_idx_ < 3 &&
+        helper_dev_[(size_t) dedicated_helper_idx_] >= 0 && src_ != nullptr && !helper_ranked_.empty();
+    if (!structurally_lendable) {
+        code_out = "refused";
+        err = "HELPER: no lendable dedicated helper GPU configured";
+        return false;
+    }
+    if (helper_broken_) {
+        code_out = "unknown";
+        err = "HELPER: helper GPU is isolated after prior drain failure";
+        return false;
+    }
+
+    const size_t idx = (size_t) dedicated_helper_idx_;
+    const int hdev = helper_dev_[idx];
+    auto read_hfree_mib = [&]() -> int64_t {
+        size_t hf = 0, ht = 0;
+        const OnDevice od(hdev);
+        (void) strata::gpu::mem_info(&hf, &ht);
+        return (int64_t) (hf >> 20);
+    };
+
+    // Settle any pending async adaptive-tier swaps across the entire chain before detaching or rebuilding claimed
+    // (v5 §3.4).
+    for (PlainModel* st : chain()) {
+        if (!st->settle_swaps(true, err)) {
+            helper_broken_ = true;
+            code_out = "unknown";
+            return false;
+        }
+    }
+
+    if (!want_on) {
+        if (!helper_open_ && helpers_[idx] == nullptr) {
+            status_out = "off";
+            free_mib_out = read_hfree_mib();
+            return true;
+        }
+        // Detach all published references first, moving ownership to a local temporary before checked drain_and_close.
+        for (PlainModel* st : chain()) {
+            st->disp_.remote_count = 0;
+            for (int r = 0; r < 3; ++r) st->disp_.remote[r] = nullptr;
+        }
+        std::unique_ptr<RemoteExperts> tmp = std::move(helpers_[idx]);
+        bool ok = true;
+        if (tmp) ok = tmp->drain_and_close(err);
+        if (!ok) {
+            helper_broken_ = true;
+            helper_open_ = false;
+            code_out = "unknown";
+            return false;
+        }
+        helper_open_ = false;
+        status_out = "off";
+        experts_out = 0;
+        held_mib_out = 0;
+        free_mib_out = read_hfree_mib();
+        return true;
+    }
+
+    // want_on == true
+    if (helper_open_ && helpers_[idx] != nullptr && helpers_[idx]->device() >= 0 && helpers_[idx]->resident() > 0) {
+        status_out = "open";
+        experts_out = helpers_[idx]->resident();
+        const uint64_t hb = helpers_[idx]->device_bytes();
+        held_mib_out = (int64_t) ((hb + (1ull << 20) - 1ull) >> 20);
+        free_mib_out = read_hfree_mib();
+        return true;
+    }
+
+    const int64_t L = n_moe_;
+    const int64_t E = spec_.n_expert;
+    if (L <= 0 || E <= 0) {
+        code_out = "error";
+        err = "HELPER on: invalid MoE geometry";
+        return false;
+    }
+    std::vector<uint8_t> claimed((size_t) (L * E), 0);
+    for (PlainModel* st : chain()) {
+        for (size_t i = 0; i < st->res_.size() && i < claimed.size(); ++i) {
+            if (st->res_[i] >= 0) claimed[i] = 1;
+        }
+    }
+    bool no_room = false;
+    auto h = std::make_unique<RemoteExperts>();
+    if (!h->open(hdev, helper_slot_cap_, L, E, helper_ranked_, cache_, *src_, claimed, err, /*fit=*/true,
+                 opt_.max_t, (int) moe_k(), 0, &no_room)) {
+        helper_open_ = false;
+        if (no_room) {
+            err.clear();
+            status_out = "no_room";
+            experts_out = 0;
+            held_mib_out = 0;
+            free_mib_out = read_hfree_mib();
+            return true;
+        }
+        code_out = "error";
+        return false;
+    }
+
+    helpers_[idx] = std::move(h);
+    for (PlainModel* st : chain()) {
+        st->disp_.remote[0] = helpers_[idx].get();
+        st->disp_.remote_count = 1;
+    }
+    helper_open_ = true;
+    status_out = "open";
+    experts_out = helpers_[idx]->resident();
+    const uint64_t hb = helpers_[idx]->device_bytes();
+    held_mib_out = (int64_t) ((hb + (1ull << 20) - 1ull) >> 20);
+    free_mib_out = read_hfree_mib();
     return true;
 }
 
@@ -5848,11 +7808,144 @@ PlainModel::KvPtrs PlainModel::kv_ptrs(size_t a, int slot) const {
         const SlotSession& ss = bslots_[(size_t) slot];
         p = {ss.k_pool[a], ss.v_pool[a], ss.k_scale[a], ss.v_scale[a], ss.k_q[a], ss.v_q[a], ss.k_q4[a], ss.v_q4[a],
              ss.k_tc[a], ss.v_tc[a], ss.tc_ring[a], ss.k_i4r[a], ss.v_i4r[a], ss.k_sink[a], ss.v_sink[a]};
+    } else if (decode_boost_active_ && kv_streamed(a) && a < boost_kv_.size()) {
+        p = boost_kv_[a];
     } else {
         p = {k_pool_[a], v_pool_[a], k_scale_[a], v_scale_[a], k_q_[a], v_q_[a], k_q4_[a], v_q4_[a], k_tc_[a],
              v_tc_[a], tc_ring_[a], k_i4r_[a], v_i4r_[a], k_sink_[a], v_sink_[a]};
     }
     return p;
+}
+
+void PlainModel::init_decode_kv_boost() {
+    boost_kv_.clear();
+    boost_stream_table_ = nullptr;
+    boost_slots_ = 0;
+    boost_cells_ = 0;
+    decode_boost_active_ = false;
+    if (strata::env_auto("REUSE_PREFILL_VRAM") == 0) return;
+    if (kv_stream_slots_ <= 0 || kv_split_cpu_ || opt_.batch_slots > 0 || glm_ || ernie_ || loop_ || opt_.encoder ||
+        opt_.kv_tcq != 0 || prompt_dev_.at.empty() || prompt_dev_.at.size() != prompt_dev_.bytes.size()) {
+        return;
+    }
+    std::vector<size_t> streamed;
+    for (size_t a = 0; a < k_pool_.size(); ++a) {
+        if (kv_streamed(a)) streamed.push_back(a);
+    }
+    if (streamed.empty()) return;
+    const k::QsaShapes qs = attn_shapes();
+    const size_t HD = (size_t) qs.head_dim;
+    const size_t cpp = (size_t) (qs.n_head_kv * qs.page_size);
+    const size_t p_i4k = opt_.kv_i4r != 0 ? cpp * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, false) : 0;
+    const size_t p_i4v = opt_.kv_i4r != 0 ? cpp * (size_t) k::kv_i4r_plane_bytes_per_head((int) HD, opt_.kv_i4r, true) : 0;
+    const size_t p_q4 = cpp * (size_t) k::kv_q4_bytes_per_head((int) HD);
+    const size_t p_codes = cpp * HD;
+    const size_t p_scales = cpp * (HD / k::KV_Q8_GROUP) * 2;
+    const size_t p_f16 = cpp * HD * 2;
+    auto align256 = [](uint64_t n) -> uint64_t { return (n + 255u) & ~uint64_t{255u}; };
+    auto try_pack = [&](int64_t slots, std::vector<KvPtrs>* out, uint64_t* used_bytes) -> bool {
+        std::vector<uint64_t> cursors(prompt_dev_.at.size(), 0);
+        auto take = [&](uint64_t nbytes) -> uint8_t* {
+            const uint64_t need = align256(nbytes);
+            for (size_t i = 0; i < prompt_dev_.at.size(); ++i) {
+                if (cursors[i] + need <= prompt_dev_.bytes[i]) {
+                    uint8_t* ptr = prompt_dev_.at[i] + cursors[i];
+                    cursors[i] += need;
+                    return ptr;
+                }
+            }
+            return nullptr;
+        };
+        if (out != nullptr) out->assign(k_pool_.size(), KvPtrs{});
+        for (size_t a : streamed) {
+            KvPtrs kp{};
+            kp.k_sink = k_sink_[a];
+            kp.v_sink = v_sink_[a];
+            if (opt_.kv_i4r != 0) {
+                kp.k_i4r = take((uint64_t) slots * p_i4k);
+                kp.v_i4r = take((uint64_t) slots * p_i4v);
+                if (!kp.k_i4r || !kp.v_i4r) return false;
+            } else if (opt_.kv_q4 == 1) {
+                kp.k_q4 = take((uint64_t) slots * p_q4);
+                kp.v_q4 = take((uint64_t) slots * p_q4);
+                if (!kp.k_q4 || !kp.v_q4) return false;
+            } else if (opt_.kv_q4 == 2) {
+                kp.k_q = reinterpret_cast<int8_t*>(take((uint64_t) slots * p_codes));
+                kp.k_scale = reinterpret_cast<uint16_t*>(take((uint64_t) slots * p_scales));
+                kp.v_q4 = take((uint64_t) slots * p_q4);
+                if (!kp.k_q || !kp.k_scale || !kp.v_q4) return false;
+            } else if (opt_.kv_int8) {
+                kp.k_q = reinterpret_cast<int8_t*>(take((uint64_t) slots * p_codes));
+                kp.v_q = reinterpret_cast<int8_t*>(take((uint64_t) slots * p_codes));
+                kp.k_scale = reinterpret_cast<uint16_t*>(take((uint64_t) slots * p_scales));
+                kp.v_scale = reinterpret_cast<uint16_t*>(take((uint64_t) slots * p_scales));
+                if (!kp.k_q || !kp.v_q || !kp.k_scale || !kp.v_scale) return false;
+            } else {
+                kp.k_pool = reinterpret_cast<uint16_t*>(take((uint64_t) slots * p_f16));
+                kp.v_pool = reinterpret_cast<uint16_t*>(take((uint64_t) slots * p_f16));
+                if (!kp.k_pool || !kp.v_pool) return false;
+            }
+            if (out != nullptr) (*out)[a] = kp;
+        }
+        if (used_bytes != nullptr) {
+            uint64_t tot = 0;
+            for (uint64_t c : cursors) tot += c;
+            *used_bytes = tot;
+        }
+        return true;
+    };
+    int64_t lo = kv_stream_slots_ + 16, hi = n_pages_, best = 0;
+    if (lo > hi) return;
+    while (lo <= hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (try_pack(mid, nullptr, nullptr)) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (best <= kv_stream_slots_) return;
+    uint64_t used_b = 0;
+    std::vector<KvPtrs> carved;
+    if (!try_pack(best, &carved, &used_b)) return;
+    std::vector<int32_t> tbl((size_t) n_pages_);
+    for (int64_t i = 0; i < n_pages_; ++i) tbl[(size_t) i] = (int32_t) (i % best);
+    if (!strata::gpu::alloc_device((void**) &boost_stream_table_, tbl.size() * sizeof(int32_t)) ||
+        !strata::gpu::copy(boost_stream_table_, tbl.data(), tbl.size() * sizeof(int32_t))) {
+        if (boost_stream_table_ != nullptr) {
+            strata::gpu::free(boost_stream_table_);
+            boost_stream_table_ = nullptr;
+        }
+        return;
+    }
+    allocs_.push_back(boost_stream_table_);
+    boost_kv_ = std::move(carved);
+    boost_slots_ = best;
+    boost_cells_ = best >= n_pages_ ? opt_.max_cells
+                                    : std::max<int64_t>(kv_resident_cells_, best * qs.page_size - opt_.max_t);
+    decode_boost_active_ = true;
+    std::fprintf(stderr,
+                 "xestrata plain: decode KV boost active (%lld -> %lld resident cells/layer reusing %.0f MiB idle "
+                 "prefill scratch)\n",
+                 (long long) kv_resident_cells_, (long long) boost_cells_, (double) used_b / 1048576.0);
+}
+
+void PlainModel::activate_decode_kv_boost(int64_t upto_pos) {
+    if (boost_slots_ <= 0 || decode_boost_active_) return;
+    decode_boost_active_ = true;
+    if (upto_pos <= 0) return;
+    const k::QsaShapes qs = attn_shapes();
+    const int64_t pages = std::min<int64_t>(n_pages_, (upto_pos + qs.page_size - 1) / qs.page_size);
+    const int64_t b0 = std::max<int64_t>(0, pages - boost_slots_);
+    const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                  : opt_.kv_i4r == 5 ? k::kKvK5v4
+                  : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
+                  : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
+    for (size_t a = 0; a < k_pool_.size(); ++a) {
+        if (kv_streamed(a)) k::kv_ring_restore(kv_pools(a), kv_host_[a], fmt, b0, pages, boost_slots_, qs, cs_);
+    }
+    (void) strata::gpu::stream_sync(cs_);
 }
 
 k::QsaAttnPools PlainModel::kv_pools(size_t a, int slot) const {
@@ -5881,7 +7974,7 @@ k::QsaAttnPools PlainModel::kv_pools(size_t a, int slot) const {
                                       // live session's shape
     if (slot < 0 && kv_streamed(a)) {   // the streamed layer: the host copy and the trailing cells the ring holds
         pools.host = kv_host_[a];
-        pools.resident = (int32_t) kv_resident_cells_;
+        pools.resident = (int32_t) active_kv_resident_cells();
         pools.sparse_host = sparse_qsa_;
     }
     if (slot < 0 && tree_cur_ != nullptr && tree_mask_dev_ != nullptr) {
@@ -5981,7 +8074,41 @@ bool PlainModel::kv_resident_fits_vram() const {
     for (int64_t l = lb_; l < le_; ++l)
         if (blocks_[(size_t) l].attn >= 0 && !attn_swa_[(size_t) blocks_[(size_t) l].attn]) kv += one;
     if (has_mtp_ && !attn_swa_[(size_t) mtp_.attn]) kv += one;
-    return reserve + kv <= free_b;
+    if (reserve + kv > free_b) return false;
+    if (root_ == this && !opt_.split_at.empty() && split_devs_.size() >= opt_.split_at.size() + 1) {
+        const int n_stages = static_cast<int>(opt_.split_at.size()) + 1;
+        const int64_t phys_nl = loop_ad_.active ? loop_ad_.phys_layers : spec_.n_layer;
+        const bool want_pl = model_mtp_ && opt_.pipeline_windows >= 2 && cpu_tail_ == nullptr;
+        const int n_snap_est = (!glm_ && !want_pl) ? 0 : n_snap_;
+        uint64_t fallback_per_layer_b = 0;
+        if (st_dir_ != nullptr && le_ > lb_) {
+            const OnDevice on(dev_);
+            fallback_per_layer_b = strata::gpu::device_held() / static_cast<uint64_t>(le_ - lb_);
+        }
+        for (int si = 1; si < n_stages; ++si) {
+            const size_t idx = static_cast<size_t>(si);
+            const int64_t s_lb = opt_.split_at[idx - 1];
+            const int64_t s_le = si + 1 < n_stages ? opt_.split_at[idx] : spec_.n_layer;
+            const bool is_last = (si + 1 == n_stages);
+            size_t sf = 0, st = 0;
+            {
+                const OnDevice on(split_devs_[idx]);
+                if (!strata::gpu::mem_info(&sf, &st)) continue;
+            }
+            const int64_t res_mib_s = opt_.reserve_later_mib >= 0 ? opt_.reserve_later_mib : opt_.reserve_mib;
+            const uint64_t s_res = res_mib_s >= 0 ? (static_cast<uint64_t>(res_mib_s) << 20)
+                                                  : core::vram_room(st, /*parts*/ 1, kTierRoomLeast) + (1ull << 30);
+            const uint64_t s_fixed = stage_fixed_non_kv_bytes(spec_, opt_, model_.get(), rad_.get(), yskn_.get(),
+                                                              head_name(), dense_, model_mtp_, phys_nl, s_lb, s_le,
+                                                              is_last, n_snap_est, fallback_per_layer_b);
+            uint64_t s_kv = 0;
+            for (int64_t l = s_lb; l < s_le; ++l)
+                if (blocks_[static_cast<size_t>(l)].attn >= 0 && !spec_.layer_swa(l)) s_kv += one;
+            if (is_last && model_mtp_) s_kv += one;
+            if (s_res + s_fixed + s_kv > static_cast<uint64_t>(sf)) return false;
+        }
+    }
+    return true;
 }
 
 bool PlainModel::resolve_kv_resident(std::string& err) {
@@ -6459,6 +8586,10 @@ bool PlainModel::vram(int64_t reserve_mib, std::string& answer, std::string& err
         reserve_mib = opt_.reserve_mib >= 0 ? opt_.reserve_mib
                                             : (int64_t) (core::vram_room(total_b_, 1, kTierRoomLeast) >> 20);
     if (!settle_swaps(true, err)) return false;   // the adaptive tier's copies land first
+    if (complement_ != nullptr && !complement_->sync_and_clear_cold_backups()) {
+        err = "VRAM: cold backup background DMA failed to synchronize";
+        return false;
+    }
     if (!strata::gpu::device_sync()) { err = std::string("VRAM: ") + strata::gpu::last_error(); return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t E = spec_.n_expert, LS = (int64_t) moe_local_.size();
@@ -7708,7 +9839,7 @@ bool PlainModel::save_parts(int64_t tokens, bool recurrent_only, Snapshot& snap,
     snap.parts.clear();
     snap.typesize.clear();
     snap.frozen.clear();
-    for (PlainModel* st : chain()) {
+    for (PlainModel* st : (tp_degree_ > 1 ? tp_all_ranks() : chain())) {
         const OnDevice on(st->dev_);
         if (!st->settle_swaps(true, err)) return false;
         if (!strata::gpu::stream_sync(st->cs_)) {
@@ -7792,7 +9923,7 @@ void PlainModel::cancel_frozen_states() {
 }
 
 bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::string& err) {
-    const auto stages = chain();
+    const auto stages = tp_degree_ > 1 ? tp_all_ranks() : chain();
     if (!snap.usable() || (!snap.frozen.empty() && stages.size() != snap.frozen.size())) {
         err = "plain model: snapshot is unavailable";
         return false;
@@ -7862,17 +9993,17 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
         st->ring_end_ = snap.tokens;
         st->ring_from_ = std::max<int64_t>(0, snap.tokens - spec_.swa_window);
         if (!recurrent_only && st->kv_stream_slots_ > 0) {   // refill the streamed layers' ring from the host copy
+            const int64_t slots = st->active_kv_stream_slots();
             const k::QsaShapes qs = st->attn_shapes();
             const int64_t pages = (snap.tokens + qs.page_size - 1) / qs.page_size;
-            const int64_t b0 = std::max<int64_t>(0, pages - st->kv_stream_slots_);
+            const int64_t b0 = std::max<int64_t>(0, pages - slots);
             const int fmt = st->opt_.kv_i4r == 4 ? k::kKvI4r : st->opt_.kv_i4r == 6 ? k::kKvI6r
                           : st->opt_.kv_i4r == 5 ? k::kKvK5v4
                           : st->opt_.kv_q4 == 1 ? k::kKvQ4 : st->opt_.kv_q4 == 2 ? k::kKvHybrid
                           : st->opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
             for (size_t a = 0; a < st->k_pool_.size(); ++a)
                 if (st->kv_streamed(a))
-                    k::kv_ring_restore(st->kv_pools(a), st->kv_host_[a], fmt, b0, pages, st->kv_stream_slots_, qs,
-                                       st->cs_);
+                    k::kv_ring_restore(st->kv_pools(a), st->kv_host_[a], fmt, b0, pages, slots, qs, st->cs_);
         }
         if (st->twindex_ && st->twindex_->ready()) st->twindex_->recompress_all(snap.tokens / 4, st->cs_);
     }
@@ -7890,6 +10021,12 @@ bool PlainModel::reset(std::string& err) {
     for (auto& st : next_) {
         const OnDevice on(st->dev_);
         if (!st->reset(err)) return false;
+    }
+    if (tp_degree_ > 1 && tp_rank_ == 0) {
+        for (auto& peer : tp_peers_) {
+            const OnDevice on(peer->dev_);
+            if (!peer->reset(err)) return false;
+        }
     }
     if (!advance_kv_generation(err)) return false;
     if (glm_) return reset_glm5(err);
@@ -7909,7 +10046,7 @@ bool PlainModel::reset(std::string& err) {
     for (size_t i = 0; i < k_pool_.size(); ++i) {
         // a streamed layer's VRAM is the ring (the host copy keeps its cells: a fresh sequence reads only below its
         // own count, and the appends overwrite them); a sliding-window layer's ring; the rest the mapped cells
-        const size_t n = kv_streamed(i) ? (size_t) (kv_stream_slots_ * qs.n_head_kv * qs.page_size)
+        const size_t n = kv_streamed(i) ? (size_t) (active_kv_stream_slots() * qs.n_head_kv * qs.page_size)
                        : ringed(i) ? (size_t) (ring_pages_ * qs.n_head_kv * qs.page_size) : live;
         for (const StatePart& p : kv_planes(i, -1, n))
             ok = ok && strata::gpu::memset(p.dev, 0, p.bytes);
@@ -7934,19 +10071,31 @@ void PlainModel::pool_fn(void* user, const float* x_f, const int32_t* ids, const
     PlainModel* m = (PlainModel*) user;
     // --batch-groups: the stages' threads take the pool (and its dispatch's buffers and helpers) one at a time
     std::unique_lock<std::mutex> turn(m->root_->pool_mu_, std::defer_lock);
-    if (m->root_->piping_) turn.lock();
+    if (m->root_->piping_ || m->tp_degree_ > 1) turn.lock();
     const int64_t E = m->spec_.n_expert;
+    std::vector<int32_t> tp_ids;
+    const int32_t* use_ids = ids;
+    if (m->tp_degree_ > 1 && m->tp_manifest_.has_moe) {
+        tp_ids.assign(ids, ids + n_tok * k);
+        for (int64_t i = 0; i < n_tok * k; ++i) {
+            if (tp_ids[(size_t) i] >= 0 && tp_ids[(size_t) i] < E &&
+                !m->tp_manifest_.moe.is_owned(layer, tp_ids[(size_t) i], m->tp_rank_)) {
+                tp_ids[(size_t) i] = -1;
+            }
+        }
+        use_ids = tp_ids.data();
+    }
     for (int64_t i = 0; i < n_tok * k; ++i)
-        if (ids[i] >= 0 && ids[i] < E) m->heat_[(size_t) (layer * E + ids[i])] += 1.0;
-    m->dump_routes(layer, ids, n_tok, k);
+        if (use_ids[i] >= 0 && use_ids[i] < E) m->heat_[(size_t) (layer * E + use_ids[i])] += 1.0;
+    if (m->tp_rank_ == 0) m->dump_routes(layer, ids, n_tok, k);
     m->disp_.layers = layer;
     m->disp_.lat_tb = tb;
     m->disp_.route_w = w;
-    expert_pool_dispatch_multi(m->disp_, x_f, ids, n_tok, k, out);
+    expert_pool_dispatch_multi(m->disp_, x_f, use_ids, n_tok, k, out);
 }
 
 bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
-                              strata::gpu::Stream cs, std::string& err, bool tail_only) {
+                              strata::gpu::Stream cs, std::string& err, bool tail_only, TpBlockPhase tp_phase) {
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, HV = s.ssm_dt_rank, HK = s.ssm_n_group;
     const int64_t ZV = s.ssm_d_inner, S = s.ssm_d_state, C = 2 * HK * S + ZV, E = s.n_expert;
@@ -8086,6 +10235,32 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         k::glm5_hc_pre(g_hs_, g_mixes_, nullptr, bias, 1e-6f, 0, (int) s.mhc_iterations,
                        g_y_, g_post_, g_comb_, N, T, cs, 2, (float) s.mhc_pre_scale);
     };
+    const bool rows = !row_slot_.empty();
+    const bool tail_cut = tail_only && T > 1 && !rows && !mhc && !b.recurrent && b.attn >= 0 && !sparse_qsa_ &&
+                          tree_cur_ == nullptr && !lr && b.qkv_all.data == nullptr;
+    auto slot_of = [&](int t) -> const SlotSession& { return bslots_[(size_t) row_slot_[(size_t) t]]; };
+    const int ffn_t = tail_cut ? 1 : T;
+    float* const ffn_x = tail_cut ? x_ + (size_t) (T - 1) * N : x_;
+
+    if (tp_phase == TpBlockPhase::PostFfnOnly) {
+        steer_block_out(b, ffn_t, moe_out_, cs, 1);
+        if (mhc) {
+            k::glm5_hc_post(moe_out_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
+            if (s.physical_layer(visit) == s.mhc_end - 1) k::glm5_hc_mean(g_hs_, x_, N, T, cs, 2);
+        } else if (b.ffn_post != nullptr) {
+            k::native_qsa_rms_norm_weighted(moe_out_, b.ffn_post, hn_, (int) N, ffn_t, eps, cs);
+            k::add_inplace(ffn_x, hn_, (int64_t) ffn_t * N, cs);
+        } else {
+            k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
+        }
+        if (!mhc || s.physical_layer(visit) == s.mhc_end - 1) {
+            steer(b, ffn_t, ffn_x, cs);
+            if (!tail_cut) tap_block(b, T, cs);
+        }
+        return true;
+    }
+
+    if (tp_phase == TpBlockPhase::Full || tp_phase == TpBlockPhase::AttnOnly) {
     if (mhc) {
         if (s.physical_layer(visit) == s.mhc_start) k::glm5_hc_init(x_, g_hs_, N, T, cs, 2);
         route(b.hc_attn_fn, b.hc_attn_bias);
@@ -8163,10 +10338,6 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         return true;
     }
     // a batch window (row_slot_): each row reads and writes its own slot's state, the rows' products shared
-    const bool rows = !row_slot_.empty();
-    const bool tail_cut = tail_only && T > 1 && !rows && !mhc && !b.recurrent && b.attn >= 0 && !sparse_qsa_ &&
-                          tree_cur_ == nullptr && !lr && b.qkv_all.data == nullptr;
-    auto slot_of = [&](int t) -> const SlotSession& { return bslots_[(size_t) row_slot_[(size_t) t]]; };
     if (b.recurrent) {
         float* state = gdn_state_[(size_t) b.gdn];
         float* hist = gdn_conv_[(size_t) b.gdn];
@@ -8568,8 +10739,8 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             if (lr) add_lora(lr->attn_o, attn_, NH * HD, mix_, N, NH * HD, N);
         }
     }
-    const int ffn_t = tail_cut ? 1 : T;
-    float* const ffn_x = tail_cut ? x_ + (size_t) (T - 1) * N : x_;
+    if (tp_phase == TpBlockPhase::AttnOnly) return true;
+    }  // end AttnOnly / Full mixer section
     steer_block_out(b, ffn_t, mix_, cs, 0);
     bool ffn_add_pending = false;
     if (mhc) {
@@ -8637,7 +10808,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::iqr::gated_had_quant_i8(sh_gate_, sh_up_, ffn_t, (int) FS, k::iqr::ActMode::SiLU, iqr_xq_, iqr_xs_,
                                            has_down_lora ? sh_up_ : nullptr, iqr_mode, cs);
             }
-            const bool fused_add = !mhc && b.ffn_post == nullptr && !has_down_lora &&
+            const bool fused_add = tp_degree_ <= 1 && !mhc && b.ffn_post == nullptr && !has_down_lora &&
                                    !k::cvec().covers_block_out(s.physical_layer(visit));
             k::iqr::gemm(*b.sh_down.iq, iqr_xq_, iqr_xs_, ffn_t, fused_add ? ffn_x : moe_out_, N, cs, fused_add);
             if (fused_add) {
@@ -8698,7 +10869,8 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 }
                 const k::YsknScratch sd = k::yskn_scratch_parts(wd, yskn_scratch_);
                 k::yskn_gemv_auto(wd, xq_d, alpha_d, ffn_t, sd.part, cs);
-                const bool fused_add = !mhc && b.ffn_post == nullptr && !k::cvec().covers_block_out(s.physical_layer(visit));
+                const bool fused_add = tp_degree_ <= 1 && !mhc && b.ffn_post == nullptr &&
+                                       !k::cvec().covers_block_out(s.physical_layer(visit));
                 if (fused_add) {
                     k::yskn_finish(wd, sd.part, alpha_d, ffn_t, ffn_x, N, cs, true);
                     steer(b, ffn_t, ffn_x, cs);
@@ -8742,6 +10914,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, ffn_t, cs);
             }
         }
+        if (tp_phase == TpBlockPhase::FfnOnly) return true;
         steer_block_out(b, ffn_t, moe_out_, cs, 1);
         if (mhc) {
             k::glm5_hc_post(moe_out_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
@@ -8761,9 +10934,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
 
     // the MoE: route, publish, the shared expert while the host serves, then the experts and the combine
     const bool sh_q8 = has_shared_ && q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down);
-    post_norm(sh_q8);
-    k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, ffn_t, cs);
-    moe_ring(ml, ffn_t, ring, rlog_, cs);
+    if (tp_pre_routed_) {
+        // Under TP MoE, tp_stage_forward already ran post_norm, broadcast Rank 0's ids/weights, and filtered ownership.
+        moe_ring(ml, ffn_t, ring, nullptr, cs);
+    } else {
+        post_norm(sh_q8);
+        k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, ffn_t, cs);
+        moe_ring(ml, ffn_t, ring, rlog_, cs);
+    }
     const bool gated_sh = has_shared_ && s.shared_expert_gated;
     if (has_shared_ && !sh_q8) {   // in FP32 between the products
         if (ffn_t == 1 && b.sh_gate.type == kBF16 && b.sh_up.type == kBF16 &&
@@ -8788,11 +10966,12 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (gated_sh) k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
     }
     if (!moe_experts(ml, ffn_t, ring, segs, cs, err)) return false;
-    const bool fuse_add = res_rec_ && !k::cvec().covers_block_out(s.physical_layer(visit));
+    const bool fuse_add = tp_degree_ <= 1 && res_rec_ && !k::cvec().covers_block_out(s.physical_layer(visit));
     if (fuse_add) {
         win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, ffn_x, gated_sh ? sh_g_ : nullptr, cs, true, true);
     } else {
         win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, moe_out_, gated_sh ? sh_g_ : nullptr, cs, res_rec_);
+        if (tp_phase == TpBlockPhase::FfnOnly) return true;
         steer_block_out(b, ffn_t, moe_out_, cs, 1);
         k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
     }
@@ -8828,13 +11007,13 @@ void PlainModel::moe_ring(int64_t ml, int T, uint32_t& ring, const float* rlog, 
 // The ring's experts into win_.parts() (a segmented window's graph ends first, where the host answers the ring)
 bool PlainModel::moe_experts(int64_t ml, int T, uint32_t ring, std::vector<strata::gpu::Graph*>& segs,
                              strata::gpu::Stream cs, std::string& err) {
-    if (eager_kv_split_) {
+    if (eager_kv_split_ || tp_degree_ > 1) {
         if (!res_rec_) {
             if (!strata::gpu::stream_sync(cs)) {
                 err = std::string("plain model: eager MoE sync: ") + strata::gpu::last_error();
                 return false;
             }
-            win_.answer(ring, 0, 1, 0, T, ml, &PlainModel::pool_fn, this);
+            if (!win_.answer(ring, 0, 1, 0, T, ml, &PlainModel::pool_fn, this, err)) return false;
             if (!win_.sync_copies()) {
                 err = std::string("plain model: eager MoE copy sync: ") + strata::gpu::last_error();
                 return false;
@@ -9026,7 +11205,7 @@ bool PlainModel::commit_gdn_stage(int n_keep, int T, std::string& err) {
 
 bool PlainModel::commit_gdn(int n_keep, int T, std::string& err) {
     if (T <= 1) return true;
-    for (PlainModel* st : chain()) {
+    for (PlainModel* st : (tp_degree_ > 1 ? tp_all_ranks() : chain())) {
         if (st->gdn_rec_qkv_ == nullptr) continue;
         const OnDevice on(st->dev_);
         if (!st->commit_gdn_stage(n_keep, T, err)) return false;
@@ -9212,10 +11391,16 @@ PlainModel::HeadView PlainModel::draft_head_view() const {
     HeadView v;
     v.type = t.head_.type;
     v.n_in = t.head_.n_in;
+    v.full_rows = t.head_.n_out;
     if (t.dhead_ != nullptr && t.subset_) {
         v.rows = t.dhead_;
         v.n_rows = t.n_dvocab_;
         v.vocab_dev = t.subset_->ids_device();
+    } else if (t.subset_ && t.subset_->zero_copy() && t.subset_->size() > 0) {
+        v.rows = t.head_.data;
+        v.n_rows = t.n_dvocab_;
+        v.vocab_dev = t.subset_->ids_device();
+        v.zero_copy = true;
     } else {
         v.rows = t.head_.data;
         v.n_rows = t.head_.n_out;
@@ -9509,15 +11694,29 @@ void PlainModel::draft_logits_exact(strata::gpu::Stream cs) {
     }
     const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
     const int n_in = hw.n_in;
+    const bool use_zc = dhead_ == nullptr && subset_ != nullptr && subset_->zero_copy() && subset_->size() > 0;
     const void* rows = dhead_ != nullptr ? dhead_ : hw.data;
-    const int n = (int) (dhead_ != nullptr ? n_dvocab_ : hw.n_out);
-    if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
-    if (hw.type == kBF16) {
-        k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const uint16_t*>(rows), logits_, n, n_in, n, 1, cs);
-    } else if (hw.type == kF32) {
-        k::f32_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const float*>(rows), logits_, n, n_in, n, 1, cs);
+    const int n = (int) (has_draft_subset() ? n_dvocab_ : hw.n_out);
+    if (use_zc) {
+        if (hw.type == kBF16) {
+            k::bf16_gemv_fp32_indexed(hn_, n_in, static_cast<const uint16_t*>(hw.data), subset_->ids_device(), n,
+                                      logits_, n, n_in, hw.n_out, 1, cs);
+        } else if (hw.type == kF32) {
+            k::f32_gemv_fp32_indexed(hn_, n_in, static_cast<const float*>(hw.data), subset_->ids_device(), n,
+                                     logits_, n, n_in, hw.n_out, 1, cs);
+        } else {
+            if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
+            k::native_mmvq_indexed(hw.type, hw.data, xq_, logits_, n_in, n, subset_->ids_device(), nullptr, cs, 1);
+        }
     } else {
-        k::native_mmvq(hw.type, rows, xq_, logits_, n_in, n, 1, cs);
+        if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
+        if (hw.type == kBF16) {
+            k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const uint16_t*>(rows), logits_, n, n_in, n, 1, cs);
+        } else if (hw.type == kF32) {
+            k::f32_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const float*>(rows), logits_, n, n_in, n, 1, cs);
+        } else {
+            k::native_mmvq(hw.type, rows, xq_, logits_, n_in, n, 1, cs);
+        }
     }
     if (spec_.final_logit_softcap > 0.0)
         k::logit_softcap(logits_, n, (float) spec_.final_logit_softcap, cs);
@@ -9530,6 +11729,11 @@ void PlainModel::draft_logits(const int32_t* pos, strata::gpu::Stream cs) {
     }
     const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
     const int n_in = hw.n_in;
+    const bool use_zc = dhead_ == nullptr && subset_ != nullptr && subset_->zero_copy() && subset_->size() > 0;
+    if (use_zc) {
+        draft_logits_exact(cs);
+        return;
+    }
     // the head's own product of n rows in its form (the subset's, the shortlist's, the whole head's, or int2_'s)
     auto exact = [this, &hw, n_in](const void* rows, int n, float* y, void* s) {
         if (hw.type == kBF16) {
@@ -9555,23 +11759,47 @@ void PlainModel::draft_logits(const int32_t* pos, strata::gpu::Stream cs) {
 
 void PlainModel::seed_draft_shortlist(const int32_t* tokens, int64_t n) {
     PlainModel& t = tail();
-    if (!t.shortlist_ || !t.shortlist_->active() || tokens == nullptr || n <= 0) return;
+    if (tokens == nullptr || n <= 0) return;
+    const bool do_sl = t.shortlist_ && t.shortlist_->active();
+    const bool do_zc = t.subset_ && t.subset_->zero_copy();
+    if (!do_sl && !do_zc) return;
     const OnDevice on(t.dev_);
-    const W& hw = t.mtp_head_.data != nullptr ? t.mtp_head_ : t.head_;
-    t.shortlist_->seed_tokens(tokens, n, hw.data, t.cs_);
+    if (do_sl) {
+        const W& hw = t.mtp_head_.data != nullptr ? t.mtp_head_ : t.head_;
+        t.shortlist_->seed_tokens(tokens, n, hw.data, t.cs_);
+    }
+    if (do_zc) {
+        std::vector<int32_t> dirty;
+        if (t.subset_->seed_tokens(tokens, n, t.cs_, &dirty) && !dirty.empty()) {
+            t.dvocab_ = t.subset_->ids();
+            if (t.draft_subset_sync_) t.draft_subset_sync_(dirty, t.dvocab_.data());
+        }
+    }
 }
 
 void PlainModel::observe_draft_shortlist(const int32_t* tokens, int64_t n) {
     PlainModel& t = tail();
-    if (!t.shortlist_ || !t.shortlist_->active() || tokens == nullptr || n <= 0) return;
+    if (tokens == nullptr || n <= 0) return;
+    const bool do_sl = t.shortlist_ && t.shortlist_->active();
+    const bool do_zc = t.subset_ && t.subset_->zero_copy();
+    if (!do_sl && !do_zc) return;
     const OnDevice on(t.dev_);
-    const W& hw = t.mtp_head_.data != nullptr ? t.mtp_head_ : t.head_;
-    t.shortlist_->observe_tokens(tokens, n, hw.data, t.cs_);
+    if (do_sl) {
+        const W& hw = t.mtp_head_.data != nullptr ? t.mtp_head_ : t.head_;
+        t.shortlist_->observe_tokens(tokens, n, hw.data, t.cs_);
+    }
+    if (do_zc) {
+        std::vector<int32_t> dirty;
+        if (t.subset_->observe_tokens(tokens, n, t.cs_, &dirty) && !dirty.empty()) {
+            t.dvocab_ = t.subset_->ids();
+            if (t.draft_subset_sync_) t.draft_subset_sync_(dirty, t.dvocab_.data());
+        }
+    }
 }
 
 bool PlainModel::setup_shortlist() {
     const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
-    if (!has_mtp_ || n_mtp_ < 1 || dhead_ != nullptr || opt_.coupled_draft || hw.data == nullptr || hw.yk != nullptr ||
+    if (!has_mtp_ || n_mtp_ < 1 || has_draft_subset() || opt_.coupled_draft || hw.data == nullptr || hw.yk != nullptr ||
         hw.hdmd_block > 0)
         return false;
     const int gguf = hw.type == k::kNativeQ8Rows ? kQ80 : hw.type == k::kNativeQ6KRows ? kQ6K : hw.type;
@@ -9611,6 +11839,7 @@ bool PlainModel::setup_shortlist() {
 
 void PlainModel::setup_int2() {
     if (st_dir_ != nullptr || model_ == nullptr) return;
+    if (subset_ != nullptr && subset_->zero_copy()) return;
     if (DraftShortlist::env_cap() > 0 && setup_shortlist()) return;
     const char* v = strata::env_get("DRAFT_INT2");
     const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
@@ -10161,8 +12390,320 @@ bool PlainModel::forward_run(const int32_t* tokens, int64_t n, int64_t pos, int3
     return true;
 }
 
+bool PlainModel::tp_stage_forward(const int32_t* tokens, int T, int64_t pos, std::string& err, bool defer) {
+    if (!tp_group_ || !tp_group_->initialized() || (int) tp_peers_.size() + 1 != tp_degree_) {
+        err = "plain model TP: CollectiveGroup or peer ranks not initialized";
+        return false;
+    }
+    if (tp_group_->aborted()) {
+        err = "plain model TP: CollectiveGroup aborted (" + tp_group_->abort_reason() + ")";
+        return false;
+    }
+    const auto ranks = tp_all_ranks();
+    const int world = tp_degree_;
+    const int64_t N_embd = spec_.n_embd;
+    const int64_t E = spec_.n_expert;
+    const int64_t K = moe_k();
+    const float eps = (float) spec_.rms_eps;
+    const bool rnorm = softmax_router_norm();
+    const float rscale = (float) spec_.routed_scaling_factor;
+    const int ced_nk = (int) moe_ced_native_k_eff();
+    const float ced_th = opt_.moe_ced_theta;
+
+    struct TpQsaReset {
+        std::vector<PlainModel*> rs;
+        ~TpQsaReset() {
+            for (PlainModel* m : rs) {
+                m->qsa_short_ = false;
+                m->qsa_below_bound_ = false;
+                m->qsa_use_tw_ = false;
+            }
+        }
+    } qsa_reset{ranks};
+
+    // 1. Ensure batch scratch (dynamic Q8_1 xq_ & MoE buffers) and stage tokens/positions on all ranks (B14).
+    for (int r = 0; r < world; ++r) {
+        PlainModel* m = ranks[(size_t) r];
+        const OnDevice on(m->dev_);
+        if (!m->ensure_batch_scratch(T, err)) return false;
+        if (!m->settle_window(err) || !m->stage(tokens, T, pos, err, r == 0)) return false;
+        if (r > 0) {
+            std::memcpy(m->h_emb_, h_emb_, static_cast<size_t>(T) * static_cast<size_t>(N_embd) * sizeof(float));
+        }
+        m->ring_advance(pos, T);
+        if (!m->dense_) m->win_.reset();
+        const k::QsaShapes qs = m->attn_shapes();
+        const bool dense_override = m->sparse_qsa_ && !m->qsa_runtime_on_;
+        const bool has_tw = m->sparse_qsa_ && m->qsa_runtime_on_ && m->twindex_ && m->twindex_->ready();
+        const bool want_tw = has_tw && m->twindex_->should_select(pos + T, T, qs.idx_top_k);
+        const bool below_bound = m->sparse_qsa_ && m->qsa_runtime_on_ && !want_tw && !m->any_qsa_kv_streamed() &&
+                                 k::qsa_below_exact_bound(pos + T, qs);
+        m->qsa_short_ = dense_override;
+        m->qsa_below_bound_ = below_bound;
+        m->qsa_use_tw_ = want_tw;
+        const int64_t NH = m->spec_.n_head;
+        const int64_t NKV = qs.n_head_kv;
+        k::copy_from_mapped(m->x_, m->m_emb_, (int64_t) T * N_embd, m->cs_);
+        k::copy_i32_from_mapped(m->step_, m->m_step_, (int64_t) T * k::kStepCount, m->cs_);
+        if (m->qsa_below_bound_ && m->qsa_ids_ != nullptr) {
+            k::qsa_fill_exact_sel(m->step_, T, 2052, m->qsa_ids_, m->cs_);
+        }
+        k::copy_i32_from_mapped(m->pos_, m->m_pos_, (int64_t) m->opt_.max_t * (NH + NKV), m->cs_);
+    }
+
+    const uint64_t win_id = ++tp_win_seq_;
+    std::array<gpu::Stream, CollectiveGroup::kMaxRanks> streams{};
+    std::array<const void*, CollectiveGroup::kMaxRanks> mix_srcs{};
+    std::array<void*, CollectiveGroup::kMaxRanks> mix_dsts{};
+    std::array<const void*, CollectiveGroup::kMaxRanks> moe_srcs{};
+    std::array<void*, CollectiveGroup::kMaxRanks> moe_dsts{};
+    std::array<uint32_t, CollectiveGroup::kMaxRanks> rank_ring{};
+    for (int r = 0; r < world; ++r) {
+        streams[(size_t) r] = ranks[(size_t) r]->cs_;
+        mix_srcs[(size_t) r] = ranks[(size_t) r]->mix_;
+        mix_dsts[(size_t) r] = ranks[(size_t) r]->mix_;
+        moe_srcs[(size_t) r] = ranks[(size_t) r]->moe_out_;
+        moe_dsts[(size_t) r] = ranks[(size_t) r]->moe_out_;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> route_root_pkt;
+    std::array<std::vector<uint8_t>, CollectiveGroup::kMaxRanks> route_rx_pkts;
+    std::array<void*, CollectiveGroup::kMaxRanks> route_rx_ptrs{};
+
+    for (int64_t l = 0; l < spec_.n_layer; ++l) {
+        // Phase 1: Attention / GDN local partial output -> mix_
+        for (int r = 0; r < world; ++r) {
+            PlainModel* m = ranks[(size_t) r];
+            const OnDevice on(m->dev_);
+            if (!m->record_block(m->blocks_[(size_t) l], m->spec_.moe_index(l), T, rank_ring[(size_t) r],
+                                 m->segs_[(size_t) T], m->cs_, err, false, TpBlockPhase::AttnOnly)) {
+                tp_group_->abort(err);
+                return false;
+            }
+        }
+        // AllReduce #1 across mix_ (v2 §4.3, B09, B14)
+        uint64_t seq1 = 0;
+        if (!tp_group_->next_seq(seq1, err)) return false;
+        OpKey key1{};
+        key1.epoch = tp_group_->epoch();
+        key1.request = tp_req_id_;
+        key1.window = win_id;
+        key1.visit = static_cast<uint64_t>(l);
+        key1.phase = 1;
+        key1.seq = seq1;
+        key1.rows = T;
+        key1.cols = N_embd;
+        key1.dtype = tp_group_->codec();
+        key1.kind = CollectiveOpKind::AllReduceSum;
+        if (!tp_group_->allreduce_sum_lockstep(key1, mix_srcs.data(), mix_dsts.data(), streams.data(), err)) {
+            return false;
+        }
+
+        // Phase 2: MoE Router Broadcast (Rank 0 authoritative) or Dense FFN
+        const bool is_moe_blk = !dense_ && !blocks_[(size_t) l].dense_ffn;
+        if (is_moe_blk) {
+            const int64_t ml = spec_.moe_index(l);
+            const size_t n_entries = static_cast<size_t>(T) * static_cast<size_t>(K);
+            const size_t ids_bytes = n_entries * sizeof(int32_t);
+            const size_t w_bytes = n_entries * sizeof(float);
+            const size_t pkt_bytes = sizeof(uint64_t) + ids_bytes + w_bytes;
+            route_root_pkt.resize(pkt_bytes);
+            for (int r = 0; r < world; ++r) {
+                route_rx_pkts[(size_t) r].resize(pkt_bytes);
+                route_rx_ptrs[(size_t) r] = route_rx_pkts[(size_t) r].data();
+            }
+            for (int r = 0; r < world; ++r) {
+                PlainModel* m = ranks[(size_t) r];
+                const OnDevice on(m->dev_);
+                const Block& b = m->blocks_[(size_t) l];
+                const bool sh_q8 = m->has_shared_ && q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down);
+                m->steer_block_out(b, T, m->mix_, m->cs_, 0);
+                k::native_qsa_add_rms_norm_weighted(m->x_, m->mix_, b.post_norm, m->hn_, (int) N_embd, T, eps, m->cs_,
+                                                    sh_q8 ? m->xq_ : nullptr);
+                if (r == 0) {
+                    k::f32_gemv_fp32_mmvf_multi(m->hn_, N_embd, b.router, m->rlog_, E, N_embd, E, T, m->cs_);
+                    k::router_top10(m->rlog_, T, (int) E, (int) K, m->ids_, m->w_, m->cs_, rnorm, rscale, ced_nk,
+                                    ced_th);
+                    if (!strata::gpu::stream_sync(m->cs_)) {
+                        err = std::string("plain model TP: router sync: ") + strata::gpu::last_error();
+                        tp_group_->abort(err);
+                        return false;
+                    }
+                    const uint64_t ep = tp_group_->epoch();
+                    std::memcpy(route_root_pkt.data(), &ep, sizeof(ep));
+                    if (!strata::gpu::copy(route_root_pkt.data() + sizeof(ep), m->ids_, ids_bytes) ||
+                        !strata::gpu::copy(route_root_pkt.data() + sizeof(ep) + ids_bytes, m->w_, w_bytes)) {
+                        err = "plain model TP: router D2H failed";
+                        tp_group_->abort(err);
+                        return false;
+                    }
+                }
+            }
+            uint64_t seq_b = 0;
+            if (!tp_group_->next_seq(seq_b, err)) return false;
+            OpKey key_b = key1;
+            key_b.phase = 2;
+            key_b.seq = seq_b;
+            key_b.rows = T;
+            key_b.cols = K;
+            key_b.kind = CollectiveOpKind::Broadcast;
+            key_b.root_rank = 0;
+            if (!tp_group_->broadcast_bytes_lockstep(key_b, route_root_pkt.data(), false, route_rx_ptrs.data(), false,
+                                                     pkt_bytes, streams.data(), err)) {
+                return false;
+            }
+            // Validate broadcast packet & mask non-owned experts on each rank (B15).
+            for (int r = 0; r < world; ++r) {
+                PlainModel* m = ranks[(size_t) r];
+                uint64_t rx_ep = 0;
+                std::memcpy(&rx_ep, route_rx_pkts[(size_t) r].data(), sizeof(rx_ep));
+                if (rx_ep != tp_group_->epoch()) {
+                    err = "plain model TP: router broadcast epoch mismatch on rank " + std::to_string(r);
+                    tp_group_->abort(err);
+                    return false;
+                }
+                m->tp_route_ids_host_.resize(n_entries);
+                m->tp_route_w_host_.resize(n_entries);
+                std::memcpy(m->tp_route_ids_host_.data(), route_rx_pkts[(size_t) r].data() + sizeof(rx_ep), ids_bytes);
+                std::memcpy(m->tp_route_w_host_.data(), route_rx_pkts[(size_t) r].data() + sizeof(rx_ep) + ids_bytes,
+                            w_bytes);
+                for (int t = 0; t < T; ++t) {
+                    for (int64_t k0 = 0; k0 < K; ++k0) {
+                        const size_t idx = (size_t) t * (size_t) K + (size_t) k0;
+                        const int32_t eid = m->tp_route_ids_host_[idx];
+                        const float wt = m->tp_route_w_host_[idx];
+                        if (eid < 0 || eid >= E || !std::isfinite(wt)) {
+                            err = "plain model TP: invalid routed expert/weight on rank " + std::to_string(r);
+                            tp_group_->abort(err);
+                            return false;
+                        }
+                        for (int64_t k1 = k0 + 1; k1 < K; ++k1) {
+                            if (m->tp_route_ids_host_[(size_t) t * (size_t) K + (size_t) k1] == eid) {
+                                err = "plain model TP: duplicate routed expert in row on rank " + std::to_string(r);
+                                tp_group_->abort(err);
+                                return false;
+                            }
+                        }
+                    }
+                }
+                for (size_t idx = 0; idx < n_entries; ++idx) {
+                    if (!tp_manifest_.moe.is_owned(ml, m->tp_route_ids_host_[idx], r)) {
+                        m->tp_route_ids_host_[idx] = -1;
+                        m->tp_route_w_host_[idx] = 0.0f;
+                    }
+                }
+                const OnDevice on(m->dev_);
+                if (!strata::gpu::copy_async(m->ids_, m->tp_route_ids_host_.data(), ids_bytes, m->cs_) ||
+                    !strata::gpu::copy_async(m->w_, m->tp_route_w_host_.data(), w_bytes, m->cs_)) {
+                    err = "plain model TP: uploading filtered routes failed on rank " + std::to_string(r);
+                    tp_group_->abort(err);
+                    return false;
+                }
+                m->tp_pre_routed_ = true;
+            }
+        }
+
+        for (int r = 0; r < world; ++r) {
+            PlainModel* m = ranks[(size_t) r];
+            const OnDevice on(m->dev_);
+            const bool ok = m->record_block(m->blocks_[(size_t) l], m->spec_.moe_index(l), T, rank_ring[(size_t) r],
+                                            m->segs_[(size_t) T], m->cs_, err, false, TpBlockPhase::FfnOnly);
+            m->tp_pre_routed_ = false;
+            if (!ok) {
+                tp_group_->abort(err);
+                return false;
+            }
+        }
+
+        // AllReduce #2 across moe_out_ (v2 §4.3–§4.4, B09, B14, B15)
+        uint64_t seq2 = 0;
+        if (!tp_group_->next_seq(seq2, err)) return false;
+        OpKey key2 = key1;
+        key2.phase = 3;
+        key2.seq = seq2;
+        if (!tp_group_->allreduce_sum_lockstep(key2, moe_srcs.data(), moe_dsts.data(), streams.data(), err)) {
+            return false;
+        }
+
+        // Phase 3: Post-FFN residual add & steer on all ranks
+        for (int r = 0; r < world; ++r) {
+            PlainModel* m = ranks[(size_t) r];
+            const OnDevice on(m->dev_);
+            if (!m->record_block(m->blocks_[(size_t) l], m->spec_.moe_index(l), T, rank_ring[(size_t) r],
+                                 m->segs_[(size_t) T], m->cs_, err, false, TpBlockPhase::PostFfnOnly)) {
+                tp_group_->abort(err);
+                return false;
+            }
+        }
+    }
+
+    // Rank 0 exclusively executes final norm, LM head, and token pick (v2 §4.4, B15).
+    {
+        const OnDevice on0(dev_);
+        k::native_qsa_rms_norm_weighted(x_, out_norm_, hn_, (int) N_embd, T, eps, cs_);
+        head_logits(hn_, T, cs_);
+        pick(logits_, T, pos, m_out_, cs_);
+    }
+
+    // Synchronize every rank & perform lockstep commit vote before publishing tokens (B15, B16).
+    bool rank_ok[CollectiveGroup::kMaxRanks] = {};
+    for (int r = 0; r < world; ++r) {
+        PlainModel* m = ranks[(size_t) r];
+        const OnDevice on(m->dev_);
+        rank_ok[r] = strata::gpu::stream_sync(m->cs_) && !m->disp_.failed;
+        if (!rank_ok[r] && err.empty()) {
+            err = m->disp_.failed ? (std::string("plain model TP: CPU experts failed: ") + (m->disp_.fail ? m->disp_.fail : ""))
+                                  : (std::string("plain model TP: stream sync failed on rank ") + std::to_string(r) +
+                                     ": " + strata::gpu::last_error());
+        }
+    }
+    uint64_t seq_v = 0;
+    if (!tp_group_->next_seq(seq_v, err)) return false;
+    OpKey vote_key{};
+    vote_key.epoch = tp_group_->epoch();
+    vote_key.request = tp_req_id_;
+    vote_key.window = win_id;
+    vote_key.visit = static_cast<uint64_t>(spec_.n_layer);
+    vote_key.phase = 4;
+    vote_key.seq = seq_v;
+    vote_key.rows = T;
+    vote_key.cols = 1;
+    vote_key.kind = CollectiveOpKind::CommitVote;
+    bool all_ok = false;
+    if (!tp_group_->commit_vote_lockstep(vote_key, rank_ok, all_ok, err) || !all_ok) {
+        if (err.empty()) err = "plain model TP: commit vote failed across ranks";
+        return false;
+    }
+
+    if (T > 1 && !defer) {
+        for (int r = 0; r < world; ++r) {
+            PlainModel* m = ranks[(size_t) r];
+            if (m->gdn_rec_qkv_ == nullptr) continue;
+            const OnDevice on(m->dev_);
+            if (!m->commit_gdn_stage(T, T, err)) return false;
+        }
+    }
+    const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    win_ms_ += win_ms;
+    ++windows_;
+    progress_beat();
+    progress_tick();
+    if (!defer) {
+        for (int r = 0; r < world; ++r) {
+            PlainModel* m = ranks[(size_t) r];
+            const OnDevice on(m->dev_);
+            if (!m->after_rows(T, pos, err)) return false;
+        }
+    }
+    return true;
+}
+
 bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const float* hand_in, std::string& err,
                                bool defer) {
+    if (tp_degree_ > 1 && tp_rank_ == 0) {
+        return tp_stage_forward(tokens, T, pos, err, defer);
+    }
     if (T < 1 || (size_t) T >= exec_.size() || (size_t) T >= segs_.size() || (size_t) T >= sexec_.size() ||
         (size_t) T >= ssegs_.size() || (size_t) T >= rexec_.size() || (size_t) T >= exec_tw_.size() ||
         (size_t) T >= rexec_tw_.size() || (size_t) T >= sexec_qsa_mode_.size()) {
@@ -10170,6 +12711,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
         return false;
     }
     if (!settle_window(err) || !stage(tokens, T, pos, err, first())) return false;
+    if (boost_slots_ > 0 && !decode_boost_active_) activate_decode_kv_boost(pos);
     if (hand_in != nullptr) std::memcpy(h_in_, hand_in, (size_t) T * (size_t) hand_w_ * 4);
     ring_advance(pos, T);
     pcie_probe_before();
@@ -10698,7 +13240,13 @@ bool PlainModel::after_rows(int rows, int64_t pos0, std::string& err) {
     // a round at fixed positions of the text (window-invariant swaps, #152), a layer split's stages in turn
     // (adapt_phase_), so that one's copies land before the next's
     const int64_t period = root_->adapt_period_;
-    if (period > 0 && (pos0 + rows + adapt_phase_) / period != (pos0 + adapt_phase_) / period && !adapt(err)) return false;
+    const bool do_adapt = period > 0 && (pos0 + rows + adapt_phase_) / period != (pos0 + adapt_phase_) / period;
+    if (do_adapt && !adapt(err)) return false;
+    if (!do_adapt && complement_ != nullptr && complement_->complement_ready() && borrow_first_ < 0 &&
+        !disp_.usage.empty() && n_moe_ > 0) {
+        complement_->stage_cold_backups(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, 6,
+                                        [this](int32_t) { return FileExpertSource::ColdHome{&cache_, dev_}; });
+    }
     ram_adapt();
     return true;
 }
@@ -10821,8 +13369,9 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
         sp.allowed = nullptr;
     }
     const bool use_shortlist = shortlist_ != nullptr && shortlist_->active();
+    const bool use_sub = has_draft_subset();
     const float fallback_p = use_shortlist && !coupled ? DraftShortlist::fallback_prob_threshold() : 0.0f;
-    const int nv = (int) (use_shortlist ? shortlist_->count() : (dhead_ != nullptr ? n_dvocab_ : n_vocab_));
+    const int nv = (int) (use_shortlist ? shortlist_->count() : (use_sub ? n_dvocab_ : n_vocab_));
     if (trav_draft) {
         if (!ensure_cand_buf(err)) return false;
         k::sample_candidates(logits_, 1, nv, nullptr, 0, sp, m_cand_, nullptr, cs_);
@@ -10840,7 +13389,7 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
         for (int i = 0; i < cnt; ++i) {
             int32_t id = h_cand_[0].ids[i];
             if (use_shortlist) id = shortlist_->map_id(id);
-            else if (dhead_ != nullptr) id = (id >= 0 && id < n_dvocab_) ? dvocab_[(size_t) id] : -1;
+            else if (use_sub) id = (id >= 0 && id < n_dvocab_) ? dvocab_[(size_t) id] : -1;
             mapped_ids[i] = id;
         }
         strata::spec::DraftDist dist;
@@ -10879,7 +13428,7 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
         if (fallback_p > 0.0f && prob < fallback_p) {
             // Low-confidence shortlist prediction: project exact full head on hn_ and promote exact token.
             draft_logits_exact(cs_);
-            const int full_nv = (int) (dhead_ != nullptr ? n_dvocab_ : n_vocab_);
+            const int full_nv = (int) (use_sub ? n_dvocab_ : n_vocab_);
             k::sample_tokens(logits_, 1, full_nv, nullptr, 0, sp, m_out_, cs_);
             if (opt_.spec_window != "all" || pipelined_spec())
                 k::row_top_prob(logits_, 1, full_nv, m_out_, m_prob_, cs_);
@@ -10888,14 +13437,14 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
                 return false;
             }
             pick = ((volatile int32_t*) h_out_)[0];
-            if (dhead_ != nullptr) pick = pick >= 0 && pick < n_dvocab_ ? dvocab_[(size_t) pick] : -1;
+            if (use_sub) pick = pick >= 0 && pick < n_dvocab_ ? dvocab_[(size_t) pick] : -1;
             if ((opt_.spec_window != "all" || pipelined_spec()) && h_prob_ != nullptr)
                 prob = ((volatile float*) h_prob_)[0];
             if (pick >= 0 && pick < n_vocab_) observe_draft_shortlist(&pick, 1);
         } else {
             pick = shortlist_->map_id(pick);
         }
-    } else if (dhead_ != nullptr) {
+    } else if (use_sub) {
         pick = pick >= 0 && pick < n_dvocab_ ? dvocab_[(size_t) pick] : -1;
     }
     *draft = pick;
@@ -11853,7 +14402,8 @@ bool PlainModel::spec_step_pl(const std::vector<int32_t>& stop, int64_t limit, i
 }
 
 bool PlainModel::rollback(int n, std::string& err) {
-    for (PlainModel* st : chain()) {
+    const auto targets = tp_degree_ > 1 ? tp_all_ranks() : chain();
+    for (PlainModel* st : targets) {
         if (st->gdn_rec_qkv_ != nullptr) continue;   // committed directly to n + 1 rows by commit_gdn
         const OnDevice on(st->dev_);
         for (size_t g = 0; g < st->gdn_state_.size(); ++g)
@@ -11864,7 +14414,7 @@ bool PlainModel::rollback(int n, std::string& err) {
                 return false;
             }
     }
-    for (PlainModel* st : chain()) {
+    for (PlainModel* st : targets) {
         const OnDevice on(st->dev_);
         for (size_t a = 0; a < st->qsa_index_.size(); ++a) {
             if (!st->qsa_index_[a].tail) continue;
@@ -11930,14 +14480,17 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
         ++lecar_step_;
         lecar_.observe_usage(disp_.usage.data(), res_.data(), lecar_step_);
     }
+    auto skip_non_owned = [&](int64_t l, int32_t e) {
+        return tp_degree_ > 1 && tp_manifest_.has_moe && !tp_manifest_.moe.is_owned(l, e, tp_rank_);
+    };
     std::vector<Swap> swaps =
         use_lecar
             ? choose_swaps_lecar(
                   disp_.usage.data(), res_.data(), lecar_, L, E, opt_.adapt_min_gain,
-                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; })
+                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, skip_non_owned)
             : choose_swaps(
                   disp_.usage.data(), res_.data(), L, E, opt_.adapt_min_gain,
-                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; });
+                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, skip_non_owned);
     // with the RAM copy of what VRAM does not hold (complement_), an expert evicted for one the RAM has goes back into
     // the RAM in its place through an exchange buffer; past the buffers it would be read from the files from then on
     // while the one that came in is held twice, so such a swap waits for a round with room.  The round after a prompt

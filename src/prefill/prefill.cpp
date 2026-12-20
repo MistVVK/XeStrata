@@ -18,6 +18,7 @@
 #include "strata/core/mix_loader.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_link.hpp"
+#include "strata/core/stage_handoff.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -58,6 +59,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/twindex_capture.hpp"
@@ -604,8 +606,8 @@ struct Stager {
                     }
                 // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                 // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
-                // was a ring entry the routing skipped (an event never recorded returns at once)
-                strata::gpu::event_sync(dma_done[b]);
+                // was a ring entry the routing skipped
+                if (strata::gpu::event_recorded(dma_done[b])) strata::gpu::event_sync(dma_done[b]);
                 const Job& jb = jobs[(size_t) j];
                 if (skipped[(size_t) j].load(std::memory_order_acquire)) {
                     // nothing will read it: no copy
@@ -699,7 +701,7 @@ struct PinnedUpload {
     void init(size_t count) {   // at least `count` ints; a larger count takes a larger buffer once the last copy is out
         if (force_pageable() || (p && count <= n)) return;
         if (p) {
-            if (ev && !strata::gpu::event_sync(ev)) return;   // keep the old buffer: begin() then falls back
+            if (strata::gpu::event_recorded(ev) && !strata::gpu::event_sync(ev)) return;   // keep the old buffer: begin() then falls back
             release();
         }
         if (!strata::gpu::alloc_host(&p, count * sizeof(int32_t))) {
@@ -717,13 +719,15 @@ struct PinnedUpload {
     bool upload(void* dst, const int32_t* src, size_t count, strata::gpu::Stream s) {
         const size_t bytes = count * sizeof(int32_t);
         if (!p || count > n) return strata::gpu::copy_async(dst, src, bytes, s) && strata::gpu::stream_sync(s);
-        if (!strata::gpu::event_sync(ev)) return false;   // the previous upload is out of the buffer
+        if (strata::gpu::event_recorded(ev) && !strata::gpu::event_sync(ev)) return false;   // the previous upload is out of the buffer
         std::memcpy(p, src, bytes);
         return strata::gpu::copy_async(dst, p, bytes, s) && strata::gpu::event_record(ev, s);
     }
     /// For several copies out of one buffer: the pinned buffer once the last upload has left it (nullptr: none of
     /// `count` ints, so copy from the source and wait for the stream), then end() once the copies are queued.
-    int32_t* begin(size_t count) { return p && count <= n && strata::gpu::event_sync(ev) ? p : nullptr; }
+    int32_t* begin(size_t count) {
+        return p && count <= n && (!strata::gpu::event_recorded(ev) || strata::gpu::event_sync(ev)) ? p : nullptr;
+    }
     bool end(strata::gpu::Stream s) { return strata::gpu::event_record(ev, s); }
     void release() {
         if (ev) strata::gpu::event_destroy(ev);
@@ -791,25 +795,64 @@ struct PrefillWarmer {
 // exact.  No device memory; the events and the existing two pinned buffers per stage only.  B70 + RTX 4070, IQ3_XXS,
 // serve 32K, --layer-split 24: prompt 1,866 -> 1,868 tok/s, decode 75.8 -> 76.0 (equal), the same answers.
 static constexpr int kHandPiecesMax = 16;
-static int handoff_pipe_pieces() {
-    static const int v = [] {
-        const char* e = strata::env_get("HANDOFF_PIPE");
-        const int p = e ? (int) std::strtol(e, nullptr, 10) : 8;
-        return p >= 2 ? std::min(p, kHandPiecesMax) : 0;
-    }();
-    return v;
+static bool resolve_handoff_pipe_env(int64_t rows, strata::core::HandoffPipePlan& plan, std::string& err,
+                                     bool auto_allow_pipe = true) {
+    static bool warned_sat = false;
+    if (!strata::core::resolve_handoff_pipe(rows, strata::env_get("HANDOFF_PIPE"), plan, err, auto_allow_pipe)) {
+        return false;
+    }
+    if (plan.saturated_from_legacy && !warned_sat) {
+        warned_sat = true;
+        std::fprintf(stderr, "xestrata prefill: XESTRATA_HANDOFF_PIPE > 16 saturated to legacy maximum 16 "
+                             "(dispatched in waves of %d physical slots)\n",
+                     plan.wave_size);
+    }
+    return true;
 }
-// STRATA_HANDOFF_PIPE: the next stage's chunks run on one thread of the link's own, started once (std::async starts a
-// thread per chunk: ~1 ms from the hand-off to the next stage's first call, upstream's nsys on CUDA).  The futures are
-// the same (run's result, or what it threw), so the chain's waits do not change.  STRATA_HANDOFF_PIPE_WORKER=0: a
-// thread per chunk again, for an A/B of the two halves.
-static bool handoff_pipe_worker() {
-    static const bool v = [] {
-        const char* e = strata::env_get("HANDOFF_PIPE_WORKER");
-        return !e || std::strtol(e, nullptr, 10) != 0;
-    }();
-    return handoff_pipe_pieces() > 0 && v;
-}
+// Persistent link worker thread (avoids per-chunk std::async thread startup latency and guarantees
+// deterministic join on cancellation / drain).
+struct JobThread {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::packaged_task<bool()>> jobs;
+    bool stop = false;
+    std::thread th;
+    JobThread() {
+        th = std::thread([this] {
+            strata::aux_cpus::pin_current_thread();
+            for (;;) {
+                std::packaged_task<bool()> job;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [this] { return stop || !jobs.empty(); });
+                    if (jobs.empty()) return;   // stopped, and every job taken has run (no broken promise)
+                    job = std::move(jobs.front());
+                    jobs.pop_front();
+                }
+                job();
+            }
+        });
+    }
+    JobThread(const JobThread&) = delete;
+    JobThread& operator=(const JobThread&) = delete;
+    std::future<bool> submit(std::packaged_task<bool()> job) {
+        std::future<bool> f = job.get_future();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            jobs.push_back(std::move(job));
+        }
+        cv.notify_one();
+        return f;
+    }
+    ~JobThread() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_one();
+        if (th.joinable()) th.join();
+    }
+};
 
 struct Prefill::Impl {
     const core::WeightTable* wt = nullptr;
@@ -1112,12 +1155,24 @@ struct Prefill::Impl {
     int pend_wall = 0, pend_set = 0, pend_l = 0;   // pend_wall 1: the last eligible layer ran without the share, 2: with
     int64_t pend_wall_n = 0;
     strata::core::PromptShareChoice share_3k;
-    // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn).
-    // LAYER SPLIT, same process only: allocated in this stage's context, the next stage reads them where they are
+    // layer split: the device, and the hand-off to the next stage (two chunk buffers, used in turn).
+    // Transport is chosen via select_transport (SameDevice / DualStaging / SharedPinned / Peer).
     int device = -1;
-    float* hand[2] = {};
-    // XESTRATA_TP2_PEER: the two buffers pinned on the next stage's GPU too (hand[b] points into them)
+    strata::core::TransportKind hand_transport = strata::core::TransportKind::DualStaging;
+    strata::core::HandoffCodec hand_codec = strata::core::HandoffCodec::Fp32;
+    size_t hand_elem_bytes = 4;
+    int64_t hand_rows_cap = 0;
+    int hand_next_dev = -1;
+    bool hand_peer_held = false;
+    void* hand[2] = {};               // sender host buffer (SharedPinned data or sender-owned alloc_host)
+    void* hand_rx_host[2] = {};       // receiver-owned alloc_host on hand_next_dev (DualStaging only)
     strata::core::SharedPinned hand_shared[2];
+    void* d_hand_in[2] = {};          // receiver device double-buffer for Peer / SameDevice
+    size_t d_hand_in_bytes = 0;
+    bool d_hand_in_owned = false;     // true if allocated via alloc_device (outside carve/borrow)
+    uint16_t* d_hand_bf16 = nullptr;  // device BF16 conversion buffer [T, D] on compute queue m.cs
+    size_t d_hand_bf16_elems = 0;
+    bool d_hand_bf16_owned = false;
     // STRATA_HANDOFF_PIPE: per hand-off buffer, "the chunk's work is done" and one "landed" event per piece
     int hand_pieces = 0;
     strata::gpu::Event* hand_done[2] = {};
@@ -1132,6 +1187,7 @@ struct Prefill::Impl {
     PinnedUpload emb_up;
     // layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): a super-chunk's state between a layer's attention halves and
     // its experts - device buffers per prompt (lm_prepare / lm_release), pinned host buffers and events kept
+    std::unique_ptr<JobThread> lm_worker;
     struct LmBufs {
         int64_t S = 0;                       // tokens of a super-chunk (0: not allocated)
         bool r_dev = false;                  // its residual rows in VRAM (else R_host, copied per sub-chunk)
@@ -1144,11 +1200,23 @@ struct Prefill::Impl {
         uint8_t *grp_gu = nullptr, *grp_d = nullptr;   // the int8 products' group buffers, where the chunk's layout has none
         float* R_host = nullptr;
         size_t R_host_n = 0;
-        // a layer split: a stage before the last writes its final rows into its own pinned R_out, which the next stage
-        // reads as its R_in at its first layer (allocated by the stage that writes them, as the default walk's hand[])
-        float* R_out = nullptr;
-        size_t R_out_n = 0;
-        const float* R_in = nullptr;
+        // a layer split: per-boundary handoff buffers respecting device/backend ownership
+        strata::core::TransportKind hand_transport = strata::core::TransportKind::DualStaging;
+        strata::core::HandoffCodec hand_codec = strata::core::HandoffCodec::Fp32;
+        size_t hand_elem_bytes = 4;
+        int hand_next_dev = -1;
+        bool hand_peer_held = false;
+        strata::core::SharedPinned R_out_shared;
+        void* R_out = nullptr;               // sender-owned host buffer (DualStaging) or R_out_shared.data()
+        size_t R_out_bytes = 0;
+        bool R_out_owned = false;            // true when allocated via gpu::alloc_host on sender device
+        void* R_in_own = nullptr;            // receiver-owned host buffer (DualStaging only)
+        size_t R_in_own_bytes = 0;
+        void* R_in_dev = nullptr;            // carved inside lb.dev on receiver when Peer/SameDevice
+        uint16_t* R_bf16 = nullptr;          // carved inside lb.dev ([m.T, D] BF16) for compute-queue conversion
+        const void* R_in = nullptr;          // non-owning view: R_in_dev, R_out_shared, or R_in_own
+        bool R_in_on_device = false;
+        bool R_in_bf16 = false;
         int32_t* tab_host = nullptr;
         size_t tab_host_n = 0;
         int32_t* idsw_host = nullptr;
@@ -1380,58 +1448,11 @@ struct TwIdxStage {
         return p;
     }
 };
-
-// One thread that runs the jobs in turn, started once (a thread a job costs its start: std::async took ~1 ms from a
-// layer split's hand-off to the next stage's first call, upstream's nsys on CUDA)
-struct JobThread {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::packaged_task<bool()>> jobs;
-    bool stop = false;
-    std::thread th;
-    JobThread() {
-        th = std::thread([this] {
-            strata::aux_cpus::pin_current_thread();
-            for (;;) {
-                std::packaged_task<bool()> job;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [this] { return stop || !jobs.empty(); });
-                    if (jobs.empty()) return;   // stopped, and every job taken has run (no broken promise)
-                    job = std::move(jobs.front());
-                    jobs.pop_front();
-                }
-                job();
-            }
-        });
-    }
-    JobThread(const JobThread&) = delete;
-    JobThread& operator=(const JobThread&) = delete;
-    std::future<bool> submit(std::packaged_task<bool()> job) {
-        std::future<bool> f = job.get_future();
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            jobs.push_back(std::move(job));
-        }
-        cv.notify_one();
-        return f;
-    }
-    ~JobThread() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
-        cv.notify_one();
-        if (th.joinable()) th.join();
-    }
-};
 }  // namespace
 
 // set_helper: a helper GPU's share of a small chunk's experts.  Per MoE layer this GPU gathers the rows of the tokens
-// the helper's experts read and copies them to `x_ex`, host memory registered on both GPUs; the helper copies them in,
-// multiplies them against its cache's blobs (int8 products through a table of the blobs, as the plain models' prompt
-// path takes them) and copies its rows to `d_ex`, which this GPU copies into Dm's tail before the combine.  The host
-// waits between the two GPUs: they share no events (another backend, as a B70's and an RTX 4070's).
+// the helper's experts read and transfers them via SharedPinned (when enabled and supported on both GPUs) or per-device
+// DualStaging host buffers; the helper multiplies them against its cache's blobs and returns the results.
 struct Prefill::HelperShare {
     core::RemoteExperts* h = nullptr;
     int prim = -1, dev = -1;       // this GPU, the helper
@@ -1439,8 +1460,13 @@ struct Prefill::HelperShare {
     int64_t cap = 0;               // a layer's rows at most
     int32_t* tok_dev = nullptr;    // this GPU's: the tokens to gather, the gathered rows
     float* xg = nullptr;
-    float* x_ex = nullptr;         // both GPUs': the rows there, the results back
-    float* d_ex = nullptr;
+    bool shared_ok = false;
+    strata::core::SharedPinned x_shared;
+    strata::core::SharedPinned d_shared;
+    float* x_prim = nullptr;       // prim's host buffer (SharedPinned data or alloc_host on prim)
+    float* x_dev = nullptr;        // dev's host buffer (SharedPinned data or alloc_host on dev)
+    float* d_prim = nullptr;       // prim's result host buffer
+    float* d_dev = nullptr;        // dev's result host buffer
     strata::gpu::Stream s = nullptr;   // the helper's
     std::unique_ptr<mmq::Context> ctx;
     float *x = nullptr, *gu = nullptr, *hh = nullptr, *d = nullptr;
@@ -1452,50 +1478,130 @@ struct Prefill::HelperShare {
     std::vector<int32_t> toks, tok_of;
     bool live = false;
     int64_t rows = 0;
-    // XESTRATA_TP2_PEER: the rows' copy stream (this GPU's) and its events, and the thread that queues the helper's
-    // share once they have landed (its result read at the combine)
+    // Copy stream (this GPU's) and its events, and the persistent worker that queues the helper's share once landed.
     strata::gpu::Stream out = nullptr;
     strata::gpu::Event* gathered = nullptr;
     strata::gpu::Event* landed = nullptr;
     std::unique_ptr<JobThread> worker;
     std::future<bool> job;
     std::string err;
-    ~HelperShare() {
+    uint64_t helper_dev_bytes = 0;
+
+    bool drain_and_close(std::string& out_err) {
+        bool ok = true;
         try {
-            worker.reset();   // its last job run, before the buffers it queued from go
+            if (job.valid()) {
+                if (!job.get()) {
+                    ok = false;
+                    if (out_err.empty()) out_err = err.empty() ? "prefill helper worker failed" : err;
+                }
+            }
+            worker.reset();
             if (dev >= 0) {
                 const core::OnDevice on(dev);
-                if (s != nullptr) strata::gpu::stream_sync(s);
+                if (s != nullptr && !strata::gpu::stream_sync(s)) {
+                    ok = false;
+                    if (out_err.empty()) out_err = std::string("helper stream sync: ") + strata::gpu::last_error();
+                }
                 ctx.reset();
-                for (const void* p : {(const void*) x, (const void*) gu, (const void*) hh, (const void*) d, (const void*) xq,
-                                      (const void*) xq2, (const void*) hq, (const void*) meta, (const void*) wtab,
-                                      (const void*) h_meta, (const void*) h_wtab})
-                    strata::gpu::free(p);
-                if (s != nullptr) strata::gpu::stream_destroy(s);
+                const void* dev_ptrs[] = {
+                    x, gu, hh, d, xq, xq2, hq, meta, static_cast<const void*>(wtab), h_meta,
+                    static_cast<const void*>(h_wtab),
+                    shared_ok ? nullptr : static_cast<const void*>(x_dev),
+                    shared_ok ? nullptr : static_cast<const void*>(d_dev),
+                };
+                strata::gpu::free_batch_synced(dev, dev_ptrs, sizeof(dev_ptrs) / sizeof(dev_ptrs[0]));
+                x = gu = hh = d = nullptr;
+                xq = xq2 = hq = nullptr;
+                meta = h_meta = nullptr;
+                wtab = h_wtab = nullptr;
+                if (!shared_ok) { x_dev = d_dev = nullptr; }
+                if (s != nullptr) { strata::gpu::stream_destroy(s); s = nullptr; }
             }
             if (prim >= 0) {
                 const core::OnDevice on(prim);
-                strata::gpu::device_sync();
-                if (out != nullptr) strata::gpu::stream_destroy(out);
-                for (strata::gpu::Event* e : {gathered, landed})
-                    if (e != nullptr) strata::gpu::event_destroy(e);
-                strata::gpu::free(tok_dev);
-                strata::gpu::free(xg);
+                if (out != nullptr && !strata::gpu::stream_sync(out)) {
+                    ok = false;
+                    if (out_err.empty()) out_err = std::string("primary helper copy stream sync: ") + strata::gpu::last_error();
+                }
+                if (out != nullptr) { strata::gpu::stream_destroy(out); out = nullptr; }
+                for (strata::gpu::Event** e : {&gathered, &landed}) {
+                    if (*e != nullptr) { strata::gpu::event_destroy(*e); *e = nullptr; }
+                }
+                const void* prim_ptrs[] = {
+                    tok_dev, xg,
+                    shared_ok ? nullptr : static_cast<const void*>(x_prim),
+                    shared_ok ? nullptr : static_cast<const void*>(d_prim),
+                };
+                strata::gpu::free_batch_synced(prim, prim_ptrs, sizeof(prim_ptrs) / sizeof(prim_ptrs[0]));
+                tok_dev = nullptr;
+                xg = nullptr;
+                if (!shared_ok) { x_prim = d_prim = nullptr; }
             }
-            for (float* p : {x_ex, d_ex}) {
-                if (p == nullptr) continue;
-                if (prim >= 0) strata::gpu::host_unregister_on(prim, p);
-                if (dev >= 0) strata::gpu::host_unregister_on(dev, p);
-                strata::platform::DirectFile::free_aligned(p);
+            if (shared_ok) {
+                std::string rel_err;
+                if (!x_shared.release_checked(rel_err)) {
+                    ok = false;
+                    if (out_err.empty()) out_err = rel_err;
+                }
+                if (!d_shared.release_checked(rel_err)) {
+                    ok = false;
+                    if (out_err.empty()) out_err = rel_err;
+                }
+                x_prim = x_dev = d_prim = d_dev = nullptr;
+                shared_ok = false;
             }
+            if (dev >= 0) strata::gpu::settle_vram_fast(dev, 30, 2);
+            dev = -1;
+            prim = -1;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "prefill: releasing the helper share: %s\n", e.what());
+            ok = false;
+            if (out_err.empty()) out_err = std::string("prefill: releasing the helper share: ") + e.what();
         }
+        return ok;
+    }
+
+    ~HelperShare() {
+        std::string ignore;
+        if (!drain_and_close(ignore) && !ignore.empty())
+            std::fprintf(stderr, "prefill: releasing the helper share: %s\n", ignore.c_str());
     }
 };
 
-bool Prefill::set_helper(core::RemoteExperts* helper, int64_t max_rows, std::string& err) {
+bool Prefill::drain_and_close_helper(std::string& err) {
+    if (!helper_) return true;
+    const bool ok = helper_->drain_and_close(err);
     helper_.reset();
+    return ok;
+}
+
+uint64_t Prefill::helper_device_bytes() const noexcept {
+    return helper_ ? helper_->helper_dev_bytes : 0ull;
+}
+
+uint64_t Prefill::estimate_helper_device_bytes(int64_t n_embd, int64_t cap) noexcept {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || lay.fmt.empty() || cap <= 0) return 0ull;
+    int64_t gu_w = 0, ff = 0;
+    for (const auto& f : lay.fmt) {
+        gu_w = std::max<int64_t>(gu_w, 2 * f.n_ff);
+        ff = std::max<int64_t>(ff, f.n_ff);
+    }
+    const int64_t N = n_embd > 0 ? n_embd : (lay.fmt[0].n_embd > 0 ? lay.fmt[0].n_embd : 2560);
+    const uint64_t rows_b = (uint64_t) cap * (uint64_t) N * sizeof(float);
+    return rows_b * 2ull + (uint64_t) cap * (uint64_t) (gu_w + ff) * sizeof(float) +
+           (uint64_t) mmq::q8_bytes(cap, N) * 4ull + (uint64_t) mmq::q8_bytes(cap, ff) * 2ull +
+           (uint64_t) (3 * cap + 1) * sizeof(int32_t) + (uint64_t) cap * sizeof(void*);
+}
+
+bool Prefill::set_helper(core::RemoteExperts* helper, int64_t max_rows, std::string& err) {
+    if (helper_) {
+        std::string close_err;
+        if (!drain_and_close_helper(close_err)) {
+            err = close_err;
+            return false;
+        }
+    }
     if (helper == nullptr || helper->device() < 0 || max_rows <= 0) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.fmt.empty()) { err = "the helper's prompt share needs a native pack"; return false; }
@@ -1535,6 +1641,9 @@ bool Prefill::set_helper(core::RemoteExperts* helper, int64_t max_rows, std::str
                 strata::gpu::alloc_host(&hs->h_meta, (size_t) (3 * cap + 1) * sizeof(int32_t)) &&
                 strata::gpu::alloc_host(&hs->h_wtab, (size_t) cap * sizeof(void*));
             if (!ok) { err = std::string("the helper GPU's buffers: ") + strata::gpu::last_error(); return false; }
+            hs->helper_dev_bytes = rows_b * 2ull + (uint64_t) cap * (uint64_t) (gu_w + ff) * sizeof(float) +
+                                   (uint64_t) mmq::q8_bytes(cap, N) * 4ull + (uint64_t) mmq::q8_bytes(cap, ff) * 2ull +
+                                   (uint64_t) (3 * cap + 1) * sizeof(int32_t) + (uint64_t) cap * sizeof(void*);
             for (int64_t i = 0; i < cap; ++i) hs->h_meta[2 * cap + 1 + i] = (int32_t) i;   // the identity
         }
         if (!strata::gpu::alloc_device(&hs->tok_dev, (size_t) cap * sizeof(int32_t)) ||
@@ -1542,25 +1651,41 @@ bool Prefill::set_helper(core::RemoteExperts* helper, int64_t max_rows, std::str
             err = std::string("this GPU's buffers for the helper: ") + strata::gpu::last_error();
             return false;
         }
-        if (strata::core::tp2_peer_on()) {
-            hs->out = strata::gpu::stream_create_copy();
-            if (hs->out == nullptr || !strata::gpu::event_create(&hs->gathered) ||
-                !strata::gpu::event_create(&hs->landed)) {
-                err = std::string("this GPU's copy stream for the helper: ") + strata::gpu::last_error();
+        // Respect XESTRATA_SHARED_PINNED=0 / XESTRATA_TP2_PEER=0 and iGPU dual-staging restriction:
+        // SharedPinned::alloc short-circuits without calling host_register_on when disabled or integrated.
+        if (strata::core::shared_pinned_on() && hs->prim != hs->dev) {
+            std::string sp_err;
+            if (hs->x_shared.alloc(rows_b, {hs->prim, hs->dev}, sp_err) &&
+                hs->d_shared.alloc(rows_b, {hs->prim, hs->dev}, sp_err)) {
+                hs->shared_ok = true;
+                hs->x_prim = hs->x_dev = hs->x_shared.data();
+                hs->d_prim = hs->d_dev = hs->d_shared.data();
+            } else {
+                std::string rel_err;
+                (void) hs->x_shared.release_checked(rel_err);
+                (void) hs->d_shared.release_checked(rel_err);
+            }
+        }
+        if (!hs->shared_ok) {
+            // DualStaging: per-device host USM owned by each device; zero host_register_on calls.
+            if (!strata::gpu::alloc_host(&hs->x_prim, rows_b) || !strata::gpu::alloc_host(&hs->d_prim, rows_b)) {
+                err = std::string("primary host staging for the helper: ") + strata::gpu::last_error();
                 return false;
             }
-            hs->worker = std::make_unique<JobThread>();
+            const core::OnDevice on(hs->dev);
+            if (!strata::gpu::alloc_host(&hs->x_dev, rows_b) || !strata::gpu::alloc_host(&hs->d_dev, rows_b)) {
+                err = std::string("helper host staging: ") + strata::gpu::last_error();
+                return false;
+            }
         }
-        for (float** p : {&hs->x_ex, &hs->d_ex}) {
-            *p = static_cast<float*>(strata::platform::DirectFile::alloc_aligned(rows_b));
-            if (*p == nullptr) { err = "no host memory for the helper's rows"; return false; }
-            for (const int d : {hs->prim, hs->dev})
-                if (!strata::gpu::host_register_on(d, *p, rows_b)) {
-                    err = std::string("registering the helper's rows on GPU ") + std::to_string(d) + ": " +
-                          strata::gpu::last_error();
-                    return false;
-                }
+        // Always use the copy stream + persistent worker so DualStaging also overlaps helper compute with primary streaming.
+        hs->out = strata::gpu::stream_create_copy();
+        if (hs->out == nullptr || !strata::gpu::event_create(&hs->gathered) ||
+            !strata::gpu::event_create(&hs->landed)) {
+            err = std::string("this GPU's copy stream for the helper: ") + strata::gpu::last_error();
+            return false;
         }
+        hs->worker = std::make_unique<JobThread>();
     } catch (const std::exception& e) {
         err = std::string("the helper share: ") + e.what();
         return false;
@@ -1605,6 +1730,7 @@ void Prefill::reset() { release(); impl_ = std::make_unique<Impl>(); stats_ = {}
 void Prefill::release() {
     if (!impl_) return;
     lm_release();
+    impl_->lm_worker.reset();
     if (tap_dev_) { strata::gpu::free(tap_dev_); tap_dev_ = nullptr; }
     tap_alloc_ = 0;
     impl_->stager.reset();
@@ -1625,18 +1751,44 @@ void Prefill::release() {
         if (impl_->copied[i]) strata::gpu::event_destroy(impl_->copied[i]);
         if (impl_->used[i]) strata::gpu::event_destroy(impl_->used[i]);
     }
+    if (impl_->hand_peer_held && impl_->device >= 0 && impl_->hand_next_dev >= 0) {
+        strata::gpu::disable_peer_access(impl_->device, impl_->hand_next_dev);
+        impl_->hand_peer_held = false;
+    }
     for (int b = 0; b < 2; ++b) {
         if (impl_->mgrp_used[b]) strata::gpu::event_destroy(impl_->mgrp_used[b]);
         if (impl_->lat_tbl_ev[b]) strata::gpu::event_destroy(impl_->lat_tbl_ev[b]);
         if (impl_->lat_ring_copied_[b]) strata::gpu::event_destroy(impl_->lat_ring_copied_[b]);
         if (impl_->lat_ring_free_[b]) strata::gpu::event_destroy(impl_->lat_ring_free_[b]);
         if (impl_->hand[b] && impl_->hand[b] != impl_->hand_shared[b].data()) strata::gpu::free(impl_->hand[b]);
+        impl_->hand[b] = nullptr;
+        {
+            std::string rel_err;
+            (void) impl_->hand_shared[b].release_checked(rel_err);
+        }
+        if (impl_->hand_rx_host[b] != nullptr) {
+            if (impl_->hand_next_dev >= 0) {
+                const core::OnDevice on_rx(impl_->hand_next_dev);
+                strata::gpu::free(impl_->hand_rx_host[b]);
+            } else {
+                strata::gpu::free(impl_->hand_rx_host[b]);
+            }
+            impl_->hand_rx_host[b] = nullptr;
+        }
+        if (impl_->d_hand_in_owned && impl_->d_hand_in[b] != nullptr) strata::gpu::free(impl_->d_hand_in[b]);
+        impl_->d_hand_in[b] = nullptr;
         if (impl_->hand_done[b]) strata::gpu::event_destroy(impl_->hand_done[b]);
         for (strata::gpu::Event* e : impl_->hand_ev[b])
             if (e) strata::gpu::event_destroy(e);
         if (impl_->ple_copied[b]) strata::gpu::event_destroy(impl_->ple_copied[b]);
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) strata::gpu::free(impl_->ple_emb_host[b]);
     }
+    impl_->d_hand_in_owned = false;
+    impl_->d_hand_in_bytes = 0;
+    if (impl_->d_hand_bf16_owned && impl_->d_hand_bf16 != nullptr) strata::gpu::free(impl_->d_hand_bf16);
+    impl_->d_hand_bf16 = nullptr;
+    impl_->d_hand_bf16_owned = false;
+    impl_->d_hand_bf16_elems = 0;
     if (impl_->ple_raw_dev) strata::gpu::free(impl_->ple_raw_dev);
     if (impl_->ple_copy) strata::gpu::stream_destroy(impl_->ple_copy);
     if (impl_->ple_raw_free) strata::gpu::event_destroy(impl_->ple_raw_free);
@@ -1665,13 +1817,144 @@ void Prefill::release() {
     impl_->gpu_grp_e_cap = impl_->gpu_res_wtab_cap = impl_->gpu_routed_acc_cap = 0;
     impl_->gpu_routed_acc_dirty = false;
     Impl::LmBufs& lb = impl_->lm;
-    for (const void* p : {(const void*) lb.R_host, (const void*) lb.R_out, (const void*) lb.tab_host,
+    if (lb.hand_peer_held && impl_->device >= 0 && lb.hand_next_dev >= 0) {
+        strata::gpu::disable_peer_access(impl_->device, lb.hand_next_dev);
+        lb.hand_peer_held = false;
+    }
+    if (lb.R_out_owned && lb.R_out != nullptr) strata::gpu::free(lb.R_out);
+    lb.R_out = nullptr;
+    lb.R_out_owned = false;
+    lb.R_out_bytes = 0;
+    {
+        std::string rel_err;
+        (void) lb.R_out_shared.release_checked(rel_err);
+    }
+    if (lb.R_in_own != nullptr) {
+        strata::gpu::free(lb.R_in_own);
+        lb.R_in_own = nullptr;
+        lb.R_in_own_bytes = 0;
+    }
+    for (const void* p : {(const void*) lb.R_host, (const void*) lb.tab_host,
                           (const void*) lb.idsw_host, (const void*) lb.steps_host, (const void*) lb.tok_host})
         if (p) strata::gpu::free(p);
     for (int b = 0; b < 2; ++b)
         for (strata::gpu::Event* e : {lb.ev_in[b], lb.ev_done[b], lb.ev_out[b]})
             if (e) strata::gpu::event_destroy(e);
     if (lb.ev_meta) strata::gpu::event_destroy(lb.ev_meta);
+}
+
+bool Prefill::ensure_peer_rx(int64_t chunk, size_t elem_bytes, std::string& err) {
+    if (!impl_ || impl_->g == nullptr || impl_->device < 0 || chunk <= 0 || elem_bytes == 0) {
+        err = "prefill: receiver stage is not initialized";
+        return false;
+    }
+    size_t row_bytes = 0, need = 0;
+    if (!core::checked_mul_size((size_t) impl_->g->hc_dim(), elem_bytes, row_bytes) ||
+        !core::checked_mul_size((size_t) chunk, row_bytes, need)) {
+        err = "prefill: peer RX handoff byte size overflow";
+        return false;
+    }
+    if (impl_->d_hand_in[0] != nullptr && impl_->d_hand_in[1] != nullptr && impl_->d_hand_in_bytes >= need)
+        return true;
+    const core::OnDevice on(impl_->device);
+    if (impl_->d_hand_in_owned) {
+        for (int b = 0; b < 2; ++b) {
+            if (impl_->d_hand_in[b] != nullptr) strata::gpu::free(impl_->d_hand_in[b]);
+            impl_->d_hand_in[b] = nullptr;
+        }
+        impl_->d_hand_in_owned = false;
+        impl_->d_hand_in_bytes = 0;
+    }
+    void* bufs[2] = {nullptr, nullptr};
+    for (int b = 0; b < 2; ++b) {
+        if (!strata::gpu::alloc_device(&bufs[b], need)) {
+            for (int j = 0; j < b; ++j) strata::gpu::free(bufs[j]);
+            err = std::string("prefill: peer RX device buffer allocation failed: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    impl_->d_hand_in[0] = bufs[0];
+    impl_->d_hand_in[1] = bufs[1];
+    impl_->d_hand_in_bytes = need;
+    impl_->d_hand_in_owned = true;
+    return true;
+}
+
+void* Prefill::peer_rx_buf(int slot) const {
+    if (!impl_ || slot < 0 || slot > 1) return nullptr;
+    return impl_->d_hand_in[slot];
+}
+
+int64_t Prefill::max_chunk() const {
+    return impl_ ? impl_->T_max : 0;
+}
+
+bool Prefill::stage_rx_stripe(const void* h_rx, int64_t r0, int64_t nr, bool bf16, std::string& err) {
+    if (!impl_ || impl_->g == nullptr || impl_->device < 0 || impl_->R == nullptr) {
+        err = "prefill: receiver stage is not initialized for striped preload";
+        return false;
+    }
+    if (nr <= 0) return true;
+    if (r0 < 0 || r0 + nr > impl_->T_max) {
+        err = "prefill: striped preload row range exceeds receiver chunk capacity";
+        return false;
+    }
+    const int64_t D = impl_->g->hc_dim();
+    const core::OnDevice on(impl_->device);
+    if (bf16) {
+        if (impl_->d_hand_bf16 == nullptr || impl_->d_hand_bf16_elems < (size_t) nr * (size_t) D) {
+            err = "prefill: missing BF16 unpack buffer for striped preload";
+            return false;
+        }
+        if (!strata::gpu::copy_async(impl_->d_hand_bf16, h_rx, (size_t) nr * (size_t) D * sizeof(uint16_t),
+                                     impl_->cs)) {
+            err = std::string("prefill: striped BF16 upload failed: ") + strata::gpu::last_error();
+            return false;
+        }
+        strata::kernels::bf16_to_fp32_rows(impl_->d_hand_bf16, impl_->R + (size_t) r0 * (size_t) D,
+                                           (size_t) nr * (size_t) D, impl_->cs);
+    } else {
+        if (!strata::gpu::copy_async(impl_->R + (size_t) r0 * (size_t) D, h_rx,
+                                     (size_t) nr * (size_t) D * sizeof(float), impl_->cs)) {
+            err = std::string("prefill: striped FP32 upload failed: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (!strata::gpu::stream_sync(impl_->cs)) {
+        err = std::string("prefill: striped preload sync failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    return true;
+}
+
+bool Prefill::ensure_bf16_scratch(int64_t chunk, std::string& err) {
+    if (!impl_ || impl_->g == nullptr || impl_->device < 0 || chunk <= 0) {
+        err = "prefill: stage is not initialized for BF16 scratch";
+        return false;
+    }
+    size_t elems = 0, bytes = 0;
+    if (!core::checked_mul_size((size_t) chunk, (size_t) impl_->g->hc_dim(), elems) ||
+        !core::checked_mul_size(elems, sizeof(uint16_t), bytes)) {
+        err = "prefill: BF16 handoff scratch size overflow";
+        return false;
+    }
+    if (impl_->d_hand_bf16 != nullptr && impl_->d_hand_bf16_elems >= elems) return true;
+    const core::OnDevice on(impl_->device);
+    if (impl_->d_hand_bf16_owned && impl_->d_hand_bf16 != nullptr) {
+        strata::gpu::free(impl_->d_hand_bf16);
+        impl_->d_hand_bf16 = nullptr;
+        impl_->d_hand_bf16_owned = false;
+        impl_->d_hand_bf16_elems = 0;
+    }
+    uint16_t* p = nullptr;
+    if (!strata::gpu::alloc_device(&p, bytes)) {
+        err = std::string("prefill: BF16 handoff scratch allocation failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    impl_->d_hand_bf16 = p;
+    impl_->d_hand_bf16_elems = elems;
+    impl_->d_hand_bf16_owned = true;
+    return true;
 }
 
 namespace {
@@ -2447,34 +2730,148 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         tap_alloc_ = tap_cap_;
     }
-    // XESTRATA_TP2_PEER: pinned on the next stage's GPU as well, so its uploads are DMA too.  This stage's host USM
-    // is pageable memory to another backend's GPU (an RTX 4070 after a B70), copied through its driver's buffers
+    // Boundary handoff transport selection (v5 §2.1.1 / §2.1.3): SameDevice -> DualStaging / SharedPinned / Peer.
     const int next_dev = next_ != nullptr && next_->local_next() != nullptr ? next_->local_next()->device() : -1;
-    for (int b = 0; next_ != nullptr && b < 2; ++b) {
-        if (m.hand[b]) continue;
-        if (strata::core::tp2_peer_on() && next_dev >= 0 && next_dev != m.device) {
-            std::string why;
-            if (m.hand_shared[b].alloc((size_t) chunk * D * 4, {m.device, next_dev}, why)) {
-                m.hand[b] = m.hand_shared[b].data();
-                continue;
+    m.hand_next_dev = next_dev;
+    m.hand_codec = strata::core::resolve_handoff_codec();
+    m.hand_elem_bytes = (m.hand_codec == strata::core::HandoffCodec::Bf16) ? 2u : 4u;
+    if (next_ != nullptr) {
+        if (m.hand_codec == strata::core::HandoffCodec::Bf16) {
+            std::string bf_err;
+            const bool tx_ok = ensure_bf16_scratch(chunk, bf_err);
+            const bool rx_ok = tx_ok && next_->local_next() != nullptr &&
+                               next_->local_next()->ensure_bf16_scratch(chunk, bf_err);
+            if (!rx_ok) {
+                std::fprintf(stderr, "xestrata prefill: BF16 handoff scratch unavailable (%s); falling back to FP32\n",
+                             bf_err.c_str());
+                m.hand_codec = strata::core::HandoffCodec::Fp32;
+                m.hand_elem_bytes = 4u;
             }
-            std::fprintf(stderr, "xestrata prefill: the layer split's hand-off in this GPU's pinned memory: %s\n",
-                         why.c_str());
         }
-        if (!strata::gpu::alloc_host((void**) &m.hand[b], (size_t) chunk * D * 4)) {
-            err = "prefill: the layer split's hand-off buffers";
+        size_t row_bytes = 0, full_bytes = 0;
+        if (!core::checked_mul_size((size_t) D, m.hand_elem_bytes, row_bytes) ||
+            !core::checked_mul_size((size_t) chunk, row_bytes, full_bytes)) {
+            err = "prefill: handoff buffer size overflow";
             return false;
         }
-    }
-    if (next_ != nullptr && handoff_pipe_pieces() > 0 && m.hand_pieces == 0) {   // events only: no device memory
-        bool ok = true;
-        auto make = [](strata::gpu::Event*& e) { return e != nullptr || strata::gpu::event_create(&e); };
-        for (int b = 0; b < 2; ++b) {   // (a retry after a failed init keeps the events it made)
-            ok = ok && make(m.hand_done[b]);
-            for (int i = 0; ok && i < handoff_pipe_pieces(); ++i) ok = make(m.hand_ev[b][i]);
+        strata::core::TransportSelection sel;
+        if (next_dev >= 0) {
+            std::string sel_err;
+            if (!strata::core::select_transport(m.device, next_dev, full_bytes, sel, sel_err)) {
+                err = "prefill: boundary transport probe failed: " + sel_err;
+                return false;
+            }
+        } else {
+            sel.kind = strata::core::TransportKind::DualStaging;
+            sel.reason = "external_link";
         }
-        if (!ok) { err = "prefill: the layer split's hand-off events (XESTRATA_HANDOFF_PIPE)"; return false; }
-        m.hand_pieces = handoff_pipe_pieces();
+        m.hand_transport = sel.kind;
+        m.hand_rows_cap = chunk;
+        // Peer / SameDevice: verify receiver double-buffered d_hand_in[2]; degrade cleanly if OOM.
+        if (m.hand_transport == strata::core::TransportKind::SameDevice ||
+            m.hand_transport == strata::core::TransportKind::Peer) {
+            std::string peer_err;
+            bool peer_ok = next_->local_next() != nullptr &&
+                           next_->local_next()->ensure_peer_rx(chunk, m.hand_elem_bytes, peer_err);
+            if (peer_ok && m.hand_transport == strata::core::TransportKind::Peer) {
+                if (strata::gpu::enable_peer_access(m.device, next_dev)) {
+                    m.hand_peer_held = true;
+                } else {
+                    peer_ok = false;
+                    peer_err = strata::gpu::last_error();
+                }
+            }
+            if (!peer_ok) {
+                std::fprintf(stderr, "xestrata prefill: peer/same-device handoff degraded (%s); using host transport\n",
+                             peer_err.c_str());
+                m.hand_transport = (strata::core::shared_pinned_on() && next_dev >= 0 && next_dev != m.device)
+                                       ? strata::core::TransportKind::SharedPinned
+                                       : strata::core::TransportKind::DualStaging;
+            }
+        }
+        // Host transports (SharedPinned or DualStaging) with row-cap halving down to 1 row on host OOM.
+        if (m.hand_transport == strata::core::TransportKind::SharedPinned) {
+            int64_t cap = chunk;
+            bool ok_sp = false;
+            std::string why;
+            while (cap >= 1) {
+                const size_t b_cap = (size_t) cap * row_bytes;
+                bool both = true;
+                for (int b = 0; b < 2; ++b) {
+                    if (!m.hand_shared[b].alloc(b_cap, {m.device, next_dev}, why)) {
+                        both = false;
+                        break;
+                    }
+                }
+                if (both) {
+                    m.hand[0] = m.hand_shared[0].data();
+                    m.hand[1] = m.hand_shared[1].data();
+                    m.hand_rows_cap = cap;
+                    ok_sp = true;
+                    break;
+                }
+                std::string rel_err;
+                (void) m.hand_shared[0].release_checked(rel_err);
+                (void) m.hand_shared[1].release_checked(rel_err);
+                if (cap == 1) break;
+                cap /= 2;
+            }
+            if (!ok_sp) {
+                std::fprintf(stderr, "xestrata prefill: SharedPinned handoff unavailable (%s); using DualStaging\n",
+                             why.c_str());
+                m.hand_transport = strata::core::TransportKind::DualStaging;
+            }
+        }
+        if (m.hand_transport == strata::core::TransportKind::DualStaging) {
+            int64_t cap = chunk;
+            bool ok_ds = false;
+            while (cap >= 1) {
+                const size_t b_cap = (size_t) cap * row_bytes;
+                bool both = true;
+                for (int b = 0; b < 2; ++b) {
+                    if (!strata::gpu::alloc_host(&m.hand[b], b_cap)) { both = false; break; }
+                    if (next_dev >= 0) {
+                        const core::OnDevice on_rx(next_dev);
+                        if (!strata::gpu::alloc_host(&m.hand_rx_host[b], b_cap)) { both = false; break; }
+                    }
+                }
+                if (both) {
+                    m.hand_rows_cap = cap;
+                    ok_ds = true;
+                    break;
+                }
+                for (int b = 0; b < 2; ++b) {
+                    if (m.hand[b] != nullptr) { strata::gpu::free(m.hand[b]); m.hand[b] = nullptr; }
+                    if (m.hand_rx_host[b] != nullptr) {
+                        const core::OnDevice on_rx(next_dev);
+                        strata::gpu::free(m.hand_rx_host[b]);
+                        m.hand_rx_host[b] = nullptr;
+                    }
+                }
+                if (cap == 1) break;
+                cap /= 2;
+            }
+            if (!ok_ds) {
+                err = "prefill: the layer split's hand-off host buffers do not fit even for 1 row";
+                return false;
+            }
+        }
+    }
+    if (next_ != nullptr) {   // validate XESTRATA_HANDOFF_PIPE up front and allocate 16 piece events per plane
+        strata::core::HandoffPipePlan check_plan;
+        if (!resolve_handoff_pipe_env(std::max<int64_t>(1, chunk), check_plan, err, /*auto_allow_pipe=*/true)) {
+            return false;
+        }
+        if (m.hand_pieces == 0) {
+            bool ok = true;
+            auto make = [](strata::gpu::Event*& e) { return e != nullptr || strata::gpu::event_create(&e); };
+            for (int b = 0; b < 2; ++b) {
+                ok = ok && make(m.hand_done[b]);
+                for (int i = 0; ok && i < kHandPiecesMax; ++i) ok = make(m.hand_ev[b][i]);
+            }
+            if (!ok) { err = "prefill: the layer split's hand-off events (XESTRATA_HANDOFF_PIPE)"; return false; }
+            m.hand_pieces = kHandPiecesMax;
+        }
     }
     if (m.tok_dev == nullptr) {
         if (!strata::gpu::alloc_device((void**) &m.tok_dev, (size_t) chunk * sizeof(int32_t))) {
@@ -2956,6 +3353,28 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>(D, ok);
     take_stage(o, ss, s, m.stage, ok);
+    if (peer_rx_hint_ && stage_lb_ > 0) {
+        const size_t eb = strata::core::resolve_handoff_codec() == strata::core::HandoffCodec::Bf16 ? 2u : 4u;
+        const size_t rx_b = T * D * eb;
+        if (m.d_hand_in_owned) {
+            for (int b = 0; b < 2; ++b) {
+                if (m.d_hand_in[b] != nullptr) strata::gpu::free(m.d_hand_in[b]);
+                m.d_hand_in[b] = nullptr;
+            }
+            m.d_hand_in_owned = false;
+        }
+        m.d_hand_in[0] = o.take<uint8_t>(rx_b, ok);
+        m.d_hand_in[1] = o.take<uint8_t>(rx_b, ok);
+        m.d_hand_in_bytes = ok ? rx_b : 0;
+        if (eb == 2u) {
+            if (m.d_hand_bf16_owned && m.d_hand_bf16 != nullptr) {
+                strata::gpu::free(m.d_hand_bf16);
+                m.d_hand_bf16_owned = false;
+            }
+            m.d_hand_bf16 = o.take<uint16_t>(T * D, ok);
+            m.d_hand_bf16_elems = ok ? T * D : 0;
+        }
+    }
     // the host row tables copy their whole length (HostVec::to_device): keep them at this layout's rows, as the
     // device tables above are.  A relayout to a smaller chunk left them at the init chunk's length, and the slot
     // upload wrote past slot_dev into src_dev (the row map the FP16 and latent paths read), the src upload past
@@ -3171,8 +3590,22 @@ void Prefill::set_moe_top_k(int64_t k) { g_prefill_k = k > 0 ? k : 0; }
 int64_t Prefill::moe_top_k() { return g_prefill_k; }
 double Prefill::pinned_share() { return g_pinned_share; }
 
+uint64_t Prefill::handoff_peer_rx_bytes(const core::ModelGeometry& g, int64_t chunk) {
+    if (chunk <= 0) return 0;
+    const size_t T = (size_t) chunk;
+    const size_t D = (size_t) g.hc_dim();
+    const size_t eb = strata::core::resolve_handoff_codec() == strata::core::HandoffCodec::Bf16 ? 2u : 4u;
+    bool ok = true;
+    Alloc o;
+    o.count_only = true;
+    o.take<uint8_t>(T * D * eb, ok);
+    o.take<uint8_t>(T * D * eb, ok);
+    if (eb == 2u) o.take<uint16_t>(T * D, ok);
+    return o.used;
+}
+
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                               bool mix_mode) {
+                               bool mix_mode, bool peer_rx_handoff) {
     // the same allocation sequence as `init`, counted
     const size_t T = (size_t) chunk;
     const size_t N = (size_t) g.n_embd, D = (size_t) g.hc_dim();
@@ -3212,10 +3645,17 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(D);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
+    if (peer_rx_handoff) {
+        const size_t eb = strata::core::resolve_handoff_codec() == strata::core::HandoffCodec::Bf16 ? 2u : 4u;
+        o.take<uint8_t>(T * D * eb, ok);
+        o.take<uint8_t>(T * D * eb, ok);
+        if (eb == 2u) o.take<uint16_t>(T * D, ok);
+    }
     return o.used + (8u << 20);   // alignment slack
 }
 
-uint64_t Prefill::bytes_needed_mix_est(const core::ModelGeometry& g, int64_t max_context, int64_t chunk) {
+uint64_t Prefill::bytes_needed_mix_est(const core::ModelGeometry& g, int64_t max_context, int64_t chunk,
+                                       bool peer_rx_handoff) {
     if (chunk <= 0) return 0;
     const size_t T = (size_t) chunk;
     const size_t N = (size_t) g.n_embd, D = (size_t) g.hc_dim();
@@ -3241,6 +3681,12 @@ uint64_t Prefill::bytes_needed_mix_est(const core::ModelGeometry& g, int64_t max
     o.take<uint8_t>((size_t) scratch_region_bytes(T, g, cap, max_blocks, 256, 32, s, /*mix_mode=*/true), ok);
     f(T * N);
     f(D);
+    if (peer_rx_handoff) {
+        const size_t eb = strata::core::resolve_handoff_codec() == strata::core::HandoffCodec::Bf16 ? 2u : 4u;
+        o.take<uint8_t>(T * D * eb, ok);
+        o.take<uint8_t>(T * D * eb, ok);
+        if (eb == 2u) o.take<uint16_t>(T * D, ok);
+    }
     return o.used + (24u << 20);   // alignment slack + PLE raw staging
 }
 
@@ -3717,6 +4163,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         });
     }
 
+    struct NextWaitGuard {
+        PrefillLink* link = nullptr;
+        ~NextWaitGuard() {
+            if (link != nullptr) {
+                std::string ignore;
+                (void) link->wait(ignore);
+            }
+        }
+    } next_wait_guard{next_};
+
     KvStagePrefetch kv_prefetch(cs, s, ss.qsa_states[ss.qsa_primary()].n_pages, m.stage, m.ident_table);
     size_t stream_ring_head = 0;
     for (int64_t c0 = 0; c0 < n; c0 += chunks.rows_at(c0)) {
@@ -3746,38 +4202,140 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         pt.mark(kPfStart, cs);
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
-        // previous stage handed on
-        if (hand_in_ != nullptr && hand_ev_ != nullptr) {
-            // STRATA_HANDOFF_PIPE: each piece's upload is queued once its download on the stage before has landed.
-            // The stage before split the chunk it handed on (n rows); one chunk here is all of it, otherwise (a
-            // smaller chunk here) every piece is waited for before the one copy.
+        // previous stage handed on (always populating all T rows in m.R before layer stage_lb_ compute: B05)
+        const bool has_hand_in = (hand_in_ != nullptr) || hand_in_preloaded_;
+        if (hand_in_preloaded_) {
+            // Striped fallback already preloaded all T rows into m.R on m.cs.
+        } else if (hand_in_ != nullptr && hand_ev_ != nullptr && hand_pieces_ > 0) {
             const bool whole = c0 == 0 && T == n;
+            const size_t elem_b = hand_in_bf16_ ? sizeof(uint16_t) : sizeof(float);
+            const size_t row_bytes = (size_t) D * elem_b;
             bool ok = true;
+            if (hand_in_bf16_ && !hand_in_on_device_ &&
+                (m.d_hand_bf16 == nullptr || m.d_hand_bf16_elems < (size_t) T * (size_t) D)) {
+                err = "prefill: missing BF16 unpack buffer on receiving stage";
+                return false;
+            }
+            auto piece_range = [&](int i, int64_t& r0, int64_t& nr) {
+                if ((size_t) i < hand_ranges_.size()) {
+                    r0 = hand_ranges_[(size_t) i].begin;
+                    nr = hand_ranges_[(size_t) i].len;
+                } else {
+                    handoff_piece(n, hand_pieces_, i, r0, nr);
+                }
+            };
             for (int i = 0; ok && i < hand_pieces_; ++i) {
                 int64_t r0 = 0, nr = 0;
-                handoff_piece(n, hand_pieces_, i, r0, nr);
-                ok = strata::gpu::event_sync(hand_ev_[i]);
-                if (ok && whole && nr > 0)
-                    ok = strata::gpu::copy_async(m.R + (size_t) r0 * D, hand_in_ + (size_t) r0 * D, (size_t) nr * D * 4,
-                                                 m.cs);
+                piece_range(i, r0, nr);
+                // Sync producer piece event on its owning device context (never cross-context stream_wait_event).
+                if (hand_in_src_dev_ >= 0) {
+                    const core::OnDevice on_tx(hand_in_src_dev_);
+                    ok = strata::gpu::event_sync(hand_ev_[i]);
+                } else {
+                    ok = strata::gpu::event_sync(hand_ev_[i]);
+                }
+                if (!ok || !whole || nr <= 0) continue;
+                const size_t off_b = (size_t) r0 * row_bytes;
+                const size_t nb = (size_t) nr * row_bytes;
+                if (hand_in_on_device_) {
+                    if (hand_in_bf16_) {
+                        const auto* src_bf16 = static_cast<const uint16_t*>(hand_in_) + (size_t) r0 * (size_t) D;
+                        strata::kernels::bf16_to_fp32_rows(src_bf16, m.R + (size_t) r0 * (size_t) D,
+                                                           (size_t) nr * (size_t) D, m.cs);
+                    } else {
+                        const auto* src_f32 = static_cast<const float*>(hand_in_) + (size_t) r0 * (size_t) D;
+                        ok = strata::gpu::copy_async(m.R + (size_t) r0 * (size_t) D, src_f32, nb, m.cs);
+                    }
+                } else {
+                    const uint8_t* tx_piece = static_cast<const uint8_t*>(hand_in_) + off_b;
+                    const uint8_t* rx_piece = tx_piece;
+                    if (hand_in_rx_host_ != nullptr) {
+                        uint8_t* rx_dst = static_cast<uint8_t*>(hand_in_rx_host_) + off_b;
+                        std::memcpy(rx_dst, tx_piece, nb);
+                        rx_piece = rx_dst;
+                    }
+                    if (hand_in_bf16_) {
+                        uint16_t* dst_bf16 = m.d_hand_bf16 + (size_t) r0 * (size_t) D;
+                        ok = strata::gpu::copy_async(dst_bf16, rx_piece, nb, m.cs);
+                        if (ok) {
+                            strata::kernels::bf16_to_fp32_rows(dst_bf16, m.R + (size_t) r0 * (size_t) D,
+                                                               (size_t) nr * (size_t) D, m.cs);
+                        }
+                    } else {
+                        ok = strata::gpu::copy_async(m.R + (size_t) r0 * (size_t) D, rx_piece, nb, m.cs);
+                    }
+                }
             }
-            if (ok && !whole) ok = strata::gpu::copy_async(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, m.cs);
+            if (ok && !whole) {
+                const size_t off_b = (size_t) c0 * row_bytes;
+                const size_t nb = (size_t) T * row_bytes;
+                if (hand_in_on_device_) {
+                    if (hand_in_bf16_) {
+                        const auto* src_bf16 = static_cast<const uint16_t*>(hand_in_) + (size_t) c0 * (size_t) D;
+                        strata::kernels::bf16_to_fp32_rows(src_bf16, m.R, (size_t) T * (size_t) D, m.cs);
+                    } else {
+                        ok = strata::gpu::copy_async(m.R, static_cast<const uint8_t*>(hand_in_) + off_b, nb, m.cs);
+                    }
+                } else {
+                    const uint8_t* tx_slice = static_cast<const uint8_t*>(hand_in_) + off_b;
+                    const uint8_t* rx_slice = tx_slice;
+                    if (hand_in_rx_host_ != nullptr) {
+                        uint8_t* rx_dst = static_cast<uint8_t*>(hand_in_rx_host_) + off_b;
+                        std::memcpy(rx_dst, tx_slice, nb);
+                        rx_slice = rx_dst;
+                    }
+                    if (hand_in_bf16_) {
+                        ok = strata::gpu::copy_async(m.d_hand_bf16, rx_slice, nb, m.cs);
+                        if (ok) strata::kernels::bf16_to_fp32_rows(m.d_hand_bf16, m.R, (size_t) T * (size_t) D, m.cs);
+                    } else {
+                        ok = strata::gpu::copy_async(m.R, rx_slice, nb, m.cs);
+                    }
+                }
+            }
             if (!ok) {
                 err = std::string("prefill: the layer split's hand-off upload failed (XESTRATA_HANDOFF_PIPE): ") +
                       strata::gpu::last_error();
                 return false;
             }
+        } else if (hand_in_ != nullptr && hand_in_on_device_) {
+            // Peer / SameDevice handoff: payload already landed on this stage's device buffer.
+            if (hand_in_bf16_) {
+                const auto* src_bf16 = static_cast<const uint16_t*>(hand_in_) + (size_t) c0 * D;
+                strata::kernels::bf16_to_fp32_rows(src_bf16, m.R, (size_t) T * (size_t) D, m.cs);
+            } else {
+                const auto* src_f32 = static_cast<const float*>(hand_in_) + (size_t) c0 * D;
+                if (!strata::gpu::copy_async(m.R, src_f32, (size_t) T * D * sizeof(float), m.cs)) {
+                    err = "prefill: the layer split's device hand-off copy failed";
+                    return false;
+                }
+            }
         } else if (hand_in_ != nullptr) {
-            if (!strata::gpu::copy_async(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, m.cs)) {
-                err = "prefill: the layer split's hand-off upload failed";
-                return false;
+            // Host handoff (SharedPinned or receiver-owned DualStaging): H2D + BF16 unpack run exclusively on this
+            // receiver worker's compute queue m.cs.
+            if (hand_in_bf16_) {
+                if (m.d_hand_bf16 == nullptr || m.d_hand_bf16_elems < (size_t) T * D) {
+                    err = "prefill: missing BF16 unpack buffer on receiving stage";
+                    return false;
+                }
+                const auto* src_bf16 = static_cast<const uint16_t*>(hand_in_) + (size_t) c0 * D;
+                if (!strata::gpu::copy_async(m.d_hand_bf16, src_bf16, (size_t) T * D * sizeof(uint16_t), m.cs)) {
+                    err = "prefill: the layer split's BF16 hand-off upload failed";
+                    return false;
+                }
+                strata::kernels::bf16_to_fp32_rows(m.d_hand_bf16, m.R, (size_t) T * (size_t) D, m.cs);
+            } else {
+                const auto* src_f32 = static_cast<const float*>(hand_in_) + (size_t) c0 * D;
+                if (!strata::gpu::copy_async(m.R, src_f32, (size_t) T * D * sizeof(float), m.cs)) {
+                    err = "prefill: the layer split's hand-off upload failed";
+                    return false;
+                }
             }
         }
         // C-4: the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
         // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path
         strata::kernels::EmbedTable emb_table;
         std::string why;
-        bool batched = hand_in_ == nullptr && m.tok_dev != nullptr && core::embed_table(*m.wt, g, m.cs, emb_table, why);
+        bool batched = !has_hand_in && m.tok_dev != nullptr && core::embed_table(*m.wt, g, m.cs, emb_table, why);
         for (int64_t t = 0; batched && t < T; ++t) {
             const int64_t tok = tokens[c0 + t];
             if ((embd_rows && embd_rows[p0 + t]) || tok < 0 || tok >= emb_table.n_rows) batched = false;
@@ -3794,7 +4352,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // prompt on gfx1100 read stale rows); without one, from the caller's memory with the stream waited for
         // (packed: only the chunk's picture rows, so the buffer is a picture's size, not a chunk's)
         int64_t pic_rows = 0;
-        for (int64_t t = 0; hand_in_ == nullptr && !batched && embd_rows && t < T; ++t)
+        for (int64_t t = 0; !has_hand_in && !batched && embd_rows && t < T; ++t)
             pic_rows += embd_rows[p0 + t] != nullptr;
         float* rows_stage = nullptr;
         if (pic_rows > 0) {
@@ -3803,7 +4361,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         const bool rows_pinned = rows_stage != nullptr, rows_pageable = pic_rows > 0 && !rows_pinned;
         int64_t k_row = 0;
-        for (int64_t t = 0; hand_in_ == nullptr && !batched && t < T; ++t) {
+        for (int64_t t = 0; !has_hand_in && !batched && t < T; ++t) {
             const float* row = embd_rows ? embd_rows[p0 + t] : nullptr;
             if (row) {
                 const float* src = row;
@@ -3824,7 +4382,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             err = "prefill: the image embedding upload failed";
             return false;
         }
-        if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs, (int) N);
+        if (!has_hand_in) gr_broadcast(m.emb, m.R, T, m.cs, (int) N);
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (upstream; RTX 4070, 997
@@ -5260,9 +5818,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (m.mix_moe != nullptr) {
                         const bool defer_mix = can_defer_combine();
                         if (!m.mix_moe->run_moe(l, m.mixed, m.ids, m.w, T, K, m.bo, m.shared, m.sg, m.cs, err,
-                                                m.mix_moe_scratch, m.mix_moe_scratch_bytes, moe_pre_xq, moe_pre_xs,
-                                                moe_pre_rot, moe_pre_g256, defer_mix ? &mix_deferred : nullptr, false,
-                                                moe_pre_v2, moe_pre_fwht, moe_pre_xform))
+                                                core::MixExecMode::Prefill, m.mix_moe_scratch, m.mix_moe_scratch_bytes,
+                                                moe_pre_xq, moe_pre_xs, moe_pre_rot, moe_pre_g256,
+                                                defer_mix ? &mix_deferred : nullptr, false, moe_pre_v2, moe_pre_fwht,
+                                                moe_pre_xform))
                             return false;
                         if (mix_deferred.dm_bf16 != nullptr) combine_deferred = true;
                         m.gemm.invalidate_iqr_cache();
@@ -5734,9 +6293,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             gather_rows(m.mixed, hs.tok_dev, hs.xg, U, N, m.cs);
                             const bool async = hs.worker != nullptr;
                             if (async ? !strata::gpu::event_record(hs.gathered, m.cs) ||
-                                            !strata::gpu::copy_async_after(hs.x_ex, hs.xg, (size_t) U * N * sizeof(float),
+                                            !strata::gpu::copy_async_after(hs.x_prim, hs.xg, (size_t) U * N * sizeof(float),
                                                                            hs.out, hs.gathered, hs.landed)
-                                      : !strata::gpu::copy_async(hs.x_ex, hs.xg, (size_t) U * N * sizeof(float), m.cs) ||
+                                      : !strata::gpu::copy_async(hs.x_prim, hs.xg, (size_t) U * N * sizeof(float), m.cs) ||
                                             !strata::gpu::stream_sync(m.cs)) {
                                 err = std::string("prefill: the helper's rows: ") + strata::gpu::last_error();
                                 return false;
@@ -5744,6 +6303,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const bool first = !hs.live;
                             auto submit = [&hs, &hf, N, rows_help, ne, maxr, U, src, bounds, first](std::string& herr) -> bool {
                                 try {
+                                    if (!hs.shared_ok) {
+                                        std::memcpy(hs.x_dev, hs.x_prim, (size_t) U * N * sizeof(float));
+                                    }
                                     const core::OnDevice on(hs.dev);
                                     const strata::gpu::Stream q = hs.s;
                                     int32_t* d_src = hs.meta;
@@ -5754,7 +6316,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const bool up_xq2 = strata::kernels::iq_mmq_type_dup(up_type) != strata::kernels::iq_mmq_type_dup(hf.gu_type);
                                     strata::gpu::CopyOp h_ops[5];
                                     size_t n_h_ops = 0;
-                                    h_ops[n_h_ops++] = {hs.x, hs.x_ex, (size_t) U * N * sizeof(float)};
+                                    h_ops[n_h_ops++] = {hs.x, hs.x_dev, (size_t) U * N * sizeof(float)};
                                     h_ops[n_h_ops++] = {d_src, src, (size_t) rows_help * sizeof(int32_t)};
                                     h_ops[n_h_ops++] = {d_bounds, bounds, (size_t) (ne + 1) * sizeof(int32_t)};
                                     if (first)
@@ -5794,7 +6356,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (!fused) mmq::quantize(hs.hh, nullptr, hs.hq, hf.d_type, ff, ff, rows_help, q);
                                     hs.ctx->run(dn, q);
                                     if (nv_tail) mmq::scale_rows_tails(hs.d, N, N, rows_help, d_bounds, (int) ne, tails, q);
-                                    if (!strata::gpu::copy_async(hs.d_ex, hs.d, (size_t) rows_help * N * sizeof(float), q)) {
+                                    if (!strata::gpu::copy_async(hs.d_dev, hs.d, (size_t) rows_help * N * sizeof(float), q)) {
                                         herr = std::string("prefill: the helper's results: ") + strata::gpu::last_error();
                                         return false;
                                     }
@@ -6634,7 +7196,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const core::OnDevice on(hs.dev);
                                 ok = strata::gpu::stream_sync(hs.s);
                             }
-                            if (!ok || !strata::gpu::copy_async(m.Dm + (size_t) (rows_gpu + rows_cpu) * N, hs.d_ex,
+                            if (ok && !hs.shared_ok) {
+                                std::memcpy(hs.d_prim, hs.d_dev, (size_t) rows_help * N * sizeof(float));
+                            }
+                            if (!ok || !strata::gpu::copy_async(m.Dm + (size_t) (rows_gpu + rows_cpu) * N, hs.d_prim,
                                                                 (size_t) rows_help * N * sizeof(float), m.cs)) {
                                 err = std::string("prefill: the helper GPU's rows: ") + strata::gpu::last_error();
                                 return false;
@@ -6971,38 +7536,174 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
         if (next_ != nullptr) {
-            if (Prefill* np = next_->local_next(); np != nullptr) np->loop_cd_in_thinking_ = chunk_think_before;
-            // the rows to the host buffer the next stage read two chunks ago (it has finished: waited below)
-            float* h = m.hand[hand_buf];
-            const int hp = m.hand_pieces;
-            if (hp > 0) {
-                // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
-                // state on_stage_chunk saves, the error check), the next stage's uploads for the pieces' events
-                bool ok = strata::gpu::event_record(m.hand_done[hand_buf], m.cs);
-                for (int i = 0; ok && i < hp; ++i) {
-                    int64_t r0 = 0, nr = 0;
-                    handoff_piece(T, hp, i, r0, nr);
-                    if (nr > 0)
-                        ok = strata::gpu::copy_async(h + (size_t) r0 * D, m.R + (size_t) r0 * D, (size_t) nr * D * 4,
-                                                     m.cs);
-                    ok = ok && strata::gpu::event_record(m.hand_ev[hand_buf][i], m.cs);
+            Prefill* np = next_->local_next();
+            if (np != nullptr) np->loop_cd_in_thinking_ = chunk_think_before;
+            const bool bf16 = (m.hand_codec == strata::core::HandoffCodec::Bf16);
+            const size_t elem_b = m.hand_elem_bytes;
+            size_t row_bytes = 0, total_bytes = 0;
+            if (T < 0 || !core::checked_mul_size((size_t) D, elem_b, row_bytes) ||
+                !core::checked_mul_size((size_t) T, row_bytes, total_bytes)) {
+                err = "prefill: handoff extent overflow";
+                return false;
+            }
+            strata::core::HandoffPipePlan pipe_plan;
+            if (!resolve_handoff_pipe_env(T, pipe_plan, err, /*auto_allow_pipe=*/true)) {
+                return false;
+            }
+            const int hp = (int) std::min<int64_t>(pipe_plan.pieces, kHandPiecesMax);
+            // Record stage-compute completion BEFORE piece copies so on_stage_chunk can run once compute finishes
+            // while pieces 0..hp-1 continue transferring asynchronously to the receiver (v2 §3.1, §3.2, B04, B05).
+            if (m.hand_done[hand_buf] != nullptr && !strata::gpu::event_record(m.hand_done[hand_buf], m.cs)) {
+                err = std::string("prefill: hand_done event_record failed: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (bf16) {
+                if (m.d_hand_bf16 == nullptr || m.d_hand_bf16_elems < (size_t) T * D) {
+                    err = "prefill: missing BF16 pack buffer on sender stage";
+                    return false;
                 }
-                if (!ok || !strata::gpu::event_sync(m.hand_done[hand_buf])) {
+                strata::kernels::fp32_to_bf16_rows(m.R, m.d_hand_bf16, (size_t) T * (size_t) D, m.cs);
+            }
+            const void* src_dev = bf16 ? static_cast<const void*>(m.d_hand_bf16) : static_cast<const void*>(m.R);
+            if (m.hand_transport == strata::core::TransportKind::SameDevice ||
+                m.hand_transport == strata::core::TransportKind::Peer) {
+                // Device-to-device double-buffered handoff: piece-piped when hp >= 2 (zero host copies).
+                void* dst_dev = np != nullptr ? np->peer_rx_buf(hand_buf) : nullptr;
+                if (dst_dev == nullptr) {
+                    err = "prefill: receiver peer RX double-buffer is null";
+                    return false;
+                }
+                bool ok = true;
+                if (hp >= 2 && m.hand_pieces >= hp) {
+                    for (int i = 0; ok && i < hp; ++i) {
+                        const auto& rng = pipe_plan.ranges[(size_t) i];
+                        if (rng.len > 0) {
+                            const size_t off = (size_t) rng.begin * row_bytes;
+                            const size_t nb = (size_t) rng.len * row_bytes;
+                            ok = (m.hand_transport == strata::core::TransportKind::SameDevice)
+                                     ? strata::gpu::copy_async(static_cast<uint8_t*>(dst_dev) + off,
+                                                               static_cast<const uint8_t*>(src_dev) + off, nb, m.cs)
+                                     : strata::gpu::copy_peer_async(static_cast<uint8_t*>(dst_dev) + off,
+                                                                    m.hand_next_dev,
+                                                                    static_cast<const uint8_t*>(src_dev) + off,
+                                                                    m.device, nb, m.cs);
+                        }
+                        ok = ok && strata::gpu::event_record(m.hand_ev[hand_buf][i], m.cs);
+                    }
+                    ok = ok && strata::gpu::event_sync(m.hand_done[hand_buf]);
+                } else {
+                    const bool copied = (m.hand_transport == strata::core::TransportKind::SameDevice)
+                                            ? strata::gpu::copy_async(dst_dev, src_dev, total_bytes, m.cs)
+                                            : strata::gpu::copy_peer_async(dst_dev, m.hand_next_dev, src_dev, m.device,
+                                                                           total_bytes, m.cs);
+                    ok = copied && strata::gpu::stream_sync(m.cs);
+                }
+                if (!ok) {
+                    err = std::string("prefill: the layer split's peer/device hand-off: ") + strata::gpu::last_error();
+                    return false;
+                }
+                if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+                if (!next_->wait(err)) return false;
+                HandoffBundle bundle{};
+                bundle.src_buf = dst_dev;
+                bundle.src_dev = m.device;
+                bundle.on_device = true;
+                bundle.bf16 = bf16;
+                if (hp >= 2 && m.hand_pieces >= hp) {
+                    bundle.landed = m.hand_ev[hand_buf];
+                    bundle.ranges = pipe_plan.ranges.data();
+                    bundle.pieces = hp;
+                }
+                if (!next_->chunk_bundle(bundle, tokens + c0, T, p0, err)) return false;
+                hand_buf ^= 1;
+                continue;
+            }
+            // Host branch (SharedPinned or DualStaging): piece-piped nonblocking overlap when T <= cap.
+            const int64_t cap = std::max<int64_t>(1, m.hand_rows_cap);
+            if (T <= cap) {
+                auto* h_tx = static_cast<uint8_t*>(m.hand[hand_buf]);
+                bool ok = true;
+                if (hp >= 2 && m.hand_pieces >= hp) {
+                    for (int i = 0; ok && i < hp; ++i) {
+                        const auto& rng = pipe_plan.ranges[(size_t) i];
+                        if (rng.len > 0) {
+                            const size_t off = (size_t) rng.begin * row_bytes;
+                            ok = strata::gpu::copy_async(h_tx + off, static_cast<const uint8_t*>(src_dev) + off,
+                                                         (size_t) rng.len * row_bytes, m.cs);
+                        }
+                        ok = ok && strata::gpu::event_record(m.hand_ev[hand_buf][i], m.cs);
+                    }
+                    // Wait ONLY for stage compute completion (m.hand_done), NOT the D2H piece copies: the receiver
+                    // thread syncs each piece event on m.device and immediately launches its H2D + BF16 unpack.
+                    ok = ok && strata::gpu::event_sync(m.hand_done[hand_buf]);
+                } else {
+                    ok = strata::gpu::copy_async(h_tx, src_dev, total_bytes, m.cs) && strata::gpu::stream_sync(m.cs);
+                }
+                if (!ok) {
                     err = std::string("prefill: the layer split's hand-off: ") + strata::gpu::last_error();
                     return false;
                 }
-            } else if (!strata::gpu::copy_async(h, m.R, (size_t) T * D * 4, m.cs) ||
-                       !strata::gpu::stream_sync(m.cs)) {
+                if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+                if (!next_->wait(err)) return false;
+                HandoffBundle bundle{};
+                bundle.src_buf = h_tx;
+                bundle.rx_host_buf = (m.hand_transport == strata::core::TransportKind::DualStaging)
+                                         ? m.hand_rx_host[hand_buf]
+                                         : nullptr;
+                bundle.src_dev = m.device;
+                bundle.on_device = false;
+                bundle.bf16 = bf16;
+                if (hp >= 2 && m.hand_pieces >= hp) {
+                    bundle.landed = m.hand_ev[hand_buf];
+                    bundle.ranges = pipe_plan.ranges.data();
+                    bundle.pieces = hp;
+                } else if (bundle.rx_host_buf != nullptr) {
+                    std::memcpy(bundle.rx_host_buf, h_tx, total_bytes);
+                    bundle.src_buf = bundle.rx_host_buf;
+                    bundle.rx_host_buf = nullptr;
+                }
+                if (!next_->chunk_bundle(bundle, tokens + c0, T, p0, err)) return false;
+                hand_buf ^= 1;
+                continue;
+            }
+            // Halved host-buffer fallback (T > hand_rows_cap): preload all stripes into receiver's m.R first so
+            // receiver compute still runs ONCE over the full logical chunk T (v2 §3.2, B05).
+            if (!strata::gpu::stream_sync(m.cs)) {
                 err = std::string("prefill: the layer split's hand-off: ") + strata::gpu::last_error();
                 return false;
             }
-            // this stage's state is at the chunk's end now (synced) and moves on with the next chunk below
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (!next_->wait(err)) return false;
-            if (hp > 0 ? !next_->chunk_pieces(h, m.hand_ev[hand_buf], hp, tokens + c0, T, p0, err)
-                       : !next_->chunk(h, tokens + c0, T, p0, err))
-                return false;
-            hand_buf ^= 1;
+            const bool can_preload_full = (np != nullptr && T <= np->max_chunk());
+            for (int64_t r0 = 0; r0 < T; r0 += cap) {
+                const int64_t nr = std::min(cap, T - r0);
+                const size_t off = (size_t) r0 * row_bytes;
+                const size_t nb = (size_t) nr * row_bytes;
+                auto* h_tx = static_cast<uint8_t*>(m.hand[hand_buf]);
+                if (!strata::gpu::copy_async(h_tx, static_cast<const uint8_t*>(src_dev) + off, nb, m.cs) ||
+                    !strata::gpu::stream_sync(m.cs)) {
+                    err = std::string("prefill: the layer split's striped hand-off: ") + strata::gpu::last_error();
+                    return false;
+                }
+                const void* h_rx = h_tx;
+                if (m.hand_transport == strata::core::TransportKind::DualStaging && m.hand_rx_host[hand_buf] != nullptr) {
+                    std::memcpy(m.hand_rx_host[hand_buf], h_tx, nb);
+                    h_rx = m.hand_rx_host[hand_buf];
+                }
+                if (can_preload_full) {
+                    if (!np->stage_rx_stripe(h_rx, r0, nr, bf16, err)) return false;
+                } else {
+                    if (!next_->chunk_ex(h_rx, /*on_device=*/false, bf16, tokens + c0 + r0, nr, p0 + r0, err) ||
+                        !next_->wait(err))
+                        return false;
+                }
+                hand_buf ^= 1;
+            }
+            if (can_preload_full) {
+                HandoffBundle preloaded{};
+                preloaded.preloaded_in_R = true;
+                if (!next_->chunk_bundle(preloaded, tokens + c0, T, p0, err) || !next_->wait(err)) return false;
+            }
             continue;   // the last stage reports the chunk (on_chunk)
         }
         if (const char* dump = strata::env_get("PREFILL_DUMP_R")) {   // debug: the final residuals, every 64th
@@ -7290,6 +7991,10 @@ void Prefill::lm_release() {
             strata::gpu::free(m.lm.dev);
         }
     }
+    if (m.lm.hand_peer_held && m.device >= 0 && m.lm.hand_next_dev >= 0) {
+        strata::gpu::disable_peer_access(m.device, m.lm.hand_next_dev);
+        m.lm.hand_peer_held = false;
+    }
     m.lm.dev = nullptr;
     m.lm.borrowed = false;
     m.lm.borrow_lo = m.lm.borrow_hi = -1;
@@ -7298,7 +8003,11 @@ void Prefill::lm_release() {
     m.lm.mixed_h = nullptr;
     m.lm.ids = m.lm.tab = m.lm.steps_dev = m.lm.tok_dev = nullptr;
     m.lm.grp_gu = m.lm.grp_d = nullptr;
+    m.lm.R_in_dev = nullptr;
+    m.lm.R_bf16 = nullptr;
     m.lm.R_in = nullptr;
+    m.lm.R_in_on_device = false;
+    m.lm.R_in_bf16 = false;
     m.lm.S = 0;
 }
 
@@ -7366,16 +8075,21 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // experts in the MMQ ring instead)
     const uint64_t grp_bytes = (!mix_mode && n_mmq > 0 && m.grp_gu == nullptr)
                                    ? (uint64_t) MMQ_GROUP * (mp.gu_max + mp.d_max) + 512 : 0;
+    const strata::core::HandoffCodec lm_codec = strata::core::resolve_handoff_codec();
+    const bool lm_bf16 = (lm_codec == strata::core::HandoffCodec::Bf16) && (next_ != nullptr || stage_lb_ > 0);
+    const size_t lm_eb = (lm_codec == strata::core::HandoffCodec::Bf16) ? 2u : 4u;
+    const uint64_t lm_bf16_bytes = lm_bf16 ? ((uint64_t) m.T * D * 2ull + 256ull) : 0ull;
     const uint64_t meta_per = (uint64_t) (strata::kernels::kStepCount + 1) * 4;
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
+        const uint64_t peer_in_bytes = (stage_lb_ > 0 && lm_peer_rx_) ? ((uint64_t) s * D * lm_eb + 256ull) : 0ull;
         if (mix_mode) {
             const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + meta_per + (r_dev ? (uint64_t) D * 4 : 0);
-            return (uint64_t) s * per + 4608 + (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256);
+            return (uint64_t) s * per + 4608 + (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + peer_in_bytes + lm_bf16_bytes;
         }
         const uint64_t per =
             (uint64_t) (2 * N + HC + 2 * K) * 4 + meta_per + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
         return (uint64_t) s * per + (uint64_t) lm_table_ints(NE, s * K, G) * 4 + 4608 + grp_bytes +
-               (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256);
+               (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + peer_in_bytes + lm_bf16_bytes;
     };
     // Pre-allocate GDN chunked-scan scratch (~13 MiB) inside PrefillVramBudget before lb.dev consumes free VRAM,
     // because PrefillVramBudget enforces a 128 MiB reserve for AuxGdnChunk on first acquire; starving it here forces
@@ -7502,47 +8216,35 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         have = want_n;
         return true;
     };
-    if (!mix_mode) {
-        const size_t idsw = (size_t) (2 * s_use * K), tab = (size_t) lm_table_ints(NE, s_use * K, G);
-        if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || !host_grow(lb.tab_host, lb.tab_host_n, tab)) {
-            why = "no pinned RAM for the routing tables";
-            return 0;
+    auto ensure_host_for_s = [&](int64_t s_cur, bool r_dev_cur) -> bool {
+        if (!mix_mode) {
+            const size_t idsw = (size_t) (2 * s_cur * K), tab = (size_t) lm_table_ints(NE, s_cur * K, G);
+            if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || !host_grow(lb.tab_host, lb.tab_host_n, tab)) {
+                why = "no pinned RAM for the routing tables";
+                return false;
+            }
         }
-    }
-    if (!r_dev) {
-        int32_t* rh = reinterpret_cast<int32_t*>(lb.R_host);
-        const bool got = host_grow(rh, lb.R_host_n, (size_t) s_use * D);
-        lb.R_host = reinterpret_cast<float*>(rh);
-        if (!got) { why = "no pinned RAM for the residual rows"; return 0; }
-    }
-    if (next_ != nullptr) {
-        int32_t* ro = reinterpret_cast<int32_t*>(lb.R_out);
-        const bool got = host_grow(ro, lb.R_out_n, (size_t) s_use * D);
-        lb.R_out = reinterpret_cast<float*>(ro);
-        if (!got) { why = "no pinned RAM for the layer split's hand-off rows"; return 0; }
+        if (!r_dev_cur) {
+            int32_t* rh = reinterpret_cast<int32_t*>(lb.R_host);
+            const bool got = host_grow(rh, lb.R_host_n, (size_t) s_cur * D);
+            lb.R_host = reinterpret_cast<float*>(rh);
+            if (!got) { why = "no pinned RAM for the residual rows"; return false; }
+        }
+        return true;
+    };
+    while (!ensure_host_for_s(s_use, r_dev)) {
+        const int64_t halved = ((s_use / 2) / m.T) * m.T;
+        if (halved < min_s || halved >= s_use) return 0;
+        s_use = halved;
     }
     const uint64_t bytes = dev_bytes(s_use, r_dev);
     void* d = use_borrow ? nullptr : strata::gpu::alloc_device((size_t) bytes);
     if (!use_borrow && d == nullptr && pick_borrow()) {
         // Re-check host tables if borrow chose a smaller/different s_use or host mode.
-        if (!mix_mode) {
-            const size_t idsw2 = (size_t) (2 * s_use * K), tab2 = (size_t) lm_table_ints(NE, s_use * K, G);
-            if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw2) || !host_grow(lb.tab_host, lb.tab_host_n, tab2)) {
-                why = "no pinned RAM for the routing tables";
-                return 0;
-            }
-        }
-        if (!r_dev) {
-            int32_t* rh = reinterpret_cast<int32_t*>(lb.R_host);
-            const bool got = host_grow(rh, lb.R_host_n, (size_t) s_use * D);
-            lb.R_host = reinterpret_cast<float*>(rh);
-            if (!got) { why = "no pinned RAM for the residual rows"; return 0; }
-        }
-        if (next_ != nullptr) {
-            int32_t* ro = reinterpret_cast<int32_t*>(lb.R_out);
-            const bool got = host_grow(ro, lb.R_out_n, (size_t) s_use * D);
-            lb.R_out = reinterpret_cast<float*>(ro);
-            if (!got) { why = "no pinned RAM for the layer split's hand-off rows"; return 0; }
+        while (!ensure_host_for_s(s_use, r_dev)) {
+            const int64_t halved = ((s_use / 2) / m.T) * m.T;
+            if (halved < min_s || halved >= s_use) return 0;
+            s_use = halved;
         }
     }
     if (use_borrow) {
@@ -7588,6 +8290,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         lb.tab_n = 0;
     }
     lb.R2 = r_dev ? nullptr : reinterpret_cast<float*>(carve_b((size_t) m.T * D * 4));
+    lb.R_in_dev = (stage_lb_ > 0 && lm_peer_rx_) ? static_cast<void*>(carve_b((size_t) s_use * D * lm_eb)) : nullptr;
+    lb.R_bf16 = lm_bf16 ? reinterpret_cast<uint16_t*>(carve_b((size_t) m.T * D * 2)) : nullptr;
     if (!mix_mode && grp_bytes > 0) {
         lb.grp_gu = carve_b((size_t) MMQ_GROUP * mp.gu_max);
         lb.grp_d = carve_b((size_t) MMQ_GROUP * mp.d_max);
@@ -7595,6 +8299,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         lb.grp_gu = nullptr;
         lb.grp_d = nullptr;
     }
+    lb.hand_codec = lm_codec;
+    lb.hand_elem_bytes = lm_eb;
     for (int b = 0; b < 2; ++b)
         for (strata::gpu::Event** e : {&lb.ev_in[b], &lb.ev_done[b], &lb.ev_out[b]})
             if (*e == nullptr && !strata::gpu::event_create(e)) {
@@ -7631,17 +8337,154 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why) {
     auto named = [](const Prefill* p, std::string& w) {
         w = "layers " + std::to_string(p->stage_lb_) + ".." + std::to_string(p->stage_le_) + ": " + w;
     };
-    auto wire = [this] {   // each stage reads the rows the stage before it writes
-        for (Prefill* p = this; p->lm_next() != nullptr; p = p->lm_next()) p->lm_next()->impl_->lm.R_in = p->impl_->lm.R_out;
+    const strata::core::HandoffCodec lm_codec = strata::core::resolve_handoff_codec();
+    const size_t lm_eb = (lm_codec == strata::core::HandoffCodec::Bf16) ? 2u : 4u;
+    const int64_t D = (impl_ && impl_->g) ? impl_->g->hc_dim() : 0;
+    // Choose per-boundary transport via select_transport (never alias R_out across distinct devices/backends).
+    for (Prefill* p = this; p != nullptr; p = p->lm_next()) p->lm_peer_rx_ = false;
+    for (Prefill* p = this; p->lm_next() != nullptr; p = p->lm_next()) {
+        Prefill* nx = p->lm_next();
+        Impl::LmBufs& plb = p->impl_->lm;
+        plb.hand_codec = lm_codec;
+        plb.hand_elem_bytes = lm_eb;
+        plb.hand_next_dev = nx->impl_->device;
+        size_t probe_b = 0;
+        if (!core::checked_mul_size((size_t) p->impl_->T, (size_t) D * lm_eb, probe_b)) {
+            why = "layer-major handoff size overflow";
+            return 0;
+        }
+        strata::core::TransportSelection sel;
+        std::string sel_err;
+        if (!strata::core::select_transport(p->impl_->device, nx->impl_->device, probe_b, sel, sel_err)) {
+            why = "layer-major transport probe failed: " + sel_err;
+            return 0;
+        }
+        plb.hand_transport = sel.kind;
+        if (sel.kind == strata::core::TransportKind::SameDevice || sel.kind == strata::core::TransportKind::Peer) {
+            nx->lm_peer_rx_ = true;
+        }
+    }
+    auto wire = [&](int64_t s_agreed, std::string& werr) -> bool {
+        for (Prefill* p = this; p->lm_next() != nullptr; p = p->lm_next()) {
+            Prefill* nx = p->lm_next();
+            Impl::LmBufs& plb = p->impl_->lm;
+            Impl::LmBufs& nlb = nx->impl_->lm;
+            size_t row_b = 0, need_b = 0;
+            if (!core::checked_mul_size((size_t) D, lm_eb, row_b) ||
+                !core::checked_mul_size((size_t) s_agreed, row_b, need_b)) {
+                werr = "layer-major handoff byte size overflow";
+                return false;
+            }
+            const bool bf16 = (lm_codec == strata::core::HandoffCodec::Bf16);
+            if (plb.hand_transport == strata::core::TransportKind::SameDevice ||
+                plb.hand_transport == strata::core::TransportKind::Peer) {
+                bool peer_ok = (nlb.R_in_dev != nullptr);
+                if (peer_ok && plb.hand_transport == strata::core::TransportKind::Peer) {
+                    if (strata::gpu::enable_peer_access(p->impl_->device, nx->impl_->device)) {
+                        plb.hand_peer_held = true;
+                    } else {
+                        peer_ok = false;
+                    }
+                }
+                if (peer_ok) {
+                    nlb.R_in = nlb.R_in_dev;
+                    nlb.R_in_on_device = true;
+                    nlb.R_in_bf16 = bf16;
+                    continue;
+                }
+                plb.hand_transport = (strata::core::shared_pinned_on() && p->impl_->device != nx->impl_->device)
+                                         ? strata::core::TransportKind::SharedPinned
+                                         : strata::core::TransportKind::DualStaging;
+            }
+            if (plb.hand_transport == strata::core::TransportKind::SharedPinned) {
+                if (plb.R_out_owned && plb.R_out != nullptr) {
+                    const core::OnDevice on_tx(p->impl_->device);
+                    strata::gpu::free(plb.R_out);
+                    plb.R_out = nullptr;
+                    plb.R_out_owned = false;
+                    plb.R_out_bytes = 0;
+                }
+                bool sp_ok = plb.R_out_shared.bytes() >= need_b;
+                std::string sp_err;
+                if (!sp_ok) {
+                    sp_ok = plb.R_out_shared.alloc(need_b, {p->impl_->device, nx->impl_->device}, sp_err);
+                }
+                if (sp_ok) {
+                    plb.R_out = plb.R_out_shared.data();
+                    plb.R_out_bytes = need_b;
+                    plb.R_out_owned = false;
+                    nlb.R_in = plb.R_out_shared.data();
+                    nlb.R_in_on_device = false;
+                    nlb.R_in_bf16 = bf16;
+                    continue;
+                }
+                std::string rel_err;
+                (void) plb.R_out_shared.release_checked(rel_err);
+                plb.hand_transport = strata::core::TransportKind::DualStaging;
+            }
+            // DualStaging: sender owns R_out on sender device, receiver owns R_in_own on receiver device.
+            if (plb.hand_transport == strata::core::TransportKind::DualStaging) {
+                if (plb.R_out_shared.data() != nullptr) {
+                    std::string rel_err;
+                    (void) plb.R_out_shared.release_checked(rel_err);
+                    if (!plb.R_out_owned) plb.R_out = nullptr;
+                }
+                {
+                    const core::OnDevice on_tx(p->impl_->device);
+                    if (!plb.R_out_owned || plb.R_out_bytes < need_b) {
+                        if (plb.R_out_owned && plb.R_out != nullptr) strata::gpu::free(plb.R_out);
+                        plb.R_out = nullptr;
+                        plb.R_out_owned = false;
+                        plb.R_out_bytes = 0;
+                        if (force_pageable() || !strata::gpu::alloc_host(&plb.R_out, need_b)) {
+                            werr = "no pinned RAM for layer-major sender hand-off rows";
+                            return false;
+                        }
+                        plb.R_out_owned = true;
+                        plb.R_out_bytes = need_b;
+                    }
+                }
+                {
+                    const core::OnDevice on_rx(nx->impl_->device);
+                    if (nlb.R_in_own == nullptr || nlb.R_in_own_bytes < need_b) {
+                        if (nlb.R_in_own != nullptr) strata::gpu::free(nlb.R_in_own);
+                        nlb.R_in_own = nullptr;
+                        nlb.R_in_own_bytes = 0;
+                        if (force_pageable() || !strata::gpu::alloc_host(&nlb.R_in_own, need_b)) {
+                            werr = "no pinned RAM for layer-major receiver hand-off rows";
+                            return false;
+                        }
+                        nlb.R_in_own_bytes = need_b;
+                    }
+                }
+                nlb.R_in = nlb.R_in_own;
+                nlb.R_in_on_device = false;
+                nlb.R_in_bf16 = bf16;
+            }
+        }
+        return true;
     };
+    const int64_t T_min_s = lm_tokens_env() > 0 ? impl_->T : 2 * impl_->T;
     int64_t cap = 0;
-    for (int round = 0; round < 4; ++round) {
+    for (int round = 0; round < 6; ++round) {
         bool same = true;
         for (Prefill* p = this; p != nullptr; p = p->lm_next()) {
             Impl::LmBufs& lb = p->impl_->lm;
             if (lb.S > 0 && lb.S == cap) continue;
             if (lb.S > 0) p->lm_release();
-            const int64_t s = p->lm_prepare(n, why, cap);
+            int64_t s = p->lm_prepare(n, why, cap);
+            if (s <= 0 && p->lm_peer_rx_) {
+                // Degrade peer RX to host transport if device RX buffer did not fit.
+                p->lm_peer_rx_ = false;
+                for (Prefill* q = this; q != nullptr && q->lm_next() != nullptr; q = q->lm_next()) {
+                    if (q->lm_next() == p && q->impl_->lm.hand_transport == strata::core::TransportKind::Peer) {
+                        q->impl_->lm.hand_transport = strata::core::shared_pinned_on()
+                                                          ? strata::core::TransportKind::SharedPinned
+                                                          : strata::core::TransportKind::DualStaging;
+                    }
+                }
+                s = p->lm_prepare(n, why, cap);
+            }
             if (s <= 0) {
                 if (p != this) named(p, why);
                 lm_release_chain();
@@ -7651,26 +8494,33 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why) {
             cap = s;
         }
         if (same) {
-            // even super-chunks (STRATA_PREFILL_LM_EVEN, default on): n split into the same number of super-chunks of
-            // near-equal size (32K at a 28K fit: 2 x 16K, not 28K + 4K), so a stage's residual rows fit VRAM and a
-            // layer split's stages overlap on every super-chunk
             const int64_t T = impl_->T;
             const int64_t k = (n + cap - 1) / cap;
             const int64_t even = ((n + k - 1) / k + T - 1) / T * T;
-            if (k < 2 || even >= cap || !lm_even_env()) {
-                wire();
-                return cap;
-            }
-            for (Prefill* p = this; p != nullptr; p = p->lm_next()) {
-                p->lm_release();
-                if (p->lm_prepare(n, why, even) != even) {
-                    if (p != this) named(p, why);
+            int64_t final_s = cap;
+            if (k >= 2 && even < cap && even >= T_min_s && lm_even_env()) {
+                bool ok_even = true;
+                for (Prefill* p = this; p != nullptr; p = p->lm_next()) {
+                    p->lm_release();
+                    if (p->lm_prepare(n, why, even) != even) {
+                        if (p != this) named(p, why);
+                        ok_even = false;
+                        break;
+                    }
+                }
+                if (!ok_even) {
                     lm_release_chain();
                     return 0;
                 }
+                final_s = even;
             }
-            wire();
-            return even;
+            if (wire(final_s, why)) return final_s;
+            // Host handoff allocation failed: halve super-chunk in m.T multiples down to min_s, else fallback to chunk-major.
+            const int64_t next_cap = ((final_s / 2) / T) * T;
+            lm_release_chain();
+            if (next_cap < T_min_s || next_cap >= final_s) return 0;
+            cap = next_cap;
+            continue;
         }
     }
     why = "the layer split's stages found no common super-chunk";
@@ -7697,6 +8547,14 @@ bool Prefill::lm_drain(std::string& err) {
 bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     Impl& m = *impl_;
+    // RAII drain guard: on early cancellation or mid-layer failure, always wait for any in-flight downstream
+    // super-chunk worker before returning so caller buffers (tokens / handoff surfaces) stay alive until joined.
+    struct LmNextWait {
+        std::future<bool>& fut;
+        ~LmNextWait() {
+            if (fut.valid()) fut.wait();
+        }
+    } lm_next_wait{lm_next_run_};
     const core::OnDevice on_device(m.device);
     // upstream 711a7e937: as the default path
     const core::WatchedStream watched("the prompt path's compute stream", (void*) m.cs, m.device);
@@ -7935,8 +8793,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             void* moe_scr = m.region != nullptr ? static_cast<void*>(m.region) : m.mix_moe_scratch;
             const size_t moe_scr_bytes = m.region != nullptr ? m.region_bytes : m.mix_moe_scratch_bytes;
             if (!m.mix_moe->run_moe(l, lb.mixed, lb.ids, lb.w, Sn, K, lb.acc, nullptr, nullptr, cs, err,
-                                    moe_scr, moe_scr_bytes, nullptr, nullptr, false, false, nullptr,
-                                    /*add_to_out=*/true)) {
+                                    core::MixExecMode::Prefill, moe_scr, moe_scr_bytes, nullptr, nullptr, false, false,
+                                    nullptr, /*add_to_out=*/true)) {
                 return false;
             }
             m.gemm.invalidate_iqr_cache();
@@ -8349,14 +9207,15 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             if (l < LE && !lm_prefetch(l)) return false;
             // host mode: sub-chunk c's rows go up on the copy stream into buffer c % 2 (issued one sub-chunk ahead)
             auto r_buf = [&](int64_t c) { return (c & 1) ? lb.R2 : R_chunk; };
-            // (a later stage's first layer: the rows the stage before it wrote)
-            const float* const r_src = l == LB && LB > 0 ? lb.R_in : lb.R_host;
+            const bool lm_custom_in = (l == LB && LB > 0 && (lb.R_in_on_device || lb.R_in_bf16));
+            // (a later stage's first layer: the rows the stage before it wrote, receiver-owned or SharedPinned)
+            const float* const r_src = l == LB && LB > 0 ? static_cast<const float*>(lb.R_in) : lb.R_host;
             auto issue_up = [&](int64_t c) {
                 const int64_t cc0 = sc0 + c * m.T, TT = std::min(m.T, n - cc0);
                 strata::gpu::copy_async(r_buf(c), r_src + (size_t) (c * m.T) * D, (size_t) TT * D * 4, m.copy);
                 strata::gpu::event_record(lb.ev_in[c & 1], m.copy);
             };
-            if (!lb.r_dev && l > 0) issue_up(0);
+            if (!lb.r_dev && l > 0 && !lm_custom_in) issue_up(0);
             int64_t qsa_index = 0, gdn_index = 0;
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
@@ -8379,12 +9238,38 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 const int64_t tap_off = tap_rows > 0 ? p0 + tap_t0 - std::max<int64_t>(tap_first_, pos0 + sc0) : 0;
                 if (tap_off + tap_rows > std::min(tap_cap_, tap_alloc_)) { err = "prefill: the DFlash2 tap staging is smaller than the super-chunk's tapped rows"; return false; }
                 m.R = lb.r_dev ? lb.R + t0 * D : r_buf(c);
-                if (lb.r_dev && l == LB && LB > 0 &&
-                    !strata::gpu::copy_async(m.R, lb.R_in + (size_t) t0 * D, (size_t) T * D * 4, cs)) {
-                    err = "prefill (layer-major): the layer split's hand-off upload failed";
-                    return false;
+                if (!lb.r_dev && lm_custom_in && c >= 2) {
+                    strata::gpu::stream_wait_event(cs, lb.ev_out[c & 1]);
                 }
-                if (!lb.r_dev) {
+                if (l == LB && LB > 0) {
+                    if (lb.R_in_on_device) {
+                        if (lb.R_in_bf16) {
+                            const auto* src_bf16 = static_cast<const uint16_t*>(lb.R_in) + (size_t) t0 * D;
+                            strata::kernels::bf16_to_fp32_rows(src_bf16, m.R, (size_t) T * (size_t) D, cs);
+                        } else if (!strata::gpu::copy_async(m.R, static_cast<const float*>(lb.R_in) + (size_t) t0 * D,
+                                                            (size_t) T * D * sizeof(float), cs)) {
+                            err = "prefill (layer-major): the layer split's device hand-off copy failed";
+                            return false;
+                        }
+                    } else if (lb.R_in_bf16) {
+                        if (lb.R_bf16 == nullptr) {
+                            err = "prefill (layer-major): missing BF16 unpack buffer";
+                            return false;
+                        }
+                        const auto* src_bf16 = static_cast<const uint16_t*>(lb.R_in) + (size_t) t0 * D;
+                        if (!strata::gpu::copy_async(lb.R_bf16, src_bf16, (size_t) T * D * sizeof(uint16_t), cs)) {
+                            err = "prefill (layer-major): the layer split's BF16 hand-off upload failed";
+                            return false;
+                        }
+                        strata::kernels::bf16_to_fp32_rows(lb.R_bf16, m.R, (size_t) T * (size_t) D, cs);
+                    } else if (lb.r_dev &&
+                               !strata::gpu::copy_async(m.R, static_cast<const float*>(lb.R_in) + (size_t) t0 * D,
+                                                        (size_t) T * D * sizeof(float), cs)) {
+                        err = "prefill (layer-major): the layer split's hand-off upload failed";
+                        return false;
+                    }
+                }
+                if (!lb.r_dev && !lm_custom_in) {
                     if (l > 0) {
                         if (c + 1 < nc) issue_up(c + 1);
                         strata::gpu::stream_wait_event(cs, lb.ev_in[c & 1]);
@@ -8456,18 +9341,54 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     }
                 }
                 if (l == LE && next_ != nullptr) {
-                    // ---- a layer split: this sub-chunk's rows into R_out (on the copy stream, as the per-layer
-                    // download) once the next stage has finished the previous super-chunk (it reads R_out)
+                    // ---- a layer split: hand this sub-chunk's rows to the next stage using the selected transport.
+                    // Wait prior super-chunk consumption before overwriting SharedPinned or receiver device buffers.
                     stats_.tokens += T;
                     ++stats_.chunks;
-                    if (c == 0 && lm_next_run_.valid() && !lm_next_run_.get()) { err = lm_next_err_; return false; }
-                    strata::gpu::event_record(lb.ev_done[c & 1], cs);
-                    strata::gpu::stream_wait_event(m.copy, lb.ev_done[c & 1]);
-                    if (!strata::gpu::copy_async(lb.R_out + (size_t) t0 * D, m.R, (size_t) T * D * 4, m.copy)) {
-                        err = "prefill (layer-major): the layer split's hand-off failed";
+                    const bool shared_or_dev = (lb.hand_transport != strata::core::TransportKind::DualStaging);
+                    if (c == 0 && shared_or_dev && lm_next_run_.valid() && !lm_next_run_.get()) {
+                        err = lm_next_err_;
                         return false;
                     }
-                    strata::gpu::event_record(lb.ev_out[c & 1], m.copy);
+                    const bool bf16 = (lb.hand_codec == strata::core::HandoffCodec::Bf16);
+                    const size_t eb = lb.hand_elem_bytes;
+                    if (bf16) {
+                        if (lb.R_bf16 == nullptr) {
+                            err = "prefill (layer-major): missing BF16 pack buffer";
+                            return false;
+                        }
+                        // On host transport, wait for prior m.copy to finish reading lb.R_bf16 before converting on cs.
+                        if (c > 0 && lb.hand_transport != strata::core::TransportKind::SameDevice &&
+                            lb.hand_transport != strata::core::TransportKind::Peer) {
+                            strata::gpu::stream_wait_event(cs, lb.ev_out[(c - 1) & 1]);
+                        }
+                        strata::kernels::fp32_to_bf16_rows(m.R, lb.R_bf16, (size_t) T * (size_t) D, cs);
+                    }
+                    const void* src_dev = bf16 ? static_cast<const void*>(lb.R_bf16) : static_cast<const void*>(m.R);
+                    const size_t off_b = (size_t) t0 * D * eb;
+                    const size_t xfer_b = (size_t) T * D * eb;
+                    if (lb.hand_transport == strata::core::TransportKind::SameDevice ||
+                        lb.hand_transport == strata::core::TransportKind::Peer) {
+                        Prefill* const nx = lm_next();
+                        void* dst_dev = static_cast<uint8_t*>(nx->impl_->lm.R_in_dev) + off_b;
+                        const bool copied = (lb.hand_transport == strata::core::TransportKind::SameDevice)
+                                                ? strata::gpu::copy_async(dst_dev, src_dev, xfer_b, cs)
+                                                : strata::gpu::copy_peer_async(dst_dev, nx->impl_->device, src_dev,
+                                                                               m.device, xfer_b, cs);
+                        if (!copied) {
+                            err = std::string("prefill (layer-major): peer/device hand-off failed: ") +
+                                  strata::gpu::last_error();
+                            return false;
+                        }
+                    } else {
+                        strata::gpu::event_record(lb.ev_done[c & 1], cs);
+                        strata::gpu::stream_wait_event(m.copy, lb.ev_done[c & 1]);
+                        if (!strata::gpu::copy_async(static_cast<uint8_t*>(lb.R_out) + off_b, src_dev, xfer_b, m.copy)) {
+                            err = "prefill (layer-major): the layer split's hand-off failed";
+                            return false;
+                        }
+                        strata::gpu::event_record(lb.ev_out[c & 1], m.copy);
+                    }
                     continue;
                 }
                 if (l == LE) {
@@ -9173,7 +10094,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             if (l == LE) break;
             if (!lm_experts(l, Sn)) return false;
         }
-        if (next_ != nullptr) {   // the super-chunk's rows are in R_out: the next stage reads them on a thread
+        if (next_ != nullptr) {   // all sub-chunks landed: sync both streams and dispatch to persistent link worker
             if (!strata::gpu::stream_sync(cs) || !strata::gpu::stream_sync(m.copy)) {
                 err = std::string("prefill (layer-major): the layer split's hand-off: ") + strata::gpu::last_error();
                 return false;
@@ -9181,11 +10102,18 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             // this stage's state is at the super-chunk's end now
             if (on_stage_chunk && !on_stage_chunk(pos0 + sc0 + Sn, err)) return false;
             Prefill* const nx = lm_next();
+            if (lb.hand_transport == strata::core::TransportKind::DualStaging) {
+                if (lm_next_run_.valid() && !lm_next_run_.get()) {
+                    err = lm_next_err_;
+                    return false;
+                }
+                std::memcpy(nx->impl_->lm.R_in_own, lb.R_out, (size_t) Sn * D * lb.hand_elem_bytes);
+            }
             lm_next_err_.clear();
-            lm_next_run_ = std::async(std::launch::async, [this, nx, tokens, sc0, Sn, pos0] {
-                strata::aux_cpus::pin_current_thread();
+            if (!m.lm_worker) m.lm_worker = std::make_unique<JobThread>();
+            lm_next_run_ = m.lm_worker->submit(std::packaged_task<bool()>([this, nx, tokens, sc0, Sn, pos0] {
                 return nx->run_layer_major(tokens + sc0, Sn, pos0 + sc0, lm_next_err_);
-            });
+            }));
         }
     }
     lm_mid_ = false;
@@ -9306,9 +10234,45 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 // ---- the next stage in this process (PrefillLink)
 
 void handoff_piece(int64_t T, int P, int i, int64_t& r0, int64_t& nr) {
-    const int64_t per = (T + P - 1) / P;
-    r0 = std::min<int64_t>(T, (int64_t) i * per);
-    nr = std::min<int64_t>(T, r0 + per) - r0;
+    if (T <= 0 || P <= 0 || i < 0 || i >= P) {
+        r0 = 0;
+        nr = 0;
+        return;
+    }
+    const int64_t eff_p = std::min<int64_t>(T, P);
+    if (i >= eff_p) {
+        r0 = T;
+        nr = 0;
+        return;
+    }
+    const int64_t q = T / eff_p;
+    const int64_t r = T % eff_p;
+    r0 = (int64_t) i * q + std::min<int64_t>(i, r);
+    nr = q + (i < r ? 1 : 0);
+}
+
+bool PrefillLink::chunk_bundle(const HandoffBundle& bundle, const int64_t* tokens, int64_t T, int64_t p0,
+                               std::string& err) {
+    if (bundle.preloaded_in_R) {
+        err = "prefill link does not support preloaded_in_R outside InProcessPrefill";
+        return false;
+    }
+    if (bundle.landed != nullptr && bundle.pieces > 0) {
+        for (int i = 0; i < bundle.pieces; ++i) {
+            bool ok = false;
+            if (bundle.src_dev >= 0) {
+                const core::OnDevice on_tx(bundle.src_dev);
+                ok = strata::gpu::event_sync(bundle.landed[i]);
+            } else {
+                ok = strata::gpu::event_sync(bundle.landed[i]);
+            }
+            if (!ok) {
+                err = std::string("prefill: the layer split's hand-off: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+    }
+    return chunk_ex(bundle.src_buf, bundle.on_device, bundle.bf16, tokens, T, p0, err);
 }
 
 bool PrefillLink::chunk_pieces(const float* rows, gpu::Event* const* landed, int pieces, const int64_t* tokens,
@@ -9331,18 +10295,29 @@ InProcessPrefill::~InProcessPrefill() {
 }
 
 bool InProcessPrefill::start(const int64_t* tokens, int64_t T, int64_t p0) {
-    if (handoff_pipe_worker()) {
-        if (!worker_) worker_ = std::make_unique<Worker>();
-        run_ = worker_->submit(
-            std::packaged_task<bool()>([this, tokens, T, p0] { return next_->run(tokens, T, p0, err_); }));
-    } else
-        run_ = std::async(std::launch::async, [this, tokens, T, p0] { return next_->run(tokens, T, p0, err_); });
+    if (!worker_) worker_ = std::make_unique<Worker>();
+    run_ = worker_->submit(
+        std::packaged_task<bool()>([this, tokens, T, p0] { return next_->run(tokens, T, p0, err_); }));
     return true;
 }
 
 bool InProcessPrefill::chunk(const float* rows, const int64_t* tokens, int64_t T, int64_t p0, std::string& err) {
     (void) err;
     next_->accept_rows(rows);
+    return start(tokens, T, p0);
+}
+
+bool InProcessPrefill::chunk_ex(const void* rows, bool on_device, bool bf16, const int64_t* tokens, int64_t T,
+                                int64_t p0, std::string& err) {
+    (void) err;
+    next_->accept_rows_ex(rows, on_device, bf16);
+    return start(tokens, T, p0);
+}
+
+bool InProcessPrefill::chunk_bundle(const HandoffBundle& bundle, const int64_t* tokens, int64_t T, int64_t p0,
+                                    std::string& err) {
+    (void) err;
+    next_->accept_bundle(bundle);
     return start(tokens, T, p0);
 }
 

@@ -130,6 +130,7 @@ private:
     uint64_t bf16_q8_bytes_ = 0;
     bool hc_q8_host_ = false;
     void* scratch_ = nullptr;
+    void* hc_scratch_[4] = {nullptr, nullptr, nullptr, nullptr};
     uint64_t bytes_ = 0;
     bool hc_side_ = false;
 };

@@ -44,6 +44,11 @@ std::string twindex_indexer_sha256_weights(const WeightTable& wt, const ModelGeo
 /// order (matches MistVVK/llm-weight-tools' twindex_fit.py and F1/F2 hash definitions).
 std::string twindex_indexer_sha256_gguf(const strata::GgufModel& m);
 
+/// Model-independent indexer SHA-256 computed directly from a `.mix` (RadReader) file across all QSA layers
+/// (bit-exact match with `twindex_indexer_sha256_weights` even under `.mix` layer split where each stage's
+/// WeightTable holds only `[lb, le)`).
+std::string twindex_indexer_sha256_mix(const std::string& mix_path, const ModelGeometry& g);
+
 /// Captures strided indexer queries (and optional exact per-block attention softmax mass over native top-k cells)
 /// from one QSA layer's prefill batch. No-op when XESTRATA_TWINDEX_CAPTURE is unset or no row matches stride/min_pos.
 ///   qsa_layer  0 .. n_qsa_layers-1

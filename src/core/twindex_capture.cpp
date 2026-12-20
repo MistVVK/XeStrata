@@ -4,9 +4,11 @@
 #include "strata/core/twindex_capture.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/rad_reader.hpp"
 #include "strata/artifact/strata_manifest.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/platform/env.hpp"
@@ -187,6 +189,92 @@ std::string twindex_indexer_sha256_gguf(const strata::GgufModel& m) {
         const uint64_t bytes = strata::tensor_payload_bytes(*e.info);
         if (bytes == 0 || !m.in_bounds(*e.info, e.shard)) return {};
         h.update(sh.tensor_data(*e.info), (size_t) bytes);
+    }
+    return hex_digest(h.finish());
+}
+
+std::string twindex_indexer_sha256_mix(const std::string& mix_path, const ModelGeometry& g) {
+    strata::rad::RadReader rd;
+    std::string err;
+    if (!rd.open(mix_path, err)) return {};
+
+    auto entry_elems = [](const strata::rad::RadFileEntry& e) -> int64_t {
+        if (e.rank == 0) return 0;
+        int64_t n = 1;
+        for (uint32_t i = 0; i < e.rank; ++i) n *= e.shape[i];
+        return n;
+    };
+    auto read_norm_f32_plus1 = [&](const std::string& name, std::vector<float>& out) -> bool {
+        const auto* e = rd.find(name);
+        if (!e) return false;
+        const auto& enc = rd.encoding(*e);
+        if (std::strcmp(enc.scheme, "plain") != 0 || enc.n_planes < 1) return false;
+        const strata::rad::RadFilePlane* pl = nullptr;
+        const strata::rad::RadEncPlane* ep = nullptr;
+        const uint8_t* ptr = rd.find_plane(*e, "codes", &pl, &ep);
+        const int64_t n = entry_elems(*e);
+        if (!ptr || !pl || !ep || n <= 0) return false;
+        out.resize((size_t) n);
+        if (ep->dtype == strata::rad::kRadBf16 && pl->bytes >= (uint64_t) n * 2u) {
+            const auto* src = reinterpret_cast<const uint16_t*>(ptr);
+            for (int64_t i = 0; i < n; ++i) out[(size_t) i] = strata::kernels::f32_from_bf16(src[i]) + 1.0f;
+            return true;
+        }
+        if (ep->dtype == strata::rad::kRadF32 && pl->bytes >= (uint64_t) n * 4u) {
+            const auto* src = reinterpret_cast<const float*>(ptr);
+            for (int64_t i = 0; i < n; ++i) out[(size_t) i] = src[i] + 1.0f;
+            return true;
+        }
+        if (ep->dtype == strata::rad::kRadF16 && pl->bytes >= (uint64_t) n * 2u) {
+            const auto* src = reinterpret_cast<const uint16_t*>(ptr);
+            for (int64_t i = 0; i < n; ++i) out[(size_t) i] = strata::kernels::f32_from_f16(src[i]) + 1.0f;
+            return true;
+        }
+        return false;
+    };
+    auto read_bf16 = [&](const std::string& name, std::vector<uint16_t>& out) -> bool {
+        const auto* e = rd.find(name);
+        if (!e) return false;
+        const auto& enc = rd.encoding(*e);
+        if (std::strcmp(enc.scheme, "plain") != 0 || enc.n_planes < 1) return false;
+        const strata::rad::RadFilePlane* pl = nullptr;
+        const strata::rad::RadEncPlane* ep = nullptr;
+        const uint8_t* ptr = rd.find_plane(*e, "codes", &pl, &ep);
+        const int64_t n = entry_elems(*e);
+        if (!ptr || !pl || !ep || n <= 0) return false;
+        out.resize((size_t) n);
+        if (ep->dtype == strata::rad::kRadBf16 && pl->bytes >= (uint64_t) n * 2u) {
+            std::memcpy(out.data(), ptr, (size_t) n * 2u);
+            return true;
+        }
+        if (ep->dtype == strata::rad::kRadF32 && pl->bytes >= (uint64_t) n * 4u) {
+            const auto* src = reinterpret_cast<const float*>(ptr);
+            for (int64_t i = 0; i < n; ++i) out[(size_t) i] = strata::kernels::bf16_from_f32(src[i]);
+            return true;
+        }
+        return false;
+    };
+
+    // Exact match to `twindex_indexer_sha256_weights` kSufs order:
+    //   k_norm (+1.0f F32), k_proj (BF16 tail), q_norm (+1.0f F32), q_proj (BF16 head).
+    strata::artifact::manifest_detail::Sha256 h;
+    std::vector<float> kn, qn;
+    std::vector<uint16_t> qk;
+    const size_t q_elems = (size_t) (g.idx_q_heads * g.idx_key_dim * g.n_embd);
+    const size_t k_elems = (size_t) (g.idx_key_dim * g.n_embd);
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        const std::string hp = "model.layers." + std::to_string(l) + ".";
+        if (!read_norm_f32_plus1(hp + "self_attn.indexer.k_layernorm.weight", kn) ||
+            !read_norm_f32_plus1(hp + "self_attn.indexer.q_layernorm.weight", qn) ||
+            !read_bf16(hp + "self_attn.indexer.index_qk_proj.weight", qk) ||
+            qk.size() != q_elems + k_elems) {
+            return {};
+        }
+        h.update(reinterpret_cast<const uint8_t*>(kn.data()), kn.size() * sizeof(float));
+        h.update(reinterpret_cast<const uint8_t*>(qk.data() + q_elems), k_elems * sizeof(uint16_t));
+        h.update(reinterpret_cast<const uint8_t*>(qn.data()), qn.size() * sizeof(float));
+        h.update(reinterpret_cast<const uint8_t*>(qk.data()), q_elems * sizeof(uint16_t));
     }
     return hex_digest(h.finish());
 }

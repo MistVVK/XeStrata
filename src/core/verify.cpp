@@ -32,6 +32,7 @@
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -614,6 +615,10 @@ Verifier::~Verifier() {
     for (strata::gpu::Stream s : df_side_)
         if (s) strata::gpu::stream_destroy(s);
     if (fetch_side_) strata::gpu::stream_destroy(fetch_side_);
+    if (pf_cs_) strata::gpu::stream_destroy(pf_cs_);
+    if (pf_ready_ev_) strata::gpu::event_destroy(pf_ready_ev_);
+    if (pf_done_ev_) strata::gpu::event_destroy(pf_done_ev_);
+    if (pf_arena_) strata::gpu::free(pf_arena_);
     if (commit_done_) strata::gpu::event_destroy(commit_done_);
     if (arena_) strata::gpu::free(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_cand_, h_nf_, h_route_,
@@ -853,8 +858,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     if (le_ < 0) le_ = g.n_layers;
-    if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr) ||
-        (le_ < g.n_layers && hand_out_ == nullptr)) {
+    if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr && in_handoff_ == nullptr) ||
+        (le_ < g.n_layers && hand_out_ == nullptr && out_handoff_ == nullptr)) {
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
@@ -881,8 +886,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qsa_sel_layers_.push_back(l);
         }
     const WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
-    n_vocab_ = wo->ne1;
+    if (wo != nullptr) {
+        n_vocab_ = wo->ne1;
+    } else if ((le_ < g.n_layers || (tp_degree_ > 1 && tp_rank_ > 0)) && mix_loader_ != nullptr &&
+               mix_loader_->vocab_size() > 0) {
+        n_vocab_ = mix_loader_->vocab_size();
+    } else {
+        err = "verify: output.weight is missing";
+        return false;
+    }
 
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
@@ -930,6 +942,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ws.n_expert = g.n_expert;
         ws.k = ss.k;
         ws.max_t = max_t;
+        ws.has_helpers = has_helpers_;
+        if (has_helpers_) {
+            const auto max_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_);
+            ws.max_rings = (int) std::max<size_t>(1, max_plan.size() * 2);
+        }
         MoeWindowTier tier;
         tier.cache_base = hits.cache_base;
         tier.blob = hits.blob;
@@ -997,7 +1014,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             pre_dedup_n_ = b.take<uint32_t>(4);
             pre_dedup_entries_ = b.take<uint8_t>(T * K * 16);
         }
-        head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+        head_logits_ = b.take<float>((tp_degree_ > 1 && tp_rank_ > 0) ? 16 : T * (uint64_t) n_vocab_);
         if (head_ != nullptr && head_->sketch() != nullptr) {
             head_cand_cap_ = head_->sketch_max_cand();
             head_cand_ = b.take<int32_t>((uint64_t) head_cand_cap_);
@@ -1068,7 +1085,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
-    eager_graph_ = verify_eager_env();
+    eager_graph_ = verify_eager_env() || tp_degree_ > 1;
     eager_fallback_logged_ = eager_graph_;
     try {   // before any graph is recorded
         tune_device(g, cs_);
@@ -1228,17 +1245,20 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // exact, but neutral on RIBPC 1-2 GPUs, and the window graph keeps the choice, so auto (the default) is off and the
     // switch is the A/B's other side)
     {
-        // (not with set_always_publish: the device table may lag the host's while windows are in flight)
-        device_plan_ = !always_publish_ && strata::core::pick_from_env("VERIFY_DEVICE_PLAN") == strata::core::Pick::On;
+        // (not with set_always_publish: the device table may lag the host's while windows are in flight;
+        // not with has_helpers_: non-resident rings must always be answered by the host so helper-ready is raised)
+        device_plan_ = !always_publish_ && !has_helpers_ &&
+                       strata::core::pick_from_env("VERIFY_DEVICE_PLAN") == strata::core::Pick::On;
     }
     if (mix_loader_ != nullptr) {
         if (!mix_loader_->reserve_moe_scratch(max_t, (int) ss.k, err)) return false;
-        if (mix_loader_->decode_mapped_for_t(1)) {
-            res_graph_ = !always_publish_ && MoeWindow::resident_graph_on();
-            device_plan_ = false;
-        }
+        // Do not latch res_graph_ = false at startup when MIX helper is initially ON (v5 §3.2.2 V4M05);
+        // decode_mapped_for_t(T) is checked dynamically per window so HELPER off restores resident/tree graphs.
+        res_graph_ = tp_degree_ <= 1 && !always_publish_ && MoeWindow::resident_graph_on();
+        device_plan_ = false;
     } else {
-        res_graph_ = !always_publish_ && hits.h_res != nullptr && hits.d_res != nullptr && MoeWindow::resident_graph_on();
+        res_graph_ = tp_degree_ <= 1 && !always_publish_ && hits.h_res != nullptr && hits.d_res != nullptr &&
+                     MoeWindow::resident_graph_on();
         if (!win_.device_plans()) { device_plan_ = false; res_graph_ = false; }
         // a latent pack keeps the host plan: the plan's activation-row rewrite reads the doorbell's mapped ids, which
         // the resident / device-plan graphs do not write (their speed is a later measurement)
@@ -1281,17 +1301,19 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const bool loop_on = la.loaded() && !bypass_loaded_;
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     const bool eager_host = eager_pool_ != nullptr;
+    const bool tp_active = tp_degree_ > 1;
     const bool eager_mode =
-        eager_graph_ || eager_host || (mix_loader_ != nullptr && !mix_loader_->decode_mapped_for_t(T));
-    const int G = (split_ && T >= 2 && !batch_rec_ && !eager_mode) ? 2 : 1;   // a batch window is one group
+        eager_graph_ || eager_host || tp_active || (mix_loader_ != nullptr && !mix_loader_->decode_mapped_for_t(T));
+    const int G = (split_ && T >= 2 && !batch_rec_ && !eager_mode && !tp_active) ? 2 : 1;   // a batch window is one group
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input on a side branch of the graph.  fork(i): side i
     // after everything on cs so far; join(i): cs after everything on side i - a branch never races with what came
     // before its fork or after its join.  Not in a split or batch window, nor under the profiler (its stamps are on cs).
-    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on && mix_loader_ == nullptr;
+    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
+                    !tp_active && mix_loader_ == nullptr;
     auto fork = [&](int i) { return strata::gpu::stream_fork(cs, df_side_[i]); };
     auto join = [&](int i) { return strata::gpu::stream_join(cs, df_side_[i]); };
     // see Verifier::commit; not in a pipelined window (always_publish_), which a misprediction rolls back
-    const bool self_commit = T == 1 && !batch_rec_ && !always_publish_ && one_token_self_commit();
+    const bool self_commit = !tp_active && T == 1 && !batch_rec_ && !always_publish_ && one_token_self_commit();
     static const bool dec_batch = [] { const char* v = strata::env_get("DEC_BATCH"); return v == nullptr || std::strtol(v, nullptr, 10) != 0; }();
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
@@ -1339,8 +1361,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     // on resident B70 windows too, where the host raises served_flag() right after gather_batch).  Not where a
     // branched graph cannot wait for the host (HIP), a batch window, eager mode, or a stage that starts after layer 0.
     const uint32_t* ple_flag_dev = (mix_loader_ != nullptr) ? m_ple_flag_ : win_.served_flag();
-    const bool ple_late = ple_on && !batch_rec_ && !eager_mode && ple_flag_dev != nullptr && tree_cur_ == nullptr &&
-                          lb_ == 0 && (!recording_res_ || strata::gpu::graph_branches_may_wait_for_host());
+    const bool ple_late = !tp_active && ple_on && !batch_rec_ && !eager_mode && ple_flag_dev != nullptr &&
+                          tree_cur_ == nullptr && lb_ == 0 &&
+                          (!recording_res_ || strata::gpu::graph_branches_may_wait_for_host());
+    const int64_t HB = Verifier::handoff_floats(g);
+    const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows (batch_launch)
+    if (tp_phase_ == TpWinPhase::Full || tp_phase_ == TpWinPhase::InitInputs) {
     if (window_glue) {
         const strata::kernels::MappedCopy in[4] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * kStepCount},
                                                    {pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ)},
@@ -1361,22 +1387,28 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     if (qsa_below_bound_) qsa_fill_exact_sel(step_, T, cap_, sel_, cs);
 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
-    // residual, pending write and inject (see set_stage)
-    const int64_t HB = Verifier::handoff_floats(g);
-    const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows (batch_launch)
+    // residual, pending write and inject (see set_stage / set_handoffs)
     if (lb_ > 0) {
-        for (int t = 0; t < T; ++t) {
-            const float* hin = hand_in_ + (size_t) (hrow0 + t) * HB;
-            copy_from_mapped(Rt(t), hin, HC * N, cs);
-            copy_from_mapped(bo_ + (size_t) t * N, hin + HC * N, N, cs);
-            copy_from_mapped(inj2_ + (size_t) t * HC, hin + HC * N + N, HC, cs);
+        if (in_handoff_ != nullptr && in_handoff_->initialized()) {
+            const auto& sp = in_handoff_->spec();
+            decode_handoff_unpack(in_handoff_->d_in(), hrow0, T, sp.row_stride_bytes,
+                                  sp.codec == HandoffCodec::Bf16, R_, bo_, inj2_, N, (int) HC, cs);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const float* hin = hand_in_ + (size_t) (hrow0 + t) * HB;
+                copy_from_mapped(Rt(t), hin, HC * N, cs);
+                copy_from_mapped(bo_ + (size_t) t * N, hin + HC * N, N, cs);
+                copy_from_mapped(inj2_ + (size_t) t * HC, hin + HC * N + N, HC, cs);
+            }
         }
-    } else {
+    } else if (!tp_active || tp_rank_ == 0) {
         if (!embed_rows(wt, g, tok_, 0, T, emb_, cs, err)) {
             err = "verify: " + err;
             return false;
         }
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
+    }
+    if (tp_phase_ == TpWinPhase::InitInputs) return true;
     }
 
     // per-layer state indices (GDN and QSA layers are numbered separately)
@@ -1422,7 +1454,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         // already applied it)
         bool pending = loop_on ? (stp.pending_before && sidx > 0 && !cvec().covers(loop_plan[sidx - 1].layer))
                                : (l > 0 && !cvec().covers(l - 1));
-        if (l == 1 && pass == 0 && ple_on) {
+        if (tp_pending_override_ >= 0) pending = (tp_pending_override_ != 0);
+        const bool run_ple_block = (tp_phase_ == TpWinPhase::Full || tp_phase_ == TpWinPhase::Layer1Ple);
+        if (run_ple_block && l == 1 && pass == 0 && ple_on) {
             if (ple_late && grp == 0) {
                 if (!strata::gpu::stream_wait_u32_ge(ple_flag_dev, 1, cs))
                     wait_flag_ge(ple_flag_dev, 1, cs);   // the host answered ring 1 after the late PLE rows
@@ -1440,7 +1474,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }();
             PleWeights pw = ss.ple.w;
             const bool nkey = pw.key_native_data != nullptr && pw.key_bf16 == nullptr;
-            const bool batched = ple_batch && n > 1 && (pw.key_bf16 != nullptr || nkey);
+            const bool batched = (ple_batch || tree_cur_ != nullptr) && n > 1 && (pw.key_bf16 != nullptr || nkey);
             const int64_t HD_PLE = g.hc_dim();
             if (batched) {
                 try {
@@ -1472,10 +1506,28 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 const char* e = strata::env_get("DF_PLE");
                 return e == nullptr || std::strtol(e, nullptr, 10) != 0;
             }();
-            const bool ple_pass =
-                df_ple && batched && dec_batch && !batch_rec_ &&
+            const bool tree_ple_pass =
+                tree_cur_ != nullptr && batched && !batch_rec_ &&
                 (mix_loader_ == nullptr || (ple_qnorm_ != nullptr && ple_gated_ != nullptr));
-            if (ple_pass) {
+            const bool ple_pass =
+                !tree_ple_pass && df_ple && batched && dec_batch && !batch_rec_ &&
+                (mix_loader_ == nullptr || (ple_qnorm_ != nullptr && ple_gated_ != nullptr));
+            if (tree_ple_pass) {
+                try {
+                    if (!dec_batch) {
+                        for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                    }
+                    float* qn_scr = (mix_loader_ == nullptr) ? win_.parts(tb) : (ple_qnorm_ + (size_t) tb * HD_PLE);
+                    float* gt_scr = (mix_loader_ == nullptr) ? win_.hit_out(tb) : (ple_gated_ + (size_t) tb * HD_PLE);
+                    native_ple_postops_tree_snap(ple_key_ + (size_t) tb * HD_PLE, Rt(tb), ple_val_ + tb * N,
+                                                 ss.ple.hist, ss.ple.w, qn_scr, gt_scr,
+                                                 lo_ + (size_t) tb * g.hc_lr, n, tree_cur_->parent,
+                                                 hist_snap_ + (size_t) tb * HS, cs, (int) N);
+                } catch (const std::exception& e) {
+                    err = std::string("verify PLE (tree): ") + e.what();
+                    return false;
+                }
+            } else if (ple_pass) {
                 try {
                     float* qn_scr = (mix_loader_ == nullptr) ? win_.parts(tb) : (ple_qnorm_ + (size_t) tb * HD_PLE);
                     float* gt_scr = (mix_loader_ == nullptr) ? win_.hit_out(tb) : (ple_gated_ + (size_t) tb * HD_PLE);
@@ -1488,7 +1540,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     return false;
                 }
             }
-            for (int t = tb; t < te && !ple_pass; ++t) {
+            for (int t = tb; t < te && !ple_pass && !tree_ple_pass; ++t) {
                 if (batched) {
                     pw.pre_key = ple_key_ + (size_t) t * HD_PLE;
                     pw.pre_value = ple_val_ + t * N;
@@ -1508,7 +1560,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
             }
             pending = false;
+            if (tp_phase_ == TpWinPhase::Layer1Ple) return true;
         }
+        if (tp_phase_ == TpWinPhase::Layer1Ple) return true;
         // (in reads of at most kFusedGrMaxT rows: a wider window's rows in two, each row's arithmetic its own)
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             for (int c0 = tb; c0 < te; c0 += kFusedGrMaxT) {
@@ -1537,12 +1591,13 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
             }
         };
+        float* xm = mixed_ + tb * N;
+        if (tp_phase_ == TpWinPhase::Full || tp_phase_ == TpWinPhase::LayerAttn) {
         gr_read_group(0, pending, inj2_, inj_);
         // the read wrote mixed's q8_1 into xq_ itself (STRATA_HC_Q8's 32-column up)
         const bool mixed_q8 = mix_loader_ == nullptr && wd[0]->hc_q8 != nullptr && wu[0]->hc_q8 != nullptr &&
                               wd[0]->hc_q8_fmt == 0 && wu[0]->hc_q8_fmt == 0 && fused_gr_q8_fuse();
         stamp(l, 1, grp);
-        float* xm = mixed_ + tb * N;
         if (tap_next_attn_mix_ && !tap_layers_.empty() && !batch_rec_ && l < (int64_t) tap_slot_.size() &&
             tap_slot_[(size_t) l] >= 0 && strata::kernels::flash_loop::tap_pass(stp, la, bypass_loaded_)) {
             const int64_t nt = (int64_t) tap_layers_.size();
@@ -1816,12 +1871,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                    la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaV) ||
                                                    la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaO));
                 const QsaState& st = ss.qsa_states[qi];
-                const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
-                                *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
-                                *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
+                const bool tp_skip_idx = tp_active && tp_rank_ > 0;
+                const WeightRef *wik = tp_skip_idx ? nullptr : need(v, "indexer.k_proj.weight", err),
+                                *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
+                                *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
+                                *wiq = tp_skip_idx ? nullptr : need(v, "indexer.q_proj.weight", err),
                                 *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
-                                *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
-                if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                                *wiqn = tp_skip_idx ? nullptr : need(v, "indexer.q_norm.weight", err),
+                                *wikn = tp_skip_idx ? nullptr : need(v, "indexer.k_norm.weight", err);
+                if (!wq || !wk || !wv || !wo || !wqn || !wkn) return false;
+                if (!tp_skip_idx && (!wik || !wiq || !wiqn || !wikn)) return false;
                 if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                     !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
@@ -1912,11 +1971,13 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                      df_side_[1]);
                     }
                 }
-                bool wiq_done = false;
+                bool wiq_done = tp_skip_idx;
                 bool wk_xq_ready = false;
                 const bool want_wk_hq = n >= 1 && n <= kVerifyNarrowT && !qbr && wk->iq != nullptr &&
                                         wk->iq->form.is_mix_v2() && wk->iq_xq != nullptr && wk->iq_xs != nullptr;
-                if (qb) {
+                if (tp_skip_idx) {
+                    // TP peers reuse Rank-0 broadcast sel_ and do not hold indexer weights (B13).
+                } else if (qb) {
                     bool wik_done = false;
                     if (n == 1 && !qbr && !qsa_below_bound_ && wiq != nullptr && wiq->data != nullptr &&
                         wiq->bf16_q8 == nullptr && wik != nullptr && wik->data != nullptr && wik->bf16_q8 == nullptr) {
@@ -2015,8 +2076,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (const float*) wkn->data, EPS, rope_scaling(),
                         pos_k + tb * NKV, st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table,
                         step_ + (ptrdiff_t) tb * kStepCount, (int) kStepCount, n, s, &st.host,
-                        grp == 0 ? (tail_snap_ + (size_t) qi * TS) : nullptr, grp == 0 ? st.idx_tail : nullptr,
-                        grp == 0 ? TS : 0, cs);
+                        (!tp_skip_idx && grp == 0) ? (tail_snap_ + (size_t) qi * TS) : nullptr,
+                        (!tp_skip_idx && grp == 0) ? st.idx_tail : nullptr, (!tp_skip_idx && grp == 0) ? TS : 0, cs);
                 }
                 if (!kv_prep_appended) {
                     if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
@@ -2035,7 +2096,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                             if (t == tb || brow_[t] != brow_[t - 1])
                                 copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
                                                  slot_ss(t).qsa_states[qi].idx_tail, TS, cs);
-                    } else if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
+                    } else if (grp == 0 && !tp_skip_idx) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
                     // the window's cells in one launch per pool (a batch's rows each have their own K/V: one per row)
                     if (kv_steps) {
                         const int32_t* step_b = step_ + (ptrdiff_t) tb * kStepCount;
@@ -2089,7 +2150,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 } else {
                     stamp(l, 8, grp);
                 }
-                if (kv_steps) {
+                if (tp_skip_idx) {
+                    // Indexer append runs on Rank 0 only under TP (B13).
+                } else if (kv_steps) {
                     const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
                            st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s};
                     native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + (ptrdiff_t) tb * kStepCount + kStepPos,
@@ -2128,7 +2191,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (qbr) {
                     // the query side runs on the branches
                 } else if (qb) {
-                    if (!qsa_below_bound_ && !wiq_done) {
+                    if (!qsa_below_bound_ && !tp_skip_idx && !wiq_done) {
                         if (wiq->bf16_q8 != nullptr && (N % 128) == 0)
                             q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) wiq->bf16_q8,
                                                     qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs, sel_all_a,
@@ -2139,20 +2202,21 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                       sel_all_b);
                     }
                     bool q_prep_done = false;
+                    const bool do_idx_q = !qsa_below_bound_ && !tp_skip_idx;
                     if (st.kv_i4r != 0 && native_norm_rope_usable((int) HD, (int) s.n_rot) &&
-                        (qsa_below_bound_ || native_norm_rope_usable((int) ID, (int) s.n_rot))) {
+                        (!do_idx_q || native_norm_rope_usable((int) ID, (int) s.n_rot))) {
                         q_prep_done = qsa_q_prep_i4r(
                             qfull_ + tb * NH * 2 * HD, (const float*) wqn->data, qcur_ + tb * NH * HD, pos_ + tb * NH,
-                            (int) (n * NH), !qsa_below_bound_ ? (qidx_ + tb * IQ * ID) : nullptr,
-                            !qsa_below_bound_ ? (const float*) wiqn->data : nullptr,
-                            !qsa_below_bound_ ? (pos_i + tb * IQ) : nullptr, !qsa_below_bound_ ? (int) (n * IQ) : 0,
+                            (int) (n * NH), do_idx_q ? (qidx_ + tb * IQ * ID) : nullptr,
+                            do_idx_q ? (const float*) wiqn->data : nullptr,
+                            do_idx_q ? (pos_i + tb * IQ) : nullptr, do_idx_q ? (int) (n * IQ) : 0,
                             (int) HD, (int) ID, (int) s.n_rot, EPS, rope_scaling(), cs);
                     }
                     if (!q_prep_done) {
                         if (!q_split_norm_rope(cs)) return false;
                         if (st.kv_i4r != 0) fwht_i4r(qcur_ + tb * NH * HD, (int64_t) n * NH, (int) HD, false, cs);
                         else if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, cs);
-                        if (!qsa_below_bound_) {
+                        if (do_idx_q) {
                             norm_rope(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ);
                         }
                     }
@@ -2167,7 +2231,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     if (st.kv_i4r != 0) fwht_i4r(qc, NH, (int) HD, false, cs);
                     else if (st.kv_rot) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
                 }
-                if (!qsa_below_bound_) {
+                if (!qsa_below_bound_ && !tp_skip_idx) {
                     for (int t = tb; t < te; ++t) {
                         float* qx = qidx_ + t * IQ * ID;
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wiq->data, qx, (int) N, (int) (IQ * ID), cs);
@@ -2252,7 +2316,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     const char* v = strata::env_get("QSA_ROWS");
                     return v == nullptr || std::strtol(v, nullptr, 10) != 0;
                 }();
-                if (!qsa_below_bound_) {
+                if (!qsa_below_bound_ && !tp_skip_idx) {
                     const float* q_win = qidx_ + (ptrdiff_t) tb * IQ * ID;
                     const int32_t* st_win = step_ + (ptrdiff_t) tb * kStepCount;
                     float* sc_win = scores_ + (size_t) tb * max_blocks_;
@@ -2354,23 +2418,15 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 strata::kernels::flash_loop::lora_add_gated(xm, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                                             strata::kernels::flash_loop::Target::Attn, n, cs,
                                                             cd_omega_ + tb);
-            if (cvec().covers_block_out(l, 0))
+            if ((!tp_active || tp_rank_ == 0) && cvec().covers_block_out(l, 0))
                 cvec_apply_block_out(bo_ + tb * N, l, n, N, cs, 0);
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
             return false;
         }
-        stamp(l, 16, grp);
-        gr_read_group(1, true, inj_, inj2_);
-        // the latent MoE's D stage (Edge0): the whole window's rows through D before the router, so the pool's
-        // expert work has the router + plan + doorbell stretch of head start (the pool waits on the D doorbell)
-        if (win_.latent() && grp == 0) {
-            const int n_all = te_[G - 1] - tb_[0];
-            if (!win_.latent_d_stage(l, tb_[0], n_all, mixed_ + (size_t) tb_[0] * N, cs, err)) return false;
+        if (tp_phase_ == TpWinPhase::LayerAttn) return true;
         }
-        // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
-        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
-        const WeightRef* w_router = v.get("ffn_gate_inp.weight");
+        stamp(l, 16, grp);
         // STRATA_LFUSE_GATE=0: the shared expert's scalar gate in a launch of its own, and its sigmoid scale too
         static const bool lfuse_gate = [] {
             const char* e = strata::env_get("LFUSE_GATE");
@@ -2382,22 +2438,38 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }();
         bool g_ready = false;   // the shared expert's raw gates came with the router's launch
         bool qdedup = false;    // the experts' q8_1 image of the input was made before the shared expert
+        bool mlp_hq_fused = false;
         const bool native_rows = mix_loader_ == nullptr && strata::kernels::cpu::expert_layout().native;
         const bool had_gu_layer = native_rows && strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
         const bool bf16_layer = native_rows && strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == 30;
         const bool sh_branch_on = sh_branch_cfg != 0;
         const bool sh_branch_forced = sh_branch_cfg == 1;
-        const bool sh_br_gguf = G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
+        const bool sh_br_gguf = !tp_active && G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
                                 mix_loader_ == nullptr && !had_gu_layer && df_side_[0] != nullptr &&
                                 ((df_branch_ && sh_branch_on) ||
                                  (recording_res_ && !ple_late && res_branch_ && sh_branch_on) ||
                                  (sh_branch_forced &&
                                   (recording_res_ || strata::gpu::graph_branches_may_wait_for_host())));
-        const bool sh_br_mix = G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
+        const bool sh_br_mix = !tp_active && G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
                                mix_loader_ != nullptr && mix_loader_->decode_mapped_for_t(T) && n >= 1 &&
                                df_side_[0] != nullptr &&
                                (!ple_late || strata::gpu::graph_branches_may_wait_for_host()) &&
                                ((res_branch_ && sh_branch_on) || sh_branch_forced);
+        const bool sh_early = sh_early_on && sh_br_gguf && dec_batch && n > 1 && qdedup_on && native_rows &&
+                              !win_.latent() && !bf16_layer && lfuse_gate;
+        bool q8_in_plan = false;
+        if (tp_phase_ == TpWinPhase::Full || tp_phase_ == TpWinPhase::LayerPreFfn) {
+        gr_read_group(1, true, inj_, inj2_);
+        if (tp_phase_ == TpWinPhase::LayerPreFfn && tp_rank_ > 0) return true;
+        // the latent MoE's D stage (Edge0): the whole window's rows through D before the router, so the pool's
+        // expert work has the router + plan + doorbell stretch of head start (the pool waits on the D doorbell)
+        if (win_.latent() && grp == 0) {
+            const int n_all = te_[G - 1] - tb_[0];
+            if (!win_.latent_d_stage(l, tb_[0], n_all, mixed_ + (size_t) tb_[0] * N, cs, err)) return false;
+        }
+        // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
+        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
+        const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         // XeStrata-890M (XESTRATA_PLAN_FUSE / XESTRATA_Q8_PLAN): fuse router top-10 into resident_plan, and when
         // sh_early is active also piggyback the experts' Canon<256> q8_1 input quantization onto extra work-groups of
         // that launch (the shared branch quantizes its own copy on df_side_[0] in parallel).
@@ -2412,11 +2484,6 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         // STRATA_ROUTE_PRIOR=lambda (upstream 2de9ae06, opt-in, changes the output): the top-10 picked again with a
         // logit bonus for the resident experts; the weights stay the router's (router.cpp)
         const float route_prior = rp_lambda_d_ != nullptr ? route_prior_cfg().lambda : 0.0f;
-        // XeStrata-890M (XESTRATA_SH_EARLY, default on with the shared expert's side branch): fork ahead of the router
-        // so the shared expert's weights stream beside the router GEMV, top-10, and plan rather than competing solely
-        // with the routed experts' DRAM reads.  Requires the combine to apply the shared gate (gate_later).
-        const bool sh_early = sh_early_on && sh_br_gguf && dec_batch && n > 1 && qdedup_on && native_rows &&
-                              !win_.latent() && !bf16_layer && lfuse_gate;
         const bool want_route_publish = mix_loader_ == nullptr && !recording_res_ && route_prior <= 0.0f &&
                                         route_resident_cfg().margin <= 0.0f && !rt_replay_;
         const bool top10_in_plan = plan_fuse && mix_loader_ == nullptr && !win_.latent() && dec_batch && n > 1 &&
@@ -2424,7 +2491,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                    (recording_res_ || (device_plan_ && !want_route_publish)) && hits_.d_res != nullptr &&
                                    route_prior <= 0.0f && route_resident_cfg().margin <= 0.0f && !rt_replay_ &&
                                    resident_plan_top10_takes(n, (int) NE, (int) K);
-        const bool q8_in_plan = q8_plan_on && sh_early && top10_in_plan && G == 1 && (N % 256) == 0;
+        q8_in_plan = q8_plan_on && sh_early && top10_in_plan && G == 1 && (N % 256) == 0;
         if (sh_early) {
             if (!q8_in_plan) {
                 try {
@@ -2439,9 +2506,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 return false;
             }
         }
-        bool mlp_hq_fused = false;
         const strata::kernels::iqr::WeightDev* mlp_v2_ref = nullptr;
-        if (mix_loader_ != nullptr && qdedup_on && iqr_moe_xq_ != nullptr && iqr_moe_xs_ != nullptr) {
+        if (!tp_active && mix_loader_ != nullptr && qdedup_on && iqr_moe_xq_ != nullptr && iqr_moe_xs_ != nullptr) {
             const WeightRef *wsg_pre = v.get("ffn_gate_shexp.weight"), *wsu_pre = v.get("ffn_up_shexp.weight"),
                             *wsd_pre = v.get("ffn_down_shexp.weight");
             if (wsg_pre && wsu_pre && wsd_pre && wsg_pre->iq && wsu_pre->iq && wsd_pre->iq &&
@@ -2589,6 +2655,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         if (rt_dump_ && !batch_rec_)   // STRATA_ROUTE_DUMP: the weights beside them
             copy_i32_from_mapped((int32_t*) (m_rw_ + ((size_t) l * (size_t) MT + (size_t) tb) * (size_t) K),
                                  (const int32_t*) (w_ + tb * K), (int64_t) n * K, cs);
+        if (tp_phase_ == TpWinPhase::LayerPreFfn) return true;
+        }
         stamp(l, 17, grp);
         {
             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
@@ -2669,9 +2737,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 // the window's combine scales the shared rows itself (upstream b08cf3e1; the same bits, a launch fewer)
                 // q8_in_plan: passing nullptr lets shared_expert_multi quantize into its own xq_ on df_side_[0] while
                 // resident_plan_top10 writes nat_xq(tb) on cs.
+                const int64_t sh_ff = (wsg->iq != nullptr) ? (int64_t) wsg->iq->rows : g.n_ff;
                 gate_later_[grp] = shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data,
-                                                       sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
-                                                       sh_g_ + tb, shared_ + tb * N, N, g.n_ff,
+                                                       sh_gate_ + (size_t) tb * sh_ff, sh_up_ + (size_t) tb * sh_ff,
+                                                       sh_g_ + tb, shared_ + tb * N, N, sh_ff,
                                                        sh_side_[grp] ? df_side_[0] : cs,
                                                        lfuse_gate && dec_batch,
                                                        g_ready,
@@ -2740,9 +2809,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             MixLoader::DecodeStats mix_st{};
             if (!mix_loader_->run_moe(l, mixed_ + (size_t) tb * N, ids_ + tb * K, w_ + tb * K, n, K, bo_ + tb * N,
                                       shared_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr, cs, err,
-                                      /*ext_scratch=*/nullptr, /*ext_scratch_bytes=*/0, pre_xq, pre_xs, pre_rot,
-                                      pre_g256, nullptr, false, pre_v2, pre_fwht, pre_xform, sh_join, pre_dn, pre_de,
-                                      pre_dedup_kcap_[grp], &mix_st))
+                                      MixExecMode::Decode, /*ext_scratch=*/nullptr, /*ext_scratch_bytes=*/0, pre_xq,
+                                      pre_xs, pre_rot, pre_g256, nullptr, false, pre_v2, pre_fwht, pre_xform, sh_join,
+                                      pre_dn, pre_de, pre_dedup_kcap_[grp], &mix_st))
                 return false;
             ms_wait += mix_st.wait_ms;
             ms_pool += mix_st.cpu_ms;
@@ -2756,7 +2825,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     err = std::string("verify eager sync: ") + strata::gpu::last_error();
                     return false;
                 }
-                win_.answer(ring, grp, G, tb, n, l, eager_pool_, eager_user_);
+                if (!win_.answer(ring, grp, G, tb, n, l, eager_pool_, eager_user_, err)) {
+                    if (ss_ != nullptr) ss_->mark_corrupt(err);
+                    return false;
+                }
                 if (!win_.sync_copies()) {
                     err = std::string("verify eager copy sync: ") + strata::gpu::last_error();
                     return false;
@@ -2779,9 +2851,13 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 win_.add_hits(grp, tb, n, cs);
                 for (int t = tb; t < te; ++t) {
                     MoEBuffers mb = ss.moe;
+                    mb.helper_tok_base = nullptr;
+                    mb.m_helper_flag = nullptr;
+                    mb.m_abort_flag = nullptr;
                     mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
                     if (!moe_combine_parts(g, l, K, mb, win_.parts(t), bo_ + t * N, cs, err)) return false;
                 }
+                if (!recording_res_ && !win_.wait_and_add_helper_tok(ring, tb, n, bo_ + tb * N, cs, err)) return false;
             }
         }
         if (loop_on && la.dual_coda) {
@@ -2794,7 +2870,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 return false;
             }
         }
-        if (cvec().covers_block_out(l, 1)) {
+        if ((!tp_active || tp_rank_ == 0) && cvec().covers_block_out(l, 1)) {
             try {
                 cvec_apply_block_out(bo_ + tb * N, l, n, N, cs, 1);
             } catch (const std::exception& e) {
@@ -2803,6 +2879,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
         }
         stamp(l, 24, grp);
+        if (tp_phase_ == TpWinPhase::LayerMoe) return true;
         // the core's materialized checkpoints after this step's write (and LoopCD on the last pass)
         const bool last_step = sidx + 1 == loop_plan.size();
         const bool loop_mat = loop_on && stp.materialize_after;
@@ -2861,19 +2938,47 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         if (!strata::gpu::begin_capture(cs)) { err = "verify: begin capture failed"; return false; }
         return true;
     };
-    for (int grp = 0; grp < G; ++grp)
-        if (!pre(0, grp)) return false;
-    for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx)
-        for (int grp = 0; grp < G; ++grp) {
-            if (!cut() || !post(sidx, grp)) return false;
-            if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
+    if (tp_phase_ == TpWinPhase::Layer1Ple || tp_phase_ == TpWinPhase::LayerAttn ||
+        tp_phase_ == TpWinPhase::LayerPreFfn) {
+        for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx) {
+            if (tp_only_layer_ >= 0 && loop_plan[sidx].layer != tp_only_layer_) continue;
+            if (!pre(sidx, 0)) return false;
         }
+        return true;
+    }
+    if (tp_phase_ == TpWinPhase::LayerMoe) {
+        for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx) {
+            if (tp_only_layer_ >= 0 && loop_plan[sidx].layer != tp_only_layer_) continue;
+            if (!pre(sidx, 0) || !post(sidx, 0)) return false;
+        }
+        return true;
+    }
+    if (tp_phase_ == TpWinPhase::Head) {
+        if (dec_batch) gr_write_multi(Rt(0), bo_, inj2_, gs, Rt(0), T, cs);
+        else for (int t = 0; t < T; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+        if (cvec().covers(g.n_layers - 1)) cvec_apply(Rt(0), g.n_layers - 1, T, HC * N, nullptr, 0, nullptr, 0, false, cs);
+        if (tp_rank_ > 0) return true;
+    } else {
+        for (int grp = 0; grp < G; ++grp)
+            if (!pre(0, grp)) return false;
+        for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx)
+            for (int grp = 0; grp < G; ++grp) {
+                if (!cut() || !post(sidx, grp)) return false;
+                if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
+            }
+    }
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
-        for (int t = 0; t < T; ++t) {
-            float* hout = hand_out_ + (size_t) (hrow0 + t) * HB;
-            copy_from_mapped(hout, Rt(t), HC * N, cs);
-            copy_from_mapped(hout + HC * N, bo_ + (size_t) t * N, N, cs);
-            copy_from_mapped(hout + HC * N + N, inj2_ + (size_t) t * HC, HC, cs);
+        if (out_handoff_ != nullptr && out_handoff_->initialized()) {
+            const auto& sp = out_handoff_->spec();
+            decode_handoff_pack(out_handoff_->d_out(), hrow0, T, sp.row_stride_bytes,
+                                sp.codec == HandoffCodec::Bf16, R_, bo_, inj2_, N, (int) HC, cs);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                float* hout = hand_out_ + (size_t) (hrow0 + t) * HB;
+                copy_from_mapped(hout, Rt(t), HC * N, cs);
+                copy_from_mapped(hout + HC * N, bo_ + (size_t) t * N, N, cs);
+                copy_from_mapped(hout + HC * N + N, inj2_ + (size_t) t * HC, HC, cs);
+            }
         }
         return true;
     }
@@ -2980,15 +3085,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
 
 bool Verifier::defer_ok() {
     if (defer_graphs_ < 0)
-        defer_graphs_ = gdn_defer_pays_ && pend_n_ != nullptr && g_ != nullptr && lb_ == 0 && le_ == g_->n_layers &&
-                        next_ == nullptr && !split_ && !win_.segmented() &&
+        defer_graphs_ = tp_degree_ <= 1 && gdn_defer_pays_ && pend_n_ != nullptr && g_ != nullptr && lb_ == 0 &&
+                        le_ == g_->n_layers && next_ == nullptr && !split_ && !win_.segmented() &&
                         !strata::kernels::flash_loop::adapter().loaded() ? 1 : 0;
     return defer_graphs_ == 1;
 }
 
 bool Verifier::flush_gdn(std::string& err) {
     if (!gdn_pend_) return true;
-    gdn_pend_ = false;
     const OnDevice on_device(device_);
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -3004,9 +3108,15 @@ bool Verifier::flush_gdn(std::string& err) {
                           ss.gdn_state_bf16);
     } catch (const std::exception& e) {
         err = std::string("verify: GDN flush: ") + e.what();
+        ss.mark_corrupt(err);
         return false;
     }
-    if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify: GDN flush: ") + strata::gpu::last_error(); return false; }
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("verify: GDN flush: ") + strata::gpu::last_error();
+        ss.mark_corrupt(err);
+        return false;
+    }
+    gdn_pend_ = false;
     return true;
 }
 
@@ -3100,7 +3210,10 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
 
 void Verifier::drop_all_graphs() {
     const OnDevice dev(device_);
-    if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    if (cs_ != nullptr) (void) strata::gpu::stream_sync(cs_);
+    for (int i = 0; i < 2; ++i)
+        if (df_side_[i] != nullptr) (void) strata::gpu::stream_sync(df_side_[i]);
+    if (fetch_side_ != nullptr) (void) strata::gpu::stream_sync(fetch_side_);
     for (auto& e : exec_)
         if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
     for (auto& e : exec_res_)
@@ -3135,6 +3248,33 @@ void Verifier::drop_all_graphs() {
             if (kv.second) strata::gpu::graph_destroy(kv.second);
         m->clear();
     }
+}
+
+bool Verifier::drain_and_drop_graphs(std::string& err) {
+    const OnDevice dev(device_);
+    if (!wait_commit(err)) return false;
+    if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+        err = std::string("verify: drain cs_ failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (df_side_[i] != nullptr && !strata::gpu::stream_sync(df_side_[i])) {
+            err = std::string("verify: drain df_side_ failed: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (fetch_side_ != nullptr && !strata::gpu::stream_sync(fetch_side_)) {
+        err = std::string("verify: drain fetch_side_ failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    if (pf_cs_ != nullptr && !strata::gpu::stream_sync(pf_cs_)) {
+        err = std::string("verify: drain pf_cs_ failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    pf_in_flight_ = false;
+    pf_done_recorded_ = false;
+    drop_all_graphs();
+    return next_ == nullptr || next_->drain_and_drop_graphs(err);
 }
 
 bool Verifier::sync_slot_offsets(const uint64_t* host_off, int64_t count) {
@@ -3198,6 +3338,183 @@ bool Verifier::evict_windows_for(int keep_t, int& evicted_count, std::string& er
     return true;
 }
 
+bool Verifier::ensure_qsa_prefetch() {
+    if (pf_arena_ != nullptr && pf_cs_ != nullptr && pf_ready_ev_ != nullptr && pf_done_ev_ != nullptr) return true;
+    if (pf_oom_ || g_ == nullptr || ss_ == nullptr || max_t_ <= 0) return false;
+    const ModelGeometry& g = *g_;
+    const int64_t MT = max_t_, N = g.n_embd, HC = g.hc, IQ = g.idx_q_heads, ID = g.idx_key_dim;
+    auto carve_pf = [&](Bump& b) {
+        pf_R_ = b.take<float>(MT * HC * N);
+        pf_mixed_ = b.take<float>(MT * N);
+        pf_lo_ = b.take<float>(MT * g.hc_lr);
+        pf_rs_ = b.take<float>(MT * HC);
+        pf_inj_ = b.take<float>(MT * HC);
+        pf_xn_ = b.take<float>(MT * HC * N);
+        pf_qidx_ = b.take<float>(MT * IQ * ID);
+        pf_scores_ = b.take<float>(MT * std::max<int64_t>(max_blocks_, 1));
+        pf_sel_ = b.take<int32_t>(MT * std::max<int64_t>(cap_, 1));
+    };
+    Bump sz;
+    carve_pf(sz);
+    if (pf_cs_ == nullptr) pf_cs_ = strata::gpu::stream_create();
+    if (pf_ready_ev_ == nullptr) (void) strata::gpu::event_create(&pf_ready_ev_);
+    if (pf_done_ev_ == nullptr) (void) strata::gpu::event_create(&pf_done_ev_);
+    if (pf_cs_ == nullptr || pf_ready_ev_ == nullptr || pf_done_ev_ == nullptr ||
+        !strata::gpu::alloc_device(&pf_arena_, (size_t) sz.used)) {
+        if (pf_arena_ != nullptr) { strata::gpu::free(pf_arena_); pf_arena_ = nullptr; }
+        pf_oom_ = true;
+        return false;
+    }
+    Bump b;
+    b.base = static_cast<uint8_t*>(pf_arena_);
+    carve_pf(b);
+    return true;
+}
+
+bool Verifier::launch_qsa_prefetch(int64_t next_layer, int T, bool segmented, std::string& err) {
+    using namespace strata::kernels;
+    static const bool enabled = strata::env_auto("KV_PREFETCH") != 0;
+    if (!enabled || pf_in_flight_ || g_ == nullptr || wt_ == nullptr || ss_ == nullptr || T <= 0 || T > max_t_)
+        return true;
+    if (tp_degree_ > 1 || batch_rec_ || qsa_below_bound_ || mix_loader_ != nullptr) return true;
+    const ModelGeometry& g = *g_;
+    if (next_layer < lb_ || next_layer >= le_ || !is_qsa_layer(g, next_layer)) return true;
+    int64_t qi = 0;
+    for (int64_t j = 0; j < next_layer; ++j)
+        if (is_qsa_layer(g, j)) ++qi;
+    if (ss_->qsa_states == nullptr || qi < ss_->qsa_ord0 || qi >= ss_->qsa_ord0 + ss_->qsa_alloc) return true;
+    const QsaState& st = ss_->qsa_states[(size_t) qi];
+    if (st.kv_mode != 1 || !st.host.present() || st.map.page_table == nullptr) return true;
+    const LayerView v(*wt_, next_layer);
+    const WeightRef* wn = v.get("hc_attn_norm.weight");
+    const WeightRef* wd = v.get("hc_attn_down.weight");
+    const WeightRef* wu = v.get("hc_attn_up.weight");
+    const WeightRef* wi = v.get("hc_attn_inject.weight");
+    const WeightRef* wiq = v.get("indexer.q_proj.weight");
+    const WeightRef* wiqn = v.get("indexer.q_norm.weight");
+    if (!wn || !wd || !wu || !wi || !wiq || !wiqn) return true;
+    if (!ensure_qsa_prefetch()) return true;
+    if (segmented) {
+        if (!strata::gpu::event_record(pf_ready_ev_, cs_) || !strata::gpu::stream_wait_event(pf_cs_, pf_ready_ev_))
+            return true;
+    }
+    bool kv_mutated = false;
+    try {
+        pf_in_flight_ = true;
+        pf_done_recorded_ = false;
+        const int64_t N = g.n_embd, HC = g.hc, IQ = g.idx_q_heads, ID = g.idx_key_dim;
+        const int64_t MT = max_t_;
+        const QsaShapes s = shapes_of(g);
+        for (int c0 = 0; c0 < T; c0 += kFusedGrMaxT) {
+            const int c1 = std::min(T, c0 + kFusedGrMaxT);
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int t = c0; t < c1; ++t) {
+                FusedGrArgs& a = fa[t - c0];
+                a.R = R_ + (size_t) t * HC * N;
+                a.R_out = pf_R_ + (size_t) t * HC * N;
+                a.apply = false;
+                a.bo_prev = nullptr;
+                a.inj_prev = nullptr;
+                a.w_norm = (const float*) wn->data;
+                a.w_down = (const uint16_t*) wd->data;
+                a.w_up = (const uint16_t*) wu->data;
+                a.w_inject = (const uint16_t*) wi->data;
+                if (wd->hc_q8 != nullptr && wu->hc_q8 != nullptr) {
+                    a.q8_down = (const uint8_t*) wd->hc_q8;
+                    a.q8_up = (const uint8_t*) wu->hc_q8;
+                    a.hc_fmt = static_cast<HcQuantFmt>(wd->hc_q8_fmt);
+                }
+                a.eps = EPS;
+                a.lo = pf_lo_ + (size_t) t * g.hc_lr;
+                a.rs = pf_rs_ + (size_t) t * HC;
+                a.inject_out = pf_inj_ + (size_t) t * HC;
+                a.mixed = pf_mixed_ + (size_t) t * N;
+                a.n_embd = (int) N;
+                a.hc_lr = (int) g.hc_lr;
+            }
+            fused_gr_read_multi(fa, c1 - c0, pf_xn_ + (size_t) c0 * HC * N, pf_cs_);
+        }
+        if (wiq->bf16_q8 != nullptr && (N % 128) == 0)
+            q8_rows_gemv_fp32_multi(pf_mixed_, N, (const uint8_t*) wiq->bf16_q8, pf_qidx_, IQ * ID, N, IQ * ID, T,
+                                    pf_cs_);
+        else
+            bf16_gemv_fp32_mmvf_multi(pf_mixed_, N, (const uint16_t*) wiq->data, pf_qidx_, IQ * ID, N, IQ * ID, T,
+                                      pf_cs_);
+        const int32_t* pos_i = pos_ + MT * (g.n_head + g.n_head_kv);
+        if (native_norm_rope_usable((int) ID, (int) s.n_rot)) {
+            native_qsa_rms_norm_rope(pf_qidx_, (int) ID, (const float*) wiqn->data, pf_qidx_, (int) (T * IQ), (int) ID,
+                                     (int) s.n_rot, EPS, rope_scaling(), pos_i, pf_cs_);
+        } else {
+            native_qsa_rms_norm_weighted(pf_qidx_, (const float*) wiqn->data, pf_qidx_, (int) ID, (int) (T * IQ), EPS,
+                                         pf_cs_);
+            native_rope_apply(pf_qidx_, pf_qidx_, (int) (T * IQ), (int) ID, (int) s.n_rot, rope_scaling(), pos_i,
+                              pf_cs_);
+        }
+        if (use_tw_ && st.twindex != nullptr && st.twindex_layer >= 0) {
+            st.twindex->select_const_steps(st.twindex_layer, st.idx_dead, pf_qidx_, step_, T, cap_, s, pf_sel_, pf_cs_);
+        } else {
+            static const bool idx_q8_on = strata::env_auto("QSA_IDX_Q8") != 0;
+            const bool has_idx_q8 = idx_q8_on && st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_s != nullptr &&
+                                    st.idx_dead_q8 != nullptr && st.idx_dead_q8_s != nullptr;
+            const int64_t qsa_ab = qsa_slm_bound_ ? std::min<int64_t>(max_blocks_, 4096) : -1;
+            if (T > 1 && has_idx_q8)
+                qsa_block_scores_rows_q8(st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s,
+                                         pf_qidx_, step_, T, max_blocks_, s, pf_scores_, pf_cs_, qsa_ab);
+            else if (T > 1)
+                qsa_block_scores_rows(st.idx_pooled, st.idx_dead, pf_qidx_, step_, T, max_blocks_, s, pf_scores_,
+                                      pf_cs_);
+            else if (has_idx_q8)
+                qsa_block_scores_q8(st.idx_pooled_q8, st.idx_pooled_q8_s, st.idx_dead_q8, st.idx_dead_q8_s, pf_qidx_,
+                                    step_, T, max_blocks_, s, pf_scores_, pf_cs_, qsa_ab);
+            else
+                qsa_block_scores(st.idx_pooled, st.idx_dead, pf_qidx_, step_, T, max_blocks_, s, pf_scores_, pf_cs_,
+                                 qsa_ab);
+            qsa_block_topk(pf_scores_, step_, T, max_blocks_, cap_, s, pf_sel_, pf_cs_, qsa_ab);
+        }
+        kv_mutated = true;
+        kv_stream_prefetch(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), pf_sel_, step_, T, cap_, s, pf_cs_);
+        if (segmented) pf_done_recorded_ = strata::gpu::event_record(pf_done_ev_, pf_cs_);
+        return true;
+    } catch (const std::exception& e) {
+        const bool synced = (pf_cs_ == nullptr) || strata::gpu::stream_sync(pf_cs_);
+        pf_in_flight_ = false;
+        pf_done_recorded_ = false;
+        if (kv_mutated || !synced) {
+            err = std::string("verify: QSA prefetch failed mid-launch: ") + e.what();
+            return false;
+        }
+        return true;
+    }
+}
+
+bool Verifier::wait_qsa_prefetch_stream(std::string& err) {
+    if (!pf_in_flight_) return true;
+    bool ok = false;
+    if (pf_done_recorded_ && pf_done_ev_ != nullptr && cs_ != nullptr) {
+        ok = strata::gpu::stream_wait_event(cs_, pf_done_ev_);
+    }
+    if (!ok && pf_cs_ != nullptr) {
+        ok = strata::gpu::stream_sync(pf_cs_);
+    }
+    pf_in_flight_ = false;
+    pf_done_recorded_ = false;
+    if (!ok) {
+        err = std::string("verify: QSA prefetch stream sync failed: ") + strata::gpu::last_error();
+    }
+    return ok;
+}
+
+bool Verifier::wait_qsa_prefetch_host(std::string& err) {
+    if (!pf_in_flight_) return true;
+    const bool ok = (pf_cs_ == nullptr) || strata::gpu::stream_sync(pf_cs_);
+    pf_in_flight_ = false;
+    pf_done_recorded_ = false;
+    if (!ok) {
+        err = std::string("verify: QSA prefetch host sync failed: ") + strata::gpu::last_error();
+    }
+    return ok;
+}
+
 bool Verifier::ensure_batch_scratch(int batch_t, std::string& err) {
     const int want_t = std::clamp(batch_t, 1, max_t_);
     bool moved_xq = false;
@@ -3217,17 +3534,8 @@ bool Verifier::ensure_batch_scratch(int batch_t, std::string& err) {
     bool moved_win = false;
     if (mix_loader_ == nullptr && !win_.ensure_batch_scratch(want_t, err, &moved_win)) return false;
     if (moved_xq || moved_win) {
-        int dropped = 0;
-        if (!drop_window_graphs(dropped, err)) return false;
-        for (auto& kv : exec_bm_)
-            if (kv.second != nullptr) strata::gpu::graph_destroy(kv.second);
-        exec_bm_.clear();
-        for (auto& kv : save_bm_)
-            if (kv.second != nullptr) strata::gpu::graph_destroy(kv.second);
-        save_bm_.clear();
-        for (auto& kv : dcommit_bm_)
-            if (kv.second != nullptr) strata::gpu::graph_destroy(kv.second);
-        dcommit_bm_.clear();
+        // Invalidate all graphs including tree_exec_ and bypass_bank_.* (v5 §2.2.1 V4M02).
+        drop_all_graphs();
     }
     return true;
 }
@@ -3246,12 +3554,15 @@ bool Verifier::was_released() const {
 }
 
 bool Verifier::redo_safe(int T) const {
-    return !(T == 1 && !batch_rec_ && !always_publish_ && one_token_self_commit());
+    return tp_degree_ <= 1 && !(T == 1 && !batch_rec_ && !always_publish_ && one_token_self_commit());
 }
 
 bool Verifier::recover_after_release(std::string& err) {
     if (!win_.was_released()) return next_ == nullptr || next_->recover_after_release(err);
     const OnDevice on_device(device_);
+    if (pf_cs_ != nullptr) (void) strata::gpu::stream_sync(pf_cs_);
+    pf_in_flight_ = false;
+    pf_done_recorded_ = false;
     if (!win_.recover_after_release(cs_, err)) return false;
     if (g_ != nullptr && ss_ != nullptr) {
         const strata::kernels::QsaShapes s = shapes_of(*g_);
@@ -3627,7 +3938,9 @@ bool Verifier::record_commit(std::string& err, bool defer) {
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
                     (int) n_gdn, commit_, cs_, ss.gdn_state_bf16);
         }
-        if (commit_batch_eff && ok) {
+        const bool tp_skip_idx_commit = (tp_degree_ > 1 && tp_rank_ > 0);
+        if (tp_skip_idx_commit) qsa_batched = true;
+        if (!tp_skip_idx_commit && commit_batch_eff && ok) {
             QsaIndexerLayers il;
             int nq = 0;
             int64_t mc = -1;
@@ -3729,6 +4042,14 @@ bool Verifier::capture_commit(std::string& err, bool defer) {
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
     using namespace strata::kernels;
+    if (ss_ == nullptr || g_ == nullptr) { err = "verify: run before init"; return false; }
+    if (ss_->is_corrupt()) {
+        err = "verify: session is corrupt (" + ss_->corrupt_reason() + ")";
+        return false;
+    }
+    if (tp_degree_ > 1 && tp_rank_ == 0 && !tp_internal_call_) {
+        return run_tp(T, tokens, pos0, pool, user, out, err);
+    }
     const OnDevice on_device(device_);
     last_batch_ = false;
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
@@ -3842,8 +4163,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // GDN rows from a preceding multi-token window before launching a self-commit T=1 window.
     const bool will_self_commit = T == 1 && !always_publish_ && one_token_self_commit();
     if (will_self_commit && gdn_pend_ && !flush_gdn(err)) return false;
+    if (le_ < g.n_layers && out_handoff_ != nullptr && !out_handoff_->before_pack(0, T, err)) {
+        ss.mark_corrupt(err);
+        return false;
+    }
     if (run_eager) {
-        if (!exec_eager_window()) return false;
+        if (!exec_eager_window()) { ss.mark_corrupt(err); return false; }
         gdn_pend_ = false;   // the window runs the stashed GDN rows (set_gdn_defer)
     } else {
     VDBG("staged; launching\n");
@@ -3854,7 +4179,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         run_eager = true;
         if (ple_late && !ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
         if (mix_loader_ == nullptr) win_.reset();
-        if (!exec_eager_window()) return false;
+        if (!exec_eager_window()) { ss.mark_corrupt(err); return false; }
         gdn_pend_ = false;
     } else {
     gdn_pend_ = false;   // the window runs the stashed GDN rows (set_gdn_defer)
@@ -3887,6 +4212,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     const auto run_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
+    struct PfPoolWrap {
+        PoolMultiFn orig = nullptr;
+        void* orig_user = nullptr;
+        Verifier* self = nullptr;
+        bool sync_pf = false;
+        bool sync_ok = true;
+        std::string* err = nullptr;
+    };
+    auto pf_pool_trampoline = [](void* u, const float* x_f, const int32_t* ids, const float* w, int64_t n_tok,
+                                 int64_t k_used, float* out, int64_t tb_in, int64_t layer) {
+        auto* wrap = static_cast<PfPoolWrap*>(u);
+        wrap->orig(wrap->orig_user, x_f, ids, w, n_tok, k_used, out, tb_in, layer);
+        if (wrap->sync_pf && !wrap->self->wait_qsa_prefetch_host(*wrap->err)) wrap->sync_ok = false;
+    };
     for (size_t k = 0; !res && k < run_plan.size() * (size_t) G; ++k) {   // the resident graph rings nothing
         const int64_t l = run_plan[k / (size_t) G].layer;
         const int grp = (int) (k % (size_t) G);
@@ -3896,11 +4235,33 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!win_.wait_ring(want, cs_, "verify", l, err)) return false;
         const Clock::time_point b = Clock::now();
         VDBG("layer %lld rang\n", (long long) l);
+        if (grp == G - 1 && (k / (size_t) G) + 1 < run_plan.size()) {
+            const int64_t l_next = run_plan[(k / (size_t) G) + 1].layer;
+            if (!launch_qsa_prefetch(l_next, T, win_.segmented(), err)) {
+                ss.mark_corrupt(err);
+                win_.release(cs_);
+                return false;
+            }
+        }
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
-        win_.answer(want, grp, G, tb, n, l, pool, user);
+        PfPoolWrap pf_wrap{pool, user, this, !win_.segmented() && pf_in_flight_, true, &err};
+        PoolMultiFn call_pool = pf_wrap.sync_pf ? static_cast<PoolMultiFn>(pf_pool_trampoline) : pool;
+        void* call_user = pf_wrap.sync_pf ? static_cast<void*>(&pf_wrap) : user;
+        if (!win_.answer(want, grp, G, tb, n, l, call_pool, call_user, err) || !pf_wrap.sync_ok) {
+            std::string pf_cleanup_err;
+            (void) wait_qsa_prefetch_host(pf_cleanup_err);
+            ss.mark_corrupt(err);
+            win_.release(cs_);
+            return false;
+        }
         VDBG("layer %lld served\n", (long long) l);
         progress_tick();
+        if (win_.segmented() && !wait_qsa_prefetch_stream(err)) {
+            ss.mark_corrupt(err);
+            win_.release(cs_);
+            return false;
+        }
         // the PCIe share's copies too, then the next segment
         if (win_.segmented() && !win_.next_segment(want, segs_[T][(size_t) k + 1], cs_, "verify", l, err)) return false;
         const double dw = std::chrono::duration<double, std::milli>(b - a).count();
@@ -3910,11 +4271,24 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         last_win_wait_ms_ += dw;
         last_win_pool_ms_ += dp;
     }
+    if (!wait_qsa_prefetch_host(err)) {
+        ss.mark_corrupt(err);
+        win_.release(cs_);
+        return false;
+    }
     }
     }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
+    if (lb_ > 0 && in_handoff_ != nullptr && !in_handoff_->mark_rx_read_done(0, cs_, err)) {
+        ss.mark_corrupt(err);
+        return false;
+    }
     const bool se = strata::gpu::stream_sync(cs_);
-    if (!se) { err = std::string("verify: ") + strata::gpu::last_error(); return false; }
+    if (!se) {
+        err = std::string("verify: ") + strata::gpu::last_error();
+        ss.mark_corrupt(err);
+        return false;
+    }
     if (mix_loader_ == nullptr && win_.was_released()) {
         ++windows;
         err = "verify: window GPU waits were released (WINDOW_REDO)";
@@ -3935,8 +4309,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
         ++windows;
-        if (next_ == nullptr) return true;
-        next_->rows(hand_out_, 0, T);
+        if (next_ == nullptr) {
+            err = "verify: non-final stage missing next StageLink";
+            ss.mark_corrupt(err);
+            return false;
+        }
+        if (!next_->transfer_rows(0, T, err)) {
+            ss.mark_corrupt(err);
+            return false;
+        }
         return next_->run(T, tokens, pos0, pool, out, err);
     }
     const bool split_bonus = bonus_sampling_on_ && T >= 2;
@@ -4021,13 +4402,519 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     return true;
 }
 
+bool Verifier::run_tp(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                      std::string& err) {
+    using namespace strata::kernels;
+    if (tp_group_ == nullptr || !tp_group_->initialized() || tp_ranks_ == nullptr ||
+        static_cast<int>(tp_ranks_->size()) != tp_degree_) {
+        err = "verify TP: collective group or rank table not initialized";
+        return false;
+    }
+    if (tp_group_->aborted()) {
+        err = "verify TP: collective group aborted: " + tp_group_->abort_reason();
+        return false;
+    }
+    if (T < 1 || T > max_t_) { err = "verify TP: window size out of range"; return false; }
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) {
+        err = "verify TP: the window runs past the context";
+        return false;
+    }
+    const int N = tp_degree_;
+    const int64_t H = g.n_embd;
+    const int64_t HC = g.hc;
+    const int64_t K = ss.k;
+    const QsaShapes s = shapes_of(g);
+
+    const bool want_tw = ss.twindex != nullptr && ss.twindex->ready() &&
+                         ss.twindex->should_select(pos0 + T, T, s.idx_top_k);
+    const bool want_below = stage_qsa_below_bound(pos0 + T, want_tw);
+    const bool want_slm = stage_qsa_slm_bound(pos0 + T, want_tw, want_below);
+
+    // Stage inputs on all N ranks identically (PLE gathered on Rank 0 only).
+    const Clock::time_point t0 = Clock::now();
+    std::array<gpu::Stream, CollectiveGroup::kMaxRanks> streams{};
+    for (int r = 0; r < N; ++r) {
+        Verifier* rk = (*tp_ranks_)[static_cast<size_t>(r)];
+        if (rk == nullptr || rk->ss_ == nullptr || rk->g_ == nullptr) {
+            err = "verify TP: null rank verifier";
+            return false;
+        }
+        const OnDevice on_r(rk->device_);
+        if (!rk->ensure_batch_scratch(T, err)) return false;
+        rk->last_batch_ = false;
+        rk->use_tw_ = want_tw;
+        rk->qsa_below_bound_ = want_below;
+        rk->qsa_slm_bound_ = want_slm;
+        rk->captured_last_ = false;
+        rk->last_capture_ms_ = 0.0;
+        rk->last_t_ = T;
+        rk->last_pos0_ = pos0;
+        for (int t = 0; t < T; ++t) {
+            rk->last_tokens_[t] = tokens[t];
+            rk->h_tok_[t] = tokens[t];
+            qsa_step_fill(rk->h_step_ + static_cast<size_t>(t) * kStepCount, pos0 + t, s);
+            const ModelGeometry& rg = *rk->g_;
+            for (int64_t h = 0; h < rg.n_head; ++h) rk->h_pos_[t * rg.n_head + h] = static_cast<int32_t>(pos0 + t);
+            int32_t* pk = rk->h_pos_ + static_cast<size_t>(rk->max_t_) * static_cast<size_t>(rg.n_head);
+            int32_t* pi = pk + static_cast<size_t>(rk->max_t_) * static_cast<size_t>(rg.n_head_kv);
+            for (int64_t h = 0; h < rg.n_head_kv; ++h) pk[t * rg.n_head_kv + h] = static_cast<int32_t>(pos0 + t);
+            for (int64_t h = 0; h < rg.idx_q_heads; ++h) pi[t * rg.idx_q_heads + h] = static_cast<int32_t>(pos0 + t);
+        }
+        if (rk->mix_loader_ == nullptr) rk->win_.reset();
+        streams[static_cast<size_t>(r)] = rk->cs_;
+    }
+    if (ss.ple.ready()) {
+        uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
+        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+        for (int t = 0; t < T; ++t) {
+            ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + static_cast<size_t>(t) * PLE_N_HEADS);
+            prev[0] = prev[1];
+            prev[1] = tokens[t];
+            ss.ple.table->prefetch_rows(ple_rows + static_cast<size_t>(t) * PLE_N_HEADS);
+        }
+        if (!ss.ple.table->gather_batch(ple_rows, static_cast<size_t>(T), h_ple_, err)) return false;
+    }
+    ms_host += ms_since(t0);
+    last_win_wait_ms_ = 0.0;
+    last_win_pool_ms_ = 0.0;
+
+    const uint64_t win_id = ++tp_win_seq_;
+    auto make_key = [&](uint64_t layer, uint32_t phase, CollectiveOpKind kind, int64_t rows, int64_t cols,
+                        OpKey& out_k) -> bool {
+        uint64_t seq = 0;
+        if (!tp_group_->next_seq(seq, err)) return false;
+        out_k = OpKey{};
+        out_k.epoch = tp_group_->epoch();
+        out_k.request = tp_req_id_;
+        out_k.window = win_id;
+        out_k.visit = layer;
+        out_k.phase = phase;
+        out_k.seq = seq;
+        out_k.rows = rows;
+        out_k.cols = cols;
+        out_k.dtype = (kind == CollectiveOpKind::AllReduceSum) ? tp_group_->codec() : CollectiveCodec::Fp32;
+        out_k.kind = kind;
+        out_k.root_rank = 0;
+        return true;
+    };
+
+    auto run_rank_phase = [&](int r, TpWinPhase ph, int64_t only_layer, int8_t pending_ovr) -> bool {
+        Verifier* rk = (*tp_ranks_)[static_cast<size_t>(r)];
+        const OnDevice on_r(rk->device_);
+        rk->tp_phase_ = ph;
+        rk->tp_only_layer_ = only_layer;
+        rk->tp_pending_override_ = pending_ovr;
+        rk->eager_pool_ = (rk->mix_loader_ == nullptr) ? pool : nullptr;
+        rk->eager_user_ = (rk->mix_loader_ == nullptr) ? user : nullptr;
+        rk->recording_res_ = false;
+        const bool ok = rk->record_window(T, rk->cs_, err);
+        rk->tp_phase_ = TpWinPhase::Full;
+        rk->tp_only_layer_ = -1;
+        rk->tp_pending_override_ = -1;
+        rk->eager_pool_ = nullptr;
+        rk->eager_user_ = nullptr;
+        return ok;
+    };
+
+    auto abort_and_fail = [&](const std::string& msg) -> bool {
+        err = msg;
+        tp_group_->abort(msg);
+        for (int r = 0; r < N; ++r) {
+            if ((*tp_ranks_)[static_cast<size_t>(r)]->ss_ != nullptr) {
+                (*tp_ranks_)[static_cast<size_t>(r)]->ss_->mark_corrupt(msg);
+            }
+        }
+        return false;
+    };
+
+    // 1. InitInputs on all ranks, then broadcast R_[T, HC, N] from Rank 0 -> all peers.
+    for (int r = 0; r < N; ++r) {
+        if (!run_rank_phase(r, TpWinPhase::InitInputs, -1, -1)) return abort_and_fail(err);
+    }
+    {
+        OpKey bk;
+        if (!make_key(0, 0, CollectiveOpKind::Broadcast, T, HC * H, bk)) return abort_and_fail(err);
+        std::array<void*, CollectiveGroup::kMaxRanks> r_dsts{};
+        for (int r = 0; r < N; ++r) r_dsts[static_cast<size_t>(r)] = (*tp_ranks_)[static_cast<size_t>(r)]->R_;
+        if (!tp_group_->broadcast_bytes_lockstep(bk, R_, true, r_dsts.data(), true,
+                                                 static_cast<size_t>(T * HC * H) * sizeof(float), streams.data(),
+                                                 err)) {
+            return abort_and_fail(err);
+        }
+    }
+
+    // 2. Per-layer lockstep Attn/GDN -> AllReduce #1 -> PreFfn/Router broadcast -> Shared+MoE -> AllReduce #2.
+    std::array<const void*, CollectiveGroup::kMaxRanks> bo_srcs{};
+    std::array<void*, CollectiveGroup::kMaxRanks> bo_dsts{};
+    for (int r = 0; r < N; ++r) {
+        bo_srcs[static_cast<size_t>(r)] = (*tp_ranks_)[static_cast<size_t>(r)]->bo_;
+        bo_dsts[static_cast<size_t>(r)] = (*tp_ranks_)[static_cast<size_t>(r)]->bo_;
+    }
+
+    struct RouterHdr {
+        uint64_t epoch = 0;
+        int32_t t_rows = 0;
+        int32_t k_top = 0;
+    };
+    const size_t ids_bytes = static_cast<size_t>(T * K) * sizeof(int32_t);
+    const size_t w_bytes = static_cast<size_t>(T * K) * sizeof(float);
+    const size_t router_pkt_bytes = sizeof(RouterHdr) + ids_bytes + w_bytes;
+    std::vector<uint8_t> router_root_pkt(router_pkt_bytes);
+    std::array<std::vector<uint8_t>, CollectiveGroup::kMaxRanks> router_rx_pkts;
+    std::array<void*, CollectiveGroup::kMaxRanks> router_rx_ptrs{};
+    for (int r = 0; r < N; ++r) {
+        router_rx_pkts[static_cast<size_t>(r)].resize(router_pkt_bytes);
+        router_rx_ptrs[static_cast<size_t>(r)] = router_rx_pkts[static_cast<size_t>(r)].data();
+    }
+
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        int8_t attn_pending_ovr = -1;
+        if (l == 1 && ss.ple.ready()) {
+            // Rank 0 applies layer 0's pending write + PLE and broadcasts updated R_ to all peers (B14).
+            if (!run_rank_phase(0, TpWinPhase::Layer1Ple, 1, -1)) return abort_and_fail(err);
+            OpKey pk;
+            if (!make_key(1, 1, CollectiveOpKind::Broadcast, T, HC * H, pk)) return abort_and_fail(err);
+            std::array<void*, CollectiveGroup::kMaxRanks> r_dsts{};
+            for (int r = 0; r < N; ++r) r_dsts[static_cast<size_t>(r)] = (*tp_ranks_)[static_cast<size_t>(r)]->R_;
+            if (!tp_group_->broadcast_bytes_lockstep(pk, R_, true, r_dsts.data(), true,
+                                                     static_cast<size_t>(T * HC * H) * sizeof(float), streams.data(),
+                                                     err)) {
+                return abort_and_fail(err);
+            }
+            attn_pending_ovr = 0;  // gr_write already applied into R_
+        }
+
+        if (is_qsa_layer(g, l)) {
+            // Rank 0 runs QSA indexer + its local heads, then broadcasts sel_ to peers (B13).
+            if (!run_rank_phase(0, TpWinPhase::LayerAttn, l, attn_pending_ovr)) return abort_and_fail(err);
+            OpKey sk;
+            if (!make_key(static_cast<uint64_t>(l), 2, CollectiveOpKind::Broadcast, T, cap_, sk)) {
+                return abort_and_fail(err);
+            }
+            std::array<void*, CollectiveGroup::kMaxRanks> sel_dsts{};
+            for (int r = 0; r < N; ++r) sel_dsts[static_cast<size_t>(r)] = (*tp_ranks_)[static_cast<size_t>(r)]->sel_;
+            if (!tp_group_->broadcast_bytes_lockstep(sk, sel_, true, sel_dsts.data(), true,
+                                                     static_cast<size_t>(T * cap_) * sizeof(int32_t), streams.data(),
+                                                     err)) {
+                return abort_and_fail(err);
+            }
+            for (int r = 1; r < N; ++r) {
+                if (!run_rank_phase(r, TpWinPhase::LayerAttn, l, attn_pending_ovr)) return abort_and_fail(err);
+            }
+        } else {
+            for (int r = 0; r < N; ++r) {
+                if (!run_rank_phase(r, TpWinPhase::LayerAttn, l, attn_pending_ovr)) return abort_and_fail(err);
+            }
+        }
+
+        // AllReduce #1: reduce partial attention/GDN bo_[T, H] across ranks 0..N-1 in fixed FP32 order.
+        {
+            OpKey ar1;
+            if (!make_key(static_cast<uint64_t>(l), 3, CollectiveOpKind::AllReduceSum, T, H, ar1)) {
+                return abort_and_fail(err);
+            }
+            if (!tp_group_->allreduce_sum_lockstep(ar1, bo_srcs.data(), bo_dsts.data(), streams.data(), err)) {
+                return abort_and_fail(err);
+            }
+        }
+
+        // PreFfn: gr_read_group(1) on all ranks + MoE router on Rank 0.
+        for (int r = 0; r < N; ++r) {
+            if (!run_rank_phase(r, TpWinPhase::LayerPreFfn, l, -1)) return abort_and_fail(err);
+        }
+
+        // Rank 0 copies router ids/weights, validates, and broadcasts packet {epoch, ids, w} to all peers (B15).
+        {
+            const OnDevice on0(device_);
+            if (!strata::gpu::stream_sync(cs_)) {
+                return abort_and_fail(std::string("verify TP: router sync: ") + strata::gpu::last_error());
+            }
+            RouterHdr hdr{tp_group_->epoch(), T, static_cast<int32_t>(K)};
+            std::memcpy(router_root_pkt.data(), &hdr, sizeof(hdr));
+            if (!strata::gpu::copy(router_root_pkt.data() + sizeof(hdr), ids_, ids_bytes) ||
+                !strata::gpu::copy(router_root_pkt.data() + sizeof(hdr) + ids_bytes, w_, w_bytes)) {
+                return abort_and_fail(std::string("verify TP: router D2H copy: ") + strata::gpu::last_error());
+            }
+            OpKey rk_op;
+            if (!make_key(static_cast<uint64_t>(l), 4, CollectiveOpKind::Broadcast, T, K, rk_op)) {
+                return abort_and_fail(err);
+            }
+            if (!tp_group_->broadcast_bytes_lockstep(rk_op, router_root_pkt.data(), false, router_rx_ptrs.data(), false,
+                                                     router_pkt_bytes, streams.data(), err)) {
+                return abort_and_fail(err);
+            }
+            for (int r = 1; r < N; ++r) {
+                const uint8_t* pkt = router_rx_pkts[static_cast<size_t>(r)].data();
+                RouterHdr rx_hdr{};
+                std::memcpy(&rx_hdr, pkt, sizeof(rx_hdr));
+                if (rx_hdr.epoch != tp_group_->epoch() || rx_hdr.t_rows != T || rx_hdr.k_top != static_cast<int32_t>(K)) {
+                    return abort_and_fail("verify TP: router broadcast header mismatch");
+                }
+                const auto* rx_ids = reinterpret_cast<const int32_t*>(pkt + sizeof(hdr));
+                const auto* rx_w = reinterpret_cast<const float*>(pkt + sizeof(hdr) + ids_bytes);
+                for (int t = 0; t < T; ++t) {
+                    for (int64_t j = 0; j < K; ++j) {
+                        const int32_t eid = rx_ids[static_cast<size_t>(t) * static_cast<size_t>(K) + static_cast<size_t>(j)];
+                        const float wt_v = rx_w[static_cast<size_t>(t) * static_cast<size_t>(K) + static_cast<size_t>(j)];
+                        if (eid < 0 || eid >= g.n_expert || !std::isfinite(wt_v)) {
+                            return abort_and_fail("verify TP: invalid routed expert id or non-finite weight");
+                        }
+                        for (int64_t p = 0; p < j; ++p) {
+                            if (rx_ids[static_cast<size_t>(t) * static_cast<size_t>(K) + static_cast<size_t>(p)] == eid) {
+                                return abort_and_fail("verify TP: duplicate routed expert id in row");
+                            }
+                        }
+                    }
+                }
+                Verifier* peer = (*tp_ranks_)[static_cast<size_t>(r)];
+                const OnDevice on_r(peer->device_);
+                if (!strata::gpu::copy_async(peer->ids_, rx_ids, ids_bytes, peer->cs_) ||
+                    !strata::gpu::copy_async(peer->w_, rx_w, w_bytes, peer->cs_)) {
+                    return abort_and_fail(std::string("verify TP: peer router H2D copy: ") + strata::gpu::last_error());
+                }
+            }
+        }
+
+        // LayerMoe: shared expert (1/N sliced) + owned routed experts on every rank.
+        for (int r = 0; r < N; ++r) {
+            if (!run_rank_phase(r, TpWinPhase::LayerMoe, l, -1)) return abort_and_fail(err);
+        }
+
+        // AllReduce #2: reduce partial shared + disjoint EP routed bo_[T, H] across ranks 0..N-1.
+        {
+            OpKey ar2;
+            if (!make_key(static_cast<uint64_t>(l), 5, CollectiveOpKind::AllReduceSum, T, H, ar2)) {
+                return abort_and_fail(err);
+            }
+            if (!tp_group_->allreduce_sum_lockstep(ar2, bo_srcs.data(), bo_dsts.data(), streams.data(), err)) {
+                return abort_and_fail(err);
+            }
+        }
+    }
+
+    // 3. Head: materialize final R_ on all ranks + lm_head / greedy / nonfinite on Rank 0.
+    for (int r = 0; r < N; ++r) {
+        if (!run_rank_phase(r, TpWinPhase::Head, -1, -1)) return abort_and_fail(err);
+    }
+
+    // Sync all ranks and perform lockstep commit vote.
+    std::array<bool, CollectiveGroup::kMaxRanks> rank_ok{};
+    for (int r = 0; r < N; ++r) {
+        Verifier* rk = (*tp_ranks_)[static_cast<size_t>(r)];
+        const OnDevice on_r(rk->device_);
+        rank_ok[static_cast<size_t>(r)] = strata::gpu::stream_sync(rk->cs_);
+    }
+    {
+        OpKey vk;
+        if (!make_key(static_cast<uint64_t>(g.n_layers), 6, CollectiveOpKind::CommitVote, T, 1, vk)) {
+            return abort_and_fail(err);
+        }
+        bool all_ok = false;
+        if (!tp_group_->commit_vote_lockstep(vk, rank_ok.data(), all_ok, err) || !all_ok) {
+            return abort_and_fail(err.empty() ? "verify TP: commit vote failed on a rank" : err);
+        }
+    }
+
+    // Rank 0 host-side sampling / non-finite tracking / output extraction.
+    const OnDevice on0(device_);
+    const bool split_bonus = bonus_sampling_on_ && T >= 2;
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool bonus_sampled = split_bonus && !bonus_sampling_.greedy && bonus_sampling_.temperature > 0.0f;
+    bool used_traversal = false;
+    if (head_sampling_ && (sampled || bonus_sampled || split_bonus || hist_d_ != nullptr ||
+                           sampling_.logit_bias != nullptr || sampling_.logit_bias_alt != nullptr ||
+                           sampling_.allowed != nullptr)) {
+        if (sampled && T > 1 && draft_dists_n_ > 0 && strata::core::draft_verify_traversal_active()) {
+            if (!try_traversal_verify(T, tokens, pos0, out, err)) {
+                if (!err.empty()) return false;
+            } else {
+                used_traversal = true;
+            }
+        }
+        if (!used_traversal) {
+            SamplerParams sp = sampling_;
+            sp.counter = static_cast<uint64_t>(pos0);
+            const int32_t* main_hist = (hist_d_ != nullptr && hist_len_ > 0 && sp.penalty_last_n > 0) ? hist_d_ : nullptr;
+            const int main_hlen = main_hist != nullptr ? hist_len_ : 0;
+            if (split_bonus) {
+                sample_tokens(head_logits_, T - 1, static_cast<int>(n_vocab_), main_hist, main_hlen, sp, m_out_, cs_);
+                SamplerParams bsp = bonus_sampling_;
+                bsp.counter = static_cast<uint64_t>(pos0 + T - 1);
+                bsp.logit_bias = sampling_.logit_bias;
+                bsp.logit_bias_alt = sampling_.logit_bias_alt;
+                bsp.logit_bias_alt_mask = (T - 1 < 64) ? ((sampling_.logit_bias_alt_mask >> (T - 1)) & 1ull) : 0ull;
+                const size_t words = (static_cast<size_t>(n_vocab_) + 31u) / 32u;
+                bsp.allowed = allowed_on_ && allowed_device_ != nullptr
+                                  ? allowed_device_ + static_cast<size_t>(T - 1) * words
+                                  : nullptr;
+                const int32_t* b_hist = (hist_d_ != nullptr && hist_len_ > 0 && bsp.penalty_last_n > 0)
+                                            ? hist_d_ + static_cast<size_t>(T - 1) * static_cast<size_t>(hist_len_)
+                                            : nullptr;
+                const int b_hlen = b_hist != nullptr ? hist_len_ : 0;
+                sample_tokens(head_logits_ + static_cast<size_t>(T - 1) * static_cast<size_t>(n_vocab_), 1,
+                              static_cast<int>(n_vocab_), b_hist, b_hlen, bsp, m_out_ + (T - 1), cs_);
+            } else {
+                sample_tokens(head_logits_, T, static_cast<int>(n_vocab_), main_hist, main_hlen, sp, m_out_, cs_);
+            }
+            if (!strata::gpu::stream_sync(cs_)) {
+                err = "verify TP: the head sampling failed";
+                return false;
+            }
+        }
+    }
+    draft_dists_n_ = 0;
+    bonus_sampling_on_ = false;
+    if (!used_traversal && out != nullptr) {
+        for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    }
+    note_nonfinite(T, nullptr);
+    ++windows;
+    progress_at("decode");
+    progress_beat();
+    return true;
+}
+
+bool Verifier::commit_tp(int n_keep, std::string& err) {
+    if (tp_group_ == nullptr || !tp_group_->initialized() || tp_ranks_ == nullptr ||
+        static_cast<int>(tp_ranks_->size()) != tp_degree_) {
+        err = "verify TP commit: collective group or rank table not initialized";
+        return false;
+    }
+    if (tp_group_->aborted()) {
+        err = "verify TP commit: collective group aborted: " + tp_group_->abort_reason();
+        return false;
+    }
+    const int N = tp_degree_;
+    struct CommitPkt {
+        uint64_t epoch = 0;
+        int32_t n_keep = 0;
+    };
+    CommitPkt root_pkt{tp_group_->epoch(), n_keep};
+    std::array<CommitPkt, CollectiveGroup::kMaxRanks> rx_pkts{};
+    std::array<void*, CollectiveGroup::kMaxRanks> rx_ptrs{};
+    std::array<gpu::Stream, CollectiveGroup::kMaxRanks> streams{};
+    for (int r = 0; r < N; ++r) {
+        rx_ptrs[static_cast<size_t>(r)] = &rx_pkts[static_cast<size_t>(r)];
+        streams[static_cast<size_t>(r)] = (*tp_ranks_)[static_cast<size_t>(r)]->cs_;
+    }
+    uint64_t seq = 0;
+    if (!tp_group_->next_seq(seq, err)) return false;
+    OpKey bk{};
+    bk.epoch = tp_group_->epoch();
+    bk.request = tp_req_id_;
+    bk.window = tp_win_seq_;
+    bk.visit = 0;
+    bk.phase = 7;
+    bk.seq = seq;
+    bk.rows = 1;
+    bk.cols = 1;
+    bk.kind = CollectiveOpKind::Broadcast;
+    if (!tp_group_->broadcast_bytes_lockstep(bk, &root_pkt, false, rx_ptrs.data(), false, sizeof(CommitPkt),
+                                             streams.data(), err)) {
+        tp_group_->abort(err);
+        return false;
+    }
+    std::array<bool, CollectiveGroup::kMaxRanks> rank_ok{};
+    for (int r = 0; r < N; ++r) {
+        Verifier* rk = (*tp_ranks_)[static_cast<size_t>(r)];
+        rank_ok[static_cast<size_t>(r)] = (rx_pkts[static_cast<size_t>(r)].epoch == tp_group_->epoch()) &&
+                                          (rx_pkts[static_cast<size_t>(r)].n_keep >= 1) &&
+                                          (rx_pkts[static_cast<size_t>(r)].n_keep <= rk->last_t_);
+    }
+    if (!tp_group_->next_seq(seq, err)) return false;
+    OpKey vk = bk;
+    vk.phase = 8;
+    vk.seq = seq;
+    vk.kind = CollectiveOpKind::CommitVote;
+    bool all_ok = false;
+    if (!tp_group_->commit_vote_lockstep(vk, rank_ok.data(), all_ok, err) || !all_ok) {
+        err = err.empty() ? "verify TP commit: invalid n_keep or rank mismatch" : err;
+        tp_group_->abort(err);
+        return false;
+    }
+    for (int r = 0; r < N; ++r) {
+        Verifier* rk = (*tp_ranks_)[static_cast<size_t>(r)];
+        rk->tp_internal_call_ = true;
+        const bool ok = rk->commit(rx_pkts[static_cast<size_t>(r)].n_keep, err);
+        rk->tp_internal_call_ = false;
+        if (!ok) {
+            tp_group_->abort(err);
+            return false;
+        }
+        const OnDevice on_r(rk->device_);
+        if (!strata::gpu::stream_sync(rk->cs_)) {
+            err = std::string("verify TP commit sync: ") + strata::gpu::last_error();
+            tp_group_->abort(err);
+            return false;
+        }
+        rk->commit_pending_ = false;
+    }
+    return true;
+}
+
+bool Verifier::can_run_tree_stage(int M, int64_t pos0, bool sampled, bool trav_ready) const {
+    if (tp_degree_ > 1) return false;
+    if (g_ == nullptr || ss_ == nullptr || ss_->is_corrupt()) return false;
+    if (tree_oom_ || !res_graph_ || max_t_ < 2 || rt_dump_ || rt_replay_) return false;
+    if (strata::kernels::flash_loop::adapter().loaded()) return false;
+    if (M < 1 || M > max_t_ || pos0 < 0) return false;
+    if (mix_loader_ != nullptr) {
+        if (!mix_loader_->decode_mapped_for_t(M)) return false;
+    } else {
+        if (!all_resident()) return false;
+    }
+    if (!window_fits(M) || (!tree_graph_ready() && !eager_graph_)) return false;
+    const ModelGeometry& g = *g_;
+    const SessionState& ss = *ss_;
+    // Check stage-local QSA layers only ([q0, q0 + nQ)); empty-QSA stages never touch qsa_states.
+    int64_t q0 = 0, nQ = 0;
+    for (int64_t l = 0; l < lb_; ++l)
+        if (is_qsa_layer(g, l)) ++q0;
+    for (int64_t l = lb_; l < le_; ++l)
+        if (is_qsa_layer(g, l)) ++nQ;
+    if (nQ > 0) {
+        const int64_t kv_vram = qsa_kv_vram();
+        const int64_t sink_n = strata::kernels::kv_sink_tokens();
+        for (int64_t qi = q0; qi < q0 + nQ; ++qi) {
+            if (ss.qsa_states == nullptr || qi < ss.qsa_ord0 || qi >= ss.qsa_ord0 + ss.qsa_alloc) return false;
+            const QsaState& st = ss.qsa_states[(size_t) qi];
+            if (M > st.max_cells || pos0 > st.max_cells - M) return false;
+            if (kv_vram > 0 && st.kv_mode == 2 && st.host.present() && pos0 + M > kv_vram) return false;
+            if (st.k_sink != nullptr && pos0 < sink_n) return false;
+        }
+    } else {
+        if (ss.max_cells > 0 && (M > ss.max_cells || pos0 > ss.max_cells - M)) return false;
+    }
+    if (le_ < g.n_layers) {
+        if (next_ == nullptr) return false;
+        if (out_handoff_ != nullptr && (!out_handoff_->initialized() || out_handoff_->corrupt() ||
+                                        M > out_handoff_->spec().max_rows))
+            return false;
+        return next_->can_run_tree_stage(M, pos0, sampled, trav_ready);
+    }
+    // Final stage checks sampling, bias, penalty, and grammar masks.
+    if (hist_d_ != nullptr || sampling_.logit_bias != nullptr || sampling_.logit_bias_alt != nullptr ||
+        sampling_.allowed != nullptr)
+        return false;
+    if (sampled && !trav_ready) return false;
+    if (!sampling_.greedy && sampling_.temperature <= 0.0f) return false;
+    return true;
+}
+
+bool Verifier::can_run_tree(int M, int64_t pos0) const {
+    if (g_ == nullptr || ss_ == nullptr || ss_->is_corrupt()) return false;
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool trav_ready = sampled && draft_dists_n_ >= M && strata::core::draft_verify_traversal_active();
+    return can_run_tree_stage(M, pos0, sampled, trav_ready);
+}
+
 bool Verifier::tree_verify_supported() const {
-    return !tree_oom_ && g_ != nullptr && ss_ != nullptr && next_ == nullptr && lb_ == 0 && le_ == g_->n_layers &&
-           (mix_loader_ == nullptr || mix_loader_->decode_mapped_for_t(max_t_)) && res_graph_ && all_resident() && max_t_ >= 2 &&
-           !rt_dump_ && !rt_replay_ &&
-           hist_d_ == nullptr && sampling_.logit_bias == nullptr && sampling_.logit_bias_alt == nullptr &&
-           sampling_.allowed == nullptr &&
-           !strata::kernels::flash_loop::adapter().loaded();   // the tree's GDN parent copies walk layers, not passes
+    if (g_ == nullptr || ss_ == nullptr || ss_->is_corrupt()) return false;
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool trav_ready = !sampled || strata::core::draft_verify_traversal_active();
+    return can_run_tree_stage(std::min(2, max_t_), 0, sampled, trav_ready);
 }
 
 bool Verifier::ensure_tree_bufs(std::string& err) {
@@ -4254,27 +5141,66 @@ bool Verifier::try_traversal_verify(int T, const int32_t* tokens, int64_t pos0, 
 
 bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                         std::string& err) {
-    using namespace strata::kernels;
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    const bool trav_tree = sampled && draft_dists_n_ >= tree.n_nodes && strata::core::draft_verify_traversal_active();
-    if (!tree.has_branches()) {
-        return run(tree.trunk_len, tree.token, pos0, pool, user, out, err);
-    }
-    if (!flush_gdn(err)) return false;   // set_gdn_defer: tree verify does not carry stashed rows
-    if (!tree_verify_supported() || (!sampling_.greedy && !trav_tree)) {
-        err = "verify: run_tree called with branches when tree verification is unsupported";
+    if (ss_ == nullptr || g_ == nullptr) { err = "verify: run_tree before init"; return false; }
+    if (ss_->is_corrupt()) {
+        err = "verify: session is corrupt (" + ss_->corrupt_reason() + ")";
         return false;
     }
+    if (!tree.has_branches()) {
+        err = "verify: run_tree requires a branched tree (caller must dispatch linear windows to run())";
+        return false;
+    }
+    const int M = tree.n_nodes;
+    if (M < 1 || M > max_t_ || tree.trunk_len < 1 || tree.trunk_len > M) {
+        err = "verify: tree window size out of range";
+        return false;
+    }
+    for (int t = 0; t < M; ++t) {
+        if (t == 0) {
+            if (tree.parent[0] != -1 || tree.depth[0] != 0) {
+                err = "verify: invalid tree root";
+                return false;
+            }
+        } else if (tree.parent[t] < 0 || tree.parent[t] >= t || tree.depth[t] != tree.depth[tree.parent[t]] + 1) {
+            err = "verify: invalid tree parent/depth invariant";
+            return false;
+        }
+    }
+    if (!can_run_tree(M, pos0)) {
+        err = "verify: run_tree called when multi-stage tree verification is unsupported";
+        return false;
+    }
+    // Arm failure guard before waiting on the previous commit; single recursive wait_commit (includes flush_gdn).
+    if (!wait_commit(err)) {
+        ss_->mark_corrupt(err);
+        return false;
+    }
+    if (!run_tree_stage(tree, pos0, pool, user, out, err)) {
+        ss_->mark_corrupt(err);
+        return false;
+    }
+    return true;
+}
+
+bool Verifier::run_tree_stage(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, void* user,
+                              int32_t* out, std::string& err) {
+    (void) user;
+    using namespace strata::kernels;
     const OnDevice on_device(device_);
+    if (ss_ == nullptr || g_ == nullptr) { err = "verify: run_tree_stage before init"; return false; }
+    if (ss_->is_corrupt()) {
+        err = "verify: session is corrupt (" + ss_->corrupt_reason() + ")";
+        return false;
+    }
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const bool is_final = (le_ == g.n_layers);
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool trav_tree = is_final && sampled && draft_dists_n_ >= tree.n_nodes &&
+                           strata::core::draft_verify_traversal_active();
     last_batch_ = false;
     const int M = tree.n_nodes;
     if (M < 1 || M > max_t_) { err = "verify: tree window size out of range"; return false; }
-    const ModelGeometry& g = *g_;
-    SessionState& ss = *ss_;
-    if (pos0 + M > ss.qsa_states[ss.qsa_primary()].max_cells) {
-        err = "verify: the tree window runs past the context";
-        return false;
-    }
     if (!ensure_batch_scratch(M, err) || !ensure_tree_bufs(err)) return false;
     if (!eager_graph_ && !capture_commit(err)) {
         switch_to_eager("commit capture", err);
@@ -4337,12 +5263,18 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
             v.qsa_slm_bound_ = prev_slm;
         }
     } guard{*this, prev_res_rec, prev_tw, prev_below, prev_slm};
+    const uint64_t in_gen = in_handoff_ != nullptr ? in_handoff_->spec().generation : 0;
+    const uint64_t out_gen = out_handoff_ != nullptr ? out_handoff_->spec().generation : 0;
+    const int codec_id = (in_handoff_ != nullptr && in_handoff_->spec().codec == HandoffCodec::Bf16 ? 1 : 0) |
+                         (out_handoff_ != nullptr && out_handoff_->spec().codec == HandoffCodec::Bf16 ? 2 : 0);
+    const bool stage_res_ok = mix_loader_ != nullptr ? mix_loader_->decode_mapped_for_t(M) : all_resident();
     const bool can_graph = !eager_graph_ && !prof_on_ && !batch_rec_ && !trav_tree && !eager_kv_split_ &&
-                           res_graph_ && all_resident();
+                           res_graph_ && stage_res_ok;
     strata::gpu::Graph* tree_g = nullptr;
     if (can_graph) {
         for (const auto& e : tree_exec_) {
             if (e.M == M && e.use_tw == use_tw_ && e.below == qsa_below_bound_ && e.slm == qsa_slm_bound_ &&
+                e.in_gen == in_gen && e.out_gen == out_gen && e.codec == codec_id &&
                 std::memcmp(e.parent, tree.parent, (size_t) M * sizeof(int16_t)) == 0) {
                 tree_g = e.g;
                 break;
@@ -4353,7 +5285,6 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
             const size_t min_tree_free =
                 std::max<size_t>(graph_bytes_max_ / 2 * 3, (size_t) 128 << 20) + ((size_t) 64 << 20);
             const bool tree_fits = !strata::gpu::mem_info(&free_b, &total_b) || free_b >= min_tree_free;
-            // Capture with dynamic pos0 (-1 -> read tree_mask_dev_[kWindowMaxT]) so one graph serves every position.
             if (tree_fits) {
                 tree_pos0_ = -1;
                 if (strata::gpu::begin_capture(cs_)) {
@@ -4370,6 +5301,9 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
                         ent.use_tw = use_tw_;
                         ent.below = qsa_below_bound_;
                         ent.slm = qsa_slm_bound_;
+                        ent.in_gen = in_gen;
+                        ent.out_gen = out_gen;
+                        ent.codec = codec_id;
                         std::memcpy(ent.parent, tree.parent, (size_t) M * sizeof(int16_t));
                         ent.g = tree_g;
                         tree_exec_.push_back(ent);
@@ -4382,6 +5316,7 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
             }
         }
     }
+    if (!is_final && out_handoff_ != nullptr && !out_handoff_->before_pack(0, M, err)) return false;
     bool ran_ok = false;
     if (tree_g != nullptr) {
         ran_ok = strata::gpu::graph_launch(tree_g, cs_);
@@ -4393,9 +5328,19 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
         ran_ok = record_window(M, cs_, err);
         if (!ran_ok) return false;
     }
+    if (lb_ > 0 && in_handoff_ != nullptr && !in_handoff_->mark_rx_read_done(0, cs_, err)) return false;
     if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("verify: tree window sync: ") + strata::gpu::last_error();
         return false;
+    }
+    ++windows;
+    if (!is_final) {
+        if (next_ == nullptr) {
+            err = "verify: non-final tree stage missing next StageLink";
+            return false;
+        }
+        if (!next_->transfer_rows(0, M, err)) return false;
+        return next_->run_tree_stage(tree, pos0, pool, out, err);
     }
     if (trav_tree) {
         if (!ensure_cand_buf(err)) return false;
@@ -4419,51 +5364,62 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
         for (int t = 0; t < M; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     }
     note_nonfinite(M, nullptr);
-    ++windows;
     progress_at("decode");
     progress_beat();
     return true;
 }
 
-bool Verifier::commit_tree(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
-                           PoolMultiFn pool, void* user, std::string& err) {
-    if (!walk.off_trunk) return commit(walk.n_rows, err);
-    int d_split = walk.n_rows;
-    for (int d = 0; d < walk.n_rows; ++d) {
-        if (walk.accepted_rows[d] != d) {
-            d_split = d;
-            break;
+bool Verifier::compact_tree_stage(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
+                                  std::string& err) {
+    if (ss_ == nullptr || g_ == nullptr) { err = "verify: compact_tree_stage before init"; return false; }
+    if (ss_->is_corrupt()) {
+        err = "verify: session is corrupt (" + ss_->corrupt_reason() + ")";
+        return false;
+    }
+    if (walk.off_trunk) {
+        int d_split = walk.n_rows;
+        for (int d = 0; d < walk.n_rows; ++d) {
+            if (walk.accepted_rows[d] != d) {
+                d_split = d;
+                break;
+            }
         }
-    }
-    const int64_t pos0 = last_pos0_;
-    const ModelGeometry& g = *g_;
-    const bool direct_kv_ok = next_ == nullptr && !strata::kernels::flash_loop::adapter().loaded();
-    int64_t nQ = 0, nG = 0;
-    for (int64_t l = lb_; l < le_; ++l) {
-        if (is_qsa_layer(g, l)) ++nQ;
-        else ++nG;
-    }
-    if (direct_kv_ok) {
-        // Zero-replay commit for all kv_modes (0 identity, 1 streamed page_table, 2 ring): compact off-trunk rows
-        // across all GDN/QSA state buffers and promote accepted KV cells in two async device launches, then commit().
+        const int64_t pos0 = last_pos0_;
+        const ModelGeometry& g = *g_;
+        int64_t g0 = 0, q0 = 0, nG = 0, nQ = 0;
+        for (int64_t l = 0; l < lb_; ++l) {
+            if (is_qsa_layer(g, l)) ++q0;
+            else ++g0;
+        }
+        for (int64_t l = lb_; l < le_; ++l) {
+            if (is_qsa_layer(g, l)) ++nQ;
+            else ++nG;
+        }
         const OnDevice on_device(device_);
-        if (!wait_commit(err)) return false;
         strata::kernels::TreeRowsCompactArgs ra;
-        ra.qkv_l = qkv_L_;
-        ra.h_l = h_L_;
-        ra.gate_l = gate_L_;
-        ra.beta_l = beta_L_;
-        ra.n_gdn = nG;
+        if (nG > 0 && qkv_L_ != nullptr && h_L_ != nullptr && gate_L_ != nullptr && beta_L_ != nullptr) {
+            ra.qkv_l = qkv_L_ + (size_t) g0 * (size_t) max_t_ * (size_t) g.ssm_conv_channels;
+            ra.h_l = h_L_ + (size_t) g0 * (size_t) max_t_ * (size_t) g.ssm_conv_channels;
+            ra.gate_l = gate_L_ + (size_t) g0 * (size_t) max_t_ * (size_t) g.ssm_v_heads;
+            ra.beta_l = beta_L_ + (size_t) g0 * (size_t) max_t_ * (size_t) g.ssm_v_heads;
+            ra.n_gdn = nG;
+        }
         ra.mt = max_t_;
         ra.c_dim = g.ssm_conv_channels;
         ra.hv_dim = g.ssm_v_heads;
-        ra.idx_raw_l = idx_raw_L_;
-        ra.n_qsa = nQ;
+        if (nQ > 0 && idx_raw_L_ != nullptr) {
+            ra.idx_raw_l = idx_raw_L_ + (size_t) q0 * (size_t) max_t_ * (size_t) g.idx_key_dim;
+            ra.n_qsa = nQ;
+        }
         ra.id_dim = g.idx_key_dim;
         ra.r_buf = R_;
         ra.r_dim = g.hc * g.n_embd;
         ra.tap_buf = (!tap_layers_.empty() && tap_dev_ != nullptr) ? tap_dev_ : nullptr;
         ra.tap_dim = (int64_t) tap_layers_.size() * g.n_embd;
+        if (ple_stage() && ss_->ple.ready() && hist_snap_ != nullptr) {
+            ra.hist_snap = hist_snap_;
+            ra.hist_snap_dim = (int64_t) strata::kernels::NG_HIST * g.hc_dim();
+        }
         for (int d = d_split; d < walk.n_rows; ++d) {
             const int r = walk.accepted_rows[d];
             if (r == d) continue;
@@ -4474,136 +5430,160 @@ bool Verifier::commit_tree(const strata::spec::SpecTree& tree, const strata::spe
         if (ra.n_pairs > 0) {
             try {
                 strata::kernels::tree_compact_rows(ra, cs_);
-                const strata::kernels::QsaShapes s = shapes_of(g);
-                const int64_t hd = s.head_dim;
-                const uint32_t fp16_u16 = (uint32_t) hd;
-                const uint32_t q8_u16 = (uint32_t) (hd / 2);
-                const uint32_t sc_u16 = (uint32_t) (hd / strata::kernels::KV_Q8_GROUP);
-                const uint32_t q4_u16 = (uint32_t) (strata::kernels::kv_q4_bytes_per_head((int) hd) / 2);
-                auto fill_planes = [&](const QsaState& st, uint16_t* dp[4], uint16_t* hp[4], uint32_t pu[4]) -> int {
-                    int np = 0;
-                    auto add = [&](void* dptr, void* hptr, uint32_t u16) {
-                        if ((dptr == nullptr && hptr == nullptr) || u16 == 0 || np >= 4) return;
-                        dp[np] = static_cast<uint16_t*>(dptr);
-                        hp[np] = static_cast<uint16_t*>(hptr);
-                        pu[np] = u16;
-                        ++np;
+                if (nQ > 0) {
+                    const strata::kernels::QsaShapes s = shapes_of(g);
+                    const int64_t hd = s.head_dim;
+                    const uint32_t fp16_u16 = (uint32_t) hd;
+                    const uint32_t q8_u16 = (uint32_t) (hd / 2);
+                    const uint32_t sc_u16 = (uint32_t) (hd / strata::kernels::KV_Q8_GROUP);
+                    const uint32_t q4_u16 = (uint32_t) (strata::kernels::kv_q4_bytes_per_head((int) hd) / 2);
+                    auto fill_planes = [&](const QsaState& st, uint16_t* dp[4], uint16_t* hp[4],
+                                           uint32_t pu[4]) -> int {
+                        int np = 0;
+                        auto add = [&](void* dptr, void* hptr, uint32_t u16) {
+                            if ((dptr == nullptr && hptr == nullptr) || u16 == 0 || np >= 4) return;
+                            dp[np] = static_cast<uint16_t*>(dptr);
+                            hp[np] = static_cast<uint16_t*>(hptr);
+                            pu[np] = u16;
+                            ++np;
+                        };
+                        if (st.kv_i4r != 0) {
+                            const uint32_t k_u16 = (uint32_t) (
+                                strata::kernels::kv_i4r_plane_bytes_per_head((int) hd, st.kv_i4r, false) / 2);
+                            const uint32_t v_u16 = (uint32_t) (
+                                strata::kernels::kv_i4r_plane_bytes_per_head((int) hd, st.kv_i4r, true) / 2);
+                            add(st.k_i4r, st.host.k_i4r, k_u16);
+                            add(st.v_i4r, st.host.v_i4r, v_u16);
+                        } else if (st.kv_hybrid) {
+                            add(st.k_q, st.host.k_q, q8_u16);
+                            add(st.k_scale, st.host.k_scale, sc_u16);
+                            add(st.v_q4, st.host.v_q4, q4_u16);
+                        } else if (st.kv_q4) {
+                            add(st.k_q4, st.host.k_q4, q4_u16);
+                            add(st.v_q4, st.host.v_q4, q4_u16);
+                        } else if (st.kv_int8) {
+                            add(st.k_q, st.host.k_q, q8_u16);
+                            add(st.v_q, st.host.v_q, q8_u16);
+                            add(st.k_scale, st.host.k_scale, sc_u16);
+                            add(st.v_scale, st.host.v_scale, sc_u16);
+                        } else {
+                            add(st.k_pool, st.host.k_pool, fp16_u16);
+                            add(st.v_pool, st.host.v_pool, fp16_u16);
+                        }
+                        return np;
                     };
-                    if (st.kv_i4r != 0) {
-                        const uint32_t k_u16 = (uint32_t) (
-                            strata::kernels::kv_i4r_plane_bytes_per_head((int) hd, st.kv_i4r, false) / 2);
-                        const uint32_t v_u16 = (uint32_t) (
-                            strata::kernels::kv_i4r_plane_bytes_per_head((int) hd, st.kv_i4r, true) / 2);
-                        add(st.k_i4r, st.host.k_i4r, k_u16);
-                        add(st.v_i4r, st.host.v_i4r, v_u16);
-                    } else if (st.kv_hybrid) {
-                        add(st.k_q, st.host.k_q, q8_u16);
-                        add(st.k_scale, st.host.k_scale, sc_u16);
-                        add(st.v_q4, st.host.v_q4, q4_u16);
-                    } else if (st.kv_q4) {
-                        add(st.k_q4, st.host.k_q4, q4_u16);
-                        add(st.v_q4, st.host.v_q4, q4_u16);
-                    } else if (st.kv_int8) {
-                        add(st.k_q, st.host.k_q, q8_u16);
-                        add(st.v_q, st.host.v_q, q8_u16);
-                        add(st.k_scale, st.host.k_scale, sc_u16);
-                        add(st.v_scale, st.host.v_scale, sc_u16);
-                    } else {
-                        add(st.k_pool, st.host.k_pool, fp16_u16);
-                        add(st.v_pool, st.host.v_pool, fp16_u16);
-                    }
-                    return np;
-                };
-                int64_t qi = 0;
-                while (qi < nQ) {
-                    const QsaState& st0 = ss_->qsa_states[qi];
-                    strata::kernels::TreeKvCompactArgs ka;
-                    ka.n_pairs = ra.n_pairs;
-                    ka.kv_mode = st0.kv_mode;
-                    ka.page_size = s.page_size;
-                    ka.n_head_kv = s.n_head_kv;
-                    ka.n_slots = st0.n_slots;
-                    for (int p = 0; p < ra.n_pairs; ++p) {
-                        ka.dst_cell[p] = pos0 + ra.dst[p];
-                        ka.src_cell[p] = pos0 + ra.src[p];
-                    }
-                    uint16_t* dp0[4] = {};
-                    uint16_t* hp0[4] = {};
-                    uint32_t pu0[4] = {};
-                    ka.n_planes = fill_planes(st0, dp0, hp0, pu0);
-                    for (int pl = 0; pl < ka.n_planes; ++pl) ka.plane_u16[pl] = pu0[pl];
-                    while (qi < nQ && ka.n_layers < strata::kernels::TreeKvCompactArgs::kMaxLayers) {
-                        const QsaState& st = ss_->qsa_states[qi];
-                        uint16_t* dp[4] = {};
-                        uint16_t* hp[4] = {};
-                        uint32_t pu[4] = {};
-                        const int np = fill_planes(st, dp, hp, pu);
-                        if (st.kv_mode != ka.kv_mode || st.n_slots != ka.n_slots || np != ka.n_planes ||
-                            std::memcmp(pu, ka.plane_u16, (size_t) np * sizeof(uint32_t)) != 0) {
-                            break;
+                    int64_t qi = q0;
+                    const int64_t q_end = q0 + nQ;
+                    while (qi < q_end) {
+                        const QsaState& st0 = ss_->qsa_states[(size_t) qi];
+                        strata::kernels::TreeKvCompactArgs ka;
+                        ka.n_pairs = ra.n_pairs;
+                        ka.kv_mode = st0.kv_mode;
+                        ka.page_size = s.page_size;
+                        ka.n_head_kv = s.n_head_kv;
+                        ka.n_slots = st0.n_slots;
+                        for (int p = 0; p < ra.n_pairs; ++p) {
+                            ka.dst_cell[p] = pos0 + ra.dst[p];
+                            ka.src_cell[p] = pos0 + ra.src[p];
                         }
-                        for (int pl = 0; pl < np; ++pl) {
-                            ka.dev_planes[ka.n_layers][pl] = dp[pl];
-                            ka.host_planes[ka.n_layers][pl] = hp[pl];
+                        uint16_t* dp0[4] = {};
+                        uint16_t* hp0[4] = {};
+                        uint32_t pu0[4] = {};
+                        ka.n_planes = fill_planes(st0, dp0, hp0, pu0);
+                        for (int pl = 0; pl < ka.n_planes; ++pl) ka.plane_u16[pl] = pu0[pl];
+                        while (qi < q_end && ka.n_layers < strata::kernels::TreeKvCompactArgs::kMaxLayers) {
+                            const QsaState& st = ss_->qsa_states[(size_t) qi];
+                            uint16_t* dp[4] = {};
+                            uint16_t* hp[4] = {};
+                            uint32_t pu[4] = {};
+                            const int np = fill_planes(st, dp, hp, pu);
+                            if (st.kv_mode != ka.kv_mode || st.n_slots != ka.n_slots || np != ka.n_planes ||
+                                std::memcmp(pu, ka.plane_u16, (size_t) np * sizeof(uint32_t)) != 0) {
+                                break;
+                            }
+                            for (int pl = 0; pl < np; ++pl) {
+                                ka.dev_planes[ka.n_layers][pl] = dp[pl];
+                                ka.host_planes[ka.n_layers][pl] = hp[pl];
+                            }
+                            ka.page_table[ka.n_layers] = st.page_table;
+                            ++ka.n_layers;
+                            ++qi;
                         }
-                        ka.page_table[ka.n_layers] = st.page_table;
-                        ++ka.n_layers;
-                        ++qi;
+                        if (ka.n_layers > 0 && ka.n_planes > 0) strata::kernels::tree_compact_kv_layers(ka, cs_);
                     }
-                    if (ka.n_layers > 0 && ka.n_planes > 0) strata::kernels::tree_compact_kv_layers(ka, cs_);
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify: compacting tree state: ") + e.what();
+                ss_->mark_corrupt(err);
                 return false;
             }
         }
-        for (int d = 0; d < walk.n_rows; ++d) last_tokens_[d] = tree.token[walk.accepted_rows[d]];
-        return commit(walk.n_rows, err);
     }
-    // Fallback for streamed KV (kv_mode == 1) or looped adapter: commit trunk prefix, then replay off-trunk rows.
-    const size_t row_bytes = (size_t) (g.hc * g.n_embd) * sizeof(float);
-    const size_t tap_row_f = tap_layers_.size() * (size_t) g.n_embd;
-    const size_t tap_bytes = tap_row_f * sizeof(float);
-    if (d_split > 0 && tree_save_R_ != nullptr) {
-        if (!strata::gpu::copy_async(tree_save_R_, R_, (size_t) d_split * row_bytes, cs_)) {
-            err = std::string("verify: saving trunk R rows: ") + strata::gpu::last_error();
-            return false;
-        }
+    return next_ == nullptr || next_->compact_tree_stage(tree, walk, err);
+}
+
+bool Verifier::sync_tree_stage_done(std::string& err) {
+    const OnDevice on_device(device_);
+    strata::gpu::Event* ev = nullptr;
+    if (!strata::gpu::event_create(&ev)) {
+        err = std::string("verify: tree done event create: ") + strata::gpu::last_error();
+        return false;
     }
-    if (d_split > 0 && tap_dev_ != nullptr && tree_save_tap_ != nullptr && tap_bytes > 0) {
-        if (!strata::gpu::copy_async(tree_save_tap_, tap_dev_, (size_t) d_split * tap_bytes, cs_)) {
-            err = std::string("verify: saving trunk tap rows: ") + strata::gpu::last_error();
-            return false;
-        }
+    const bool ok = strata::gpu::event_record(ev, cs_) && strata::gpu::event_sync(ev);
+    const std::string e_msg = ok ? std::string() : std::string(strata::gpu::last_error());
+    strata::gpu::event_destroy(ev);
+    if (!ok) {
+        err = "verify: tree stage completion sync: " + e_msg;
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
+        return false;
     }
-    if (d_split > 0 && !commit(d_split, err)) return false;
-    const int n_br = walk.n_rows - d_split;
-    if (n_br <= 0) return true;
-    int32_t br_toks[strata::kernels::kWindowMaxT] = {};
-    int32_t br_out[strata::kernels::kWindowMaxT] = {};
-    for (int i = 0; i < n_br; ++i) br_toks[i] = tree.token[walk.accepted_rows[d_split + i]];
-    if (!run(n_br, br_toks, pos0 + d_split, pool, user, br_out, err)) return false;
-    if (!commit(n_br, err)) return false;
-    if (d_split > 0 && tree_save_R_ != nullptr) {
-        if (!wait_commit(err)) return false;
-        if (!strata::gpu::copy_async(tree_save_R_ + (size_t) d_split * (size_t) (g.hc * g.n_embd), R_,
-                                     (size_t) n_br * row_bytes, cs_) ||
-            !strata::gpu::copy_async(R_, tree_save_R_, (size_t) walk.n_rows * row_bytes, cs_)) {
-            err = std::string("verify: restoring accepted tree R rows: ") + strata::gpu::last_error();
-            return false;
-        }
-        if (tap_dev_ != nullptr && tree_save_tap_ != nullptr && tap_bytes > 0) {
-            if (!strata::gpu::copy_async(tree_save_tap_ + (size_t) d_split * tap_row_f, tap_dev_,
-                                         (size_t) n_br * tap_bytes, cs_) ||
-                !strata::gpu::copy_async(tap_dev_, tree_save_tap_, (size_t) walk.n_rows * tap_bytes, cs_)) {
-                err = std::string("verify: restoring accepted tree tap rows: ") + strata::gpu::last_error();
-                return false;
-            }
-        }
-        if (!strata::gpu::stream_sync(cs_)) {
-            err = std::string("verify: restoring accepted tree rows sync: ") + strata::gpu::last_error();
-            return false;
-        }
+    return next_ == nullptr || next_->sync_tree_stage_done(err);
+}
+
+void Verifier::set_tree_accepted_tokens(const strata::spec::SpecTree& tree,
+                                        const strata::spec::SpecTree::WalkResult& walk) {
+    for (int d = 0; d < walk.n_rows; ++d) last_tokens_[d] = tree.token[walk.accepted_rows[d]];
+    if (next_ != nullptr) next_->set_tree_accepted_tokens(tree, walk);
+}
+
+bool Verifier::commit_tree(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
+                           PoolMultiFn /*pool*/, void* /*user*/, std::string& err) {
+    if (ss_ == nullptr || g_ == nullptr) { err = "verify: commit_tree before init"; return false; }
+    if (ss_->is_corrupt()) {
+        err = "verify: session is corrupt (" + ss_->corrupt_reason() + ")";
+        return false;
+    }
+    if (walk.n_rows < 1 || walk.n_rows > last_t_) {
+        err = "verify: commit_tree n_rows out of range";
+        ss_->mark_corrupt(err);
+        return false;
+    }
+    if (strata::kernels::flash_loop::adapter().loaded()) {
+        err = "verify: commit_tree unsupported with flash_loop adapter";
+        ss_->mark_corrupt(err);
+        return false;
+    }
+    // Single publication chain (v5 §2.2.2):
+    // 1. Compact every stage (when off_trunk) using stage-local g0/q0 offsets
+    if (walk.off_trunk && !compact_tree_stage(tree, walk, err)) {
+        ss_->mark_corrupt(err);
+        return false;
+    }
+    // 2. Sync completion events on every stage device before updating last_tokens_ and committing
+    if (!sync_tree_stage_done(err)) {
+        ss_->mark_corrupt(err);
+        return false;
+    }
+    // 3. Update accepted input tokens across all stages
+    set_tree_accepted_tokens(tree, walk);
+    // 4. Single recursive commit(walk.n_rows) from Stage 0, then single recursive wait_commit to collect async errors
+    if (!commit(walk.n_rows, err)) {
+        ss_->mark_corrupt(err);
+        return false;
+    }
+    if (!wait_commit(err)) {
+        ss_->mark_corrupt(err);
+        return false;
     }
     return true;
 }
@@ -4669,10 +5649,21 @@ bool Verifier::wait_commit(std::string& err) {
     if (!flush_gdn(err)) return false;   // (a stream sync: the commit before it has run too)
     if (commit_pending_) {
         const OnDevice on_device(device_);
-        commit_pending_ = false;
         if (!strata::gpu::event_sync(commit_done_)) {
             err = std::string("verify: commit: ") + strata::gpu::last_error();
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
             return false;
+        }
+        commit_pending_ = false;
+    }
+    if (tp_degree_ > 1 && tp_rank_ == 0 && tp_ranks_ != nullptr && !tp_internal_call_) {
+        for (int r = 1; r < tp_degree_; ++r) {
+            Verifier* rk = (*tp_ranks_)[static_cast<size_t>(r)];
+            if (rk == nullptr) continue;
+            rk->tp_internal_call_ = true;
+            const bool ok = rk->wait_commit(err);
+            rk->tp_internal_call_ = false;
+            if (!ok) return false;
         }
     }
     return next_ == nullptr || next_->wait_commit(err);
@@ -4984,13 +5975,27 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
+    if (ss_ == nullptr || g_ == nullptr) { err = "verify batch: run_slot_rows before init"; return false; }
+    if (ss_->is_corrupt()) {
+        err = "verify batch: session is corrupt (" + ss_->corrupt_reason() + ")";
+        return false;
+    }
     if (!flush_gdn(err)) return false;   // set_gdn_defer: their graphs carry no stashed rows
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    if (le_ < g.n_layers && out_handoff_ != nullptr && !out_handoff_->before_pack(0, S, err)) {
+        ss_->mark_corrupt(err);
+        return false;
+    }
     if (!strata::gpu::graph_launch(exec_bm_[exec_batch_key(rows, S, 0, last_batch_below_bound_)], cs_, win_.wait_event())) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
+        ss_->mark_corrupt(err);
+        return false;
+    }
+    if (lb_ > 0 && in_handoff_ != nullptr && !in_handoff_->mark_rx_read_done(0, cs_, err)) {
+        ss_->mark_corrupt(err);
         return false;
     }
     win_.mark_launched();
@@ -5003,17 +6008,32 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (!win_.wait_ring(want, cs_, "verify batch", l, err)) return false;
         const Clock::time_point b = Clock::now();
         progress_at("verify batch: the CPU experts of layer", l);
-        win_.answer(want, 0, 1, 0, S, l, pool, user);
+        if (!win_.answer(want, 0, 1, 0, S, l, pool, user, err)) {
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
+            win_.release(cs_);
+            return false;
+        }
         progress_tick();
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
-    if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify batch: ") + strata::gpu::last_error(); return false; }
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("verify batch: ") + strata::gpu::last_error();
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
+        return false;
+    }
     win_.sync_copies();   // no host function of this window may raise flag B in the next one
     ++windows;
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the rows go on to the next stage, as in run()
-        if (next_ == nullptr) return true;
-        next_->rows(hand_out_, 0, S);
+        if (next_ == nullptr) {
+            err = "verify batch: non-final stage missing next StageLink";
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
+            return false;
+        }
+        if (!next_->transfer_rows(0, S, err)) {
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
+            return false;
+        }
         return next_->run_slot_rows(rows, S, tokens, pos, pool, out, err);
     }
     if (!sample_rows(S, err)) return false;
@@ -5084,10 +6104,19 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (!stage_batch(rows, S, base, tokens, pos, err) || !ensure_batch_event(err)) return false;
+    if (le_ < g_->n_layers && out_handoff_ != nullptr && !out_handoff_->before_pack(base, S, err)) {
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
+        return false;
+    }
     // the commit right behind the window: every row of a batch window is kept
     if (!strata::gpu::graph_launch(exec_bm_[exec_batch_key(rows, S, base, last_batch_below_bound_)], cs_) ||
         !strata::gpu::graph_launch(commit_bm_[batch_key(rows, S, base)], cs_, ev_batch_)) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
+        return false;
+    }
+    if (lb_ > 0 && in_handoff_ != nullptr && !in_handoff_->mark_rx_read_done(base, cs_, err)) {
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
         return false;
     }
     (void) strata::gpu::stream_idle(cs_);
@@ -5287,11 +6316,20 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     const bool staged = stage_batch(rows, S, hbase, tokens, pos, err);
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err) || !ensure_batch_event(err)) return false;
+    if (le_ < g_->n_layers && out_handoff_ != nullptr && !out_handoff_->before_pack(hbase, S, err)) {
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
+        return false;
+    }
     const std::vector<int> key = batch_key(rows, S, hbase);
     const std::vector<int> ekey = exec_batch_key(rows, S, hbase, last_batch_below_bound_);
     // the save right behind the window, as batch_launch queues its commit: both before the host serves a layer
     if (!strata::gpu::graph_launch(exec_bm_[ekey], cs_) || !strata::gpu::graph_launch(save_bm_[key], cs_, ev_batch_)) {
         err = std::string("verify: batch launch: ") + strata::gpu::last_error();
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
+        return false;
+    }
+    if (lb_ > 0 && in_handoff_ != nullptr && !in_handoff_->mark_rx_read_done(hbase, cs_, err)) {
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
         return false;
     }
     (void) strata::gpu::stream_idle(cs_);
@@ -5347,6 +6385,12 @@ bool Verifier::batch_commit_rows_submit(const int* rows, int S, int hbase, std::
 }
 
 int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
+    // Check corruption BEFORE returning idle 1 so re-polling after failure never masks corruption (v5 §2.1.2).
+    if (ss_ != nullptr && ss_->is_corrupt()) {
+        b_running_ = false;
+        err = "verify batch: session is corrupt (" + ss_->corrupt_reason() + ")";
+        return -1;
+    }
     if (!b_running_) return 1;
     const OnDevice on_device(device_);
     const int S = last_t_;
@@ -5359,23 +6403,31 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 if (st == strata::gpu::Status::Failed) {
                     err = "verify batch: layer " + std::to_string(lb_ + b_k_) + ": " + strata::gpu::last_error();
                     b_running_ = false;
+                    if (ss_ != nullptr) ss_->mark_corrupt(err);
                     return -1;
                 }
                 if (st == strata::gpu::Status::Done && win_.rung() < want) {
                     err = "verify batch: layer " + std::to_string(lb_ + b_k_) + " never rang (graph finished)";
                     b_running_ = false;
+                    if (ss_ != nullptr) ss_->mark_corrupt(err);
                     return -1;
                 }
                 if (now - b_last_ > std::chrono::seconds(20)) {
                     err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_);
                     b_running_ = false;
+                    if (ss_ != nullptr) ss_->mark_corrupt(err);
                     return -1;
                 }
             }
             return 0;
         }
         const Clock::time_point b = Clock::now();
-        win_.answer(want, 0, 1, 0, S, lb_ + b_k_, pool, user);
+        if (!win_.answer(want, 0, 1, 0, S, lb_ + b_k_, pool, user, err)) {
+            b_running_ = false;
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
+            win_.release(cs_);
+            return -1;
+        }
         progress_tick();
         ms_pool += ms_since(b);
         b_last_ = Clock::now();
@@ -5386,22 +6438,47 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (st == strata::gpu::Status::Failed) {                                         // window may raise flag B in the next)
         err = std::string("verify batch: the window's commit: ") + strata::gpu::last_error();
         b_running_ = false;
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
         return -1;
     }
     if (st == strata::gpu::Status::Pending) {
         if (Clock::now() - b_last_ > std::chrono::seconds(20)) {
             err = "verify batch: the window's commit did not finish";
             b_running_ = false;
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
             return -1;
         }
         return 0;
     }
     if (last_stage()) {
-        if (!sample_rows(S, err)) { b_running_ = false; return -1; }
+        if (!sample_rows(S, err)) {
+            b_running_ = false;
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
+            return -1;
+        }
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
-    } else if (next_ != nullptr) {   // the next stage's rows of this group
-        next_->rows(hand_out_, row_base_, S);
+    } else if (next_ != nullptr) {   // non-blocking transfer for --batch-groups single-thread pump (v5 §2.1.2 V4B02)
+        int xfer_st = -1;
+        if (!next_->transfer_rows_nb(row_base_, S, xfer_st, err)) {
+            b_running_ = false;
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
+            return -1;
+        }
+        if (xfer_st == 0) {
+            if (Clock::now() - b_last_ > std::chrono::seconds(20)) {
+                err = "verify batch: timed out waiting for previous handoff slot rx_read_done";
+                b_running_ = false;
+                if (ss_ != nullptr) ss_->mark_corrupt(err);
+                return -1;
+            }
+            return 0;
+        }
+    } else {
+        err = "verify batch: non-final stage missing next StageLink";
+        b_running_ = false;
+        if (ss_ != nullptr) ss_->mark_corrupt(err);
+        return -1;
     }
     ++windows;
     b_running_ = false;
@@ -5631,13 +6708,16 @@ namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && strata::env_get("COMMIT_SYNC") == nullptr; }
 
 bool Verifier::commit(int n_keep, std::string& err) {
+    if (tp_degree_ > 1 && tp_rank_ == 0 && !tp_internal_call_) {
+        return commit_tp(n_keep, err);
+    }
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const Clock::time_point t0 = Clock::now();
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !last_batch_ && !always_publish_ && one_token_self_commit()) {
+    if (tp_degree_ <= 1 && last_t_ == 1 && !last_batch_ && !always_publish_ && one_token_self_commit()) {
         // a one-token window has advanced the state itself (record_window): no commit graph
         const auto& la = strata::kernels::flash_loop::adapter();
         if (la.loaded() && !bypass_loaded_)
@@ -5845,8 +6925,21 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     ms_host += ms_since(t0);
+    if (ss.is_corrupt()) {
+        err = "verify: session is corrupt (" + ss.corrupt_reason() + ")";
+        return false;
+    }
+    if (le_ < g_->n_layers && out_handoff_ != nullptr && !out_handoff_->before_pack(0, T, err)) {
+        ss.mark_corrupt(err);
+        return false;
+    }
     if (!strata::gpu::graph_launch(exec_[T], cs_, fl_prof_ ? nullptr : ev_done_)) {
         err = std::string("verify: launch: ") + strata::gpu::last_error();
+        ss.mark_corrupt(err);
+        return false;
+    }
+    if (lb_ > 0 && in_handoff_ != nullptr && !in_handoff_->mark_rx_read_done(0, cs_, err)) {
+        ss.mark_corrupt(err);
         return false;
     }
     if (fl_prof_) {
@@ -5902,7 +6995,12 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         const int grp = (int) (fl_k_ % G);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
-        win_.answer(want, grp, G, tb, n, l, pool, user);
+        if (!win_.answer(want, grp, G, tb, n, l, pool, user, err)) {
+            fl_active_ = false;
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
+            win_.release(cs_);
+            return -1;
+        }
         progress_tick();
         ++fl_k_;
         ms_pool += ms_since(b);
@@ -5925,8 +7023,13 @@ bool Verifier::done(std::string& err) {
     return st == strata::gpu::Status::Done;
 }
 
-bool Verifier::pl_finish(int32_t* out, std::string& err) {
+bool Verifier::pl_finish(int32_t* out, std::string& err, bool emit_handoff) {
     using namespace strata::kernels;
+    if (ss_ != nullptr && ss_->is_corrupt()) {
+        fl_active_ = false;
+        err = "verify: session is corrupt (" + ss_->corrupt_reason() + ")";
+        return false;
+    }
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     fl_active_ = false;
@@ -5934,9 +7037,16 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     ++windows;
     const int T = fl_T_;
     if (le_ < g.n_layers) {   // an earlier stage: the hand-off is written
-        // the caller launches the next stage's window of this parity only after it has finished the one before,
-        // which read its rows
-        if (next_ != nullptr) next_->rows(hand_out_, 0, T);
+        if (!emit_handoff) return true;   // doomed window D / pl_drain: never emit unconsumed handoff ticket
+        if (next_ == nullptr) {
+            err = "verify: pipelined non-final stage missing next StageLink";
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
+            return false;
+        }
+        if (!next_->transfer_rows(0, T, err)) {
+            if (ss_ != nullptr) ss_->mark_corrupt(err);
+            return false;
+        }
         return true;
     }
     const bool split_bonus = bonus_sampling_on_ && T >= 2;
@@ -6038,14 +7148,59 @@ void Verifier::absorb_stats(Verifier& o) {
 
 // ================================ THE NEXT STAGE IN THIS PROCESS (StageLink) ================================
 
-void Verifier::accept_rows(const float* from, int row0, int n) {
-    float* in = const_cast<float*>(hand_in_);
-    if (in == from) return;   // stages on one GPU share the hand-off
-    const size_t HB = (size_t) handoff_floats(*g_);
-    std::memcpy(in + (size_t) row0 * HB, from + (size_t) row0 * HB, (size_t) n * HB * sizeof(float));
+bool InProcessStage::transfer_rows(int row0, int n, std::string& err) {
+    if (next_ == nullptr || src_ == nullptr) {
+        err = "InProcessStage::transfer_rows: unbound stage link";
+        return false;
+    }
+    if (handoff_ != nullptr && handoff_->initialized()) {
+        int st = -1;
+        return handoff_->transfer_rows(row0, n, src_->stream(), next_->stream(), /*nonblocking=*/false, st, err) &&
+               st == 1;
+    }
+    err = "InProcessStage::transfer_rows: StageHandoff not initialized";
+    return false;
 }
 
-void InProcessStage::rows(const float* hand_out, int row0, int n) { next_->accept_rows(hand_out, row0, n); }
+bool InProcessStage::transfer_rows_nb(int row0, int n, int& status_out, std::string& err) {
+    status_out = -1;
+    if (next_ == nullptr || src_ == nullptr) {
+        err = "InProcessStage::transfer_rows_nb: unbound stage link";
+        return false;
+    }
+    if (handoff_ != nullptr && handoff_->initialized()) {
+        return handoff_->transfer_rows(row0, n, src_->stream(), next_->stream(), /*nonblocking=*/true, status_out, err);
+    }
+    err = "InProcessStage::transfer_rows_nb: StageHandoff not initialized";
+    return false;
+}
+
+bool InProcessStage::can_run_tree_stage(int M, int64_t pos0, bool sampled, bool trav_ready) const {
+    return next_ != nullptr && next_->can_run_tree_stage(M, pos0, sampled, trav_ready);
+}
+
+bool InProcessStage::run_tree_stage(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, int32_t* out,
+                                    std::string& err) {
+    return next_ != nullptr && next_->run_tree_stage(tree, pos0, pool, user_, out, err);
+}
+
+bool InProcessStage::compact_tree_stage(const strata::spec::SpecTree& tree,
+                                        const strata::spec::SpecTree::WalkResult& walk, std::string& err) {
+    return next_ != nullptr && next_->compact_tree_stage(tree, walk, err);
+}
+
+bool InProcessStage::sync_tree_stage_done(std::string& err) {
+    return next_ != nullptr && next_->sync_tree_stage_done(err);
+}
+
+void InProcessStage::set_tree_accepted_tokens(const strata::spec::SpecTree& tree,
+                                              const strata::spec::SpecTree::WalkResult& walk) {
+    if (next_ != nullptr) next_->set_tree_accepted_tokens(tree, walk);
+}
+
+bool InProcessStage::drain_and_drop_graphs(std::string& err) {
+    return next_ == nullptr || next_->drain_and_drop_graphs(err);
+}
 bool InProcessStage::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, int32_t* out,
                          std::string& err) {
     return next_->run(T, tokens, pos0, pool, user_, out, err);

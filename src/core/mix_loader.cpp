@@ -7,12 +7,14 @@
 #include "strata/artifact/rad_reader.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/gpu.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/vram_budget.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/i8_gemm.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/platform/env.hpp"
 
@@ -476,12 +478,221 @@ struct PlainUpload {
     uint64_t offset = 0;
 };
 
+struct SlicedCanonicalHolder {
+    std::vector<uint8_t> codes;
+    std::vector<uint8_t> scale;
+    std::vector<uint8_t> scale2;
+    std::vector<float> col_factor;
+    std::vector<uint8_t> zero;
+};
+
+bool slice_canonical_planes(const strata::kernels::iqr::Form& f, int full_rows, int full_cols,
+                            const strata::kernels::iqr::CanonicalPlanes& src,
+                            const std::vector<ShardRange>& row_ranges, const std::vector<ShardRange>& col_ranges,
+                            int& out_rows, int& out_cols, strata::kernels::iqr::CanonicalPlanes& out_planes,
+                            SlicedCanonicalHolder& hold, std::string& err) {
+    namespace iqr = strata::kernels::iqr;
+    const std::vector<ShardRange> rr = row_ranges.empty() ? std::vector<ShardRange>{{0, full_rows}} : row_ranges;
+    const std::vector<ShardRange> cr = col_ranges.empty() ? std::vector<ShardRange>{{0, full_cols}} : col_ranges;
+
+    const int64_t o_align = iqr::is_trellis(f.kind) ? std::max(f.run_rows, iqr::kTileRows) : iqr::kTileRows;
+    uint64_t i_align = static_cast<uint64_t>(iqr::kBlockK);
+    if (f.has_256_group() && !checked_lcm_u64(i_align, 256u, i_align)) {
+        err = "mix TP: I-alignment overflow";
+        return false;
+    }
+    if (f.fwht_block > 0 && !checked_lcm_u64(i_align, static_cast<uint64_t>(f.fwht_block), i_align)) {
+        err = "mix TP: fwht_block I-alignment overflow";
+        return false;
+    }
+
+    int64_t nr = 0, nc = 0;
+    for (const ShardRange& rg : rr) {
+        if (rg.begin < 0 || rg.len <= 0 || rg.begin > full_rows - rg.len ||
+            (rg.begin % o_align) != 0 || (rg.len % o_align) != 0) {
+            err = "mix TP: O-slice range [" + std::to_string(rg.begin) + ", +" + std::to_string(rg.len) +
+                  ") unaligned to " + std::to_string(o_align) + " or out of bounds";
+            return false;
+        }
+        nr += rg.len;
+    }
+    for (const ShardRange& cg : cr) {
+        if (cg.begin < 0 || cg.len <= 0 || cg.begin > full_cols - cg.len ||
+            (static_cast<uint64_t>(cg.begin) % i_align) != 0 || (static_cast<uint64_t>(cg.len) % i_align) != 0) {
+            err = "mix TP: I-slice range [" + std::to_string(cg.begin) + ", +" + std::to_string(cg.len) +
+                  ") unaligned to " + std::to_string(i_align) + " or out of bounds";
+            return false;
+        }
+        nc += cg.len;
+    }
+    out_rows = static_cast<int>(nr);
+    out_cols = static_cast<int>(nc);
+    out_planes = src;
+
+    const int full_nkb = full_cols / iqr::kBlockK;
+    const int out_nkb = out_cols / iqr::kBlockK;
+
+    // 1. Slice codes plane (all canonical layouts are plain row-major [rows, cols] or [rows/g, cols/128]).
+    if (f.kind == iqr::Kind::SignedI8) {
+        hold.codes.resize(static_cast<size_t>(out_rows) * static_cast<size_t>(out_cols));
+        uint8_t* dst = hold.codes.data();
+        for (const ShardRange& rg : rr) {
+            for (int64_t r = rg.begin; r < rg.begin + rg.len; ++r) {
+                const uint8_t* srow = src.codes + static_cast<size_t>(r) * static_cast<size_t>(full_cols);
+                for (const ShardRange& cg : cr) {
+                    std::memcpy(dst, srow + cg.begin, static_cast<size_t>(cg.len));
+                    dst += cg.len;
+                }
+            }
+        }
+    } else if (f.kind == iqr::Kind::TrellisMadG) {
+        const int g_step = std::max(1, f.g);
+        const size_t step_blk_b = static_cast<size_t>(iqr::kBlockK / 8) * static_cast<size_t>(f.bits);
+        const size_t full_step_b = static_cast<size_t>(full_nkb) * step_blk_b;
+        const size_t out_step_b = static_cast<size_t>(out_nkb) * step_blk_b;
+        hold.codes.resize(static_cast<size_t>(out_rows / g_step) * out_step_b);
+        uint8_t* dst = hold.codes.data();
+        for (const ShardRange& rg : rr) {
+            for (int64_t st = rg.begin / g_step; st < (rg.begin + rg.len) / g_step; ++st) {
+                const uint8_t* srow = src.codes + static_cast<size_t>(st) * full_step_b;
+                for (const ShardRange& cg : cr) {
+                    const size_t kb0 = static_cast<size_t>(cg.begin / iqr::kBlockK);
+                    const size_t kbl = static_cast<size_t>(cg.len / iqr::kBlockK);
+                    std::memcpy(dst, srow + kb0 * step_blk_b, kbl * step_blk_b);
+                    dst += kbl * step_blk_b;
+                }
+            }
+        }
+    } else {
+        // Sub-byte row-major codes: each 128-K block is exact 16 * bits bytes.
+        const size_t blk_b = static_cast<size_t>(iqr::kBlockK / 8) * static_cast<size_t>(f.bits);
+        const size_t full_row_b = static_cast<size_t>(full_nkb) * blk_b;
+        const size_t out_row_b = static_cast<size_t>(out_nkb) * blk_b;
+        hold.codes.resize(static_cast<size_t>(out_rows) * out_row_b);
+        uint8_t* dst = hold.codes.data();
+        for (const ShardRange& rg : rr) {
+            for (int64_t r = rg.begin; r < rg.begin + rg.len; ++r) {
+                const uint8_t* srow = src.codes + static_cast<size_t>(r) * full_row_b;
+                for (const ShardRange& cg : cr) {
+                    const size_t kb0 = static_cast<size_t>(cg.begin / iqr::kBlockK);
+                    const size_t kbl = static_cast<size_t>(cg.len / iqr::kBlockK);
+                    std::memcpy(dst, srow + kb0 * blk_b, kbl * blk_b);
+                    dst += kbl * blk_b;
+                }
+            }
+        }
+    }
+    out_planes.codes = hold.codes.data();
+    out_planes.codes_bytes = hold.codes.size();
+
+    // 2. Slice scale / scale2 / col_factor planes.
+    if (f.scale == iqr::ScaleKind::RowF32) {
+        hold.scale.resize(static_cast<size_t>(out_rows) * sizeof(float));
+        uint8_t* dst = hold.scale.data();
+        for (const ShardRange& rg : rr) {
+            std::memcpy(dst, src.scale + static_cast<size_t>(rg.begin) * sizeof(float),
+                        static_cast<size_t>(rg.len) * sizeof(float));
+            dst += static_cast<size_t>(rg.len) * sizeof(float);
+        }
+        out_planes.scale = hold.scale.data();
+        out_planes.scale_bytes = hold.scale.size();
+        if (src.col_factor != nullptr && src.col_factor_count > 0) {
+            hold.col_factor.reserve(static_cast<size_t>(out_nkb));
+            for (const ShardRange& cg : cr) {
+                const size_t kb0 = static_cast<size_t>(cg.begin / iqr::kBlockK);
+                const size_t kbl = static_cast<size_t>(cg.len / iqr::kBlockK);
+                hold.col_factor.insert(hold.col_factor.end(), src.col_factor + kb0, src.col_factor + kb0 + kbl);
+            }
+            out_planes.col_factor = hold.col_factor.data();
+            out_planes.col_factor_count = hold.col_factor.size();
+        }
+    } else if (f.scale == iqr::ScaleKind::Bf16Group128 || f.scale == iqr::ScaleKind::E4m3Group128TensorF32 ||
+               f.scale == iqr::ScaleKind::E4m3Group128RowF32) {
+        const size_t eb = (f.scale == iqr::ScaleKind::Bf16Group128) ? sizeof(uint16_t) : sizeof(uint8_t);
+        hold.scale.resize(static_cast<size_t>(out_rows) * static_cast<size_t>(out_nkb) * eb);
+        uint8_t* dst = hold.scale.data();
+        for (const ShardRange& rg : rr) {
+            for (int64_t r = rg.begin; r < rg.begin + rg.len; ++r) {
+                const uint8_t* srow = src.scale + static_cast<size_t>(r) * static_cast<size_t>(full_nkb) * eb;
+                for (const ShardRange& cg : cr) {
+                    const size_t kb0 = static_cast<size_t>(cg.begin / iqr::kBlockK);
+                    const size_t kbl = static_cast<size_t>(cg.len / iqr::kBlockK);
+                    std::memcpy(dst, srow + kb0 * eb, kbl * eb);
+                    dst += kbl * eb;
+                }
+            }
+        }
+        out_planes.scale = hold.scale.data();
+        out_planes.scale_bytes = hold.scale.size();
+        if (f.scale == iqr::ScaleKind::E4m3Group128RowF32 && src.scale2 != nullptr) {
+            const size_t s2b = src.scale2_is_bf16 ? sizeof(uint16_t) : sizeof(float);
+            hold.scale2.resize(static_cast<size_t>(out_rows) * s2b);
+            uint8_t* d2 = hold.scale2.data();
+            for (const ShardRange& rg : rr) {
+                std::memcpy(d2, src.scale2 + static_cast<size_t>(rg.begin) * s2b, static_cast<size_t>(rg.len) * s2b);
+                d2 += static_cast<size_t>(rg.len) * s2b;
+            }
+            out_planes.scale2 = hold.scale2.data();
+            out_planes.scale2_bytes = hold.scale2.size();
+        }
+    } else if (f.scale == iqr::ScaleKind::U8Group256RowBf16) {
+        const int full_ng = full_cols / 256;
+        const int out_ng = out_cols / 256;
+        hold.scale.resize(static_cast<size_t>(out_rows) * static_cast<size_t>(out_ng));
+        uint8_t* dst = hold.scale.data();
+        for (const ShardRange& rg : rr) {
+            for (int64_t r = rg.begin; r < rg.begin + rg.len; ++r) {
+                const uint8_t* srow = src.scale + static_cast<size_t>(r) * static_cast<size_t>(full_ng);
+                for (const ShardRange& cg : cr) {
+                    const size_t g0 = static_cast<size_t>(cg.begin / 256);
+                    const size_t gl = static_cast<size_t>(cg.len / 256);
+                    std::memcpy(dst, srow + g0, gl);
+                    dst += gl;
+                }
+            }
+        }
+        out_planes.scale = hold.scale.data();
+        out_planes.scale_bytes = hold.scale.size();
+        if (src.scale2 != nullptr) {
+            hold.scale2.resize(static_cast<size_t>(out_rows) * sizeof(uint16_t));
+            uint8_t* d2 = hold.scale2.data();
+            for (const ShardRange& rg : rr) {
+                std::memcpy(d2, src.scale2 + static_cast<size_t>(rg.begin) * sizeof(uint16_t),
+                            static_cast<size_t>(rg.len) * sizeof(uint16_t));
+                d2 += static_cast<size_t>(rg.len) * sizeof(uint16_t);
+            }
+            out_planes.scale2 = hold.scale2.data();
+            out_planes.scale2_bytes = hold.scale2.size();
+        }
+    }
+
+    // 3. Slice optional Zero plane [rows, cols/128].
+    if (f.kind == iqr::Kind::Zero && src.zero != nullptr) {
+        hold.zero.resize(static_cast<size_t>(out_rows) * static_cast<size_t>(out_nkb));
+        uint8_t* dz = hold.zero.data();
+        for (const ShardRange& rg : rr) {
+            for (int64_t r = rg.begin; r < rg.begin + rg.len; ++r) {
+                const uint8_t* srow = src.zero + static_cast<size_t>(r) * static_cast<size_t>(full_nkb);
+                for (const ShardRange& cg : cr) {
+                    const size_t kb0 = static_cast<size_t>(cg.begin / iqr::kBlockK);
+                    const size_t kbl = static_cast<size_t>(cg.len / iqr::kBlockK);
+                    std::memcpy(dz, srow + kb0, kbl);
+                    dz += kbl;
+                }
+            }
+        }
+        out_planes.zero = hold.zero.data();
+    }
+    return true;
+}
+
 struct DenseUpload {
     std::string dst_name;
     strata::kernels::iqr::Form form{};
     int rows = 0;
     int cols = 0;
     strata::kernels::iqr::CanonicalPlanes planes{};
+    std::unique_ptr<SlicedCanonicalHolder> sliced_hold;
     size_t codes_bytes = 0;
     size_t scale_bytes = 0;
     size_t scale2_bytes = 0;
@@ -503,8 +714,12 @@ struct DenseUpload {
 MixLoader::~MixLoader() { release_all(); }
 
 void MixLoader::release_all() noexcept {
+    {
+        std::string herr;
+        (void) drain_and_close_helper(herr);
+    }
     if (loaded_ || plain_arena_ || hc_plain_arena_ || hc_dense_ || xform_arena_ || embed_host_ || moe_scratch_ ||
-        d_stream_slab_ || d_cpu_out_ || copy_stream_ || decode_host_pin_ || !dense_arenas_.empty() ||
+        d_stream_slab_ || d_cpu_out_ || d_helper_out_ || copy_stream_ || decode_host_pin_ || !dense_arenas_.empty() ||
         !moe_vram_chunks_.empty() || !layers_.empty() || moe_cpu_pinned_) {
         strata::gpu::device_sync();
     }
@@ -541,6 +756,7 @@ void MixLoader::release_all() noexcept {
     layers_.clear();
     if (d_stream_slab_) { strata::gpu::free(d_stream_slab_); d_stream_slab_ = nullptr; d_stream_slab_bytes_ = 0; }
     if (d_cpu_out_) { strata::gpu::free(d_cpu_out_); d_cpu_out_ = nullptr; d_cpu_out_elems_ = 0; }
+    if (d_helper_out_) { strata::gpu::free(d_helper_out_); d_helper_out_ = nullptr; d_helper_out_elems_ = 0; }
     if (moe_scratch_) { strata::gpu::free(moe_scratch_); moe_scratch_ = nullptr; moe_scratch_bytes_ = 0; }
     for (void* p : moe_vram_chunks_)
         if (p) strata::gpu::free(p);
@@ -568,6 +784,10 @@ void MixLoader::release_all() noexcept {
     cpu_experts_ = 0;
     decode_mapped_max_t_ = 0;
     is_mix_v2_ = false;
+    helper_active_ = false;
+    overflow_meta_.clear();
+    stage_lb_ = 0;
+    stage_le_ = 0;
     loaded_ = false;
 }
 
@@ -578,9 +798,198 @@ bool MixLoader::read_geometry(const std::string& path, ModelGeometry& g, int64_t
     return read_geometry_from_reader(rd, g, n_vocab, ple_consts, has_ple_consts, err);
 }
 
+bool MixLoader::inspect_layout(const std::string& path, const ModelGeometry& g, MixLayoutStats& out, std::string& err) {
+    out = MixLayoutStats{};
+    strata::rad::RadReader rd;
+    if (!rd.open(path, err)) return false;
+    ModelGeometry rg{};
+    int64_t nv = 0;
+    strata::kernels::PleConsts pc{};
+    bool has_pc = false;
+    if (!read_geometry_from_reader(rd, rg, nv, pc, has_pc, err)) return false;
+
+    const int64_t L = g.n_layers;
+    const int64_t E = g.n_expert;
+    out.layer_fixed_bytes.assign(static_cast<size_t>(L), 0u);
+    out.expert_cost.assign(static_cast<size_t>(L * E), 0u);
+    out.layer_expert_sum.assign(static_cast<size_t>(L), 0u);
+
+    auto find_req = [&](const std::string& name) -> const strata::rad::RadFileEntry* {
+        const auto* e = rd.find(name);
+        if (!e) err = path + ": missing required MIX tensor '" + name + "'";
+        return e;
+    };
+    namespace iqr = strata::kernels::iqr;
+    auto iqr_bytes = [&](const std::string& hf_name, uint64_t& bytes_out) -> bool {
+        const auto* e = find_req(hf_name);
+        if (!e) return false;
+        iqr::Form form{};
+        int rows = 0, cols = 0;
+        iqr::CanonicalPlanes planes{};
+        std::string perr;
+        if (!iqr::extract_canonical_planes(rd, *e, form, rows, cols, planes, &perr)) {
+            err = path + ": " + hf_name + ": " + perr;
+            return false;
+        }
+        const uint64_t cb = iqr::repacked_codes_bytes(form, rows, cols);
+        const uint64_t sb = iqr::repacked_scale_bytes(form, rows, cols);
+        const uint64_t s2b = (form.scale == iqr::ScaleKind::RowF32 && !planes.col_factor)
+                                 ? 0u
+                                 : iqr::repacked_scale2_bytes(form, rows, cols);
+        const uint64_t ab = iqr::repacked_aux_bytes(form, rows, cols);
+        bytes_out = align_up(cb) + align_up(sb) + align_up(s2b) + align_up(ab);
+        return true;
+    };
+
+    // Global head & output_hc weights (last stage only) + device embed_tokens (last stage when --mtp is active).
+    uint64_t head_iqr = 0;
+    if (!iqr_bytes("lm_head.weight", head_iqr)) return false;
+    out.last_only_bytes = head_iqr +
+                          align_up(static_cast<uint64_t>(g.hc_dim()) * sizeof(float)) +
+                          align_up(static_cast<uint64_t>(g.hc_dim() * g.hc_lr) * sizeof(uint16_t)) +
+                          align_up(static_cast<uint64_t>(g.hc_lr * g.hc_dim()) * sizeof(uint16_t));
+    if (!iqr_bytes(std::string(kHfPfx) + "embed_tokens.weight", out.device_embed_bytes)) return false;
+
+    // Layer 1 PLE plain tensors (stage 0 when present).
+    if (rd.find(std::string(kHfPfx) + "layers.1.ple.key_proj.weight") != nullptr) {
+        out.first_only_bytes =
+            align_up(static_cast<uint64_t>(g.n_embd * g.hc_dim()) * sizeof(uint16_t)) +
+            align_up(static_cast<uint64_t>(g.n_embd * g.n_embd) * sizeof(uint16_t)) +
+            3u * align_up(static_cast<uint64_t>(g.hc_dim()) * sizeof(float)) +
+            align_up(static_cast<uint64_t>(strata::kernels::PLE_CONV_KERNEL * g.hc_dim()) * sizeof(uint16_t));
+    }
+
+    // Per-layer plain + dense IQR + MIX2 xform + MoE expert costs.
+    const bool is_v2 = rd.is_mix_v2();
+    for (int64_t l = 0; l < L; ++l) {
+        const std::string hp = std::string(kHfPfx) + "layers." + std::to_string(l) + ".";
+        const bool qsa = is_qsa_layer(g, l);
+        uint64_t lb = 0;
+        // Plain tensors per layer (mirrors open_and_load).
+        lb += 2u * align_up(static_cast<uint64_t>(g.hc_dim()) * sizeof(float));
+        lb += 4u * align_up(static_cast<uint64_t>(g.hc_dim() * g.hc_lr) * sizeof(uint16_t));
+        lb += 2u * align_up(static_cast<uint64_t>(g.hc_dim() * g.hc) * sizeof(uint16_t));
+        lb += align_up(static_cast<uint64_t>(g.n_embd * g.n_expert) * sizeof(uint16_t));
+        lb += align_up(static_cast<uint64_t>(g.n_embd) * sizeof(uint16_t));
+        if (!qsa) {
+            lb += 2u * align_up(static_cast<uint64_t>(g.ssm_v_heads) * sizeof(float));
+            lb += align_up(static_cast<uint64_t>(g.ssm_state_size) * sizeof(float));
+            lb += align_up(static_cast<uint64_t>(g.ssm_d_conv * g.ssm_conv_channels) * sizeof(float));
+            lb += 2u * align_up(static_cast<uint64_t>(g.n_embd * g.ssm_v_heads) * sizeof(uint16_t));
+        } else {
+            lb += 2u * align_up(static_cast<uint64_t>(g.head_dim) * sizeof(float));
+            lb += 2u * align_up(static_cast<uint64_t>(g.idx_key_dim) * sizeof(float));
+            lb += align_up(static_cast<uint64_t>(g.idx_q_heads * g.idx_key_dim * g.n_embd) * sizeof(uint16_t));
+            lb += align_up(static_cast<uint64_t>(g.idx_key_dim * g.n_embd) * sizeof(uint16_t));
+        }
+        // Dense IQR weights per layer.
+        auto add_dense = [&](const char* suf) -> bool {
+            uint64_t b = 0;
+            if (!iqr_bytes(hp + suf, b)) return false;
+            lb += b;
+            return true;
+        };
+        if (!add_dense("mlp.shared_expert.gate_proj.weight") ||
+            !add_dense("mlp.shared_expert.up_proj.weight") ||
+            !add_dense("mlp.shared_expert.down_proj.weight")) {
+            return false;
+        }
+        if (!qsa) {
+            if (!add_dense("linear_attn.in_proj_qkv.weight") ||
+                !add_dense("linear_attn.in_proj_z.weight") ||
+                !add_dense("linear_attn.out_proj.weight")) {
+                return false;
+            }
+        } else {
+            if (!add_dense("self_attn.q_proj.weight") ||
+                !add_dense("self_attn.k_proj.weight") ||
+                !add_dense("self_attn.v_proj.weight") ||
+                !add_dense("self_attn.o_proj.weight")) {
+                return false;
+            }
+        }
+        // MIX2 xform buffers per layer (if present).
+        if (is_v2) {
+            for (const char* gn : kV2XformGroupNames) {
+                const auto* se = rd.find(hp + "xform." + gn + ".smooth");
+                if (se != nullptr && se->rank == 1 && se->shape[0] > 0) {
+                    const uint64_t cols = static_cast<uint64_t>(se->shape[0]);
+                    lb += align_up(cols * sizeof(float)) + align_up(cols / 8u);
+                }
+            }
+        }
+        out.layer_fixed_bytes[static_cast<size_t>(l)] = lb;
+
+        // MoE experts in layer l.
+        const auto* grp = rd.group_for_layer(static_cast<int32_t>(l));
+        if (!grp || grp->n_expert != E || grp->n_slot != 2) {
+            err = path + ": layer " + std::to_string(l) + " missing expected MoE expert group";
+            return false;
+        }
+        uint64_t layer_sum = 0;
+        for (int64_t e = 0; e < E; ++e) {
+            const auto& ge = rd.expert_entry(*grp, static_cast<int32_t>(e), 0);
+            const auto& de = rd.expert_entry(*grp, static_cast<int32_t>(e), 1);
+            iqr::Form gf{}, df{};
+            int gr = 0, gc = 0, dr = 0, dc = 0;
+            iqr::CanonicalPlanes gp{}, dp{};
+            std::string perr;
+            if (!iqr::extract_canonical_planes(rd, ge, gf, gr, gc, gp, &perr) ||
+                !iqr::extract_canonical_planes(rd, de, df, dr, dc, dp, &perr)) {
+                err = path;
+                err += ": L";
+                err += std::to_string(l);
+                err += " E";
+                err += std::to_string(e);
+                err += ": ";
+                err += perr;
+                return false;
+            }
+            const bool g_cf = (gf.scale == iqr::ScaleKind::RowF32 && gp.col_factor != nullptr);
+            const bool d_cf = (df.scale == iqr::ScaleKind::RowF32 && dp.col_factor != nullptr);
+            const auto gl = iqr::make_expert_mat_layout(gf, gr, gc, g_cf);
+            const auto dl = iqr::make_expert_mat_layout(df, dr, dc, d_cf);
+            const uint64_t cost = align_up(gl.total_bytes) + align_up(dl.total_bytes);
+            out.expert_cost[static_cast<size_t>(l * E + e)] = cost;
+            layer_sum += cost;
+        }
+        out.layer_expert_sum[static_cast<size_t>(l)] = layer_sum;
+        out.slab_est = std::max(out.slab_est, align_up(layer_sum));
+    }
+
+    // Build descending profile + mass vectors.
+    const size_t total = static_cast<size_t>(L * E);
+    std::vector<float> scores(total, 1.0f);
+    if (rd.profile_count() > 0 && rd.profile() != nullptr) {
+        out.has_profile = true;
+        scores.assign(total, 0.0f);
+        const auto* prof = rd.profile();
+        for (size_t i = 0; i < rd.profile_count(); ++i) {
+            const int32_t pl = prof[i].layer;
+            const int32_t pe = prof[i].expert;
+            if (pl >= 0 && pl < L && pe >= 0 && pe < E) {
+                scores[static_cast<size_t>(pl) * static_cast<size_t>(E) + static_cast<size_t>(pe)] = prof[i].share;
+            }
+        }
+    }
+    std::vector<size_t> idx(total);
+    std::iota(idx.begin(), idx.end(), size_t{0});
+    if (out.has_profile) {
+        std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+    }
+    out.profile.reserve(total);
+    out.mass.reserve(total);
+    for (size_t k : idx) {
+        out.profile.emplace_back(static_cast<int32_t>(k / static_cast<size_t>(E)),
+                                 static_cast<int32_t>(k % static_cast<size_t>(E)));
+        out.mass.push_back(static_cast<double>(scores[k]));
+    }
+    return true;
+}
+
 bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHead* head, ModelGeometry& g,
                               strata::kernels::PleConsts& ple_consts, bool& has_ple_consts, uint64_t vram_budget_bytes,
-                              std::string& err, const BudgetFn& budget_fn) {
+                              std::string& err, const BudgetFn& budget_fn, const MixStageRange& stage) {
     release_all();
     wt.clear();
 
@@ -590,11 +999,45 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     g_ = g;
     is_mix_v2_ = rd.is_mix_v2();
 
+    const int64_t stage_lb = stage.layer_lo;
+    const int64_t stage_le = stage.layer_hi > 0 ? stage.layer_hi : g.n_layers;
+    if (stage_lb < 0 || stage_le <= stage_lb || stage_le > g.n_layers) {
+        err = path + ": invalid MixStageRange [" + std::to_string(stage_lb) + ", " + std::to_string(stage_le) + ")";
+        return false;
+    }
+    stage_lb_ = stage_lb;
+    stage_le_ = stage_le;
+    const bool tp_on = (tp_degree_ > 1 && tp_has_manifest_);
+    const bool full_model = !tp_on && (stage_lb == 0 && stage_le == g.n_layers && stage.is_first && stage.is_last);
+    const bool owns_layer1 = (stage_lb <= 1 && 1 < stage_le) && (!tp_on || tp_rank_ == 0);
+    const bool need_embed = (stage.is_first || stage.load_embed_on_device) && (!tp_on || tp_rank_ == 0);
+    const bool own_head = stage.is_last && (!tp_on || tp_rank_ == 0);
+    const bool own_indexer = !tp_on || tp_rank_ == 0;
+
     auto find_req = [&](const std::string& name) -> const strata::rad::RadFileEntry* {
         const auto* e = rd.find(name);
         if (!e) err = path + ": missing required MIX1 tensor '" + name + "'";
         return e;
     };
+
+    // Full-manifest structural validation across ALL layers (even non-owned layers in a layer split, v5 §3.3).
+    if (!full_model) {
+        if (!find_req(std::string(kHfPfx) + "embed_tokens.weight") || !find_req("lm_head.weight") ||
+            !find_req(std::string(kHfPfx) + "hyper_connection_mixer.hc_norm.weight") ||
+            !find_req(std::string(kHfPfx) + "hyper_connection_mixer.input_mix_weight_down.weight") ||
+            !find_req(std::string(kHfPfx) + "hyper_connection_mixer.input_mix_weight_up.weight")) {
+            return false;
+        }
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const auto* mgrp = rd.group_for_layer(static_cast<int32_t>(l));
+            if (!mgrp || mgrp->n_expert != g.n_expert || mgrp->n_slot != 2) {
+                err = path + ": layer " + std::to_string(l) + " missing expected MoE expert group";
+                return false;
+            }
+            const std::string hp = std::string(kHfPfx) + "layers." + std::to_string(l) + ".";
+            if (!find_req(hp + "mlp.gate.weight") || !find_req(hp + "mlp.shared_expert_gate.weight")) return false;
+        }
+    }
 
     // -------------------------------------------------------------------------
     // 1. Collect and convert all protected plain tensors into one device arena.
@@ -655,18 +1098,83 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         return true;
     };
 
-    // Global protected weights (output hyper-connection mixer).
-    if (!push_f32(std::string(kHfPfx) + "hyper_connection_mixer.hc_norm.weight", "output_hc_norm.weight", g.hc_dim(),
-                  1, /*add_one=*/true, /*neg_exp=*/false) ||
-        !push_bf16(std::string(kHfPfx) + "hyper_connection_mixer.input_mix_weight_down.weight", "output_hc_down.weight",
-                   g.hc_dim(), g.hc_lr) ||
-        !push_bf16(std::string(kHfPfx) + "hyper_connection_mixer.input_mix_weight_up.weight", "output_hc_up.weight",
-                   g.hc_lr, g.hc_dim())) {
-        return false;
+    auto push_f32_ranges = [&](const std::string& hf_name, const std::string& dst_name, int64_t inner_stride,
+                               const std::vector<ShardRange>& ranges, int64_t ne0, int64_t ne1, bool add_one,
+                               bool neg_exp) -> bool {
+        const auto* e = find_req(hf_name);
+        if (!e) return false;
+        std::vector<float> full_vals;
+        if (!read_plain_as_f32(rd, *e, full_vals, add_one, neg_exp, err)) return false;
+        std::vector<float> sliced;
+        for (const ShardRange& rg : ranges) {
+            const size_t off = static_cast<size_t>(rg.begin * inner_stride);
+            const size_t cnt = static_cast<size_t>(rg.len * inner_stride);
+            if (rg.begin < 0 || rg.len <= 0 || off > full_vals.size() || cnt > full_vals.size() - off) {
+                err = path;
+                err += ": TP F32 slice out of bounds for ";
+                err += hf_name;
+                return false;
+            }
+            sliced.insert(sliced.end(), full_vals.begin() + static_cast<std::ptrdiff_t>(off),
+                          full_vals.begin() + static_cast<std::ptrdiff_t>(off + cnt));
+        }
+        PlainUpload u;
+        u.dst_name = dst_name;
+        u.kind = WeightKind::F32;
+        u.ne0 = ne0;
+        u.ne1 = ne1;
+        u.elements = static_cast<int64_t>(sliced.size());
+        u.bytes.resize(sliced.size() * sizeof(float));
+        std::memcpy(u.bytes.data(), sliced.data(), u.bytes.size());
+        plains.push_back(std::move(u));
+        return true;
+    };
+
+    auto push_bf16_ranges = [&](const std::string& hf_name, const std::string& dst_name, int64_t inner_stride,
+                                const std::vector<ShardRange>& ranges, int64_t ne0, int64_t ne1) -> bool {
+        const auto* e = find_req(hf_name);
+        if (!e) return false;
+        std::vector<uint16_t> full_vals;
+        if (!read_plain_as_bf16(rd, *e, full_vals, err)) return false;
+        std::vector<uint16_t> sliced;
+        for (const ShardRange& rg : ranges) {
+            const size_t off = static_cast<size_t>(rg.begin * inner_stride);
+            const size_t cnt = static_cast<size_t>(rg.len * inner_stride);
+            if (rg.begin < 0 || rg.len <= 0 || off > full_vals.size() || cnt > full_vals.size() - off) {
+                err = path;
+                err += ": TP BF16 slice out of bounds for ";
+                err += hf_name;
+                return false;
+            }
+            sliced.insert(sliced.end(), full_vals.begin() + static_cast<std::ptrdiff_t>(off),
+                          full_vals.begin() + static_cast<std::ptrdiff_t>(off + cnt));
+        }
+        PlainUpload u;
+        u.dst_name = dst_name;
+        u.kind = WeightKind::Bf16InF32;
+        u.ne0 = ne0;
+        u.ne1 = ne1;
+        u.elements = static_cast<int64_t>(sliced.size());
+        u.bytes.resize(sliced.size() * sizeof(uint16_t));
+        std::memcpy(u.bytes.data(), sliced.data(), u.bytes.size());
+        plains.push_back(std::move(u));
+        return true;
+    };
+
+    // Global protected weights (output hyper-connection mixer: last stage / Rank 0 only).
+    if (own_head) {
+        if (!push_f32(std::string(kHfPfx) + "hyper_connection_mixer.hc_norm.weight", "output_hc_norm.weight",
+                      g.hc_dim(), 1, /*add_one=*/true, /*neg_exp=*/false) ||
+            !push_bf16(std::string(kHfPfx) + "hyper_connection_mixer.input_mix_weight_down.weight",
+                       "output_hc_down.weight", g.hc_dim(), g.hc_lr) ||
+            !push_bf16(std::string(kHfPfx) + "hyper_connection_mixer.input_mix_weight_up.weight",
+                       "output_hc_up.weight", g.hc_lr, g.hc_dim())) {
+            return false;
+        }
     }
 
-    // Per-layer protected weights.
-    for (int64_t l = 0; l < g.n_layers; ++l) {
+    // Per-layer protected weights for owned range [stage_lb, stage_le).
+    for (int64_t l = stage_lb; l < stage_le; ++l) {
         const std::string hp = std::string(kHfPfx) + "layers." + std::to_string(l) + ".";
         const std::string dp = "blk." + std::to_string(l) + ".";
         const bool qsa = is_qsa_layer(g, l);
@@ -693,62 +1201,93 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         }
 
         if (!qsa) {
-            if (!push_f32(hp + "linear_attn.A_log", dp + "ssm_a", g.ssm_v_heads, 1, /*add_one=*/false,
-                          /*neg_exp=*/true) ||
-                !push_f32(hp + "linear_attn.dt_bias", dp + "ssm_dt.bias", g.ssm_v_heads, 1, false, false) ||
-                !push_f32(hp + "linear_attn.norm.weight", dp + "ssm_norm.weight", g.ssm_state_size, 1,
-                          /*add_one=*/false, false) ||
-                !push_f32(hp + "linear_attn.conv1d.weight", dp + "ssm_conv1d.weight", g.ssm_d_conv,
-                          g.ssm_conv_channels, false, false) ||
-                !push_bf16(hp + "linear_attn.in_proj_a.weight", dp + "ssm_alpha.weight", g.n_embd, g.ssm_v_heads) ||
-                !push_bf16(hp + "linear_attn.in_proj_b.weight", dp + "ssm_beta.weight", g.n_embd, g.ssm_v_heads)) {
+            if (tp_on && tp_manifest_.has_gdn) {
+                const GdnTpMap& gm = tp_manifest_.gdn;
+                const int64_t S = gm.S;
+                const int64_t k0 = tp_rank_ * gm.h_k_r;
+                const int64_t v0 = tp_rank_ * gm.h_v_r;
+                const std::vector<ShardRange> vh_rg = {{v0, gm.h_v_r}};
+                const std::vector<ShardRange> qkv_rg = {
+                    {k0 * S, gm.h_k_r * S},
+                    {(gm.h_k + k0) * S, gm.h_k_r * S},
+                    {(2 * gm.h_k + v0) * S, gm.h_v_r * S},
+                };
+                if (!push_f32_ranges(hp + "linear_attn.A_log", dp + "ssm_a", 1, vh_rg, gm.h_v_r, 1,
+                                     /*add_one=*/false, /*neg_exp=*/true) ||
+                    !push_f32_ranges(hp + "linear_attn.dt_bias", dp + "ssm_dt.bias", 1, vh_rg, gm.h_v_r, 1, false,
+                                     false) ||
+                    !push_f32(hp + "linear_attn.norm.weight", dp + "ssm_norm.weight", g.ssm_state_size, 1,
+                              /*add_one=*/false, false) ||
+                    !push_f32_ranges(hp + "linear_attn.conv1d.weight", dp + "ssm_conv1d.weight", g.ssm_d_conv, qkv_rg,
+                                     g.ssm_d_conv, gm.local_qkv_channels, false, false) ||
+                    !push_bf16_ranges(hp + "linear_attn.in_proj_a.weight", dp + "ssm_alpha.weight", g.n_embd, vh_rg,
+                                      g.n_embd, gm.h_v_r) ||
+                    !push_bf16_ranges(hp + "linear_attn.in_proj_b.weight", dp + "ssm_beta.weight", g.n_embd, vh_rg,
+                                      g.n_embd, gm.h_v_r)) {
+                    return false;
+                }
+            } else if (!push_f32(hp + "linear_attn.A_log", dp + "ssm_a", g.ssm_v_heads, 1, /*add_one=*/false,
+                                 /*neg_exp=*/true) ||
+                       !push_f32(hp + "linear_attn.dt_bias", dp + "ssm_dt.bias", g.ssm_v_heads, 1, false, false) ||
+                       !push_f32(hp + "linear_attn.norm.weight", dp + "ssm_norm.weight", g.ssm_state_size, 1,
+                                 /*add_one=*/false, false) ||
+                       !push_f32(hp + "linear_attn.conv1d.weight", dp + "ssm_conv1d.weight", g.ssm_d_conv,
+                                 g.ssm_conv_channels, false, false) ||
+                       !push_bf16(hp + "linear_attn.in_proj_a.weight", dp + "ssm_alpha.weight", g.n_embd,
+                                  g.ssm_v_heads) ||
+                       !push_bf16(hp + "linear_attn.in_proj_b.weight", dp + "ssm_beta.weight", g.n_embd,
+                                  g.ssm_v_heads)) {
                 return false;
             }
         } else {
             if (!push_f32(hp + "self_attn.q_norm.weight", dp + "attn_q_norm.weight", g.head_dim, 1, true, false) ||
-                !push_f32(hp + "self_attn.k_norm.weight", dp + "attn_k_norm.weight", g.head_dim, 1, true, false) ||
-                !push_f32(hp + "self_attn.indexer.q_layernorm.weight", dp + "indexer.q_norm.weight", g.idx_key_dim, 1,
-                          true, false) ||
-                !push_f32(hp + "self_attn.indexer.k_layernorm.weight", dp + "indexer.k_norm.weight", g.idx_key_dim, 1,
-                          true, false)) {
+                !push_f32(hp + "self_attn.k_norm.weight", dp + "attn_k_norm.weight", g.head_dim, 1, true, false)) {
                 return false;
             }
-            // Split fused index_qk_proj [(idx_q_heads + 1) * idx_key_dim, n_embd] -> q_proj and k_proj.
-            const auto* e_iqk = find_req(hp + "self_attn.indexer.index_qk_proj.weight");
-            if (!e_iqk) return false;
-            std::vector<uint16_t> qk;
-            if (!read_plain_as_bf16(rd, *e_iqk, qk, err)) return false;
-            const int64_t q_rows = g.idx_q_heads * g.idx_key_dim;
-            const int64_t k_rows = g.idx_key_dim;
-            const size_t q_elems = static_cast<size_t>(q_rows * g.n_embd);
-            const size_t k_elems = static_cast<size_t>(k_rows * g.n_embd);
-            if (qk.size() != q_elems + k_elems) {
-                err = path + ": unexpected index_qk_proj size at layer " + std::to_string(l);
-                return false;
-            }
-            PlainUpload uq;
-            uq.dst_name = dp + "indexer.q_proj.weight";
-            uq.kind = WeightKind::Bf16InF32;
-            uq.ne0 = g.n_embd;
-            uq.ne1 = q_rows;
-            uq.elements = static_cast<int64_t>(q_elems);
-            uq.bytes.resize(q_elems * sizeof(uint16_t));
-            std::memcpy(uq.bytes.data(), qk.data(), uq.bytes.size());
-            plains.push_back(std::move(uq));
+            if (own_indexer) {
+                if (!push_f32(hp + "self_attn.indexer.q_layernorm.weight", dp + "indexer.q_norm.weight", g.idx_key_dim,
+                              1, true, false) ||
+                    !push_f32(hp + "self_attn.indexer.k_layernorm.weight", dp + "indexer.k_norm.weight", g.idx_key_dim,
+                              1, true, false)) {
+                    return false;
+                }
+                // Split fused index_qk_proj [(idx_q_heads + 1) * idx_key_dim, n_embd] -> q_proj and k_proj.
+                const auto* e_iqk = find_req(hp + "self_attn.indexer.index_qk_proj.weight");
+                if (!e_iqk) return false;
+                std::vector<uint16_t> qk;
+                if (!read_plain_as_bf16(rd, *e_iqk, qk, err)) return false;
+                const int64_t q_rows = g.idx_q_heads * g.idx_key_dim;
+                const int64_t k_rows = g.idx_key_dim;
+                const size_t q_elems = static_cast<size_t>(q_rows * g.n_embd);
+                const size_t k_elems = static_cast<size_t>(k_rows * g.n_embd);
+                if (qk.size() != q_elems + k_elems) {
+                    err = path + ": unexpected index_qk_proj size at layer " + std::to_string(l);
+                    return false;
+                }
+                PlainUpload uq;
+                uq.dst_name = dp + "indexer.q_proj.weight";
+                uq.kind = WeightKind::Bf16InF32;
+                uq.ne0 = g.n_embd;
+                uq.ne1 = q_rows;
+                uq.elements = static_cast<int64_t>(q_elems);
+                uq.bytes.resize(q_elems * sizeof(uint16_t));
+                std::memcpy(uq.bytes.data(), qk.data(), uq.bytes.size());
+                plains.push_back(std::move(uq));
 
-            PlainUpload uk;
-            uk.dst_name = dp + "indexer.k_proj.weight";
-            uk.kind = WeightKind::Bf16InF32;
-            uk.ne0 = g.n_embd;
-            uk.ne1 = k_rows;
-            uk.elements = static_cast<int64_t>(k_elems);
-            uk.bytes.resize(k_elems * sizeof(uint16_t));
-            std::memcpy(uk.bytes.data(), qk.data() + q_elems, uk.bytes.size());
-            plains.push_back(std::move(uk));
+                PlainUpload uk;
+                uk.dst_name = dp + "indexer.k_proj.weight";
+                uk.kind = WeightKind::Bf16InF32;
+                uk.ne0 = g.n_embd;
+                uk.ne1 = k_rows;
+                uk.elements = static_cast<int64_t>(k_elems);
+                uk.bytes.resize(k_elems * sizeof(uint16_t));
+                std::memcpy(uk.bytes.data(), qk.data() + q_elems, uk.bytes.size());
+                plains.push_back(std::move(uk));
+            }
         }
 
-        // Layer 1 PLE weights (when present in the model).
-        if (l == 1 && rd.find(hp + "ple.key_proj.weight") != nullptr) {
+        // Layer 1 PLE weights (when present in the model and owned by this stage).
+        if (owns_layer1 && l == 1 && rd.find(hp + "ple.key_proj.weight") != nullptr) {
             if (!push_bf16(hp + "ple.key_proj.weight", "blk.1.ple_key.weight", g.n_embd, g.hc_dim()) ||
                 !push_bf16(hp + "ple.value_proj.weight", "blk.1.ple_value.weight", g.n_embd, g.n_embd) ||
                 !push_f32(hp + "ple.norm_key.weight", "blk.1.ple_norm_key.weight", g.hc_dim(), 1, true, false) ||
@@ -836,8 +1375,11 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         }
         hc_dense_ = std::make_unique<NativeDense>();
         hc_dense_->set_hc_side(true);
+        NativeDense::set_layer_range(static_cast<int>(stage_lb), static_cast<int>(stage_le));
         std::string hcerr;
-        if (!hc_dense_->load_hc_q8_from_host(hc_rows, wt, hcerr)) {
+        const bool hc_ok = hc_dense_->load_hc_q8_from_host(hc_rows, wt, hcerr);
+        NativeDense::set_layer_range(-1, -1);
+        if (!hc_ok) {
             std::fprintf(stderr, "xestrata generate: XESTRATA_HC_Q8 skipped on MIX1: %s\n", hcerr.c_str());
             hc_dense_.reset();
         } else if (hc_dense_->hc_q8_chosen()) {
@@ -1042,6 +1584,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         std::vector<std::pair<uint64_t, uint64_t>> xform_dev_offs(n_xform_slots, {0u, 0u});
 
         for (size_t sidx = 0; sidx < n_xform_slots; ++sidx) {
+            const int64_t xl = static_cast<int64_t>(sidx / static_cast<size_t>(V2XformGroup::Count));
             const auto& rx = raw_xf[sidx];
             auto& xb = xform_groups_[sidx];
             if (rx.expected_fwht <= 0) {
@@ -1095,11 +1638,38 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             }
 
             xb.fwht_block = B;
-            xb.cols = K;
-            xb.host_smooth_inv.resize(static_cast<size_t>(K));
+            int eff_K = K;
+            int64_t xslice_c0 = 0;
+            if (tp_on) {
+                const auto v2grp = static_cast<V2XformGroup>(sidx % static_cast<size_t>(V2XformGroup::Count));
+                ShardRange sr{0, K};
+                bool sliced_x = false;
+                if (v2grp == V2XformGroup::GdnOut && tp_manifest_.has_gdn) {
+                    sr = tp_manifest_.gdn.ssm_out_i_slices[static_cast<size_t>(tp_rank_)];
+                    sliced_x = true;
+                } else if (v2grp == V2XformGroup::QsaOut && tp_manifest_.has_attn) {
+                    sr = tp_manifest_.attn.wo_i_slices[static_cast<size_t>(tp_rank_)];
+                    sliced_x = true;
+                } else if (v2grp == V2XformGroup::SharedDn && tp_manifest_.has_dense_ffn) {
+                    sr = tp_manifest_.ffn_slices[static_cast<size_t>(tp_rank_)];
+                    sliced_x = true;
+                }
+                if (sliced_x) {
+                    if (sr.begin < 0 || sr.len <= 0 || sr.begin > K - sr.len || (sr.begin % B) != 0 ||
+                        (sr.len % B) != 0 || (sr.begin % 8) != 0 || (sr.len % 8) != 0) {
+                        err = path + ": MIX2 TP xform slice unaligned to B=" + std::to_string(B);
+                        release_all();
+                        return false;
+                    }
+                    xslice_c0 = sr.begin;
+                    eff_K = static_cast<int>(sr.len);
+                }
+            }
+            xb.cols = eff_K;
+            xb.host_smooth_inv.resize(static_cast<size_t>(eff_K));
             const auto* s_bf16 = reinterpret_cast<const uint16_t*>(sptr);
-            for (int k = 0; k < K; ++k) {
-                const float sv = strata::kernels::f32_from_bf16(s_bf16[k]);
+            for (int k = 0; k < eff_K; ++k) {
+                const float sv = strata::kernels::f32_from_bf16(s_bf16[xslice_c0 + k]);
                 if (!std::isfinite(sv) || sv <= 0.0f) {
                     err = path + ": MIX2 xform smooth must be strictly positive and finite";
                     release_all();
@@ -1113,12 +1683,13 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                 }
                 xb.host_smooth_inv[static_cast<size_t>(k)] = inv_s;
             }
-            xb.host_sign.assign(gptr, gptr + (K / 8));
+            xb.host_sign.assign(gptr + (xslice_c0 / 8), gptr + ((xslice_c0 + eff_K) / 8));
 
             V2XformContentKey ckey;
-            ckey.K = K;
+            ckey.K = eff_K;
             ckey.B = B;
-            ckey.smooth_raw.assign(sptr, sptr + static_cast<size_t>(K) * sizeof(uint16_t));
+            ckey.smooth_raw.assign(sptr + static_cast<size_t>(xslice_c0) * sizeof(uint16_t),
+                                   sptr + static_cast<size_t>(xslice_c0 + eff_K) * sizeof(uint16_t));
             ckey.sign_raw = xb.host_sign;
             auto it = xform_id_intern.find(ckey);
             if (it == xform_id_intern.end()) {
@@ -1126,10 +1697,13 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             }
             xb.xform_id = it->second;
 
-            xform_dev_offs[sidx].first = xform_arena_total;
-            xform_arena_total += align_up(static_cast<uint64_t>(K) * sizeof(float));
-            xform_dev_offs[sidx].second = xform_arena_total;
-            xform_arena_total += align_up(static_cast<uint64_t>(K / 8));
+            // Allocate device xform storage only for layers owned by this stage.
+            if (xl >= stage_lb && xl < stage_le) {
+                xform_dev_offs[sidx].first = xform_arena_total;
+                xform_arena_total += align_up(static_cast<uint64_t>(eff_K) * sizeof(float));
+                xform_dev_offs[sidx].second = xform_arena_total;
+                xform_arena_total += align_up(static_cast<uint64_t>(eff_K / 8));
+            }
         }
 
         if (xform_arena_total > 0u) {
@@ -1141,8 +1715,9 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             std::vector<uint8_t> hbuf(static_cast<size_t>(xform_arena_total), 0u);
             auto* dbase = static_cast<const uint8_t*>(xform_arena_);
             for (size_t sidx = 0; sidx < n_xform_slots; ++sidx) {
+                const int64_t xl = static_cast<int64_t>(sidx / static_cast<size_t>(V2XformGroup::Count));
                 auto& xb = xform_groups_[sidx];
-                if (xb.fwht_block <= 0) continue;
+                if (xb.fwht_block <= 0 || xl < stage_lb || xl >= stage_le) continue;
                 const uint64_t o_inv = xform_dev_offs[sidx].first;
                 const uint64_t o_sgn = xform_dev_offs[sidx].second;
                 std::memcpy(hbuf.data() + o_inv, xb.host_smooth_inv.data(),
@@ -1168,7 +1743,9 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
 
     auto add_iqr = [&](const std::string& hf_name, const std::string& dst_name, bool is_head = false,
                        bool is_embed = false, int64_t xform_layer = -1,
-                       V2XformGroup xform_grp = V2XformGroup::None) -> bool {
+                       V2XformGroup xform_grp = V2XformGroup::None,
+                       const std::vector<ShardRange>& row_ranges = {},
+                       const std::vector<ShardRange>& col_ranges = {}) -> bool {
         const auto* e = find_req(hf_name);
         if (!e) return false;
         DenseUpload du;
@@ -1179,6 +1756,20 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         if (!iqr::extract_canonical_planes(rd, *e, du.form, du.rows, du.cols, du.planes, &perr)) {
             err = path + ": " + hf_name + ": " + perr;
             return false;
+        }
+        if (tp_on && (!row_ranges.empty() || !col_ranges.empty())) {
+            du.sliced_hold = std::make_unique<SlicedCanonicalHolder>();
+            iqr::CanonicalPlanes sp{};
+            int sr = 0, sc = 0;
+            std::string serr;
+            if (!slice_canonical_planes(du.form, du.rows, du.cols, du.planes, row_ranges, col_ranges, sr, sc, sp,
+                                        *du.sliced_hold, serr)) {
+                err = path + ": " + hf_name + ": " + serr;
+                return false;
+            }
+            du.rows = sr;
+            du.cols = sc;
+            du.planes = sp;
         }
         if (is_mix_v2_) {
             if (is_head || is_embed) {
@@ -1205,45 +1796,69 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         return true;
     };
 
-    if (!add_iqr(std::string(kHfPfx) + "embed_tokens.weight", "token_embd.weight", /*is_head=*/false,
-                 /*is_embed=*/true) ||
-        !add_iqr("lm_head.weight", "output.weight", /*is_head=*/true)) {
+    if (need_embed &&
+        !add_iqr(std::string(kHfPfx) + "embed_tokens.weight", "token_embd.weight", /*is_head=*/false,
+                 /*is_embed=*/true)) {
+        release_all();
+        return false;
+    }
+    if (own_head && !add_iqr("lm_head.weight", "output.weight", /*is_head=*/true)) {
         release_all();
         return false;
     }
 
-    for (int64_t l = 0; l < g.n_layers; ++l) {
+    for (int64_t l = stage_lb; l < stage_le; ++l) {
         const std::string hp = std::string(kHfPfx) + "layers." + std::to_string(l) + ".";
         const std::string dp = "blk." + std::to_string(l) + ".";
         const bool qsa = is_qsa_layer(g, l);
+        std::vector<ShardRange> sh_r, q_r, kv_r, wo_c, qkv_r, z_r, ssm_c;
+        if (tp_on) {
+            if (tp_manifest_.has_dense_ffn) sh_r = {tp_manifest_.ffn_slices[static_cast<size_t>(tp_rank_)]};
+            if (qsa && tp_manifest_.has_attn) {
+                const AttnTpMap& am = tp_manifest_.attn;
+                q_r = {{am.q_heads[static_cast<size_t>(tp_rank_)].begin * 2 * am.head_dim,
+                        am.q_heads[static_cast<size_t>(tp_rank_)].len * 2 * am.head_dim}};
+                kv_r = {{am.kv_heads[static_cast<size_t>(tp_rank_)].begin * am.head_dim,
+                         am.kv_heads[static_cast<size_t>(tp_rank_)].len * am.head_dim}};
+                wo_c = {am.wo_i_slices[static_cast<size_t>(tp_rank_)]};
+            } else if (!qsa && tp_manifest_.has_gdn) {
+                const GdnTpMap& gm = tp_manifest_.gdn;
+                const int64_t S = gm.S;
+                const int64_t k0 = tp_rank_ * gm.h_k_r;
+                const int64_t v0 = tp_rank_ * gm.h_v_r;
+                qkv_r = {{k0 * S, gm.h_k_r * S}, {(gm.h_k + k0) * S, gm.h_k_r * S}, {(2 * gm.h_k + v0) * S, gm.h_v_r * S}};
+                z_r = {{v0 * S, gm.h_v_r * S}};
+                ssm_c = {gm.ssm_out_i_slices[static_cast<size_t>(tp_rank_)]};
+            }
+        }
         if (!add_iqr(hp + "mlp.shared_expert.gate_proj.weight", dp + "ffn_gate_shexp.weight", false, false, l,
-                     V2XformGroup::MlpIn) ||
+                     V2XformGroup::MlpIn, sh_r, {}) ||
             !add_iqr(hp + "mlp.shared_expert.up_proj.weight", dp + "ffn_up_shexp.weight", false, false, l,
-                     V2XformGroup::MlpIn) ||
+                     V2XformGroup::MlpIn, sh_r, {}) ||
             !add_iqr(hp + "mlp.shared_expert.down_proj.weight", dp + "ffn_down_shexp.weight", false, false, l,
-                     V2XformGroup::SharedDn)) {
+                     V2XformGroup::SharedDn, {}, sh_r)) {
             release_all();
             return false;
         }
         if (!qsa) {
             if (!add_iqr(hp + "linear_attn.in_proj_qkv.weight", dp + "attn_qkv.weight", false, false, l,
-                         V2XformGroup::AttnIn) ||
+                         V2XformGroup::AttnIn, qkv_r, {}) ||
                 !add_iqr(hp + "linear_attn.in_proj_z.weight", dp + "attn_gate.weight", false, false, l,
-                         V2XformGroup::AttnIn) ||
+                         V2XformGroup::AttnIn, z_r, {}) ||
                 !add_iqr(hp + "linear_attn.out_proj.weight", dp + "ssm_out.weight", false, false, l,
-                         V2XformGroup::GdnOut)) {
+                         V2XformGroup::GdnOut, {}, ssm_c)) {
                 release_all();
                 return false;
             }
         } else {
             if (!add_iqr(hp + "self_attn.q_proj.weight", dp + "attn_q.weight", false, false, l,
-                         V2XformGroup::AttnIn) ||
+                         V2XformGroup::AttnIn, q_r, {}) ||
                 !add_iqr(hp + "self_attn.k_proj.weight", dp + "attn_k.weight", false, false, l,
-                         V2XformGroup::AttnIn) ||
+                         V2XformGroup::AttnIn, kv_r, {}) ||
                 !add_iqr(hp + "self_attn.v_proj.weight", dp + "attn_v.weight", false, false, l,
-                         V2XformGroup::AttnIn) ||
+                         V2XformGroup::AttnIn, kv_r, {}) ||
                 !add_iqr(hp + "self_attn.o_proj.weight", dp + "attn_output.weight", false, false, l,
-                         V2XformGroup::QsaOut)) {
+                         V2XformGroup::QsaOut, {}, wo_c)) {
                 release_all();
                 return false;
             }
@@ -1266,7 +1881,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         const uint64_t need = align_up(du.codes_bytes) + align_up(du.scale_bytes) +
                               (du.scale2_bytes ? align_up(du.scale2_bytes) : 0u) +
                               (du.aux_bytes ? align_up(du.aux_bytes) : 0u);
-        if (du.is_embed && embed_host_ == nullptr && need > 0u) {
+        if (du.is_embed && !stage.load_embed_on_device && embed_host_ == nullptr && need > 0u) {
             void* hptr = nullptr;
             void* dptr = nullptr;
             if (strata::gpu::alloc_host(&hptr, static_cast<size_t>(need)) &&
@@ -1485,10 +2100,42 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         }
     }
 
-    // Verify every single qwen4exp tensor name, shape, and engine form against layout.cpp.
-    if (!check_all(wt, g, err)) {
-        release_all();
-        return false;
+    // Verify tensor names, shapes, and engine forms against layout.cpp (full model or stage-local [lb, le)).
+    if (tp_on) {
+        if (tp_manifest_.has_attn) {
+            g.n_head = tp_manifest_.attn.q_heads[static_cast<size_t>(tp_rank_)].len;
+            g.n_head_kv = tp_manifest_.attn.kv_heads[static_cast<size_t>(tp_rank_)].len;
+        }
+        if (tp_manifest_.has_gdn) {
+            g.ssm_k_heads = tp_manifest_.gdn.h_k_r;
+            g.ssm_v_heads = tp_manifest_.gdn.h_v_r;
+            g.ssm_conv_channels = tp_manifest_.gdn.local_qkv_channels;
+            g.ssm_value_dim = tp_manifest_.gdn.h_v_r * tp_manifest_.gdn.S;
+        }
+        g_ = g;
+    } else if (full_model) {
+        if (!check_all(wt, g, err)) {
+            release_all();
+            return false;
+        }
+    } else {
+        for (int64_t l = stage_lb; l < stage_le; ++l) {
+            if (!check_layer(wt, g, l, err)) {
+                release_all();
+                return false;
+            }
+        }
+        if (need_embed && wt.find("token_embd.weight") == nullptr) {
+            err = path + ": missing stage token_embd.weight";
+            release_all();
+            return false;
+        }
+        if (own_head && (wt.find("output.weight") == nullptr || wt.find("output_hc_norm.weight") == nullptr ||
+                         wt.find("output_hc_down.weight") == nullptr || wt.find("output_hc_up.weight") == nullptr)) {
+            err = path + ": missing last-stage output / output_hc weights";
+            release_all();
+            return false;
+        }
     }
 
     // Pre-compile oneDNN group-scaled INT8 matmul kernels on background CPU threads (zero VRAM / GPU exec)
@@ -1537,6 +2184,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         bool gu_has_cf = false;
         bool dn_has_cf = false;
         size_t total_bytes = 0;
+        bool owned = true;
         bool on_gpu = false;
         size_t gpu_chunk = 0;
         uint64_t gu_off = 0;
@@ -1544,10 +2192,11 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     };
 
     const int64_t L = g.n_layers;
+    const int64_t L_own = stage_le - stage_lb;
     const int64_t E = g.n_expert;
-    std::vector<ExpertMeta> experts(static_cast<size_t>(L * E));
+    std::vector<ExpertMeta> experts(static_cast<size_t>(L_own * E));
 
-    for (int64_t l = 0; l < L; ++l) {
+    for (int64_t l = stage_lb; l < stage_le; ++l) {
         const auto* grp = rd.group_for_layer(static_cast<int32_t>(l));
         if (!grp || grp->n_expert != E || grp->n_slot != 2) {
             err = path + ": layer " + std::to_string(l) + " missing expected " + std::to_string(E) +
@@ -1556,7 +2205,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             return false;
         }
         for (int64_t e = 0; e < E; ++e) {
-            auto& em = experts[static_cast<size_t>(l * E + e)];
+            auto& em = experts[static_cast<size_t>((l - stage_lb) * E + e)];
             em.layer = static_cast<int32_t>(l);
             em.expert = static_cast<int32_t>(e);
             const auto& ge = rd.expert_entry(*grp, static_cast<int32_t>(e), 0);
@@ -1599,21 +2248,24 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             em.dn_has_cf = (df.scale == iqr::ScaleKind::RowF32 && em.dn_planes.col_factor != nullptr);
             em.gu_lay = iqr::make_expert_mat_layout(gf, gr, gc, em.gu_has_cf);
             em.dn_lay = iqr::make_expert_mat_layout(df, dr, dc, em.dn_has_cf);
-            em.total_bytes = align_up(em.gu_lay.total_bytes) + align_up(em.dn_lay.total_bytes);
+            em.owned = !(tp_on && tp_manifest_.has_moe && !tp_manifest_.moe.is_owned(l, e, tp_rank_));
+            em.total_bytes = em.owned ? (align_up(em.gu_lay.total_bytes) + align_up(em.dn_lay.total_bytes)) : 0u;
         }
     }
 
     // Build residency order: descending profile weight when a profile exists, else sequential (layer, expert).
     std::vector<size_t> order(experts.size());
     std::iota(order.begin(), order.end(), size_t{0});
+    std::vector<float> score(experts.size(), 1.0f);
     if (rd.profile_count() > 0 && rd.profile() != nullptr) {
-        std::vector<float> score(experts.size(), -1.0f);
+        score.assign(experts.size(), 0.0f);
         const auto* prof = rd.profile();
         for (size_t i = 0; i < rd.profile_count(); ++i) {
             const int32_t pl = prof[i].layer;
             const int32_t pe = prof[i].expert;
-            if (pl >= 0 && pl < L && pe >= 0 && pe < E) {
-                score[static_cast<size_t>(pl) * static_cast<size_t>(E) + static_cast<size_t>(pe)] = prof[i].share;
+            if (pl >= stage_lb && pl < stage_le && pe >= 0 && pe < E) {
+                score[static_cast<size_t>(pl - stage_lb) * static_cast<size_t>(E) + static_cast<size_t>(pe)] =
+                    prof[i].share;
             }
         }
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return score[a] > score[b]; });
@@ -1641,6 +2293,13 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         cpu_experts_ = 0;
         for (size_t idx : order) {
             auto& em = experts[idx];
+            if (!em.owned) {
+                em.on_gpu = false;
+                em.gpu_chunk = 0;
+                em.gu_off = 0;
+                em.dn_off = 0;
+                continue;
+            }
             const uint64_t need = static_cast<uint64_t>(em.total_bytes);
             if (gpu_total + need <= gpu_cap) {
                 if (moe_chunk_sizes.empty() ||
@@ -1669,11 +2328,11 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         // to the dedicated reusable GPU slab in a single bulk PCIe DMA overlapped with Attention / GPU MoE.
         cpu_off = 0;
         max_layer_cpu_bytes = 0;
-        for (int64_t l = 0; l < L; ++l) {
+        for (int64_t l = stage_lb; l < stage_le; ++l) {
             const uint64_t l0 = cpu_off;
             for (int64_t e = 0; e < E; ++e) {
-                auto& em = experts[static_cast<size_t>(l * E + e)];
-                if (em.on_gpu) continue;
+                auto& em = experts[static_cast<size_t>((l - stage_lb) * E + e)];
+                if (!em.owned || em.on_gpu) continue;
                 em.gu_off = cpu_off;
                 cpu_off += align_up(em.gu_lay.total_bytes);
                 em.dn_off = cpu_off;
@@ -1685,23 +2344,27 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         }
     };
 
-    // Iteratively reserve the exact maximum single-layer PCIe overflow slab size whenever any expert overflows to CPU
-    // so the dedicated GPU stream slab ALWAYS fits cleanly inside `vram_budget_bytes` (even on 4 GB GPUs) without
-    // starving prefill or falling back to slow CPU overflow compute.
-    uint64_t gpu_cap = moe_budget_total;
-    plan_placement(gpu_cap);
-    if (cpu_experts_ > 0 && max_layer_cpu_bytes > 0) {
-        for (int iter = 0; iter < 5; ++iter) {
-            const uint64_t slab_need = align_up(max_layer_cpu_bytes);
-            if (gpu_total + slab_need <= moe_budget_total) break;
-            if (slab_need >= moe_budget_total) {
-                plan_placement(0);
-                break;
+    // Deterministic slab reservation (v5 §3.1.1):
+    // 1. Check full-fit with slab = 0 first (no slab on all-resident stages).
+    // 2. Otherwise reserve fixed upper bound slab_est = max_l align256(sum_e c(l,e)) without iterative shrinking.
+    //    If slab_est alone does not fit, fall back to slab disabled (full CPU overflow prefill).
+    bool allow_slab = true;
+    if (all_experts_bytes <= moe_budget_total) {
+        plan_placement(moe_budget_total);
+    } else {
+        uint64_t slab_est = 0;
+        for (int64_t l = stage_lb; l < stage_le; ++l) {
+            uint64_t lsum = 0;
+            for (int64_t e = 0; e < E; ++e) {
+                lsum += static_cast<uint64_t>(experts[static_cast<size_t>((l - stage_lb) * E + e)].total_bytes);
             }
-            const uint64_t next_cap = moe_budget_total - slab_need;
-            if (next_cap == gpu_cap) break;
-            gpu_cap = next_cap;
-            plan_placement(gpu_cap);
+            slab_est = std::max(slab_est, align_up(lsum));
+        }
+        if (slab_est < moe_budget_total) {
+            plan_placement(moe_budget_total - slab_est);
+        } else {
+            allow_slab = false;
+            plan_placement(moe_budget_total);
         }
     }
 
@@ -1730,7 +2393,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
 
         // Pre-allocate the dedicated single-layer PCIe stream slab up front so pointer tables bind once at load time
         // (zero mid-prefill stream_sync) and prefill never degrades to CPU overflow fallback.
-        if (max_layer_cpu_bytes > 0) {
+        if (allow_slab && max_layer_cpu_bytes > 0) {
             const uint64_t slab_bytes = align_up(max_layer_cpu_bytes);
             if (strata::gpu::alloc_device(&d_stream_slab_, static_cast<size_t>(slab_bytes))) {
                 d_stream_slab_bytes_ = static_cast<size_t>(slab_bytes);
@@ -1758,6 +2421,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
     std::vector<size_t> cpu_list;
     std::vector<std::vector<size_t>> gpu_by_chunk(moe_chunk_sizes.size());
     for (size_t idx = 0; idx < experts.size(); ++idx) {
+        if (!experts[idx].owned) continue;
         if (experts[idx].on_gpu) gpu_by_chunk[experts[idx].gpu_chunk].push_back(idx);
         else cpu_list.push_back(idx);
     }
@@ -1898,14 +2562,42 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         }
     }
     decode_mapped_max_t_ = mapped_max_t;
-    const bool want_decode_mapped = (decode_mapped_max_t_ > 0);
+    bool want_decode_mapped = (decode_mapped_max_t_ > 0);
+
+    // Record immutable overflow shadow metadata so MixHelperGpu can attach/detach cleanly without reopening the file.
+    ++overflow_gen_;
+    overflow_meta_.clear();
+    overflow_meta_.reserve(cpu_list.size());
+    {
+        std::vector<int32_t> rank_of(experts.size(), 0);
+        for (size_t r = 0; r < order.size(); ++r) rank_of[order[r]] = static_cast<int32_t>(r);
+        for (size_t idx : order) {
+            const auto& em = experts[idx];
+            if (!em.owned || em.on_gpu) continue;
+            OverflowExpertMeta om;
+            om.layer = em.layer;
+            om.expert = em.expert;
+            om.gu_lay = em.gu_lay;
+            om.dn_lay = em.dn_lay;
+            om.gu_has_cf = em.gu_has_cf;
+            om.dn_has_cf = em.dn_has_cf;
+            om.gu_off = em.gu_off;
+            om.dn_off = em.dn_off;
+            om.total_bytes = static_cast<uint64_t>(em.total_bytes);
+            om.score = score[idx];
+            om.rank = rank_of[idx];
+            overflow_meta_.push_back(om);
+        }
+    }
 
     layers_.resize(static_cast<size_t>(L));
-    for (int64_t l = 0; l < L; ++l) {
+    for (int64_t l = stage_lb; l < stage_le; ++l) {
         auto& lay = layers_[static_cast<size_t>(l)];
         lay.is_gpu_res.assign(static_cast<size_t>(E), 0u);
+        lay.is_helper_res.assign(static_cast<size_t>(E), 0u);
         std::vector<int32_t> gpu_live(static_cast<size_t>(E), -1);
         lay.cpu_live_res_slot.assign(static_cast<size_t>(E), -1);
+        lay.decode_residual_live_slot.assign(static_cast<size_t>(E), -1);
 
         struct BucketBuild {
             iqr::ExpertMatLayout mat{};
@@ -1938,7 +2630,8 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
         };
 
         for (int64_t e = 0; e < E; ++e) {
-            const auto& em = experts[static_cast<size_t>(l * E + e)];
+            const auto& em = experts[static_cast<size_t>((l - stage_lb) * E + e)];
+            if (!em.owned) continue;
             if (em.on_gpu) {
                 const auto* moe_gpu_base = static_cast<const uint8_t*>(moe_vram_chunks_[em.gpu_chunk]);
                 lay.has_gpu = true;
@@ -1953,6 +2646,7 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
             } else {
                 lay.has_cpu = true;
                 lay.cpu_live_res_slot[static_cast<size_t>(e)] = static_cast<int32_t>(e);
+                lay.decode_residual_live_slot[static_cast<size_t>(e)] = static_cast<int32_t>(e);
                 record_mat(cpu_gu_map, em.gu_lay, em.gu_has_cf, moe_cpu_base + em.gu_off, e);
                 record_mat(cpu_dn_map, em.dn_lay, em.dn_has_cf, moe_cpu_base + em.dn_off, e);
                 if (want_decode_mapped) {
@@ -2043,17 +2737,21 @@ bool MixLoader::open_and_load(const std::string& path, WeightTable& wt, NativeHe
                 lay.decode_mapped_ready = true;
             } else {
                 err = saved_err;
-                for (auto& p : lay.mapped_ptrs) {
-                    if (p.codes) strata::gpu::free(p.codes);
-                    if (p.scale) strata::gpu::free(p.scale);
-                    if (p.scale2) strata::gpu::free(p.scale2);
-                    if (p.aux) strata::gpu::free(p.aux);
-                }
-                lay.mapped_ptrs.clear();
-                lay.mapped_gu.clear();
-                lay.mapped_dn.clear();
-                lay.decode_mapped_ready = false;
+                want_decode_mapped = false;
                 decode_mapped_max_t_ = 0;
+                for (int64_t pl = stage_lb; pl <= l; ++pl) {
+                    auto& play = layers_[static_cast<size_t>(pl)];
+                    for (auto& p : play.mapped_ptrs) {
+                        if (p.codes) strata::gpu::free(p.codes);
+                        if (p.scale) strata::gpu::free(p.scale);
+                        if (p.scale2) strata::gpu::free(p.scale2);
+                        if (p.aux) strata::gpu::free(p.aux);
+                    }
+                    play.mapped_ptrs.clear();
+                    play.mapped_gu.clear();
+                    play.mapped_dn.clear();
+                    play.decode_mapped_ready = false;
+                }
             }
         }
 
@@ -2245,6 +2943,714 @@ bool MixLoader::ensure_cpu_out_dev(size_t elems, std::string& err) {
     return true;
 }
 
+bool MixLoader::ensure_helper_out_dev(size_t elems, std::string& err) {
+    if (d_helper_out_elems_ >= elems) return true;
+    if (d_helper_out_) {
+        strata::gpu::device_sync();
+        strata::gpu::free(d_helper_out_);
+        d_helper_out_ = nullptr;
+        d_helper_out_elems_ = 0;
+    }
+    if (!strata::gpu::alloc_device(reinterpret_cast<void**>(&d_helper_out_), elems * sizeof(float))) {
+        err = std::string("mix loader: helper MoE merge buffer alloc failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    d_helper_out_elems_ = elems;
+    return true;
+}
+
+bool MixLoader::open_helper(int helper_dev, uint64_t vram_cap_bytes, std::string& err, bool fit, int max_t, int top_k,
+                            bool balance_mass, double bw0, double bwh, double cpu_bw, double submit_ms,
+                            double rt_ms) {
+    if (!loaded_) {
+        err = "mix loader: cannot open helper before model is loaded";
+        return false;
+    }
+    if (helper_active_) {
+        err = "mix loader: helper is already active";
+        return false;
+    }
+    const int primary_dev = strata::core::current_device();
+    if (helper_dev < 0 || helper_dev == primary_dev) {
+        err = "mix loader: invalid helper device ordinal";
+        return false;
+    }
+    if (max_t <= 0 || max_t > strata::kernels::kWindowMaxT || top_k <= 0) {
+        err = "mix loader: invalid helper window shape";
+        return false;
+    }
+    const OverflowShadowSpan shadow = overflow_shadow_span();
+    if (overflow_meta_.empty() || !shadow.valid()) {
+        helper_.dev = helper_dev;
+        helper_.n_experts = 0;
+        helper_.vram_bytes = 0;
+        helper_.fixed_bytes = 0;
+        return true;
+    }
+
+    namespace iqr = strata::kernels::iqr;
+    const int64_t L = g_.n_layers;
+    const int64_t E = g_.n_expert;
+    const int64_t N = g_.n_embd;
+    const auto xform_slot = [](int64_t layer, V2XformGroup g) noexcept -> size_t {
+        return static_cast<size_t>(layer) * static_cast<size_t>(V2XformGroup::Count) + static_cast<size_t>(g);
+    };
+
+    // Determine whether overflow carries positive profile scores; if all 0, fall back to equal mass (v5 §3.2.1).
+    bool any_pos_score = false;
+    for (const auto& om : overflow_meta_) {
+        if (om.score > 0.0f) {
+            any_pos_score = true;
+            break;
+        }
+    }
+
+    // Upper-bound fixed helper allocations: MIX2 xform arena, MoE scratch, FP32 wire buffers, per-layer Mode-3
+    // pointer tables + live_res_slot.
+    std::vector<uint8_t> ovf_layer_has(static_cast<size_t>(L), 0u);
+    std::vector<std::set<FormKey>> ovf_gu_forms(static_cast<size_t>(L));
+    std::vector<std::set<FormKey>> ovf_dn_forms(static_cast<size_t>(L));
+    for (const auto& om : overflow_meta_) {
+        if (om.layer < 0 || om.layer >= L) continue;
+        ovf_layer_has[static_cast<size_t>(om.layer)] = 1u;
+        ovf_gu_forms[static_cast<size_t>(om.layer)].insert(make_form_key(om.gu_lay.form, om.gu_has_cf));
+        ovf_dn_forms[static_cast<size_t>(om.layer)].insert(make_form_key(om.dn_lay.form, om.dn_has_cf));
+    }
+
+    uint64_t xform_need = 0;
+    if (is_mix_v2_ && !xform_groups_.empty()) {
+        for (int64_t l = stage_lb_; l < stage_le_; ++l) {
+            if (!ovf_layer_has[static_cast<size_t>(l)]) continue;
+            for (V2XformGroup grp : {V2XformGroup::MlpIn, V2XformGroup::MoeDn}) {
+                const size_t si = xform_slot(l, grp);
+                if (si >= xform_groups_.size()) continue;
+                const auto& xf = xform_groups_[si];
+                if (xf.fwht_block <= 0) continue;
+                if (!xf.host_smooth_inv.empty()) xform_need += align_up(xf.host_smooth_inv.size() * sizeof(float));
+                if (!xf.host_sign.empty()) xform_need += align_up(xf.host_sign.size());
+            }
+        }
+    }
+    const size_t scratch_need = iqr::moe_ffn_scratch_bytes(
+        max_t, top_k, static_cast<int>(E), static_cast<int>(N), static_cast<int>(g_.n_ff), /*has_gate=*/true,
+        /*bf16_io=*/false, iqr::ActScaleMode::Group128);
+    const size_t x_bytes = static_cast<size_t>(max_t) * static_cast<size_t>(N) * sizeof(float);
+    const size_t ids_bytes = static_cast<size_t>(max_t) * static_cast<size_t>(top_k) * sizeof(int32_t);
+    const size_t w_bytes = static_cast<size_t>(max_t) * static_cast<size_t>(top_k) * sizeof(float);
+    const uint64_t wire_dev_bytes =
+        align_up(x_bytes) + align_up(ids_bytes) + align_up(w_bytes) + align_up(x_bytes);
+    uint64_t ptr_tbl_upper = 0;
+    const uint64_t one_ptr_tbl = align_up(static_cast<uint64_t>(E) * sizeof(uint64_t));
+    for (int64_t l = stage_lb_; l < stage_le_; ++l) {
+        if (!ovf_layer_has[static_cast<size_t>(l)]) continue;
+        const uint64_t nb = static_cast<uint64_t>(ovf_gu_forms[static_cast<size_t>(l)].size() +
+                                                  ovf_dn_forms[static_cast<size_t>(l)].size());
+        ptr_tbl_upper += nb * 4u * one_ptr_tbl + align_up(static_cast<uint64_t>(E) * sizeof(int32_t));
+    }
+    const uint64_t fixed_need = xform_need + align_up(scratch_need) + wire_dev_bytes + ptr_tbl_upper;
+
+    auto cleanup_tmp = [&](MixHelperState& st) noexcept {
+        strata::core::OnDevice od_c(helper_dev);
+        if (st.stream) (void) strata::gpu::stream_sync(st.stream);
+        if (st.copy_stream && st.copy_stream != st.stream) (void) strata::gpu::stream_sync(st.copy_stream);
+        std::vector<const void*> ptrs;
+        auto push_ptr = [&](const void* p) {
+            if (p) ptrs.push_back(p);
+        };
+        push_ptr(st.xform_arena);
+        for (void* p : st.vram_chunks) push_ptr(p);
+        for (auto& hl : st.layers) {
+            for (auto& dt : hl.ptrs) {
+                push_ptr(dt.codes);
+                push_ptr(dt.scale);
+                push_ptr(dt.scale2);
+                push_ptr(dt.aux);
+            }
+            push_ptr(hl.live_res_slot);
+        }
+        push_ptr(st.scratch);
+        push_ptr(st.d_x);
+        push_ptr(st.d_ids);
+        push_ptr(st.d_w);
+        push_ptr(st.d_out);
+        push_ptr(st.h_x);
+        push_ptr(st.h_ids);
+        push_ptr(st.h_w);
+        push_ptr(st.h_out);
+        if (!ptrs.empty()) {
+            strata::gpu::free_batch_synced(helper_dev, ptrs.data(), ptrs.size());
+            strata::gpu::settle_vram_fast(helper_dev);
+        }
+        if (st.copy_stream && st.copy_stream != st.stream) strata::gpu::stream_destroy(st.copy_stream);
+        if (st.stream) strata::gpu::stream_destroy(st.stream);
+        st = MixHelperState{};
+    };
+
+    // Up to 2 attempts: cold OOM drains/frees unpublished trial allocations, re-queries live free, and retries once
+    // (v5 §3.1.1).
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        strata::core::OnDevice od(helper_dev);
+        size_t free_raw = 0, total_raw = 0;
+        if (!strata::gpu::mem_info(&free_raw, &total_raw)) {
+            err = std::string("mix loader: helper mem_info failed: ") + strata::gpu::last_error();
+            return false;
+        }
+        uint64_t fb = static_cast<uint64_t>(free_raw);
+        uint64_t tb = static_cast<uint64_t>(total_raw);
+        strata::core::apply_vram_limit(fb, tb);
+        const uint64_t dev_max_alloc = strata::core::max_alloc_bytes();
+        const uint64_t usable = (vram_cap_bytes > 0) ? std::min<uint64_t>(fb, vram_cap_bytes) : fb;
+        const uint64_t caph =
+            (usable > kHelperMarginBytes + fixed_need) ? (usable - kHelperMarginBytes - fixed_need) : 0ull;
+        if (caph == 0) {
+            helper_.dev = helper_dev;
+            helper_.fixed_bytes = fixed_need;
+            if (fit) return true;
+            err = "mix loader: insufficient VRAM on helper device after 512 MiB margin and scratch";
+            return false;
+        }
+
+        // Select helper subset via the shared versioned placement table (v5 §3.1.1).
+        PlacementInputs pi;
+        pi.generation = helper_gen_ + 1u;
+        pi.is_mix = false;  // Primary already reserves MIX prefill slab; this is the overflow complement problem.
+        pi.n_layers = L;
+        pi.n_expert = E;
+        pi.cap0_alone = 0;
+        pi.cap0_helper = 0;
+        pi.caph = caph;
+        pi.max_alloch = dev_max_alloc;
+        pi.balance_mass = balance_mass;
+        pi.elastic_borrower = false;
+        pi.force_helper = true;
+        pi.bw0 = (bw0 > 0.0) ? bw0 : 400.0e6;
+        pi.bwh = (bwh > 0.0) ? bwh : 400.0e6;
+        pi.cpu_bw = (cpu_bw > 0.0) ? cpu_bw : 40.0e6;
+        pi.submit_ms = (submit_ms >= 0.0) ? submit_ms : 0.0;
+        pi.rt_ms = (rt_ms >= 0.0) ? rt_ms : 0.0;
+        pi.candidates.reserve(overflow_meta_.size());
+        for (const auto& om : overflow_meta_) {
+            PlacementCandidate pc;
+            pc.layer = om.layer;
+            pc.expert = om.expert;
+            pc.aligned_bytes = om.total_bytes;
+            pc.mass = any_pos_score ? static_cast<double>(std::max(0.0f, om.score)) : 1.0;
+            pc.rank = om.rank;
+            pi.candidates.push_back(pc);
+        }
+
+        const ExpertPlacementTable pt = plan_expert_placement(pi);
+        if (!pt.valid || !pt.eligible || pt.helper_held <= 0) {
+            helper_.dev = helper_dev;
+            helper_.fixed_bytes = fixed_need;
+            if (fit) return true;
+            err = std::string("mix loader: helper placement ineligible: ") + pt.reject_reason;
+            return false;
+        }
+
+        // Collect selected overflow indices and chunk by dev_max_alloc.
+        struct SelEntry {
+            size_t om_idx = 0;
+            size_t chunk_idx = 0;
+            uint64_t gu_dst_off = 0;
+            uint64_t dn_dst_off = 0;
+        };
+        std::vector<SelEntry> selected;
+        selected.reserve(static_cast<size_t>(pt.helper_held));
+        std::vector<uint64_t> chunk_sizes;
+        uint64_t cur_chunk_off = 0;
+        for (size_t i = 0; i < pt.items.size(); ++i) {
+            if (pt.items[i].owner != ExpertOwner::Helper) continue;
+            const auto& om = overflow_meta_[i];
+            const uint64_t gu_sz = align_up(om.gu_lay.total_bytes);
+            const uint64_t dn_sz = align_up(om.dn_lay.total_bytes);
+            const uint64_t need = gu_sz + dn_sz;
+            if (dev_max_alloc > 0 && need > dev_max_alloc) continue;
+            if (chunk_sizes.empty() || (dev_max_alloc > 0 && cur_chunk_off + need > dev_max_alloc)) {
+                chunk_sizes.push_back(0);
+                cur_chunk_off = 0;
+            }
+            SelEntry se;
+            se.om_idx = i;
+            se.chunk_idx = chunk_sizes.size() - 1u;
+            se.gu_dst_off = cur_chunk_off;
+            cur_chunk_off += gu_sz;
+            se.dn_dst_off = cur_chunk_off;
+            cur_chunk_off += dn_sz;
+            chunk_sizes.back() = cur_chunk_off;
+            selected.push_back(se);
+        }
+        if (selected.empty()) {
+            helper_.dev = helper_dev;
+            helper_.fixed_bytes = fixed_need;
+            if (fit) return true;
+            err = "mix loader: no overflow experts fit helper max_alloc_bytes";
+            return false;
+        }
+
+        MixHelperState tmp;
+        tmp.dev = helper_dev;
+        tmp.max_t = max_t;
+        tmp.max_k = top_k;
+        tmp.stream = strata::gpu::stream_create();
+        tmp.copy_stream = strata::gpu::stream_create_copy();
+        if (!tmp.stream || !tmp.copy_stream) {
+            err = std::string("mix loader: helper stream creation failed: ") + strata::gpu::last_error();
+            cleanup_tmp(tmp);
+            return false;
+        }
+
+        bool oom_retry = false;
+        uint64_t actual_fixed = 0;
+        uint64_t actual_weights = 0;
+
+        // 1) Duplicate MIX2 xform tables onto helper VRAM (never copying primary device pointers).
+        if (is_mix_v2_ && xform_need > 0) {
+            tmp.xform_smooth_inv.assign(xform_groups_.size(), nullptr);
+            tmp.xform_sign.assign(xform_groups_.size(), nullptr);
+            if (!strata::gpu::alloc_device(&tmp.xform_arena, static_cast<size_t>(xform_need))) {
+                oom_retry = true;
+            } else {
+                tmp.xform_bytes = xform_need;
+                actual_fixed += xform_need;
+                auto* dst_base = static_cast<uint8_t*>(tmp.xform_arena);
+                uint64_t xoff = 0;
+                bool xok = true;
+                for (int64_t l = stage_lb_; l < stage_le_ && xok; ++l) {
+                    if (!ovf_layer_has[static_cast<size_t>(l)]) continue;
+                    for (V2XformGroup grp : {V2XformGroup::MlpIn, V2XformGroup::MoeDn}) {
+                        const size_t si = xform_slot(l, grp);
+                        if (si >= xform_groups_.size()) continue;
+                        const auto& xf = xform_groups_[si];
+                        if (xf.fwht_block <= 0) continue;
+                        if (!xf.host_smooth_inv.empty()) {
+                            const size_t sb = xf.host_smooth_inv.size() * sizeof(float);
+                            if (!strata::gpu::copy(dst_base + xoff, xf.host_smooth_inv.data(), sb)) {
+                                xok = false;
+                                break;
+                            }
+                            tmp.xform_smooth_inv[si] = reinterpret_cast<const float*>(dst_base + xoff);
+                            xoff += align_up(sb);
+                        }
+                        if (!xf.host_sign.empty()) {
+                            const size_t sb = xf.host_sign.size();
+                            if (!strata::gpu::copy(dst_base + xoff, xf.host_sign.data(), sb)) {
+                                xok = false;
+                                break;
+                            }
+                            tmp.xform_sign[si] = dst_base + xoff;
+                            xoff += align_up(sb);
+                        }
+                    }
+                }
+                if (!xok) {
+                    err = std::string("mix loader: helper xform upload failed: ") + strata::gpu::last_error();
+                    cleanup_tmp(tmp);
+                    return false;
+                }
+            }
+        }
+
+        // 2) Allocate helper VRAM chunks and upload selected overflow experts from the immutable shadow span.
+        if (!oom_retry) {
+            tmp.vram_chunks.resize(chunk_sizes.size(), nullptr);
+            for (size_t ci = 0; ci < chunk_sizes.size(); ++ci) {
+                if (chunk_sizes[ci] == 0) continue;
+                if (!strata::gpu::alloc_device(&tmp.vram_chunks[ci], static_cast<size_t>(chunk_sizes[ci]))) {
+                    oom_retry = true;
+                    break;
+                }
+                actual_weights += chunk_sizes[ci];
+            }
+        }
+
+        if (!oom_retry) {
+            constexpr uint64_t kStageMax = 64ull << 20;
+            void* stage_pin = nullptr;
+            std::vector<uint8_t> stage_vec;
+            uint8_t* stage_buf = nullptr;
+            size_t stage_cap = 0;
+            uint64_t max_chunk_sz = 0;
+            for (uint64_t cs : chunk_sizes) max_chunk_sz = std::max(max_chunk_sz, cs);
+            const size_t want_stage = static_cast<size_t>(std::min<uint64_t>(max_chunk_sz, kStageMax));
+            if (want_stage > 0) {
+                if (strata::gpu::alloc_host(&stage_pin, want_stage)) {
+                    stage_buf = static_cast<uint8_t*>(stage_pin);
+                    stage_cap = want_stage;
+                } else {
+                    stage_vec.resize(want_stage);
+                    stage_buf = stage_vec.data();
+                    stage_cap = want_stage;
+                }
+            }
+
+            bool copy_ok = true;
+            for (size_t ci = 0; ci < chunk_sizes.size() && copy_ok; ++ci) {
+                auto* dst_chunk = static_cast<uint8_t*>(tmp.vram_chunks[ci]);
+                uint64_t stripe_start = 0;
+                uint64_t stripe_len = 0;
+                auto flush_stripe = [&]() -> bool {
+                    if (stripe_len == 0) return true;
+                    const bool ok =
+                        strata::gpu::copy_async(dst_chunk + stripe_start, stage_buf, static_cast<size_t>(stripe_len),
+                                                tmp.copy_stream) &&
+                        strata::gpu::stream_sync(tmp.copy_stream);
+                    stripe_len = 0;
+                    return ok;
+                };
+                for (const auto& se : selected) {
+                    if (se.chunk_idx != ci) continue;
+                    const auto& om = overflow_meta_[se.om_idx];
+                    if (overflow_gen_ != shadow.gen || om.gu_off + om.gu_lay.total_bytes > shadow.bytes ||
+                        om.dn_off + om.dn_lay.total_bytes > shadow.bytes) {
+                        err = "mix loader: overflow shadow span invalidated during helper upload";
+                        copy_ok = false;
+                        break;
+                    }
+                    const uint64_t gu_sz = align_up(om.gu_lay.total_bytes);
+                    const uint64_t dn_sz = align_up(om.dn_lay.total_bytes);
+                    const uint64_t need = gu_sz + dn_sz;
+                    if (need > stage_cap) {
+                        if (!flush_stripe()) {
+                            err = std::string("mix loader: helper stripe upload failed: ") + strata::gpu::last_error();
+                            copy_ok = false;
+                            break;
+                        }
+                        if (!strata::gpu::copy(dst_chunk + se.gu_dst_off, shadow.ptr + om.gu_off,
+                                               static_cast<size_t>(om.gu_lay.total_bytes)) ||
+                            !strata::gpu::copy(dst_chunk + se.dn_dst_off, shadow.ptr + om.dn_off,
+                                               static_cast<size_t>(om.dn_lay.total_bytes))) {
+                            err = std::string("mix loader: helper direct upload failed: ") + strata::gpu::last_error();
+                            copy_ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (stripe_len > 0 && (se.gu_dst_off != stripe_start + stripe_len || stripe_len + need > stage_cap)) {
+                        if (!flush_stripe()) {
+                            err = std::string("mix loader: helper stripe upload failed: ") + strata::gpu::last_error();
+                            copy_ok = false;
+                            break;
+                        }
+                    }
+                    if (stripe_len == 0) stripe_start = se.gu_dst_off;
+                    std::memcpy(stage_buf + stripe_len, shadow.ptr + om.gu_off,
+                                static_cast<size_t>(om.gu_lay.total_bytes));
+                    if (gu_sz > om.gu_lay.total_bytes) {
+                        std::memset(stage_buf + stripe_len + om.gu_lay.total_bytes, 0,
+                                    static_cast<size_t>(gu_sz - om.gu_lay.total_bytes));
+                    }
+                    stripe_len += gu_sz;
+                    std::memcpy(stage_buf + stripe_len, shadow.ptr + om.dn_off,
+                                static_cast<size_t>(om.dn_lay.total_bytes));
+                    if (dn_sz > om.dn_lay.total_bytes) {
+                        std::memset(stage_buf + stripe_len + om.dn_lay.total_bytes, 0,
+                                    static_cast<size_t>(dn_sz - om.dn_lay.total_bytes));
+                    }
+                    stripe_len += dn_sz;
+                }
+                if (copy_ok && !flush_stripe()) {
+                    err = std::string("mix loader: helper stripe upload failed: ") + strata::gpu::last_error();
+                    copy_ok = false;
+                }
+            }
+            if (stage_pin) strata::gpu::free(stage_pin);
+            if (!copy_ok) {
+                cleanup_tmp(tmp);
+                return false;
+            }
+        }
+
+        // 3) Build per-layer Mode-3 pointer tables strictly for helper-owned experts (v5 §3.2.1):
+        //    non-helper experts (both Primary and CPU residual) MUST have 0 in codes/scale/scale2/aux, and empty
+        //    buckets are omitted.
+        if (!oom_retry) {
+            tmp.layers.resize(static_cast<size_t>(L));
+            struct HelperBucketBuild {
+                iqr::ExpertMatLayout mat{};
+                HostPtrTable host{};
+                int n_experts = 0;
+            };
+            std::vector<std::map<FormKey, HelperBucketBuild>> gu_maps(static_cast<size_t>(L));
+            std::vector<std::map<FormKey, HelperBucketBuild>> dn_maps(static_cast<size_t>(L));
+            std::vector<std::vector<int32_t>> h_live(static_cast<size_t>(L));
+
+            auto record_hmat = [&](std::map<FormKey, HelperBucketBuild>& bmap, const iqr::ExpertMatLayout& mlay,
+                                   bool has_cf, const uint8_t* base_addr, int64_t e) {
+                const FormKey fk = make_form_key(mlay.form, has_cf);
+                auto it = bmap.find(fk);
+                if (it == bmap.end()) {
+                    HelperBucketBuild bb;
+                    bb.mat = mlay;
+                    bb.host.codes.assign(static_cast<size_t>(E), 0u);
+                    bb.host.scale.assign(static_cast<size_t>(E), 0u);
+                    if (mlay.has_scale2) bb.host.scale2.assign(static_cast<size_t>(E), 0u);
+                    if (mlay.has_aux) bb.host.aux.assign(static_cast<size_t>(E), 0u);
+                    it = bmap.emplace(fk, std::move(bb)).first;
+                }
+                const auto base_u64 = reinterpret_cast<uintptr_t>(base_addr);
+                it->second.host.codes[static_cast<size_t>(e)] = static_cast<uint64_t>(base_u64 + mlay.codes_off);
+                it->second.host.scale[static_cast<size_t>(e)] = static_cast<uint64_t>(base_u64 + mlay.scale_off);
+                if (mlay.has_scale2)
+                    it->second.host.scale2[static_cast<size_t>(e)] = static_cast<uint64_t>(base_u64 + mlay.scale2_off);
+                if (mlay.has_aux)
+                    it->second.host.aux[static_cast<size_t>(e)] = static_cast<uint64_t>(base_u64 + mlay.aux_off);
+                ++it->second.n_experts;
+            };
+
+            for (const auto& se : selected) {
+                const auto& om = overflow_meta_[se.om_idx];
+                const auto* chunk_base = static_cast<const uint8_t*>(tmp.vram_chunks[se.chunk_idx]);
+                const size_t l = static_cast<size_t>(om.layer);
+                if (h_live[l].empty()) h_live[l].assign(static_cast<size_t>(E), -1);
+                h_live[l][static_cast<size_t>(om.expert)] = om.expert;
+                record_hmat(gu_maps[l], om.gu_lay, om.gu_has_cf, chunk_base + se.gu_dst_off, om.expert);
+                record_hmat(dn_maps[l], om.dn_lay, om.dn_has_cf, chunk_base + se.dn_dst_off, om.expert);
+            }
+
+            const size_t ptr_bytes = static_cast<size_t>(E) * sizeof(uint64_t);
+            const size_t live_bytes = static_cast<size_t>(E) * sizeof(int32_t);
+            auto upload_hbucket = [&](std::map<FormKey, HelperBucketBuild>& bmap, HelperLayerMoe& hl,
+                                      std::vector<iqr::MoeExpertWeights>& dst_b, const float* xf_s,
+                                      const uint8_t* xf_sg) -> bool {
+                for (auto& [fk, bb] : bmap) {
+                    (void) fk;
+                    if (bb.n_experts <= 0) continue;
+                    DevicePtrTable dt{};
+                    if (!strata::gpu::alloc_device(reinterpret_cast<void**>(&dt.codes), ptr_bytes) ||
+                        !strata::gpu::alloc_device(reinterpret_cast<void**>(&dt.scale), ptr_bytes)) {
+                        if (dt.codes) strata::gpu::free(dt.codes);
+                        if (dt.scale) strata::gpu::free(dt.scale);
+                        return false;
+                    }
+                    actual_fixed += 2u * ptr_bytes;
+                    if (!bb.host.scale2.empty()) {
+                        if (!strata::gpu::alloc_device(reinterpret_cast<void**>(&dt.scale2), ptr_bytes)) {
+                            strata::gpu::free(dt.codes);
+                            strata::gpu::free(dt.scale);
+                            return false;
+                        }
+                        actual_fixed += ptr_bytes;
+                    }
+                    if (!bb.host.aux.empty()) {
+                        if (!strata::gpu::alloc_device(reinterpret_cast<void**>(&dt.aux), ptr_bytes)) {
+                            strata::gpu::free(dt.codes);
+                            strata::gpu::free(dt.scale);
+                            if (dt.scale2) strata::gpu::free(dt.scale2);
+                            return false;
+                        }
+                        actual_fixed += ptr_bytes;
+                    }
+                    if (!strata::gpu::copy(dt.codes, bb.host.codes.data(), ptr_bytes) ||
+                        !strata::gpu::copy(dt.scale, bb.host.scale.data(), ptr_bytes) ||
+                        (dt.scale2 && !strata::gpu::copy(dt.scale2, bb.host.scale2.data(), ptr_bytes)) ||
+                        (dt.aux && !strata::gpu::copy(dt.aux, bb.host.aux.data(), ptr_bytes))) {
+                        strata::gpu::free(dt.codes);
+                        strata::gpu::free(dt.scale);
+                        if (dt.scale2) strata::gpu::free(dt.scale2);
+                        if (dt.aux) strata::gpu::free(dt.aux);
+                        return false;
+                    }
+                    hl.ptrs.push_back(dt);
+                    iqr::MoeExpertWeights mw;
+                    mw.mat = bb.mat;
+                    mw.n_expert = static_cast<int>(E);
+                    mw.n_active = bb.n_experts;
+                    mw.codes_ptrs = dt.codes;
+                    mw.scale_ptrs = dt.scale;
+                    mw.scale2_ptrs = dt.scale2;
+                    mw.aux_ptrs = dt.aux;
+                    mw.xform_smooth_inv = xf_s;
+                    mw.xform_sign = xf_sg;
+                    dst_b.push_back(mw);
+                }
+                return true;
+            };
+
+            for (int64_t l = stage_lb_; l < stage_le_; ++l) {
+                const size_t lu = static_cast<size_t>(l);
+                if (h_live[lu].empty()) continue;
+                auto& hl = tmp.layers[lu];
+                const float* gu_xs = nullptr;
+                const uint8_t* gu_sg = nullptr;
+                const float* dn_xs = nullptr;
+                const uint8_t* dn_sg = nullptr;
+                if (is_mix_v2_ && !tmp.xform_smooth_inv.empty()) {
+                    const size_t s_gu = xform_slot(l, V2XformGroup::MlpIn);
+                    const size_t s_dn = xform_slot(l, V2XformGroup::MoeDn);
+                    if (s_gu < tmp.xform_smooth_inv.size()) {
+                        gu_xs = tmp.xform_smooth_inv[s_gu];
+                        gu_sg = tmp.xform_sign[s_gu];
+                    }
+                    if (s_dn < tmp.xform_smooth_inv.size()) {
+                        dn_xs = tmp.xform_smooth_inv[s_dn];
+                        dn_sg = tmp.xform_sign[s_dn];
+                    }
+                }
+                if (!upload_hbucket(gu_maps[lu], hl, hl.gu, gu_xs, gu_sg) ||
+                    !upload_hbucket(dn_maps[lu], hl, hl.dn, dn_xs, dn_sg) ||
+                    !strata::gpu::alloc_device(reinterpret_cast<void**>(&hl.live_res_slot), live_bytes) ||
+                    !strata::gpu::copy(hl.live_res_slot, h_live[lu].data(), live_bytes)) {
+                    oom_retry = true;
+                    break;
+                }
+                actual_fixed += live_bytes;
+                hl.has_experts = !hl.gu.empty() && !hl.dn.empty();
+            }
+        }
+
+        // 4) Allocate helper scratch + FP32 wire device and pinned host buffers.
+        if (!oom_retry) {
+            if (!strata::gpu::alloc_device(&tmp.scratch, scratch_need) ||
+                !strata::gpu::alloc_device(reinterpret_cast<void**>(&tmp.d_x), x_bytes) ||
+                !strata::gpu::alloc_device(reinterpret_cast<void**>(&tmp.d_ids), ids_bytes) ||
+                !strata::gpu::alloc_device(reinterpret_cast<void**>(&tmp.d_w), w_bytes) ||
+                !strata::gpu::alloc_device(reinterpret_cast<void**>(&tmp.d_out), x_bytes) ||
+                !strata::gpu::alloc_host(reinterpret_cast<void**>(&tmp.h_x), x_bytes) ||
+                !strata::gpu::alloc_host(reinterpret_cast<void**>(&tmp.h_ids), ids_bytes) ||
+                !strata::gpu::alloc_host(reinterpret_cast<void**>(&tmp.h_w), w_bytes) ||
+                !strata::gpu::alloc_host(reinterpret_cast<void**>(&tmp.h_out), x_bytes)) {
+                oom_retry = true;
+            } else {
+                tmp.scratch_bytes = scratch_need;
+                actual_fixed += scratch_need + x_bytes + ids_bytes + w_bytes + x_bytes;
+            }
+        }
+
+        if (oom_retry) {
+            cleanup_tmp(tmp);
+            if (attempt == 0) continue;
+            helper_.dev = helper_dev;
+            helper_.fixed_bytes = fixed_need;
+            if (fit) return true;
+            err = std::string("mix loader: helper GPU allocation failed after retry: ") + strata::gpu::last_error();
+            return false;
+        }
+
+        // Verify all helper device uploads completed cleanly before publishing.
+        const bool ok_s = strata::gpu::stream_sync(tmp.stream);
+        const bool ok_c = (tmp.copy_stream == tmp.stream) ? true : strata::gpu::stream_sync(tmp.copy_stream);
+        const bool ok_d = strata::gpu::device_sync();
+        if (!ok_s || !ok_c || !ok_d) {
+            err = std::string("mix loader: helper attach sync failed: ") + strata::gpu::last_error();
+            cleanup_tmp(tmp);
+            return false;
+        }
+
+        tmp.n_experts = selected.size();
+        tmp.fixed_bytes = actual_fixed;
+        tmp.vram_bytes = actual_weights + actual_fixed;
+
+        // Publish helper ownership snapshot atomically to primary layer residual tables (v5 §3.2.3).
+        for (int64_t l = stage_lb_; l < stage_le_; ++l) {
+            auto& lay = layers_[static_cast<size_t>(l)];
+            std::fill(lay.is_helper_res.begin(), lay.is_helper_res.end(), uint8_t{0});
+            lay.decode_residual_live_slot = lay.cpu_live_res_slot;
+        }
+        for (const auto& se : selected) {
+            const auto& om = overflow_meta_[se.om_idx];
+            auto& lay = layers_[static_cast<size_t>(om.layer)];
+            lay.is_helper_res[static_cast<size_t>(om.expert)] = 1u;
+            lay.decode_residual_live_slot[static_cast<size_t>(om.expert)] = -1;
+        }
+
+        helper_ = std::move(tmp);
+        helper_active_ = true;
+        ++helper_gen_;
+        std::fprintf(stderr,
+                     "xestrata: MixHelperGpu active on dev %d (%zu/%zu overflow experts, %.2f GiB VRAM, FP32 wire)\n",
+                     helper_.dev, helper_.n_experts, overflow_meta_.size(),
+                     static_cast<double>(helper_.vram_bytes) / (1024.0 * 1024.0 * 1024.0));
+        return true;
+    }
+
+    err = "mix loader: helper open failed";
+    return false;
+}
+
+bool MixLoader::drain_and_close_helper(std::string& err) {
+    auto restore_residual = [&]() noexcept {
+        for (auto& lay : layers_) {
+            std::fill(lay.is_helper_res.begin(), lay.is_helper_res.end(), uint8_t{0});
+            lay.decode_residual_live_slot = lay.cpu_live_res_slot;
+        }
+    };
+
+    if (!helper_active_ && helper_.dev < 0) {
+        restore_residual();
+        return true;
+    }
+    const int hdev = helper_.dev;
+    if (hdev < 0) {
+        restore_residual();
+        helper_active_ = false;
+        ++helper_gen_;
+        return true;
+    }
+
+    // Drain both helper streams without short-circuiting so in-flight work cannot outlive buffer release.
+    bool ok_s = true;
+    bool ok_c = true;
+    {
+        strata::core::OnDevice od(hdev);
+        if (helper_.stream) ok_s = strata::gpu::stream_sync(helper_.stream);
+        if (helper_.copy_stream && helper_.copy_stream != helper_.stream) {
+            ok_c = strata::gpu::stream_sync(helper_.copy_stream);
+        }
+    }
+    if (!ok_s || !ok_c) {
+        err = std::string("mix loader: helper stream drain failed: ") + strata::gpu::last_error();
+        helper_active_ = false;
+        return false;
+    }
+
+    std::vector<const void*> ptrs;
+    auto push_ptr = [&](const void* p) {
+        if (p) ptrs.push_back(p);
+    };
+    push_ptr(helper_.xform_arena);
+    for (void* p : helper_.vram_chunks) push_ptr(p);
+    for (auto& hl : helper_.layers) {
+        for (auto& dt : hl.ptrs) {
+            push_ptr(dt.codes);
+            push_ptr(dt.scale);
+            push_ptr(dt.scale2);
+            push_ptr(dt.aux);
+        }
+        push_ptr(hl.live_res_slot);
+    }
+    push_ptr(helper_.scratch);
+    push_ptr(helper_.d_x);
+    push_ptr(helper_.d_ids);
+    push_ptr(helper_.d_w);
+    push_ptr(helper_.d_out);
+    push_ptr(helper_.h_x);
+    push_ptr(helper_.h_ids);
+    push_ptr(helper_.h_w);
+    push_ptr(helper_.h_out);
+
+    {
+        strata::core::OnDevice od(hdev);
+        if (!ptrs.empty()) {
+            strata::gpu::free_batch_synced(hdev, ptrs.data(), ptrs.size());
+            strata::gpu::settle_vram_fast(hdev);
+        }
+        if (helper_.copy_stream && helper_.copy_stream != helper_.stream) {
+            strata::gpu::stream_destroy(helper_.copy_stream);
+        }
+        if (helper_.stream) strata::gpu::stream_destroy(helper_.stream);
+    }
+
+    const uint64_t kept_fixed = helper_.fixed_bytes;
+    helper_ = MixHelperState{};
+    helper_.dev = hdev;
+    helper_.fixed_bytes = kept_fixed;
+    restore_residual();
+    helper_active_ = false;
+    ++helper_gen_;
+    return true;
+}
+
 bool MixLoader::bind_stream_slab(LayerMoe& lay, void* slab, void* stream, std::string& err) {
     (void) stream;
     const auto slab_addr = reinterpret_cast<uintptr_t>(slab);
@@ -2328,7 +3734,7 @@ void MixLoader::reset_prefetch(void* compute_stream) noexcept {
 }
 
 int MixLoader::small_batch_dedup_kcap(int64_t layer, int64_t T, int64_t top_k, void* stream) const noexcept {
-    if (!loaded_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return 0;
+    if (!loaded_ || helper_active_ || layer < 0 || static_cast<size_t>(layer) >= layers_.size()) return 0;
     if (T < 2 || T > 8 || top_k <= 0 || T * top_k > 128 || g_.n_expert > 512) return 0;
     const auto& lay = layers_[static_cast<size_t>(layer)];
     const bool use_mapped = lay.has_cpu && lay.decode_mapped_ready && T <= decode_mapped_max_t_ &&
@@ -2344,10 +3750,10 @@ int MixLoader::small_batch_dedup_kcap(int64_t layer, int64_t T, int64_t top_k, v
 
 bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_dev, const float* weights_dev, int64_t T,
                         int64_t top_k, float* out_f32, const float* shared_f32, const float* shared_gate_f32,
-                        void* stream, std::string& err, void* ext_scratch, size_t ext_scratch_bytes,
-                        const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated, bool pre_xq_g256,
-                        strata::kernels::iqr::MoeDeferredCombine* deferred_out, bool add_to_out, bool pre_xq_is_v2,
-                        int pre_xq_fwht_block, uint64_t pre_xq_xform_id, void* shared_join_stream,
+                        void* stream, std::string& err, MixExecMode exec_mode, void* ext_scratch,
+                        size_t ext_scratch_bytes, const int8_t* pre_xq, const float* pre_xs, bool pre_xq_rotated,
+                        bool pre_xq_g256, strata::kernels::iqr::MoeDeferredCombine* deferred_out, bool add_to_out,
+                        bool pre_xq_is_v2, int pre_xq_fwht_block, uint64_t pre_xq_xform_id, void* shared_join_stream,
                         const uint32_t* pre_dedup_n, const void* pre_dedup_entries, int pre_dedup_kcap,
                         DecodeStats* decode_stats) {
     if (deferred_out != nullptr) *deferred_out = {};
@@ -2380,16 +3786,249 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
     const uint8_t* moe_cpu_base = moe_cpu_pinned_ ? static_cast<const uint8_t*>(moe_cpu_pinned_) : moe_cpu_arena_.data();
 
     try {
+        if (!lay.has_gpu && !lay.has_cpu) {
+            if (!join_shared()) return false;
+            strata::kernels::init_moe_base(out_f32, shared_f32, shared_gate_f32, T, N, add_to_out, stream);
+            return true;
+        }
         const size_t scratch_need =
             iqr::moe_ffn_scratch_bytes(static_cast<int>(T), static_cast<int>(top_k), static_cast<int>(g_.n_expert),
                                        static_cast<int>(g_.n_embd), static_cast<int>(g_.n_ff), /*has_gate=*/true,
                                        /*bf16_io=*/false, iqr::ActScaleMode::Group128);
-        const int32_t* gpu_live = lay.has_cpu ? lay.gpu_live_res_slot : nullptr;
+        const int32_t* gpu_live = (lay.has_cpu || tp_degree_ > 1) ? lay.gpu_live_res_slot : nullptr;
 
-        // Prefill (T >= 16): prefer caller-supplied prefill scratch (`ext_scratch` reused from Prefill's scratch
-        // region) and the pre-allocated per-layer PCIe stream slab (`d_stream_slab_`, bound once at load time with
-        // copy-stream async prefetch overlapping layer L DMA behind Attention + GPU MoE).
-        if (T >= 16) {
+        // ---------------------------------------------------------------------
+        // Outer branch 1: Decode with MixHelperGpu active (v5 §3.2.2 truth table).
+        // Eager, never touches d_stream_slab_ or decode_mapped, never prefetches.
+        // ---------------------------------------------------------------------
+        if (helper_active_ && exec_mode == MixExecMode::Decode) {
+            if (!join_shared()) return false;
+            if (!lay.has_cpu) {
+                if (!lay.has_gpu || lay.gpu_gu.empty() || lay.gpu_dn.empty()) {
+                    strata::kernels::init_moe_base(out_f32, shared_f32, shared_gate_f32, T, N, add_to_out, stream);
+                    return true;
+                }
+                if (!ensure_moe_scratch(static_cast<int>(T), static_cast<int>(top_k), err)) return false;
+                iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
+                                   static_cast<int>(lay.gpu_dn.size()), x_f32, N, ids_dev, weights_dev,
+                                   static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_, stream,
+                                   shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live, nullptr, nullptr);
+                return true;
+            }
+            if (T > helper_.max_t || top_k > helper_.max_k || T > strata::kernels::kWindowMaxT) {
+                err = "mix loader: Decode window exceeds MixHelperGpu capacity";
+                return false;
+            }
+
+            int32_t* p_ids = nullptr;
+            float* p_w = nullptr;
+            float* p_x = nullptr;
+            float* p_helper_out = nullptr;
+            float* p_cpu_out = nullptr;
+            if (ensure_decode_host_pin(n_slots, x_elems, static_cast<size_t>(T)) && decode_host_pin_ != nullptr) {
+                const size_t slot_bytes = align_up(n_slots * sizeof(int32_t)) + align_up(n_slots * sizeof(float)) +
+                                          align_up(x_elems * sizeof(float)) + align_up(x_elems * sizeof(float)) +
+                                          align_up(static_cast<size_t>(T) * sizeof(float)) +
+                                          align_up(x_elems * sizeof(float));
+                const size_t slot_idx = static_cast<size_t>((decode_pin_slot_++) & 1u);
+                auto* b = static_cast<uint8_t*>(decode_host_pin_) + slot_idx * slot_bytes;
+                p_ids = reinterpret_cast<int32_t*>(b);
+                b += align_up(n_slots * sizeof(int32_t));
+                p_w = reinterpret_cast<float*>(b);
+                b += align_up(n_slots * sizeof(float));
+                p_x = reinterpret_cast<float*>(b);
+                b += align_up(x_elems * sizeof(float));
+                p_helper_out = reinterpret_cast<float*>(b);
+                b += align_up(x_elems * sizeof(float));
+                b += align_up(static_cast<size_t>(T) * sizeof(float));
+                p_cpu_out = reinterpret_cast<float*>(b);
+            } else {
+                h_ids_.resize(n_slots);
+                h_w_.resize(n_slots);
+                h_x_.resize(x_elems);
+                h_shared_.resize(x_elems);
+                h_cpu_out_.resize(x_elems);
+                p_ids = h_ids_.data();
+                p_w = h_w_.data();
+                p_x = h_x_.data();
+                p_helper_out = h_shared_.data();
+                p_cpu_out = h_cpu_out_.data();
+            }
+
+            if (!strata::gpu::copy_async(p_ids, ids_dev, n_slots * sizeof(int32_t), stream) ||
+                !strata::gpu::copy_async(p_x, x_f32, x_elems * sizeof(float), stream) ||
+                !strata::gpu::copy_async(p_w, weights_dev, n_slots * sizeof(float), stream)) {
+                err = std::string("mix loader: D2H routing/inputs for MixHelperGpu failed: ") +
+                      strata::gpu::last_error();
+                return false;
+            }
+            using Clock = std::chrono::steady_clock;
+            const auto t_wait0 = decode_stats ? Clock::now() : Clock::time_point{};
+            if (ev_d2h_done_ != nullptr) {
+                if (!strata::gpu::event_record(ev_d2h_done_, stream) || !strata::gpu::event_sync(ev_d2h_done_)) {
+                    err = std::string("mix loader: D2H wait for MixHelperGpu failed: ") + strata::gpu::last_error();
+                    return false;
+                }
+            } else if (!strata::gpu::stream_sync(stream)) {
+                err = std::string("mix loader: stream_sync for MixHelperGpu failed: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (decode_stats) {
+                decode_stats->wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_wait0).count();
+            }
+
+            // Classify each routed slot exclusively into Primary (P), Helper (H), or CPU residual (C).
+            bool any_primary_hit = false;
+            bool any_helper_hit = false;
+            bool any_cpu_hit = false;
+            std::array<bool, strata::kernels::kWindowMaxT> tok_has_h{};
+            std::array<bool, strata::kernels::kWindowMaxT> tok_has_c{};
+            int32_t seen_cpu[64];
+            int n_seen_cpu = 0;
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t s = 0; s < top_k; ++s) {
+                    const int32_t eid = p_ids[static_cast<size_t>(t * top_k + s)];
+                    if (eid < 0 || eid >= g_.n_expert) continue;
+                    const size_t eu = static_cast<size_t>(eid);
+                    if (lay.is_gpu_res[eu]) {
+                        any_primary_hit = true;
+                    } else if (lay.is_helper_res[eu]) {
+                        any_helper_hit = true;
+                        tok_has_h[static_cast<size_t>(t)] = true;
+                    } else if (lay.decode_residual_live_slot[eu] >= 0) {
+                        any_cpu_hit = true;
+                        tok_has_c[static_cast<size_t>(t)] = true;
+                        if (decode_stats != nullptr) {
+                            ++decode_stats->cpu_routed;
+                            bool dup = false;
+                            for (int j = 0; j < n_seen_cpu; ++j) {
+                                if (seen_cpu[j] == eid) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                if (n_seen_cpu < 64) seen_cpu[n_seen_cpu++] = eid;
+                                ++decode_stats->cpu_distinct;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Exclusive single base creator on primary (v5 §3.2.2 mixed-window rule):
+            // Never run both iqr::moe_ffn_multi and init_moe_base on the same window.
+            if (lay.has_gpu && any_primary_hit && !lay.gpu_gu.empty() && !lay.gpu_dn.empty()) {
+                if (!ensure_moe_scratch(static_cast<int>(T), static_cast<int>(top_k), err)) return false;
+                iqr::moe_ffn_multi(lay.gpu_gu.data(), static_cast<int>(lay.gpu_gu.size()), lay.gpu_dn.data(),
+                                   static_cast<int>(lay.gpu_dn.size()), x_f32, N, ids_dev, weights_dev,
+                                   static_cast<int>(T), static_cast<int>(top_k), act, out_f32, N, moe_scratch_, stream,
+                                   shared_f32, shared_gate_f32, /*add_out=*/add_to_out, gpu_live, nullptr, nullptr);
+            } else {
+                strata::kernels::init_moe_base(out_f32, shared_f32, shared_gate_f32, T, N, add_to_out, stream);
+            }
+
+            // Launch Helper GPU asynchronously in parallel with primary & CPU residual.
+            const auto& hlay = helper_.layers[static_cast<size_t>(layer)];
+            const bool run_helper = any_helper_hit && hlay.has_experts;
+            if (run_helper) {
+                std::memcpy(helper_.h_x, p_x, x_elems * sizeof(float));
+                std::memcpy(helper_.h_ids, p_ids, n_slots * sizeof(int32_t));
+                std::memcpy(helper_.h_w, p_w, n_slots * sizeof(float));
+                strata::core::OnDevice od(helper_.dev);
+                if (!strata::gpu::copy_async(helper_.d_x, helper_.h_x, x_elems * sizeof(float), helper_.stream) ||
+                    !strata::gpu::copy_async(helper_.d_ids, helper_.h_ids, n_slots * sizeof(int32_t), helper_.stream) ||
+                    !strata::gpu::copy_async(helper_.d_w, helper_.h_w, n_slots * sizeof(float), helper_.stream)) {
+                    err = std::string("mix loader: helper H2D failed: ") + strata::gpu::last_error();
+                    return false;
+                }
+                iqr::moe_ffn_multi(hlay.gu.data(), static_cast<int>(hlay.gu.size()), hlay.dn.data(),
+                                   static_cast<int>(hlay.dn.size()), helper_.d_x, N, helper_.d_ids, helper_.d_w,
+                                   static_cast<int>(T), static_cast<int>(top_k), act, helper_.d_out, N,
+                                   helper_.scratch, helper_.stream, /*shared=*/nullptr, /*shared_gate=*/nullptr,
+                                   /*add_out=*/false, hlay.live_res_slot, nullptr, nullptr);
+                if (!strata::gpu::copy_async(helper_.h_out, helper_.d_out, x_elems * sizeof(float), helper_.stream)) {
+                    err = std::string("mix loader: helper D2H failed: ") + strata::gpu::last_error();
+                    return false;
+                }
+            }
+
+            // Run CPU residual in parallel with both GPUs (shared=nullptr, add_out=false).
+            if (any_cpu_hit) {
+                const auto t_cpu0 = decode_stats ? Clock::now() : Clock::time_point{};
+                std::memset(p_cpu_out, 0, x_elems * sizeof(float));
+                iqr::cpu::moe_ffn_multi(lay.cpu_gu.data(), static_cast<int>(lay.cpu_gu.size()), lay.cpu_dn.data(),
+                                        static_cast<int>(lay.cpu_dn.size()), p_x, N, p_ids, p_w, static_cast<int>(T),
+                                        static_cast<int>(top_k), act, p_cpu_out, N, /*shared=*/nullptr,
+                                        /*shared_gate=*/nullptr, /*add_out=*/false,
+                                        lay.decode_residual_live_slot.data(), nullptr);
+                if (decode_stats) {
+                    decode_stats->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_cpu0).count();
+                }
+            }
+
+            // Merge strictly in H -> C order on primary stream, touching ONLY active token rows.
+            if (run_helper) {
+                {
+                    strata::core::OnDevice od(helper_.dev);
+                    if (!strata::gpu::stream_sync(helper_.stream)) {
+                        err = std::string("mix loader: helper stream sync failed: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                }
+                if (!ensure_helper_out_dev(x_elems, err)) return false;
+                int64_t t = 0;
+                while (t < T) {
+                    if (!tok_has_h[static_cast<size_t>(t)]) {
+                        ++t;
+                        continue;
+                    }
+                    int64_t t_end = t + 1;
+                    while (t_end < T && tok_has_h[static_cast<size_t>(t_end)]) ++t_end;
+                    const size_t row_off = static_cast<size_t>(t) * static_cast<size_t>(N);
+                    const size_t cnt = static_cast<size_t>(t_end - t) * static_cast<size_t>(N);
+                    std::memcpy(p_helper_out + row_off, helper_.h_out + row_off, cnt * sizeof(float));
+                    if (!strata::gpu::copy_async(d_helper_out_ + row_off, p_helper_out + row_off,
+                                                 cnt * sizeof(float), stream)) {
+                        err = std::string("mix loader: upload helper MoE output failed: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    strata::kernels::add_inplace(out_f32 + row_off, d_helper_out_ + row_off, static_cast<int64_t>(cnt),
+                                                 stream);
+                    t = t_end;
+                }
+            }
+
+            if (any_cpu_hit) {
+                if (!ensure_cpu_out_dev(x_elems, err)) return false;
+                int64_t t = 0;
+                while (t < T) {
+                    if (!tok_has_c[static_cast<size_t>(t)]) {
+                        ++t;
+                        continue;
+                    }
+                    int64_t t_end = t + 1;
+                    while (t_end < T && tok_has_c[static_cast<size_t>(t_end)]) ++t_end;
+                    const size_t row_off = static_cast<size_t>(t) * static_cast<size_t>(N);
+                    const size_t cnt = static_cast<size_t>(t_end - t) * static_cast<size_t>(N);
+                    if (!strata::gpu::copy_async(d_cpu_out_ + row_off, p_cpu_out + row_off, cnt * sizeof(float),
+                                                 stream)) {
+                        err = std::string("mix loader: upload CPU residual output failed: ") +
+                              strata::gpu::last_error();
+                        return false;
+                    }
+                    strata::kernels::add_inplace(out_f32 + row_off, d_cpu_out_ + row_off, static_cast<int64_t>(cnt),
+                                                 stream);
+                    t = t_end;
+                }
+            }
+            return true;
+        }
+
+        // Prefill (exec_mode == Prefill && T >= 16): always uses Primary + invariant full overflow table
+        // (`cpu_live_res_slot` / `stream_live_res_slot`) and never touches MixHelperGpu. Decode NEVER enters
+        // `d_stream_slab_` or prefetches even if T >= 16 (v5 §3.2.2).
+        if (exec_mode == MixExecMode::Prefill && T >= 16) {
             if (!join_shared()) return false;
             const bool want_stream = lay.has_cpu && lay.cpu_blob_bytes > 0 && !lay.stream_gu.empty() &&
                                      !lay.stream_dn.empty() && lay.stream_live_res_slot != nullptr &&
@@ -2532,7 +4171,8 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                     lay.gpu_gu[0].mat.form.same_act_contract(lay.stream_gu[0].mat.form);
 
                 iqr::MoeDeferredCombine* const def_ptr =
-                    (deferred_out != nullptr && !add_to_out && !want_stream && lay.has_gpu && !lay.has_cpu && step >= T)
+                    (tp_degree_ <= 1 && deferred_out != nullptr && !add_to_out && !want_stream && lay.has_gpu &&
+                     !lay.has_cpu && step >= T)
                         ? deferred_out
                         : nullptr;
                 const bool stream_add = lay.has_gpu || add_to_out;
@@ -2608,11 +4248,10 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
             }
         }
 
-        // Small-batch decode (T <= decode_mapped_max_t_) with mapped overflow: GPU kernels read resident VRAM experts
-        // and pinned host USM overflow experts directly in ONE fused pass without D2H/H2D synchronization or CPU pool
-        // round-trips (fully capturable into a resident SYCL/HIP/CUDA graph). T >= 16 prefill stays on `d_stream_slab_`.
-        if (T >= 1 && T <= decode_mapped_max_t_ && lay.has_cpu && lay.decode_mapped_ready && !lay.mapped_gu.empty() &&
-            !lay.mapped_dn.empty()) {
+        // Small-batch decode (exec_mode == Decode, helper OFF, T <= decode_mapped_max_t_) with mapped overflow:
+        // GPU kernels read resident VRAM experts and pinned host USM overflow experts directly in ONE fused pass.
+        if (exec_mode == MixExecMode::Decode && !helper_active_ && T >= 1 && T <= decode_mapped_max_t_ &&
+            lay.has_cpu && lay.decode_mapped_ready && !lay.mapped_gu.empty() && !lay.mapped_dn.empty()) {
             if (!ensure_moe_scratch(static_cast<int>(T), static_cast<int>(top_k), err)) return false;
             const bool use_pre_mapped =
                 pre_xq != nullptr && pre_xs != nullptr &&
@@ -2760,13 +4399,15 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
             if (decode_stats) {
                 decode_stats->wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_wait0).count();
             }
+            const int32_t* cpu_live_tbl =
+                (exec_mode == MixExecMode::Prefill) ? lay.cpu_live_res_slot.data() : lay.decode_residual_live_slot.data();
             bool any_cpu = !lay.has_gpu && (!add_to_out || shared_f32 != nullptr);
             if (p_ids != nullptr && (decode_stats != nullptr || !any_cpu)) {
                 int32_t seen_buf[64];
                 int n_seen = 0;
                 for (size_t s = 0; s < n_slots; ++s) {
                     const int32_t eid = p_ids[s];
-                    if (eid >= 0 && eid < g_.n_expert && !lay.is_gpu_res[static_cast<size_t>(eid)]) {
+                    if (eid >= 0 && eid < g_.n_expert && cpu_live_tbl[static_cast<size_t>(eid)] >= 0) {
                         any_cpu = true;
                         if (decode_stats == nullptr) break;
                         ++decode_stats->cpu_routed;
@@ -2790,7 +4431,7 @@ bool MixLoader::run_moe(int64_t layer, const float* x_f32, const int32_t* ids_de
                 iqr::cpu::moe_ffn_multi(lay.cpu_gu.data(), static_cast<int>(lay.cpu_gu.size()), lay.cpu_dn.data(),
                                         static_cast<int>(lay.cpu_dn.size()), p_x, N, p_ids, p_w, static_cast<int>(T),
                                         static_cast<int>(top_k), act, p_cpu_out, N, cpu_shared, cpu_shared_gate,
-                                        /*add_out=*/false, lay.cpu_live_res_slot.data(), nullptr);
+                                        /*add_out=*/false, cpu_live_tbl, nullptr);
                 if (decode_stats) {
                     decode_stats->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_cpu0).count();
                 }

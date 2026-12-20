@@ -17,6 +17,7 @@
 #include "strata/core/plain_model.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -392,15 +393,11 @@ bool PlainModel::load_glm5(std::string& err) {
     const int64_t HK = s.ssm_n_group, HV = s.ssm_dt_rank, ZV = s.ssm_d_inner;
     const int64_t C_gdn = has_gdn ? 2 * HK * S + ZV : 0;
     const int64_t KVR = s.kv_lora_rank, ID = s.idx_key_length;
-    if (auto_max_cells_ && first() && last()) {
+    if (auto_max_cells_ && first()) {
+        auto_max_cells_ = false;
         size_t fb = 0, tb = 0;
         if (strata::gpu::mem_info(&fb, &tb) && fb > 0) {
             const uint64_t free_b = std::min<uint64_t>(fb, opt_.vram_free_mib >= 0 ? ((uint64_t) opt_.vram_free_mib << 20) : fb);
-            const uint64_t res_b = (opt_.reserve_mib >= 0 ? ((uint64_t) opt_.reserve_mib << 20)
-                                                          : core::vram_room(tb, 1, kTierRoomLeast)) +
-                                   opt_.draft_reserve_bytes + (512ull << 20);
-            const uint64_t healthy_tier = std::max<uint64_t>(1536ull << 20, free_b / 4);
-            const uint64_t hard_tier = 640ull << 20;
             const bool need_ic = s.idx_top_k > 0 && s.idx_kpool > 1;
             const bool need_pl = s.idx_top_k > 0 && s.idx_kpool > 0;
             const uint64_t per_cell_dsa =
@@ -408,14 +405,79 @@ bool PlainModel::load_glm5(std::string& err) {
                 (need_pl ? ((uint64_t) ID * 4 + (uint64_t) s.idx_kpool - 1) / (uint64_t) s.idx_kpool : 0ull) +
                 (opt_.kv_ram ? 0ull : (uint64_t) g_lat_w_ * 2);
             const uint64_t stage_per_cell = opt_.kv_ram ? (uint64_t) g_lat_w_ * 2 : 0ull;
-            const uint64_t per_cell = (uint64_t) std::max<int64_t>(1, n_dsa) * per_cell_dsa + stage_per_cell;
-            auto pick_for = [&](uint64_t tier_floor) -> int64_t {
-                if (free_b <= res_b + tier_floor || per_cell == 0) return 0;
-                const uint64_t room = free_b - res_b - tier_floor;
-                return std::min<int64_t>(auto_max_cap_, (int64_t) (room / per_cell / 1024 * 1024));
+            auto pick_stage = [&](uint64_t s_free, uint64_t s_tb, int64_t res_mib_s, bool is_last,
+                                  int64_t n_dsa_s, int64_t cap_cells) -> int64_t {
+                const uint64_t res_b =
+                    (res_mib_s >= 0 ? (static_cast<uint64_t>(res_mib_s) << 20)
+                                    : core::vram_room(s_tb, 1, kTierRoomLeast)) +
+                    (is_last ? opt_.draft_reserve_bytes : 0ull) + (512ull << 20);
+                const uint64_t healthy_tier = std::max<uint64_t>(1536ull << 20, s_free / 4);
+                const uint64_t hard_tier = 640ull << 20;
+                const uint64_t per_cell =
+                    static_cast<uint64_t>(std::max<int64_t>(1, n_dsa_s)) * per_cell_dsa + stage_per_cell;
+                auto pick_for = [&](uint64_t tier_floor) -> int64_t {
+                    if (s_free <= res_b + tier_floor || per_cell == 0) return 0;
+                    const uint64_t room = s_free - res_b - tier_floor;
+                    return std::min<int64_t>(cap_cells, (int64_t) (room / per_cell / 1024 * 1024));
+                };
+                int64_t p = pick_for(healthy_tier);
+                if (p < 4096) p = pick_for(hard_tier);
+                return p;
             };
-            int64_t picked = pick_for(healthy_tier);
-            if (picked < 4096) picked = pick_for(hard_tier);
+            int64_t n_dsa_0 = 0;
+            for (int64_t l = lb_; l < le_; ++l)
+                if (!gblocks_[(size_t) l].kda && !gblocks_[(size_t) l].gdn) ++n_dsa_0;
+            if (has_mtp_) ++n_dsa_0;
+            int64_t picked = pick_stage(free_b, tb, opt_.reserve_mib, last(), n_dsa_0, auto_max_cap_);
+            if (!last() && !opt_.split_at.empty() && split_devs_.size() >= opt_.split_at.size() + 1) {
+                const int n_stages = static_cast<int>(opt_.split_at.size()) + 1;
+                const size_t rec_state_b = has_kda ? (size_t) (H * S * S) * 4
+                                                   : (has_gdn ? (size_t) (S * HV * S) * 4 : 0u);
+                const size_t rec_conv_b = has_kda ? (size_t) (3 * C_kda * (s.ssm_d_conv - 1)) * 4
+                                                  : (has_gdn ? (size_t) (C_gdn * (s.ssm_d_conv - 1)) * 4 : 0u);
+                const int64_t snap_mult =
+                    1 + ((model_mtp_ || opt_.draft_windows > 0) ? std::max<int64_t>(1, opt_.max_t - 1) : 0);
+                for (int si = 1; si < n_stages; ++si) {
+                    const size_t idx = static_cast<size_t>(si);
+                    const int64_t s_lb = opt_.split_at[idx - 1];
+                    const int64_t s_le = si + 1 < n_stages ? opt_.split_at[idx] : s.n_layer;
+                    const bool is_last = (si + 1 == n_stages);
+                    size_t sf = 0, st = 0;
+                    {
+                        const OnDevice on(split_devs_[idx]);
+                        if (!strata::gpu::mem_info(&sf, &st) || sf == 0) {
+                            picked = std::min<int64_t>(picked > 0 ? picked : 32768, 32768);
+                            break;
+                        }
+                    }
+                    uint64_t fixed_s = 0;
+                    for (size_t sh = 0; sh < m.size(); ++sh) {
+                        for (const TensorInfo& ti : m.shard(sh).tensors()) {
+                            if (ti.name.rfind("blk.", 0) == 0) {
+                                if (ti.name.find("_exps.weight") != std::string::npos) continue;
+                                const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
+                                if ((l >= s_lb && l < s_le) || (is_last && model_mtp_ && l == s.n_layer))
+                                    fixed_s += tensor_payload_bytes(ti);
+                            } else if (is_last && (ti.name == head_name() || ti.name == "output_norm.weight")) {
+                                fixed_s += tensor_payload_bytes(ti);
+                            }
+                        }
+                    }
+                    int64_t n_rec_s = 0, n_dsa_s = 0;
+                    for (int64_t l = s_lb; l < s_le; ++l) {
+                        if (gblocks_[(size_t) l].kda || gblocks_[(size_t) l].gdn) ++n_rec_s;
+                        else ++n_dsa_s;
+                    }
+                    if (is_last && model_mtp_) ++n_dsa_s;
+                    fixed_s += static_cast<uint64_t>(n_rec_s) * static_cast<uint64_t>(rec_state_b + rec_conv_b) *
+                               static_cast<uint64_t>(snap_mult);
+                    const uint64_t s_free = static_cast<uint64_t>(sf) > fixed_s ? (static_cast<uint64_t>(sf) - fixed_s) : 0ull;
+                    const int64_t res_mib_s = opt_.reserve_later_mib >= 0 ? opt_.reserve_later_mib : opt_.reserve_mib;
+                    const int64_t ps = pick_stage(s_free, st, res_mib_s, is_last, n_dsa_s,
+                                                  picked > 0 ? picked : auto_max_cap_);
+                    picked = picked > 0 ? std::min<int64_t>(picked, ps) : ps;
+                }
+            }
             opt_.max_cells = std::clamp<int64_t>(picked > 0 ? picked : 4096, 2048, auto_max_cap_);
             std::fprintf(stderr, "xestrata plain: --max-context auto resolved ceiling to %lld tokens (MLA/DSA)\n",
                          (long long) opt_.max_cells);

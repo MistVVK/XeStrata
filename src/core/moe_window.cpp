@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,13 +68,20 @@ MoeWindow::~MoeWindow() {
         strata::gpu::stream_sync(c);
         strata::gpu::stream_destroy(c);
     }
+    if (helper_copy_ != nullptr) {
+        strata::gpu::stream_sync(helper_copy_);
+        strata::gpu::stream_destroy(helper_copy_);
+    }
     for (void* p : {(void*) h_x_, (void*) h_ids_, (void*) h_w_, (void*) h_ymiss_, (void*) h_seq_,
-                    (void*) h_plan_, arena_, (void*) skip_, (void*) slot_off_d_,
-                    (void*) h_latxl_, (void*) h_latact0_, (void*) h_xlseq_, (void*) lat_labels_dev_})
+                    (void*) h_plan_, (void*) h_helper_tok_, (void*) d_helper_tok_, arena_, (void*) skip_,
+                    (void*) slot_off_d_, (void*) h_latxl_, (void*) h_latact0_, (void*) h_xlseq_,
+                    (void*) lat_labels_dev_})
         if (p != nullptr) strata::gpu::free(p);
     strata::gpu::free_signal_u32(h_flag_);
     strata::gpu::free_signal_u32(h_flagA_);
     strata::gpu::free_signal_u32(h_flagB_);
+    strata::gpu::free_signal_u32(h_helper_flag_);
+    strata::gpu::free_signal_u32(h_abort_flag_);
     if (lat_du_owned_) {
         if (lat_d_ != nullptr) strata::gpu::free(lat_d_);
         if (lat_u_ != nullptr) strata::gpu::free(lat_u_);
@@ -448,6 +456,173 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
     segmented_ = v != nullptr ? std::strtol(v, nullptr, 10) != 0
                               : core::integrated_gpu(core::Runtime::get().device()) ||
                                     !strata::kernels::doorbell_visible(probe);
+    if (sh_.has_helpers) {
+        max_rings_ = sh_.max_rings > 0 ? sh_.max_rings : std::max<int>(1, (int) lay.n_layers * 2);
+        const size_t bank_bytes =
+            (size_t) max_rings_ * (size_t) sh_.max_t * (size_t) sh_.n_embd * sizeof(float);
+        bool hok = strata::gpu::alloc_host((void**) &h_helper_tok_, bank_bytes) &&
+                   strata::gpu::alloc_device((void**) &d_helper_tok_, bank_bytes) &&
+                   strata::gpu::alloc_signal_u32(&h_helper_flag_, &m_helper_flag_) &&
+                   strata::gpu::alloc_signal_u32(&h_abort_flag_, &m_abort_flag_);
+        if (!hok) {
+            strata::gpu::stream_destroy(probe);
+            err = "moe window: helper reduction bank allocation failed";
+            return false;
+        }
+        std::memset(h_helper_tok_, 0, bank_bytes);
+        strata::gpu::memset(d_helper_tok_, 0, bank_bytes);
+        std::atomic_ref<uint32_t>(*h_helper_flag_).store(0u, std::memory_order_seq_cst);
+        std::atomic_ref<uint32_t>(*h_abort_flag_).store(0u, std::memory_order_seq_cst);
+        helper_copy_ = strata::gpu::stream_create_copy();
+        if (helper_copy_ == nullptr) {
+            strata::gpu::stream_destroy(probe);
+            err = "moe window: helper copy stream create failed";
+            return false;
+        }
+        helper_copy_only_ = strata::gpu::stream_is_copy_only(helper_copy_);
+        helper_async_copy_ok_ = false;
+
+        // Warm up required kernels before any blocking wait (avoids CUDA cuModuleLoadDataEx deadlock behind wait)
+        // and self-test whether helper_copy_ H2D + signal progresses concurrently while probe waits inside a graph.
+        uint32_t *h_done = nullptr, *m_done = nullptr;
+        float* d_test_out = nullptr;
+        float* h_test_out = nullptr;
+        strata::gpu::Graph* g_test = nullptr;
+        const bool alloc_ok = strata::gpu::alloc_signal_u32(&h_done, &m_done) &&
+                              strata::gpu::alloc_device((void**) &d_test_out, 16 * sizeof(float)) &&
+                              strata::gpu::alloc_host((void**) &h_test_out, 16 * sizeof(float));
+        if (alloc_ok) {
+            try {
+                // 1. Pre-warm wait_flag_ge, helper_tok_add_guarded, mapped_flag_store without blocking.
+                std::atomic_ref<uint32_t>(*h_helper_flag_).store(1u, std::memory_order_seq_cst);
+                std::atomic_ref<uint32_t>(*h_abort_flag_).store(0u, std::memory_order_seq_cst);
+                std::atomic_ref<uint32_t>(*h_done).store(0u, std::memory_order_seq_cst);
+                strata::gpu::memset(d_test_out, 0, 16 * sizeof(float));
+                strata::kernels::wait_flag_ge(m_helper_flag_, 1u, probe);
+                strata::kernels::helper_tok_add_guarded(d_test_out, d_helper_tok_, 16, m_abort_flag_, m_helper_flag_,
+                                                        probe);
+                strata::kernels::mapped_flag_store(m_done, 1u, probe);
+                (void) strata::gpu::stream_sync(probe);
+                if (!helper_copy_only_) {
+                    strata::kernels::mapped_flag_store(m_done, 2u, helper_copy_);
+                    (void) strata::gpu::stream_sync(helper_copy_);
+                }
+
+                // 2. Capture wait -> guarded add -> done marker on probe for Tests A and B.
+                if (!segmented_ && strata::gpu::begin_capture(probe)) {
+                    if (!strata::gpu::stream_wait_u32_ge(m_helper_flag_, 1u, probe))
+                        strata::kernels::wait_flag_ge(m_helper_flag_, 1u, probe);
+                    strata::kernels::helper_tok_add_guarded(d_test_out, d_helper_tok_, 16, m_abort_flag_,
+                                                            m_helper_flag_, probe);
+                    strata::kernels::mapped_flag_store(m_done, 1u, probe);
+                    if (!strata::gpu::end_capture(probe, &g_test)) g_test = nullptr;
+                }
+
+                auto wait_done_ms = [&](int ms) -> bool {
+                    const auto t0 = Clock::now();
+                    while (std::atomic_ref<uint32_t>(*h_done).load(std::memory_order_acquire) != 1u) {
+                        if (Clock::now() - t0 > std::chrono::milliseconds(ms)) return false;
+                        strata::platform::spin_pause(1024, 16);
+                    }
+                    return true;
+                };
+
+                // Test A: H2D + stream_write_u32 (or mapped_flag_store if non-copy-only) on helper_copy_ while probe waits.
+                if (!segmented_ && g_test != nullptr) {
+                    std::atomic_ref<uint32_t>(*h_helper_flag_).store(0u, std::memory_order_seq_cst);
+                    std::atomic_ref<uint32_t>(*h_abort_flag_).store(0u, std::memory_order_seq_cst);
+                    std::atomic_ref<uint32_t>(*h_done).store(0u, std::memory_order_seq_cst);
+                    strata::gpu::memset(d_test_out, 0, 16 * sizeof(float));
+                    strata::gpu::memset(d_helper_tok_, 0, 16 * sizeof(float));
+                    for (int i = 0; i < 16; ++i) h_helper_tok_[i] = 1.25f;
+                    if (strata::gpu::graph_launch(g_test, probe)) {
+                        (void) strata::gpu::stream_idle(probe);
+                        bool sub = strata::gpu::copy_async(d_helper_tok_, h_helper_tok_, 16 * sizeof(float), helper_copy_);
+                        if (sub) {
+                            bool wrote = strata::gpu::stream_write_u32(m_helper_flag_, 1u, helper_copy_);
+                            if (!wrote && !helper_copy_only_) {
+                                strata::kernels::mapped_flag_store(m_helper_flag_, 1u, helper_copy_);
+                                wrote = true;
+                            }
+                            sub = wrote;
+                        }
+                        if (sub && wait_done_ms(50)) {
+                            const bool ok_a = strata::gpu::stream_sync(probe) &&
+                                              strata::gpu::stream_sync(helper_copy_) &&
+                                              strata::gpu::copy(h_test_out, d_test_out, 16 * sizeof(float)) &&
+                                              std::fabs(h_test_out[0] - 1.25f) < 1e-4f;
+                            helper_async_copy_ok_ = ok_a;
+                        } else {
+                            // Unblock probe before draining so single-engine contention never deadlocks.
+                            std::atomic_ref<uint32_t>(*h_abort_flag_).store(1u, std::memory_order_seq_cst);
+                            std::atomic_ref<uint32_t>(*h_helper_flag_).store(UINT32_MAX, std::memory_order_seq_cst);
+                            (void) strata::gpu::stream_sync(probe);
+                            (void) strata::gpu::stream_sync(helper_copy_);
+                        }
+                    }
+                }
+
+                // Test B: host-synced helper_copy_ + CPU atomic_ref release store while probe waits.
+                if (!segmented_ && !helper_async_copy_ok_ && g_test != nullptr) {
+                    std::atomic_ref<uint32_t>(*h_helper_flag_).store(0u, std::memory_order_seq_cst);
+                    std::atomic_ref<uint32_t>(*h_abort_flag_).store(0u, std::memory_order_seq_cst);
+                    std::atomic_ref<uint32_t>(*h_done).store(0u, std::memory_order_seq_cst);
+                    strata::gpu::memset(d_test_out, 0, 16 * sizeof(float));
+                    strata::gpu::memset(d_helper_tok_, 0, 16 * sizeof(float));
+                    for (int i = 0; i < 16; ++i) h_helper_tok_[i] = 2.5f;
+                    bool ok_b = false;
+                    if (strata::gpu::graph_launch(g_test, probe)) {
+                        (void) strata::gpu::stream_idle(probe);
+                        if (strata::gpu::copy_async(d_helper_tok_, h_helper_tok_, 16 * sizeof(float), helper_copy_)) {
+                            const auto t0 = Clock::now();
+                            bool copy_done = false;
+                            while (Clock::now() - t0 <= std::chrono::milliseconds(50)) {
+                                const auto st = strata::gpu::stream_status(helper_copy_);
+                                if (st == strata::gpu::Status::Done) { copy_done = true; break; }
+                                if (st == strata::gpu::Status::Failed) break;
+                                strata::platform::spin_pause(1024, 16);
+                            }
+                            if (copy_done) {
+                                std::atomic_ref<uint32_t>(*h_helper_flag_).store(1u, std::memory_order_release);
+                                if (wait_done_ms(50)) {
+                                    ok_b = strata::gpu::stream_sync(probe) &&
+                                           strata::gpu::stream_sync(helper_copy_) &&
+                                           strata::gpu::copy(h_test_out, d_test_out, 16 * sizeof(float)) &&
+                                           std::fabs(h_test_out[0] - 2.5f) < 1e-4f;
+                                }
+                            }
+                        }
+                        if (!ok_b) {
+                            std::atomic_ref<uint32_t>(*h_abort_flag_).store(1u, std::memory_order_seq_cst);
+                            std::atomic_ref<uint32_t>(*h_helper_flag_).store(UINT32_MAX, std::memory_order_seq_cst);
+                            (void) strata::gpu::stream_sync(probe);
+                            (void) strata::gpu::stream_sync(helper_copy_);
+                            if (v == nullptr) segmented_ = true;
+                        }
+                    }
+                }
+            } catch (const std::exception&) {
+                std::atomic_ref<uint32_t>(*h_abort_flag_).store(1u, std::memory_order_seq_cst);
+                std::atomic_ref<uint32_t>(*h_helper_flag_).store(UINT32_MAX, std::memory_order_seq_cst);
+                (void) strata::gpu::stream_sync(probe);
+                (void) strata::gpu::stream_sync(helper_copy_);
+                helper_async_copy_ok_ = false;
+                if (v == nullptr) segmented_ = true;
+            }
+        }
+        if (g_test != nullptr) strata::gpu::graph_destroy(g_test);
+        if (d_test_out != nullptr) strata::gpu::free(d_test_out);
+        if (h_test_out != nullptr) strata::gpu::free(h_test_out);
+        strata::gpu::free_signal_u32(h_done);
+        std::memset(h_helper_tok_, 0, 16 * sizeof(float));
+        strata::gpu::memset(d_helper_tok_, 0, 16 * sizeof(float));
+        std::atomic_ref<uint32_t>(*h_helper_flag_).store(0u, std::memory_order_seq_cst);
+        std::atomic_ref<uint32_t>(*h_abort_flag_).store(0u, std::memory_order_seq_cst);
+        std::fprintf(stderr, "xestrata: moe window helper sync: %s (%d banks, %.1f MiB)\n",
+                     segmented_ ? "segmented"
+                                : (helper_async_copy_ok_ ? "async-copy-signal" : "host-synced-copy"),
+                     max_rings_, (double) bank_bytes / 1048576.0);
+    }
     strata::gpu::stream_destroy(probe);
     if (!strata::gpu::event_create(&ev_wait_)) { err = "moe window: event create failed"; return false; }
     return true;
@@ -708,6 +883,11 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
     using namespace strata::kernels;
     const auto& lay = cpu::expert_layout();
     if (layer < 0 || layer >= lay.n_layers) { err = "moe window: the MoE layer is out of range"; return false; }
+    cur_rec_ring_ = ring;
+    if (sh_.has_helpers && !mode.resident && (ring == 0 || ring > (uint32_t) max_rings_)) {
+        err = "moe window: helper ring " + std::to_string(ring) + " exceeds max_rings " + std::to_string(max_rings_);
+        return false;
+    }
     const int64_t N = sh_.n_embd, K = sh_.k;
     const int64_t cap = (int64_t) n * K, capx = (int64_t) sh_.max_t * K;
     const auto stamp = [&](int i) { if (mode.stamp) mode.stamp(i); };
@@ -889,7 +1069,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
                 if (!segmented_) wait_flag(m_flag_, ring, cs);   // the CPU's H-wide contributions
                 stamp(23);
                 if (mode.rows_only)
-                    copy_rows_from_mapped(parts, ymiss, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
+                    copy_rows_from_mapped(parts, ymiss, (int64_t) n * K, N, p_dst, p_counts + 1, cs, p_counts + 3);
                 else
                     copy_from_mapped(parts, ymiss, (int64_t) n * K * N, cs);
             }
@@ -933,8 +1113,8 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
         } else {
             if (!segmented_) wait_flag(m_flag_, ring, cs);   // the CPU's share is in the mapped rows
             stamp(23);
-            if (mode.rows_only)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
-                copy_rows_from_mapped(parts, ymiss, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
+            if (mode.rows_only)   // only the CPU rows cross PCIe (p_dst[0, counts[1]+counts[3]) = GPU + helper-reduced)
+                copy_rows_from_mapped(parts, ymiss, (int64_t) n * K, N, p_dst, p_counts + 1, cs, p_counts + 3);
             else
                 copy_from_mapped(parts, ymiss, (int64_t) n * K * N, cs);
         }
@@ -964,10 +1144,39 @@ void MoeWindow::combine(int grp, int tb, int n, const float* w, const float* sha
     const int32_t* p_dst = pl + 4 + capx + 1;
     if (native_moe_fuse_hits()) {   // the hit rows added inside the combine (the same bits, a launch fewer)
         native_moe_combine_multi_hits(parts(tb), hit_out(tb), p_dst, pl + 1, w, shared, out, N, K, n, cs, shared_gate);
-        return;
+    } else {
+        moe_hit_add(parts(tb), hit_out(tb), p_dst, pl + 1, (int64_t) n * K, N, cs);
+        native_moe_combine_multi(parts(tb), w, shared, out, N, K, n, cs, shared_gate);
     }
-    moe_hit_add(parts(tb), hit_out(tb), p_dst, pl + 1, (int64_t) n * K, N, cs);
-    native_moe_combine_multi(parts(tb), w, shared, out, N, K, n, cs, shared_gate);
+    if (sh_.has_helpers && !resident && cur_rec_ring_ > 0 && cur_rec_ring_ <= (uint32_t) max_rings_) {
+        if (!segmented_) {
+            if (!strata::gpu::stream_wait_u32_ge(m_helper_flag_, cur_rec_ring_, cs))
+                wait_flag_ge(m_helper_flag_, cur_rec_ring_, cs);
+        }
+        helper_tok_add_guarded(out, helper_tok_dev(cur_rec_ring_, tb), (int64_t) n * N, m_abort_flag_, m_helper_flag_,
+                               cs);
+    }
+}
+
+bool MoeWindow::wait_and_add_helper_tok(uint32_t ring, int tb, int n, float* out, strata::gpu::Stream cs,
+                                        std::string& err) {
+    if (!sh_.has_helpers || n <= 0) return true;
+    if (ring == 0 || ring > (uint32_t) max_rings_) {
+        err = "moe window: helper ring out of range";
+        return false;
+    }
+    try {
+        if (!segmented_) {
+            if (!strata::gpu::stream_wait_u32_ge(m_helper_flag_, ring, cs))
+                strata::kernels::wait_flag_ge(m_helper_flag_, ring, cs);
+        }
+        strata::kernels::helper_tok_add_guarded(out, helper_tok_dev(ring, tb), (int64_t) n * sh_.n_embd,
+                                                m_abort_flag_, m_helper_flag_, cs);
+    } catch (const std::exception& e) {
+        err = std::string("moe window helper add: ") + e.what();
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------- the host
@@ -977,6 +1186,8 @@ void MoeWindow::reset() {
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (h_helper_flag_ != nullptr) std::atomic_ref<uint32_t>(*h_helper_flag_).store(0u, std::memory_order_seq_cst);
+    if (h_abort_flag_ != nullptr) std::atomic_ref<uint32_t>(*h_abort_flag_).store(0u, std::memory_order_seq_cst);
     wait_marked_ = false;
     released_.store(false, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1069,25 +1280,90 @@ bool MoeWindow::wait_ring(uint32_t want, strata::gpu::Stream cs, const char* who
     return true;
 }
 
-void MoeWindow::answer(uint32_t want, int grp, int groups, int tb, int n, int64_t layer, MoePoolFn pool, void* user) {
+bool MoeWindow::answer(uint32_t want, int grp, int groups, int tb, int n, int64_t layer, MoePoolFn pool, void* user,
+                       std::string& err) {
+    if (want == 0 || want >= 0x80000000u || (sh_.has_helpers && want > (uint32_t) max_rings_)) {
+        err = "moe window: ring " + std::to_string(want) + " out of valid range";
+        release_async();
+        return false;
+    }
     cur_ring_ = want;
     set_plan_slot(grp, groups);
+    bool pool_failed = false;
+    const char* pool_fail = nullptr;
+    sink_.pool_failed = &pool_failed;
+    sink_.pool_fail = &pool_fail;
+    float* h_bank = nullptr;
+    if (sh_.has_helpers) {
+        h_bank = helper_tok_host(want, tb);
+        std::memset(h_bank, 0, (size_t) n * (size_t) sh_.n_embd * sizeof(float));
+        sink_.helper_tok_out = h_bank;
+    } else {
+        sink_.helper_tok_out = nullptr;
+    }
     if (pool != nullptr)
         pool(user, h_x_ + (size_t) tb * sh_.n_embd, h_ids_ + (size_t) tb * sh_.k, h_w_ + (size_t) tb * sh_.k,
              n, sh_.k, h_ymiss_ + (size_t) tb * sh_.k * sh_.n_embd, tb, layer);
+    sink_.helper_tok_out = nullptr;
+    sink_.pool_failed = nullptr;
+    sink_.pool_fail = nullptr;
+    if (pool_failed) {
+        err = pool_fail != nullptr ? std::string(pool_fail)
+                                   : ("moe window: expert pool failed at layer " + std::to_string(layer));
+        release_async();
+        return false;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     _mm_sfence();
     if (*(volatile uint32_t*) h_flagA_ != want) {   // the pool did not publish a plan: an empty one
         sink_.counts[0] = 0;
         sink_.counts[1] = 0;
         sink_.counts[2] = 0;
+        sink_.counts[3] = 0;
         sink_.start[0] = 0;
         sink_.start2[0] = 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         *(volatile uint32_t*) h_flagA_ = want;
         raise_flag_b_ordered(want);   // behind any copy still queued from an earlier ring
     }
+    if (sh_.has_helpers) {
+        const size_t bytes = (size_t) n * (size_t) sh_.n_embd * sizeof(float);
+        if (!strata::gpu::copy_async(helper_tok_dev(want, tb), h_bank, bytes, helper_copy_, "helper tok H2D",
+                                     (int) layer)) {
+            err = std::string("moe window: helper tok H2D: ") + strata::gpu::last_error();
+            release_async();
+            return false;
+        }
+        helper_copy_used_ = true;
+        if (helper_async_copy_ok_) {
+            bool signaled = strata::gpu::stream_write_u32(m_helper_flag_, want, helper_copy_);
+            if (!signaled && !helper_copy_only_) {
+                try {
+                    strata::kernels::mapped_flag_store(m_helper_flag_, want, helper_copy_);
+                    signaled = true;
+                } catch (const std::exception& e) {
+                    err = std::string("moe window: helper ready signal: ") + e.what();
+                    release_async();
+                    return false;
+                }
+            }
+            if (!signaled) {
+                err = "moe window: helper ready signal unsupported on copy queue";
+                release_async();
+                return false;
+            }
+        } else {
+            if (!strata::gpu::stream_sync(helper_copy_)) {
+                err = std::string("moe window: helper copy sync: ") + strata::gpu::last_error();
+                release_async();
+                return false;
+            }
+            helper_copy_used_ = false;
+            std::atomic_ref<uint32_t>(*h_helper_flag_).store(want, std::memory_order_release);
+        }
+    }
     *(volatile uint32_t*) h_flag_ = want;
+    return true;
 }
 
 bool MoeWindow::next_segment(uint32_t want, strata::gpu::Graph* next, strata::gpu::Stream cs, const char* who,
@@ -1097,6 +1373,20 @@ bool MoeWindow::next_segment(uint32_t want, strata::gpu::Graph* next, strata::gp
     if (!synced || *(volatile uint32_t*) h_flagB_ < want) {
         err = std::string(who) + ": the PCIe share of layer " + std::to_string(layer) + " did not land";
         return false;
+    }
+    if (sh_.has_helpers) {
+        if (helper_copy_ != nullptr && !strata::gpu::stream_sync(helper_copy_)) {
+            err = std::string(who) + ": helper copy of layer " + std::to_string(layer) + ": " +
+                  strata::gpu::last_error();
+            return false;
+        }
+        helper_copy_used_ = false;
+        const uint32_t ab = std::atomic_ref<uint32_t>(*h_abort_flag_).load(std::memory_order_acquire);
+        const uint32_t hf = std::atomic_ref<uint32_t>(*h_helper_flag_).load(std::memory_order_acquire);
+        if (ab != 0 || hf < want || hf >= 0x80000000u) {
+            err = std::string(who) + ": helper results of layer " + std::to_string(layer) + " did not land";
+            return false;
+        }
     }
     if (next == nullptr || !strata::gpu::graph_launch(next, cs, ev_wait_)) {
         err = std::string(who) + ": launch segment: " + strata::gpu::last_error();
@@ -1108,6 +1398,11 @@ bool MoeWindow::next_segment(uint32_t want, strata::gpu::Graph* next, strata::gp
 
 void MoeWindow::release_async() noexcept {
     released_.store(true, std::memory_order_release);
+    if (h_abort_flag_ != nullptr) {
+        // Two-stage abort (v5 §2.3.2): latch abort BEFORE raising helper/window flags to UINT32_MAX so kernels
+        // waking from single-address HW waits immediately skip reading incomplete buffers.
+        std::atomic_ref<uint32_t>(*h_abort_flag_).store(1u, std::memory_order_seq_cst);
+    }
     if (h_plan_ != nullptr) {
         // Zero both groups' plans so released GPU kernels skip all expert groups safely.
         for (int grp = 0; grp < 2; ++grp) {
@@ -1115,9 +1410,11 @@ void MoeWindow::release_async() noexcept {
             base[0] = 0;
             base[1] = 0;
             base[2] = 0;
+            base[3] = 0;
         }
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (h_helper_flag_ != nullptr) raise_flag(h_helper_flag_, UINT32_MAX);
     if (h_flagA_ != nullptr) *(volatile uint32_t*) h_flagA_ = UINT32_MAX;
     if (h_flagB_ != nullptr) raise_flag(h_flagB_, UINT32_MAX);
     if (h_flag_ != nullptr) *(volatile uint32_t*) h_flag_ = UINT32_MAX;
@@ -1129,6 +1426,10 @@ void MoeWindow::release(strata::gpu::Stream cs) {
     strata::gpu::stream_sync(cs);
     strata::gpu::stream_sync(copy_);
     copy_used_ = false;
+    if (helper_copy_ != nullptr) {
+        strata::gpu::stream_sync(helper_copy_);
+        helper_copy_used_ = false;
+    }
 }
 
 bool MoeWindow::recover_after_release(strata::gpu::Stream cs, std::string& err) {
@@ -1141,7 +1442,12 @@ bool MoeWindow::recover_after_release(strata::gpu::Stream cs, std::string& err) 
         err = std::string("moe window: after release, copy stream failed: ") + strata::gpu::last_error();
         return false;
     }
+    if (helper_copy_ != nullptr && !strata::gpu::stream_sync(helper_copy_)) {
+        err = std::string("moe window: after release, helper copy stream failed: ") + strata::gpu::last_error();
+        return false;
+    }
     copy_used_ = false;
+    helper_copy_used_ = false;
     reset();
     return true;
 }
@@ -1149,10 +1455,19 @@ bool MoeWindow::recover_after_release(strata::gpu::Stream cs, std::string& err) 
 bool MoeWindow::sync_copies() {
     const bool ok = strata::gpu::stream_sync(copy_);
     if (ok) copy_used_ = false;
-    return ok;
+    bool hok = true;
+    if (helper_copy_ != nullptr) {
+        hok = strata::gpu::stream_sync(helper_copy_);
+        if (hok) helper_copy_used_ = false;
+    }
+    return ok && hok;
 }
 
-strata::gpu::Status MoeWindow::copies_status() { return strata::gpu::stream_status(copy_); }
+strata::gpu::Status MoeWindow::copies_status() {
+    const auto st = strata::gpu::stream_status(copy_);
+    if (st != strata::gpu::Status::Done || helper_copy_ == nullptr) return st;
+    return strata::gpu::stream_status(helper_copy_);
+}
 
 void MoeWindow::diag(uint32_t& at, uint32_t& rang, uint32_t& served, uint32_t& a, uint32_t& b) const {
     auto rd = [](const uint32_t* p) { return p ? *(const volatile uint32_t*) p : 0u; };
@@ -1179,7 +1494,7 @@ bool MoeWindow::serve(int64_t rings, const int64_t* layers, const int* grps, int
         const Clock::time_point a = Clock::now();
         if (!wait_ring(want, cs, "moe window", layers[r], err)) return false;
         const Clock::time_point rung_at = Clock::now();
-        answer(want, grps[r], groups, tbs[r], ns[r], layers[r], pool, user);
+        if (!answer(want, grps[r], groups, tbs[r], ns[r], layers[r], pool, user, err)) return false;
         last_answer = Clock::now();
         const double dw = std::chrono::duration<double, std::milli>(rung_at - a).count();
         const double da = std::chrono::duration<double, std::milli>(last_answer - rung_at).count();

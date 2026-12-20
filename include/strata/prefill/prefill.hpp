@@ -17,6 +17,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/stage_handoff.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/platform/env.hpp"
 
@@ -141,6 +142,19 @@ namespace strata::prefill {
 
 class Prefill;
 
+/// Nonblocking piece-piped handoff descriptor passed from stage s to stage s+1 (v2 §3.1, §3.2, B03–B05).
+struct HandoffBundle {
+    const void* src_buf = nullptr;
+    void* rx_host_buf = nullptr;
+    int src_dev = -1;
+    bool on_device = false;
+    bool bf16 = false;
+    bool preloaded_in_R = false;
+    gpu::Event* const* landed = nullptr;
+    const core::HandoffPiece* ranges = nullptr;
+    int pieces = 0;
+};
+
 /// LAYER SPLIT: what a prompt path's stage asks of the stage after it - a chunk's rows at the split point with the
 /// chunk's tokens and position, and the end of that chunk - and nothing else, so a next stage that shares nothing
 /// else with this one (another process, another machine) can stand behind it.
@@ -150,6 +164,18 @@ public:
     /// The next stage reads the chunk: `rows` (T x hc*n_embd floats, pinned host memory, untouched until the
     /// `wait` after the next `chunk`), `tokens[0..T)` at positions p0...  Returns once it has started.
     virtual bool chunk(const float* rows, const int64_t* tokens, int64_t T, int64_t p0, std::string& err) = 0;
+    /// Extended chunk handoff supporting device-resident (Peer/SameDevice) and BF16 wire payloads.
+    virtual bool chunk_ex(const void* rows, bool on_device, bool bf16, const int64_t* tokens, int64_t T, int64_t p0,
+                          std::string& err) {
+        if (on_device || bf16) {
+            err = "prefill link does not support device/BF16 handoff payloads";
+            return false;
+        }
+        return chunk(static_cast<const float*>(rows), tokens, T, p0, err);
+    }
+    /// Nonblocking piece-piped bundle handoff (supports Peer/SameDevice, SharedPinned, DualStaging, BF16, preloaded R).
+    virtual bool chunk_bundle(const HandoffBundle& bundle, const int64_t* tokens, int64_t T, int64_t p0,
+                              std::string& err);
     /// Waits for the last chunk the next stage was given (none: true); false with `err` when it failed.
     virtual bool wait(std::string& err) = 0;
     /// STRATA_HANDOFF_PIPE: `chunk`, with `rows` still landing in `pieces` row pieces (handoff_piece), piece i done
@@ -173,6 +199,10 @@ public:
     InProcessPrefill& operator=(const InProcessPrefill&) = delete;
     void bind(Prefill* next) { next_ = next; }
     bool chunk(const float* rows, const int64_t* tokens, int64_t T, int64_t p0, std::string& err) override;
+    bool chunk_ex(const void* rows, bool on_device, bool bf16, const int64_t* tokens, int64_t T, int64_t p0,
+                  std::string& err) override;
+    bool chunk_bundle(const HandoffBundle& bundle, const int64_t* tokens, int64_t T, int64_t p0,
+                      std::string& err) override;
     bool wait(std::string& err) override;
     bool chunk_pieces(const float* rows, gpu::Event* const* landed, int pieces, const int64_t* tokens, int64_t T,
                       int64_t p0, std::string& err) override;
@@ -210,6 +240,19 @@ public:
     /// computes nothing else meanwhile (no batch slots).  False with `err` when the helper cannot take it (no int8
     /// products there, no memory); the prompt path then streams every expert as before.
     bool set_helper(core::RemoteExperts* helper, int64_t max_rows, std::string& err);
+    /// Drains any in-flight helper share work and releases all helper resources with checked stream_sync/unregister.
+    bool drain_and_close_helper(std::string& err);
+    /// Actual device VRAM bytes currently held on the helper GPU by `HelperShare` (0 when detached).
+    uint64_t helper_device_bytes() const noexcept;
+    /// Estimate the helper-side VRAM bytes required by `HelperShare` for budgeting (v5 §3.1.1, §3.4).
+    static uint64_t estimate_helper_device_bytes(int64_t n_embd, int64_t cap = 8192) noexcept;
+    /// Hints that an upstream stage may deliver chunk handoff via Peer/SameDevice so `carve` budgets d_hand_in[2].
+    void set_peer_rx_hint(bool on) { peer_rx_hint_ = on; }
+    /// Ensures device double buffers for incoming Peer/SameDevice chunk handoff (reuses carved slots when sized).
+    bool ensure_peer_rx(int64_t chunk, size_t elem_bytes, std::string& err);
+    void* peer_rx_buf(int slot) const;
+    /// Ensures device BF16 conversion buffer on this stage when BF16 handoff codec is active.
+    bool ensure_bf16_scratch(int64_t chunk, std::string& err);
 
 private:
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
@@ -275,12 +318,15 @@ public:
     static void set_moe_top_k(int64_t k);
     static int64_t moe_top_k();
 
+    /// Device bytes required on a receiving stage for Peer/SameDevice double-buffered R handoff (+ BF16 scratch if enabled).
+    static uint64_t handoff_peer_rx_bytes(const core::ModelGeometry& g, int64_t chunk);
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
     /// When `mix_mode` is true, omits unused GGUF FP16/MMQ expert buffers and accounts for the reused MIX1 MoE scratch.
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                 bool mix_mode = false);
+                                 bool mix_mode = false, bool peer_rx_handoff = false);
     /// Estimate MIX1 prefill device bytes from geometry and `max_context` before `SessionState` is allocated.
-    static uint64_t bytes_needed_mix_est(const core::ModelGeometry& g, int64_t max_context, int64_t chunk);
+    static uint64_t bytes_needed_mix_est(const core::ModelGeometry& g, int64_t max_context, int64_t chunk,
+                                         bool peer_rx_handoff = false);
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
@@ -337,9 +383,44 @@ public:
     /// STRATA_HANDOFF_PIPE: `landed` (`pieces` events of the previous stage's device) say when each row piece is in.
     void accept_rows(const float* rows, gpu::Event* const* landed = nullptr, int pieces = 0) {
         hand_in_ = rows;
+        hand_in_on_device_ = false;
+        hand_in_bf16_ = false;
+        hand_in_preloaded_ = false;
+        hand_in_rx_host_ = nullptr;
+        hand_in_src_dev_ = -1;
         hand_ev_ = landed;
         hand_pieces_ = pieces;
+        hand_ranges_.clear();
     }
+    void accept_rows_ex(const void* rows, bool on_device, bool bf16) {
+        hand_in_ = rows;
+        hand_in_on_device_ = on_device;
+        hand_in_bf16_ = bf16;
+        hand_in_preloaded_ = false;
+        hand_in_rx_host_ = nullptr;
+        hand_in_src_dev_ = -1;
+        hand_ev_ = nullptr;
+        hand_pieces_ = 0;
+        hand_ranges_.clear();
+    }
+    void accept_bundle(const HandoffBundle& bundle) {
+        hand_in_ = bundle.src_buf;
+        hand_in_on_device_ = bundle.on_device;
+        hand_in_bf16_ = bundle.bf16;
+        hand_in_preloaded_ = bundle.preloaded_in_R;
+        hand_in_rx_host_ = bundle.rx_host_buf;
+        hand_in_src_dev_ = bundle.src_dev;
+        hand_ev_ = bundle.landed;
+        hand_pieces_ = bundle.pieces;
+        hand_ranges_.clear();
+        if (bundle.ranges != nullptr && bundle.pieces > 0) {
+            hand_ranges_.assign(bundle.ranges, bundle.ranges + bundle.pieces);
+        }
+    }
+    /// Uploads one stripe [r0, r0 + nr) directly into this stage's m.R on this stage's device so halved host-buffer
+    /// fallback still runs compute once over the full logical chunk T (v2 §3.2, B05).
+    bool stage_rx_stripe(const void* h_rx, int64_t r0, int64_t nr, bool bf16, std::string& err);
+    int64_t max_chunk() const;
 
     /// Per-request Looped adapter configuration (propagates down `next_` to every stage).
     void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking);
@@ -383,9 +464,17 @@ private:
     float* tap_dev_ = nullptr;       ///< [tap_cap_][ntap][n_embd] staging (null: no taps)
     PrefillLink* next_ = nullptr;       ///< set_stage: the next stage, through this link only
     InProcessPrefill local_next_;
-    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    const void* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host or device)
+    bool hand_in_on_device_ = false;   ///< true when hand_in_ resides on this stage's device (Peer/SameDevice)
+    bool hand_in_bf16_ = false;        ///< true when hand_in_ is BF16 instead of FP32
+    bool hand_in_preloaded_ = false;   ///< true when striped fallback preloaded all T rows into m.R
+    void* hand_in_rx_host_ = nullptr;  ///< receiver-owned DualStaging host buffer (nullptr otherwise)
+    int hand_in_src_dev_ = -1;         ///< sender device ordinal for cross-device event_sync under OnDevice
+    bool peer_rx_hint_ = false;        ///< true when upstream may use Peer/SameDevice double-buffered RX
+    bool lm_peer_rx_ = false;          ///< layer-major: true when upstream selected Peer/SameDevice into lm.R_in_dev
     gpu::Event* const* hand_ev_ = nullptr;   ///< STRATA_HANDOFF_PIPE: when each piece of them has landed (or null)
     int hand_pieces_ = 0;
+    std::vector<core::HandoffPiece> hand_ranges_;
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
