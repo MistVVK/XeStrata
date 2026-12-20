@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the embedded DFlash2 runner for graph capture and target scoring (conservative Apache-2.0 notice).
 // src/core/rad_dflash2_runner.cpp - generic runner for .rad-embedded DFlash2 drafters.
 #include "strata/core/rad_dflash2_runner.hpp"
 

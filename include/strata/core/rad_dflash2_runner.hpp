@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the embedded DFlash2 runner interface for .rad v2 (conservative Apache-2.0 notice).
 // include/strata/core/rad_dflash2_runner.hpp - generic runner for .rad-embedded DFlash2 drafters (OCP-MXFP4 linears,
 // BF16 dynamic convs and selector, 2-bit asymmetric draft head with exact target vhead/i8 rescoring).
 #pragma once
