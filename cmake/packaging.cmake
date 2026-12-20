@@ -213,6 +213,7 @@ if(_strata_cutlass)   # compiled into the engine
           DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME} RENAME LICENSE.cutlass)
 endif()
 install(FILES NOTICE COPYING COPYING.LESSER DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME})
+install(FILES LICENSES/Apache-2.0.txt DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME}/LICENSES)
 
 # ---- the program
 install(FILES setup.py chat.py DESTINATION ${_pkg_share})

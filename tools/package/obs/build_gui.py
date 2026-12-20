@@ -111,6 +111,8 @@ def main() -> None:
 
     for name in ("NOTICE", "COPYING", "COPYING.LESSER"):
         shutil.copy2(src / name, doc / name)
+    (doc / "LICENSES").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src / "LICENSES" / "Apache-2.0.txt", doc / "LICENSES" / "Apache-2.0.txt")
 
     desktop_lines = [
         line for line in (src / "tools" / "package" / "xestrata.desktop").read_text(encoding="utf-8").splitlines()

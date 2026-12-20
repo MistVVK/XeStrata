@@ -59,6 +59,7 @@ GUI_SOURCE_PATHS: tuple[str, ...] = (
     "NOTICE",
     "COPYING",
     "COPYING.LESSER",
+    "LICENSES/Apache-2.0.txt",
 )
 
 

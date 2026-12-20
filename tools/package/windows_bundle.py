@@ -218,6 +218,8 @@ def main() -> None:
     # ---- notices
     for name in ("NOTICE", "COPYING", "COPYING.LESSER"):
         shutil.copy2(a.src / name, top / name)
+    (top / "LICENSES").mkdir()
+    shutil.copy2(a.src / "LICENSES" / "Apache-2.0.txt", top / "LICENSES" / "Apache-2.0.txt")
     lic = top / "licenses"
     lic.mkdir()
     ggml_ver_line = (a.src / "third_party" / "main" / "ggml" / "VERSION.txt").read_text(

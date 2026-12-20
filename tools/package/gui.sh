@@ -51,6 +51,7 @@ lap publish
 python3 "$src/tools/package/launcher_notices.py" --launcher "$lib" --nuget /cache/nuget --version "$version" \
   --out "$doc"
 cp "$src/NOTICE" "$src/COPYING" "$src/COPYING.LESSER" "$doc/"
+install -Dm644 "$src/LICENSES/Apache-2.0.txt" "$doc/LICENSES/Apache-2.0.txt"
 install -Dm644 "$src/tools/package/xestrata.desktop" "$stage/usr/share/applications/xestrata.desktop"
 sed -i '/^#/d' "$stage/usr/share/applications/xestrata.desktop"
 install -Dm644 "$src/serve/web/favicon.svg" "$stage/usr/share/icons/hicolor/scalable/apps/xestrata.svg"
