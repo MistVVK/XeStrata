@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Edge0
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// XeStrata adapted the Edge0 plan rows, column scaling and output product to SYCL.
 // src/kernels/xe/latent.cpp - the latent MoE's own kernels.  See the header.  Written after edge0-strata's
 // src/kernels/cuda/latent.cu (the plan rows and the U product) and iq_kernels.cu's lat_colscale_rows.
 //

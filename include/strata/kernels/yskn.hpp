@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted YASAKANI matrix products to a SYCL interface with per-worker scratch space.
 // include/strata/kernels/yskn.hpp - the GPU products of a YASAKANI .yskn matrix (artifact/yskn.hpp), written anew in
 // SYCL: the activations rotated (H512, signs), rounded to FP16 and quantized to int8 with a scale a 512-group
 // (yskn_act); each output row's codes decoded through the 4,096-pair int8 table in local memory and multiplied, a

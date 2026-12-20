@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted radiance's IQR layout and reference routines for load-time packing and CPU fallback.
 // src/kernels/cpu/iqr_cpu.cpp - IQR-V4 encoding classifier, load-time repacker/unrepacker, and CPU reference/fallback
 // kernels (written after radiance's libr4d/r4d_iqr_layout.cpp and libref/ref_{quant,gemm}.cpp).
 

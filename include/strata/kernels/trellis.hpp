@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the two YASAKANI bit orders to a shared trellis reader for matrices and cache rows.
 // include/strata/kernels/trellis.hpp - the state of a trellis code's step and its table lookup, the one place for the
 // readers that decode a bit stream through a state table: the .yskn matrices (artifact/yskn.cpp's unit_state, the GPU
 // kernels' state_of) and the KV trellis code (kv_tcq_parts.hpp).  The two bit orders are the parameters: the state's

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted radiance's IQR operations to a separate SYCL path without matrix instructions.
 // src/kernels/xe/iqr.cpp - IQR-V4 non-matrix SYCL kernels and public dispatchers (fused fwht128 activation quantizers,
 // 0-LUT Split-K DP4a GEMV for decode and fallback, single-launch vhead decode, unrotated i8 logits, and quantized
 // embedding lookup). Kept separate from src/kernels/xe/iqr_mma.cpp so this device image requires no matrix hardware.

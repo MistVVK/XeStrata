@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the KV5 encoder to search chains in parallel within one work-group per row.
 // src/kernels/xe/kv_tcq.cpp - the trellis-coded K/V cache's encoder and signed rotation (kv_tcq.hpp), after YASAKANI's
 // kvq_fast.cuh, kvq_vit2.cuh and kvx_codec.cuh, rewritten for SYCL.
 //

@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2020 OpenMMLab
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// Modified by the XeStrata contributors: integrated the OpenMMLab ADE20K palette
+// as a float table for GPU color lookup.
 // src/image/cnet_segmentation.cpp - UniFormer Small with UPerNet, on the ADE20K checkpoint's 150 classes.  The
 // backbone's local blocks are convolutions; its global blocks use the shared attention and products.  UPerNet's
 // pyramid pooling and top-down feature maps end in the ADE20K palette (OpenMMLab's ADE20KDataset).

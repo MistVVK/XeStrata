@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 the YASAKANI authors
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+# XeStrata adapted the KV5 search for training codebooks and comparing them with KVQP data.
 """tools/kv_tcq_table.py - the codebooks of the trellis-coded K/V cache (--kv tcq4 / tcq5, kv_tcq.hpp).
 
     python tools/kv_tcq_table.py init  --bits B                  a codebook from the normal quantiles (no training)

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted radiance's IQR decoding and scale evaluation for use by both SYCL kernel paths.
 // src/kernels/xe/iqr_parts.hpp - shared SYCL device decoder, scale evaluator, and internal dispatch interface for
 // IQR-V4 kernels (shared between src/kernels/xe/iqr.cpp and src/kernels/xe/iqr_mma.cpp).
 #pragma once

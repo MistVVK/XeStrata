@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted KV5 for four- and five-bit rows with a ring for deferred encoding.
 // include/strata/kernels/kv_tcq.hpp - the trellis-coded K/V cache (--kv tcq4, tcq5), after YASAKANI's KV5
 // (kvx_codec.cuh, kvq_fast.cuh, kvq_vit2.cuh; rewritten for SYCL).
 //

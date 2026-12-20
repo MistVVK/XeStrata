@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the IQR interfaces to share weight descriptors across CPU and GPU paths.
 // include/strata/kernels/iqr.hpp - model-agnostic IQR-V4 computed trellis, rotated int8, vocabulary-weighted head
 // (vhead), and fused fwht128 activation quantization interfaces (written after radiance's libr4d/r4d_iqr*.{h,cpp,hip},
 // r4d_logits_vocab.hip, r4d_fwht.h and libref/ref_{quant,gemm}.cpp).

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// XeStrata adapted radiance's grouped expert interfaces for device caches and CPU offload.
 // include/strata/kernels/iqr_moe.hpp - model-agnostic grouped MoE kernels and CPU offload/oracle over IQR-V4 weights
 // (written after radiance's libr4d/r4d_moe_iqr.hip and libref/ref_moe.cpp; small-batch routing/pack/CSR fusion after
 // kusuriya-labs/shelf commit 0a70273cc1c2a86bfe54079f9fde51d755da6916, MIT License, Copyright (c) 2026 kusuriya-labs).

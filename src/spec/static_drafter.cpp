@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted YASAKANI's specx.cpp table lookup to validate token IDs and prefer bigrams.
 // src/spec/static_drafter.cpp - see include/strata/spec/static_drafter.hpp.
 #include "strata/spec/static_drafter.hpp"
 

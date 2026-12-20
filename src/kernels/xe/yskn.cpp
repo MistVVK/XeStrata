@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the rotations to match the CPU reference and used DP4a for decode.
 // src/kernels/xe/yskn.cpp - the products of a .yskn matrix (strata/kernels/yskn.hpp), written anew in SYCL from
 // YASAKANI's a8_prologue.cuh (the activations' rotation and int8), lnord.cu (the codes through the int8 table, the
 // integer sums) and q35_kernels.cu (the output's rotation).  The Hadamard butterflies pair the same elements in the

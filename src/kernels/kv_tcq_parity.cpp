@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the KV5 search for a host check of four- and five-bit GPU cache rows.
 // src/kernels/kv_tcq_parity.cpp - parity test for the trellis-coded K/V cache (kv_tcq.hpp), 4 and 5 bits a value,
 // XeStrata's codebooks.  Validates:
 // 1. kv_append_cells' code against a host Viterbi search at the scale the GPU stored, bit for bit, and that scale one

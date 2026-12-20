@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the YASAKANI shortlist to score 512 candidates and return 16 on the GPU.
 // src/kernels/xe/shead.cpp - see include/strata/kernels/shead.hpp.
 #define STRATA_DEVICE_ARCH_TAG_TU xe_shead
 #include "strata/kernels/shead.hpp"

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Edge0
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// XeStrata adapted the Edge0 row mapping to its grouped expert and column scale interfaces.
 // include/strata/kernels/latent.hpp - the latent MoE's own kernels (Edge0-145B / Edge0-120B).
 //
 // The A stage (the experts at the latent width) is the engine's native_expert_grouped, the D stage its native_mmvq;

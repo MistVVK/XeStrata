@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2024 SageAttention team
 // SPDX-FileCopyrightText: 2025 NVIDIA CORPORATION & AFFILIATES (comfy-kitchen)
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the SageAttention probability path from comfy-kitchen to pack four unsigned
+// bytes per word and compute row sums with DP4a.
 // src/kernels/xe/flash_attn_i8.cpp - flash_attn's int8 path (flash_attn.hpp: flash_attn_i8): the attention's
 // unmasked rows with Q . K^T and P . V on the int8 matrix instructions (SageAttention's scheme), for every model that
 // takes it.

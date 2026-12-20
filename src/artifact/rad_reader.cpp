@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted radiance's reader to validate mapped data and parse numeric strings in metadata.
 // src/artifact/rad_reader.cpp - model-agnostic .rad v2 container reader (see include/strata/artifact/rad_reader.hpp).
 
 #include "strata/artifact/rad_reader.hpp"

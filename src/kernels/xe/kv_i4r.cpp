@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// XeStrata adapted the i4r and i6r rotations for several sub-group sizes and a local memory fallback.
 // src/kernels/xe/kv_i4r.cpp - SYCL kernels for the rotated low-bit K/V cache (--kv i4r, i6r), after radiance's
 // abi/rad_kv_i4r.h, with configurable Sink-16 support from kusuriya-labs/shelf
 // (0a70273cc1c2a86bfe54079f9fde51d755da6916, MIT).

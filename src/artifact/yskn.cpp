@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted YASAKANI format checks and trellis decoding for its reader and CPU reference.
 // src/artifact/yskn.cpp - the .yskn v1 and v2 container reader and CPU reference decoders (strata/artifact/yskn.hpp).
 #include "strata/artifact/yskn.hpp"
 

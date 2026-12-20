@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted radiance's verification algorithms for a shared host and device header.
 // include/strata/spec/traversal_verify.hpp - Traversal Verification (Weng et al., arXiv:2505.12398) and
 // Recursive Rejection Sampling (Sequoia, Chen et al. 2024) for exact speculative sampling.
 //

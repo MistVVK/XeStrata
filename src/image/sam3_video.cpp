@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the vLLM-Omni video rules to compare masks on the host and run the network on the GPU.
 // src/image/sam3_video.cpp - see include/strata/image/sam3_video.hpp.  A frame's steps, in the order of
 // vLLM-Omni's step: detect; propagate each bucket from its memory; associate; hot start;
 // recondition (every recondition_every frames); suppress the recently occluded; encode the frame's memory; add the new

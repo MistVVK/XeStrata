@@ -3,6 +3,8 @@
 // SPDX-FileCopyrightText: 2026 ruc1j
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// Modified by the XeStrata contributors: adapted YASAKANI's Gumbel pick to draw
+// from at most 20 candidates in the first work-item of each row.
 // src/kernels/xe/sampler.cpp - the Xe port of Strata's src/kernels/cuda/sampler.cu: the sampler chain in llama.cpp's order
 // (penalties -> top_k -> top_p -> min_p -> temperature -> pick), one work-group of 1024 per token over the
 // vocabulary.  See the CUDA source for the order, the tie rule and the cost notes.

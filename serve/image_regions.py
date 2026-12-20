@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-FileCopyrightText: 2024 Microsoft and The HuggingFace Inc. team
 # SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+# Modified by the XeStrata contributors: integrated the Florence-2 grounding list
+# as GROUNDING_SKIP in this module without changing the words.
 """serve/image_regions.py - words to masks, and the background taken away: the image tools' auxiliary models in the
 image engine (src/image: sam3, florence2, birefnet), their weights image_aux's.
 

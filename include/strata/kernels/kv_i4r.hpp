@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
-// include/strata/kernels/kv_i4r.hpp - rotated low-bit K/V cache (--kv i4r, i6r, k5v4), after radiance's
-// abi/rad_kv_i4r.h, adapted to XeStrata's separate paged K and V pools, with the k5v4 format (asymmetric 4.75-bit
-// rotated K/V, g=32 6-bit hierarchical scale and Adaptive 2-Mode MidRise/Gauss codebook) from kusuriya-labs/shelf
-// (MIT).
+// include/strata/kernels/kv_i4r.hpp - rotated low-bit K/V cache (--kv i4r, i6r, k5v4).
+// XeStrata adapted radiance's abi/rad_kv_i4r.h for separate paged K and V pools.
+// The k5v4 format comes from kusuriya-labs/shelf (MIT): asymmetric 4.75-bit rotated K/V,
+// 6-bit hierarchical scales for groups of 32 and an Adaptive 2-Mode MidRise/Gauss codebook.
 //
 // Each K or V head row (head_dim 64, 128 or 256) is rotated by the orthogonal signed Sylvester Hadamard matrix
 // R = H D / sqrt(HD), where D flips the sign of dimension i whenever bit i of kI4rSigns is set, and then quantized

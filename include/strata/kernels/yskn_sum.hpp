@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the sums in YASAKANI's lnord.cu into shared CPU and GPU functions.
 // include/strata/kernels/yskn_sum.hpp - the .yskn products' fixed-point integer sum across 512-groups, in one place
 // so the CPU reference (src/artifact/yskn.cpp) and the GPU kernels (src/kernels/xe/yskn.cpp, yskn_mma.cpp) compute
 // the same bits: YASAKANI's lnord.cu (each group's activation scale alpha[g] as round(alpha[g] / max(alpha) * 2^24),

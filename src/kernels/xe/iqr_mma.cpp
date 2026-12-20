@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted radiance's IQR products to multiple matrix engines with a low-memory fallback.
 // src/kernels/xe/iqr_mma.cpp - 3-GPU int8 matrix-engine kernels (Intel XMX 8x16x32 / 8x8x32, NVIDIA sm_80+ mma.sync
 // m16n8k32, AMD RDNA3/4 WMMA 16x16x16, and portable joint_matrix 16x16x16) for IQR-V4 computed-trellis (TrellisMad),
 // SignedI8, and multi-class vhead lm_head. Includes 2-stage dequant-once + BM=64 x BN=128 tiled INT8 MMA for large-M

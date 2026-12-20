@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the video rules for a frame stream with its own mask overlap and confirmation checks.
 // include/strata/image/sam3_video.hpp - SAM 3.1's video segmentation: every frame the detector finds the words'
 // instances, the multiplex tracker (sam3.hpp's video section) carries the objects found before, and the two are
 // matched.  The rules follow vLLM-Omni's sam3_video.py (2b610b3, Apache-2.0: its association, hot start, occlusion

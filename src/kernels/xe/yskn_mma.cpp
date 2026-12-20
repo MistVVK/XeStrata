@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the integer sums to matrix tiles with independent sub-groups.
 // src/kernels/xe/yskn_mma.cpp - the decode's .yskn product on the int8 matrix units (yskn_mma.hpp,
 // strata/kernels/yskn.hpp), written anew in SYCL from YASAKANI's lnord.cu and a8_prologue.cuh as the DP4a form
 // (src/kernels/xe/yskn.cpp) is, on the matrix parts the engine already shares: RDNA3's and RDNA4's int8 WMMA

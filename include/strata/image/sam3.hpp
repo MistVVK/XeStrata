@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the vLLM-Omni detector design to a C++ interface for its image tools.
 // include/strata/image/sam3.hpp - SAM 3's detector (Meta's Segment Anything 3; the weights under the SAM License,
 // downloaded when first needed after the user agreed to it): the words-to-masks model of the image tools
 // (find_region, edit_region, /v1/images/segmentations).  Its parts follow vLLM-Omni's port

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the radiance MoE reference for checks alongside CPU expert offload.
 // src/kernels/cpu/iqr_moe_cpu.cpp - model-agnostic IQR MoE blob layout/repackers, scratch sizing, exact CPU reference
 // oracle (written after radiance's libref/ref_moe.cpp), and low-VRAM CPU expert offload routines.
 

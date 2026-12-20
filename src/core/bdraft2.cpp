@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 the YASAKANI authors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted load_bdraft to use the target model's output head, including GGUF weights.
 // The YASAKANI block drafter's weights (engine35.cpp's load_bdraft, written anew).
 #include "strata/core/bdraft2.hpp"
 

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Edge0
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// XeStrata adapted the Edge0 dot product for scalar and AVX2 paths that follow the GPU's block order.
 // src/kernels/cpu/latent_rows.cpp - the latent MoE's CPU-share rows.  See the header.
 //
 // The U product's integer chain is the GPU kernel's (src/kernels/xe/latent.cpp): the exact 32-value integer

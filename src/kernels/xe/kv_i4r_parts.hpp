@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 kusuriya-labs
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// XeStrata adapted the i4r and i6r row calculations for shared host and device use.
 // src/kernels/xe/kv_i4r_parts.hpp - device/host helpers for the rotated low-bit K/V cache (kv_i4r.hpp), shared by
 // kv_i4r.cpp, qsa_decode_attn_parts.hpp, attn_parts.hpp, flash_attn.cpp, prompt_attn.cpp and kv_split_decode.cpp;
 // after radiance's abi/rad_kv_i4r.h, with the k5v4 format from kusuriya-labs/shelf (MIT).

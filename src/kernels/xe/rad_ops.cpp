@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted radiance's model operations for GPU prefill and draft candidate scoring.
 // src/kernels/xe/rad_ops.cpp - shared GPU helper kernels for .rad v2 models and .rad-embedded DFlash2 drafters.
 
 #include "strata/kernels/rad_ops.hpp"

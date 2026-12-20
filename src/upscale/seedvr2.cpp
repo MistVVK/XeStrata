@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: the ComfyUI-SeedVR2_VideoUpscaler contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the SeedVR2 crossfade to compute the retained weight with a squared cosine.
 // src/upscale/seedvr2.cpp - see include/strata/upscale/seedvr2.hpp.
 
 #include "strata/upscale/seedvr2.hpp"

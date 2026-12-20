@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Edge0
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// XeStrata adapted the Edge0 pack readers to share column scale handling with the expert loader.
 // include/strata/core/latent.hpp - the latent MoE pack's readers (Edge0-145B / Edge0-120B, Qwen3.8-Flash-Next's
 // shell with experts at a latent width): the D/U dense file, the experts' A file, the group labels, the
 // native_experts.txt v6 manifest and the Q3_K column scales.  Written after edge0-strata's latent_dense.cpp,

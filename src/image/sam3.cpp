@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the detector to the image engine using the checkpoint's native tensor names.
 // src/image/sam3.cpp - see include/strata/image/sam3.hpp.  The order of the operations, the layers' wiring and the
 // constants follow vLLM-Omni's sam3_model.py (15bb15d, Apache-2.0); the tensor names are the native checkpoint's.
 
