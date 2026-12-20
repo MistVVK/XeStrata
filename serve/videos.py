@@ -755,9 +755,9 @@ def upscale(svc, gen, job: dict, source: Path, stem: Path, progress: Callable[[i
     where it fits (auto), then the engine's UPSV in the image jobs' GPU turn -> {"path", "mime", "figures"}."""
     img.refuse_during_long_job(svc, gen)
     img.upscaler_weights(gen, job)
-    img.seedvr2_or_realesrgan(gen, job)
     t0 = time.monotonic()
     with img.gpu_turn(svc, gen, job, cancel) as policy:
+        img.seedvr2_or_realesrgan(gen, job)
         # the long job (images.long_job_left): other image requests, and the chat's when its engine made way, are
         # refused at once with the seconds left; under the other policies the chat's run at the chunks' ends
         state = {"started": time.monotonic(), "done": 0, "total": int(job["source"]["frames"]), "policy": policy,

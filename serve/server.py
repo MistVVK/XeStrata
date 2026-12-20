@@ -93,6 +93,7 @@ from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import kernel_check  # noqa: E402
 from serve import telemetry  # noqa: E402
+from serve import card_lease  # noqa: E402
 from serve import device_libs  # noqa: E402
 from serve import release_check  # noqa: E402
 from serve import loop_guard  # noqa: E402
@@ -100,6 +101,7 @@ from serve import debuglog  # noqa: E402
 from serve import script_guard  # noqa: E402
 from serve import context_compress  # noqa: E402
 from serve import cache_telemetry  # noqa: E402
+from serve import flex_wss_auto  # noqa: E402
 from serve.structured import (StructuredOutputError, answer_grammar, checked_calls, constrained_tools,  # noqa: E402
                               call_names_grammar, extract_json, prepare_format, strict_schemas, tool_grammar,
                               validated_json)
@@ -1356,12 +1358,22 @@ class StrataEngine:
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        self._info_duplicates: list[str] = []
+        self._on_exit_cb: Callable[..., None] | None = None
+        self._pending_topo_gen: int | None = None
+        self.topo_gen: int = int(self.__dict__.get("topo_gen", 1) or 1)
+        if env is not None:
+            tg_env = envvars.get("TOPO_GEN", env=env)
+            if tg_env and str(tg_env).isdigit() and int(tg_env) > 0:
+                self.topo_gen = int(tg_env)
+        self.proc_start: float | None = None
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.silent_note = None
         self.last_err = None
+        self._active_wss: tuple[Any, int] = (0.0, 0)
         try:                            # a ready-made engine's BUILD.json says its version
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
@@ -1405,13 +1417,17 @@ class StrataEngine:
             self.proc = popen("the XeStrata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
                               bufsize=1, env=env, **pin)
-        except OSError:                                  # nothing started: the narrator stops, the log handle goes back
+        except OSError as exc:                           # nothing started: the narrator stops, the log handle goes back
             loading.set()
             if log and not isinstance(self.log, int):
                 self.log.close()
+            with contextlib.suppress(Exception):
+                setattr(exc, "_verified_exited", True)
             raise
         # THIS start's process: a close() on another thread may set self.proc to None meanwhile (#4792)
         proc = self.proc
+        spawn_pid = proc.pid if proc is not None else None
+        spawn_pstart = vram_ledger.process_start(spawn_pid) if spawn_pid is not None else None
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
         # stays for _pump (one reader at a time)
         ready_q: queue.Queue = queue.Queue()
@@ -1450,9 +1466,13 @@ class StrataEngine:
                 if downgrades.from_info_line(line, "text engine"):
                     continue
                 if line.startswith("INFO "):
-                    for kv in line.split()[1:]:
-                        k, _, v = kv.partition("=")
-                        self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                    parsed_kv, dups = card_lease.parse_info_line_checked(line)
+                    if dups:
+                        self._info_duplicates.extend(dups)
+                    for k, v in parsed_kv.items():
+                        if k in self.info and k in card_lease.TOPO_INFO_KEY_SET:
+                            self._info_duplicates.append(k)
+                        self.info[k] = v
                 if line.startswith("READY"):
                     f = line.split()
                     self.max_context = int(f[1])
@@ -1518,13 +1538,25 @@ class StrataEngine:
             lines = [x for x in tail.split("\n")[2:] if x.strip()]
             if tail and lines and all(x.strip().startswith("[xestrata]") for x in lines):
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
-            raise EngineDied(why + (f" (see {log})" if log else "") + note +
+            polled = proc.poll()
+            exited_verified = polled is not None
+            if exited_verified and spawn_pid is not None:
+                live_start = vram_ledger.process_start(spawn_pid)
+                if live_start is not None and (spawn_pstart is None or abs(live_start - spawn_pstart) < 1e-3):
+                    exited_verified = False
+            err = EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
+            err._verified_exited = exited_verified  # type: ignore[attr-defined]
+            err._spawn_pid = spawn_pid  # type: ignore[attr-defined]
+            err._spawn_proc_start = spawn_pstart  # type: ignore[attr-defined]
+            err._spawn_proc = None if exited_verified else proc  # type: ignore[attr-defined]
+            raise err
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
         if self.info.get("engine"):
             self.info["version"] = str(self.info["engine"])
+        self.proc_start = vram_ledger.process_start(proc.pid) if proc is not None else None
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
@@ -1732,8 +1764,15 @@ class StrataEngine:
         """Release GPU/RAM between requests, retaining the spawn config for automatic reloading.  `keep_arena`: an image
         job's unload, after which the experts stay in the server's arena (kept_arena) but for those arena_drop gave
         up; any other unload gives the whole arena back."""
+        old_pid = getattr(self.proc, "pid", None)
+        old_start = getattr(self, "proc_start", None)
+        old_gen = int(getattr(self, "topo_gen", 1) or 1)
         self.close()
         self.unloaded = True
+        cb = getattr(self, "_on_exit_cb", None)
+        if callable(cb):
+            with contextlib.suppress(Exception):
+                cb(old_pid, old_start, old_gen)
         kept = getattr(self, "kept_arena", None)
         if kept is not None:
             kept.after_unload(keep_arena)
@@ -1987,15 +2026,34 @@ class StrataEngine:
         """The engine's first lines up to READY, for a read that can time out; None when its output closed first."""
         line_process.pump_lines(proc, out, ready_only=True)
 
-    def restart(self, tries: int = 3):
+    def restart(self, tries: int = 3, *, topo_gen: int | None = None):
         """Start the engine again (the same command) after it died; the new process has its own line queue.
         close() ends and waits for the old process first (EngineStuck when it cannot be ended).  A start that still
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
-        (PR #637)."""
-        info = dict(self.info)
+        (PR #637). Strips the 8 topology INFO keys from the prior generation and propagates monotonic
+        `XESTRATA_TOPO_GEN` to the new child process (v5 §5.1)."""
+        info = {k: v for k, v in self.info.items() if k not in card_lease.TOPO_INFO_KEY_SET}
+        old_pid = getattr(self.proc, "pid", None)
+        old_start = getattr(self, "proc_start", None)
+        old_gen = int(getattr(self, "topo_gen", 1) or 1)
+        pending_gen = self.__dict__.pop("_pending_topo_gen", None)
+        if topo_gen is None:
+            topo_gen = pending_gen
+        next_gen = int(topo_gen) if topo_gen is not None and int(topo_gen) > 0 else old_gen + 1
+        self.topo_gen = next_gen
+        self._active_wss = (0.0, 0)
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
+            cb = getattr(self, "_on_exit_cb", None)
+            if callable(cb) and old_pid is not None:
+                with contextlib.suppress(Exception):
+                    cb(old_pid, old_start, old_gen)
+            spawn_args = self.spawn
+            if isinstance(spawn_args, tuple) and len(spawn_args) >= 5:
+                base_env = dict(os.environ) if spawn_args[4] is None else dict(spawn_args[4])
+                envvars.put(base_env, "TOPO_GEN", str(next_gen))
+                spawn_args = (*spawn_args[:4], base_env, *spawn_args[5:])
             for i in range(tries):
                 # #344: not alive until READY - __init__ sets max_context to 0 and blocks until the engine says
                 # READY, and a request that saw alive() in that window skipped load() and failed with "context
@@ -2003,7 +2061,7 @@ class StrataEngine:
                 self.ended = True
                 try:
                     # (a test's subclass starts again as itself; spawn_kw is not there for one built without __init__)
-                    self.__init__(*self.spawn, **getattr(self, "spawn_kw", {}))   # type: ignore[misc]
+                    self.__init__(*spawn_args, **getattr(self, "spawn_kw", {}))   # type: ignore[misc]
                     break
                 except RuntimeError:
                     rc = None
@@ -2187,6 +2245,30 @@ class StrataEngine:
             keys += f" script_pending={sgt['pending']}" if sgt.get("pending") else ""
             keys += " script_code=1" if sgt.get("code") else ""
             keys += " script_alt=1" if sgt.get("alt") else ""
+        ws = sampling.get("wss_scale")
+        if isinstance(ws, str) and ws.strip().lower() == "auto":
+            keys += " wss_scale=auto"
+        elif isinstance(ws, (int, float)) and not isinstance(ws, bool) and float(ws) >= 0.0:
+            keys += f" wss_scale={float(ws)!r}"
+        wseed = sampling.get("wss_seed")
+        if isinstance(wseed, int) and not isinstance(wseed, bool) and wseed >= 0:
+            keys += f" wss_seed={wseed}"
+        fl = sampling.get("flex_lambda")
+        if isinstance(fl, (int, float)) and not isinstance(fl, bool) and float(fl) > 0.0:
+            keys += f" flex_lambda={float(fl)!r}"
+            fa = sampling.get("flex_alpha")
+            if isinstance(fa, (int, float)) and not isinstance(fa, bool) and 0.0 < float(fa) <= 1.0:
+                keys += f" flex_alpha={float(fa)!r}"
+            fm = sampling.get("flex_max_tokens")
+            if isinstance(fm, int) and not isinstance(fm, bool) and fm >= 0:
+                keys += f" flex_max_tokens={fm}"
+            fn = sampling.get("flex_neg_ids")
+            if isinstance(fn, (list, tuple)) and fn:
+                pts = [str(int(x)) for x in fn if isinstance(x, int) and not isinstance(x, bool) and x >= 0]
+                if pts:
+                    keys += " flex_neg_ids=" + ",".join(pts)
+            elif isinstance(fn, str) and fn.strip():
+                keys += f" flex_neg_ids={fn.strip()}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -2595,6 +2677,8 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
+        req_wss, has_flex = self._parse_req_wss_and_flex(sampling)
+        exclusive_solo = bool(has_flex or req_wss != (0.0, 0))
         keys = self.sampling_keys(sampling or {})
         cache_key = (sampling or {}).get("prompt_cache_key") or (sampling or {}).get("session_id")
         cache_key = cache_key if isinstance(cache_key, str) and cache_key else None
@@ -2638,9 +2722,34 @@ class StrataEngine:
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                need_wss_restore = (req_wss == (0.0, 0) and getattr(self, "_active_wss", (0.0, 0)) != (0.0, 0))
+                if exclusive_solo or need_wss_restore:
+                    while True:
+                        with self.slot_cv:
+                            slots_busy = any(self.slot_busy) or bool(self.slot_claims) or bool(self.slot_releasing)
+                        if not slots_busy:
+                            break
+                        if holding:
+                            self.ctl.release()
+                            holding = False
+                        with self.slot_cv:
+                            if any(self.slot_busy) or self.slot_claims or self.slot_releasing:
+                                self.slot_cv.wait(timeout=0.2)
+                        if cancel.is_set():
+                            return
+                        ok = yield from self._take_control(cancel, len(prompt))
+                        if not ok:
+                            return
+                        holding, born = True, self.gen
+                    need_wss_restore = (req_wss == (0.0, 0) and getattr(self, "_active_wss", (0.0, 0)) != (0.0, 0))
+                    if need_wss_restore:
+                        sampling = {**(sampling or {}), "wss_scale": 0.0}
+                        keys = self.leg_keys(sampling, len(out)) if out else self.sampling_keys(sampling)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
-                if getattr(self, "inkling_engine", False) and self.batch > 1:
+                if exclusive_solo:
+                    solo = left >= 1
+                elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     if alone and isinstance(cache_key, tuple):
                         with self.slot_cv:
                             route = self.pick_slot(prompt, cache_key)
@@ -2671,6 +2780,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     if own_lp is not None:
                         self.lp_lines = own_lp
+                    self._active_wss = req_wss
                     self._send(f"{head} {prompt_wire}")
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
@@ -2693,13 +2803,19 @@ class StrataEngine:
                                     reserved = picked
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}")
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way):
+                    for x in self._control(
+                        cancel,
+                        pending.append,
+                        stop_when=None if exclusive_solo else others,
+                        on_quiet=None if exclusive_solo else give_way,
+                    ):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
-                            give_way()
+                            if not exclusive_solo:
+                                give_way()
                             yield None
                     phase = "none"                          # its DONE is read
                     while pending:
@@ -2830,6 +2946,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if own_lp is not None:
                         self.lp_lines = own_lp
+                    self._active_wss = req_wss
                     self._send(f"{head} {prompt_wire}")
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     if hasattr(self, "conv_checkpoints"):
@@ -3203,6 +3320,26 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
+    @staticmethod
+    def _parse_req_wss_and_flex(sampling: dict | None) -> tuple[tuple[Any, int], bool]:
+        smp = sampling or {}
+        ws = smp.get("wss_scale")
+        wseed_raw = smp.get("wss_seed")
+        wseed = int(wseed_raw) if isinstance(wseed_raw, int) and not isinstance(wseed_raw, bool) else 0
+        if isinstance(ws, str) and ws.strip().lower() == "auto":
+            req_wss: tuple[Any, int] = ("auto", wseed)
+        elif isinstance(ws, (int, float)) and not isinstance(ws, bool) and float(ws) > 0.0:
+            req_wss = (round(float(ws), 7), wseed)
+        else:
+            req_wss = (0.0, 0)
+        fl = smp.get("flex_lambda")
+        fneg = smp.get("flex_neg_ids")
+        has_flex = bool(
+            isinstance(fl, (int, float)) and not isinstance(fl, bool) and float(fl) > 0.0
+            and isinstance(fneg, (list, tuple)) and len(fneg) > 0
+        )
+        return req_wss, has_flex
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
@@ -3213,6 +3350,11 @@ class StrataEngine:
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
+        req_wss = (0.0, 0)
+        if not prefill_only:
+            req_wss, _ = self._parse_req_wss_and_flex(sampling)
+            if req_wss == (0.0, 0) and getattr(self, "_active_wss", (0.0, 0)) != (0.0, 0):
+                sampling = {**(sampling or {}), "wss_scale": 0.0}
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         self.own_lp_lines(sampling, cancel)             # this request's LP lines only
@@ -3224,6 +3366,8 @@ class StrataEngine:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
         try:
+            if not prefill_only:
+                self._active_wss = req_wss
             self.proc.stdin.write(f"{head} {','.join(map(str, ids))}\n")
             self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died (not the client)
@@ -3652,6 +3796,7 @@ PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")
 
 
 class Vision:
+    _svc: Any = None
     """The resident image encoder: `xestrata-vision` (the engine's vision encoder + the mmproj file, on the GPU or the
     CPU) reads `ENC <image> <out>` lines and writes each image's embeddings; results are cached by the image's hash,
     so a conversation that sends the same picture again (every turn, with most clients) encodes it once.
@@ -4646,11 +4791,26 @@ class EngineVision(Vision):
                             img.write_bytes(data)
                             jobs.append((img, part))
                         use_budget = eff_max > 0 and (eff_max, eff_min) != (start_max, start_min)
-                        lines = self.engine.encode_images(
-                            jobs, register=register,
-                            max_tokens=eff_max if use_budget else 0,
-                            min_tokens=eff_min if use_budget else 0,
-                        )
+                        svc = getattr(self, "_svc", None)
+                        cl = getattr(svc, "card_lease", None) if svc is not None else None
+                        ticket = cl.acquire_exec_ticket("vision_dynamic") if cl is not None else None
+                        ctl = (getattr(self.engine, "ctl", None)
+                               if (svc is not None and bool(getattr(self.engine, "batch", False))) else None)
+                        got_ctl = False
+                        try:
+                            if ctl is not None:
+                                ctl.acquire()
+                                got_ctl = True
+                            lines = self.engine.encode_images(
+                                jobs, register=register,
+                                max_tokens=eff_max if use_budget else 0,
+                                min_tokens=eff_min if use_budget else 0,
+                            )
+                        finally:
+                            if got_ctl and ctl is not None:
+                                ctl.release()
+                            if cl is not None and ticket is not None:
+                                cl.release_exec_ticket(ticket)
                         for (key, stem, _), (_, part), line in zip(group, jobs, lines):
                             parts = line.split()
                             n = int(parts[1])
@@ -4804,19 +4964,42 @@ class Translation:
         return room is None or room + self.entry_mib >= self.need_mib()
 
     def _stop(self) -> None:
-        """The engine ended and its ledger entry given back (the caller holds the lock)."""
+        """The engine ended and its ledger entry given back (the caller holds the lock).
+        Does NOT swallow EngineStuck (v5 §5.4): keeps references, ledger entry, and lease token until exit."""
         if self.ledger is not None and self.entry is not None:
             self.ledger.releasing(self.entry)
         if self.engine is not None:
-            with contextlib.suppress(EngineStuck):
-                self.engine.close()
+            self.engine.close()
         self.engine = None
         if self.ledger is not None and self.entry is not None:
             self.ledger.remove(self.entry)
         self.entry, self.entry_mib, self.partial = None, 0, False
-        if self.borrowed:
+        tok = getattr(self, "_lease_token", None)
+        self._lease_token = None
+        if tok is not None and self.svc is not None and hasattr(self.svc, "card_lease"):
+            self.borrowed = False
+            self.svc.card_lease.return_helper(tok, say=self._say)
+            pci = envvars.get("GPU_PCI", env=self._env())
+            if pci:
+                self.svc.card_lease.notify_vram_freed(pci, say=self._say)
+        elif self.borrowed:
             self.borrowed = False
             images_api.helper_return_later(self.svc, self._helper_holder(), self._say)
+
+    def evict_for_priority(self, pcis: set[str], deadline: float) -> None:
+        """Priority eviction callback from CardLeaseManager (PreDrain / image/video > translation, v5 §5.4)."""
+        pci = card_lease.normalize_pci(envvars.get("GPU_PCI", env=self._env()))
+        if pcis and pci and pci not in pcis:
+            return
+        rem = max(0.1, deadline - time.monotonic())
+        if not self.lock.acquire(timeout=rem):
+            return
+        try:
+            if self.engine is not None:
+                self._say("stopping translation model to yield GPU to higher-priority work")
+                self._stop()
+        finally:
+            self.lock.release()
 
     def _env(self) -> dict:
         return dict(self.env or os.environ)
@@ -4907,7 +5090,7 @@ class Translation:
         same = images_api.gpu_key(imgs.default.engine.env) == images_api.gpu_key(self._env())
         return imgs if same else None
 
-    def _start(self) -> None:
+    def _start(self, *, pre_borrowed_token=None, pre_borrowed: bool = False) -> None:
         """The tokenizer and the engine (the caller holds the lock); RuntimeError with the reason when it fails."""
         self._tokenizer()
         if self.engine is not None and self.engine.alive():
@@ -4920,7 +5103,12 @@ class Translation:
         env = self._env()
         args = self.args()
         need, cap = self.need_mib(), None
-        if self.helper_card and self.svc is not None:   # the text model's helper card: closed while the engine runs
+        if pre_borrowed_token is not None:
+            self._lease_token = pre_borrowed_token
+            self.borrowed = True
+        elif pre_borrowed:
+            self.borrowed = True
+        elif self.helper_card and self.svc is not None:   # fallback for direct callers
             self.borrowed = images_api.helper_borrow(self.svc, self.helper_card, self._helper_holder(), self._say,
                                                      card_env=env)
         if self.gpu != "cpu":
@@ -4937,7 +5125,8 @@ class Translation:
             self.engine = StrataEngine(self.exe, args, log=self.log_path, env=env)
         except (OSError, RuntimeError, EngineDied) as e:
             self.engine = None
-            self._stop()
+            with contextlib.suppress(EngineStuck):
+                self._stop()
             self.error = str(e)
             raise RuntimeError(f"the translation model did not start: {e}") from None
         if self.ledger is not None and self.entry is not None and self.engine.proc is not None:
@@ -4989,11 +5178,59 @@ class Translation:
         past the context."""
         cancel = cancel or threading.Event()
         out: list = []
+        # Two-phase lock (v5 §5.4): never hold `self.lock` while acquiring `models.gpu` (wait_or_split) or
+        # `svc.fifo` (CardLeaseManager.borrow_helper), preventing ABBA deadlock with PreDrain / images.
+        for _attempt in range(3):
+            with self.lock:
+                tok = self._tokenizer()
+                all_ids = [tok.encode(p, parse_special=True) for p in prompts]
+                need_start = (self.engine is None or not self.engine.alive() or self._room_back())
+                snap_key = (self.model.name, self.path, self.gpu, self.helper_card)
+                snap_env = self._env()
+                snap_helper = self.helper_card
+                cl = getattr(self.svc, "card_lease", None) if self.svc is not None else None
+                snap_gen = cl.current_topo_gen() if cl is not None else 0
+                if not need_start:
+                    break
+            # Phase 2: outside self.lock — acquire long-lived helper token and evict idle images.
+            borrowed_token = None
+            borrowed_legacy = False
+            if snap_helper and self.svc is not None:
+                if cl is not None:
+                    try:
+                        borrowed_token = cl.borrow_helper(
+                            snap_helper, "translation", cancel=cancel, card_env=snap_env, say=self._say
+                        )
+                    except card_lease.LeaseError as e:
+                        self._say(f"helper GPU not handed over ({e})")
+                else:
+                    borrowed_legacy = images_api.helper_borrow(
+                        self.svc, snap_helper, self._helper_holder(), self._say, cancel=cancel, card_env=snap_env
+                    )
+            try:
+                self.wait_or_split(2 * sum(len(x) for x in all_ids), cancel)
+                with self.lock:
+                    cur_key = (self.model.name, self.path, self.gpu, self.helper_card)
+                    cur_gen = cl.current_topo_gen() if cl is not None else 0
+                    if cur_key != snap_key or (borrowed_token is not None and cur_gen != snap_gen):
+                        # Concurrent switch() or topology change; release token outside lock and retry.
+                        pass
+                    else:
+                        self._start(pre_borrowed_token=borrowed_token, pre_borrowed=borrowed_legacy)
+                        borrowed_token = None
+                        borrowed_legacy = False
+                        break
+            finally:
+                if borrowed_token is not None and cl is not None:
+                    cl.return_helper(borrowed_token, say=self._say)
+                elif borrowed_legacy and self.svc is not None:
+                    images_api.helper_return_later(self.svc, self._helper_holder(), self._say)
+
         with self.lock:
             tok = self._tokenizer()
             all_ids = [tok.encode(p, parse_special=True) for p in prompts]
-            self.wait_or_split(2 * sum(len(x) for x in all_ids), cancel)
-            self._start()
+            if self.engine is None or not self.engine.alive():
+                self._start()
             assert self.engine is not None and self.tok is not None
             t0, done_tokens = time.monotonic(), 0
             for i, ids in enumerate(all_ids):
@@ -5077,6 +5314,54 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     print("[xestrata] effort_position end: a request's non-default reasoning effort goes right before the answer, so "
           "changing it keeps the cached conversation", flush=True)
     return ["--tail-role-token", str(role[0])]
+
+
+def _layer_split_off(cfg: dict) -> bool:
+    """Top-level XESTRATA_LAYER_SPLIT=off check across process env and config env (v5 §6.1)."""
+    if str(envvars.get("LAYER_SPLIT") or "").strip().lower() == "off":
+        return True
+    cenv = cfg.get("env")
+    if isinstance(cenv, dict) and str(envvars.get("LAYER_SPLIT", env=cenv) or "").strip().lower() == "off":
+        return True
+    return False
+
+
+_SPLIT_HELPER_VALUE_FLAGS = frozenset({
+    "--layer-split", "--split-device", "--split-order", "--split-roles",
+    "--remote-device", "--mix-helper-device",
+    "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3",
+    "--tp", "--pipeline-windows", "--split-skip-mode",
+})
+_SPLIT_HELPER_BOOL_FLAGS = frozenset({"--split-skip-if-fits"})
+
+
+def _strip_split_and_helper_args(args: list[str]) -> list[str]:
+    """Strip explicit or implicit multi-GPU split/helper flags and their values when XESTRATA_LAYER_SPLIT=off."""
+    out: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        a = str(args[i])
+        if a in _SPLIT_HELPER_BOOL_FLAGS:
+            i += 1
+            continue
+        if a in _SPLIT_HELPER_VALUE_FLAGS:
+            i += 2 if i + 1 < n else 1
+            continue
+        if any(a.startswith(f + "=") for f in _SPLIT_HELPER_VALUE_FLAGS) or \
+                any(a.startswith(f + "=") for f in _SPLIT_HELPER_BOOL_FLAGS):
+            i += 1
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def _binary_supports_auto_elastic(cfg: dict) -> bool | None:
+    exe = os.path.join(cfg.get("cwd") or ".", str(cfg["exe"])) if cfg.get("exe") else None
+    if not exe:
+        return None
+    return engine_has_text(exe, b"auto-elastic")
 
 
 def engine_silence_s(cfg: dict) -> float:
@@ -5199,23 +5484,47 @@ def engine_args(cfg: dict) -> list[str]:
         mn = cfg["vision"].get("min_tokens")
         if isinstance(mn, int) and mn > 0 and "--vision-min-tokens" not in args:
             args += ["--vision-min-tokens", str(mn)]
-    if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
-        args += ["--layer-split", layer_split_value(cfg)]
-    # the Xe engine's layer split (setup --gpus): the later GPUs by PCI address; XESTRATA_LAYER_SPLIT=off (setup --gpu N
-    # for one start) runs on the first card alone
-    if cfg.get("split_pci") and "--layer-split" not in args and envvars.get("LAYER_SPLIT") != "off":
-        args += ["--layer-split", layer_split_value(cfg), "--split-device", ",".join(cfg["split_pci"])]
-        # "gpu_order": "as_given": the auto split keeps the cards in the config's order (upstream be8db787)
-        if cfg.get("gpu_order") == "as_given" and "--split-order" not in args:
-            args += ["--split-order", "as-given"]
-        # "split_skip_if_fits": true (opt-in, upstream 18ad40c0d): the first card alone when it holds every profiled
-        # expert with the KV
-        if cfg.get("split_skip_if_fits") and "--split-skip-if-fits" not in args:
-            args.append("--split-skip-if-fits")
-        # the image jobs on a later card of the text model's (image_helper_card): that card is a helper expert cache
-        # or none, never a stage - the server closes a helper for each image job and opens it again after
-        if image_helper_card(cfg) and "--split-roles" not in args:
-            args += ["--split-roles", "helper"]
+    split_off = _layer_split_off(cfg)
+    if split_off:
+        args = _strip_split_and_helper_args(args)
+    else:
+        if "--split-roles" in args[:-1]:
+            sr_val = str(args[args.index("--split-roles") + 1]).strip().lower()
+            if sr_val == "auto-elastic" and _binary_supports_auto_elastic(cfg) is False:
+                raise ValueError("--split-roles auto-elastic is not supported by this engine binary")
+        if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
+            args += ["--layer-split", layer_split_value(cfg)]
+        # the Xe engine's layer split (setup --gpus): the later GPUs by PCI address; XESTRATA_LAYER_SPLIT=off (setup
+        # --gpu N for one start) runs on the first card alone
+        if cfg.get("split_pci") and "--layer-split" not in args:
+            args += ["--layer-split", layer_split_value(cfg), "--split-device", ",".join(cfg["split_pci"])]
+            # "gpu_order": "as_given": the auto split keeps the cards in the config's order (upstream be8db787)
+            if cfg.get("gpu_order") == "as_given" and "--split-order" not in args:
+                args += ["--split-order", "as-given"]
+            # "split_skip_if_fits": explicit user True -> --split-skip-if-fits; explicit False -> --split-skip-mode off;
+            # implicit/auto leaves C++ SplitSkipMode::Auto active (M03, without modifying serve/autotune.py).
+            explicit_keys = set(cfg.get("_explicit_keys") or ())
+            if "split_skip_if_fits" in explicit_keys:
+                if cfg.get("split_skip_if_fits") is True and "--split-skip-if-fits" not in args:
+                    args.append("--split-skip-if-fits")
+                elif cfg.get("split_skip_if_fits") is False and "--split-skip-mode" not in args:
+                    args += ["--split-skip-mode", "off"]
+            elif cfg.get("split_skip_if_fits") is True and not explicit_keys and "--split-skip-if-fits" not in args:
+                # Direct unit-test / legacy caller without _explicit_keys snapshot: preserve prior behavior.
+                args.append("--split-skip-if-fits")
+            # the image jobs on a later card of the text model's (image_helper_card): implicit auto-elastic (v5 §6.1),
+            # falling back to legacy helper only if the engine binary does not know auto-elastic
+            if image_helper_card(cfg) and "--split-roles" not in args:
+                role_mode = "helper" if _binary_supports_auto_elastic(cfg) is False else "auto-elastic"
+                args += ["--split-roles", role_mode]
+        tp_val = cfg.get("tp")
+        if tp_val is not None and str(tp_val).strip().lower() in ("auto", "off", "2", "4") and "--tp" not in args:
+            args += ["--tp", str(tp_val).strip().lower()]
+        pw_val = cfg.get("pipeline_windows")
+        if pw_val is not None and "--pipeline-windows" not in args:
+            pws = str(pw_val).strip().lower()
+            if pws in ("auto", "0", "1", "2"):
+                args += ["--pipeline-windows", pws]
     if "coupled_draft" in cfg and "--coupled-draft" not in args and "--no-coupled-draft" not in args:
         args += ["--coupled-draft" if cfg["coupled_draft"] else "--no-coupled-draft"]
     # "drafting": which drafter proposes (setup writes it).  auto loads both the MTP and DFlash2 and each request
@@ -5478,11 +5787,24 @@ def child_env(cfg: dict) -> dict:
     env = dict(os.environ)
     # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's own default order (fastest first) can number
     # the cards otherwise
+    split_off = _layer_split_off(cfg)
     if gpu_list(cfg):
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+        devs = gpu_list(cfg)
+        if split_off and len(devs) > 1:
+            devs = devs[:1]
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in devs)
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries
         env[str(k)] = str(v)
+    if split_off:
+        for name in ("SPLIT_ROLE", "SPLIT_ROLE_AUTO", "REMOTE_IGPU"):
+            envvars.pop(env, name)
+        envvars.put(env, "LAYER_SPLIT", "off")
+    else:
+        raw_args = [str(a) for a in (cfg.get("args") or ())]
+        if cfg.get("split_pci") and image_helper_card(cfg) and "--split-roles" not in raw_args:
+            if _binary_supports_auto_elastic(cfg) is not False:
+                envvars.put(env, "SPLIT_ROLES_IMPLICIT", "1")
     # Raise NVIDIA's 256 MiB PTX JIT cache limit to 4 GiB unless already set (matches src/core/device.cpp).
     env.setdefault("CUDA_CACHE_MAXSIZE", "4294967296")
     if cfg.get("route_tail_skip_default") is not None:
@@ -5663,6 +5985,54 @@ def gpu_roles(cfg: dict, gpu_pci: str | None, groups: list | None = None, split_
     if cfg.get("images"):
         add(helper_card or image_pci or cards[0]["pci"], "image")
     return cards
+
+
+def _configured_engine_pcis(cfg: dict, cards: list[dict] | None) -> set[str] | None:
+    """Authorized PCI set for topology verification, or None when auto-discovery may claim any OS GPU (v5 §5.1)."""
+    pcis: set[str] = set()
+    for c in cards or ():
+        p = card_lease.normalize_pci(c.get("pci"))
+        if p:
+            pcis.add(p)
+    img_cfg = cfg.get("images")
+    img_pci = img_cfg.get("gpu_pci") if isinstance(img_cfg, dict) else None
+    for raw in (cfg.get("gpu_pci"), img_pci):
+        p = card_lease.normalize_pci(raw)
+        if p:
+            pcis.add(p)
+    for raw in cfg.get("split_pci") or ():
+        p = card_lease.normalize_pci(raw)
+        if p:
+            pcis.add(p)
+    args = [str(a) for a in (cfg.get("args") or ())]
+    has_explicit_split = bool(cfg.get("split_pci"))
+    layer_split_auto = False
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        val = args[i + 1] if i + 1 < len(args) else ""
+        if flag.startswith("--expert-cache-device"):
+            return None
+        if flag in ("--remote-device", "--mix-helper-device", "--split-device", "--gpu") and val:
+            if flag == "--split-device":
+                has_explicit_split = True
+            for part in val.split(","):
+                tok = part.strip().lower()
+                if tok == "auto" and flag in ("--remote-device", "--mix-helper-device"):
+                    return None
+                p = card_lease.normalize_pci(tok)
+                if p:
+                    pcis.add(p)
+            i += 2
+            continue
+        if flag == "--layer-split" and val.strip().lower() == "auto":
+            layer_split_auto = True
+            i += 2
+            continue
+        i += 1
+    if layer_split_auto and not has_explicit_split:
+        return None
+    return pcis or None
 
 
 class ByteTokenizer:
@@ -5858,6 +6228,38 @@ def slot_save_dir(value, base: str | None = None) -> str:
     return path
 
 
+def _supports_flex_wss(eng: Any) -> bool:
+    """True when `eng` (direct `StrataEngine` or `ElasticPoolEngine` wrapping one) executes on a real C++ GPU engine."""
+    if isinstance(eng, StrataEngine):
+        return True
+    if getattr(eng, "is_elastic_pool", False):
+        prim = getattr(getattr(eng, "primary", None), "engine", None)
+        return isinstance(prim, StrataEngine)
+    return False
+
+
+def _merge_flex_wss_defaults(
+    sampling_defaults: dict[str, Any] | None,
+    shared: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Merge flex/wss scalar defaults in strict precedence: model sampling_defaults < shared POST /settings."""
+    out: dict[str, Any] = {}
+    for layer in (sampling_defaults, shared):
+        if isinstance(layer, dict):
+            for fk in flex_wss_auto.FLEX_WSS_SCALAR_KEYS:
+                if layer.get(fk) is not None:
+                    out[fk] = layer[fk]
+    return out
+
+
+def _http_live_contended(svc: Service) -> bool:
+    lr = getattr(svc, "live_requests", None)
+    if lr is None:
+        return False
+    with lr.lock:
+        return len(lr.live) > 1
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -5895,6 +6297,10 @@ class Service:
         self.sampling_mode: str = option_values.SAMPLING_CARD
         self.custom_base_temp: float | None = None
         self.fifo = threading.Lock()
+        self.card_lease = card_lease.CardLeaseManager(self)
+        if isinstance(self.engine, StrataEngine):
+            self.engine._on_exit_cb = self.card_lease.on_engine_exit
+        self._publish_engine_topology(op_id=None)
         self.vram_reserve: int | None = None           # #533: the last POST /v1/vram reserve (None: the start's)
         self.slot_save_path: str | None = None        # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.conversation_cache_exchange: conversation_cache.ConversationCacheExchange | None = None
@@ -6004,6 +6410,7 @@ class Service:
         self.context_compress: dict | str | None = None
         self.context_compress_counts = {"requests": 0, "compressed": 0, "chars_saved": 0, "errors": 0}
         self.cache_inspector = cache_telemetry.CacheInspector()
+        self.flex_wss = flex_wss_auto.FlexWssAutoTracker()
         self._last_cache_prompt: list[int] | None = None
         self._last_cache_images: tuple | None = None
         self._req_cache_info = threading.local()
@@ -6111,6 +6518,90 @@ class Service:
         self._save_totals(snap)
         return str(prev) if prev is not None else None
 
+    def _is_legacy_topology_engine(self) -> bool:
+        """True for ReplicaEngine, SplitEngine, mock/test engines, or older binaries without 8 topology INFO keys."""
+        eng = self.engine
+        if not isinstance(eng, StrataEngine):
+            return True
+        info = getattr(eng, "info", None) or {}
+        if any(k in info for k in card_lease.TOPO_INFO_KEYS):
+            return False
+        return True
+
+    def _publish_engine_topology(self, *, op_id: str | None = None) -> card_lease.TopoSnapshot:
+        """Validate current engine INFO and publish a single-generation snapshot to CardLeaseManager (v5 §5.1)."""
+        eng = self.engine
+        info = dict(getattr(eng, "info", None) or {})
+        dups = list(getattr(eng, "_info_duplicates", None) or ())
+        expected_gen = int(getattr(eng, "topo_gen", 1) or 1)
+        proc = getattr(eng, "proc", None)
+        pid = getattr(proc, "pid", None)
+        pstart = getattr(eng, "proc_start", None)
+        if pstart is None and pid is not None:
+            pstart = vram_ledger.process_start(pid)
+        free_by_pci: dict[str, int] = {}
+        hpci = card_lease.normalize_pci(info.get("helper_pci"))
+        if hpci and isinstance(info.get("vram_free_mib"), int):
+            free_by_pci[hpci] = int(info["vram_free_mib"])
+        snap = self.card_lease.publish_topology(
+            info,
+            expected_topo_gen=expected_gen,
+            duplicate_keys=dups,
+            legacy_binary=self._is_legacy_topology_engine(),
+            pid=pid,
+            proc_start=pstart,
+            op_id=op_id,
+            free_mib_by_pci=free_by_pci or None,
+        )
+        # Keep Telemetry & gpu_roles dynamically resynchronized with verified topology when present.
+        if snap.verified and getattr(self, "gpu_roles", None) is not None:
+            self._sync_verified_gpu_roles(snap)
+        return snap
+
+    def _sync_verified_gpu_roles(self, snap: card_lease.TopoSnapshot) -> None:
+        """Update `self.gpu_roles` and `self.telemetry` from a verified `TopoSnapshot` (v5 §5.1, §6.3)."""
+        prev_image_pcis = {
+            card_lease.normalize_pci(c.get("pci"))
+            for c in (self.gpu_roles or ())
+            if "image" in (c.get("roles") or ())
+        }
+        prev_image_pcis.discard("")
+        cards: list[dict[str, Any]] = []
+
+        def add_card(pci: str, role: str, **more: Any) -> None:
+            p = card_lease.normalize_pci(pci)
+            if not p:
+                return
+            card = next((c for c in cards if card_lease.normalize_pci(c.get("pci")) == p), None)
+            if card is None:
+                card = {"pci": p, "roles": []}
+                cards.append(card)
+            if role not in card["roles"]:
+                card["roles"].append(role)
+            card.update({k: v for k, v in more.items() if v is not None})
+
+        for idx, spci in enumerate(snap.stage_pcis):
+            add_card(spci, "text", stage=idx if len(snap.stage_pcis) > 1 else None)
+        for hpci in snap.helper_pcis:
+            add_card(hpci, "helper")
+        for ipci in sorted(prev_image_pcis):
+            add_card(ipci, "image")
+        for c in cards:
+            c.update(self.card_lease.card_telemetry_meta(str(c.get("pci") or "")))
+        imgs = getattr(self, "images", None)
+        hcard = card_lease.normalize_pci(getattr(imgs, "helper_card", "")) if imgs is not None else ""
+        if imgs is not None and hcard:
+            cls = snap.classify(hcard)
+            if cls == card_lease.CLASS_SEPARATE_HELPER:
+                imgs.separate = True
+            elif cls == card_lease.CLASS_SHARED_STAGE:
+                imgs.separate = False
+        if cards:
+            self.gpu_roles = cards
+            tel = getattr(self, "telemetry", None)
+            if tel is not None and hasattr(tel, "sync_gpus"):
+                tel.sync_gpus(cards)
+
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
 
@@ -6143,13 +6634,17 @@ class Service:
         with self.status_lock:
             self.status["queued"] += 1
         waiting = True
+        ticket: str | None = None
         try:
-            with self.fifo:
+            with self._turn():
                 with self.status_lock:
                     self.status["queued"] -= 1
                 waiting = False
                 if not self.loaded():
                     return error(503, "the model is not loaded")
+                ticket = self.card_lease.acquire_exec_ticket("slot_action")
+                if ticket is None:
+                    return error(503, "the model topology is changing; retry shortly")
                 with self.status_lock:
                     self.status.update(busy=True, phase="saving the session" if action == "save"
                                        else "restoring a session", started=time.time(), first_token=None,
@@ -6172,6 +6667,7 @@ class Service:
                     with self.status_lock:
                         self.status["busy"] = False
                     self.last_request_at = time.time()
+                    self.card_lease.release_exec_ticket(ticket)
         finally:
             if waiting:                                     # never reached the FIFO (an exception while waiting)
                 with self.status_lock:
@@ -6400,6 +6896,9 @@ class Service:
         why = reason or f"after {v.elastic_idle_s:g} s without a picture"
         print(f"[xestrata] images: the image encoder stopped {why}{back}", flush=True)
         self.vision_held = False
+        cl = getattr(self, "card_lease", None)
+        if cl is not None:
+            cl.notify_vram_freed(self.gpu_pci)
         return True
 
     def _vision_release_if_immediate(self) -> None:
@@ -6517,122 +7016,179 @@ class Service:
                   flush=True)
             raise EngineDied(self._crash_loop_text(len(times), why))
 
-    def ensure_loaded(self):
-        """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
-        the free-VRAM check.  The caller holds self.fifo."""
+    def ensure_loaded(self, *, turn_guard: card_lease.TurnGuard | None = None):
+        """Start the engine if it is not running (unloaded, or it died - issue #27), after PreDrain eviction,
+        the before_load hook, and the free-VRAM check.  The caller holds self.fifo (managed via TurnGuard)."""
         ds = getattr(self, "deep_sleep", None)
         if ds is not None and ds.is_asleep():
             ds.before_request(hold_fifo=True)
         if self.loaded() and not self._vision_down():
             return
-        if self.images is not None and hasattr(self.images, "give_back"):
-            self.images.give_back()                  # an image engine kept warm holds the VRAM the model needs
-        hook_failed = None
-        if self.before_load:
-            cmd = self.before_load
-            print(f"[xestrata] before loading: {cmd if isinstance(cmd, str) else ' '.join(map(str, cmd))}", flush=True)
-            why, reason = None, ""
-            try:
-                r = subprocess.run(cmd, shell=isinstance(cmd, str), timeout=self.before_load_timeout_s,
-                                   stdin=subprocess.DEVNULL, capture_output=True)
-                hook_echo(r.stdout)
-                hook_echo(r.stderr, sys.stderr)
-                if r.returncode != 0:
-                    why = f"it exited with code {r.returncode}"
-                    reason = hook_reason(r.stdout, stderr=r.stderr)
-            except subprocess.TimeoutExpired as e:
-                hook_echo(e.output)
-                hook_echo(e.stderr, sys.stderr)
-                why = f"it did not finish in {self.before_load_timeout_s:g} s (before_load_timeout_s)"
-            except (OSError, subprocess.SubprocessError) as e:
-                why = f"it could not run ({e})"
-            if why is not None:
-                # #1997: a failing hook (e.g. the other server's /unload that is still busy) may mean the GPU was not
-                # given back.  A peer that is simply not running also makes `curl` fail (exit 7), so the exit code alone
-                # does not refuse: the card's free VRAM decides (min_free_vram_mib, checked just below); "strict" always
-                # refuses, "ignore" always loads.
-                if self.before_load_strict and not self.before_load_ignore_failure:
-                    print(f"[xestrata] the before_load command failed ({why}); the model stays unloaded and this "
-                          "request is answered 503 - try again (before_load_strict)", flush=True)
-                    raise GpuBusy(reason or f"the before_load command failed ({why}): the GPU was not given back, "
-                                            "so the model was not loaded; try again in a moment", retry_after=15)
-                hook_failed = why
-                if self.before_load_ignore_failure or not self.min_free_vram_mib:
-                    print(f"[xestrata] the before_load command failed ({why}); loading anyway"
-                          + ("" if self.before_load_ignore_failure else
-                             " (set min_free_vram_mib to have the free VRAM checked, or before_load_strict to refuse)"),
-                          flush=True)
-                else:
-                    print(f"[xestrata] the before_load command failed ({why}); checking the free VRAM", flush=True)
-        if self.min_free_vram_mib and not (hook_failed and self.before_load_ignore_failure):
-            free = self.free_vram_mib()
-            deadline = time.time() + self.vram_free_wait_s   # memory another process just gave back can take a moment
-            while free is not None and free < self.min_free_vram_mib and time.time() < deadline:
-                time.sleep(0.5)
-                free = self.free_vram_mib()
-            if free is not None and free < self.min_free_vram_mib:
-                if hook_failed and not self.before_load_ignore_failure:
-                    print(f"[xestrata] the before_load command failed ({hook_failed}) and only {free} MiB of VRAM is "
-                          f"free (the model needs {self.min_free_vram_mib}): not loading; 503", flush=True)
-                raise GpuBusy(f"the GPU is in use by another program: {free} MiB of VRAM free, the model needs "
-                              f"{self.min_free_vram_mib} (min_free_vram_mib) - it stays unloaded until that is free"
-                              + (f"; the before_load command failed ({hook_failed})" if hook_failed else ""),
-                              retry_after=15)
-            if hook_failed and not self.before_load_ignore_failure:
-                print(f"[xestrata] the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
-                      "loading", flush=True)
-        vision_started = False
-        if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
-            print("[xestrata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
-            try:
-                self.vision.restart()
-            except Exception as e:
-                raise EngineDied(f"the vision encoder failed to start: {e}") from e
-            vision_started = True
-        if self.loaded():
-            return
-        if getattr(self.engine, "unloaded", False):
-            print("[xestrata] loading the model again (it was unloaded) ...", flush=True)
-        else:
-            code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-            if code == EXIT_GPU_FATAL:
-                why = self._engine_last_words()
-                print(f"[xestrata] the engine stopped with an unrecoverable GPU fault (exit code {code}); "
-                      f"halting automatic restarts until reboot or --clear-hang. Last log: {why or 'none'}",
-                      flush=True)
-                raise EngineDied("The engine stopped with an unrecoverable GPU fault / device-lost (exit code 4); "
-                                 "automatic restarts are halted to protect the system. Reboot (or run with "
-                                 "--clear-hang after verifying GPU health) before retrying.")
-            self._note_crash_loop(code)
-            print(f"[xestrata] the engine had stopped ({exit_text(code)}); starting it again "
-                  "(a minute or two) ...", flush=True)
-        # what the web app's chat says while a request waits for it (/metrics live.loading): after an image job
-        # (restore_after_load) the model comes back with the conversation it had
-        with self.status_lock:
-            self.status["loading"] = "after_image" if self.restore_after_load else "again"
+        guard = turn_guard if turn_guard is not None else card_lease.TurnGuard(self.card_lease.fifo_gate, owned=True)
+        dl = time.monotonic() + float(getattr(self, "vram_wait_s", 300.0))
+        target_pcis: set[str] = set()
+        if self.gpu_pci:
+            target_pcis.add(card_lease.normalize_pci(self.gpu_pci))
+        for p in (self.split_pci or ()):
+            np = card_lease.normalize_pci(p)
+            if np:
+                target_pcis.add(np)
+        target_pcis |= set(self.card_lease.snapshot().active_pcis)
+        target_pcis.discard("")
+
+        is_leader, pending_gen, op_id = self.card_lease.begin_predrain(target_pcis, turn_guard=guard, deadline=dl)
+        if not is_leader:
+            if self.loaded() and not self._vision_down():
+                return
+            is_leader, pending_gen, op_id = self.card_lease.begin_predrain(target_pcis, turn_guard=guard, deadline=dl)
+            if not is_leader:
+                return
+
+        predrain_finished = False
         try:
-            try:
-                self.engine.restart()
-            except Exception as e:
-                if vision_started:
-                    self.vision.unload()
-                # the program could not be started at all (missing, not executable, or blocked by Windows - #735):
-                # the request path answers EngineDied with a 503, but takes a bare OSError for a client that went
-                # away (#2496)
-                if isinstance(e, OSError):
-                    raise EngineDied(f"the engine could not be started: {e}") from e
-                raise
-            print("[xestrata] the engine is running again", flush=True)
-            if self.restore_after_load:                  # an image job unloaded it: its conversation comes back
-                images_api.restore_session(self)
-        finally:
+            # Notify lower-priority consumers (LoRA training, translation) immediately on PreDrain closure (v5 §5.4).
+            self.card_lease.notify_eviction(target_pcis, dl)
+            # Drain in-flight work before restarting; temporarily drop fifo only if something needs it to complete.
+            if getattr(self, "live_reqs", None) or self.card_lease.has_in_flight(target_pcis):
+                guard.release_temporarily()
+                try:
+                    drained = self.card_lease.wait_drain(target_pcis, dl)
+                finally:
+                    guard.restore()
+                if not drained:
+                    self.card_lease.finish_predrain(op_id, isolate_pcis=target_pcis)
+                    predrain_finished = True
+                    raise GpuBusy(
+                        "timed out waiting for active work to drain before engine start",
+                        retry_after=10,
+                    )
+            if self.images is not None:
+                if hasattr(self.images, "evict_for_topology_locked"):
+                    ok_evict, why_evict = self.images.evict_for_topology_locked(target_pcis, pending_gen, dl)
+                    if not ok_evict:
+                        self.card_lease.finish_predrain(op_id, isolate_pcis=target_pcis)
+                        predrain_finished = True
+                        raise GpuBusy(
+                            f"could not confirm image VRAM release before engine start: {why_evict}",
+                            retry_after=10,
+                        )
+                elif hasattr(self.images, "give_back"):
+                    self.images.give_back()
+            hook_failed = None
+            if self.before_load:
+                cmd = self.before_load
+                cmd_s = cmd if isinstance(cmd, str) else " ".join(map(str, cmd))
+                print(f"[xestrata] before loading: {cmd_s}", flush=True)
+                why, reason = None, ""
+                try:
+                    r = subprocess.run(cmd, shell=isinstance(cmd, str), timeout=self.before_load_timeout_s,
+                                       stdin=subprocess.DEVNULL, capture_output=True)
+                    hook_echo(r.stdout)
+                    hook_echo(r.stderr, sys.stderr)
+                    if r.returncode != 0:
+                        why = f"it exited with code {r.returncode}"
+                        reason = hook_reason(r.stdout, stderr=r.stderr)
+                except subprocess.TimeoutExpired as e:
+                    hook_echo(e.output)
+                    hook_echo(e.stderr, sys.stderr)
+                    why = f"it did not finish in {self.before_load_timeout_s:g} s (before_load_timeout_s)"
+                except (OSError, subprocess.SubprocessError) as e:
+                    why = f"it could not run ({e})"
+                if why is not None:
+                    if self.before_load_strict and not self.before_load_ignore_failure:
+                        print(f"[xestrata] the before_load command failed ({why}); the model stays unloaded and this "
+                              "request is answered 503 - try again (before_load_strict)", flush=True)
+                        raise GpuBusy(reason or f"the before_load command failed ({why}): the GPU was not given back, "
+                                                "so the model was not loaded; try again in a moment", retry_after=15)
+                    hook_failed = why
+                    if self.before_load_ignore_failure or not self.min_free_vram_mib:
+                        print(f"[xestrata] the before_load command failed ({why}); loading anyway"
+                              + ("" if self.before_load_ignore_failure else
+                                 " (set min_free_vram_mib to check free VRAM, or before_load_strict to refuse)"),
+                              flush=True)
+                    else:
+                        print(f"[xestrata] the before_load command failed ({why}); checking the free VRAM", flush=True)
+            if self.min_free_vram_mib and not (hook_failed and self.before_load_ignore_failure):
+                free = self.free_vram_mib()
+                deadline = time.time() + self.vram_free_wait_s
+                while free is not None and free < self.min_free_vram_mib and time.time() < deadline:
+                    time.sleep(0.5)
+                    free = self.free_vram_mib()
+                if free is not None and free < self.min_free_vram_mib:
+                    if hook_failed and not self.before_load_ignore_failure:
+                        print(f"[xestrata] the before_load command failed ({hook_failed}) and only {free} MiB of "
+                              f"VRAM is free (the model needs {self.min_free_vram_mib}): not loading; 503", flush=True)
+                    raise GpuBusy(f"the GPU is in use by another program: {free} MiB of VRAM free, the model needs "
+                                  f"{self.min_free_vram_mib} (min_free_vram_mib) - it stays unloaded until that is free"
+                                  + (f"; the before_load command failed ({hook_failed})" if hook_failed else ""),
+                                  retry_after=15)
+                if hook_failed and not self.before_load_ignore_failure:
+                    print(f"[xestrata] the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
+                          "loading", flush=True)
+            vision_started = False
+            if self._vision_down() and self.vision is not None:
+                print("[xestrata] starting the vision encoder ...", flush=True)
+                try:
+                    self.vision.restart()
+                except Exception as e:
+                    raise EngineDied(f"the vision encoder failed to start: {e}") from e
+                vision_started = True
+            if self.loaded():
+                self._publish_engine_topology(op_id=op_id)
+                predrain_finished = True
+                return
+            if getattr(self.engine, "unloaded", False):
+                print("[xestrata] loading the model again (it was unloaded) ...", flush=True)
+            else:
+                code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
+                if code == EXIT_GPU_FATAL:
+                    why = self._engine_last_words()
+                    print(f"[xestrata] the engine stopped with an unrecoverable GPU fault (exit code {code}); "
+                          f"halting automatic restarts until reboot or --clear-hang. Last log: {why or 'none'}",
+                          flush=True)
+                    raise EngineDied("The engine stopped with an unrecoverable GPU fault / device-lost (exit code 4); "
+                                     "automatic restarts are halted to protect the system. Reboot (or run with "
+                                     "--clear-hang after verifying GPU health) before retrying.")
+                self._note_crash_loop(code)
+                print(f"[xestrata] the engine had stopped ({exit_text(code)}); starting it again "
+                      "(a minute or two) ...", flush=True)
             with self.status_lock:
-                self.status.pop("loading", None)
-        if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
+                self.status["loading"] = "after_image" if self.restore_after_load else "again"
             try:
-                self.engine.vram(self.vram_reserve)
-            except (ValueError, EngineDied) as e:
-                print(f"[xestrata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
+                try:
+                    setattr(self.engine, "_pending_topo_gen", pending_gen)
+                    cast(Any, self.engine).restart()
+                except Exception as e:
+                    if vision_started and self.vision is not None:
+                        self.vision.unload()
+                    if isinstance(e, OSError):
+                        raise EngineDied(f"the engine could not be started: {e}") from e
+                    raise
+                if isinstance(self.engine, StrataEngine):
+                    self.engine._on_exit_cb = self.card_lease.on_engine_exit
+                elif getattr(self.engine, "is_elastic_pool", False):
+                    prim = getattr(getattr(self.engine, "primary", None), "engine", None)
+                    if isinstance(prim, StrataEngine):
+                        prim._on_exit_cb = self.card_lease.on_engine_exit
+                snap = self._publish_engine_topology(op_id=op_id)
+                predrain_finished = True
+                if snap.isolated:
+                    print(f"[xestrata] WARNING: topology verification failed ({snap.error_reason}); "
+                          "parallel lending quarantined", flush=True)
+                print("[xestrata] the engine is running again", flush=True)
+                if self.restore_after_load:
+                    images_api.restore_session(self)
+            finally:
+                with self.status_lock:
+                    self.status.pop("loading", None)
+            if self.vram_reserve is not None and hasattr(self.engine, "vram"):
+                try:
+                    self.engine.vram(self.vram_reserve)
+                except (ValueError, EngineDied) as e:
+                    print(f"[xestrata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
+        finally:
+            if not predrain_finished:
+                self.card_lease.finish_predrain(op_id)
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
@@ -6739,15 +7295,30 @@ class Service:
         with idle_for: one ran more recently than that) or "unsupported"."""
         if not hasattr(self.engine, "unload"):
             return "unsupported"
+        if self.card_lease.active_token_count() > 0:
+            return "busy"
         if not self.fifo.acquire(blocking=False):
             return "busy"
+        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+        got_ctl = False
         try:
-            if not self.loaded():
+            has_stuck_standby = bool(
+                getattr(self.engine, "is_elastic_pool", False)
+                and hasattr(self.engine, "has_unreclaimed_standbys")
+                and cast(Any, self.engine).has_unreclaimed_standbys()
+            )
+            if not self.loaded() and not has_stuck_standby:
                 if getattr(self, "deep_sleep", None) is not None:
                     self.deep_sleep.on_unload()
                 return "not loaded"
+            if self.card_lease.active_token_count() > 0:
+                return "busy"
             with self.status_lock:
-                if self.status.get("busy") or self.status.get("queued"):
+                if self.status.get("busy") or self.status.get("queued") or self.live_reqs:
+                    return "busy"
+            if ctl is not None:
+                got_ctl = ctl.acquire(blocking=False)
+                if not got_ctl:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
@@ -6761,6 +7332,8 @@ class Service:
                   "the next request loads it again", flush=True)
             return "unloaded"
         finally:
+            if got_ctl and ctl is not None:
+                ctl.release()
             self.fifo.release()
 
     def start_idle_unload(self):
@@ -6785,9 +7358,10 @@ class Service:
         return [1]
 
     def _keepwarm_once(self) -> None:
+        ds = getattr(self, "deep_sleep", None)
         if (not self.keepwarm_s or self.draining or self.image_only or not self.loaded()
-                or self.idle_unload_s or getattr(self.deep_sleep, "idle_sleep_s", 0)
-                or getattr(self.deep_sleep, "asleep", False)):
+                or self.idle_unload_s or getattr(ds, "idle_sleep_s", 0)
+                or (ds is not None and ds.is_asleep())):
             return
         with self.status_lock:
             if self.status.get("busy") or self.status.get("queued") or self.live_reqs:
@@ -6795,16 +7369,33 @@ class Service:
             last_act = max(self.last_request_at or self.started_at, self.keepwarm_stats.get("last_ok_ts") or 0.0)
         if time.time() - last_act < self.keepwarm_s:
             return
-        if not self.fifo.acquire(blocking=False):
+        ticket = self.card_lease.acquire_exec_ticket("keepwarm")
+        if ticket is None:
             return
+        par = bool(getattr(self.engine, "batch", 0) or getattr(self.engine, "is_elastic_pool", False))
+        got_fifo = False
+        if not par:
+            got_fifo = self.fifo.acquire(blocking=False)
+            if not got_fifo:
+                self.card_lease.release_exec_ticket(ticket)
+                return
         t0 = time.monotonic()
+        kw_st: dict[str, Any] = {"busy": True, "phase": "keepwarm", "started": time.time()}
+        if par:
+            with self.status_lock:
+                self.live_reqs[id(kw_st)] = (kw_st, collections.deque(maxlen=4))
         try:
             if not self.loaded() or self.draining:
                 return
             ids = self._keepwarm_token_ids()
             cancel = threading.Event()
-            for _ in self.engine.generate(ids, 1, {"temperature": 0.0, KEEP_CKPT_KEY: True}, cancel):
-                pass
+            gen = self.engine.generate(ids, 1, {"temperature": 0.0, KEEP_CKPT_KEY: True}, cancel)
+            try:
+                for _ in gen:
+                    pass
+            finally:
+                if hasattr(gen, "close"):
+                    gen.close()
             with self.status_lock:
                 self.keepwarm_stats["count"] += 1
                 self.keepwarm_stats["last_ok_ts"] = time.time()
@@ -6813,7 +7404,12 @@ class Service:
             with self.status_lock:
                 self.keepwarm_stats["failures"] += 1
         finally:
-            self.fifo.release()
+            if par:
+                with self.status_lock:
+                    self.live_reqs.pop(id(kw_st), None)
+            if got_fifo:
+                self.fifo.release()
+            self.card_lease.release_exec_ticket(ticket)
 
     def start_keepwarm(self) -> None:
         if not self.keepwarm_s or self.image_only:
@@ -7043,6 +7639,35 @@ class Service:
         rows.sort(key=lambda r: r.get("started_at") or 0, reverse=True)
         return rows
 
+    def _children_snapshot(self, s: dict, running: int, par: bool) -> list[dict]:
+        """Per-child multi-GPU / standby telemetry shared by `/metrics` and `/api/requests`."""
+        if hasattr(self.engine, "status_snapshot"):
+            return self.engine.status_snapshot()
+        einfo = dict(getattr(self.engine, "info", None) or {})
+        cl = getattr(self, "card_lease", None)
+        snap = cl.snapshot() if cl is not None else None
+        return [{
+            "generation": int(snap.topo_gen if snap is not None else (einfo.get("topo_gen") or 0)),
+            "child_id": "E0",
+            "role": str(einfo.get("topo_role") or (snap.topo_role if snap is not None else "alone") or "alone"),
+            "stage_pcis": str(einfo.get("stage_pcis") or (",".join(snap.stage_pcis) if snap is not None else "")),
+            "tp_degree": int(einfo.get("tp_degree") or (snap.tp_degree if snap is not None else 0) or 0),
+            "transport": str(einfo.get("tp_transport") or einfo.get("sycl_backend") or "none"),
+            "codec": str(einfo.get("tp_codec") or "fp32"),
+            "pipeline_windows": int(einfo.get("pipeline_windows") or 0),
+            "groups": int(einfo.get("batch_groups") or 1),
+            "lease_state": (
+                card_lease.CLASS_ISOLATED
+                if (snap is not None and snap.isolated)
+                else (cl.classify(snap.stage_pcis[0]) if (cl is not None and snap and snap.stage_pcis) else "active")
+            ),
+            "queue_ms": 0.0,
+            "reason": "primary",
+            "alive": bool(self.loaded()),
+            "active": running if par else (1 if s.get("busy") else 0),
+            "queued": int(s.get("queued", 0)),
+        }]
+
     def monitor_models(self) -> list[dict]:
         """The API monitor's model cards: every model this server serves, each its own state, request counts and
         errors - the text engine's model and each image model (its engine, its running job, its totals), so models
@@ -7054,11 +7679,14 @@ class Service:
         # an image job on the shared card holds the service's busy flag too; it is not the text model's request
         text_busy = bool(s.get("busy")) and s.get("phase") not in ("generating an image",
                                                                    "waiting for another server's image job")
+        par = (int(getattr(self.engine, "batch", 0) or 0) > 1 or hasattr(self.engine, "replica_view")
+               or getattr(self.engine, "is_elastic_pool", False))
         out = [{"kind": "text", "id": self.model, "aliases": list(self.aliases),
                 "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
                 "loading": s.get("loading"), "in_flight": running or int(text_busy),
                 "queued": int(s.get("queued") or 0),
                 "slots": max(1, int(getattr(self.engine, "batch", 0) or 0)),
+                "children": self._children_snapshot(s, running, par),
                 "context": self.reported_ctx(), "totals": totals, "error": self.engine_failure}]
         if self.images is not None:
             live = {j["model"]: j for j in self.images.live_all()}
@@ -7117,6 +7745,7 @@ class Service:
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
             if running and state == "idle":
                 live["state"] = "generating"
+        live["children"] = self._children_snapshot(s, len(self.live_reqs), bool(par))
         if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
             live["replicas"] = self.engine.replica_view()
         if hasattr(self.engine, "split_view"):          # opt-in split serving: the hand-overs so far (serve/split.py)
@@ -7166,7 +7795,9 @@ class Service:
                 if lend_pci and str(g.get("pci") or "").lower() == lend_pci:
                     roles += [] if "image" in roles else ["image"]
                     active += [] if "image" in active else ["image"]
-                return dict(g, roles=roles, active=active)
+                cl = getattr(self, "card_lease", None)
+                meta = cl.card_telemetry_meta(str(g.get("pci") or "")) if cl is not None else {}
+                return dict(g, **meta, roles=roles, active=active)
             tel["now"] = dict(tel["now"], gpus=[card(g) for g in tel["now"]["gpus"]])
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         cc_view = conversation_cache_view(engine, hist, totals, parked)
@@ -7427,18 +8058,18 @@ class Service:
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
-        """The engine's single turn (self.fifo) for an image encode.  #1999: a client that leaves while this request
-        waits for it gives its place up (ClientGone), as a queued generation does (#1619)."""
+        """The engine's single turn (self.fifo via FifoGate) for an image encode or exclusive control."""
+        gate = self.card_lease.fifo_gate
         if cancel is None:
-            self.fifo.acquire()
+            gate.acquire()
         else:
-            while not self.fifo.acquire(timeout=0.25):
+            while not gate.acquire(timeout=0.25, cancel=cancel):
                 if cancel.is_set():
                     raise ClientGone()
         try:
             yield
         finally:
-            self.fifo.release()
+            gate.release()
 
     def _note_unreadable_tool_images(self, messages, cancel=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
@@ -8310,10 +8941,13 @@ class Service:
              live: live_mod.LiveRequest | None = None) -> Iterator[tuple[str, object]]:
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
+        req_fw = flex_wss_auto.extract_request_params(sampling)
         defaults = self._default_sampling_for(thinking, self.shared, self.sampling_defaults, top_layer=sampling)
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
+        fw_defaults = _merge_flex_wss_defaults(self.sampling_defaults, self.shared)
+        if defaults or fw_defaults or req_fw:  # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**defaults, **req_values}
+            sampling = {**fw_defaults, **defaults, **req_values, **req_fw}
+        flex_wss_auto.validate_flex_wss_fields(sampling, allow_neg_context=True)
         # parallel_tool_calls: false (OpenAI) / tool_choice.disable_parallel_tool_use (Anthropic): the reply ends with
         # its first call, a whole one (finish "stop", so the call is the reply's tool_calls / tool_use)
         choice = (sampling or {}).get("tool_choice")
@@ -8472,27 +9106,28 @@ class Service:
         ka_held = False
         # #465: with "parallel" (the engine's batch slots) requests run at once: each keeps its own status and rate
         # window (self.status says busy while any runs); one at a time they are self.status / self.rate, as before
-        par = bool(getattr(self.engine, "batch", 0))
+        par = bool(getattr(self.engine, "batch", 0) or getattr(self.engine, "is_elastic_pool", False))
         st: dict = {} if par else self.status
         rate = collections.deque(maxlen=32) if par else self.rate
         with self.status_lock:
             self.status["queued"] += 1
+        exec_ticket: str | None = None
         try:
             if ka is not None:
                 ka.acquire()
                 ka_held = True
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
+            turn_guard: card_lease.TurnGuard | None = None
             if not par:
-                # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
-                # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
-                # a client that left while queued gives its place up instead of taking the turn only to cancel there
+                # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S
                 got = False
                 try:
                     while not got:
-                        got = self.fifo.acquire(timeout=QUEUE_BEAT_S)
+                        got = self.card_lease.fifo_gate.acquire(timeout=QUEUE_BEAT_S, cancel=cancel)
                         if got:
-                            turn.callback(self.fifo.release)
+                            turn_guard = card_lease.TurnGuard(self.card_lease.fifo_gate, owned=True)
+                            turn.callback(turn_guard.release_final)
                         elif cancel.is_set():
                             break
                         else:
@@ -8515,17 +9150,37 @@ class Service:
                             trace["state"] = "generating"
                         if not par:
                             self.status["queued"] -= 1
-                    # issue #27: it died in an earlier request (or was unloaded) - start it again instead of failing
-                    # (parallel requests do not hold the fifo: one of them starts it, the others wait for that).
-                    # #1603: a parallel request stays counted as queued until it is registered as running below -
-                    # waiting here for the fifo (an image encode, a /v1/vram resize) left it neither - and one on a
-                    # loaded engine has nothing to start, so it does not wait for the fifo at all
                     try:
                         if not par:
-                            self.ensure_loaded()
+                            self.ensure_loaded(turn_guard=turn_guard)
                         elif not (self.loaded() and not self._vision_down()):
-                            with self.fifo:
+                            with self._turn(cancel):
                                 self.ensure_loaded()
+                        # Atomically acquire an execution ticket before entering GPU generation (v5 §5.2.1).
+                        dl_adm = time.monotonic() + float(getattr(self, "vram_wait_s", 300.0))
+                        while exec_ticket is None:
+                            exec_ticket = self.card_lease.acquire_exec_ticket("chat")
+                            if exec_ticket is not None:
+                                break
+                            if self.card_lease.is_isolated():
+                                raise GpuBusy("topology is isolated pending resync", retry_after=5)
+                            if cancel.is_set():
+                                raise ClientGone()
+                            rem_adm = dl_adm - time.monotonic()
+                            if rem_adm <= 0:
+                                raise GpuBusy("timed out waiting for topology admission gate", retry_after=5)
+                            if turn_guard is not None:
+                                turn_guard.release_temporarily(reserve_priority=False)
+                                try:
+                                    self.card_lease.wait_admission_change(min(0.05, rem_adm))
+                                finally:
+                                    turn_guard.restore()
+                                self.ensure_loaded(turn_guard=turn_guard)
+                            else:
+                                self.card_lease.wait_admission_change(min(0.05, rem_adm))
+                                if not (self.loaded() and not self._vision_down()):
+                                    with self._turn(cancel):
+                                        self.ensure_loaded()
                     except BaseException:
                         if par:
                             with self.status_lock:
@@ -8542,6 +9197,29 @@ class Service:
                             self.status.update(st)
                         self.last_request_at = time.time()
                         rate.clear()                    # the previous request's samples must not leak into this one
+                        par_contended = bool(
+                            par and (
+                                len(self.live_reqs) > 1
+                                or int(self.status.get("queued") or 0) > 0
+                            )
+                        )
+                    if par and not par_contended:
+                        par_contended = _http_live_contended(self) or (
+                            getattr(self.engine, "is_elastic_pool", False)
+                            and bool(cast(Any, self.engine).has_active_activity())
+                        )
+                    fw_ov, fw_why = self.flex_wss.resolve_for_request(
+                        self, ids, sampling, thinking=bool(thinking),
+                        is_real_engine=_supports_flex_wss(self.engine), contended=par_contended,
+                    )
+                    if fw_ov:
+                        sampling = {**(sampling or {}), **fw_ov}
+                        if fw_why:
+                            print(
+                                f"[xestrata] flex-wss ({fw_why}): wss_scale={fw_ov.get('wss_scale', 0)} "
+                                f"flex_lambda={fw_ov.get('flex_lambda', 0)}",
+                                flush=True,
+                            )
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     if live is not None:
@@ -8816,7 +9494,7 @@ class Service:
                                 if not leaving and not cancel.is_set():
                                     raise
                             segment_done = getattr(self.engine, "last", None)
-                            if segment_done is not None and segment_done is not segment_before:
+                            if segment_done and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
                         act = stream.act if stream is not None and stream.finished else None
                         if stream is not None and not stream.finished:
@@ -8957,14 +9635,24 @@ class Service:
                             continue
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
-                            # Only the two settings that keep the same words coming are raised (temperature to at
-                            # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
-                            # touched, and its own request dict is copied, not changed.
-                            want = (max(1.0, float((sampling or {}).get("temperature") or 0)),
-                                    max(1.5, float((sampling or {}).get("presence_penalty") or 0)))
-                            if want != tuple(float((sampling or {}).get(k) or 0)
-                                             for k in ("temperature", "presence_penalty")):
-                                sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
+                            fw_mode = flex_wss_auto.normalize_flex_wss_mode((sampling or {}).get("flex_wss"))
+                            if (_supports_flex_wss(self.engine)
+                                    and flex_wss_auto.auto_env_enabled() and fw_mode != "off"):
+                                looped_txt = self.tok.decode(raw_ids[-256:]) if raw_ids else ""
+                                fw_rec = flex_wss_auto.FlexWssAutoTracker.loop_recovery_overrides(
+                                    self, looped_txt, sampling, thinking=bool(thinking),
+                                    recovery_count=recovery_count,
+                                )
+                                sampling = {**(sampling or {}), **fw_rec}
+                            else:
+                                # Only the two settings that keep the same words coming are raised (temperature to at
+                                # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
+                                # touched, and its own request dict is copied, not changed.
+                                want = (max(1.0, float((sampling or {}).get("temperature") or 0)),
+                                        max(1.5, float((sampling or {}).get("presence_penalty") or 0)))
+                                if want != tuple(float((sampling or {}).get(k) or 0)
+                                                 for k in ("temperature", "presence_penalty")):
+                                    sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
                             prompt = recover_prompt
                             with self.status_lock:
                                 st["reasoning_recoveries"] = recovery_count
@@ -9199,7 +9887,7 @@ class Service:
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
                                 fresh = getattr(self.engine, "last", None)
-                                if fresh is not None and fresh is not before:      # the engine's clock for THIS request
+                                if fresh and fresh is not before:      # the engine's clock for THIS request
                                     timings = request_timings(seen, n, last)
                                     self.last_timings = dict(timings, at=int(time.time())) if timings else None
                             self.last_request_at = time.time()
@@ -9219,6 +9907,20 @@ class Service:
                                       "xestrata-<model>.json for every request) leaves room to answer", flush=True)
                             if envvars.get("DEBUG") and raw_ids:
                                 print(f"[xestrata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                            end_contended = bool(
+                                par and (
+                                    par_contended
+                                    or len(self.live_reqs) > 1
+                                    or int(self.status.get("queued") or 0) > 0
+                                    or _http_live_contended(self)
+                                )
+                            )
+                            if (_supports_flex_wss(self.engine) and raw_ids
+                                    and not end_contended
+                                    and not cancel.is_set() and not admission_rejected):
+                                self.flex_wss.record_completion(
+                                    ids, bool(thinking), self.tok.decode(raw_ids), cancelled=False,
+                                )
                         st["busy"] = False
                         st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
                         st.pop("tool", None)
@@ -9232,7 +9934,10 @@ class Service:
                                 self.status.pop("tool", None)
                     if totals_snap is not None:
                         self._save_totals(totals_snap)
+                    self.card_lease.release_exec_ticket(exec_ticket)
+                    exec_ticket = None
         finally:
+            self.card_lease.release_exec_ticket(exec_ticket)
             if ka_held and ka is not None:
                 ka.release()
             if emb:
@@ -9522,26 +10227,32 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
-        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, force=force, declared_only=True,
-                               live=live):
-            if kind == "done":
-                done = cast(dict, x)
-                continue
-            if kind == "event":
-                ev = cast(Event, x)
-                if ev.call is not None and ev.call.name in mcp_names:
-                    if ev.kind == "tool_start":          # the model has started writing a call: say so at once
-                        yield "mcp", {"event": "start", "id": ev.call.id, "name": ev.call.name}
-                    elif ev.kind == "tool_call":
-                        calls.append(ev.call)
-                    continue                             # its argument pieces are not streamed to the client
-                if ev.kind == "tool_call":
-                    own_calls += 1
-                elif ev.kind == "content":
-                    text.append(ev.text)
-                elif ev.kind == "reasoning":
-                    reasoning.append(ev.text)
-            yield kind, x
+        run_gen = svc.run(ids, thinking, tools, max_new, sampling, cancel, force=force, declared_only=True,
+                          live=live)
+        try:
+            for kind, x in run_gen:
+                if kind == "done":
+                    done = cast(dict, x)
+                    continue
+                if kind == "event":
+                    ev = cast(Event, x)
+                    if ev.call is not None and ev.call.name in mcp_names:
+                        if ev.kind == "tool_start":          # the model has started writing a call: say so at once
+                            yield "mcp", {"event": "start", "id": ev.call.id, "name": ev.call.name}
+                        elif ev.kind == "tool_call":
+                            calls.append(ev.call)
+                        continue                             # its argument pieces are not streamed to the client
+                    if ev.kind == "tool_call":
+                        own_calls += 1
+                    elif ev.kind == "content":
+                        text.append(ev.text)
+                    elif ev.kind == "reasoning":
+                        reasoning.append(ev.text)
+                yield kind, x
+        finally:
+            close_fn = getattr(run_gen, "close", None)
+            if callable(close_fn):
+                close_fn()
         total += done["completion_tokens"]
         run_them = calls and not own_calls and not finalizing and done["finish"] == "stop" and not cancel.is_set()
         if not run_them:
@@ -10010,9 +10721,11 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
             raise ValueError("the engine returned logprobs without a token ID")
         return actual_t, chosen_lp, alts
 
-    def _score_pos(prefix_ids: list[int], target_id: int, k: int):
+    def _score_pos(prefix_ids: list[int], target_id: int, k: int, wss_smp: dict[str, Any] | None = None):
+        base_wss = wss_smp or {}
         if k <= 1:
-            smp = {"temperature": 0.0, "logprobs": 1, "allowed_token_ids": [target_id], "strata_checkpoint": False}
+            smp = {**base_wss, "temperature": 0.0, "logprobs": 1, "allowed_token_ids": [target_id],
+                   "strata_checkpoint": False}
             top1_id, top1_lp, alts = _raw_step(prefix_ids, smp)
             dist: dict[int, float] = {top1_id: top1_lp}
             for aid, alp in alts:
@@ -10024,7 +10737,7 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
             if target_id != top1_id:
                 ranks[target_id] = None
             return dist[target_id], ordered, dist, ranks
-        smp = {"temperature": 0.0, "logprobs": k, "strata_checkpoint": False}
+        smp = {**base_wss, "temperature": 0.0, "logprobs": k, "strata_checkpoint": False}
         top1_id, top1_lp, alts = _raw_step(prefix_ids, smp)
         seen: dict[int, float] = {top1_id: top1_lp}
         for aid, alp in alts:
@@ -10034,7 +10747,8 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
         dist = dict(ordered)
         ranks = {tid: idx + 1 for idx, (tid, _) in enumerate(ordered)}
         if target_id not in dist:
-            smp2 = {"temperature": 0.0, "logprobs": 1, "allowed_token_ids": [target_id], "strata_checkpoint": False}
+            smp2 = {**base_wss, "temperature": 0.0, "logprobs": 1, "allowed_token_ids": [target_id],
+                    "strata_checkpoint": False}
             t2, lp2, alts2 = _raw_step(prefix_ids, smp2)
             d2 = {t2: lp2, **{aid: alp for aid, alp in alts2}}
             if target_id not in d2:
@@ -10059,20 +10773,107 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
             gate.acquire(getattr(cancel, "_xestrata_key", None), cancel=cancel,
                          deadline=None if svc.queue_timeout_s is None else time.monotonic() + svc.queue_timeout_s)
             counted = True
-        with svc._turn(cancel):
-            svc.ensure_loaded()
+        par_comp = bool(getattr(svc.engine, "batch", 0) or getattr(svc.engine, "is_elastic_pool", False))
+        comp_st: dict[str, Any] = {} if par_comp else svc.status
+        comp_ticket: str | None = None
+        comp_turn = contextlib.ExitStack()
+        comp_guard: card_lease.TurnGuard | None = None
+        if not par_comp:
+            gate_f = svc.card_lease.fifo_gate
+            while not gate_f.acquire(timeout=0.25, cancel=cancel):
+                if cancel.is_set():
+                    raise ClientGone()
+            comp_guard = card_lease.TurnGuard(gate_f, owned=True)
+            comp_turn.callback(comp_guard.release_final)
+        with comp_turn:
+            if not par_comp:
+                svc.ensure_loaded(turn_guard=comp_guard)
+            elif not (svc.loaded() and not svc._vision_down()):
+                with svc._turn(cancel):
+                    svc.ensure_loaded()
+            dl_c = time.monotonic() + float(getattr(svc, "vram_wait_s", 300.0))
+            while comp_ticket is None:
+                comp_ticket = svc.card_lease.acquire_exec_ticket("completions")
+                if comp_ticket is not None:
+                    break
+                if svc.card_lease.is_isolated():
+                    raise GpuBusy("topology is isolated pending resync", retry_after=5)
+                if cancel.is_set():
+                    raise ClientGone()
+                rem_c = dl_c - time.monotonic()
+                if rem_c <= 0:
+                    raise GpuBusy("timed out waiting for topology admission gate", retry_after=5)
+                if comp_guard is not None:
+                    comp_guard.release_temporarily(reserve_priority=False)
+                    try:
+                        svc.card_lease.wait_admission_change(min(0.05, rem_c))
+                    finally:
+                        comp_guard.restore()
+                    svc.ensure_loaded(turn_guard=comp_guard)
+                else:
+                    svc.card_lease.wait_admission_change(min(0.05, rem_c))
+                    if not (svc.loaded() and not svc._vision_down()):
+                        with svc._turn(cancel):
+                            svc.ensure_loaded()
+            comp_turn.callback(lambda: svc.card_lease.release_exec_ticket(comp_ticket))
             with svc.status_lock:
-                svc.status.update(busy=True, phase="scoring prompt" if want_prompt_lp else "reading the prompt",
-                                  prompt_tokens=len(prompt_ids), generated=0, started=time.time(),
-                                  first_token=None, tool=None, tail="", max_tokens=max_tokens)
+                comp_st.update(busy=True, phase="scoring prompt" if want_prompt_lp else "reading the prompt",
+                               prompt_tokens=len(prompt_ids), generated=0, started=time.time(),
+                               first_token=None, tool=None, tail="", max_tokens=max_tokens)
+                if par_comp:
+                    svc.live_reqs[id(comp_st)] = (comp_st, collections.deque(maxlen=8))
+                    svc.status.update(comp_st)
                 svc.last_request_at = time.time()
+                comp_contended = bool(
+                    par_comp and (
+                        len(svc.live_reqs) > 1
+                        or int(svc.status.get("queued") or 0) > 0
+                    )
+                )
             try:
+                if par_comp and not comp_contended:
+                    comp_contended = _http_live_contended(svc) or (
+                        getattr(svc.engine, "is_elastic_pool", False)
+                        and bool(cast(Any, svc.engine).has_active_activity())
+                    )
+                req_fw = flex_wss_auto.extract_request_params(req)
+                fw_defaults = _merge_flex_wss_defaults(svc.sampling_defaults, svc.shared)
+                gen_smp: dict[str, Any] = {
+                    **fw_defaults,
+                    **{
+                        k: req[k] for k in (
+                            "temperature", "top_p", "top_k", "min_p", "seed",
+                            "repetition_penalty", "frequency_penalty", "presence_penalty",
+                            "penalty_last_n", "no_repeat_ngram_size", "logit_bias",
+                            *flex_wss_auto.FLEX_WSS_ALL_KEYS,
+                        ) if k in req and req[k] is not None
+                    },
+                    **req_fw,
+                }
+                fw_req = {**gen_smp, **{k: v for k, v in req.items() if v is not None}, **req_fw}
+                fw_ov, fw_why = svc.flex_wss.resolve_for_request(
+                    svc, prompt_ids, fw_req, thinking=False,
+                    is_real_engine=_supports_flex_wss(svc.engine),
+                    contended=comp_contended,
+                    raw_prompt=prompt_text,
+                )
+                if fw_ov:
+                    gen_smp.update(fw_ov)
+                    if fw_why:
+                        print(
+                            f"[xestrata] flex-wss ({fw_why}): wss_scale={fw_ov.get('wss_scale', 0)} "
+                            f"flex_lambda={fw_ov.get('flex_lambda', 0)}",
+                            flush=True,
+                        )
+                wss_smp = {k: gen_smp[k] for k in ("wss_scale", "wss_seed") if k in gen_smp}
                 if want_prompt_lp:
                     for pos in range(eval_start, len(prompt_ids)):
                         if cancel.is_set():
                             raise ClientGone()
                         target_id = prompt_ids[pos]
-                        target_lp, ordered, dist, ranks = _score_pos(prompt_ids[:pos], target_id, prompt_k)
+                        target_lp, ordered, dist, ranks = _score_pos(
+                            prompt_ids[:pos], target_id, prompt_k, wss_smp=wss_smp,
+                        )
                         prompt_token_lps[pos] = target_lp
                         top_map: dict[str, float] = {}
                         for tid, tlp in ordered[:max(1, prompt_k)]:
@@ -10091,13 +10892,6 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
                             }
                         prompt_plp_out[pos] = plp_entry
                 if max_tokens > 0:
-                    gen_smp: dict[str, Any] = {
-                        k: req[k] for k in (
-                            "temperature", "top_p", "top_k", "min_p", "seed",
-                            "repetition_penalty", "frequency_penalty", "presence_penalty",
-                            "penalty_last_n", "no_repeat_ngram_size", "logit_bias",
-                        ) if k in req and req[k] is not None
-                    }
                     gen_smp.setdefault("temperature", 0.0)
                     gen_smp["strata_checkpoint"] = False
                     if lp_k is not None:
@@ -10131,6 +10925,18 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
                         if hits:
                             gen_text = gen_text[:min(hits)]
                             finish = "stop"
+                    with svc.status_lock:
+                        end_comp_contended = bool(
+                            par_comp and (
+                                comp_contended
+                                or len(svc.live_reqs) > 1
+                                or int(svc.status.get("queued") or 0) > 0
+                                or _http_live_contended(svc)
+                            )
+                        )
+                    if (_supports_flex_wss(svc.engine) and gen_text
+                            and not end_comp_contended and not cancel.is_set()):
+                        svc.flex_wss.record_completion(prompt_ids, False, gen_text, cancelled=False)
                     if lp_k is not None and gen_ids:
                         lp_buf = getattr(cancel, "_xestrata_lp_lines", None)
                         raw_lps = list(lp_buf) if lp_buf else []
@@ -10148,8 +10954,17 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
                                 gen_top_lps.append(gtop)
             finally:
                 with svc.status_lock:
-                    svc.status.update(busy=False, phase="idle")
+                    comp_st["busy"] = False
+                    if par_comp:
+                        svc.live_reqs.pop(id(comp_st), None)
+                        if svc.live_reqs:
+                            svc.status.update(list(svc.live_reqs.values())[-1][0])
+                        else:
+                            svc.status.update(busy=False, phase="idle")
+                    else:
+                        svc.status.update(busy=False, phase="idle")
                 svc.last_request_at = time.time()
+                svc.card_lease.release_exec_ticket(comp_ticket)
     finally:
         if counted and gate is not None:
             gate.release(getattr(cancel, "_xestrata_key", None))
@@ -10364,7 +11179,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     chunks = _openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run, force, auto_ctx=auto_ctx,
                             live=live, rid=rid)
     if top_logprobs(req) is None:
-        yield from chunks
+        try:
+            yield from chunks
+        finally:
+            chunks.close()
         return
     lp = LogprobEntries(svc, allowed_ids(req), cancel)
     try:
@@ -10460,77 +11278,76 @@ def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cance
     run_kw: dict[str, Any] = {"auto_ctx": auto_ctx} if auto_ctx is not None else {}
     if live is not None:
         run_kw["live"] = live
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                                       declared_only=True, **run_kw):
-        if kind == "ping":
-            # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
-            # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
-            pp = prompt_progress(svc) if want_progress else None
-            if pp is not None:
+    src = run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
+                                              declared_only=True, **run_kw)
+    try:
+        for kind, x in src:
+            if kind == "ping":
+                pp = prompt_progress(svc) if want_progress else None
+                if pp is not None:
+                    yield from first()
+                yield None if pp is None else {**chunk({}), "prompt_progress": pp}
+            elif kind == "mcp":
                 yield from first()
-            yield None if pp is None else {**chunk({}), "prompt_progress": pp}
-        elif kind == "mcp":
-            yield from first()
-            c = chunk({})
-            c["strata_mcp"] = x
-            yield c
-        elif kind == "event":
-            ev = cast(Event, x)
-            call = cast(ToolCall, ev.call)          # (every tool_* event carries its call)
-            if ev.kind == "reasoning" and ev.text:
-                # llama.cpp's reasoning_content and vLLM's reasoning: the same text, for a client that reads either
+                c = chunk({})
+                c["strata_mcp"] = x
+                yield c
+            elif kind == "event":
+                ev = cast(Event, x)
+                call = cast(ToolCall, ev.call)
+                if ev.kind == "reasoning" and ev.text:
+                    yield from first()
+                    yield chunk({"reasoning_content": ev.text, "reasoning": ev.text})
+                elif ev.kind == "content" and ev.text:
+                    yield from first()
+                    yield chunk({"content": ev.text})
+                elif ev.kind in ("tool_start", "tool_args") and call.name in customs:
+                    pass
+                elif ev.kind == "tool_call" and call.name in customs:
+                    yield from first()
+                    given = call.arguments
+                    text = given["input"] if isinstance(given, dict) and set(given) == {"input"} \
+                        and isinstance(given["input"], str) else json.dumps(given, ensure_ascii=False)
+                    yield chunk({"tool_calls": [{"index": calls, "id": call.id, "type": "custom",
+                                                 "custom": {"name": call.name, "input": text}}]})
+                    calls += 1
+                elif ev.kind == "tool_start":
+                    yield from first()
+                    streamed[call.id] = calls
+                    calls += 1
+                    yield chunk({"tool_calls": [{"index": streamed[call.id], "id": call.id, "type": "function",
+                                                 "function": {"name": call.name, "arguments": ""}}]})
+                elif ev.kind == "tool_args":
+                    yield from first()
+                    yield chunk({"tool_calls": [{"index": streamed[call.id], "function": {"arguments": ev.text}}]})
+                elif ev.kind == "tool_call" and call.id in streamed:
+                    finished.add(getattr(ev.call, "id", None))
+                elif ev.kind == "tool_call":
+                    yield from first()
+                    args = json.dumps(call.arguments, ensure_ascii=False)
+                    yield chunk({"tool_calls": [{"index": calls, "id": call.id, "type": "function",
+                                                 "function": {"name": call.name, "arguments": args}}]})
+                    calls += 1
+            else:
                 yield from first()
-                yield chunk({"reasoning_content": ev.text, "reasoning": ev.text})
-            elif ev.kind == "content" and ev.text:
-                yield from first()
-                yield chunk({"content": ev.text})
-            elif ev.kind in ("tool_start", "tool_args") and call.name in customs:
-                pass                                # a custom tool's input is sent whole, with its tool_call
-            elif ev.kind == "tool_call" and call.name in customs:
-                yield from first()
-                given = call.arguments
-                text = given["input"] if isinstance(given, dict) and set(given) == {"input"} \
-                    and isinstance(given["input"], str) else json.dumps(given, ensure_ascii=False)
-                yield chunk({"tool_calls": [{"index": calls, "id": call.id, "type": "custom",
-                                             "custom": {"name": call.name, "input": text}}]})
-                calls += 1
-            elif ev.kind == "tool_start":
-                yield from first()
-                streamed[call.id] = calls
-                calls += 1
-                yield chunk({"tool_calls": [{"index": streamed[call.id], "id": call.id, "type": "function",
-                                             "function": {"name": call.name, "arguments": ""}}]})
-            elif ev.kind == "tool_args":
-                yield from first()
-                yield chunk({"tool_calls": [{"index": streamed[call.id], "function": {"arguments": ev.text}}]})
-            elif ev.kind == "tool_call" and call.id in streamed:
-                finished.add(getattr(ev.call, "id", None))
-            elif ev.kind == "tool_call":
-                yield from first()
-                args = json.dumps(call.arguments, ensure_ascii=False)
-                yield chunk({"tool_calls": [{"index": calls, "id": call.id, "type": "function",
-                                             "function": {"name": call.name, "arguments": args}}]})
-                calls += 1
-        else:
-            # a streamed call without its final tool_call is one the output ended inside: not "tool_calls" (#211)
-            yield from first()                     # 空の答えも role で始める
-            whole = calls and streamed.keys() <= finished
-            fin = cast(dict, x)                     # the run's last item: the DONE figures
-            ended = fin["finish"]
-            finish = "tool_calls" if whole and ended == "stop" else {"cancel": "stop"}.get(ended, ended)
-            last = chunk({}, finish)
-            pt = fin.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
-            last["usage"] = {"prompt_tokens": pt, "completion_tokens": fin["completion_tokens"],
-                             "total_tokens": pt + fin["completion_tokens"],
-                             # the part of the prompt the conversation cache already held (OpenAI's field)
-                             "prompt_tokens_details": {"cached_tokens": fin.get("reused") or 0},
-                             # the thinking's share of completion_tokens
-                             "completion_tokens_details": {"reasoning_tokens": fin.get("reasoning_tokens") or 0}}
-            if fin.get("timings"):
-                last["timings"] = fin["timings"]          # llama.cpp's field: the speed its clients show
-            if fin.get("rejected_tool_calls"):          # #3796: only when a call was refused as undeclared
-                last["strata_rejected_tool_calls"] = fin["rejected_tool_calls"]
-            yield last
+                whole = calls and streamed.keys() <= finished
+                fin = cast(dict, x)
+                ended = fin["finish"]
+                finish = "tool_calls" if whole and ended == "stop" else {"cancel": "stop"}.get(ended, ended)
+                last = chunk({}, finish)
+                pt = fin.get("prompt_tokens", len(ids))
+                last["usage"] = {"prompt_tokens": pt, "completion_tokens": fin["completion_tokens"],
+                                 "total_tokens": pt + fin["completion_tokens"],
+                                 "prompt_tokens_details": {"cached_tokens": fin.get("reused") or 0},
+                                 "completion_tokens_details": {"reasoning_tokens": fin.get("reasoning_tokens") or 0}}
+                if fin.get("timings"):
+                    last["timings"] = fin["timings"]
+                if fin.get("rejected_tool_calls"):
+                    last["strata_rejected_tool_calls"] = fin["rejected_tool_calls"]
+                yield last
+    finally:
+        if hasattr(src, "close"):
+            src.close()
 
 
 def openai_choices(n: int, choice):
@@ -10593,18 +11410,23 @@ def cite_chunks(chunks, search_tools):
     """The chunks, with one more before the finishing one: the url_citation annotations of the addresses the answer
     writes from what the web search found (OpenAI's message.annotations)."""
     text: list[str] = []
-    for c in chunks:
-        choice = c["choices"][0] if c is not None and c.get("choices") else None
-        if choice is not None:
-            text.append(choice["delta"].get("content") or "")
-            if choice.get("finish_reason") is not None:
-                notes = [{"type": "url_citation", "url_citation": {"start_index": x["start"], "end_index": x["end"],
-                                                                   "url": x["url"], "title": x["title"]}}
-                         for x in search_api.cited("".join(text), search_tools.sources)]
-                if notes:
-                    yield {**{k: c[k] for k in ("id", "object", "created", "model", "system_fingerprint") if k in c},
-                           "choices": [{"index": 0, "delta": {"annotations": notes}, "finish_reason": None}]}
-        yield c
+    try:
+        for c in chunks:
+            choice = c["choices"][0] if c is not None and c.get("choices") else None
+            if choice is not None:
+                text.append(choice["delta"].get("content") or "")
+                if choice.get("finish_reason") is not None:
+                    notes = [{"type": "url_citation", "url_citation": {"start_index": x["start"], "end_index": x["end"],
+                                                                       "url": x["url"], "title": x["title"]}}
+                             for x in search_api.cited("".join(text), search_tools.sources)]
+                    if notes:
+                        head = {k: c[k] for k in ("id", "object", "created", "model", "system_fingerprint") if k in c}
+                        yield {**head,
+                               "choices": [{"index": 0, "delta": {"annotations": notes}, "finish_reason": None}]}
+            yield c
+    finally:
+        if hasattr(chunks, "close"):
+            chunks.close()
 
 
 def openai_collect(chunks) -> dict:
@@ -10829,95 +11651,100 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     run_kw: dict[str, Any] = {"auto_ctx": auto_ctx} if auto_ctx is not None else {}
     if live is not None:
         run_kw["live"] = live
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                                       declared_only=True, deferred=deferred, **run_kw):
-        if kind == "ping":
-            yield None
-            continue
-        if not started:
-            started = True
-            yield start(cast(dict, x).get("reused") if kind == "done" else
-                        0 if getattr(svc.engine, "batch", 0) else getattr(svc.engine, "reused", 0))
-        if kind == "mcp":
-            for server_block in anthropic_search_blocks(cast(dict, x), server_calls):
-                if open_kind is not None:
-                    yield from closing()
-                index += 1
-                open_kind = server_block["type"]
-                if open_kind == "server_tool_use":       # its input as one piece, as a tool_use's
-                    yield "content_block_start", {"type": "content_block_start", "index": index,
-                                                  "content_block": {**server_block, "input": {}}}
-                    yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": json.dumps(server_block["input"], ensure_ascii=False)}}
+    run_src = run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
+                                                  declared_only=True, deferred=deferred, **run_kw)
+    try:
+        for kind, x in run_src:
+            if kind == "ping":
+                yield None
+                continue
+            if not started:
+                started = True
+                yield start(cast(dict, x).get("reused") if kind == "done" else
+                            0 if getattr(svc.engine, "batch", 0) else getattr(svc.engine, "reused", 0))
+            if kind == "mcp":
+                for server_block in anthropic_search_blocks(cast(dict, x), server_calls):
+                    if open_kind is not None:
+                        yield from closing()
+                    index += 1
+                    open_kind = server_block["type"]
+                    if open_kind == "server_tool_use":       # its input as one piece, as a tool_use's
+                        yield "content_block_start", {"type": "content_block_start", "index": index,
+                                                      "content_block": {**server_block, "input": {}}}
+                        yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": json.dumps(server_block["input"], ensure_ascii=False)}}
+                    else:
+                        yield "content_block_start", {"type": "content_block_start", "index": index,
+                                                      "content_block": server_block}
+                continue
+            if kind == "event":
+                ev = cast(Event, x)
+                call = cast(ToolCall, ev.call)          # (None but for the tool_* events)
+                if ev.kind == "tool_args":
+                    yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                                  "delta": {"type": "input_json_delta", "partial_json": ev.text}}
+                    continue
+                if ev.kind == "tool_call" and call.id in streamed:
+                    finished.add(getattr(ev.call, "id", None))
+                    continue
+                want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use",
+                        "tool_start": "tool_use"}[ev.kind]
+                if ev.kind not in ("tool_call", "tool_start") and not ev.text:
+                    continue
+                if ev.kind == "tool_start":
+                    streamed.add(call.id)
+                    used_tool = True
+                if open_kind != want or want == "tool_use":
+                    if open_kind is not None:
+                        yield from closing()
+                    index += 1
+                    open_kind = want
+                    block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
+                             "text": {"type": "text", "text": ""},
+                             # Anthropic's ids start "toolu_"; the client sends it back as tool_result.tool_use_id
+                             "tool_use": {"type": "tool_use", "id": "toolu_" + ev.call.id.removeprefix("call_")
+                                          if ev.call else "", "name":
+                                          ev.call.name if ev.call else "", "input": {}}}[want]
+                    yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
+                if want == "thinking":
+                    thought.append(ev.text)
+                    yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                                  "delta": {"type": "thinking_delta", "thinking": ev.text}}
+                elif want == "text":
+                    yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                                  "delta": {"type": "text_delta", "text": ev.text}}
+                elif ev.kind == "tool_start":
+                    pass                                # its input follows as tool_args pieces
                 else:
-                    yield "content_block_start", {"type": "content_block_start", "index": index,
-                                                  "content_block": server_block}
-            continue
-        if kind == "event":
-            ev = cast(Event, x)
-            call = cast(ToolCall, ev.call)          # (None but for the tool_* events)
-            if ev.kind == "tool_args":
-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
-                                              "delta": {"type": "input_json_delta", "partial_json": ev.text}}
-                continue
-            if ev.kind == "tool_call" and call.id in streamed:
-                finished.add(getattr(ev.call, "id", None))
-                continue
-            want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use",
-                    "tool_start": "tool_use"}[ev.kind]
-            if ev.kind not in ("tool_call", "tool_start") and not ev.text:
-                continue
-            if ev.kind == "tool_start":
-                streamed.add(call.id)
-                used_tool = True
-            if open_kind != want or want == "tool_use":
+                    used_tool = True
+                    yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
+                        "type": "input_json_delta", "partial_json": json.dumps(call.arguments, ensure_ascii=False)}}
+            else:
                 if open_kind is not None:
                     yield from closing()
-                index += 1
-                open_kind = want
-                block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
-                         "text": {"type": "text", "text": ""},
-                         # Anthropic's ids start "toolu_"; the client sends it back as tool_result.tool_use_id
-                         "tool_use": {"type": "tool_use", "id": "toolu_" + ev.call.id.removeprefix("call_")
-                                      if ev.call else "", "name":
-                                      ev.call.name if ev.call else "", "input": {}}}[want]
-                yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
-            if want == "thinking":
-                thought.append(ev.text)
-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
-                                              "delta": {"type": "thinking_delta", "thinking": ev.text}}
-            elif want == "text":
-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
-                                              "delta": {"type": "text_delta", "text": ev.text}}
-            elif ev.kind == "tool_start":
-                pass                                # its input follows as tool_args pieces
-            else:
-                used_tool = True
-                yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
-                    "type": "input_json_delta", "partial_json": json.dumps(call.arguments, ensure_ascii=False)}}
-        else:
-            if open_kind is not None:
-                yield from closing()
-            assert isinstance(x, dict)                  # the run's last item: the DONE figures
-            asked = req.get("max_tokens")
-            stop = "stop_sequence" if x.get("stop_sequence") is not None else \
-                "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
-                "model_context_window_exceeded" if x["finish"] == "length" and isinstance(asked, int) \
-                and x["completion_tokens"] < asked else \
-                {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
-            # the final counts: the engine's own figure of the prompt its cache held
-            usage: dict = anthropic_usage(ids, x.get("reused"), x["completion_tokens"])
-            if server_calls:
-                usage["server_tool_use"] = {
-                    "web_search_requests": sum(v == "web_search" for v in server_calls.values()),
-                    "web_fetch_requests": sum(v == "web_fetch" for v in server_calls.values())}
-            delta_event = {"type": "message_delta",
-                           "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")}, "usage": usage}
-            if x.get("rejected_tool_calls"):
-                delta_event["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796
-            yield "message_delta", delta_event
-            yield "message_stop", {"type": "message_stop"}
+                assert isinstance(x, dict)                  # the run's last item: the DONE figures
+                asked = req.get("max_tokens")
+                stop = "stop_sequence" if x.get("stop_sequence") is not None else \
+                    "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
+                    "model_context_window_exceeded" if x["finish"] == "length" and isinstance(asked, int) \
+                    and x["completion_tokens"] < asked else \
+                    {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
+                # the final counts: the engine's own figure of the prompt its cache held
+                usage: dict = anthropic_usage(ids, x.get("reused"), x["completion_tokens"])
+                if server_calls:
+                    usage["server_tool_use"] = {
+                        "web_search_requests": sum(v == "web_search" for v in server_calls.values()),
+                        "web_fetch_requests": sum(v == "web_fetch" for v in server_calls.values())}
+                delta_event = {"type": "message_delta",
+                               "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")}, "usage": usage}
+                if x.get("rejected_tool_calls"):
+                    delta_event["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796
+                yield "message_delta", delta_event
+                yield "message_stop", {"type": "message_stop"}
+    finally:
+        if hasattr(run_src, "close"):
+            run_src.close()
 
 
 def anthropic_collect(events) -> dict:
@@ -13856,6 +14683,7 @@ def make_handler(svc: Service):
 
         def _openai_completions(self, req):
             cancel = threading.Event()
+            self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
             self._watch_client(cancel)
             out = run_completion_request(svc, req, cancel)
             if self.record is not None:
@@ -14062,6 +14890,20 @@ def make_handler(svc: Service):
                     sub = {**req, "seed": req["seed"] + k} if k and type(req.get("seed")) is int else req
                     if k and prefix_spec is not None:
                         sub = {**sub, "strata_prefix": prefix_spec}
+                    if k > 0:
+                        raw_t = sub.get("temperature")
+                        if raw_t is None:
+                            raw_t = svc.shared.get("temperature")
+                        if raw_t is None:
+                            raw_t = svc.sampling_defaults.get("temperature")
+                        eff_t = float(raw_t) if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) else 0.0
+                        mc_ov = flex_wss_auto.FlexWssAutoTracker.multi_candidate_overrides(
+                            sub, k, is_real_engine=_supports_flex_wss(svc.engine), eff_temp=eff_t,
+                        )
+                        if mc_ov:
+                            sub = {**sub, **mc_ov}
+                        elif not flex_wss_auto.extract_request_params(sub):
+                            sub = {**sub, "flex_wss": "off"}
                     got = first if k == 0 else svc.prepare(messages, prepare_tools, kw, max_req, force=force, req=sub,
                                                            cancel=cancel)
                     c = openai_chunks(svc, sub, *got[:2], tools, got[2], cancel, force=force, auto_ctx=auto_ctx,
@@ -14101,6 +14943,8 @@ def make_handler(svc: Service):
                                 if event and not event.startswith(b":"):   # a keep-alive is _stream_reply's own
                                     reply.put(event + b"\n\n")
                     finally:
+                        if hasattr(lines, "close"):
+                            lines.close()
                         svc.live_requests.close(live_req)
                         svc.drop_embeddings()            # when the reply ended before run() took them
                         reply.finish()
@@ -14148,6 +14992,9 @@ def make_handler(svc: Service):
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
             except Exception as e:  # noqa: BLE001 - a bug after the stream started: said, and the stream ends
                 err = {"error": {"type": "server_error", "message": self._stream_bug(e)}}
+            finally:
+                if hasattr(chunks, "close"):
+                    chunks.close()
             self._note(error=err["error"])
             yield b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n"
 
@@ -14246,34 +15093,38 @@ def make_handler(svc: Service):
                                      declared_only=not responses_api.codex_compaction(req)
                                      or tool_choice_of(req.get("tool_choice"))[0] == "none",
                                      **resp_kw)
-                for kind, x in source:
-                    if kind == "ping":
-                        quiet = time.monotonic()
-                        yield None
-                    elif kind == "event":
-                        out = asm.feed(x)
-                        if out:
-                            quiet = time.monotonic()
-                            yield from out
-                        elif time.monotonic() - quiet >= KEEPALIVE_S:   # #7132: custom tool input held until its end
+                try:
+                    for kind, x in source:
+                        if kind == "ping":
                             quiet = time.monotonic()
                             yield None
-                    elif kind == "mcp":
-                        quiet = time.monotonic()
-                        x = cast(dict, x)
-                        held = asm.hosted.get(x.get("id")) if x.get("event") != "call" else None
-                        if held is not None:
-                            search = held["type"] == "web_search_call"
-                        elif x.get("event") == "call":
-                            search = x.get("name") in search_names
-                        else:
-                            search = asm.item is not None and asm.item["type"] == "web_search_call"
-                        if search:
-                            yield from asm.search_call(x)
-                        else:
-                            yield from asm.image_call(x, image_b64)
-                    elif kind == "done":
-                        done = x
+                        elif kind == "event":
+                            out = asm.feed(x)
+                            if out:
+                                quiet = time.monotonic()
+                                yield from out
+                            elif time.monotonic() - quiet >= KEEPALIVE_S:   # #7132: custom tool input held till end
+                                quiet = time.monotonic()
+                                yield None
+                        elif kind == "mcp":
+                            quiet = time.monotonic()
+                            x = cast(dict, x)
+                            held = asm.hosted.get(x.get("id")) if x.get("event") != "call" else None
+                            if held is not None:
+                                search = held["type"] == "web_search_call"
+                            elif x.get("event") == "call":
+                                search = x.get("name") in search_names
+                            else:
+                                search = asm.item is not None and asm.item["type"] == "web_search_call"
+                            if search:
+                                yield from asm.search_call(x)
+                            else:
+                                yield from asm.image_call(x, image_b64)
+                        elif kind == "done":
+                            done = x
+                finally:
+                    if hasattr(source, "close"):
+                        source.close()
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
                     yield from asm.finish(done, check)
                 elif cancel.is_set() or (done or {}).get("finish") == "cancel":
@@ -15184,6 +16035,8 @@ def clean_shared_defaults(d) -> dict:
             value = script_guard.parse(value)
         elif key == "context_compress":
             value = context_compress.parse(value)
+        elif key in flex_wss_auto.FLEX_WSS_SCALAR_KEYS:
+            value = flex_wss_auto.validate_flex_wss_fields({key: value}, allow_neg_context=False)[key]
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "thinking_temperature", "top_p", "min_p") else value
@@ -15352,6 +16205,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[xestrata] config sampling.{key}={value!r}: expected true or false "
                                  "(the default for requests that leave it out, when the engine has the vector)")
             out[key] = value
+        elif key in flex_wss_auto.FLEX_WSS_SCALAR_KEYS:
+            try:
+                out[key] = flex_wss_auto.validate_flex_wss_fields({key: value}, allow_neg_context=False)[key]
+            except ValueError as exc:
+                raise SystemExit(f"[xestrata] config sampling.{key}={value!r}: {exc}") from None
         else:
             print(f"[xestrata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
@@ -15430,6 +16288,7 @@ def check_request_sampling(req) -> None:
     sm_v = (req or {}).get("sampling_mode")
     if sm_v is not None and sm_v not in option_values.SAMPLING_MODES:
         raise ValueError("sampling_mode: auto, card or greedy")
+    flex_wss_auto.validate_flex_wss_fields(req, allow_neg_context=True)
 
 
 def start_replicas(cfg: dict, groups: list[list[str]], exe: str, effort_end: list[str], lazy: bool):
@@ -16154,6 +17013,9 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                          "(0000:03:00.0,0000:09:00.0; also \"split_serve\" in the config: {\"prefill_gpu\": "
                          "\"0000:03:00.0\", \"decode_gpu\": \"0000:09:00.0\"}; \"auto\", the default, runs none "
                          "and the start log says when two cards could; docs/MULTIGPU.md)")
+    ap.add_argument("--orchestration", default=None, choices=("auto", "latency", "throughput", "off"),
+                    help="multi-GPU auto-orchestration policy: auto (default), latency, throughput, or off "
+                         "(server-only; never passed to C++ engine binaries)")
     ap.add_argument("--diagnose", default=None, metavar="DIR",
                     help="run the self-measurement diagnose suite against this server once ready, write "
                          "DIR/diagnose.json and DIR/diagnose.md, and exit (also \"diagnose\" in the config)")
@@ -16184,7 +17046,45 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                               "decode_gpu": pair[1]}
     lift_reasoning_effort_arg(cfg)
     if a.gpu is not None:
-        cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+        raw_gpu = str(a.gpu).strip()
+        if not raw_gpu:
+            ap.error("--gpu must not be empty")
+        if "," in raw_gpu:
+            parts = [p.strip() for p in raw_gpu.split(",")]
+            if not parts or any(not p.isdigit() for p in parts) or len(set(parts)) != len(parts):
+                ap.error(f"--gpu list must contain distinct GPU numbers, not {a.gpu!r}")
+            cfg["gpu"] = ",".join(parts)
+        elif re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]", raw_gpu):
+            pci = raw_gpu.lower()
+            cfg["gpu_pci"] = pci
+            cfg.pop("gpu", None)
+            cfg.pop("split_pci", None)
+            cfg.pop("layer_split", None)
+            cfg["args"] = _strip_split_and_helper_args(list(cfg.get("args") or []))
+            envvars.put(os.environ, "GPU_PCI", pci)
+            envvars.put(os.environ, "LAYER_SPLIT", "off")
+        elif raw_gpu.isdigit():
+            idx = int(raw_gpu)
+            cfg["gpu"] = idx
+            cfg.pop("split_pci", None)
+            cfg.pop("layer_split", None)
+            cfg["args"] = _strip_split_and_helper_args(list(cfg.get("args") or []))
+            resolved_pci = ""
+            with contextlib.suppress(Exception):
+                from serve import telemetry as _tel_mod
+                resolved_pci = str(_tel_mod.nvidia_pci(idx) or "").strip().lower()
+            if not resolved_pci:
+                with contextlib.suppress(Exception):
+                    import setup as _setup_mod
+                    g = next((x for x in _setup_mod.gpus() if x.get("index") == idx), None)
+                    if g and g.get("pci"):
+                        resolved_pci = str(g["pci"]).strip().lower()
+            if resolved_pci:
+                cfg["gpu_pci"] = resolved_pci
+                envvars.put(os.environ, "GPU_PCI", resolved_pci)
+            envvars.put(os.environ, "LAYER_SPLIT", "off")
+        else:
+            ap.error(f"--gpu takes a GPU number, PCI address, or comma-separated list, not {a.gpu!r}")
     # the settings the machine decides (serve/autotune.py): "parallel", "batch_groups", "vram_elastic",
     # "conversation_cache_mib", "replicas", "split_serve" and "split_skip_if_fits" are "auto" unless the config says
     # otherwise.  The cards' VRAM, the RAM, their number and the model's size choose here, and the log says what each
@@ -16210,10 +17110,17 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
             )
         except ValueError as e:
             ap.error(f"--diagnose: {e}")
+    if a.orchestration is not None:
+        cfg["orchestration"] = a.orchestration
     plan = None
     if a.engine == "xestrata" and cfg and not image_only:
+        cfg["_explicit_keys"] = sorted(
+            k for k, v in cfg.items()
+            if not str(k).startswith("_") and v not in (None, "", "auto")
+        )
         plan = autotune.resolve(cfg, autotune.read(cfg))
         cfg = plan.cfg
+        cfg["_explicit_keys"] = sorted(set(cfg.get("_explicit_keys") or ()))
         print("[xestrata] the machine's choices:", flush=True)
         for line in plan.notes:
             print(f"[xestrata]   {line}", flush=True)
@@ -16548,6 +17455,7 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
             if said:
                 print(f"[xestrata] {said}", flush=True)
             svc.translation = Translation(tcfg, engine_exe, cfg.get("log"), tenv, svc, helper)
+            svc.card_lease.register_eviction_hook(20, "translation", svc.translation.evict_for_priority)
         except ValueError as e:
             raise SystemExit(f"[xestrata] config: {e}")
         print(f"[xestrata] translation: {svc.translation.model.name} starts with the first translation", flush=True)
@@ -16714,6 +17622,61 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     strata = a.engine == "xestrata"
     svc.gpu_roles = gpu_roles(cfg, svc.gpu_pci, groups if strata else None, split_serve if strata else None,
                               getattr(svc.images, "gpu_pci", None), getattr(svc.images, "helper_card", ""))
+    if svc.vision is not None:
+        svc.vision._svc = svc
+    if svc.gpu_roles:
+        cfg_pcis = _configured_engine_pcis(cfg, svc.gpu_roles)
+        if cfg_pcis:
+            svc.card_lease.set_configured_pcis(cfg_pcis)
+        snap = svc._publish_engine_topology(op_id=None)
+        if snap.verified:
+            svc._sync_verified_gpu_roles(snap)
+            orch = str(cfg.get("orchestration") or "auto").strip().lower()
+            if (strata and not image_only and not groups and not split_serve and not _layer_split_off(cfg)
+                    and orch in ("auto", "throughput") and snap.topo_role == "alone"):
+                primary_pci = card_lease.normalize_pci(svc.gpu_pci or (snap.stage_pcis[0] if snap.stage_pcis else ""))
+                standby_specs: list[dict] = []
+                for spci in (cfg.get("split_pci") or ()):
+                    npci = card_lease.normalize_pci(spci)
+                    if npci and npci != primary_pci and npci not in snap.active_pcis:
+                        standby_specs.append({"pci": npci, "env": dict(env, XESTRATA_GPU_PCI=npci)})
+                if standby_specs and primary_pci:
+                    from serve import elastic_pool as _ep
+                    from serve import gpu_select as _gs
+
+                    def _spawn_standby(pci: str, child_id: str, gen: int, arena_h):
+                        import copy as _copy
+                        scfg = _copy.deepcopy(cfg)
+                        scfg["gpu_pci"] = pci
+                        scfg.pop("split_pci", None)
+                        scfg.pop("layer_split", None)
+                        scfg.pop("gpu", None)
+                        senv = child_env(scfg)
+                        senv = _gs.scope(exe, senv, pci)
+                        envvars.put(senv, "GPU_PCI", pci)
+                        envvars.put(senv, "LAYER_SPLIT", "off")
+                        envvars.put(senv, "TOPO_GEN", str(gen))
+                        sargs = _strip_split_and_helper_args(engine_args(scfg) + (effort_end or []))
+                        fds: tuple[int, ...] = ()
+                        if arena_h is not None and arena_h.fd is not None and "--shared-expert-arena" not in sargs:
+                            sargs += ["--shared-expert-arena", arena_h.path]
+                            fds = (arena_h.fd,)
+                        return StrataEngine(exe, sargs, cwd=scfg.get("cwd"), log=scfg.get("log"),
+                                            env=senv, lazy=False, fds=fds)
+
+                    pool_eng = _ep.ElasticPoolEngine(
+                        svc.engine,
+                        primary_pci,
+                        standby_specs,
+                        _spawn_standby,
+                        card_lease_mgr=svc.card_lease,
+                        orchestration=orch,
+                        free_probe_fn=telemetry.free_vram_mib,
+                    )
+                    svc.engine = pool_eng
+                    state["engine"] = pool_eng
+                    print(f"[xestrata] elastic pool armed on {primary_pci} with cold standby "
+                          f"{', '.join(s['pci'] for s in standby_specs)} (orchestration={orch})", flush=True)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
     svc.disk_paths = disk_watch.paths(cfg, a.config)    # the folders the watcher reads, from this run's config

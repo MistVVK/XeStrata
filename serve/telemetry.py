@@ -28,6 +28,7 @@ import re
 import sys
 import threading
 import time
+from typing import Any
 
 from serve import hardware
 
@@ -1265,6 +1266,40 @@ class Telemetry:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
+    def sync_gpus(self, gpus: list[dict] | None) -> None:
+        """Dynamically resync tracked cards, roles, lease_state/isolated/topo_gen metadata and static names on a
+        topology generation update while preserving existing per-PCI card_hist series (v5 §6.3)."""
+        cards = list(gpus) if gpus else [{"pci": None, "roles": ["text"]}]
+        with self.lock:
+            prev_by_pci: dict[str, tuple[Any, Any]] = {}
+            for (_, c, dev), hist in zip(self.gpus, self.card_hist):
+                p = str(c.get("pci") or getattr(dev, "pci", None) or "").strip().lower()
+                if p:
+                    prev_by_pci[p] = (dev, hist)
+        built: list[tuple[int, dict, Any, Any]] = []
+        for i, c in enumerate(cards):
+            entry = dict(c)
+            p = str(entry.get("pci") or "").strip().lower()
+            if p and p in prev_by_pci:
+                dev, hist = prev_by_pci[p]
+            else:
+                dev = _gpu(entry.get("pci"))
+                hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
+            built.append((i, entry, dev, hist))
+        usable = [x for x in built if x[2].ok()] or built[:1]
+        new_gpus = [(i, c, dev) for i, c, dev, _ in usable]
+        new_hist = [hist for _, _, _, hist in usable]
+        new_names = [dev.name() for _, _, dev in new_gpus]
+        new_text = [x for x in new_gpus if "text" in (x[1].get("roles") or ())] or new_gpus[:1]
+        with self.lock:
+            self.gpus = new_gpus
+            self.gpu = new_gpus[0][2]
+            self.text = new_text
+            self.card_hist = new_hist
+            self.names = new_names
+            self.static["gpu_name"] = " + ".join(n or "?" for n in new_names) if self.gpu.ok() else None
+            self.static["gpu_count"] = len(new_gpus)
+
     def _disk(self):
         if not self.ps:
             return None, None
@@ -1283,9 +1318,14 @@ class Telemetry:
 
     def sample(self):
         s = {}
-        if self.gpu.ok():
-            reads = [g.read() for _, _, g in self.gpus]
-            text = [r for r, x in zip(reads, self.gpus) if x in self.text]
+        with self.lock:
+            gpu0 = self.gpu
+            gpus_snap = list(self.gpus)
+            text_snap = list(self.text)
+            names_snap = list(self.names)
+        if gpu0.ok():
+            reads = [g.read() for _, _, g in gpus_snap]
+            text = [r for r, x in zip(reads, gpus_snap) if x in text_snap] or reads[:1]
             g = dict(text[0])
             if len(text) > 1:
                 def vals(k):
@@ -1302,7 +1342,7 @@ class Telemetry:
             s.update({f"gpu_{k}": v for k, v in g.items()})
             s["gpus"] = [{"index": i, **{k: v for k, v in c.items() if k != "pci"}, "pci": c.get("pci") or
                           getattr(dev, "pci", None), "name": n, **r}
-                         for (i, c, dev), n, r in zip(self.gpus, self.names, reads)]
+                         for (i, c, dev), n, r in zip(gpus_snap, names_snap, reads)]
         if self.ps:
             try:
                 s["cpu"] = self.ps.cpu_percent(interval=None)

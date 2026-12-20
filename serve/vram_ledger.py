@@ -347,6 +347,180 @@ class Ledger:
                 return str(e["id"])
         return None
 
+    @staticmethod
+    def _unpack_expected(expected: tuple | dict) -> tuple[str, int, float | None, int | None]:
+        if isinstance(expected, dict):
+            pci = str(expected.get("pci") or "").lower()
+            pid = int(expected["pid"])
+            start = expected.get("proc_start")
+            if start is None:
+                start = expected.get("start")
+            topo_gen = expected.get("topo_gen")
+            return (pci, pid, (float(start) if start is not None else None),
+                    (int(topo_gen) if topo_gen is not None else None))
+        pci, pid, start, topo_gen = expected
+        return str(pci or "").lower(), int(pid), (float(start) if start is not None else None), (
+            int(topo_gen) if topo_gen is not None else None
+        )
+
+    @staticmethod
+    def _verify_live_expected(pid: int, expected_start: float | None) -> float | None:
+        live_start = process_start(pid)
+        if live_start is None:
+            return None
+        if expected_start is not None and abs(live_start - expected_start) >= 1e-3:
+            return None
+        return live_start
+
+    def rebase_hold(
+        self,
+        expected: tuple | dict,
+        actual_mib: int,
+        device_free_mib: int,
+        *,
+        purpose: str = "helper",
+        exact: bool = True,
+        whole: bool = False,
+        until: float | None = None,
+    ) -> str | None:
+        """Atomically rebase this GPU's ledger under one lock after PreDrain verifies a new engine generation
+        (v5 §5.3.3): removes stale-generation entries for `purpose`, registers the verified `(pid, proc_start,
+        topo_gen)` entry with `mib = base = actual_mib`, resyncs all surviving exact allocated entries to
+        `base = mib`, and commits `base_mib = int(device_free_mib)` with `base_ready = 0.0`."""
+        pci, pid, exp_start, topo_gen = self._unpack_expected(expected)
+        live_start = self._verify_live_expected(pid, exp_start)
+        if live_start is None:
+            return None
+        if device_free_mib is None or int(device_free_mib) < 0 or int(actual_mib) < 0:
+            return None
+        now = time.time()
+        with self._locked() as state:
+            self._purge(state, now)
+            kept: list[dict] = []
+            for e in state["entries"]:
+                if e.get("purpose") == purpose:
+                    same_proc = int(e.get("pid", -1)) == pid and abs(float(e.get("start", -1.0)) - live_start) < 1e-3
+                    same_gen = topo_gen is None or e.get("topo_gen") == topo_gen
+                    if not (same_proc and same_gen):
+                        continue
+                kept.append(e)
+            eid: str | None = None
+            for e in kept:
+                if e.get("purpose") == purpose and int(e.get("pid", -1)) == pid and (
+                    topo_gen is None or e.get("topo_gen") == topo_gen
+                ):
+                    e.update(
+                        mib=int(actual_mib),
+                        base=int(actual_mib),
+                        state=ALLOCATED,
+                        exact=bool(exact),
+                        whole=bool(whole),
+                        until=until,
+                        pci=pci,
+                        topo_gen=topo_gen,
+                        req_seq=0,
+                        time=0.0 if exact else now,
+                    )
+                    eid = str(e["id"])
+                    break
+            if eid is None:
+                eid = uuid.uuid4().hex
+                kept.append(
+                    {
+                        "id": eid,
+                        "pid": pid,
+                        "start": live_start,
+                        "mib": int(actual_mib),
+                        "purpose": purpose,
+                        "state": ALLOCATED,
+                        "time": 0.0 if exact else now,
+                        "until": until,
+                        "exact": bool(exact),
+                        "base": int(actual_mib),
+                        "whole": bool(whole),
+                        "pci": pci,
+                        "topo_gen": topo_gen,
+                        "req_seq": 0,
+                    }
+                )
+            for e in kept:
+                if e.get("exact") and e.get("state") == ALLOCATED:
+                    e["base"] = int(e["mib"])
+            state["entries"] = kept
+            state["base_mib"] = int(device_free_mib)
+            state["base_ready"] = 0.0
+            return eid
+
+    def update_generation_hold(
+        self,
+        expected: tuple | dict,
+        actual_mib: int,
+        *,
+        purpose: str = "helper",
+        entry_id: str | None = None,
+        req_seq: int | None = None,
+    ) -> tuple[bool, str | None]:
+        """Compare-and-update `mib` for an existing generation-bound entry under the ledger lock (keeping `base`
+        intact so `mib - base` reflects the live delta, v5 §5.3.3). Rejects stale `topo_gen`, dead/reused PID,
+        out-of-order `req_seq`, or missing entry (never silently invents a new hold from a late ACK)."""
+        pci, pid, exp_start, topo_gen = self._unpack_expected(expected)
+        live_start = self._verify_live_expected(pid, exp_start)
+        if live_start is None or int(actual_mib) < 0:
+            return False, None
+        now = time.time()
+        with self._locked() as state:
+            self._purge(state, now)
+            for e in state["entries"]:
+                if entry_id is not None and str(e.get("id")) != entry_id:
+                    continue
+                if e.get("purpose") != purpose:
+                    continue
+                if int(e.get("pid", -1)) != pid or abs(float(e.get("start", -1.0)) - live_start) >= 1e-3:
+                    continue
+                if topo_gen is not None and e.get("topo_gen") is not None and int(e["topo_gen"]) != topo_gen:
+                    continue
+                if pci and e.get("pci") and str(e["pci"]).lower() != pci:
+                    continue
+                if req_seq is not None:
+                    prev_seq = int(e.get("req_seq") or 0)
+                    if int(req_seq) <= prev_seq:
+                        return False, str(e["id"])
+                    e["req_seq"] = int(req_seq)
+                if int(e.get("mib", -1)) != int(actual_mib) or e.get("state") != ALLOCATED or not e.get("exact"):
+                    e["mib"] = int(actual_mib)
+                    e["state"] = ALLOCATED
+                    e["exact"] = True
+                    e["time"] = now
+                return True, str(e["id"])
+        return False, None
+
+    def drop_generation(self, expected: tuple | dict, *, purpose: str = "helper", entry_id: str | None = None) -> int:
+        """Delete only entries matching a dead or superseded `(pci, pid, proc_start, topo_gen)` (v5 §5.3.3).
+        Preserves `_drop` settling and never re-registers a dead PID."""
+        pci, pid, exp_start, topo_gen = self._unpack_expected(expected)
+        now = time.time()
+        with self._locked() as state:
+            gone: list[dict] = []
+            kept: list[dict] = []
+            for e in state["entries"]:
+                match = e.get("purpose") == purpose and int(e.get("pid", -1)) == pid
+                if match and entry_id is not None:
+                    match = str(e.get("id")) == entry_id
+                if match and exp_start is not None:
+                    match = abs(float(e.get("start", -1.0)) - exp_start) < 1e-3
+                if match and topo_gen is not None and e.get("topo_gen") is not None:
+                    match = int(e["topo_gen"]) == topo_gen
+                if match and pci and e.get("pci"):
+                    match = str(e["pci"]).lower() == pci
+                if match:
+                    gone.append(e)
+                else:
+                    kept.append(e)
+            if gone:
+                self._drop(state, gone, now)
+                state["entries"] = kept
+            return len(gone)
+
     def _set(self, eid: str, **changes) -> bool:
         now = time.time()
         with self._locked() as state:

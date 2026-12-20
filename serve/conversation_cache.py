@@ -603,13 +603,20 @@ class ConversationCacheExchange:
         with svc.status_lock:
             svc.status["queued"] += 1
         waiting = True
+        cl = getattr(svc, "card_lease", None)
+        ticket: str | None = None
+        turn_cm = svc._turn() if hasattr(svc, "_turn") else svc.fifo
         try:
-            with svc.fifo:
+            with turn_cm:
                 with svc.status_lock:
                     svc.status["queued"] -= 1
                 waiting = False
                 if not svc.loaded():
                     return self._error(503, "the model is not loaded")
+                if cl is not None:
+                    ticket = cl.acquire_exec_ticket("conv_cache")
+                    if ticket is None:
+                        return self._error(503, "the model topology is changing; retry shortly")
                 with svc.status_lock:
                     svc.status.update(
                         busy=True,
@@ -640,6 +647,8 @@ class ConversationCacheExchange:
                     with svc.status_lock:
                         svc.status["busy"] = False
                     svc.last_request_at = time.time()
+                    if cl is not None:
+                        cl.release_exec_ticket(ticket)
         finally:
             if waiting:
                 with svc.status_lock:

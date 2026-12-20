@@ -47,9 +47,10 @@ def selected_pci(exe: str, env: dict) -> str:
 
 
 def unfiltered(env: dict) -> dict:
-    """The environment with every card-selection filter and GPU_PCI taken out."""
+    """The environment with every card-selection filter, GPU_PCI, and LAYER_SPLIT taken out."""
     raw = dict(env)
-    for key in FILTERS + (envvars.NEW + "GPU_PCI", envvars.OLD + "GPU_PCI"):
+    for key in FILTERS + (envvars.NEW + "GPU_PCI", envvars.OLD + "GPU_PCI",
+                          envvars.NEW + "LAYER_SPLIT", envvars.OLD + "LAYER_SPLIT"):
         raw.pop(key, None)
     return raw
 
@@ -86,6 +87,9 @@ def scope(exe: str, env: dict, pci: str) -> dict:
         check = _list(exe, out, "--list-devices")
         if not check or str(check[0].get("pci") or "").lower() != pci:
             raise ValueError(f"GPU {pci}: not the first GPU listed without Level Zero")
+        for lk in (envvars.NEW + "LAYER_SPLIT", envvars.OLD + "LAYER_SPLIT"):
+            if lk in env:
+                out[lk] = env[lk]
         return out
     rows = selectors(exe, env)
     if not rows:
@@ -102,4 +106,7 @@ def scope(exe: str, env: dict, pci: str) -> dict:
     check = _list(exe, out, "--list-devices")
     if len(check) != 1 or str(check[0].get("pci") or "").lower() != pci:
         raise ValueError(f"GPU {pci}: selector {out['ONEAPI_DEVICE_SELECTOR']} did not select only that GPU")
+    for lk in (envvars.NEW + "LAYER_SPLIT", envvars.OLD + "LAYER_SPLIT"):
+        if lk in env:
+            out[lk] = env[lk]
     return out

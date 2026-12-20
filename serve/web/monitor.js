@@ -10,6 +10,7 @@
 const $ = id => document.getElementById(id);
 let selected = null, detail = null, pane = "input", records = [], models = [], operating = false;
 let stamp = "", modelStamp = "", actionError = "", modelFilter = "all";
+let refreshEpoch = 0, appliedRefreshEpoch = 0;
 let apiKey = sessionStorage.getItem("xestrata.monitor.key") || "";
 document.documentElement.dataset.theme = localStorage.getItem("xestrata.theme") || "dark";
 const seconds = n => typeof n === "number" ? `${n.toFixed(2)} s` : "—";
@@ -137,6 +138,17 @@ function renderModels() {
       card.append(el("div", "small", m.slots > 1 ? `${small} · ${tr("monitor.slots", "{n} スロット並行", {n: m.slots})}` : small));
       card.append(el("div", "small", tr("monitor.textStats", "直近 {wall} · 平均 {speed} tok/s",
                                         {wall: seconds(last?.wallclock_s), speed: speed(averageDecodeSpeed(rows.filter(r => !active(r))))})));
+      const kids = Array.isArray(m.children) ? m.children : [];
+      if (kids.length > 1 || kids.some(c => (c.tp_degree || 0) > 1 || (c.pipeline_windows || 0) > 0)) {
+        const desc = kids.map(c => {
+          const bits = [c.child_id || "E0", c.role || "alone"];
+          if ((c.tp_degree || 0) > 1) bits.push(`TP=${c.tp_degree}`);
+          if ((c.pipeline_windows || 0) > 0) bits.push(`PW=${c.pipeline_windows}`);
+          if (c.lease_state && c.lease_state !== "active") bits.push(c.lease_state);
+          return bits.join(" ");
+        }).join(" · ");
+        card.append(el("div", "small", desc));
+      }
       card.append(el("div", "small", tr("monitor.retained", "{n} 件を保持", {n: rows.length})));
     }
     const err = modelError(m);
@@ -275,8 +287,11 @@ async function showDetail() {
 }
 // ------------------------------------------------------------------ the poll
 async function refresh() {
+  const epoch = ++refreshEpoch;
   try {
     const history = await api("/api/requests");
+    if (epoch < appliedRefreshEpoch) return;
+    appliedRefreshEpoch = epoch;
     records = history.requests;
     models = history.models || [];
     if (!models.length) {   // a server from before the per-model view: one text frame from what it reports

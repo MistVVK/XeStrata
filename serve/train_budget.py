@@ -209,7 +209,11 @@ class Decider:
 
     def _room(self, st: dict, card: dict) -> int:
         """What a training may take on the card now: the report's free, less the margin, less the helper cache
-        where the chat needs it (the helper is not closed for the training while the chat runs)."""
+        where the chat needs it (the helper is not closed for the training while the chat runs).
+        Live-topology denied PCIs (shared active text stage / isolated cards, v5 §5.4) report 0 room."""
+        denied = st.get("denied_pcis")
+        if denied and card["pci"] in denied:
+            return 0
         free = int((st.get("free") or {}).get(card["pci"], 0))
         if card["pci"] == st.get("current_pci") and st.get("proc_alive"):
             train = st.get("train") or {}

@@ -393,8 +393,19 @@ def run_config(svc) -> dict:
 
 
 def text_placement(svc) -> tuple[set[str], str, dict[str, int]]:
-    """(the cards the text model takes, its helper card, the MiB it holds on each) from the run config and the
-    ledgers - the same reports the image jobs' placement reads (the foundation train_budget's candidates reuse)."""
+    """(the cards the text model takes, its helper card, the MiB it holds on each) from live verified
+    CardLeaseManager topology when present, falling back to run config + ledgers (v5 §5.4)."""
+    cl = getattr(svc, "card_lease", None)
+    if cl is not None:
+        snap = cl.snapshot()
+        if snap.verified:
+            pcis = set(snap.stage_pcis) | set(snap.helper_pcis)
+            helper = snap.helper_pci if (snap.topo_role == "helper" and snap.helper_lendable == 1) else ""
+            held: dict[str, int] = {}
+            if helper:
+                meta = cl.card_telemetry_meta(helper)
+                held[helper] = int(meta.get("helper_held_mib") or 0)
+            return pcis, helper, held
     cfg = run_config(svc)
     env = getattr(svc.engine, "env", None) or dict(os.environ)
     pcis = {str(envvars.get("GPU_PCI", env=env) or cfg.get("gpu_pci") or "").lower()}
@@ -407,13 +418,13 @@ def text_placement(svc) -> tuple[set[str], str, dict[str, int]]:
     pcis.discard("")
     from serve.server import helper_card_for
     helper = helper_card_for(cfg, str((cfg.get("images") or {}).get("gpu_pci") or ""))
-    held: dict[str, int] = {}
+    held = {}
     from serve import images as img
     from serve.vram_ledger import Ledger
     for pci in pcis | ({helper} if helper else set()):
         with contextlib.suppress(OSError, ValueError):
             led = Ledger(img.gpu_key(dict(env, XESTRATA_GPU_PCI=pci)))
-            for e in led._read().get("entries", []):
+            for e in led.entries():
                 if str(e.get("purpose", "")) in ("text", "helper"):
                     held[pci] = held.get(pci, 0) + int(e.get("mib", 0))
     return pcis, helper, held
@@ -477,6 +488,34 @@ class TrainJobs:
                 else:
                     rec.update(status="draft", error=None)
                 self._write(rec)
+        cl = getattr(svc, "card_lease", None)
+        if cl is not None and hasattr(cl, "register_eviction_hook"):
+            cl.register_eviction_hook(10, "lora_train", self.evict_for_priority)
+
+    def evict_for_priority(self, pcis: set[str], deadline: float) -> None:
+        """Stop/save active training on any PCI being reclaimed for text topology or higher-priority work."""
+        if not pcis:
+            return
+        with self.lock:
+            jid = self.current
+            place = dict(self.place) if isinstance(self.place, dict) else {}
+            proc = self._proc
+        train_pci = str(place.get("pci") or "").lower()
+        if not jid or not train_pci or train_pci not in pcis:
+            return
+        if proc is None or proc.poll() is not None:
+            return
+        with contextlib.suppress(Exception):
+            self._write_control(self.dir_of(jid), 0, True, stop=True)
+        self.wake.set()
+        while proc.poll() is None and time.monotonic() < deadline:
+            threading.Event().wait(0.1)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            end = time.monotonic() + 2.0
+            while proc.poll() is None and time.monotonic() < end:
+                threading.Event().wait(0.05)
 
     def close(self) -> None:
         """Stop this server's queued and active work before its image engines close."""
@@ -1040,20 +1079,35 @@ class TrainJobs:
         return [pre, export]
 
     def _preprocess(self, rec: dict, cancel: threading.Event) -> None:
-        from serve import images as img
+        from serve import card_lease, images as img
         gen = self._gen(rec["model"])
+        pci = card_lease.normalize_pci(envvars.get("GPU_PCI", env=gen.engine.env))
+        cl = getattr(self.svc, "card_lease", None)
+        tok = None
+        if cl is not None and pci:
+            cls = cl.classify(pci)
+            if cls == card_lease.CLASS_ISOLATED:
+                raise TrainError(f"GPU {pci} is isolated pending topology resync", 503)
+            if cls == card_lease.CLASS_SEPARATE_HELPER:
+                tok = cl.borrow_helper(pci, "lora_preprocess", cancel=cancel, card_env=gen.engine.env)
         turn = img.GpuTurn(gen.engine.env)
-        turn.acquire(cancel)
         try:
-            turn.keep_only(f"train-pre:{rec['id']}")   # the GPU's idle image daemons end (none is the trainer's)
-            for cmd in self.preprocess_argv(rec):
-                if cancel.is_set():
-                    raise _Cancelled()
-                r = subprocess.run(cmd, capture_output=True, text=True)
-                if r.returncode != 0:
-                    raise TrainError(f"the preprocess failed: {(r.stderr or r.stdout).strip()[-800:]}", 500)
+            turn.acquire(cancel)
+            try:
+                turn.keep_only(f"train-pre:{rec['id']}")   # the GPU's idle image daemons end (none is the trainer's)
+                for cmd in self.preprocess_argv(rec):
+                    if cancel.is_set():
+                        raise _Cancelled()
+                    r = subprocess.run(cmd, capture_output=True, text=True)
+                    if r.returncode != 0:
+                        raise TrainError(f"the preprocess failed: {(r.stderr or r.stdout).strip()[-800:]}", 500)
+            finally:
+                turn.release()
         finally:
-            turn.release()
+            if tok is not None and cl is not None:
+                cl.return_helper(tok)
+            if cl is not None and pci:
+                cl.notify_vram_freed(pci)
         if not self._preprocessed(rec):
             raise TrainError("the preprocess wrote no cache the trainer reads", 500)
 
@@ -1114,12 +1168,24 @@ class TrainJobs:
             image_seq = self.image_seq
         known = [n for n in needs if n is not None]
         image_need = max(known) if needs and len(known) == len(needs) else None
-        return {"free": free, "device_free": device_free,
-                "proc_alive": proc is not None and proc.poll() is None,
-                "chat_busy": self._chat_busy(), "chat_queued": bool(status.get("queued")),
-                "chat_eta_s": None, "image_job": bool(needs), "image_need_mib": image_need, "image_seq": image_seq,
-                "helper_mib": held.get(helper, 0), "train": train, "current_pci": current,
-                "step_s": (rec.get("progress") or {}).get("s_per_step"), "reload_s": None}
+        denied_pcis: set[str] = set()
+        cl = getattr(self.svc, "card_lease", None)
+        if cl is not None:
+            snap = cl.snapshot()
+            if snap.verified:
+                from serve import card_lease
+                for p in free:
+                    if cl.classify(p) in (card_lease.CLASS_SHARED_STAGE, card_lease.CLASS_ISOLATED):
+                        denied_pcis.add(p)
+        out_state = {"free": free, "device_free": device_free,
+                     "proc_alive": proc is not None and proc.poll() is None,
+                     "chat_busy": self._chat_busy(), "chat_queued": bool(status.get("queued")),
+                     "chat_eta_s": None, "image_job": bool(needs), "image_need_mib": image_need, "image_seq": image_seq,
+                     "helper_mib": held.get(helper, 0), "train": train, "current_pci": current,
+                     "step_s": (rec.get("progress") or {}).get("s_per_step"), "reload_s": None}
+        if denied_pcis:
+            out_state["denied_pcis"] = denied_pcis
+        return out_state
 
     def _budget_model(self, rec: dict) -> tuple[str, str]:
         fam = rec["family"]

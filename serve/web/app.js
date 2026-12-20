@@ -308,6 +308,17 @@ function metricsAgree(live, state) {
   if (state === "unloaded") return s === "unloaded";
   return s !== "" && s !== "unloaded";
 }
+let metricsAppliedEpoch = 0;
+let metricsMaxGen = 0;
+function metricsGeneration(m) {
+  const kids = m && m.live && Array.isArray(m.live.children) ? m.live.children : [];
+  let maxG = 0;
+  for (const c of kids) {
+    const g = Number(c && c.generation);
+    if (Number.isFinite(g) && g > maxG) maxG = g;
+  }
+  return maxG;
+}
 async function poll() {
   const epoch = ++metricsEpoch;
   try {
@@ -317,11 +328,18 @@ async function poll() {
       if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + tr("toast.keyFrom", "It is the key the server was started with (--api-key, XESTRATA_API_KEY, or the run config's api_key)."), 6000); }
     } else if (r.ok) {
       const m = await r.json();
+      const gen = metricsGeneration(m);
+      if (epoch < metricsAppliedEpoch || (gen > 0 && gen < metricsMaxGen)) {
+        setTimeout(poll, 1000);
+        return;
+      }
       if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
         setTimeout(poll, 1000);
         return;
       }
       if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
+      metricsAppliedEpoch = epoch;
+      if (gen > metricsMaxGen) metricsMaxGen = gen;
       lastMetrics = m;
       metricsFailures = 0;
       render(lastMetrics);
@@ -531,10 +549,17 @@ $("unload-btn").onclick = async () => {
     } else if (r.status === 409 || status === "busy") {
       let sample = (lastMetrics && lastMetrics.live) || {};
       try {
+        const epoch = ++metricsEpoch;
         const mr = await fetch("metrics", {headers: headers()});
         if (mr.ok) {
           const m = await mr.json();
-          if (m && m.live) { sample = m.live; lastMetrics = m; }
+          const gen = metricsGeneration(m);
+          if (m && m.live && epoch >= metricsAppliedEpoch && (gen === 0 || gen >= metricsMaxGen)) {
+            metricsAppliedEpoch = epoch;
+            if (gen > metricsMaxGen) metricsMaxGen = gen;
+            sample = m.live;
+            lastMetrics = m;
+          }
         }
       } catch (e) { /* the 409 body has no phase */ }
       toast("warn", tr("model.busy", "Model is busy"), imageBlocksModel(sample)
@@ -765,6 +790,10 @@ function gpuBadges(c) {
   const out = (c.roles || []).map((r) => badge(ROLES[r] ? ROLES[r]() : r, on.includes(r), ROLE_TITLES[r] ? ROLE_TITLES[r]() : ""));
   if (c.stage != null) out.push(badge(tr("gpu.stage", "Stage {n}", {n: c.stage + 1}), false, tr("gpu.stageTitle", "Its share of the layers")));
   if (c.replica != null) out.push(badge(tr("gpu.replica", "Replica {n}", {n: c.replica + 1}), false, ""));
+  if (c.isolated || c.lease_state === "ISOLATED") out.push(badge(tr("gpu.isolated", "Isolated"), false, tr("gpu.isolatedTitle", "Card isolated pending topology resync")));
+  else if (c.lease_state === "LOANED" || c.lease_state === "REPLICA_LOANED" || c.lease_state === "STANDBY_EVICTING") out.push(badge(tr("gpu.loaned", "Loaned"), true, tr("gpu.loanedTitle", "Helper cache closed and lent to another workload")));
+  else if (c.lease_state === "REPLICA_OPEN" || c.lease_state === "STANDBY_PREWARM") out.push(badge(tr("gpu.replicaLive", "Elastic replica"), true, tr("gpu.replicaLiveTitle", "Standby GPU running a parallel replica for burst traffic")));
+  else if (c.lease_state === "STANDBY_FREE") out.push(badge(tr("gpu.standby", "Standby"), false, tr("gpu.standbyTitle", "Standby GPU ready for elastic scaling or image jobs")));
   return out.join("");
 }
 let gpuTabsStamp = "";
@@ -772,7 +801,7 @@ function renderGpuTabs(cards) {
   const el = $("gpu-tabs");
   el.hidden = cards.length < 2;
   if (cards.length < 2) return;
-  const stamp = JSON.stringify([cards.map((c) => [c.index, c.name, c.pci, c.roles, c.active, c.stage, c.replica]), gpuTab, document.documentElement.lang]);
+  const stamp = JSON.stringify([cards.map((c) => [c.index, c.name, c.pci, c.roles, c.active, c.stage, c.replica, c.lease_state, c.isolated, c.topo_gen]), gpuTab, document.documentElement.lang]);
   if (stamp === gpuTabsStamp) return;          // rebuilt only when it changes, so a focused tab keeps its focus
   gpuTabsStamp = stamp;
   const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.gpu : null;
@@ -1088,8 +1117,10 @@ function gpuPlanRows(eng, hw, st) {
   const has = (r) => cards.filter((c) => (c.roles || []).includes(r));
   const text = has("text"), stages = new Set(text.map((c) => c.stage).filter((x) => x != null)).size;
   const replicas = new Set(text.map((c) => c.replica).filter((x) => x != null)).size;
+  const tpDeg = Number(eng.tp_degree || 0);
   const parts = [];
-  if (replicas > 1) parts.push(tr("about.gpuPlanReplicas", "the text model runs as {n} copies, the requests shared between them", {n: replicas}));
+  if (tpDeg > 1) parts.push(tr("about.gpuPlanTp", "the text model runs with tensor parallelism across {n} GPUs", {n: tpDeg}));
+  else if (replicas > 1) parts.push(tr("about.gpuPlanReplicas", "the text model runs as {n} copies, the requests shared between them", {n: replicas}));
   else if (has("prefill").length && has("decode").length) parts.push(tr("about.gpuPlanSplitServe", "prefill and decode on different GPUs"));
   else if (stages > 1) parts.push(tr("about.gpuPlanStages", "the text model's layers shared by {n} GPUs", {n: stages}));
   if (images && where === "separate" && !parts.length && text.length === 1) {

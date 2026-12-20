@@ -141,6 +141,8 @@ class DeepSleepController:
         self._prev_vram_reserve: int | None = None
         self._prev_vram_reserve_asked: bool = False
         self._helper_off: bool = False
+        self._sleep_token: Any = None
+        self._waking_gen: int = 0
         self._saved_session: str | None = None
 
     def is_asleep(self) -> bool:
@@ -268,6 +270,9 @@ class DeepSleepController:
                 last = float(getattr(svc, "last_request_at", None) or getattr(svc, "started_at", 0.0) or 0.0)
                 if time.time() - last < idle_for:
                     return {"status": "busy", **self.status()}
+            eng_chk = getattr(svc, "engine", None)
+            if eng_chk is not None and hasattr(eng_chk, "has_active_activity") and eng_chk.has_active_activity():
+                return {"status": "busy", **self.status()}
 
             with self._lock:
                 if self.state == ASLEEP and lvl <= self.level:
@@ -288,21 +293,34 @@ class DeepSleepController:
             out: dict[str, Any] = {}
             mode: str | None = None
             helper_off = self._helper_off
+            sleep_token = self._sleep_token
             saved_session = self._saved_session
             prev_reserve = self._prev_vram_reserve if prev_state == ASLEEP else getattr(svc, "vram_reserve", None)
             prev_asked = (self._prev_vram_reserve_asked if prev_state == ASLEEP
                           else bool(getattr(svc, "vram_reserve_asked", False)))
+            cl = getattr(svc, "card_lease", None)
 
             if _supports_native_sleep(eng) and svc.loaded():
                 out = eng.sleep(lvl) or {}
                 mode = "native"
             elif lvl == LEVEL_VRAM and hasattr(eng, "vram") and svc.loaded():
-                if hasattr(eng, "helper") and not helper_off:
-                    try:
-                        eng.helper(False)
-                        helper_off = True
-                    except ValueError:
-                        pass
+                if not helper_off:
+                    if cl is not None:
+                        hpci = cl.snapshot().helper_pci
+                        if hpci and cl.snapshot().verified and cl.snapshot().helper_lendable == 1:
+                            try:
+                                sleep_token = cl.borrow_helper(
+                                    hpci, "deep_sleep", internal_sleep=True, hold_fifo=True
+                                )
+                                helper_off = sleep_token is not None
+                            except Exception:
+                                pass
+                    elif hasattr(eng, "helper"):
+                        try:
+                            eng.helper(False)
+                            helper_off = True
+                        except ValueError:
+                            pass
                 target = MAX_ELASTIC_RESERVE_MIB if reserve_mib is None else int(reserve_mib)
                 try:
                     out = eng.vram(target) or {}
@@ -325,6 +343,14 @@ class DeepSleepController:
                     )
                 if not hasattr(eng, "unload"):
                     raise ValueError("this engine cannot sleep or unload")
+                if cl is not None:
+                    ext_tokens = cl.active_token_count() - (1 if sleep_token is not None else 0)
+                    if ext_tokens > 0:
+                        with self._lock:
+                            self.state = prev_state
+                            self.level = prev_level
+                            self.mode = prev_mode
+                        return {"status": "busy", **self.status()}
                 if svc.loaded():
                     if saved_session is None:
                         saved_session = self._save_session_for_sleep(eng)
@@ -335,6 +361,7 @@ class DeepSleepController:
                         eng.unload()
                         mode = "unload"
                     helper_off = False
+                    sleep_token = None
                 else:
                     mode = prev_mode or "unload"
 
@@ -357,6 +384,7 @@ class DeepSleepController:
                 self._prev_vram_reserve = prev_reserve
                 self._prev_vram_reserve_asked = prev_asked
                 self._helper_off = helper_off
+                self._sleep_token = sleep_token
                 self._saved_session = saved_session
                 snap = self._status_unlocked()
 
@@ -391,7 +419,8 @@ class DeepSleepController:
         }
 
     def wake(self, *, reason: str = "api", hold_fifo: bool = False) -> dict[str, Any]:
-        """Wake the engine from deep sleep and restore its VRAM allocation and conversation state."""
+        """Wake the engine from deep sleep and restore its VRAM allocation and conversation state (v5 §5.2.1, §5.3.3).
+        Never acquires `eng.ctl` prior to calling `svc.ensure_loaded()` (no `hold_ctl` deadlock with PreDrain)."""
         with self._lock:
             if self.state == AWAKE:
                 return {"status": "awake", "already": True, **self._status_unlocked()}
@@ -399,47 +428,79 @@ class DeepSleepController:
                 return {"status": "busy", **self._status_unlocked()}
 
         svc = self.svc
-        ctl = None
         acquired_fifo = False
         if not hold_fifo:
             acquired_fifo = svc.fifo.acquire(timeout=getattr(svc, "vram_wait_s", 300.0))
             if not acquired_fifo:
                 return {"status": "busy", **self.status()}
         try:
-            eng = svc.engine
-            if getattr(eng, "batch", 0) and hasattr(eng, "ctl"):
-                if not eng.ctl.acquire(timeout=getattr(svc, "vram_wait_s", 300.0)):
-                    return {"status": "busy", **self.status()}
-                ctl = eng.ctl
+            return self.wake_restore(hold_fifo=True, reason=reason)
+        finally:
+            if acquired_fifo:
+                svc.fifo.release()
 
-            with self._lock:
-                if self.state == AWAKE:
-                    return {"status": "awake", "already": True, **self._status_unlocked()}
-                mode = self.mode
-                prev_reserve = self._prev_vram_reserve
-                prev_asked = self._prev_vram_reserve_asked
-                helper_off = self._helper_off
-                saved_session = self._saved_session
-                self._saved_session = None
-                self.state = WAKING
+    def wake_restore(self, *, hold_fifo: bool, reason: str = "api") -> dict[str, Any]:
+        """Restore sleeping engine under held `svc.fifo` (never `hold_ctl`), carrying a monotonic `waking_gen`."""
+        svc = self.svc
+        eng = svc.engine
+        cl = getattr(svc, "card_lease", None)
+        with self._lock:
+            if self.state == AWAKE:
+                return {"status": "awake", "already": True, **self._status_unlocked()}
+            mode = self.mode
+            prev_reserve = self._prev_vram_reserve
+            prev_asked = self._prev_vram_reserve_asked
+            helper_off = self._helper_off
+            sleep_token = self._sleep_token
+            saved_session = self._saved_session
+            self._saved_session = None
+            self._waking_gen += 1
+            waking_gen = self._waking_gen
+            self.state = WAKING
 
-            t0 = time.perf_counter()
-            out: dict[str, Any] = {}
+        t0 = time.perf_counter()
+        out: dict[str, Any] = {}
+        try:
             try:
                 if mode == "native" and svc.loaded() and hasattr(eng, "wake"):
-                    out = eng.wake() or {}
+                    ctl = getattr(eng, "ctl", None) if getattr(eng, "batch", 0) else None
+                    if ctl is not None and not ctl.acquire(timeout=getattr(svc, "vram_wait_s", 300.0)):
+                        with self._lock:
+                            self.state = ASLEEP
+                        return {"status": "busy", **self.status()}
+                    try:
+                        out = eng.wake() or {}
+                    finally:
+                        if ctl is not None:
+                            ctl.release()
                 elif mode in ("vram_elastic", "helper_off") and svc.loaded():
                     svc.vram_reserve = prev_reserve
                     svc.vram_reserve_asked = prev_asked
                     if mode == "vram_elastic" and hasattr(eng, "vram"):
-                        restore_reserve = prev_reserve if prev_asked else None
-                        out = self._grow_back_elastic(eng, restore_reserve)
-                    if helper_off and hasattr(eng, "helper"):
+                        ctl = getattr(eng, "ctl", None) if getattr(eng, "batch", 0) else None
+                        if ctl is not None and not ctl.acquire(timeout=getattr(svc, "vram_wait_s", 300.0)):
+                            with self._lock:
+                                self.state = ASLEEP
+                            return {"status": "busy", **self.status()}
+                        try:
+                            restore_reserve = prev_reserve if prev_asked else None
+                            out = self._grow_back_elastic(eng, restore_reserve)
+                        finally:
+                            if ctl is not None:
+                                ctl.release()
+                    if sleep_token is not None and cl is not None:
+                        hpci = sleep_token.pci
+                        cl.return_helper(sleep_token)
+                        # Reopen helper only if no external borrower still holds a token; otherwise primary runs alone.
+                        if cl.active_token_count(hpci) == 0:
+                            cl.reopen_helper(hpci, waking_gen=waking_gen, hold_fifo=hold_fifo)
+                    elif helper_off and hasattr(eng, "helper") and cl is None:
                         try:
                             eng.helper(True)
                         except ValueError as e:
                             print(f"[xestrata] deep sleep wake: helper GPU did not refill ({e})", flush=True)
                 else:
+                    # Restart / unload recovery: NEVER hold eng.ctl across PreDrain ensure_loaded() (v5 §5.2.1).
                     svc.vram_reserve = prev_reserve
                     svc.vram_reserve_asked = prev_asked
                     svc.ensure_loaded()
@@ -459,33 +520,35 @@ class DeepSleepController:
             if vram_free is None and hasattr(svc, "free_vram_mib"):
                 vram_free = svc.free_vram_mib()
             with self._lock:
-                self.state = AWAKE
-                self.level = 0
-                self.mode = None
-                self._helper_off = False
-                self.woke_at = time.time()
-                self.wake_ms = wake_ms
-                self.vram_free_mib = int(vram_free) if isinstance(vram_free, (int, float)) else None
-                self.wake_count += 1
+                if self._waking_gen == waking_gen:
+                    self.state = AWAKE
+                    self.level = 0
+                    self.mode = None
+                    self._helper_off = False
+                    self._sleep_token = None
+                    self.woke_at = time.time()
+                    self.wake_ms = wake_ms
+                    self.vram_free_mib = int(vram_free) if isinstance(vram_free, (int, float)) else None
+                    self.wake_count += 1
                 snap = self._status_unlocked()
             svc.last_request_at = time.time()
+            if cl is not None:
+                cl.notify_vram_freed(getattr(svc, "gpu_pci", None))
             print(f"[xestrata] deep sleep wake ({reason}): awake in {wake_ms:.1f} ms", flush=True)
             return {"status": "awake", "already": False, **snap}
         except BaseException:
             with self._lock:
-                self.state = AWAKE
-                self.level = 0
-                self.mode = None
-                self._helper_off = False
+                if self._waking_gen == waking_gen:
+                    self.state = AWAKE if svc.loaded() else ASLEEP
+                    if self.state == AWAKE:
+                        self.level = 0
+                        self.mode = None
+                        self._helper_off = False
+                        self._sleep_token = None
                 leftover = self._saved_session
                 self._saved_session = None
             _cleanup_file(leftover)
             raise
-        finally:
-            if ctl is not None:
-                ctl.release()
-            if acquired_fifo:
-                svc.fifo.release()
 
     @staticmethod
     def _grow_back_elastic(eng: Any, reserve: int | None) -> dict[str, Any]:
@@ -533,6 +596,7 @@ class DeepSleepController:
             self.level = 0
             self.mode = None
             self._helper_off = False
+            self._sleep_token = None
         _cleanup_file(saved)
 
     def start_idle_sleep(self) -> None:

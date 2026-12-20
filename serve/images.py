@@ -3054,22 +3054,35 @@ class GpuTurn:
         return ended
 
 
+def stop_daemon_at_checked(addr: str, deadline: float | None = None) -> tuple[bool, bool, str]:
+    """End the image daemon at `addr` with strict confirmation (v5 §5.2.2): does NOT swallow ImageJobFailed.
+    Returns `(was_present, confirmed_stopped, reason)`."""
+    e = ImageEngine({}, {}, Path(os.devnull), lambda text: None)
+    if not e._connect(addr):
+        return False, True, ""
+    try:
+        rem = 30.0 if deadline is None else max(1.0, deadline - time.monotonic())
+        e._next(0, min(30.0, rem))
+        e.send("SHUTDOWN")
+        while True:
+            rem = 60.0 if deadline is None else deadline - time.monotonic()
+            if rem <= 0:
+                return True, False, f"timed out waiting for STOPPED from {addr}"
+            line = e._next(0, min(5.0, rem))
+            if line == "STOPPED":
+                return True, True, ""
+    except ImageJobFailed as err:
+        return True, False, str(err)
+    finally:
+        e.close()
+
+
 def stop_daemon_at(addr: str) -> bool:
     """End the image daemon at `addr` and its engine (SHUTDOWN: the engine frees its memory itself) -> whether one
     was there.  Its READY is read first (a connection closed before it ends the daemon's handling unread) and its
     STOPPED, the engine gone, waited for (a daemon without it closes the connection instead)."""
-    e = ImageEngine({}, {}, Path(os.devnull), lambda text: None)
-    if not e._connect(addr):
-        return False
-    try:
-        e._next(0, 30)
-        e.send("SHUTDOWN")
-        while e._next(0, 60) != "STOPPED":
-            pass
-    except ImageJobFailed:
-        pass
-    e.close()
-    return True
+    present, _ok, _why = stop_daemon_at_checked(addr)
+    return present
 
 
 class ImageEngine:
@@ -4586,10 +4599,7 @@ class ImageModels:
         self.current = gen
 
     def give_back(self) -> None:
-        """Before the text engine starts: every model's engine lets go of all it holds.  A job that ran while the text
-        engine was unloaded kept its layers (policy keep: nothing to make room from), and the text engine that starts
-        after it would find the card full (no expert cache: it stops before the prompt).  Not on a card of their own
-        (separate), where a job may be running."""
+        """Before the text engine starts: every model's engine lets go of all it holds."""
         if self._lent is not None:   # the text model's GPU, lent to the images before: given back too
             self._lent.give_back()
         if self.separate:
@@ -4598,6 +4608,91 @@ class ImageModels:
             if g.engine.alive():
                 g._say(f"image model: {g.model}'s engine gives the GPU back for the model")
                 g.release(True)
+
+    def evict_for_topology_locked(self, target_pcis: set[str], pending_gen: int,
+                                  deadline: float) -> tuple[bool, str]:
+        """PreDrain checked image eviction under `models.gpu` in ascending PCI order (v5 §5.2.2).
+
+        Inspects `self`, `_lent`, `_auto_cards`, detached `.daemons`, and live ledger `purpose=='image'` PIDs
+        matching `target_pcis`. Follows `RELEASE ALL` immediately with `FREE` verifying `held_mib == 0`, and uses
+        `SHUTDOWN` with confirmed `STOPPED` for detached daemons or residual holders."""
+        from serve import card_lease
+        norm_targets = {card_lease.normalize_pci(p) for p in target_pcis if card_lease.normalize_pci(p)}
+        containers: list[tuple[str, ImageModels]] = []
+        seen_ids: set[int] = set()
+
+        def collect(m: ImageModels | None) -> None:
+            if m is None or id(m) in seen_ids:
+                return
+            seen_ids.add(id(m))
+            mpci = card_lease.normalize_pci(
+                getattr(m, "gpu_pci", None) or envvars.get("GPU_PCI", env=m.default.engine.env)
+            )
+            if not norm_targets or not mpci or mpci in norm_targets:
+                containers.append((mpci, m))
+            if getattr(m, "_lent", None) is not None:
+                collect(m._lent)
+            with m._auto_lock:
+                auto_vals = list(m._auto_cards.values())
+            for am in auto_vals:
+                collect(am)
+
+        collect(self)
+        containers.sort(key=lambda item: item[0])
+        acquired: list[GpuTurn] = []
+        try:
+            for mpci, m in containers:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False, f"timed out acquiring image GPU turn on {mpci or 'default'}"
+                m.gpu.acquire()
+                acquired.append(m.gpu)
+                checked_addrs: set[str] = set()
+                for g in m.gens.values():
+                    addr = daemon_address(g.engine.command(), g.engine.env)
+                    checked_addrs.add(addr)
+                    if not g.engine.alive():
+                        continue
+                    try:
+                        g._say(f"image model: {g.model}'s engine releases VRAM for topology gen {pending_gen}")
+                        g.engine.ask("RELEASE ALL", "RELEASE", max(5.0, min(60.0, deadline - time.monotonic())))
+                        mem = g.engine.ask("FREE", "FREE", max(5.0, min(30.0, deadline - time.monotonic())))
+                        held = int(mem.get("held_mib") or 0)
+                        g.ledger_sync()
+                        if held != 0:
+                            present, stopped, why = stop_daemon_at_checked(addr, deadline)
+                            g.engine.close()
+                            g.ledger_sync()
+                            if present and not stopped:
+                                return False, f"residual held_mib={held} on {mpci} and SHUTDOWN failed: {why}"
+                    except ImageJobFailed as err:
+                        present, stopped, why = stop_daemon_at_checked(addr, deadline)
+                        with contextlib.suppress(Exception):
+                            g.engine.close()
+                        with contextlib.suppress(Exception):
+                            g.ledger_sync()
+                        if present and not stopped:
+                            return False, f"image release failed ({err}) and SHUTDOWN failed ({why})"
+                # Also shut down detached daemons recorded in `.daemons`.
+                for daddr in m.gpu.daemons():
+                    if daddr in checked_addrs:
+                        continue
+                    present, stopped, why = stop_daemon_at_checked(daddr, deadline)
+                    if present and not stopped:
+                        return False, f"detached image daemon {daddr} did not stop: {why}"
+                # Verify ledger has no lingering image reservation/allocation > 0 on this card.
+                with contextlib.suppress(OSError, ValueError):
+                    led = vram_ledger.Ledger(gpu_key(m.default.engine.env))
+                    leftover = [
+                        e for e in led.entries()
+                        if e.get("purpose") == "image" and int(e.get("mib") or 0) > 0
+                    ]
+                    if leftover:
+                        return False, f"residual image VRAM entries on {mpci or 'default'}: {leftover}"
+            return True, ""
+        finally:
+            for gpu in reversed(acquired):
+                gpu.release()
 
     def make_room(self, cancel: threading.Event | None = None) -> int:
         """For another engine of this GPU short of room (the translation engine): every model's engine lets go of all
@@ -6147,10 +6242,24 @@ def resolve_policy(svc, gen: ImageGen, need: dict) -> str:
         return gen.policy
     if gen.cfg.get("uma"):
         return "keep"                         # an APU: the image job and the engine share the RAM either way
-    room = need["free_mib"] + need["held_mib"] - gen.reserve
+    free_mib = int(need.get("free_mib") or 0)
+    held_mib = int(need.get("held_mib") or 0)
+    room = free_mib + held_mib - gen.reserve
+    # v5 §5.2.3: SHARED_STAGE room combines ledger.room(free_mib) with reusable daemon held_mib (capped by card budget).
+    with contextlib.suppress(Exception):
+        led = gen.ledger(int(need.get("total_mib") or 0))
+        lroom = led.room(free_mib)
+        if lroom is not None:
+            total = int(need.get("total_mib") or 0)
+            margin = vram_ledger.device_margin_mib(total) if total > 0 else 0
+            cap = max(0, total - gen.reserve - margin) if total > 0 else (lroom + held_mib)
+            room = min(lroom + held_mib, cap)
     if room >= need["full_mib"]:
         return "keep"
-    if engine_elastic(eng):
+    # v5 §5.2.3: allow shrink ONLY for single-GPU alone (--vram-elastic); Split uses keep -> unload only.
+    info = getattr(eng, "info", None) or {}
+    topo_role = str(info.get("topo_role") or "").strip().lower()
+    if engine_elastic(eng) and topo_role != "split":
         return "shrink"
     if room >= need["least_mib"]:
         return "keep"                         # the image's layers streamed: slower than unloading only for a big batch
@@ -6375,7 +6484,8 @@ def make_images(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = 
         return fix_images(svc, gen, job, cancel)
     if job.get("upscaler"):
         upscaler_weights(gen, job)
-        seedvr2_or_realesrgan(gen, job)
+        if not job.get("ups_only"):
+            seedvr2_or_realesrgan(gen, job)
     if job.get("crop_ups"):   # crop_upscale's upscaler
         upscaler_weights(gen, job, "crop_ups")
     if job.get("ups_only"):
@@ -6524,6 +6634,8 @@ def upscale_images(svc, gen: ImageGen, job: dict,
     run (its cache given back where the upscaler needs the room)."""
     t0 = time.monotonic()
     with gpu_turn(svc, gen, job, cancel) as policy:
+        if job.get("upscaler"):
+            seedvr2_or_realesrgan(gen, job)
         png, got = gen.upscale(job, cancel)
     u = job["upscaler"]
     figures = {"seconds": round(time.monotonic() - t0, 2), "n": 1, "seed": job["seed"], "engine": "xestrata-image",
@@ -6693,23 +6805,19 @@ def _gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = No
     queued = True
     error: str | None = None
     held_gpu: GpuTurn | None = None
+    cl = getattr(svc, "card_lease", None)
+    adm = None
     try:
+        # v5 §5.2.3: strict lock order close_admission -> drain -> fifo -> (ctl if batch) -> models.gpu (no gpu->ctl).
+        if cl is not None:
+            adm = cl._close_admission(None)
+            dl = time.monotonic() + float(getattr(svc, "vram_wait_s", 300.0))
+            if not cl.wait_drain(None, dl, cancel=cancel):
+                raise _client_gone(svc)
         with svc._turn(cancel):
             with svc.status_lock:
                 svc.status["queued"] -= 1
             queued = False
-            models = owner
-            if isinstance(models, ImageModels):   # every server's image jobs on this GPU in turn
-                def waiting():
-                    gen._say("image job: waiting for another server's image job on this GPU")
-                    gen.begin(job)                    # the Monitor and the tools' bars say why it waits
-                    gen._live(stage="gpu-turn")
-                    with svc.status_lock:
-                        svc.status["phase"] = "waiting for another server's image job"
-                models.gpu.acquire(cancel, waiting)
-                held_gpu = models.gpu
-                models.activate(gen)
-            gen.begin(job)
             ctl = getattr(svc.engine, "ctl", None) if getattr(svc.engine, "batch", 0) else None
             if ctl is not None:
                 while not ctl.acquire(timeout=0.25):
@@ -6721,6 +6829,18 @@ def _gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = No
                         if cancel is not None and cancel.is_set():
                             raise _client_gone(svc)
                         time.sleep(0.25)
+                models = owner
+                if isinstance(models, ImageModels):   # every server's image jobs on this GPU in turn (after fifo/ctl!)
+                    def waiting():
+                        gen._say("image job: waiting for another server's image job on this GPU")
+                        gen.begin(job)                    # the Monitor and the tools' bars say why it waits
+                        gen._live(stage="gpu-turn")
+                        with svc.status_lock:
+                            svc.status["phase"] = "waiting for another server's image job"
+                    models.gpu.acquire(cancel, waiting)
+                    held_gpu = models.gpu
+                    models.activate(gen)
+                gen.begin(job)
                 if _qimage().family_capabilities(gen.family).get("chat_text_states"):
                     # Its text encoder runs by the chat engine while that holds the GPU.
                     text_states(svc, gen, job)
@@ -6739,32 +6859,9 @@ def _gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = No
                     policy = "unload"   # the cache could not shrink far enough: the text engine was unloaded instead
 
                 def yield_turn() -> None:
-                    """A long job's pause (a video's chunk out): the requests waiting for the service's turn run on
-                    the text engine, then the job goes on.  Under unload that engine is not loaded: they were
-                    refused (long_job_left), nothing waits."""
-                    if policy == "unload":
-                        return
-                    with svc.status_lock:
-                        if not svc.status["queued"] and not getattr(svc, "live_reqs", None):
-                            return
-                        svc.status.update(busy=False, phase=None)
-                    if ctl is not None:
-                        ctl.release()
-                    svc.fifo.release()
-                    try:
-                        for _ in range(240):   # the waiting take the turn (and leave the queue) in a moment
-                            with svc.status_lock:
-                                if not svc.status["queued"]:
-                                    break
-                            time.sleep(0.25)
-                    finally:
-                        svc.fifo.acquire()
-                        if ctl is not None:
-                            ctl.acquire()
-                            while getattr(svc, "live_reqs", None):
-                                time.sleep(0.25)
-                        with svc.status_lock:
-                            svc.status.update(busy=True, phase="generating an image", started=time.time())
+                    # v5 §5.2.3: disabled in SHARED_STAGE to forbid gpu-held fifo/ctl release & re-acquisition.
+                    return
+
                 try:
                     budget = ledger_fit(gen, need, job)
                     gen._say(f"image job: {policy}, the image engine's budget {budget} MiB (the DiT resident from "
@@ -6778,7 +6875,13 @@ def _gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = No
                     with svc.status_lock:
                         svc.status["busy"] = False
                     svc.last_request_at = time.time()
+                    if held_gpu is not None:
+                        held_gpu.release()
+                        held_gpu = None
             finally:
+                if held_gpu is not None:
+                    held_gpu.release()
+                    held_gpu = None
                 if ctl is not None:
                     ctl.release()
     except BaseException as e:
@@ -6787,6 +6890,9 @@ def _gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = No
     finally:
         if held_gpu is not None:
             held_gpu.release()
+        if cl is not None and adm is not None:
+            cl._open_admission(*adm)
+            cl.notify_vram_freed(envvars.get("GPU_PCI", env=gen.engine.env))
         if error is not None:                     # a job that ends well: make_images ends it, after its last image
             gen.end(error, cancelled=cancel is not None and cancel.is_set())
         if queued:
@@ -6814,13 +6920,34 @@ def _helper_ledger(svc, card_env: dict | None, r: dict | None) -> None:
 
 def helper_borrow(svc, card: str, holder, say, cancel: threading.Event | None = None,
                   card_env: dict | None = None) -> bool:
-    """Before work on the text engine's helper card (`card`; an image job's, the translation engine's): the helper
-    closed (`HELPER off`, the service's turn for that command alone), so the card is the work's; the text engine
-    decodes on its first card meanwhile.  `holder` counts the borrowers (helper_lock, helper_jobs: the image models',
-    which the translation engine shares, so the helper stays closed until both are done); `say` writes a log line;
-    `card_env` the borrower's environment, for the card's VRAM ledger (_helper_ledger).  False where the engine runs
-    no helper there (it chose its first card alone: the card is free)."""
-    eng = svc.engine
+    """Thin delegation wrapper over `CardLeaseManager.borrow_helper` (v5 §5.1, §5.3).
+
+    Preserved as a module-level symbol for `serve/test_image_auto_dist.py` and existing callers; falls back
+    safely to `False` on `SimpleNamespace` mocks without a `CardLeaseManager` or `engine`."""
+    cl = getattr(svc, "card_lease", None)
+    if cl is not None:
+        if not card:
+            return False
+        from serve import card_lease
+        try:
+            tok = cl.borrow_helper(card, "image", cancel=cancel, card_env=card_env, say=say)
+        except card_lease.LeaseError as e:
+            say(f"the text model's helper GPU was not handed over ({e})")
+            return False
+        if tok is None:
+            return False
+        with holder.helper_lock:
+            holder.helper_jobs += 1
+            holder.helper_env = card_env
+            toks = getattr(holder, "_lease_tokens", None)
+            if toks is None:
+                toks = []
+                holder._lease_tokens = toks
+            toks.append(tok)
+        return True
+    eng = getattr(svc, "engine", None)
+    if eng is None:
+        return False
     info = getattr(eng, "info", None) or {}
     if not card or str(info.get("helper_pci", "")).lower() != card or not hasattr(eng, "helper"):
         return False
@@ -6840,11 +6967,20 @@ def helper_borrow(svc, card: str, holder, say, cancel: threading.Event | None = 
 
 
 def helper_return_later(svc, holder, say) -> None:
-    """After work that closed the helper (helper_borrow): open it again (`HELPER on`, the service's turn for that
-    command, a second or two to fill from RAM) once no other borrower has started within HELPER_REOPEN_S, so a run of
-    image requests does not close and fill it each time."""
+    """Return a borrowed helper token via `CardLeaseManager.return_helper` (2.0s reopen timer), with legacy fallback."""
+    cl = getattr(svc, "card_lease", None)
+    if cl is not None:
+        tok = None
+        with holder.helper_lock:
+            holder.helper_jobs = max(0, holder.helper_jobs - 1)
+            toks = getattr(holder, "_lease_tokens", None)
+            if toks:
+                tok = toks.pop()
+        if tok is not None:
+            cl.return_helper(tok, say=say)
+            return
     with holder.helper_lock:
-        holder.helper_jobs -= 1
+        holder.helper_jobs = max(0, holder.helper_jobs - 1)
 
     def reopen():
         with holder.helper_lock:
@@ -6863,13 +6999,42 @@ def helper_return_later(svc, holder, say) -> None:
 
 @contextlib.contextmanager
 def separate_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = None):
-    """gpu_turn on a card no text engine takes: only that GPU's turn (GpuTurn), so chat requests run meanwhile and the
-    text engine is left as it is (the policy separate); the chat's status is not touched.  MOSS-Image's prompt read by
-    the chat's engine (text_states) takes the service's turn for that read alone."""
+    """gpu_turn on a separate card (`SEPARATE_FREE` or `SEPARATE_HELPER`, v5 §5.2.3).
+
+    Acquires `svc._turn` (for `text_states`) and borrows the Helper card via `helper_borrow` BEFORE acquiring
+    `models.gpu` (never `models.gpu -> svc.fifo`), and returns the Helper token AFTER releasing `models.gpu`."""
     models: ImageModels = getattr(gen, "owner", None) or svc.images
     error: str | None = None
-    held = moved_on = False
+    held = moved_on = handed = False
+    standby_tok = None
     try:
+        # Step 1 (before models.gpu): text_states and helper_borrow use svc.fifo -> ctl and release them first.
+        if _qimage().family_capabilities(gen.family).get("chat_text_states"):
+            with svc._turn(cancel):
+                text_states(svc, gen, job)
+        cl = getattr(svc, "card_lease", None)
+        img_pci = envvars.get("GPU_PCI", env=gen.engine.env)
+        if cl is not None and img_pci and cl.standby_state(img_pci) is not None:
+            # Phase 4 (B21, B22): evict any cold/warm standby replica on this secondary GPU with 0 E0 restarts.
+            pre_need_mib = max(1, int(getattr(gen, "reserve", 0) or 0))
+            eng = getattr(svc, "engine", None)
+            if eng is not None and hasattr(eng, "evict_standby_for_image"):
+                standby_tok = eng.evict_standby_for_image(
+                    img_pci, f"image:{gen.family}", pre_need_mib,
+                    cancel=cancel, say=lambda m: gen._say("image job: " + m),
+                )
+            else:
+                from serve import telemetry
+                standby_tok = cl.evict_standby_for_image(
+                    img_pci, f"image:{gen.family}", pre_need_mib,
+                    free_probe_fn=lambda: telemetry.free_vram_mib(img_pci),
+                    cancel=cancel, say=lambda m: gen._say("image job: " + m),
+                )
+        else:
+            handed = helper_borrow(svc, getattr(models, "helper_card", ""), models,
+                                   lambda m: gen._say("image job: " + m), cancel, gen.engine.env)
+        # Step 2: acquire models.gpu only after helper borrow succeeded (strict lock order).
+
         def waiting():
             gen._say("image job: waiting for another server's image job on this GPU")
             gen.begin(job)                            # the Monitor and the tools' bars say why it waits
@@ -6878,43 +7043,34 @@ def separate_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None 
         held = True
         models.activate(gen)
         gen.begin(job)
-        if _qimage().family_capabilities(gen.family).get("chat_text_states"):
-            with svc._turn(cancel):
-                text_states(svc, gen, job)
-        # the helper handed over before the NEED: the free VRAM it reads, and the ledger's base taken from it, are the
-        # card's without the helper's cache
-        handed = helper_borrow(svc, getattr(models, "helper_card", ""), models, lambda m: gen._say("image job: " + m),
-                               cancel, gen.engine.env)
         try:
-            try:
-                need = gen.need(job)
-            except ImageJobFailed:
-                gen.totals["failed"] += 1
-                raise
-            check_room(need, ram_available_mib(), job)
-            auto = AUTO_CARD.get()
-            if auto is not None:   # an auto-picked card, checked again with this job's real NEED
-                room = int(need.get("free_mib") or 0) + int(need.get("held_mib") or 0) - gen.reserve
-                if int(need.get("least_mib") or 0) > room:
-                    raise AutoCardNoFit(f"{auto['name']} has {room} MiB free for this job, which needs "
-                                        f"{need['least_mib']}")
-            if LEND_RETRY.get() and AUTO_LEND.get() is not None:   # "auto": the job's VRAM here, else the text GPU
-                room = int(need.get("free_mib") or 0) + int(need.get("held_mib") or 0) - gen.reserve
-                if int(need.get("least_mib") or 0) > room:
-                    raise ImageGpuTaken({"busy": "vram", "free_mib": max(0, room),
-                                         "need_mib": int(need.get("least_mib") or 0)})
-            try:
-                budget = ledger_fit(gen, need, job)
-                gen._say(f"image job: separate, the image engine's budget {budget} MiB on its own GPU (the DiT "
-                         f"resident from {need['full_mib']} MiB, at least {need['least_mib']} MiB)")
-                yield "separate"
-            finally:
-                _give_back(svc, gen, "separate", None)
-                gen.ledger_sync()
-                svc.last_request_at = time.time()
+            need = gen.need(job)
+        except ImageJobFailed:
+            gen.totals["failed"] += 1
+            raise
+        check_room(need, ram_available_mib(), job)
+        auto = AUTO_CARD.get()
+        if auto is not None:   # an auto-picked card, checked again with this job's real NEED
+            room = int(need.get("free_mib") or 0) + int(need.get("held_mib") or 0) - gen.reserve
+            if int(need.get("least_mib") or 0) > room:
+                raise AutoCardNoFit(f"{auto['name']} has {room} MiB free for this job, which needs "
+                                    f"{need['least_mib']}")
+        if LEND_RETRY.get() and AUTO_LEND.get() is not None:   # "auto": the job's VRAM here, else the text GPU
+            room = int(need.get("free_mib") or 0) + int(need.get("held_mib") or 0) - gen.reserve
+            if int(need.get("least_mib") or 0) > room:
+                raise ImageGpuTaken({"busy": "vram", "free_mib": max(0, room),
+                                     "need_mib": int(need.get("least_mib") or 0)})
+        try:
+            if standby_tok is not None and cl is not None:
+                cl.consume_standby_image_reservation(standby_tok)
+            budget = ledger_fit(gen, need, job)
+            gen._say(f"image job: separate, the image engine's budget {budget} MiB on its own GPU (the DiT "
+                     f"resident from {need['full_mib']} MiB, at least {need['least_mib']} MiB)")
+            yield "separate"
         finally:
-            if handed:
-                helper_return_later(svc, models, lambda m: gen._say("image jobs done: " + m))
+            _give_back(svc, gen, "separate", None)
+            gen.ledger_sync()
+            svc.last_request_at = time.time()
     except BaseException as e:
         error = str(e) or type(e).__name__
         moved_on = isinstance(e, (ImageGpuTaken, AutoCardNoFit))
@@ -6922,6 +7078,18 @@ def separate_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None 
     finally:
         if held:
             models.gpu.release()
+        if standby_tok is not None:
+            eng = getattr(svc, "engine", None)
+            cl_ret = getattr(svc, "card_lease", None)
+            if eng is not None and hasattr(eng, "return_standby_after_image"):
+                eng.return_standby_after_image(standby_tok, say=lambda m: gen._say("image jobs done: " + m))
+            elif cl_ret is not None:
+                cl_ret.return_standby_image(standby_tok, say=lambda m: gen._say("image jobs done: " + m))
+        if handed:
+            helper_return_later(svc, models, lambda m: gen._say("image jobs done: " + m))
+        cl = getattr(svc, "card_lease", None)
+        if cl is not None:
+            cl.notify_vram_freed(envvars.get("GPU_PCI", env=gen.engine.env))
         if moved_on:                              # it goes on on the text model's GPU (on_free_gpu): not a failure
             gen.job = None
         elif error is not None:                   # a job that ends well: make_images ends it, after its last image

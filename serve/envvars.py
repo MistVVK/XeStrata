@@ -40,3 +40,9 @@ def put_default(env: MutableMapping[str, str], name: str, value: str) -> None:
     """put(), unless the user set the variable (either name) already."""
     if get(name, env=env) is None:
         env[NEW + name] = value
+
+
+def pop(env: MutableMapping[str, str], name: str) -> None:
+    """Remove both XESTRATA_<name> and upstream STRATA_<name> from `env`."""
+    env.pop(NEW + name, None)
+    env.pop(OLD + name, None)

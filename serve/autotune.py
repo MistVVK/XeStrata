@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import copy
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 AUTO = "auto"
@@ -64,12 +64,124 @@ def shard_paths(path) -> list[Path]:
     return out or [p]
 
 
+SIZE_SCHEMA_KEYS = (
+    "size_schema", "size_source", "artifact_version", "sha256", "container_bytes",
+    "file_payload_bytes", "file_overhead_bytes", "gpu_dense_bytes", "gpu_mtp_embed_bytes",
+    "gpu_layer_dense_bytes", "gpu_experts_bytes", "gpu_layer_experts_bytes", "gpu_body_bytes",
+    "gpu_model_fixed_bytes", "kv_layout", "host_ple_bytes", "host_embed_bytes",
+)
+
+
+def _int_bytes(v) -> int | None:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        return None
+    return int(v)
+
+
+def validate_size_schema2(cfg: dict) -> dict | None:
+    """Validate integer-byte `size_schema: 2` static fields from a config dict without auto-correcting mismatches."""
+    if not isinstance(cfg, dict) or cfg.get("size_schema") != 2:
+        return None
+    req = ("container_bytes", "file_payload_bytes", "file_overhead_bytes",
+           "gpu_dense_bytes", "gpu_experts_bytes", "gpu_body_bytes",
+           "gpu_model_fixed_bytes", "host_ple_bytes", "host_embed_bytes")
+    vals: dict[str, object] = {"size_schema": 2}
+    for k in req:
+        n = _int_bytes(cfg.get(k))
+        if n is None:
+            return None
+        vals[k] = n
+    if vals["file_payload_bytes"] + vals["file_overhead_bytes"] != vals["container_bytes"]:   # type: ignore[operator]
+        return None
+    if vals["gpu_dense_bytes"] + vals["gpu_experts_bytes"] != vals["gpu_body_bytes"]:          # type: ignore[operator]
+        return None
+    mtp_emb = _int_bytes(cfg.get("gpu_mtp_embed_bytes", 0))
+    if mtp_emb is None:
+        return None
+    vals["gpu_mtp_embed_bytes"] = mtp_emb
+    kv_layout = cfg.get("kv_layout")
+    if isinstance(kv_layout, dict):
+        vals["kv_layout"] = kv_layout
+    else:
+        vals["kv_layout"] = {}
+    for lk in ("gpu_layer_dense_bytes", "gpu_layer_experts_bytes"):
+        lv = cfg.get(lk)
+        if isinstance(lv, list) and all(_int_bytes(x) is not None for x in lv):
+            vals[lk] = [int(x) for x in lv]
+    return vals
+
+
+def dynamic_kv_bytes(kv_layout: dict | None, ctx: int, kv: str, streaming: bool, slots: int = 1) -> tuple[int, int]:
+    """Compute dynamic `(gpu_kv_bytes, host_kv_bytes)` in exact integer bytes from static `kv_layout`."""
+    layout = kv_layout if isinstance(kv_layout, dict) else {}
+    n_slots = max(1, int(slots))
+    total_cells = max(0, int(ctx))
+    resident_cells = min(total_cells, 32768) if streaming else total_cells
+    per_fmt = layout.get("cell_bytes")
+    kv_key = str(kv or "i6r").strip().lower()
+    if isinstance(per_fmt, dict) and kv_key in per_fmt and _int_bytes(per_fmt[kv_key]) is not None:
+        cell_b = int(per_fmt[kv_key])
+    else:
+        cell_b = int(KV_CELL_BYTES.get(kv_key, 1056))
+    attn_layers = _int_bytes(layout.get("attn_layers"))
+    if attn_layers is None or attn_layers <= 0:
+        attn_layers = 12
+    recurrent_b = _int_bytes(layout.get("recurrent_state_bytes")) or 0
+    gpu_kv = (resident_cells * attn_layers * cell_b + recurrent_b) * n_slots
+    host_kv = (total_cells * attn_layers * cell_b * n_slots) if streaming else 0
+    return gpu_kv, host_kv
+
+
+def need_primary_helper_bytes(schema: dict, ctx: int, kv: str, streaming: bool, slots: int = 1,
+                              has_mtp: bool = False, runtime_fixed_bytes: int = 0, reserve_bytes: int = 0) -> int:
+    """Mandatory primary GPU bytes for Helper mode (full-model dense + primary KV + fixed + runtime + reserve)."""
+    gpu_kv, _ = dynamic_kv_bytes(schema.get("kv_layout"), ctx, kv, streaming, slots=slots)
+    dense = int(schema.get("gpu_dense_bytes") or 0)
+    if has_mtp:
+        dense += int(schema.get("gpu_mtp_embed_bytes") or 0)
+    fixed = int(schema.get("gpu_model_fixed_bytes") or 0)
+    return dense + gpu_kv + fixed + max(0, int(runtime_fixed_bytes)) + max(0, int(reserve_bytes))
+
+
+def need_split_bytes_by_stage(schema: dict, stage_ranges: list[tuple[int, int]], ctx: int, kv: str, streaming: bool,
+                              slots: int = 1, has_mtp: bool = False, boundary_bytes_per_stage: int = 0,
+                              reserve_bytes: int = 0) -> list[int]:
+    """Per-stage mandatory local GPU bytes for Layer Split across `[lb, le)` ranges (each compared to live VRAM)."""
+    if not stage_ranges:
+        return []
+    gpu_kv, _ = dynamic_kv_bytes(schema.get("kv_layout"), ctx, kv, streaming, slots=slots)
+    dense_total = int(schema.get("gpu_dense_bytes") or 0)
+    layer_dense = schema.get("gpu_layer_dense_bytes")
+    total_layers = max(1, max(le for _, le in stage_ranges))
+    fixed_total = int(schema.get("gpu_model_fixed_bytes") or 0)
+    mtp_emb = int(schema.get("gpu_mtp_embed_bytes") or 0) if has_mtp else 0
+    n_stages = len(stage_ranges)
+    out: list[int] = []
+    for idx, (lb, le) in enumerate(stage_ranges):
+        span = max(0, int(le) - int(lb))
+        if isinstance(layer_dense, list) and len(layer_dense) >= le:
+            stage_dense = sum(int(layer_dense[li]) for li in range(max(0, int(lb)), max(0, int(le))))
+            # Non-layer globals (head, norms) live on the final stage.
+            rem = max(0, dense_total - sum(int(x) for x in layer_dense))
+            if idx == n_stages - 1:
+                stage_dense += rem
+        else:
+            stage_dense = (dense_total * span + total_layers - 1) // total_layers
+        if idx == n_stages - 1:
+            stage_dense += mtp_emb
+        stage_kv = (gpu_kv * span + total_layers - 1) // total_layers
+        stage_fixed = (fixed_total + n_stages - 1) // n_stages
+        out.append(stage_dense + stage_kv + stage_fixed + max(0, int(boundary_bytes_per_stage)) +
+                   max(0, int(reserve_bytes)))
+    return out
+
+
 def model_gb(args: list) -> float:
-    """The model's files in GB: every shard of --native, --ple-gguf, and the --pack folder's.  0.0 when the
+    """The model's files in GB: every shard of --native, --mix, --ple-gguf, and the --pack folder's.  0.0 when the
     arguments name none of them (a config written by hand)."""
     total, seen = 0.0, set()
     for i, a in enumerate(args[:-1]):
-        if a in ("--native", "--ple-gguf"):
+        if a in ("--native", "--mix", "--ple-gguf"):
             for p in shard_paths(args[i + 1]):
                 if p not in seen and p.is_file():
                     seen.add(p)
@@ -98,19 +210,43 @@ class Machine:
     cards: tuple = ("",)
     slots_ok: bool = True     # the engine runs the batch slots with this model
     why: str = ""             # why a size is unknown (the note)
+    size_schema: int = 0
+    gpu_dense_bytes: int = 0
+    gpu_mtp_embed_bytes: int = 0
+    gpu_experts_bytes: int = 0
+    gpu_model_fixed_bytes: int = 0
+    kv_layout: tuple = ()     # frozen (key, value) pairs of static kv_layout metadata
+    host_ple_bytes: int = 0
+    host_embed_bytes: int = 0
+    has_mtp: bool = False
+
+    def _kv_layout_dict(self) -> dict:
+        out: dict[str, object] = {}
+        for k, v in self.kv_layout:
+            out[str(k)] = dict(v) if k == "cell_bytes" and isinstance(v, tuple) else v
+        return out
 
     @property
     def dense(self) -> float:
         """The weights that must sit in each engine's VRAM (the heads, the attention, the dense projections)."""
+        if self.size_schema == 2 and self.gpu_dense_bytes > 0:
+            extra = self.gpu_mtp_embed_bytes if self.has_mtp else 0
+            return (self.gpu_dense_bytes + extra) / 1e9
         return max(0.0, self.model - self.experts)
 
     def kv_gb(self) -> float:
         """The K/V cache of the whole context, in VRAM (with KV streaming only the attention's 32K positions stay)."""
+        if self.size_schema == 2 and self.kv_layout:
+            gpu_kv, _ = dynamic_kv_bytes(self._kv_layout_dict(), self.ctx, self.kv, self.streaming, slots=1)
+            return gpu_kv / 1e9
         cells = min(self.ctx, 32768) if self.streaming else self.ctx
         return cells * 12 * KV_CELL_BYTES.get(self.kv, 1056) / 1e9
 
     def need_gb(self) -> float:
         """What one engine needs on each of its cards to hold the whole model, with a little room for experts."""
+        if self.size_schema == 2 and self.gpu_dense_bytes > 0:
+            fixed_gb = self.gpu_model_fixed_bytes / 1e9 if self.gpu_model_fixed_bytes > 0 else MODEL_MARGIN_GB
+            return self.dense + self.kv_gb() + fixed_gb + (REPLICA_CACHE_GB if self.experts > 0 else 0.0)
         return self.dense + self.kv_gb() + MODEL_MARGIN_GB + (REPLICA_CACHE_GB if self.experts > 0 else 0.0)
 
     def cache_gb(self) -> float:
@@ -165,24 +301,51 @@ def read(cfg: dict) -> Machine:
     except Exception:                                  # telemetry is a report: without it the choices stay small
         vram, free, ram = [], [], 0.0
     why = ""
-    model = _size(cfg.get("model_gb"))
-    if model is None:
-        model = model_gb(args)
-        why = "" if model > 0 else "the model's files are not named in the config's arguments"
-    experts = _size(cfg.get("experts_gb"))
-    if experts is None:                                # a config from an older setup: the Qwen3.8 packs keep their
-        experts = model if any(a in args for a in ("--pack", "--ple-gguf")) else 0.0   # experts in the model's files
-    experts = min(experts, model)
+    s2 = validate_size_schema2(cfg)
+    kv_frozen: tuple = ()
+    if s2 is not None:
+        model = float(s2["gpu_body_bytes"]) / 1e9
+        experts = float(s2["gpu_experts_bytes"]) / 1e9
+        layout = s2.get("kv_layout")
+        if isinstance(layout, dict) and layout:
+            items: list[tuple[str, object]] = []
+            for k, v in sorted(layout.items()):
+                if k == "cell_bytes" and isinstance(v, dict):
+                    items.append((str(k), tuple(sorted((str(fk), int(fv)) for fk, fv in v.items()
+                                                       if _int_bytes(fv) is not None))))
+                elif _int_bytes(v) is not None:
+                    items.append((str(k), int(v)))
+            kv_frozen = tuple(items)
+    else:
+        model = _size(cfg.get("model_gb"))
+        if model is None:
+            model = model_gb(args)
+            why = "" if model > 0 else "the model's files are not named in the config's arguments"
+        experts = _size(cfg.get("experts_gb"))
+        if experts is None:
+            # a config from an older setup: the Qwen3.8 packs keep their experts in the model's files
+            experts = model if any(a in args for a in ("--pack", "--ple-gguf")) else 0.0
+        experts = min(experts, model)
     # the models whose engine does not run the batch slots: MLA/DSA's own cache, the GPU encoder's pictures, and
     # the CPU's forward (which reads text only and has no slots)
     cpu = "--device" in args and str(_arg(args, "--device")).strip() == "cpu"
     slots_ok = not cfg.get("vision") and cfg.get("family") not in ("glm53", "gigachat4") and not cpu
+    has_mtp = "--mtp" in args[:-1] or cfg.get("drafting") in ("auto", "mtp")
     return Machine(vram=tuple(vram), free=tuple(free), ram=ram, model=model, experts=experts,
                    ctx=((32768 if min(vram, default=0.0) < 15 else 131072 if min(vram, default=0.0) < 28 else 262144)
                         if str(_arg(args, "--max-context", 4096)).strip().lower() == "auto"
                         else int(_arg(args, "--max-context", 4096))),
                    kv=str(_arg(args, "--kv", "i6r")),
-                   streaming="--kv-resident" in args, cards=cards, slots_ok=slots_ok, why=why)
+                   streaming="--kv-resident" in args, cards=cards, slots_ok=slots_ok, why=why,
+                   size_schema=(2 if s2 is not None else 0),
+                   gpu_dense_bytes=(int(s2["gpu_dense_bytes"]) if s2 is not None else 0),
+                   gpu_mtp_embed_bytes=(int(s2["gpu_mtp_embed_bytes"]) if s2 is not None else 0),
+                   gpu_experts_bytes=(int(s2["gpu_experts_bytes"]) if s2 is not None else 0),
+                   gpu_model_fixed_bytes=(int(s2["gpu_model_fixed_bytes"]) if s2 is not None else 0),
+                   kv_layout=kv_frozen,
+                   host_ple_bytes=(int(s2["host_ple_bytes"]) if s2 is not None else 0),
+                   host_embed_bytes=(int(s2["host_embed_bytes"]) if s2 is not None else 0),
+                   has_mtp=has_mtp)
 
 
 def _size(v):
@@ -393,8 +556,7 @@ def resolve(cfg: dict, m: Machine) -> Plan:
 
     # the batch slots ("parallel") and their groups: a replica or an engine of a split is one card with its own
     # slots, so the slots are counted on one card there, and the groups are the layer split's alone
-    one = Machine(vram=(min(m.vram),), free=(min(m.free or m.vram),), ram=m.ram, model=m.model, experts=m.experts,
-                  ctx=m.ctx, kv=m.kv, streaming=m.streaming, cards=(m.cards[0],), slots_ok=m.slots_ok, why=m.why) \
+    one = replace(m, vram=(min(m.vram),), free=(min(m.free or m.vram),), cards=(m.cards[0],)) \
         if (_many_engines(c) or c.get("split_serve")) and m.vram else m
     want = c.get("parallel", AUTO)
     if _left_alone(want) or want is True:
