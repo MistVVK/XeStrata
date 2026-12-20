@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Edge0
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+// XeStrata adapted edge0-strata's latent_share.hpp to share D/U per device and stream layers through rings.
 // include/strata/core/latent_share.hpp - the session's latent D/U pair on the device, per device: the driver
 // uploads it once (generate.cpp's LatentTab) and every window and the prompt path on that device pull it in their
 // own init, so the several verifiers of a serve session share one copy.  A layer split gives each stage's device
@@ -9,7 +10,6 @@
 // layer's on device 0, or, on a card whose expert cache the whole pair would leave too small, some layers' in pinned
 // host memory, which each reader copies into a ring of its own ahead of the layer.  A non-latent pack never stores a
 // pair: the accessors stay null.
-// Written after edge0-strata's latent_share.hpp.
 #pragma once
 
 #include "strata/core/on_device.hpp"

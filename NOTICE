@@ -44,8 +44,9 @@ Every copyright holder whose work is in this repository, its license and where t
   third_party/main/ggml/LICENSE
 - Copyright (c) 2026 Edge0
   Apache-2.0 - the latent MoE support (Edge0-145B / Edge0-120B, Qwen3.8-Flash-Next's shell with experts at a latent
-  width): the pack readers (src/core/latent.cpp, include/strata/core/latent.hpp,
-  include/strata/core/latent_share.hpp), and the latent kernels (src/kernels/xe/latent.cpp,
+  width): the pack readers (src/core/latent.cpp, include/strata/core/latent.hpp), the shared D/U projections
+  (include/strata/core/latent_share.hpp), the CPU share (latent_cpu_run in src/core/expert_source.cpp), the latent
+  prefill path (src/prefill/prefill.cpp) and the latent kernels (src/kernels/xe/latent.cpp,
   include/strata/kernels/latent.hpp, include/strata/kernels/cpu/latent_rows.hpp, src/kernels/cpu/latent_rows.cpp),
   written after the latent additions of edge0-strata (https://github.com/Edge0-AI/Edge0, branch feat/edge0-strata at
   761f14a), a fork of Strata whose directory keeps Strata's MIT; Edge0's contributions carry the Edge0 repository's
