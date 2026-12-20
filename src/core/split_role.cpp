@@ -12,43 +12,60 @@
 
 namespace strata::core {
 
-double probe_helper_layer_ms(double& submit_ms) {
+HelperLayerProbe probe_helper_layer_paired() {
+    HelperLayerProbe out;
     constexpr size_t kMeta = (size_t) 2 << 10, kBytes = (size_t) 64 << 10;
-    submit_ms = -1.0;
     void* h = nullptr;
     void* d = nullptr;
     strata::gpu::Stream s = strata::gpu::stream_create();
-    if (s == nullptr) return -1.0;
+    if (s == nullptr) return out;
     if (!strata::gpu::alloc_host(&h, kMeta) || !strata::gpu::alloc_device(&d, kBytes)) {
         if (h != nullptr) strata::gpu::free(h);
         strata::gpu::stream_destroy(s);
-        return -1.0;
+        return out;
     }
     std::memset(h, 0, kMeta);
-    std::vector<double> sub, all;
+    std::vector<double> sub, exec_after;
+    sub.reserve(16);
+    exec_after.reserve(16);
+    // Warm-up trial 0 discarded, followed by 16 paired (t1 - t0, t2 - t1) measurements (v5 §4.1).
     for (int i = 0; i < 17; ++i) {
-        const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        const auto t0 = std::chrono::steady_clock::now();
         bool ok = strata::gpu::copy_async(d, h, kMeta, s);
         for (int c = 0; c < 3 && ok; ++c) ok = strata::gpu::memset_async((char*) d + kMeta, c, kBytes - kMeta, s);
-        if (!ok) break;
-        const std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
+        if (!ok) continue;
+        const auto t1 = std::chrono::steady_clock::now();
         strata::gpu::Status st = strata::gpu::Status::Pending;
         while ((st = strata::gpu::stream_status(s)) == strata::gpu::Status::Pending) std::this_thread::yield();
-        if (st == strata::gpu::Status::Failed) break;
+        const auto t2 = std::chrono::steady_clock::now();
+        if (st == strata::gpu::Status::Failed) continue;
         if (i > 0) {
-            sub.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-            all.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            const double dt_sub = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const double dt_exec = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            if (dt_sub >= 0.0 && dt_exec >= 0.0) {
+                sub.push_back(dt_sub);
+                exec_after.push_back(dt_exec);
+            }
         }
     }
     strata::gpu::stream_sync(s);
     strata::gpu::free(d);
     strata::gpu::free(h);
     strata::gpu::stream_destroy(s);
-    if (all.empty()) return -1.0;
+    if (sub.empty() || exec_after.empty()) return out;
     std::sort(sub.begin(), sub.end());
-    std::sort(all.begin(), all.end());
-    submit_ms = sub[sub.size() / 2];
-    return all[all.size() / 2];
+    std::sort(exec_after.begin(), exec_after.end());
+    out.submit_ms = sub[sub.size() / 2];
+    out.exec_after_submit_ms = exec_after[exec_after.size() / 2];
+    return out;
+}
+
+double probe_helper_layer_ms(double& submit_ms) {
+    submit_ms = -1.0;
+    const HelperLayerProbe p = probe_helper_layer_paired();
+    if (!p.ok()) return -1.0;
+    submit_ms = p.submit_ms;
+    return p.submit_ms + p.exec_after_submit_ms;
 }
 
 }  // namespace strata::core

@@ -590,6 +590,7 @@ if(STRATA_ENABLE_XE)
                                  src/core/hip_arena.cpp src/core/stream_memop.cpp src/core/batch_copy.cpp
                                  src/core/weights.cpp src/core/layout.cpp src/core/link_probe.cpp
                                  src/core/peer_link.cpp src/core/split_predict.cpp src/core/split_role.cpp
+                                 src/core/topology_probe.cpp src/core/collective.cpp
                                  src/core/stdin_lines.cpp
                                  src/core/watchdog.cpp src/core/vram_profile.cpp src/core/vram_budget.cpp
                                  src/core/kernel_spill.cpp)
@@ -798,7 +799,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/remote_experts.cpp src/core/expert_cache.cpp
                                    src/core/startup_staging_pool.cpp src/core/native_head.cpp
                                    src/core/native_dense.cpp src/core/mix_loader.cpp
-                                   src/core/verify.cpp src/core/moe_window.cpp
+                                   src/core/verify.cpp src/core/moe_window.cpp src/core/stage_handoff.cpp
                                    src/core/latent.cpp
                                    src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_loop.cpp
                                    src/core/plain_model_ernie.cpp src/core/plain_model_suzume.cpp
