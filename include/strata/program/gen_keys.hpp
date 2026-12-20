@@ -83,6 +83,13 @@ struct GenKeyFields {
     bool* loop_cd_thinking = nullptr;     ///< loop_cd_thinking=0|1: per-request <think>-gated LoopCD-Hidden
     std::vector<int32_t>* allowed = nullptr;
     std::vector<uint64_t>* img_keys = nullptr;
+    // Norm-layer Weight-Space Sampling (WSS) and Failure Logit Extrapolation (FLEx)
+    float* wss_scale = nullptr;           ///< wss_scale=auto (-1) | 0 | F
+    uint64_t* wss_seed = nullptr;         ///< wss_seed=U64
+    float* flex_lambda = nullptr;         ///< flex_lambda=F (0 = off)
+    float* flex_alpha = nullptr;          ///< flex_alpha=F (plausibility threshold, default 0.01)
+    int* flex_max_tokens = nullptr;       ///< flex_max_tokens=N (0 = all tokens; >0 = prefix FLEx steps)
+    std::vector<int32_t>* flex_neg_ids = nullptr;   ///< flex_neg_ids=id0,id1,... negative context prompt tokens
 };
 
 /// Reads the keys from `endp` (the text after max_new), leaving it at the ids' start (the first token without '=').
@@ -190,6 +197,24 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
                     const unsigned long long id = std::strtoull(q, &qe, 16);
                     if (qe == q || (*qe != ',' && *qe != '\0')) { f.img_keys->clear(); break; }
                     f.img_keys->push_back((uint64_t) id);
+                    q = *qe == ',' ? qe + 1 : qe;
+                }
+            }
+            else if (key == "wss_scale" && f.wss_scale) {
+                *f.wss_scale = (val == "auto") ? -1.0f : std::strtof(v, nullptr);
+            }
+            else if (key == "wss_seed" && f.wss_seed) *f.wss_seed = std::strtoull(v, nullptr, 10);
+            else if (key == "flex_lambda" && f.flex_lambda) *f.flex_lambda = std::strtof(v, nullptr);
+            else if (key == "flex_alpha" && f.flex_alpha) *f.flex_alpha = std::strtof(v, nullptr);
+            else if (key == "flex_max_tokens" && f.flex_max_tokens)
+                *f.flex_max_tokens = std::max(0, (int) std::strtol(v, nullptr, 10));
+            else if (key == "flex_neg_ids" && f.flex_neg_ids) {
+                f.flex_neg_ids->clear();
+                for (const char* q = v; *q != '\0';) {
+                    char* qe = nullptr;
+                    const long id = std::strtol(q, &qe, 10);
+                    if (qe == q) break;
+                    f.flex_neg_ids->push_back((int32_t) id);
                     q = *qe == ',' ? qe + 1 : qe;
                 }
             }

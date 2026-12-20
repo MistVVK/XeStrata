@@ -100,6 +100,13 @@ struct SharedOptionFields {
     float* edt_min = nullptr;
     float* edt_max = nullptr;
     float* edt_kref = nullptr;
+    // Norm-layer Weight-Space Sampling (WSS) and Failure Logit Extrapolation (FLEx)
+    float* wss_scale = nullptr;
+    uint64_t* wss_seed = nullptr;
+    float* flex_lambda = nullptr;
+    float* flex_alpha = nullptr;
+    int* flex_max_tokens = nullptr;
+    bool* flex_cli_given = nullptr;
     // speculative decoding
     int* spec = nullptr;
     /// --spec auto: the window is one of the candidates the serve engine measures at its start (strata/spec/
@@ -381,6 +388,61 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     if (a == "--seed" && f.seed) {
         *f.seed = std::strtoull(next(a.c_str()), nullptr, 10);
         if (f.greedy) *f.greedy = false;
+        return 1;
+    }
+    if (a == "--wss-scale" && f.wss_scale) {
+        const char* v = next(a.c_str());
+        if (std::string(v) == "auto") {
+            *f.wss_scale = -1.0f;
+            return 1;
+        }
+        char* end = nullptr;
+        const float val = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(val) || val < 0.0f || val > 0.5f) {
+            std::fprintf(stderr, "%s: --wss-scale takes auto or a number in [0, 0.5], not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.wss_scale = val;
+        return 1;
+    }
+    if (a == "--wss-seed" && f.wss_seed) {
+        *f.wss_seed = std::strtoull(next(a.c_str()), nullptr, 10);
+        return 1;
+    }
+    if (a == "--flex-lambda" && f.flex_lambda) {
+        const char* v = next(a.c_str());
+        char* end = nullptr;
+        const float val = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(val) || val < 0.0f || val > 5.0f) {
+            std::fprintf(stderr, "%s: --flex-lambda takes a number in [0, 5], not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.flex_lambda = val;
+        if (f.flex_cli_given) *f.flex_cli_given = true;
+        return 1;
+    }
+    if (a == "--flex-alpha" && f.flex_alpha) {
+        const char* v = next(a.c_str());
+        char* end = nullptr;
+        const float val = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(val) || val <= 0.0f || val > 1.0f) {
+            std::fprintf(stderr, "%s: --flex-alpha takes a number in (0, 1], not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.flex_alpha = val;
+        if (f.flex_cli_given) *f.flex_cli_given = true;
+        return 1;
+    }
+    if (a == "--flex-max-tokens" && f.flex_max_tokens) {
+        const char* v = next(a.c_str());
+        char* end = nullptr;
+        const long val = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || val < 0) {
+            std::fprintf(stderr, "%s: --flex-max-tokens takes an integer >= 0, not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.flex_max_tokens = (int) val;
+        if (f.flex_cli_given) *f.flex_cli_given = true;
         return 1;
     }
     if (a == "--think-temperature" && f.think_temperature) {
