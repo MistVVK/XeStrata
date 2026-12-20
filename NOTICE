@@ -95,6 +95,10 @@ Every copyright holder whose work is in this repository, its license and where t
   Apache-2.0 - MOSS-Image control LoRA weights, fetched when used from
   https://huggingface.co/thedeoxen/MOSS-Image-canny-control-lora and the other control kinds; they are not bundled -
   LICENSES/Apache-2.0.txt
+- Copyright the OpenMOSS contributors
+  Apache-2.0 - the MOSS-Image prompt enhancer system prompt (serve/images.py, MOSS_ENHANCE_SYSTEM), conservatively
+  attributed after OpenMOSS/MOSS-Image (skills/moss-image-prompt-enhancer); that section stays under Apache-2.0, the
+  file as a whole is under the LGPL (LGPL-3.0-or-later AND MIT AND Apache-2.0) - LICENSES/Apache-2.0.txt
 - Copyright the comfyui_controlnet_aux contributors
   Apache-2.0 - the defaults and limits of the control maps' settings (serve/image_controls.py: M-LSD's thresholds,
   Canny's), as https://github.com/Fannovel16/comfyui_controlnet_aux has them; they stay under Apache-2.0, the file as

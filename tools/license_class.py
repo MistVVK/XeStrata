@@ -49,6 +49,7 @@ PERMISSIVE_OTHER = {"contributors to the vLLM-Omni project": "Apache-2.0", "The 
                     "the YASAKANI authors": "Apache-2.0",
                     "Deadcode and the radiance contributors": "Apache-2.0",
                     "Edge0": "Apache-2.0", "OpenMMLab": "Apache-2.0", "SenseTime X-Lab": "Apache-2.0",
+                    "OpenMOSS": "Apache-2.0",
                     "Secret Labs AB": "MIT-CMU", "Fredrik Lundh and contributors": "MIT-CMU",
                     "Jeffrey A. Clark and contributors": "MIT-CMU"}
 OWN = "LGPL-3.0-or-later"

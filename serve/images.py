@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+# SPDX-FileCopyrightText: the OpenMOSS contributors
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-# SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+# SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
+# XeStrata adapted MOSS_ENHANCE_SYSTEM after OpenMOSS/MOSS-Image (skills/moss-image-prompt-enhancer, Apache-2.0).
 """serve/images.py - image generation (Qwen-Image-2.1-Turbo, Qwen-Image-2.1, Mage-Flow, HunyuanImage 3.0, MOSS-Image)
 through XeStrata's own image engine, xestrata-image.
 
@@ -6378,9 +6380,10 @@ def text_states(svc, gen: ImageGen, job: dict) -> None:
     gen._say(f"image job: the prompt's states from the chat's engine ({tokens} tokens, {ms:.0f} ms)")
 
 
-# MOSS-Image's prompt enhancer: the chat's model writes the image out as a caption or as a layout of boxes.  Written
-# after the model's own enhancer (OpenMOSS/MOSS-Image skills/moss-image-prompt-enhancer, Apache-2.0): the same choice
-# and the same draft, its boxes in the canvas' pixels from the top-left, which moss_layout_prompt compiles.
+# MOSS-Image's prompt enhancer: the chat's model writes the image out as a caption or as a layout of boxes.  Adapted by
+# XeStrata after the model's own enhancer (OpenMOSS/MOSS-Image skills/moss-image-prompt-enhancer, Apache-2.0;
+# conservative notice): the same choice and the same draft, its boxes in the canvas' pixels from the top-left, which
+# moss_layout_prompt compiles.
 MOSS_ENHANCE_SYSTEM = """You turn an idea for an image into a prompt for MOSS-Image, a text-to-image model, for a \
 {width}x{height} pixel image. {choice}
 
